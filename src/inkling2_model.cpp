@@ -1447,10 +1447,10 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                    q_clip_buf_, rel_bias_buf_, pos_dev_,
                    M, v.kv_cap, is_local_i, kv_wgs);
 
-        // Attention: prompt chunks (M > 16) use the XMX flash-attention kernel; M == 16 keeps the
-        // BF16 XMX prefill kernel; low-latency decode/verify keeps exact 1pass/splitkv.
+        // Attention: prompt chunks (M > 16) use the XMX flash-attention kernel (one SG per GQA head);
+        // M == 16 keeps the BF16 XMX prefill kernel; low-latency decode/verify keeps exact 1pass/splitkv.
         if (M > 16 && k_prefill_attn_xmx_ != nullptr) {
-            l0_.launch(k_prefill_attn_xmx_, (uint32_t)((M + 31) / 32), 8, 1, 192, 1, 1,
+            l0_.launch(k_prefill_attn_xmx_, (uint32_t)((M + 7) / 8), 8, 1, 48, 1, 1,
                        q_clip_buf_, v.k_cache, v.v_cache, rel_bias_buf_,
                        qside_buf_, attn_gated_buf_, pos_dev_, M, v.kv_cap, is_local_i);
         } else if (M >= 16 && k_attn_pre_xmx_ != nullptr) {
