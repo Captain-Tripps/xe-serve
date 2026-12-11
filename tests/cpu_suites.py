@@ -94,6 +94,7 @@ SUITES = [
     cpp("test_protocols_and_agent"),
     cpp("test_q4_asymmetric_kv_cpu"),
     cpp("test_qwen3_exl3_cpu", flags=PTHREAD),
+    cpp("test_queue_wait_stats", flags=PTHREAD),
     cpp("test_qwen3_hybrid_layout_cpu"),
     cpp("test_qwen3_prefill_decode_kernels_cpu"),
     cpp("test_qwen3_speculative_cpu"),

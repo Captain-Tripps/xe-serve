@@ -137,4 +137,4 @@ python3 tests/release_smoke_matrix.py --model <model-dir> [--tp2]
 5. Include BF16 plus the affected quantized format; for ManifoldKV include sink rows across snapshot/restore.
 6. Check graph invalidation: depth bucket, dense-leading row count, score stride, staging bank, slot, and `M`.
 7. Report effective prefix-cache budget and capture-refusal metrics when changing sizing.
-8. Keep `/metrics` semantics precise: cache hits by tier, misses, saved tokens, bytes, capture refusals, and `xe_serve_kv_pool_exhausted_total` are different signals.
+8. Keep `/metrics` semantics precise: cache hits by tier, misses, saved tokens, bytes, capture refusals, and `xe_serve_kv_pool_exhausted_total` are different signals. `xe_serve_scheduler_admission_blocked_iterations_total{reason="kv_pool_admit"}` counts scheduler loop iterations that ended admission on `KvAdmit::Wait`, and `xe_serve_scheduler_queue_seconds{reason="kv_pool_admit"}` counts requests admitted after that wait; neither is an exhaustion event.

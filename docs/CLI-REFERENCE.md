@@ -94,9 +94,28 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `--idle-exit <dur>` | `0` | `900`, `30s`, `15m`, `1h30m`; `0`/`off`/`never` disable |
 | `--cors-origin <origin>` | unset | CORS only for this origin |
 | `--decode-steps-per-prefill <1..64>` | `1` | Needs `--max-concurrent >= 2` when `> 1` |
+| `--log-requests` | default off | Print one `[req]` line on stderr for every request that leaves the batch scheduler (see [Queue and request observability](#queue-and-request-observability)). Requires serve mode with `--max-concurrent >= 2`; otherwise startup fails instead of ignoring it. |
 | `--prefill-layer-slice <0..40>` | `0` | Single-GPU Qwen4: yield every `N` layers; excludes `--tp > 1`, `--pp > 1`, `--loop`. Env `XE_PREFILL_LAYER_SLICE` |
 | `--max-body-mb <N>`, `--sse-keep-alive-interval <s>` | `64`, `30` | HTTP body cap; SSE heartbeat (`0` off) |
 | `--update-check` / `--no-update-check` | on | Cached release notice |
+
+### Queue and request observability
+
+With `--max-concurrent >= 2`, `/metrics` also exports these series (observation only; admission never reads them). `xe_serve_num_requests_waiting` counts a request from the moment the HTTP handler has parsed and validated it until the scheduler has given it a slot **and** finished its setup (among other work: draining deferred work, restoring a prefix snapshot into the slot, cache-miss diagnosis, drafter and vision preparation); `xe_serve_num_requests_running` starts there. The series below split that span.
+
+| Series | Type | Meaning |
+|---|---|---|
+| `xe_serve_scheduler_pending` | gauge | Requests in the scheduler queue, not yet given a slot. |
+| `xe_serve_scheduler_starting` | gauge | Requests that have a slot but whose setup is not finished; `waiting` still counts them and `running` does not yet. Work done after a request has left `pending` but before the slot is given (among other things the image probe, live-slot matching and its KV re-check, and the prefix-cache lookup, including a Tier-3 disk read) is in neither gauge: only `waiting` counts the request during that time. |
+| `xe_serve_scheduler_start_seconds_total` | counter | Time between being given a slot and the end of setup (among other work: draining deferred work, restoring a snapshot into the slot, cache-miss diagnosis, drafter and vision preparation), summed over requests. Work done before the slot is given, such as the prefix-cache lookup including a Tier-3 disk read, is not in this counter; it is part of `xe_serve_scheduler_queue_seconds`. |
+| `xe_serve_scheduler_free_slots` | gauge | Serving slots not occupied by a request. |
+| `xe_serve_scheduler_admission_blocked_iterations_total{reason}` | counter | Scheduler loop iterations that ended admission with requests still queued: `no_slot` (every slot busy) or `kv_pool_admit` (a slot was free but the unified KV pool could not yet promise the request's prompt + `max_tokens`). It counts loop iterations, so its rate depends on how long each iteration takes; it is not a count of requests or of seconds. |
+| `xe_serve_scheduler_queue_seconds{reason}` | histogram | Time from entering the scheduler queue to being given a slot (it includes, among other work done before the slot is given, the image probe, live-slot matching, the KV admission check and the prefix-cache lookup such as a Tier-3 disk read, and it ends before the setup counted by `start_seconds_total`; a non-finite duration is recorded as 0), by the last reason the request was held back. `not_blocked` means no admission stop happened while it was queued: the wait is scheduler-loop latency plus that pre-slot work. |
+
+`pending` is refreshed when a request is queued, each time a request leaves the queue (to take a slot, or because the scheduler refuses it) during an admission pass, and at the end of every pass; a request cancelled while queued is only removed from `pending` at the end of the pass. `free_slots` is refreshed at the start of every scheduler loop iteration, when a request takes a slot, and at the end of every pass. Both are stored values, not recomputed at scrape time. `starting` is an exact counter.
+
+`--log-requests` (needs serve mode with `--max-concurrent >= 2`; also accepted as `log_requests` in a `--config` file) prints one space-separated `key=value` line for every request that leaves the batch scheduler, including requests cancelled while queued, for example `[req] id=j12 prompt_tokens=900 cached_tokens=512 recomputed_tokens=388 tier=snapshot miss_reason=- max_tokens=262000 max_tokens_default=1 queue_ms=1234.6 wait_reason=kv_pool_admit outcome=ok finish=stop`. `tier` is `live`, `snapshot` or `miss` from the prefix-cache lookup, `off` when the prefix cache is disabled, or `none` when no lookup result was applied to a slot (the request was cancelled or refused while queued, the vision probe failed before a slot was given, or its setup failed before or while the result was applied; the lookup itself may have run); `max_tokens_default=1` means the client sent no cap and the server default applied; `wait_reason` is the last reason the request was held back; `outcome` is `ok`, `cancelled`, `error` or `rejected` (refused by the scheduler's KV admission; a prompt that can never fit the pool is refused before it is queued and logs no line); `finish` is `stop`, `length` or `none`. `id` is a scheduler sequence number, and the line carries no prompt text.
+
 
 **Stateful Responses.** `POST /v1/responses` with `"store": true` keeps history in memory; send the last ID as `previous_response_id`. Defaults are `store: false`. Errors: `404 previous_response_not_found`, `413 request_too_large`, `503 response_history_busy`.
 

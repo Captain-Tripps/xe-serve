@@ -46,6 +46,7 @@
 #include "qwen4_tp_ratio.hpp"
 #include "qwen4_verify_rows.hpp"
 #include "qwen4_live_slot_mtp.hpp"
+#include "queue_wait_stats.hpp"
 #include <cmath>
 #include <optional>
 #include "tokenizer.hpp"
@@ -2735,6 +2736,14 @@ public:
         std::chrono::steady_clock::time_point t_enqueued;
         std::chrono::steady_clock::time_point t_start;
         std::chrono::steady_clock::time_point t_dec0;
+        // Queue observability only (src/queue_wait_stats.hpp); never read by admission.
+        uint64_t seq = 0;
+        uint64_t enq_epoch = 0; // Qwen4BatchScheduler::stop_epoch_ when the job was queued
+        xe2::QueueWaitReason wait_reason = xe2::QueueWaitReason::NotBlocked;
+        // The lookup result was applied to the slot, so prefix_result and cached_tokens mean something
+        // (find_best may have run before this).
+        bool lookup_done = false;
+        xe2::LogOnce log_once; // one --log-requests line per request, whatever terminal paths it crosses
         double prefill_ms = 0.0;
         xe2::Sampler sampler;
         // P1-9: Decoupled per-job token queue so slow HTTP SSE sockets NEVER block the GPU worker thread!
@@ -2818,6 +2827,17 @@ public:
     std::condition_variable cv_;
     std::deque<std::shared_ptr<Job>> pending_;
     std::atomic<uint64_t> kv_pool_exhausted_{0};
+    std::shared_ptr<xe2::QueueWaitStats> queue_stats_ = std::make_shared<xe2::QueueWaitStats>();
+    std::atomic<uint64_t> job_seq_{0};
+    // Admission stops (an admission pass ending with requests still queued), counted under mu_. A job queued before the
+    // latest stop was held back by it, so its wait reason is that stop's reason; no per-job pass is needed.
+    uint64_t stop_epoch_ = 0;
+    xe2::QueueWaitReason last_stop_reason_ = xe2::QueueWaitReason::NotBlocked;
+    // Called with mu_ held.
+    xe2::QueueWaitReason held_reason(const Job& j) const {
+        return stop_epoch_ > j.enq_epoch ? last_stop_reason_ : xe2::QueueWaitReason::NotBlocked;
+    }
+    std::atomic<bool> log_requests_{false};
 
     // rows x vocab logits of the current speculative round. Grows only: a fresh vector per round would zero-fill
     // 8..30 MiB before the readback overwrites it.
@@ -2870,6 +2890,9 @@ public:
     }
 
     uint64_t kv_pool_exhausted() const { return kv_pool_exhausted_.load(std::memory_order_relaxed); }
+    std::shared_ptr<const xe2::QueueWaitStats> queue_wait_stats() const { return queue_stats_; }
+    // --log-requests: one stderr line per request leaving the scheduler (see xe2::format_request_log).
+    void set_request_log(bool on) { log_requests_.store(on, std::memory_order_relaxed); }
 
     GenerateStats submit(const GenerateRequest& req, TokenCallback cb) {
         int kv_capacity = 0;
@@ -2890,9 +2913,12 @@ public:
             if (job->req.max_tokens > room) job->req.max_tokens = room;
         }
         job->t_enqueued = std::chrono::steady_clock::now();
+        job->seq = job_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            job->enq_epoch = stop_epoch_;
             pending_.push_back(job);
+            queue_stats_->set_pending(pending_.size());
         }
         cv_.notify_one();
         auto cancel_and_wait = [&]() -> GenerateStats {
@@ -3010,6 +3036,42 @@ private:
         return true;
     }
 
+    // --log-requests: one line for every request that leaves the scheduler, whatever the way out.
+    // `finish` is "none" when no final stats exist. Observation only.
+    // Formats the line (empty when the flag is off or the job already logged). Callers holding mu_ queue the result in
+    // deferred_log and print it after unlocking, so no stderr write happens under the lock.
+    std::string job_end_line(Job& j, const char* outcome, const char* finish) const {
+        if (!log_requests_.load(std::memory_order_relaxed) || !j.log_once.take()) return {};
+        const auto now = std::chrono::steady_clock::now();
+        const bool admitted = j.t_start.time_since_epoch().count() != 0;
+        xe2::RequestLogFields lf;
+        lf.id = j.seq;
+        lf.prompt_tokens = (int)j.req.prompt_ids.size();
+        lf.cached_tokens = j.cached_tokens;
+        lf.recomputed_tokens = std::max(0, j.prefill_pos - j.cached_tokens);
+        // No lookup result was applied to a slot: cancelled or refused while queued, vision probe failed before the slot,
+        // or setup failed before or while applying it.
+        if (!j.lookup_done) lf.tier = "none";
+        else switch (j.prefix_result) {
+            case PrefixCacheResult::Disabled: lf.tier = "off"; break;
+            case PrefixCacheResult::Live: lf.tier = "live"; break;
+            case PrefixCacheResult::Snapshot: lf.tier = "snapshot"; break;
+            case PrefixCacheResult::Miss: lf.tier = "miss"; break;
+        }
+        lf.miss_reason = j.cache_miss_reason;
+        lf.max_tokens = j.req.max_tokens;
+        lf.max_tokens_defaulted = j.req.max_tokens_defaulted;
+        lf.queue_ms = std::chrono::duration<double, std::milli>((admitted ? j.t_start : now) - j.t_enqueued).count();
+        lf.wait_reason = j.wait_reason;
+        lf.outcome = outcome;
+        lf.finish = finish;
+        return xe2::format_request_log(lf);
+    }
+    void log_job_end(Job& j, const char* outcome, const char* finish) const {
+        const std::string line = job_end_line(j, outcome, finish);
+        if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+    }
+
     void finish_job(std::shared_ptr<Job>& j, std::vector<int>& free_slots, std::exception_ptr error = {}) {
         if (sliced_job_ && sliced_job_->slot_id == j->slot_id) {
             active_slice_.abort();
@@ -3019,6 +3081,7 @@ private:
         engine_.drain_deferred();
         engine_.flush_async_prefix_entry();
         if (error) {
+            log_job_end(*j, "error", "none");
             slot_live_[(size_t)j->slot_id].invalidate();
             free_slots.push_back(j->slot_id);
             j->finish_with_error(error);
@@ -3062,6 +3125,7 @@ private:
         st.spec_batched_steps = j->spec_batched_steps;
         st.spec_rounds = j->spec_rounds;
         st.finish_reason = j->finish_reason;
+        log_job_end(*j, j->cancelled.load(std::memory_order_relaxed) ? "cancelled" : "ok", j->finish_reason.c_str());
         free_slots.push_back(j->slot_id);
         j->finish_with_stats(st);
         xe2::host_profile_report("scheduler window");
@@ -3702,6 +3766,8 @@ private:
         };
 
         while (true) {
+            queue_stats_->set_free_slots(free_slots.size());
+            std::vector<std::string> deferred_log; // --log-requests lines produced while mu_ is held
             {
                 std::unique_lock<std::mutex> lk(mu_);
                 if (active.empty()) {
@@ -3713,12 +3779,15 @@ private:
                 for (auto it = pending_.begin(); it != pending_.end();) {
                     if ((*it)->cancelled.load(std::memory_order_relaxed)) {
                         (*it)->finish_reason = "stop";
+                        (*it)->wait_reason = held_reason(**it);
+                        if (auto l = job_end_line(**it, "cancelled", "none"); !l.empty()) deferred_log.push_back(std::move(l));
                         (*it)->finish_with_stats(GenerateStats{});
                         it = pending_.erase(it);
                     } else {
                         ++it;
                     }
                 }
+                bool kv_admit_wait = false; // admission stopped on KvAdmit::Wait (observability only)
                 while (!pending_.empty() && !free_slots.empty()) {
                     // Priority admission: admit short prompts (<= 4096 tok) ahead of long queued prompts
                     // unless the oldest queued request has waited > 2.0 s (anti-starvation).
@@ -3747,18 +3816,25 @@ private:
                         if (v.kind == xe2::KvAdmit::Never) {
                             auto job = pending_[pick_idx];
                             pending_.erase(pending_.begin() + (ptrdiff_t)pick_idx);
+                            queue_stats_->set_pending(pending_.size());
                             const std::string msg = xe2::kv_admit_message(v, kv_need_tokens, engine_.kv_pool_capacity_tokens(),
                                                                           engine_.kv_pool_chunk_bytes()) +
                                                     "; reduce the prompt or max_tokens, use --kv-quant int8 or int4, "
                                                     "reduce --max-concurrent, or increase --kv-pool-mb";
                             std::fprintf(stderr, "[KV-POOL] admission rejected: %s\n", msg.c_str());
+                            job->wait_reason = held_reason(*job);
+                            if (auto l = job_end_line(*job, "rejected", "none"); !l.empty()) deferred_log.push_back(std::move(l));
                             job->finish_with_error(std::make_exception_ptr(std::runtime_error(msg)));
                             continue;
                         }
-                        if (v.kind == xe2::KvAdmit::Wait) break;
+                        if (v.kind == xe2::KvAdmit::Wait) {
+                            kv_admit_wait = true;
+                            break;
+                        }
                     }
                     auto job = pending_[pick_idx];
                     pending_.erase(pending_.begin() + (ptrdiff_t)pick_idx);
+                    queue_stats_->set_pending(pending_.size()); // admission can run long (restores): keep the gauge current
                     const bool spec_ok = xe2::structured_spec_allowed(job->req.structured.get());
                     const bool want_mtp = (!drafters_[0] && spec_ok && !job->req.sampling.reports_logprobs() &&
                                            mtp_k_ > 0 && engine_.cfg_.has_mtp);
@@ -3778,6 +3854,8 @@ private:
                     try {
                         job->vision = Qwen4PromptVision(vision_encoder_, job->req.prompt_ids, job->req.images);
                     } catch (...) {
+                        job->wait_reason = held_reason(*job);
+                        if (auto l = job_end_line(*job, "error", "none"); !l.empty()) deferred_log.push_back(std::move(l));
                         job->finish_with_error(std::current_exception());
                         continue;
                     }
@@ -3829,8 +3907,13 @@ private:
                     std::swap(free_slots[(size_t)chosen_fi], free_slots.back());
                     job->slot_id = free_slots.back();
                     free_slots.pop_back();
+                    queue_stats_->set_free_slots(free_slots.size());
                     if (want_dflash) job->dflash = (job->slot_id >= 0 && job->slot_id < (int)drafters_.size()) ? drafters_[job->slot_id] : nullptr;
                     job->t_start = std::chrono::steady_clock::now();
+                    job->wait_reason = held_reason(*job);
+                    queue_stats_->record_admitted(job->wait_reason,
+                                                  std::chrono::duration<double>(job->t_start - job->t_enqueued).count());
+                    queue_stats_->start_begin();
                     try {
                         engine_.drain_deferred();
                         if (use_live) {
@@ -3872,6 +3955,7 @@ private:
                                 }
                             }
                         }
+                        job->lookup_done = true;
                         if (auto* df = job->dflash) {
                             if (!use_live) {
                                 if (snap && snap_len > 0) df->restore_kv_snapshot(snap->df_k_cache, snap->df_v_cache);
@@ -3892,9 +3976,15 @@ private:
                             kv_pool_exhausted_.fetch_add(1, std::memory_order_relaxed);
                             std::fprintf(stderr, "[KV-POOL] exhaustion at admission: %s\n", ex->what());
                         }
+                        queue_stats_->start_end(std::chrono::duration<double>(std::chrono::steady_clock::now() - job->t_start).count());
+                        // finish_job would print this line itself, under mu_; format it now (log-once makes its own call a no-op)
+                        if (auto l = job_end_line(*job, "error", "none"); !l.empty()) deferred_log.push_back(std::move(l));
                         finish_job(job, free_slots, ep);
                         continue;
                     }
+                    // Setup is over: leave `starting` before on_start counts the request as running (and so that a throwing
+                    // on_start cannot leave `starting` incremented).
+                    queue_stats_->start_end(std::chrono::duration<double>(std::chrono::steady_clock::now() - job->t_start).count());
                     if (job->req.on_start) job->req.on_start();
                     job->mtp_ready = xe2::q4_job_mtp_ready(want_mtp, use_live, live_choice.mtp_in_sync);
                     job->tier2 = xe2::Tier2CheckpointPlan::make(
@@ -3907,7 +3997,16 @@ private:
                         });
                     active.push_back(job);
                 }
+                // Whatever is still queued was held back this iteration: remember why (see stop_epoch_) and count it.
+                if (!pending_.empty()) {
+                    last_stop_reason_ = xe2::classify_admission_stop(!free_slots.empty(), kv_admit_wait);
+                    ++stop_epoch_;
+                    queue_stats_->note_blocked_iteration(last_stop_reason_);
+                }
+                queue_stats_->set_gauges(pending_.size(), free_slots.size());
             }
+            for (const auto& l : deferred_log)
+                if (!l.empty()) std::fprintf(stderr, "%s\n", l.c_str());
             try {
 
             // 1. Progress one prefill chunk, taken in turn.
@@ -4526,6 +4625,7 @@ private:
                 }
                 for (auto& aj : active) {
                     free_slots.push_back(aj->slot_id);
+                    log_job_end(*aj, "error", "none");
                     aj->finish_with_error(ep);
                 }
                 active.clear();
@@ -6185,6 +6285,10 @@ static void print_usage() {
         "  --default-max-tokens N        Serve mode: default output token cap (used for both KV admission and generation)\n"
         "                                when a request omits max_tokens / max_completion_tokens / max_output_tokens\n"
         "                                (default unset = fill remaining context up to max_seq / KV pool; Issue #98).\n"
+        "  --log-requests                Serve mode with --max-concurrent >= 2: print one stderr line for every request that\n"
+        "                                leaves the batch scheduler (cancelled while queued included): token counts, cache tier\n"
+        "                                and miss reason, effective max_tokens (and whether it was the server default), queue\n"
+        "                                time, last wait reason, outcome and finish reason (default off).\n"
         "  --vram-reserve-mb N           Driver/runtime VRAM headroom kept free during allocation and auto-sizing\n"
         "                                (128..16384 MiB, default 1024; env when the flag is omitted: XE_VRAM_RESERVE_MB).\n"
         "  --vision-residency vram|ram   Qwen4 only: where the native Vision weights (851.8 MiB BF16) live. vram (default) keeps\n"
@@ -6379,6 +6483,7 @@ static int run_main(int argc, char** original_argv) {
     int max_seq = 32768;
     int max_tokens = 128;
     int default_max_tokens = 0;
+    bool log_requests = false;
     int suffix_k = 0;
     int dspark_k = 0;
     int draft_k = 7;
@@ -6544,6 +6649,7 @@ static int run_main(int argc, char** original_argv) {
             if (n < 1) throw std::runtime_error("--default-max-tokens must be >= 1 (got " + std::to_string(n) + ")");
             default_max_tokens = n;
         }
+        else if (a == "--log-requests") log_requests = true;
         else if (a == "--suffix-draft") suffix_k = parse_int(a, next_val(a, i));
         else if (a == "--dspark") dspark_k = parse_int(a, next_val(a, i));
         else if (a == "--dflash2") dflash2_dir = next_val(a, i);
@@ -6876,6 +6982,9 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--max-concurrent must be in 1..32 (the Qwen4 slot pool holds at most 32 concurrent slots)");
     if (decode_steps_per_prefill < 1 || decode_steps_per_prefill > 64)
         throw std::runtime_error("--decode-steps-per-prefill must be in 1..64");
+    if (log_requests && (!serve_mode || max_concurrent < 2))
+        throw std::runtime_error("--log-requests needs serve mode with --max-concurrent >= 2 (the per-request line "
+                                 "comes from the batch scheduler); it would be silently ignored");
     if (decode_steps_per_prefill > 1 && max_concurrent < 2)
         throw std::runtime_error("--decode-steps-per-prefill needs --max-concurrent >= 2 (it orders prefill and decode "
                                  "of different slots); it would be silently ignored");
@@ -7581,6 +7690,8 @@ static int run_main(int argc, char** original_argv) {
                 Qwen4BatchScheduler<GroupT> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                   &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
+                hcfg.queue_wait = sched.queue_wait_stats();
+                sched.set_request_log(log_requests);
                 emit_group_mem_summary(prefix_cache.enabled() ? (uint64_t)prefix_cache.max_bytes() : 0ULL,
                                        nvme_store ? nvme_prefix_cli.max_bytes() : 0ULL);
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
@@ -8196,6 +8307,8 @@ static int run_main(int argc, char** original_argv) {
                                                           drafter_ptrs, std::min(dflash_k, 7), prefill_layer_slice);
                 hcfg.vram_gib = (double)l0.alloc_device_bytes_ / 1073741824.0;
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
+                hcfg.queue_wait = sched.queue_wait_stats();
+                sched.set_request_log(log_requests);
                 emit_single_mem_summary(prefix_cache.enabled() ? (uint64_t)prefix_cache.max_bytes() : 0ULL,
                                         nvme_store ? nvme_prefix_cli.max_bytes() : 0ULL, extra_df_bytes);
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
