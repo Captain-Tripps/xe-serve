@@ -8,6 +8,7 @@
 // Hyper-Connections (hc_count=4), Sigmoid-GDN (30L), QSA Sparse Attention (10L),
 // 256-Expert MoE + Gated Shared Expert (40L), and Native Lossless MTP + XeBit4 Shadow Head.
 
+#include "batched_spec_draft.hpp"
 #include "host_profile.hpp"
 #include "kv_pool_admission.hpp"
 #include "mem_summary.hpp"
@@ -900,6 +901,42 @@ public:
     std::unordered_map<MultiSlotGraphKey, CachedGraph, MultiSlotGraphKeyHash> graph_multi_slot_;
     CachedGraph* pending_graph_ = nullptr; // cache entry behind pending_cl_, stamped when it is submitted
 
+    // Bounded LRU cache of recorded batched multi-slot MTP command lists (XE_MTP_BATCH_DRAFT=1).
+    struct MtpMultiSlotGraphKey {
+        uint8_t num_slots = 0;
+        uint8_t M = 0;
+        uint8_t flags = 0; // bit0=from_target_h, bit1=compute_topk, bit2=contiguous_lanes, bit3=direct_lmh
+        std::array<uint8_t, kQ4ExactVerifyRows> slot_ids{};
+        std::array<uint8_t, kQ4ExactVerifyRows> state_lanes{};
+        std::array<uint8_t, kQ4ExactVerifyRows> n_rows{};
+        std::array<uint8_t, kQ4ExactVerifyRows> buckets{};
+        std::array<uint8_t, kQ4ExactVerifyRows> want_lmh{};
+        bool operator==(const MtpMultiSlotGraphKey& o) const noexcept {
+            return num_slots == o.num_slots && M == o.M && flags == o.flags &&
+                   slot_ids == o.slot_ids && state_lanes == o.state_lanes &&
+                   n_rows == o.n_rows && buckets == o.buckets && want_lmh == o.want_lmh;
+        }
+    };
+    struct MtpMultiSlotGraphKeyHash {
+        size_t operator()(const MtpMultiSlotGraphKey& k) const noexcept {
+            uint64_t h = 14695981039346656037ULL;
+            auto mix = [&](uint8_t b) { h ^= b; h *= 1099511628211ULL; };
+            mix(k.num_slots);
+            mix(k.M);
+            mix(k.flags);
+            for (int i = 0; i < k.num_slots && i < kQ4ExactVerifyRows; ++i) {
+                mix(k.slot_ids[(size_t)i]);
+                mix(k.state_lanes[(size_t)i]);
+                mix(k.n_rows[(size_t)i]);
+                mix(k.buckets[(size_t)i]);
+                mix(k.want_lmh[(size_t)i]);
+            }
+            return (size_t)h;
+        }
+    };
+    std::unordered_map<MtpMultiSlotGraphKey, CachedGraph, MtpMultiSlotGraphKeyHash> graph_mtp_multi_slot_;
+    bool mtp_batch_draft_ = true; // XE_MTP_BATCH_DRAFT=0|1 (default 1)
+
     // Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl, 128-GRF): one launch per kernel for
     // the M slots of a decode step, each row behind a device pointer table. Optional module: a kernel pack that
     // predates it leaves mod_q4_ms_ null and enqueue_multi_slot_step_body keeps its per-span loop.
@@ -1413,6 +1450,25 @@ public:
     // Uses XeBit4 shadow lm_head for fast drafting (~0.99 ms/step) while target stays exact BF16!
     void mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
                      int* out_next_tok, bool compute_lm_head = true, bool compute_topk = true);
+    // One slot's inputs for batched multi-slot MTP drafting (mtp_forward_slots).
+    struct MtpSlotRequest {
+        int slot_id = 0;
+        int state_lane = 0;         // index into d_mtp_h_ [0 .. max_decode_batch_ - 1]
+        const int* tok_ids = nullptr;
+        const int* positions = nullptr;
+        int n_rows = 0;
+        bool compute_lm_head = true;
+    };
+    bool mtp_batch_draft_enabled() const { return mtp_batch_draft_; }
+    int mtp_draft_vocab() const { return has_shadow_lm_head_ ? lm_head_draft_.N : vocab_local_; }
+    void enqueue_mtp_slots_body(const MtpSlotRequest* reqs, int num_slots, const int* flat_positions,
+                                int M_tot, bool from_target_h, bool compute_topk);
+    // Batched multi-slot native MTP forward (XE_MTP_BATCH_DRAFT=1): runs MTP projections, HC, MoE,
+    // mixer, and lm_head ONCE across all num_slots slots (M_tot <= 16), with per-slot MTP KV/indexer state.
+    // out_next_tokens (if non-null) receives the greedy argmax token for each slot with compute_lm_head==true
+    // in compacted order [0 .. S_lmh - 1] (matching read_topk_logits / read_all_logits rows 0..S_lmh-1).
+    void mtp_forward_slots(const MtpSlotRequest* reqs, int num_slots, bool from_target_h,
+                           int* out_next_tokens, bool compute_topk = true);
 
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
     // Single GPU only (a TP rank holds a vocabulary shard): the 64 largest logits of row 0 of the most recent LM-head
@@ -1850,9 +1906,14 @@ public:
     // barrier that opens enqueue_step_body orders the two, and the commit's host positions have their own stage.
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
     void drain_deferred() { for (auto& rk : ranks_) rk->drain_deferred(); }
+    bool kv_asym() const { return ranks_[0]->kv_asym(); }
+    bool mtp_batch_draft_enabled() const { return ranks_[0]->mtp_batch_draft_enabled(); }
+    int mtp_draft_vocab() const { return ranks_[0]->mtp_draft_vocab(); }
     void mtp_forward(const int* tok_ids, const int* positions, int M,
                      bool from_target_h, int* out_next_token,
                      bool compute_lm_head = true, bool compute_topk = true);
+    void mtp_forward_slots(const Qwen4Engine::MtpSlotRequest* reqs, int num_slots, bool from_target_h,
+                           int* out_next_tokens, bool compute_topk = true);
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs);
     void read_all_logits(float* dst, int rows);
     void read_logits_row(int row, float* dst);
@@ -1984,7 +2045,13 @@ public:
         throw std::runtime_error("Fail-closed: speculative verify/commit is not supported with --pp");
     }
     void drain_deferred() {}
+    bool kv_asym() const { return ranks_.front()->kv_asym(); }
+    bool mtp_batch_draft_enabled() const { return false; }
+    int mtp_draft_vocab() const { return cfg_.vocab_size; }
     void mtp_forward(const int*, const int*, int, bool, int*, bool = true, bool = true) {
+        throw std::runtime_error("Fail-closed: MTP is not supported with --pp");
+    }
+    void mtp_forward_slots(const Qwen4Engine::MtpSlotRequest*, int, bool, int*, bool = true) {
         throw std::runtime_error("Fail-closed: MTP is not supported with --pp");
     }
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs) { ranks_.back()->read_topk_logits(M, K, out_vals, out_idxs); }

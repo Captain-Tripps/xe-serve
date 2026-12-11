@@ -3123,9 +3123,12 @@ private:
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
 
-        // Phase 1: submit all active slots' drafter propose graphs onto the replay queue behind ONE sync.
+        // Phase 1: pack active drafting slots into <= 16-row batched propose chunks (XE_DFLASH_BATCH_PROPOSE=1)
+        // so shared drafter weights + lm_head are read once per chunk instead of C times; fall back to serial
+        // propose_submit when C == 1, ineligible, or XE_DFLASH_BATCH_PROPOSE=0.
         bool any_propose_ran = false;
         bool any_async_propose = false;
+        std::array<int, max_lanes> prop_k{};
         for (int i = 0; i < slots; ++i) {
             auto& j = *active[indices[i]];
             auto& draft = drafts[i];
@@ -3134,11 +3137,39 @@ private:
                 if (k > 0) {
                     draft.k_prop = k;
                     draft.selector_k = df->cfg().selector_top_k;
+                    prop_k[i] = k;
+                }
+            }
+        }
+        const auto batch_chunks = xe2::q4_dflash_plan_batch_chunks(prop_k.data(), slots, xe2::kQ4DraftMaxRows);
+        auto* batch_leader = drafters_[0];
+        for (size_t ci = 0; ci < batch_chunks.size(); ++ci) {
+            const auto& ch = batch_chunks[ci];
+            std::array<xe2::Q4DFlash2BatchSlot, xe2::kQ4DraftMaxRows> bslots{};
+            for (int s = 0; s < ch.n_slots; ++s) {
+                const int idx = ch.src_idx[(size_t)s];
+                auto& j = *active[indices[(size_t)idx]];
+                bslots[(size_t)s] = xe2::Q4DFlash2BatchSlot{j.dflash, j.cur_tok, j.cur_pos, ch.k[(size_t)s], nullptr};
+            }
+            bool chunk_async = false;
+            if (batch_leader != nullptr && batch_leader->can_batch_propose(bslots.data(), ch.n_slots)) {
+                any_propose_ran = true;
+                chunk_async = batch_leader->propose_batch_slots(bslots.data(), ch.n_slots);
+            } else {
+                for (int s = 0; s < ch.n_slots; ++s) {
                     any_propose_ran = true;
-                    if (df->propose_submit(j.cur_tok, j.cur_pos, k)) {
-                        any_async_propose = true;
+                    if (bslots[(size_t)s].drafter->propose_submit(bslots[(size_t)s].anchor_tok,
+                                                                  bslots[(size_t)s].anchor_pos,
+                                                                  bslots[(size_t)s].k)) {
+                        chunk_async = true;
                     }
                 }
+            }
+            if (chunk_async) any_async_propose = true;
+            if (ci + 1 < batch_chunks.size() && any_async_propose) {
+                // Multiple chunks (>16 rows, e.g. C=9..16 Swarm) reuse batch_leader's staging buffer.
+                engine_.sync_replay_queue();
+                any_async_propose = false;
             }
         }
         if (any_async_propose) {
@@ -3333,6 +3364,10 @@ private:
         const int cap = xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, primed_slots);
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
+        int max_k = 0;
+        bool any_full_vocab_sample = false;
+        std::array<int, xe2::kQ4ExactVerifyRows> d0_n_rows{};
+        std::array<uint8_t, xe2::kQ4ExactVerifyRows> d0_want_lmh{};
 
         for (int i = 0; i < slots; ++i) {
             auto& j = *active[indices[i]];
@@ -3344,43 +3379,13 @@ private:
                 const int remaining = j.req.max_tokens - j.completion_tokens;
                 const int k_want = (j.thinking_budget.must_force_close() || j.req.sampling.reports_logprobs())
                                    ? 0 : std::min({cap, mtp_k_, max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
-                engine_.select_slot(j.slot_id);
-                engine_.copy_slot_mtp_h(j.slot_id, (int)j.mtp_last_toks.size());
+                d0_n_rows[(size_t)i] = (int)j.mtp_last_toks.size();
                 if (k_want > 0) {
                     draft.k = k_want;
                     draft.sample_draft = do_sample && !j.req.sampling.has_penalties() && !j.req.structured;
-                    int d0_g = 0;
-                    engine_.mtp_forward(j.mtp_last_toks.data(), j.mtp_last_pos.data(),
-                                        (int)j.mtp_last_toks.size(), true, &d0_g, true, draft.sample_draft);
-                    if (!draft.sample_draft) {
-                        tokens[rows + 1] = d0_g;
-                    } else if (j.full_vocab) {
-                        if ((int)draft_full_logits.size() < vocab) draft_full_logits.resize((size_t)vocab);
-                        engine_.read_all_logits(draft_full_logits.data(), 1);
-                        tokens[rows + 1] = j.sampler.sample_one(draft_full_logits.data(), vocab, j.req.sampling);
-                    } else {
-                        engine_.read_topk_logits(1, 64, topk_vals.data(), topk_ids.data());
-                        tokens[rows + 1] = j.sampler.sample_topk_with_probs(topk_vals.data(), topk_ids.data(), 64,
-                                                                            j.req.sampling, draft.q_ids[0], draft.q_probs[0]);
-                    }
-                    for (int d = 1; d < k_want; ++d) {
-                        int dp = j.cur_pos + d - 1, dt = tokens[rows + d], dg = 0;
-                        engine_.mtp_forward(&dt, &dp, 1, false, &dg, true, draft.sample_draft);
-                        if (!draft.sample_draft) {
-                            tokens[rows + 1 + d] = dg;
-                        } else if (j.full_vocab) {
-                            engine_.read_all_logits(draft_full_logits.data(), 1);
-                            tokens[rows + 1 + d] = j.sampler.sample_one(draft_full_logits.data(), vocab, j.req.sampling);
-                        } else {
-                            engine_.read_topk_logits(1, 64, topk_vals.data(), topk_ids.data());
-                            tokens[rows + 1 + d] = j.sampler.sample_topk_with_probs(topk_vals.data(), topk_ids.data(), 64,
-                                                                                    j.req.sampling, draft.q_ids[d], draft.q_probs[d]);
-                        }
-                    }
-                } else {
-                    // Keep MTP KV state synchronized even on a k=0 step.
-                    engine_.mtp_forward(j.mtp_last_toks.data(), j.mtp_last_pos.data(),
-                                        (int)j.mtp_last_toks.size(), true, nullptr, false, false);
+                    d0_want_lmh[(size_t)i] = 1u;
+                    max_k = std::max(max_k, k_want);
+                    if (draft.sample_draft && j.full_vocab) any_full_vocab_sample = true;
                 }
             }
             for (int d = 0; d <= draft.k; ++d) {
@@ -3390,6 +3395,128 @@ private:
             rows += 1 + draft.k;
             need_topk |= (do_sample || j.req.structured != nullptr) && !j.full_vocab;
             need_full_vocab |= j.full_vocab;
+        }
+
+        const bool full_vocab_stride_mismatch = any_full_vocab_sample && (engine_.mtp_draft_vocab() != vocab);
+        const bool use_batch_mtp = xe2::q4_mtp_batch_eligible(
+            primed_slots, engine_.kv_asym(), full_vocab_stride_mismatch, engine_.mtp_batch_draft_enabled());
+
+        if (use_batch_mtp) {
+            const int mtp_row_cap = std::min(engine_.max_decode_batch_, xe2::kQ4ExactVerifyRows);
+            auto run_mtp_chunk = [&](const xe2::Q4MtpBatchChunk& ch, int depth, bool from_target_h) {
+                std::array<xe2::Qwen4Engine::MtpSlotRequest, xe2::kQ4ExactVerifyRows> reqs{};
+                std::array<int, xe2::kQ4ExactVerifyRows> step_tok{};
+                std::array<int, xe2::kQ4ExactVerifyRows> step_pos{};
+                std::array<int, xe2::kQ4ExactVerifyRows> out_toks{};
+                bool chunk_need_topk = false, chunk_need_full = false;
+                for (int s = 0; s < ch.n_slots; ++s) {
+                    const int idx = ch.src_idx[(size_t)s];
+                    auto& j = *active[indices[(size_t)idx]];
+                    const auto& draft = drafts[(size_t)idx];
+                    auto& rq = reqs[(size_t)s];
+                    rq.slot_id = j.slot_id;
+                    rq.state_lane = ch.state_lane[(size_t)s];
+                    rq.compute_lm_head = (ch.want_lmh[(size_t)s] != 0);
+                    if (from_target_h) {
+                        rq.tok_ids = j.mtp_last_toks.data();
+                        rq.positions = j.mtp_last_pos.data();
+                        rq.n_rows = (int)j.mtp_last_toks.size();
+                    } else {
+                        step_tok[(size_t)s] = tokens[draft.row + depth];
+                        step_pos[(size_t)s] = j.cur_pos + depth - 1;
+                        rq.tok_ids = &step_tok[(size_t)s];
+                        rq.positions = &step_pos[(size_t)s];
+                        rq.n_rows = 1;
+                    }
+                    if (rq.compute_lm_head && draft.sample_draft) {
+                        if (j.full_vocab) chunk_need_full = true;
+                        else chunk_need_topk = true;
+                    }
+                }
+                engine_.mtp_forward_slots(reqs.data(), ch.n_slots, from_target_h,
+                                          ch.lmh_slots > 0 ? out_toks.data() : nullptr, chunk_need_topk);
+                if (ch.lmh_slots <= 0) return;
+                if (chunk_need_topk) engine_.read_topk_logits(ch.lmh_slots, 64, topk_vals.data(), topk_ids.data());
+                if (chunk_need_full) {
+                    const size_t need_floats = (size_t)ch.lmh_slots * (size_t)vocab;
+                    if (draft_full_logits.size() < need_floats) draft_full_logits.resize(need_floats);
+                    engine_.read_all_logits(draft_full_logits.data(), ch.lmh_slots);
+                }
+                for (int s = 0; s < ch.n_slots; ++s) {
+                    if (!ch.want_lmh[(size_t)s]) continue;
+                    const int lmh_r = ch.lmh_row[(size_t)s];
+                    const int idx = ch.src_idx[(size_t)s];
+                    auto& j = *active[indices[(size_t)idx]];
+                    auto& draft = drafts[(size_t)idx];
+                    if (!draft.sample_draft) {
+                        tokens[draft.row + 1 + depth] = out_toks[(size_t)lmh_r];
+                    } else if (j.full_vocab) {
+                        tokens[draft.row + 1 + depth] = j.sampler.sample_one(
+                            draft_full_logits.data() + (size_t)lmh_r * (size_t)vocab, vocab, j.req.sampling);
+                    } else {
+                        tokens[draft.row + 1 + depth] = j.sampler.sample_topk_with_probs(
+                            topk_vals.data() + (size_t)lmh_r * 64, topk_ids.data() + (size_t)lmh_r * 64, 64,
+                            j.req.sampling, draft.q_ids[(size_t)depth], draft.q_probs[(size_t)depth]);
+                    }
+                }
+            };
+
+            const auto d0_chunks = xe2::q4_mtp_plan_depth_chunks(d0_n_rows.data(), d0_want_lmh.data(), slots, mtp_row_cap);
+            for (const auto& ch : d0_chunks) run_mtp_chunk(ch, 0, /*from_target_h=*/true);
+            for (int d = 1; d < max_k; ++d) {
+                std::array<int, xe2::kQ4ExactVerifyRows> dn_rows{};
+                std::array<uint8_t, xe2::kQ4ExactVerifyRows> dn_want{};
+                for (int i = 0; i < slots; ++i) {
+                    if (drafts[(size_t)i].k > d) {
+                        dn_rows[(size_t)i] = 1;
+                        dn_want[(size_t)i] = 1u;
+                    }
+                }
+                const auto dn_chunks = xe2::q4_mtp_plan_depth_chunks(dn_rows.data(), dn_want.data(), slots, mtp_row_cap);
+                for (const auto& ch : dn_chunks) run_mtp_chunk(ch, d, /*from_target_h=*/false);
+            }
+        } else {
+            for (int i = 0; i < slots; ++i) {
+                auto& j = *active[indices[i]];
+                auto& draft = drafts[(size_t)i];
+                if (!j.mtp_ready || !j.mtp_primed) continue;
+                engine_.select_slot(j.slot_id);
+                engine_.copy_slot_mtp_h(j.slot_id, (int)j.mtp_last_toks.size());
+                if (draft.k > 0) {
+                    int d0_g = 0;
+                    engine_.mtp_forward(j.mtp_last_toks.data(), j.mtp_last_pos.data(),
+                                        (int)j.mtp_last_toks.size(), true, &d0_g, true, draft.sample_draft);
+                    if (!draft.sample_draft) {
+                        tokens[draft.row + 1] = d0_g;
+                    } else if (j.full_vocab) {
+                        if ((int)draft_full_logits.size() < vocab) draft_full_logits.resize((size_t)vocab);
+                        engine_.read_all_logits(draft_full_logits.data(), 1);
+                        tokens[draft.row + 1] = j.sampler.sample_one(draft_full_logits.data(), vocab, j.req.sampling);
+                    } else {
+                        engine_.read_topk_logits(1, 64, topk_vals.data(), topk_ids.data());
+                        tokens[draft.row + 1] = j.sampler.sample_topk_with_probs(topk_vals.data(), topk_ids.data(), 64,
+                                                                                 j.req.sampling, draft.q_ids[0], draft.q_probs[0]);
+                    }
+                    for (int d = 1; d < draft.k; ++d) {
+                        int dp = j.cur_pos + d - 1, dt = tokens[draft.row + d], dg = 0;
+                        engine_.mtp_forward(&dt, &dp, 1, false, &dg, true, draft.sample_draft);
+                        if (!draft.sample_draft) {
+                            tokens[draft.row + 1 + d] = dg;
+                        } else if (j.full_vocab) {
+                            engine_.read_all_logits(draft_full_logits.data(), 1);
+                            tokens[draft.row + 1 + d] = j.sampler.sample_one(draft_full_logits.data(), vocab, j.req.sampling);
+                        } else {
+                            engine_.read_topk_logits(1, 64, topk_vals.data(), topk_ids.data());
+                            tokens[draft.row + 1 + d] = j.sampler.sample_topk_with_probs(topk_vals.data(), topk_ids.data(), 64,
+                                                                                         j.req.sampling, draft.q_ids[d], draft.q_probs[d]);
+                        }
+                    }
+                } else {
+                    // Keep MTP KV state synchronized even on a k=0 step.
+                    engine_.mtp_forward(j.mtp_last_toks.data(), j.mtp_last_pos.data(),
+                                        (int)j.mtp_last_toks.size(), true, nullptr, false, false);
+                }
+            }
         }
 
         if (slots == 1) {

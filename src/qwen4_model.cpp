@@ -1474,6 +1474,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_red_sh_inv_w_ = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_reduce_add_shared_inv_w_bf16");
     k_mtp_pre_norms_= l0_.get_kernel(mod_q4_, "qwen4_mtp_pre_fc_norms_bf16");
     k_mtp_add_emb_  = l0_.get_kernel(mod_q4_, "qwen4_mtp_add_fc_embed_bf16");
+    mtp_batch_draft_ = q4_mtp_batch_draft_enabled();
     k_bf16_to_f32_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_to_f32");
     // try_get_kernel: a stale prebuilt kernel pack without the LoRA kernels must keep serving non-LoRA
     // models unchanged; --lora itself fails closed in load_config_and_weights when either is missing.
@@ -2633,7 +2634,10 @@ void Qwen4Engine::alloc_scratch_and_kv() {
 
     // LM head & top-K
     d_logits_        = l0_.alloc_device((size_t)max_decode_batch_ * cfg_.vocab_size * sizeof(float), 64);
-    d_draft_logits_bf16_ = l0_.alloc_device((size_t)cfg_.vocab_size * sizeof(uint16_t), 64);
+    const size_t draft_logits_elems = has_shadow_lm_head_
+        ? (size_t)std::min(max_decode_batch_, kQ4ExactVerifyRows) * (size_t)lm_head_draft_.N
+        : (size_t)cfg_.vocab_size;
+    d_draft_logits_bf16_ = l0_.alloc_device(draft_logits_elems * sizeof(uint16_t), 64);
     size_t max_lm_wg = (size_t)std::max(argmax_stage1_groups(cfg_.vocab_size), (cfg_.vocab_size + 7) / 8);
     d_wg_max_val_    = l0_.alloc_device((size_t)max_decode_batch_ * max_lm_wg * sizeof(float), 64);
     d_wg_max_idx_    = l0_.alloc_device((size_t)max_decode_batch_ * max_lm_wg * sizeof(int), 64);
@@ -8034,17 +8038,19 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         throw std::runtime_error("Fail-closed: enqueue_lm_head M=" + std::to_string(M) +
                                  " outside 1.." + std::to_string(max_decode_batch_));
     }
-    int eff_V = (use_shadow_draft && has_shadow_lm_head_ && M == 1) ? lm_head_draft_.N : vocab_local_;
+    const bool shadow_draft_ok = use_shadow_draft && has_shadow_lm_head_ && M >= 1 && M <= kQ4ExactVerifyRows;
+    int eff_V = shadow_draft_ok ? lm_head_draft_.N : vocab_local_;
     if (tp_size_ > 1 && !use_shadow_draft) compute_topk = true;
-    if (use_shadow_draft && has_shadow_lm_head_ && M == 1) {
+    if (shadow_draft_ok) {
         eff_V = lm_head_draft_.N; // Slim 65,536 (or full 248,320) lossless XeBit4 shadow draft head!
-        launch_linear(lm_head_draft_, h_final, d_draft_logits_bf16_, 1);
-        l0_.launch(k_bf16_to_f32_, (uint32_t)((eff_V + 255) / 256), 1, 1, 256, 1, 1,
-                   d_draft_logits_bf16_, d_logits_, eff_V);
+        launch_linear(lm_head_draft_, h_final, d_draft_logits_bf16_, M, nullptr, M > 8);
+        const int tot = M * eff_V;
+        l0_.launch(k_bf16_to_f32_, (uint32_t)((tot + 255) / 256), 1, 1, 256, 1, 1,
+                   d_draft_logits_bf16_, d_logits_, tot);
         const int argmax_wg = argmax_stage1_groups(eff_V);
-        l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, 1u, 1, 256, 1, 1,
+        l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, (uint32_t)M, 1, 256, 1, 1,
                    d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);
-        l0_.launch(k_argmax_s2_, 1u, 1, 1, 256, 1, 1,
+        l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
     } else if (use_int8_lmh_) {
         uint32_t nwg = (uint32_t)((eff_V + 127) / 128);
@@ -8101,7 +8107,7 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
     }
-    if (lm_lora_rank_ > 0 && !(use_shadow_draft && has_shadow_lm_head_ && M == 1)) {
+    if (lm_lora_rank_ > 0 && !shadow_draft_ok) {
         launch_lora_lm_head_delta(h_final, M, eff_V);
     }
     if (compute_topk) {
@@ -9814,6 +9820,410 @@ void Qwen4Engine::mtp_forward(const int* tok_ids, const int* positions, int M, b
     if (compute_lm_head && out_next_tok) *out_next_tok = h_out_tok_[0];
 }
 
+void Qwen4Engine::enqueue_mtp_slots_body(const MtpSlotRequest* reqs, int num_slots, const int* flat_positions,
+                                         int M_tot, bool from_target_h, bool compute_topk) {
+    if (kv_asym()) {
+        throw std::runtime_error("Fail-closed: KV layout " + q4_kv_layout_name(kv_layout_) +
+                                 " has no multi-slot MTP kernels");
+    }
+    step_decode_rows_ = q4_step_decode_rows(/*decode_step=*/true, max_decode_batch_);
+    const int H = cfg_.hidden_size;
+    const size_t hc_dim = (size_t)cfg_.hc_dim();
+    const bool exact_m1 = (M_tot > 8);
+
+    std::array<int, kQ4ExactVerifyRows> row_base{};
+    std::array<int, kQ4ExactVerifyRows> last_row{};
+    int S_lmh = 0;
+    bool contiguous_lanes = true;
+    bool direct_lmh = true;
+    int r_cur = 0;
+    for (int i = 0; i < num_slots; ++i) {
+        row_base[(size_t)i] = r_cur;
+        last_row[(size_t)i] = r_cur + reqs[i].n_rows - 1;
+        if (reqs[i].state_lane != i) contiguous_lanes = false;
+        if (reqs[i].compute_lm_head) ++S_lmh;
+        if (reqs[i].n_rows != 1 || !reqs[i].compute_lm_head) direct_lmh = false;
+        r_cur += reqs[i].n_rows;
+    }
+
+    // Order behind any deferred commit_verify on the replay queue.
+    l0_.barrier();
+    l0_.h2d(d_positions_, h_pos_stage_, (size_t)M_tot * sizeof(int));
+    if (mrope_step_active_) l0_.h2d(d_mrope_pos_, h_mrope_stage_, (size_t)M_tot * 3u * sizeof(int));
+    l0_.h2d(d_emb_in_, h_emb_stage_, (size_t)M_tot * (size_t)H * 2);
+
+    void* h_src = nullptr;
+    if (from_target_h) {
+        for (int i = 0; i < num_slots; ++i) {
+            const auto& sl = slots_[reqs[i].slot_id];
+            l0_.d2d(static_cast<uint16_t*>(d_h_pre_mixer_) + (size_t)row_base[(size_t)i] * hc_dim,
+                    sl.mtp_h_save, (size_t)reqs[i].n_rows * hc_dim * 2);
+        }
+        h_src = d_h_pre_mixer_;
+    } else if (contiguous_lanes && r_cur == num_slots) {
+        h_src = d_mtp_h_;
+    } else {
+        for (int i = 0; i < num_slots; ++i) {
+            l0_.d2d(static_cast<uint16_t*>(d_h_pre_mixer_) + (size_t)row_base[(size_t)i] * hc_dim,
+                    static_cast<uint16_t*>(d_mtp_h_) + (size_t)reqs[i].state_lane * hc_dim,
+                    hc_dim * 2);
+        }
+        h_src = d_h_pre_mixer_;
+    }
+
+    const int grp = cfg_.mtp_grouped_2048 ? 1 : 0;
+    l0_.launch(k_mtp_pre_norms_, (uint32_t)M_tot, 1, 1, 256, 1, 1,
+               d_emb_in_, h_src, mtp_pre_emb_norm_, mtp_pre_hid_norm_,
+               d_mtp_en_, d_mtp_hn_, H, grp, cfg_.rms_norm_eps);
+    launch_linear(mtp_fc_emb_, d_mtp_en_, d_mtp_fe_, M_tot, nullptr, exact_m1);
+    launch_linear(mtp_fc_hid_, d_mtp_hn_, d_hc_state_, 4 * M_tot, nullptr, /*exact_m1=*/true);
+    l0_.launch(k_mtp_add_emb_, (uint32_t)((H + 255) / 256), (uint32_t)M_tot, 1, 256, 1, 1,
+               d_hc_state_, d_mtp_fe_, H);
+
+    // Batched Attention HC + QKV/Gate + Indexer QK across ALL M_tot rows.
+    void* rs_a = attn_hc_rot_signs(mtp_layer_, M_tot, exact_m1);
+    void* xr_a = launch_hc(mtp_layer_.attn_hc, d_hc_state_, nullptr, nullptr, false, d_mixed_, d_hc_inj_,
+                           M_tot, false, rs_a ? d_dense_x_rot_ : nullptr, rs_a, exact_m1);
+
+    const int Hq = mtp_layer_.attn_o_proj.K / cfg_.head_dim;
+    const int Hkv = (mtp_layer_.qkv_gate_proj.N - Hq * 2 * cfg_.head_dim) / (2 * cfg_.head_dim);
+    const int D = cfg_.head_dim;
+    const int gqa = Hq / Hkv;
+    const float scale = 1.0f / std::sqrt((float)D);
+    const int qkvg_stride = mtp_layer_.qkv_gate_proj.N;
+
+    launch_linear(mtp_layer_.qkv_gate_proj, d_mixed_, d_qkv_gate_, M_tot, xr_a, exact_m1);
+    launch_bf16_linear(d_mixed_, mtp_layer_.idx_qk_w, d_idx_qk_, M_tot, cfg_.idx_qk_dim(), H, exact_m1);
+
+    // Per-slot QSA RoPE + KV store + Indexer + Attention on each slot's own MTP KV cache.
+    for (int i = 0; i < num_slots; ++i) {
+        const int m = row_base[(size_t)i];
+        const int n = reqs[i].n_rows;
+        const auto& sl = slots_[reqs[i].slot_id];
+        const int b_m = depth_bucket(flat_positions[m + n - 1]);
+        const int num_splits = bucket_splits(b_m);
+        const bool use_sparse = (b_m >= 2);
+        void* qkvg_m = static_cast<uint16_t*>(d_qkv_gate_) + (size_t)m * (size_t)qkvg_stride;
+        void* q_m    = static_cast<uint16_t*>(d_q_)        + (size_t)m * (size_t)(Hq * D);
+        void* g_m    = static_cast<uint16_t*>(d_gate_)     + (size_t)m * (size_t)(Hq * D);
+        void* ao_m   = static_cast<uint16_t*>(d_attn_out_) + (size_t)m * (size_t)(Hq * D);
+        void* iqk_m  = static_cast<uint16_t*>(d_idx_qk_)   + (size_t)m * (size_t)cfg_.idx_qk_dim();
+        void* iq_m   = static_cast<uint16_t*>(d_idx_q_)    + (size_t)m * (size_t)cfg_.idx_q_dim();
+        void* pos_m  = static_cast<int*>(d_positions_)     + m;
+
+        const uint32_t pool_groups = (uint32_t)((n + 3) / 4);
+        if (mrope_step_active_) {
+            void* mr_m = static_cast<int*>(d_mrope_pos_) + (size_t)m * 3u;
+            if (kv_is_manifold()) {
+                l0_.launch(k_qkv_gate_mrope_mf_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 16, 1, 1,
+                           qkvg_m, pos_m, mr_m, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
+                           q_m, g_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                           sl.mtp_k_sink, sl.mtp_v_sink, Hq, Hkv, cfg_.rms_norm_eps);
+            } else if (kv_sym(Q4KvQuant::Int4)) {
+                l0_.launch(k_qkv_gate_mrope_i4_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
+                           qkvg_m, pos_m, mr_m, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
+                           q_m, g_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                           Hq, Hkv, cfg_.rms_norm_eps);
+            } else if (kv_sym(Q4KvQuant::Int8)) {
+                l0_.launch(k_qkv_gate_mrope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
+                           qkvg_m, pos_m, mr_m, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
+                           q_m, g_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                           Hq, Hkv, cfg_.rms_norm_eps);
+            } else {
+                l0_.launch(k_qkv_gate_mrope_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
+                           qkvg_m, pos_m, mr_m, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
+                           q_m, g_m, sl.mtp_k_cache, sl.mtp_v_cache, Hq, Hkv, cfg_.rms_norm_eps);
+            }
+            const auto [t, h, w] = sl.mrope_tail.position(flat_positions[m] & ~3, sl.mrope_delta);
+            l0_.launch(k_idx_pool_mrope_, pool_groups, 1u, 1, 64, 1, 1,
+                       iqk_m, sl.mtp_idx_raw_k_ring, d_inv_freq_, mtp_layer_.idx_k_ln, sl.mtp_idx_k_pool,
+                       pos_m, n, cfg_.rms_norm_eps, mr_m, t, h, w);
+            l0_.launch(k_idx_qk_mrope_, (uint32_t)(cfg_.indexer_n_heads + cfg_.indexer_kv_heads), (uint32_t)n, 1, 64, 1, 1,
+                       iqk_m, pos_m, d_inv_freq_, mtp_layer_.idx_q_ln, iq_m, sl.mtp_idx_raw_k_ring,
+                       n, cfg_.rms_norm_eps, mr_m);
+        } else {
+            if (kv_is_manifold()) {
+                l0_.launch(k_qkv_gate_rope_mf_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 16, 1, 1,
+                           qkvg_m, pos_m, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
+                           q_m, g_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                           sl.mtp_k_sink, sl.mtp_v_sink, Hq, Hkv, cfg_.rms_norm_eps);
+            } else if (kv_sym(Q4KvQuant::Int4)) {
+                l0_.launch(k_qkv_gate_rope_i4_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
+                           qkvg_m, pos_m, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
+                           q_m, g_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                           Hq, Hkv, cfg_.rms_norm_eps);
+            } else if (kv_sym(Q4KvQuant::Int8)) {
+                l0_.launch(k_qkv_gate_rope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
+                           qkvg_m, pos_m, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
+                           q_m, g_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                           Hq, Hkv, cfg_.rms_norm_eps);
+            } else {
+                l0_.launch(k_qkv_gate_rope_, (uint32_t)(n >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)n, 1,
+                           n >= 16 ? 128 : 16, 1, 1,
+                           qkvg_m, pos_m, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
+                           q_m, g_m, sl.mtp_k_cache, sl.mtp_v_cache, Hq, Hkv, cfg_.rms_norm_eps);
+            }
+            if (n <= 60 && k_idx_qk_pool_ != nullptr) {
+                l0_.launch(k_idx_qk_pool_, (uint32_t)(cfg_.indexer_n_heads + cfg_.indexer_kv_heads), (uint32_t)n, 1, 64, 1, 1,
+                           iqk_m, d_inv_freq_, mtp_layer_.idx_q_ln, mtp_layer_.idx_k_ln,
+                           iq_m, sl.mtp_idx_raw_k_ring, sl.mtp_idx_k_pool, pos_m, n, cfg_.rms_norm_eps);
+            } else {
+                l0_.launch(k_idx_pool_, pool_groups, 1u, 1, 64, 1, 1,
+                           iqk_m, sl.mtp_idx_raw_k_ring, d_inv_freq_, mtp_layer_.idx_k_ln, sl.mtp_idx_k_pool,
+                           pos_m, n, cfg_.rms_norm_eps);
+                l0_.launch(k_idx_qk_prep_, (uint32_t)(cfg_.indexer_n_heads + cfg_.indexer_kv_heads), (uint32_t)n, 1, 64, 1, 1,
+                           iqk_m, pos_m, d_inv_freq_, mtp_layer_.idx_q_ln, iq_m, sl.mtp_idx_raw_k_ring,
+                           n, cfg_.rms_norm_eps);
+            }
+        }
+
+        if (!use_sparse) {
+            if (kv_is_manifold()) {
+                l0_.launch(k_attn_dec_s1_mf_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)n,
+                           (uint32_t)(gqa * 16), 1, 1,
+                           q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                           sl.mtp_k_sink, sl.mtp_v_sink, pos_m,
+                           d_mid_o_, d_mid_ml_, ao_m, Hq, Hkv, D, num_splits, 0, 0, scale);
+            } else if (kv_sym(Q4KvQuant::Int4)) {
+                l0_.launch(k_attn_dec_s1_i4_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)n,
+                           (uint32_t)(gqa * 16), 1, 1,
+                           q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, pos_m,
+                           d_mid_o_, d_mid_ml_, ao_m, Hq, Hkv, D, num_splits, 0, 0, scale);
+            } else if (kv_sym(Q4KvQuant::Int8)) {
+                l0_.launch(k_attn_dec_s1_i8_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)n,
+                           (uint32_t)(gqa * 16), 1, 1,
+                           q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, pos_m,
+                           d_mid_o_, d_mid_ml_, ao_m, Hq, Hkv, D, num_splits, 0, 0, scale);
+            } else if (attn_xmx_ && num_splits > 1 && q4_xmx_attn_gqa_supported(gqa, D)) {
+                l0_.launch(k_attn_dec_s1_xmx_, (uint32_t)num_splits, q4_xmx_attn_grid_y(Hkv, gqa), (uint32_t)n,
+                           256, 1, 1,
+                           q_m, sl.mtp_k_cache, sl.mtp_v_cache, pos_m,
+                           d_mid_o_, d_mid_ml_, ao_m, Hq, Hkv, D, num_splits, 0, 0, scale);
+            } else {
+                l0_.launch(k_attn_dec_s1_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)n,
+                           (uint32_t)(gqa * 16), 1, 1,
+                           q_m, sl.mtp_k_cache, sl.mtp_v_cache, pos_m,
+                           d_mid_o_, d_mid_ml_, ao_m, Hq, Hkv, D, num_splits, 0, 0, scale);
+            }
+            if (num_splits > 1) {
+                l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
+                           d_mid_o_, d_mid_ml_, ao_m, Hq, D, num_splits);
+            }
+        } else {
+            const int score_stride = bucket_score_stride(b_m);
+            l0_.launch(k_idx_score_, (uint32_t)((score_stride + 15) / 16), (uint32_t)n, 1, 256, 1, 1,
+                       iq_m, sl.mtp_idx_k_pool, pos_m, d_idx_scores_, score_stride);
+            launch_qsa_topk512(d_idx_scores_, pos_m, d_idx_sel_, n, score_stride);
+            const int sp_splits = std::min(num_splits, 64);
+            for (int hb = 0; hb < gqa; hb += 8) {
+                if (kv_is_manifold()) {
+                    l0_.launch(k_qsa_sparse_s1_mf_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                               q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                               sl.mtp_k_sink, sl.mtp_v_sink, d_idx_sel_, pos_m,
+                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                } else if (kv_sym(Q4KvQuant::Int4)) {
+                    l0_.launch(k_qsa_sparse_s1_i4_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                               q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
+                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                } else if (kv_sym(Q4KvQuant::Int8)) {
+                    l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                               q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
+                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                } else {
+                    l0_.launch(k_qsa_sparse_s1_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                               q_m, sl.mtp_k_cache, sl.mtp_v_cache, d_idx_sel_, pos_m,
+                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                }
+            }
+            l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
+                       d_mid_o_, d_mid_ml_, ao_m, Hq, D, sp_splits);
+        }
+    }
+
+    // Batched output gate + o_proj + MLP HC + MoE + HC combine across ALL M_tot rows!
+    launch_qsa_output(mtp_layer_, d_blk_out_, M_tot, Hq * D, true, exact_m1);
+    void* rs_m = mlp_hc_rot_signs(mtp_layer_, M_tot, exact_m1);
+    void* xr_m = launch_hc(mtp_layer_.mlp_hc, d_hc_state_, d_blk_out_, d_hc_inj_, true, d_mixed_, d_hc_inj_,
+                           M_tot, false, rs_m ? d_moe_x_rot_ : nullptr, rs_m, exact_m1);
+    launch_moe(mtp_layer_, d_mixed_, d_blk_out_, M_tot, xr_m != nullptr, exact_m1);
+    l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)M_tot, 1, 256, 1, 1,
+               d_hc_state_, d_blk_out_, d_hc_inj_, H);
+
+    // Persist each slot's final HC state into its d_mtp_h_ lane for the next chained draft depth.
+    for (int i = 0; i < num_slots; ++i) {
+        l0_.d2d(static_cast<uint16_t*>(d_mtp_h_) + (size_t)reqs[i].state_lane * hc_dim,
+                static_cast<uint16_t*>(d_hc_state_) + (size_t)last_row[(size_t)i] * hc_dim,
+                hc_dim * 2);
+    }
+
+    if (S_lmh == 0) return;
+
+    void* lmh_src = d_hc_state_;
+    if (!direct_lmh) {
+        int out_idx = 0;
+        for (int i = 0; i < num_slots; ++i) {
+            if (!reqs[i].compute_lm_head) continue;
+            l0_.d2d(static_cast<uint16_t*>(d_h_pre_mixer_) + (size_t)out_idx * hc_dim,
+                    static_cast<uint16_t*>(d_hc_state_) + (size_t)last_row[(size_t)i] * hc_dim,
+                    hc_dim * 2);
+            ++out_idx;
+        }
+        lmh_src = d_h_pre_mixer_;
+    }
+
+    launch_hc(mtp_mixer_, lmh_src, nullptr, nullptr, false, d_mixed_, nullptr, S_lmh, false, nullptr, nullptr, S_lmh > 8);
+    enqueue_lm_head(d_mixed_, S_lmh, /*use_shadow_draft=*/true, compute_topk);
+    l0_.d2h(h_out_tok_, d_out_tok_, (size_t)S_lmh * sizeof(int));
+}
+
+void Qwen4Engine::mtp_forward_slots(const MtpSlotRequest* reqs, int num_slots, bool from_target_h,
+                                    int* out_next_tokens, bool compute_topk) {
+    check_not_poisoned();
+    if (!cfg_.has_mtp || tp_rank_ != 0 || reqs == nullptr || num_slots < 1 || num_slots > kQ4ExactVerifyRows) {
+        throw std::runtime_error("Fail-closed: mtp_forward_slots invalid state or num_slots");
+    }
+    if (kv_asym()) {
+        throw std::runtime_error("Fail-closed: mtp_forward_slots unsupported for asymmetric KV layout");
+    }
+    if (slots_.empty()) init_slot_pool(1);
+
+    int M_tot = 0;
+    int S_lmh = 0;
+    bool any_mrope = false;
+    bool contiguous_lanes = true;
+    bool direct_lmh = true;
+    std::array<int, kQ4ExactVerifyRows> flat_pos{};
+    MtpMultiSlotGraphKey gkey{};
+    gkey.num_slots = static_cast<uint8_t>(num_slots);
+
+    active_stage_bank_ = 0;
+    if (prefetch_ready_bank_ == 0) prefetch_ready_bank_ = -1;
+    const int H = cfg_.hidden_size;
+
+    for (int i = 0; i < num_slots; ++i) {
+        const auto& r = reqs[i];
+        if (r.slot_id < 0 || r.slot_id >= (int)slots_.size()) {
+            throw std::runtime_error("Fail-closed: mtp_forward_slots slot_id out of range");
+        }
+        if (r.state_lane < 0 || r.state_lane >= max_decode_batch_) {
+            throw std::runtime_error("Fail-closed: mtp_forward_slots state_lane out of range");
+        }
+        if (r.n_rows < 1 || r.tok_ids == nullptr || r.positions == nullptr) {
+            throw std::runtime_error("Fail-closed: mtp_forward_slots invalid request rows");
+        }
+        if (!from_target_h && r.n_rows != 1) {
+            throw std::runtime_error("Fail-closed: chained mtp_forward_slots requires n_rows == 1");
+        }
+        for (int j = 0; j < i; ++j) {
+            if (reqs[j].slot_id == r.slot_id || reqs[j].state_lane == r.state_lane) {
+                throw std::runtime_error("Fail-closed: duplicate slot_id or state_lane in mtp_forward_slots");
+            }
+        }
+        const auto& sl = slots_[r.slot_id];
+        if (sl.mtp_k_cache == nullptr || (from_target_h && sl.mtp_h_save == nullptr)) {
+            throw std::runtime_error("Fail-closed: slot lacks allocated MTP cache/save buffers");
+        }
+        if (M_tot + r.n_rows > std::min(max_decode_batch_, kQ4ExactVerifyRows)) {
+            throw std::runtime_error("Fail-closed: mtp_forward_slots total rows exceed exact batch limit");
+        }
+        if (sl.mrope_delta != 0 || sl.mrope_tail.pos >= 0) any_mrope = true;
+        if (r.state_lane != i) contiguous_lanes = false;
+        if (r.compute_lm_head) ++S_lmh;
+        if (r.n_rows != 1 || !r.compute_lm_head) direct_lmh = false;
+
+        int last_mp = 0;
+        for (int k = 0; k < r.n_rows; ++k) {
+            const int tid = r.tok_ids[k];
+            if (tid < 0 || tid >= cfg_.vocab_size) {
+                throw std::runtime_error("Fail-closed: mtp_forward_slots token out of vocab range");
+            }
+            const int mp = r.positions[k] + cfg_.mtp_pos_shift;
+            if (mp < 0 || mp >= max_seq_) {
+                throw std::runtime_error("Fail-closed: mtp_forward_slots position exceeds max_seq");
+            }
+            std::memcpy(h_emb_stage_ + (size_t)(M_tot + k) * (size_t)H,
+                        h_embed_tokens_.data() + (size_t)tid * (size_t)H, (size_t)H * 2);
+            h_pos_stage_[M_tot + k] = mp;
+            flat_pos[(size_t)(M_tot + k)] = mp;
+            last_mp = mp;
+        }
+        ensure_slot_kv_capacity(r.slot_id, last_mp + 1);
+
+        gkey.slot_ids[(size_t)i]    = static_cast<uint8_t>(r.slot_id);
+        gkey.state_lanes[(size_t)i] = static_cast<uint8_t>(r.state_lane);
+        gkey.n_rows[(size_t)i]      = static_cast<uint8_t>(r.n_rows);
+        gkey.buckets[(size_t)i]     = static_cast<uint8_t>(depth_bucket(last_mp));
+        gkey.want_lmh[(size_t)i]    = r.compute_lm_head ? 1u : 0u;
+        M_tot += r.n_rows;
+    }
+
+    mrope_step_active_ = any_mrope;
+    if (any_mrope) {
+        int r_off = 0;
+        for (int i = 0; i < num_slots; ++i) {
+            const auto& sl = slots_[reqs[i].slot_id];
+            for (int k = 0; k < reqs[i].n_rows; ++k) {
+                const auto rp = sl.mrope_tail.position(flat_pos[(size_t)(r_off + k)], sl.mrope_delta);
+                std::copy(rp.begin(), rp.end(), h_mrope_stage_ + (r_off + k) * 3);
+            }
+            r_off += reqs[i].n_rows;
+        }
+    }
+
+    gkey.M = static_cast<uint8_t>(M_tot);
+    gkey.flags = static_cast<uint8_t>((from_target_h ? 1u : 0u) |
+                                      ((S_lmh > 0 && compute_topk) ? 2u : 0u) |
+                                      (contiguous_lanes ? 4u : 0u) |
+                                      (direct_lmh ? 8u : 0u));
+
+    if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_) {
+        try {
+            if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+            auto it = graph_mtp_multi_slot_.find(gkey);
+            if (it == graph_mtp_multi_slot_.end()) {
+                make_room_for_graph(graph_mtp_multi_slot_, kMultiSlotGraphCacheSize);
+                ze_command_list_handle_t cl = nullptr;
+                try {
+                    cl = l0_.begin_record();
+                    enqueue_mtp_slots_body(reqs, num_slots, flat_pos.data(), M_tot, from_target_h, compute_topk);
+                    l0_.end_record(cl);
+                    it = graph_mtp_multi_slot_.emplace(gkey, CachedGraph{cl, 0}).first;
+                } catch (...) {
+                    l0_.abort_record();
+                    if (cl != nullptr) {
+                        try { l0_.destroy_recorded(cl); } catch (...) {}
+                    }
+                    throw;
+                }
+            }
+            l0_.execute_recorded(it->second.commands);
+            it->second.last_submission = l0_.submit_seq_;
+            topk_ready_ = (S_lmh > 0 && compute_topk);
+            if (S_lmh > 0 && out_next_tokens != nullptr) {
+                std::memcpy(out_next_tokens, h_out_tok_, (size_t)S_lmh * sizeof(int));
+            }
+            return;
+        } catch (...) {
+            recover_step_on_error(true);
+            throw;
+        }
+    }
+
+    try {
+        l0_.drain_deferred();
+        enqueue_mtp_slots_body(reqs, num_slots, flat_pos.data(), M_tot, from_target_h, compute_topk);
+        l0_.sync();
+    } catch (...) {
+        recover_step_on_error(false);
+        throw;
+    }
+    imm_dirty_ = false;
+    topk_ready_ = (S_lmh > 0 && compute_topk);
+    if (S_lmh > 0 && out_next_tokens != nullptr) {
+        std::memcpy(out_next_tokens, h_out_tok_, (size_t)S_lmh * sizeof(int));
+    }
+}
+
 void Qwen4Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx) {
     if (rows < 1 || rows > max_decode_batch_)
         throw std::runtime_error("read_topk_logits: rows out of range");
@@ -10947,6 +11357,13 @@ void Qwen4TPGroup::mtp_forward(const int* tok_ids, const int* positions, int M,
     // Runs locally on Rank 0 with ZERO cross-GPU exchanges!
     last_was_mtp_ = true;
     ranks_[0]->mtp_forward(tok_ids, positions, M, from_target_h, out_next_token, compute_lm_head, compute_topk);
+}
+
+void Qwen4TPGroup::mtp_forward_slots(const Qwen4Engine::MtpSlotRequest* reqs, int num_slots,
+                                     bool from_target_h, int* out_next_tokens, bool compute_topk) {
+    // Runs locally on Rank 0 with ZERO cross-GPU exchanges!
+    last_was_mtp_ = true;
+    ranks_[0]->mtp_forward_slots(reqs, num_slots, from_target_h, out_next_tokens, compute_topk);
 }
 
 void Qwen4TPGroup::read_topk_logits(int M, int K, float* out_vals, int* out_idxs) {

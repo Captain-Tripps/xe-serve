@@ -58,6 +58,7 @@ SUITES = [
     # Header-only or self-contained: g++ tests/<name>.cpp
     cpp("test_addons"),
     cpp("test_bandwidth_drafting_cpu"),
+    cpp("test_batched_spec_draft_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_dense_verify_exact_cpu", flags=["-ffp-contract=off"]),
     cpp("test_dflash_ext_cpu"),
     cpp("test_dspine_b16_cpu"),
