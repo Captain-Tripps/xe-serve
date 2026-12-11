@@ -149,6 +149,7 @@ struct Q4Linear {
     void* q_pack = nullptr;   // [K/8, N] or [3*(K/32), N] int32
     void* u_pack = nullptr;   // [K/64, N] uint16
     void* d_row  = nullptr;   // [N] fp32
+    void* s_g32  = nullptr;   // [N/16, K/32, 16] BF16 group-32 scales for runtime int8_g32 VNNI HC weights
     void* bias_corr = nullptr;// [N] fp32 or nullptr
     void* signs = nullptr;    // optional Hadamard signs offset (for TP row-slices!)
     int K = 0;
@@ -158,6 +159,9 @@ struct Q4Linear {
 // Row-wise symmetric INT8 of BF16 rows [N, K] (host), packed VNNI [N/16, K/32, 8, 16] for the
 // i8 DPAS kernels: bits = 8, q_pack = VNNI weights, d_row = per-row FP32 scale. N % 16 == 0, K % 32 == 0.
 Q4Linear upload_bf16_rows_as_int8_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K);
+// Group-32 symmetric INT8 of BF16 rows [N, K] (host), packed VNNI [N/16, K/32, 8, 16] with
+// BF16 scales s_g32 [N/16, K/32, 16]: bits = 8, group_size = 32, had_block = 0. N % 16 == 0, K % 32 == 0.
+Q4Linear upload_bf16_rows_as_int8_g32_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K);
 
 struct Q4MoE {
     int bits = 4;             // 4 = XeBit4, 3 = XeBit3, 8 = INT8 (group_size 128 / had_block 0 = int8_g128 only)
@@ -174,11 +178,14 @@ struct Q4MoE {
 };
 
 // Checkpoint W8A16 INT8 tensor (int8_g128 or int8_had128): served by the qwen4_i8_tiers kernels.
-inline bool q4_is_i8_tier(const Q4Linear& l) { return l.bits == 8 && (l.group_size != 0 || l.had_block != 0); }
+inline bool q4_is_i8_tier(const Q4Linear& l) { return l.bits == 8 && l.s_g32 == nullptr && (l.group_size != 0 || l.had_block != 0); }
 inline bool q4_is_i8_tier(const Q4MoE& m)   { return m.bits == 8 && (m.group_size != 0 || m.had_block != 0); }
 // Runtime row-INT8 VNNI weights: the only bits == 8 layout the fused VNNI HC kernels and
 // qwen4_i8_gemm_xmx_fast read. A checkpoint INT8 tensor must never reach those kernels.
 inline bool q4_is_vnni_row_i8(const Q4Linear& l) { return l.bits == 8 && l.group_size == 0 && l.had_block == 0; }
+// Runtime group-32 INT8 VNNI HC weights: served exclusively by the w8g32 HC kernels.
+inline bool q4_is_vnni_g32_i8(const Q4Linear& l) { return l.bits == 8 && l.group_size == 32 && l.had_block == 0 && l.s_g32 != nullptr; }
+inline bool q4_is_vnni_hc_i8(const Q4Linear& l)  { return q4_is_vnni_row_i8(l) || q4_is_vnni_g32_i8(l); }
 
 struct Q4HyperConn {
     void* hc_norm = nullptr;  // [4*H] BF16 (1+w)
@@ -488,8 +495,23 @@ public:
     ze_kernel_handle_t k_hc_norm_q8_pre_       = nullptr; // qwen4_hc_norm_actq8_pre (opt-in XE_HC_W8A8 prefill HC)
     ze_kernel_handle_t k_hc_down_w8a8_pre_     = nullptr; // qwen4_hc_down_w8a8_pre (opt-in XE_HC_W8A8 prefill HC)
     ze_kernel_handle_t k_hc_up_w8a8_pre_       = nullptr; // qwen4_hc_up_w8a8_pre (opt-in XE_HC_W8A8 prefill HC)
+    ze_kernel_handle_t k_hc_down_w8g32_dec_sk4_      = nullptr; // qwen4_hc_down_w8g32_dec_sk4 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8g32_dec_sk4_m16_  = nullptr; // qwen4_hc_down_w8g32_dec_sk4_m16 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk4_m1_  = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk4_m1 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk4_m8_  = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk4_m8 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_up_w8g32_dec_fast_sk4_m16_ = nullptr; // qwen4_hc_up_w8g32_dec_fast_sk4_m16 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_s16_      = nullptr; // qwen4_hc_down_w8g32_pre_s16 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_n64_      = nullptr; // qwen4_hc_down_w8g32_pre_n64 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_up_w8g32_pre_v3_         = nullptr; // qwen4_hc_up_w8g32_pre_v3 (128-GRF, 0-spill)
+    bool has_hc_g32_kernels() const {
+        return k_hc_down_w8g32_dec_sk4_ != nullptr && k_hc_down_w8g32_dec_sk4_m16_ != nullptr &&
+               k_hc_up_w8g32_dec_fast_sk4_m1_ != nullptr && k_hc_up_w8g32_dec_fast_sk4_m8_ != nullptr &&
+               k_hc_up_w8g32_dec_fast_sk4_m16_ != nullptr && k_hc_down_w8g32_pre_s16_ != nullptr &&
+               k_hc_down_w8g32_pre_n64_ != nullptr && k_hc_up_w8g32_pre_v3_ != nullptr;
+    }
     bool use_hc_w8a8_pre_ = false;   // XE_HC_W8A8=1: INT8-activation prefill HC (lossy, off by default)
     bool use_w8a16_hc_ = true;
+    bool use_hc_g32_   = false;      // runtime int8_g32 HC (default on when w8g32 kernels are loaded; XE_HC_G32=0 disables)
     bool no_hc_sk4_m8_ = false;  // XE_NO_HC_SK4_M8=1: M = 2..8 HC uses sk4_reduce + hc_up_w8a16_dec_fast
     bool no_m16_single_pass_ = false; // XE_NO_M16_SINGLE_PASS=1: M = 9..16 verify falls back to 2x8-row slice loop
     int  i8_dec_ks_    = 8;      // qwen4_i8_row_decode_pf K-splits for N < 4096 (XE_I8_DEC_KS); 0 = legacy kernels (XE_NO_I8_DEC_PF=1)
@@ -1538,8 +1560,13 @@ private:
         static const bool force_hc_sk8 = (std::getenv("XE_HC_SK8") != nullptr &&
                                           std::atoi(std::getenv("XE_HC_SK8")) != 0);
         if (force_hc_sk8) return false;
-        if (k_hc_down_w8a16_dec_sk4_m16_ == nullptr || k_hc_up_w8a16_dec_fast_sk4_m16_ == nullptr) return false;
-        if (!q4_is_vnni_row_i8(hc.down_proj) || !q4_is_vnni_row_i8(hc.up_proj)) return false;
+        const bool g32 = q4_is_vnni_g32_i8(hc.down_proj) && q4_is_vnni_g32_i8(hc.up_proj);
+        if (g32) {
+            if (k_hc_down_w8g32_dec_sk4_m16_ == nullptr || k_hc_up_w8g32_dec_fast_sk4_m16_ == nullptr) return false;
+        } else {
+            if (k_hc_down_w8a16_dec_sk4_m16_ == nullptr || k_hc_up_w8a16_dec_fast_sk4_m16_ == nullptr) return false;
+            if (!q4_is_vnni_row_i8(hc.down_proj) || !q4_is_vnni_row_i8(hc.up_proj)) return false;
+        }
         const bool hc_fused = ((cfg_.hidden_size & 127) == 0 && cfg_.hidden_size <= 4096 &&
                                (cfg_.hc_lowrank == 256 || cfg_.hc_lowrank == 320));
         return hc_fused && ((hc.down_proj.K >> 5) & 3) == 0 && (cfg_.hidden_size & 31) == 0;
@@ -1578,11 +1605,13 @@ private:
     bool hc_can_fuse_rot(const Q4HyperConn& hc, int M, bool allow_m16 = false) const {
         if (!hc_rot_fuse_ || M < 1) return false;
         if (M > 8) return allow_m16 && M <= kMaxSingleVerifyM && hc_m16_single_pass_ok(hc);
-        if (!q4_is_vnni_row_i8(hc.down_proj) || !q4_is_vnni_row_i8(hc.up_proj)) return false;
-        const bool w8a16 = use_w8a16_hc_ && k_hc_down_w8a16_dec_sk_ != nullptr && k_hc_up_w8a16_dec_f_ != nullptr;
+        if (!q4_is_vnni_hc_i8(hc.down_proj) || !q4_is_vnni_hc_i8(hc.up_proj)) return false;
+        const bool g32 = q4_is_vnni_g32_i8(hc.down_proj) && q4_is_vnni_g32_i8(hc.up_proj);
+        const bool w8a16 = g32 ? (use_w8a16_hc_ && has_hc_g32_kernels())
+                               : (use_w8a16_hc_ && k_hc_down_w8a16_dec_sk_ != nullptr && k_hc_up_w8a16_dec_f_ != nullptr);
         const bool hc_fused = ((cfg_.hidden_size & 127) == 0 && cfg_.hidden_size <= 4096 &&
                                (cfg_.hc_lowrank == 256 || cfg_.hc_lowrank == 320));
-        return w8a16 ? hc_fused : (hc_fast_ && cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256);
+        return w8a16 ? hc_fused : (!g32 && hc_fast_ && cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256);
     }
     // Signs of the rotation the attention HC should fuse (the block's first FWHT128-rotated linear), or nullptr.
     void* attn_hc_rot_signs(const Q4LayerWeights& lw, int M, bool allow_m16 = false) const {

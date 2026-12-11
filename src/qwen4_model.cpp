@@ -390,12 +390,73 @@ static void quantize_bf16_to_int8_rows(const uint16_t* src, int N, int K,
     for (auto& th : threads) th.join();
 }
 
+static void quantize_bf16_to_int8_g32(const uint16_t* src, int N, int K,
+                                      std::vector<int8_t>& out_q, std::vector<uint16_t>& out_s_g32) {
+    if ((N & 15) != 0 || (K & 31) != 0) {
+        throw std::runtime_error("Fail-closed BF16->INT8-g32 requires N % 16 == 0 and K % 32 == 0");
+    }
+    const int k32 = K / 32;
+    out_q.resize((size_t)N * K);
+    out_s_g32.resize((size_t)(N / 16) * k32 * 16);
+    int nthr = std::min(8, std::max(1, N / 64));
+    std::vector<std::thread> threads;
+    threads.reserve(nthr);
+    for (int t = 0; t < nthr; ++t) {
+        int r0 = (int)((int64_t)t * N / nthr);
+        int r1 = (int)((int64_t)(t + 1) * N / nthr);
+        threads.emplace_back([&, r0, r1]() {
+            for (int r = r0; r < r1; ++r) {
+                const uint16_t* row = src + (size_t)r * K;
+                int8_t* dst = out_q.data() + (size_t)r * K;
+                const int nb = r >> 4;
+                const int lane = r & 15;
+                for (int kb = 0; kb < k32; ++kb) {
+                    const uint16_t* grp = row + (size_t)kb * 32;
+                    float amax = 0.0f;
+                    for (int i = 0; i < 32; ++i) {
+                        uint32_t u = (uint32_t)grp[i] << 16;
+                        float v; std::memcpy(&v, &u, 4);
+                        float a = std::fabs(v);
+                        if (a > amax) amax = a;
+                    }
+                    float sc_f = std::max(amax, 1e-12f) / 127.0f;
+                    uint16_t sc_bf16 = f32_to_bf16_rn(sc_f);
+                    float sc_exact = bf16_to_f32_host(sc_bf16);
+                    if (sc_exact < 1e-12f) {
+                        sc_exact = 1e-12f;
+                        sc_bf16 = f32_to_bf16_rn(sc_exact);
+                    }
+                    out_s_g32[((size_t)nb * k32 + kb) * 16 + lane] = sc_bf16;
+                    float inv = 1.0f / sc_exact;
+                    for (int i = 0; i < 32; ++i) {
+                        uint32_t u = (uint32_t)grp[i] << 16;
+                        float v; std::memcpy(&v, &u, 4);
+                        int q = (int)std::lrintf(v * inv);
+                        if (q > 127) q = 127;
+                        else if (q < -127) q = -127;
+                        dst[(size_t)kb * 32 + i] = (int8_t)q;
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+}
+
 static Q4Linear load_bf16_as_int8_linear(L0Runtime& l0, const SafetensorsStore& st, const std::string& key, int K, int N) {
     const auto& tv = st.get(key);
     if (tv.dtype != "BF16" || tv.nbytes != (size_t)N * K * 2) {
         throw std::runtime_error("Fail-closed BF16->INT8 shape/dtype mismatch for " + key);
     }
     return upload_bf16_rows_as_int8_vnni(l0, reinterpret_cast<const uint16_t*>(tv.data), N, K);
+}
+
+static Q4Linear load_bf16_as_int8_g32_linear(L0Runtime& l0, const SafetensorsStore& st, const std::string& key, int K, int N) {
+    const auto& tv = st.get(key);
+    if (tv.dtype != "BF16" || tv.nbytes != (size_t)N * K * 2) {
+        throw std::runtime_error("Fail-closed BF16->INT8-g32 shape/dtype mismatch for " + key);
+    }
+    return upload_bf16_rows_as_int8_g32_vnni(l0, reinterpret_cast<const uint16_t*>(tv.data), N, K);
 }
 
 
@@ -1021,13 +1082,18 @@ static Q4Linear load_q4_linear_sliced(L0Runtime& l0, const SafetensorsStore& st,
 }
 
 Q4HyperConn load_hc(L0Runtime& l0, const SafetensorsStore& st, const std::string& pfx,
-                    int hc_dim, int hc_lr, bool has_inject, bool use_int8_hc,
+                    int hc_dim, int hc_lr, bool has_inject, bool use_int8_hc, bool use_hc_g32,
                     const i8tiers::I8TierTable& i8, SafetensorsStore::H2DStream* stream = nullptr) {
     Q4HyperConn hc;
     hc.hc_norm   = upload_bf16(l0, st, pfx + ".hc_norm.weight", (size_t)hc_dim, stream);
     if (use_int8_hc && st.has(pfx + ".input_mix_weight_down.weight") && st.has(pfx + ".input_mix_weight_up.weight")) {
-        hc.down_proj = load_bf16_as_int8_linear(l0, st, pfx + ".input_mix_weight_down.weight", hc_dim, hc_lr);
-        hc.up_proj   = load_bf16_as_int8_linear(l0, st, pfx + ".input_mix_weight_up.weight",   hc_lr,  hc_dim);
+        if (use_hc_g32) {
+            hc.down_proj = load_bf16_as_int8_g32_linear(l0, st, pfx + ".input_mix_weight_down.weight", hc_dim, hc_lr);
+            hc.up_proj   = load_bf16_as_int8_g32_linear(l0, st, pfx + ".input_mix_weight_up.weight",   hc_lr,  hc_dim);
+        } else {
+            hc.down_proj = load_bf16_as_int8_linear(l0, st, pfx + ".input_mix_weight_down.weight", hc_dim, hc_lr);
+            hc.up_proj   = load_bf16_as_int8_linear(l0, st, pfx + ".input_mix_weight_up.weight",   hc_lr,  hc_dim);
+        }
     } else {
         // BF16 / XeBit4 / XeBit3, or a checkpoint INT8 tier: the generic launch_hc path serves it.
         hc.down_proj = load_q4_linear(l0, st, {pfx + ".input_mix_weight_down"}, hc_dim, hc_lr, i8, stream);
@@ -1056,6 +1122,25 @@ Q4Linear upload_bf16_rows_as_int8_vnni(L0Runtime& l0, const uint16_t* rows, int 
     lin.d_row  = l0.alloc_device(sc.size() * sizeof(float), 64);
     l0.h2d(lin.q_pack, qv.data(), qv.size() * sizeof(uint32_t));
     l0.h2d(lin.d_row,  sc.data(), sc.size() * sizeof(float));
+    l0.sync();
+    return lin;
+}
+
+Q4Linear upload_bf16_rows_as_int8_g32_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K) {
+    std::vector<int8_t> q;
+    std::vector<uint16_t> s_g32;
+    quantize_bf16_to_int8_g32(rows, N, K, q, s_g32);
+    Q4Linear lin;
+    lin.bits = 8;
+    lin.group_size = 32;  // runtime group-32 INT8 VNNI HC (q4_is_vnni_g32_i8)
+    lin.had_block = 0;
+    lin.K = K;
+    lin.N = N;
+    auto qv = i8tiers::i8_pack_vnni(q.data(), N, K);
+    lin.q_pack = l0.alloc_device(qv.size() * sizeof(uint32_t), 64);
+    lin.s_g32  = l0.alloc_device(s_g32.size() * sizeof(uint16_t), 64);
+    l0.h2d(lin.q_pack, qv.data(), qv.size() * sizeof(uint32_t));
+    l0.h2d(lin.s_g32,  s_g32.data(), s_g32.size() * sizeof(uint16_t));
     l0.sync();
     return lin;
 }
@@ -1112,7 +1197,14 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     if ((kv_sym(Q4KvQuant::Int4) || kv_is_manifold() || kv_asym()) && cfg_.head_dim != 256) {
         throw std::runtime_error("Fail-closed: --kv-quant " + q4_kv_layout_name(kv_layout_) + " kernels require head_dim 256 (got " + std::to_string(cfg_.head_dim) + ")");
     }
-    if (i8_tiers_needed_) load_i8_tier_kernels();
+    if (i8_tiers_needed_) {
+        load_i8_tier_kernels();
+        if (tp_rank_ == 0) {
+            std::fprintf(stderr, "[Qwen4] W8A16 INT8 tier kernels loaded (qwen4_i8_tiers: decode128 + 256-GRF prefill; %s%s)\n",
+                         has_i8_had128_ ? "int8_had128 activation rotation on" : "int8_g128 only",
+                         use_hc_g32_ ? "; hc=int8_g32" : "");
+        }
+    }
     alloc_scratch_and_kv();
     init_moe_cache();
     profile_enabled_ = env_flag_on("XE_SERVE_PROFILE");
@@ -1628,6 +1720,14 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_hc_norm_q8_pre_      = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_norm_actq8_pre");
     k_hc_down_w8a8_pre_    = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_down_w8a8_pre");
     k_hc_up_w8a8_pre_      = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_up_w8a8_pre");
+    k_hc_down_w8g32_dec_sk4_      = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8g32_dec_sk4");
+    k_hc_down_w8g32_dec_sk4_m16_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8g32_dec_sk4_m16");
+    k_hc_up_w8g32_dec_fast_sk4_m1_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk4_m1");
+    k_hc_up_w8g32_dec_fast_sk4_m8_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk4_m8");
+    k_hc_up_w8g32_dec_fast_sk4_m16_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk4_m16");
+    k_hc_down_w8g32_pre_s16_      = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8g32_pre_s16");
+    k_hc_down_w8g32_pre_n64_      = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8g32_pre_n64");
+    k_hc_up_w8g32_pre_v3_         = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_pre_v3");
     k_i8_g128_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_g128_prefill");
     k_i8_row_pre_      = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_row_prefill");
     k_i8_row_w8a8_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_row_w8a8_prefill");
@@ -1635,10 +1735,6 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_i8_moe_pre_      = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_moe_prefill");
     k_i8_moe_pre_t128_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_moe_prefill_tile128");
     i8_tiers_loaded_ = true;
-    if (tp_rank_ == 0) {
-        std::fprintf(stderr, "[Qwen4] W8A16 INT8 tier kernels loaded (qwen4_i8_tiers: decode128 + 256-GRF prefill; %s)\n",
-                     has_i8_had128_ ? "int8_had128 activation rotation on" : "int8_g128 only");
-    }
 }
 
 void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const std::string& ngram_path, const SafetensorsStore* shared_st) {
@@ -1894,6 +1990,27 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     }
     // XE_HC_W8A8=1: opt-in INT8-activation prefill HC (decode keeps W8A16).
     use_hc_w8a8_pre_ = use_w8a16_hc_ && env_flag_on("XE_HC_W8A8");
+    if (use_w8a16_hc_) load_i8_tier_kernels();
+    {
+        const bool hc_g32_shape_ok = ((cfg_.hidden_size & 127) == 0 && cfg_.hidden_size <= 4096 &&
+                                      (cfg_.hc_lowrank == 256 || cfg_.hc_lowrank == 320) &&
+                                      ((cfg_.hc_dim() >> 5) & 3) == 0);
+        const char* g32_env = std::getenv("XE_HC_G32");
+        if (g32_env && *g32_env) {
+            if (std::string(g32_env) == "1") {
+                if (!use_w8a16_hc_ || use_hc_w8a8_pre_ || !hc_g32_shape_ok || !has_hc_g32_kernels()) {
+                    throw std::runtime_error("Fail-closed: XE_HC_G32=1 requires W8A16 HC, supported shape, no XE_HC_W8A8, and w8g32 kernels in qwen4_i8_tiers_decode128");
+                }
+                use_hc_g32_ = true;
+            } else if (std::string(g32_env) == "0") {
+                use_hc_g32_ = false;
+            } else {
+                throw std::runtime_error("Fail-closed: XE_HC_G32 must be 0 or 1 (got '" + std::string(g32_env) + "')");
+            }
+        } else {
+            use_hc_g32_ = use_w8a16_hc_ && !use_hc_w8a8_pre_ && hc_g32_shape_ok && has_hc_g32_kernels();
+        }
+    }
     use_int8_lmh_ = !env_flag_on("XE_BF16_LMH");
     if (const char* dv = std::getenv("XE_DRAFT_VOCAB")) {
         int v = std::atoi(dv);
@@ -1940,7 +2057,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     const int I_moe = cfg_.moe_intermediate_size;
     const int I_sh = cfg_.shared_expert_intermediate_size;
     // Final HC mixer
-    if (pp_back()) final_mixer_ = load_hc(l0_, st, "model.language_model.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, i8tab, &weight_stream);
+    if (pp_back()) final_mixer_ = load_hc(l0_, st, "model.language_model.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
 
     // Large routed tensors stream through two pinned banks; O_DIRECT reads overlap the other bank's H2D.
     std::unique_ptr<MoeLoadStage> moe_load_stage;
@@ -1955,8 +2072,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         lw.is_linear = cfg_.is_linear[l];
         std::string lp = "model.language_model.layers." + std::to_string(l);
 
-        lw.attn_hc = load_hc(l0_, st, lp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, i8tab, &weight_stream);
-        lw.mlp_hc  = load_hc(l0_, st, lp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, i8tab, &weight_stream);
+        lw.attn_hc = load_hc(l0_, st, lp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
+        lw.mlp_hc  = load_hc(l0_, st, lp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
 
         if (l == cfg_.ple_layer_idx) {
             lw.has_ple = true;
@@ -2184,12 +2301,12 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         mtp_pre_hid_norm_ = upload_bf16(l0_, mst, "mtp.pre_fc_norm_hidden.weight", hc_dim);
         mtp_fc_emb_       = load_q4_linear(l0_, mst, {"mtp.fc_embedding"}, H, H, i8tab, &weight_stream);
         mtp_fc_hid_       = load_q4_linear(l0_, mst, {"mtp.fc_hidden"}, H, H, i8tab, &weight_stream);
-        mtp_mixer_        = load_hc(l0_, mst, "mtp.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, i8tab, &weight_stream);
+        mtp_mixer_        = load_hc(l0_, mst, "mtp.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
 
         std::string mp = "mtp.layers.0";
         mtp_layer_.is_linear     = false;
-        mtp_layer_.attn_hc       = load_hc(l0_, mst, mp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, i8tab, &weight_stream);
-        mtp_layer_.mlp_hc        = load_hc(l0_, mst, mp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, i8tab, &weight_stream);
+        mtp_layer_.attn_hc       = load_hc(l0_, mst, mp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
+        mtp_layer_.mlp_hc        = load_hc(l0_, mst, mp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
         mtp_layer_.qkv_gate_proj = load_q4_linear(l0_, mst, {mp + ".self_attn.q_proj", mp + ".self_attn.k_proj", mp + ".self_attn.v_proj"}, H, qsa_qkvg_dim, i8tab, &weight_stream);
         mtp_layer_.attn_o_proj   = load_q4_linear(l0_, mst, {mp + ".self_attn.o_proj"}, qsa_q_dim, H, i8tab, &weight_stream);
         mtp_layer_.q_norm        = upload_bf16(l0_, mst, mp + ".self_attn.q_norm.weight", cfg_.head_dim);
@@ -2234,10 +2351,11 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     auto t1 = std::chrono::steady_clock::now();
     double dt = std::chrono::duration<double>(t1 - t0).count();
     const Q4LayerWeights& first = layers_[layer_begin_];
-    std::fprintf(stderr, "[Qwen4] Loaded %dL (dense=%db, %s=%d/%db, hc=%db, lmh=%db, mtp=%s, draftV=%d) in %.2fs | VRAM weights=%.2f GiB\n",
+    const char* hc_tag = !use_int8_hc_ ? "16b" : (use_hc_g32_ ? "8g32" : "8b");
+    std::fprintf(stderr, "[Qwen4] Loaded %dL (dense=%db, %s=%d/%db, hc=%s, lmh=%db, mtp=%s, draftV=%d) in %.2fs | VRAM weights=%.2f GiB\n",
                  local_layers(), first.in_proj_qkvz.bits, E > 0 ? "moe" : "mlp",
                  E > 0 ? first.exp_gate_up.bits : first.sh_gate_up.bits, E > 0 ? first.exp_down.bits : first.sh_down.bits,
-                 use_int8_hc_ ? 8 : 16, use_int8_lmh_ ? 8 : 16, cfg_.has_mtp ? "yes" : "no", has_shadow_lm_head_ ? lm_head_draft_.N : 0,
+                 hc_tag, use_int8_lmh_ ? 8 : 16, cfg_.has_mtp ? "yes" : "no", has_shadow_lm_head_ ? lm_head_draft_.N : 0,
                  dt, (double)l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0));
 }
 
@@ -3891,10 +4009,13 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
     // 256 uint4 chunks per stream, 64 VNNI tiles per stream) and stay specialised to it.
     const bool hc_std = (cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256);
     const uint32_t hc_thr = (uint32_t)(hc_fused ? cfg_.hidden_size / 8 : 256);   // comb_norm_inj local size
-    const bool w8a16_dec = (use_w8a16_hc_ && k_hc_down_w8a16_dec_sk_ != nullptr && k_hc_up_w8a16_dec_f_ != nullptr);
-    const bool w8a16_pre = (use_w8a16_hc_ && k_hc_down_w8a16_pre_ != nullptr && k_hc_up_w8a16_pre_ != nullptr);
-    const bool dec_i8 = ((M <= 8 && q4_is_vnni_row_i8(hc.down_proj) && q4_is_vnni_row_i8(hc.up_proj) &&
-                          (w8a16_dec ? hc_fused : hc_std)) ||
+    const bool g32_hc = q4_is_vnni_g32_i8(hc.down_proj) && q4_is_vnni_g32_i8(hc.up_proj);
+    const bool w8a16_dec = g32_hc ? (use_w8a16_hc_ && has_hc_g32_kernels())
+                                  : (use_w8a16_hc_ && k_hc_down_w8a16_dec_sk_ != nullptr && k_hc_up_w8a16_dec_f_ != nullptr);
+    const bool w8a16_pre = g32_hc ? (use_w8a16_hc_ && has_hc_g32_kernels())
+                                  : (use_w8a16_hc_ && k_hc_down_w8a16_pre_ != nullptr && k_hc_up_w8a16_pre_ != nullptr);
+    const bool dec_i8 = ((M <= 8 && q4_is_vnni_hc_i8(hc.down_proj) && q4_is_vnni_hc_i8(hc.up_proj) &&
+                          (w8a16_dec ? hc_fused : (!g32_hc && hc_std))) ||
                          m16_sp);
     if (ar_in && !(dec_i8 && has_prev && prev_blk && tp_size_ > 1 && (M <= 8 || (m16_sp && hc_std)))) {
         throw std::runtime_error("Fail-closed: fused TP all-reduce needs INT8 decode HC with previous block");
@@ -3951,6 +4072,33 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
             const int n_dn = hc.down_proj.N / 16;
             void* up_cnt = static_cast<uint32_t*>(d_hc_cnt_) + cfg_.hc_lowrank / 16;
             const bool rot = (rot_out != nullptr && rot_signs != nullptr && (cfg_.hidden_size & 127) == 0);
+            if (g32_hc) {
+                if (m16_sp) {
+                    l0_.launch(k_hc_down_w8g32_dec_sk4_m16_, (uint32_t)(4 * n_dn), 1, 1, 128, 1, 1,
+                               d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32, d_hc_partial_inj_, d_hc_dn_part_,
+                               hi ? inj_out : d_dummy_, M, hc.down_proj.N, hc.down_proj.K, hi, ep_bump);
+                    l0_.launch(k_hc_up_w8g32_dec_fast_sk4_m16_, (uint32_t)(cfg_.hidden_size / 32), 1, 1, 128, 1, 1,
+                               d_hc_dn_part_, hc.up_proj.q_pack, hc.up_proj.s_g32,
+                               d_hc_norm_, mixed_out, M, cfg_.hidden_size,
+                               rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+                } else {
+                    l0_.launch(k_hc_down_w8g32_dec_sk4_, (uint32_t)(4 * n_dn), 1, 1, 128, 1, 1,
+                               d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32, d_hc_partial_inj_, d_hc_dn_part_,
+                               hi ? inj_out : d_dummy_, M, hc.down_proj.N, hc.down_proj.K, hi, ep_bump);
+                    if (M == 1) {
+                        l0_.launch(k_hc_up_w8g32_dec_fast_sk4_m1_, (uint32_t)(cfg_.hidden_size / 32), 1, 1, 128, 1, 1,
+                                   d_hc_dn_part_, hc.up_proj.q_pack, hc.up_proj.s_g32,
+                                   d_hc_norm_, mixed_out, cfg_.hidden_size,
+                                   rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+                    } else {
+                        l0_.launch(k_hc_up_w8g32_dec_fast_sk4_m8_, (uint32_t)(cfg_.hidden_size / 32), 1, 1, 128, 1, 1,
+                                   d_hc_dn_part_, hc.up_proj.q_pack, hc.up_proj.s_g32,
+                                   d_hc_norm_, mixed_out, M, cfg_.hidden_size,
+                                   rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+                    }
+                }
+                return rot ? rot_out : nullptr;
+            }
             static const bool force_hc_sk8 = (std::getenv("XE_HC_SK8") != nullptr &&
                                               std::atoi(std::getenv("XE_HC_SK8")) != 0);
             if (m16_sp) {
@@ -4051,7 +4199,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                    d_hc_lr_, hc.up_proj.bf16_w, d_hc_norm_, mixed_out, M, cfg_.hidden_size, cfg_.hc_lowrank);
         return nullptr;
     }
-    if (M > 8 && q4_is_vnni_row_i8(hc.down_proj) && q4_is_vnni_row_i8(hc.up_proj) && (w8a16_pre ? hc_fused : hc_std)) {
+    if (M > 8 && q4_is_vnni_hc_i8(hc.down_proj) && q4_is_vnni_hc_i8(hc.up_proj) && (w8a16_pre ? hc_fused : (!g32_hc && hc_std))) {
         if (w8a16_pre) {
             const int H = cfg_.hidden_size;
             // Rows per sub-chunk: keep hc_state + d_hc_norm_ within a 24 MiB L2 between comb_norm, down and up.
@@ -4065,7 +4213,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
             const int m_sub = (M > hc_m_sub) ? hc_m_sub : M;
             // XE_HC_W8A8: hn and Y_lr quantized to INT8 and both projections on INT8 DPAS (lossy, no weight
             // unpack). qwen4_hc_lr_actq8 supports both K_lr = 256 (Qwen4-35B) and K_lr = 320 (Flash-Next).
-            const bool w8a8 = use_hc_w8a8_pre_ && (cfg_.hc_lowrank == 256 || cfg_.hc_lowrank == 320);
+            const bool w8a8 = !g32_hc && use_hc_w8a8_pre_ && (cfg_.hc_lowrank == 256 || cfg_.hc_lowrank == 320);
             if (w8a8 && (k_hc_norm_q8_pre_ == nullptr || k_hc_down_w8a8_pre_ == nullptr || k_hc_up_w8a8_pre_ == nullptr)) {
                 throw std::runtime_error("Fail-closed: XE_HC_W8A8 needs qwen4_hc_{norm_actq8,down_w8a8,up_w8a8}_pre, missing from the loaded qwen4_i8_tiers pack");
             }
@@ -4081,6 +4229,27 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                 l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
                            hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
                            d_hc_norm_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
+                if (g32_hc) {
+                    static const int hc_s16_max_m_g32 = []() {
+                        const char* v = std::getenv("XE_HC_PRE_S16_MAX_M");
+                        return v ? std::atoi(v) : 192;
+                    }();
+                    if (ms <= hc_s16_max_m_g32) {
+                        l0_.launch(k_hc_down_w8g32_pre_s16_, (uint32_t)((hc.down_proj.N + 15) / 16), (uint32_t)((ms + 7) / 8), 1, 64, 1, 1,
+                                   d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32,
+                                   d_hc_partial_inj_, d_hc_lr_, io_s,
+                                   ms, hc.down_proj.N, hc.down_proj.K, hi);
+                    } else {
+                        l0_.launch(k_hc_down_w8g32_pre_n64_, (uint32_t)((hc.down_proj.N + 63) / 64), (uint32_t)((ms + 31) / 32), 1, 256, 1, 1,
+                                   d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32,
+                                   d_hc_partial_inj_, d_hc_lr_, io_s,
+                                   ms, hc.down_proj.N, hc.down_proj.K, hi);
+                    }
+                    l0_.launch(k_hc_up_w8g32_pre_v3_, (uint32_t)((H + 63) / 64), (uint32_t)((ms + 31) / 32), 1, 256, 1, 1,
+                               d_hc_lr_, hc.up_proj.q_pack, hc.up_proj.s_g32,
+                               d_hc_norm_, mo_s, ms, H, cfg_.hc_lowrank);
+                    continue;
+                }
                 if (w8a8) {
                     l0_.launch(k_hc_norm_q8_pre_, 4u, (uint32_t)ms, 1, (uint32_t)(H / 8), 1, 1,
                                d_hc_norm_, d_hc_norm_i8_, d_hc_norm_sx_, H);
@@ -8663,8 +8832,8 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     // Wave 4 D2 (fused decode TP AR) & T1 (prefill sequence-parallel HC) — default ON for TP > 1!
     static const bool no_fused_ar = env_flag_on("XE_NO_TP_FUSED_AR");
     static const bool no_tp_sp    = env_flag_on("XE_NO_TP_SP");
-    const bool i8_hc_ok = (!layers_.empty() && q4_is_vnni_row_i8(layers_[layer_begin_].attn_hc.down_proj) &&
-                           q4_is_vnni_row_i8(layers_[layer_begin_].attn_hc.up_proj) &&
+    const bool i8_hc_ok = (!layers_.empty() && q4_is_vnni_hc_i8(layers_[layer_begin_].attn_hc.down_proj) &&
+                           q4_is_vnni_hc_i8(layers_[layer_begin_].attn_hc.up_proj) &&
                            cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256);
     static const bool force_fused_ar_m8   = env_flag_on("XE_TP_FUSED_AR_M8");
     static const bool force_host_fused_ar = env_switch("XE_TP_HOST_FUSED_AR", false);
@@ -11471,8 +11640,8 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
     static const bool no_fused_ar_ms      = env_flag_on("XE_NO_TP_FUSED_AR");
     static const bool force_host_fused_ms = (std::getenv("XE_TP_HOST_FUSED_AR") != nullptr &&
                                              std::atoi(std::getenv("XE_TP_HOST_FUSED_AR")) != 0);
-    const bool i8_hc_ok_ms = (!layers_.empty() && q4_is_vnni_row_i8(layers_[layer_begin_].attn_hc.down_proj) &&
-                              q4_is_vnni_row_i8(layers_[layer_begin_].attn_hc.up_proj) &&
+    const bool i8_hc_ok_ms = (!layers_.empty() && q4_is_vnni_hc_i8(layers_[layer_begin_].attn_hc.down_proj) &&
+                              q4_is_vnni_hc_i8(layers_[layer_begin_].attn_hc.up_proj) &&
                               cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256);
     const bool fuse_ar_ms = !no_fused_ar_ms && i8_hc_ok_ms && tp_size_ > 1 &&
                             (tp_peer_p2p_ ? (M == 1) : (force_host_fused_ms && M <= 8));
