@@ -88,7 +88,7 @@ inline bool gemma4_use_xmx_decode_full(const Gemma4Config& /*cfg*/, bool enabled
 }
 
 inline bool gemma4_use_xmx_lm_head(const Gemma4Config& cfg, bool decode_xmx, bool default_logits) {
-    return decode_xmx && gemma4_is_dense(cfg) && default_logits;
+    return decode_xmx && (gemma4_is_dense(cfg) || cfg.enable_moe) && default_logits;
 }
 
 inline bool gemma4_use_xmx_ple(const Gemma4Config& cfg, bool prefill_xmx, bool decode_xmx,
