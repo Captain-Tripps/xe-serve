@@ -1258,11 +1258,14 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                     std::string body = "<function=" + tc.name + ">\n";
                     JsonVal args;
                     if (!tc.arguments_json.empty() &&
-                        JsonParser::try_parse_strict(tc.arguments_json, args) &&
+                        JsonParser::try_parse_strict(tc.arguments_json, args, false, JsonParser::Order::All) &&
                         args.type == JsonVal::Object) {
-                        for (const auto& kv : args.obj) {
-                            body += "<parameter=" + kv.first + ">\n";
-                            body += (kv.second.type == JsonVal::String) ? kv.second.str : json_stringify_py(kv.second);
+                        // Walk the parameters in the order of the received string (args.key_order), like the
+                        // reference template's `arguments | items`; std::map alone would sort them.
+                        for (const auto& key : args.key_order) {
+                            const JsonVal& val = args.obj.at(key);
+                            body += "<parameter=" + key + ">\n";
+                            body += (val.type == JsonVal::String) ? val.str : json_stringify_py(val);
                             body += "\n</parameter>\n";
                         }
                     }

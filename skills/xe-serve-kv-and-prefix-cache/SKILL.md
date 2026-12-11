@@ -55,7 +55,7 @@ A chunk-boundary, depth-bucket, or stride change can invalidate recorded command
 
 ## Tier-1 and Tier-2 prefix reuse
 
-Tier-1 reuse is the exact committed token state already resident in a live slot. `Q4LiveSlotState::match_strict_prefix` requires a strict prefix, matching MTP/DFlash modes, and matching image boundaries. It never reuses a prefix equal to the full prompt because at least one fresh token must run to produce logits.
+Tier-1 reuse is the exact committed token state already resident in a live slot. `Q4LiveSlotState::match_strict_prefix` requires a strict prefix, matching MTP/DFlash modes, and matching image boundaries. It never reuses a prefix equal to the full prompt because at least one fresh token must run to produce logits. The match is all-or-nothing on tokens, so the next turn's rendered prompt must reproduce what the model generated: tool-call `arguments` therefore keep the generated parameter order through response, request and render (see the serving-and-protocols skill); any re-ordering there makes the match return 0.
 
 Tier-2 is much stronger than a text cache. `Q4RankSnapshot` captures:
 

@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **Tool-call `arguments` keep the order the model generated the parameters in.** `JsonVal::obj` is a sorted `std::map`, so the parameters of a tool call were re-ordered alphabetically in the response, in the resent request and in the Qwen4 render; when the generated order was not alphabetical, the next prompt no longer contained the tokens of the live slot, `Q4LiveSlotState::match_strict_prefix` returned 0 and the turn fell back to a snapshot or a full recompute. `JsonParser` can now record an object's key order (`JsonParser::Order`, off by default; request bodies record it only below `arguments` and object `input` keys), `json_stringify_ordered` emits it for tool-call `arguments` (OpenAI response and request, Anthropic `tool_use` input, Responses `function_call`), and the Qwen4 render walks the parameters in the received order, like the reference template's `arguments | items`. **Compatibility:** response `arguments` now come out in the generated order instead of alphabetical, so a byte-for-byte comparison sees different output; the ChatML renders that insert the arguments string as received (`qwen3_5`, `qwen3_5_text`, `qwen3_next` and the generic ChatML fallback) now carry the client's order too; objects nested in a JSON-string `arguments` keep their order, while nested values in the Qwen4 render are produced by `json_stringify_py` (preferred keys, then sorted) and a nested object in an XML parameter is sorted. A repeated `<parameter=...>` keeps its first position and last value; Gemma-4 is unchanged. Tests: `tests/test_tool_call_arg_order_cpu.cpp` (round trip, the three HTTP handlers, duplicate keys, empty and nested arguments); `tests/tool_call_order_live_check.py` needs a GPU server.
+
+---
+
 ## [0.14.1] - 2026-12-11
 
 > **Binary-only stability & bugfix release — zero kernel pack rebuild required:** reuses the verified `v0.14.0` 78-file AOT kernel pack (`xe-serve-kernels-v0.14.0.tar.gz`, SHA-256 `bf2708b37bb85fe5dec639e72528fc4a7d181d0c701989f335736b4847f13133`). Existing `v0.14.0` users only need to rebuild or update the `xe-serve` binary (`./install.sh --install-bin`).
