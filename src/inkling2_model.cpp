@@ -5,6 +5,7 @@
 #include "llama_inkling2_exl3_helpers.hpp"
 #include "json_mini.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -441,6 +442,12 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_bf16_xmx_f32_       = l0_.get_kernel(mod_, "ink2_bf16_xmx_f32");
     k_qkv_xmx_fused_      = l0_.get_kernel(mod_, "ink2_qkv_xmx_fused");
     k_copy_tap_           = l0_.get_kernel(mod_, "ink2_copy_tap");
+    k_moe_sort_xmx_     = l0_.get_kernel(mod_, "ink2_moe_sort_xmx");
+    k_moe_gather_rows_  = l0_.get_kernel(mod_, "ink2_moe_gather_rows");
+    k_nvfp4_w13_xmx_    = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w13_xmx");
+    k_nvfp4_w2_xmx_     = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w2_xmx");
+    k_mxfp8_w13_xmx_    = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w13_xmx");
+    k_mxfp8_w2_xmx_     = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w2_xmx");
     k_router_topk_        = l0_.get_kernel(mod_, "ink2_router_topk");
     k_nvfp4_w13_          = l0_.get_kernel(mod_, "ink2_nvfp4_moe_w13_swiglu");
     k_mxfp8_w13_          = l0_.get_kernel(mod_, "ink2_mxfp8_moe_w13_swiglu");
@@ -1044,6 +1051,11 @@ void Inkling2Engine::alloc_state_and_scratch() {
     h_slot_toks_ = static_cast<int*>(l0_.alloc_host(16 * sizeof(int), 64));
     h_slot_pos_  = static_cast<int*>(l0_.alloc_host(16 * sizeof(int), 64));
     h_slot_out_  = static_cast<int*>(l0_.alloc_host(16 * sizeof(int), 64));
+    moe_xmx_sorted_ = l0_.alloc_device((size_t)max_m_ * 8 * sizeof(int));
+    moe_xmx_tiles_  = l0_.alloc_device((size_t)(max_m_ * 8 / 32 + 128) * 4 * sizeof(int));
+    moe_xmx_ntiles_ = l0_.alloc_device(sizeof(int));
+    moe_xmx_xg_     = l0_.alloc_device((size_t)max_m_ * 8 * D * 2);
+    moe_xmx_act_    = l0_.alloc_device((size_t)max_m_ * 8 * 1152 * 2);
 }
 
 void Inkling2Engine::reset_slot(int slot) {
@@ -1478,89 +1490,83 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                 }
             }
         } else {
-            bool use_grouped = (M >= 2);
-            uint32_t max_u = (uint32_t)std::min(128, M * 8);
-            if (use_grouped) {
-                l0_.launch(k_moe_group_routes_, 1, 1, 1, 128, 1, 1,
-                           router_ids_, moe_unique_exp_, moe_exp_start_, moe_exp_len_,
-                           moe_sorted_routes_, moe_num_unique_, M * 8);
-            }
+        bool use_grouped = (M >= 2 && M <= 16);
+        uint32_t max_u = (uint32_t)std::min(128, M * 8);
+        if (use_grouped) {
+            l0_.launch(k_moe_group_routes_, 1, 1, 1, 128, 1, 1,
+                       router_ids_, moe_unique_exp_, moe_exp_start_, moe_exp_len_,
+                       moe_sorted_routes_, moe_num_unique_, M * 8);
+        }
 
-            if (!lw.is_mxfp8) {
-                if (use_grouped) {
-                    l0_.launch(k_nvfp4_w13_grp_, 1152 / 4, max_u, 1, 64, 1, 1,
-                               mlp_in_bf16_, moe_unique_exp_, moe_exp_start_, moe_exp_len_,
-                               moe_sorted_routes_, moe_num_unique_,
-                               lw.w13_w, lw.w13_s, lw.w13_outer, moe_act_,
-                               1152, D, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
-                    l0_.launch(k_nvfp4_w2_grp_, (uint32_t)(D / 8), max_u, 1, 64, 1, 1,
-                               moe_act_, moe_unique_exp_, moe_exp_start_, moe_exp_len_,
-                               moe_sorted_routes_, moe_num_unique_,
-                               lw.w2_w, lw.w2_s, lw.w2_outer, moe_w2_part_, D, 1152);
-                } else {
-                    l0_.launch(kd(k_nvfp4_w13_, k_nvfp4_w13_128_), 1152 / 4, (uint32_t)(M * 8), 1, 64, 1, 1,
-                               mlp_in_bf16_, router_ids_, lw.w13_w, lw.w13_s,
-                               lw.w13_outer, moe_act_,
-                               1152, D, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
-                    l0_.launch(kd(k_nvfp4_w2_expert_, k_nvfp4_w2_expert_128_), (uint32_t)(D / 8), (uint32_t)(M * 8), 1, 64, 1, 1,
-                               moe_act_, router_ids_, lw.w2_w, lw.w2_s,
-                               lw.w2_outer, moe_w2_part_, D, 1152);
+        if (M > 16) {
+            // Prompt chunk: routes sorted by expert, XMX grouped GEMMs (each expert read once per 32-route tile).
+            const int n_routes = M * 8;
+            const uint32_t max_tiles = (uint32_t)(n_routes / 32 + 128);
+            const bool nv = !lw.is_mxfp8;
+            l0_.launch(k_moe_sort_xmx_, 1, 1, 1, 512, 1, 1,
+                       router_ids_, moe_xmx_sorted_, moe_xmx_tiles_, moe_xmx_ntiles_, n_routes);
+            l0_.launch(k_moe_gather_rows_, (uint32_t)n_routes, 1, 1, 32, 1, 1,
+                       mlp_in_bf16_, moe_xmx_sorted_, moe_xmx_xg_, D);
+            l0_.launch(nv ? k_nvfp4_w13_xmx_ : k_mxfp8_w13_xmx_, (uint32_t)(2 * 1152 / 32), max_tiles, 1, 16, 1, 1,
+                       moe_xmx_xg_, moe_xmx_tiles_, moe_xmx_ntiles_,
+                       lw.w13_w, lw.w13_s, nv ? lw.w13_outer : dummy_dev_, moe_xmx_act_,
+                       n_routes, 1152, D, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
+            l0_.launch(nv ? k_nvfp4_w2_xmx_ : k_mxfp8_w2_xmx_, (uint32_t)(D / 32), max_tiles, 1, 16, 1, 1,
+                       moe_xmx_act_, moe_xmx_tiles_, moe_xmx_ntiles_, moe_xmx_sorted_,
+                       lw.w2_w, lw.w2_s, nv ? lw.w2_outer : dummy_dev_, moe_w2_part_,
+                       n_routes, D, 1152);
+            l0_.launch(kd(k_moe_reduce_sconv_, k_moe_reduce_sconv_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
+                       moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
+                       attn_out_buf_, residual_ptr, pos_dev_, M, D, has_res);
+            if (!next_restarts) {
+                l0_.launch(kd(k_attn_res_, k_attn_res_128_), (uint32_t)next_q, (uint32_t)M, 1, 256, 1, 1,
+                           stack_buf_, next_partial, dummy_dev_,
+                           next_query_ptr, next_norm_ptr,
+                           inputs_bf16_, inputs_fp32_,
+                           stack_stride_elems, M, D,
+                           num_blocks, 0, 1, next_apply_norm, eps);
+                if (!is_last_visit) {
+                    inputs_is_fp32 = (next_apply_norm == 0);
+                    cur_inputs_ptr = inputs_is_fp32 ? inputs_fp32_ : inputs_bf16_;
+                    inputs_valid = true;
                 }
-                if (M == 1 && (next_restarts || next_q == 1)) {
-                    int do_ar = next_restarts ? 0 : 1;
-                    l0_.launch(kd(k_moe_red_sconv_ar_m1_, k_moe_red_sconv_ar_m1_128_), (uint32_t)(do_ar ? next_q : 1), 1, 1, 256, 1, 1,
-                               moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, stack_buf_,
-                               attn_out_buf_, residual_ptr, next_query_ptr, next_norm_ptr,
-                               inputs_bf16_, inputs_fp32_, pos_dev_,
-                               D, num_blocks, has_res, do_ar, next_apply_norm, eps);
-                    if (!is_last_visit && !next_restarts) {
-                        inputs_is_fp32 = (next_apply_norm == 0);
-                        cur_inputs_ptr = inputs_is_fp32 ? inputs_fp32_ : inputs_bf16_;
-                        inputs_valid = true;
-                    }
-                } else {
-                    l0_.launch(kd(k_moe_reduce_sconv_, k_moe_reduce_sconv_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
-                               moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
-                               attn_out_buf_, residual_ptr, pos_dev_, M, D, has_res);
-                    if (!next_restarts) {
-                        l0_.launch(kd(k_attn_res_, k_attn_res_128_), (uint32_t)next_q, (uint32_t)M, 1, 256, 1, 1,
-                                   stack_buf_, next_partial, dummy_dev_,
-                                   next_query_ptr, next_norm_ptr,
-                                   inputs_bf16_, inputs_fp32_,
-                                   stack_stride_elems, M, D,
-                                   num_blocks, 0, 1, next_apply_norm, eps);
-                        if (!is_last_visit) {
-                            inputs_is_fp32 = (next_apply_norm == 0);
-                            cur_inputs_ptr = inputs_is_fp32 ? inputs_fp32_ : inputs_bf16_;
-                            inputs_valid = true;
-                        }
-                    }
+            }
+        } else if (!lw.is_mxfp8) {
+            if (use_grouped) {
+                l0_.launch(k_nvfp4_w13_grp_, 1152 / 4, max_u, 1, 64, 1, 1,
+                           mlp_in_bf16_, moe_unique_exp_, moe_exp_start_, moe_exp_len_,
+                           moe_sorted_routes_, moe_num_unique_,
+                           lw.w13_w, lw.w13_s, lw.w13_outer, moe_act_,
+                           1152, D, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
+                l0_.launch(k_nvfp4_w2_grp_, (uint32_t)(D / 8), max_u, 1, 64, 1, 1,
+                           moe_act_, moe_unique_exp_, moe_exp_start_, moe_exp_len_,
+                           moe_sorted_routes_, moe_num_unique_,
+                           lw.w2_w, lw.w2_s, lw.w2_outer, moe_w2_part_, D, 1152);
+            } else {
+                l0_.launch(kd(k_nvfp4_w13_, k_nvfp4_w13_128_), 1152 / 4, (uint32_t)(M * 8), 1, 64, 1, 1,
+                           mlp_in_bf16_, router_ids_, lw.w13_w, lw.w13_s,
+                           lw.w13_outer, moe_act_,
+                           1152, D, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
+                l0_.launch(kd(k_nvfp4_w2_expert_, k_nvfp4_w2_expert_128_), (uint32_t)(D / 8), (uint32_t)(M * 8), 1, 64, 1, 1,
+                           moe_act_, router_ids_, lw.w2_w, lw.w2_s,
+                           lw.w2_outer, moe_w2_part_, D, 1152);
+            }
+            if (M == 1 && (next_restarts || next_q == 1)) {
+                int do_ar = next_restarts ? 0 : 1;
+                l0_.launch(kd(k_moe_red_sconv_ar_m1_, k_moe_red_sconv_ar_m1_128_), (uint32_t)(do_ar ? next_q : 1), 1, 1, 256, 1, 1,
+                           moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, stack_buf_,
+                           attn_out_buf_, residual_ptr, next_query_ptr, next_norm_ptr,
+                           inputs_bf16_, inputs_fp32_, pos_dev_,
+                           D, num_blocks, has_res, do_ar, next_apply_norm, eps);
+                if (!is_last_visit && !next_restarts) {
+                    inputs_is_fp32 = (next_apply_norm == 0);
+                    cur_inputs_ptr = inputs_is_fp32 ? inputs_fp32_ : inputs_bf16_;
+                    inputs_valid = true;
                 }
             } else {
-                if (use_grouped) {
-                    l0_.launch(k_mxfp8_w13_grp_, 1152 / 4, max_u, 1, 64, 1, 1,
-                               mlp_in_bf16_, moe_unique_exp_, moe_exp_start_, moe_exp_len_,
-                               moe_sorted_routes_, moe_num_unique_,
-                               lw.w13_w, lw.w13_s, moe_act_,
-                               1152, D, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
-                    l0_.launch(k_mxfp8_w2_grp_, (uint32_t)(D / 4), max_u, 1, 64, 1, 1,
-                               moe_act_, moe_unique_exp_, moe_exp_start_, moe_exp_len_,
-                               moe_sorted_routes_, moe_num_unique_,
-                               lw.w2_w, lw.w2_s, moe_w2_part_, D, 1152);
-                    l0_.launch(kd(k_moe_reduce_sconv_, k_moe_reduce_sconv_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
-                               moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
-                               attn_out_buf_, residual_ptr, pos_dev_, M, D, has_res);
-                } else {
-                    l0_.launch(kd(k_mxfp8_w13_, k_mxfp8_w13_128_), 1152 / 4, (uint32_t)(M * 8), 1, 64, 1, 1,
-                               mlp_in_bf16_, router_ids_, lw.w13_w, lw.w13_s, moe_act_,
-                               1152, D, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
-                    l0_.launch(kd(k_mxfp8_w2_, k_mxfp8_w2_128_), (uint32_t)(D / 4), (uint32_t)M, 1, 64, 1, 1,
-                               moe_act_, router_ids_, router_w_, lw.w2_w, lw.w2_s,
-                               moe_out_, D, 1152);
-                    l0_.launch(kd(k_sconv_static_, k_sconv_static_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
-                               moe_out_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
-                               attn_out_buf_, residual_ptr, pos_dev_, M, D, 1, has_res);
-                }
+                l0_.launch(kd(k_moe_reduce_sconv_, k_moe_reduce_sconv_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
+                           moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
+                           attn_out_buf_, residual_ptr, pos_dev_, M, D, has_res);
                 if (!next_restarts) {
                     l0_.launch(kd(k_attn_res_, k_attn_res_128_), (uint32_t)next_q, (uint32_t)M, 1, 256, 1, 1,
                                stack_buf_, next_partial, dummy_dev_,
@@ -1575,9 +1581,47 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                     }
                 }
             }
+        } else {
+            if (use_grouped) {
+                l0_.launch(k_mxfp8_w13_grp_, 1152 / 4, max_u, 1, 64, 1, 1,
+                           mlp_in_bf16_, moe_unique_exp_, moe_exp_start_, moe_exp_len_,
+                           moe_sorted_routes_, moe_num_unique_,
+                           lw.w13_w, lw.w13_s, moe_act_,
+                           1152, D, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
+                l0_.launch(k_mxfp8_w2_grp_, (uint32_t)(D / 4), max_u, 1, 64, 1, 1,
+                           moe_act_, moe_unique_exp_, moe_exp_start_, moe_exp_len_,
+                           moe_sorted_routes_, moe_num_unique_,
+                           lw.w2_w, lw.w2_s, moe_w2_part_, D, 1152);
+                l0_.launch(kd(k_moe_reduce_sconv_, k_moe_reduce_sconv_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
+                           moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
+                           attn_out_buf_, residual_ptr, pos_dev_, M, D, has_res);
+            } else {
+                l0_.launch(kd(k_mxfp8_w13_, k_mxfp8_w13_128_), 1152 / 4, (uint32_t)(M * 8), 1, 64, 1, 1,
+                           mlp_in_bf16_, router_ids_, lw.w13_w, lw.w13_s, moe_act_,
+                           1152, D, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
+                l0_.launch(kd(k_mxfp8_w2_, k_mxfp8_w2_128_), (uint32_t)(D / 4), (uint32_t)M, 1, 64, 1, 1,
+                           moe_act_, router_ids_, router_w_, lw.w2_w, lw.w2_s,
+                           moe_out_, D, 1152);
+                l0_.launch(kd(k_sconv_static_, k_sconv_static_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
+                           moe_out_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
+                           attn_out_buf_, residual_ptr, pos_dev_, M, D, 1, has_res);
+            }
+            if (!next_restarts) {
+                l0_.launch(kd(k_attn_res_, k_attn_res_128_), (uint32_t)next_q, (uint32_t)M, 1, 256, 1, 1,
+                           stack_buf_, next_partial, dummy_dev_,
+                           next_query_ptr, next_norm_ptr,
+                           inputs_bf16_, inputs_fp32_,
+                           stack_stride_elems, M, D,
+                           num_blocks, 0, 1, next_apply_norm, eps);
+                if (!is_last_visit) {
+                    inputs_is_fp32 = (next_apply_norm == 0);
+                    cur_inputs_ptr = inputs_is_fp32 ? inputs_fp32_ : inputs_bf16_;
+                    inputs_valid = true;
+                }
+            }
+        }
         }
     }
-
     if (capture_taps) {
         l0_.launch(k_copy_tap_, (uint32_t)M, 1, 1, 256, 1, 1, inputs_bf16_, target_taps_buf_, 3, D);
     }
@@ -1941,7 +1985,15 @@ void Inkling2Engine::forward_batch(const int* tok_ids, const int* positions, int
 
     int lm_M = all_logits ? M : 1;
     int graph_key = (M << 2) | (all_logits ? 2 : 0) | (capture_taps ? 1 : 0);
-    if (use_graph_replay_ && M <= 16) {
+    if (l0_.ts_enabled_) {  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times, eager (no graph replay)
+        l0_.sync();
+        l0_.ts_begin();
+        auto t0 = std::chrono::steady_clock::now();
+        encode_forward(M, all_logits, capture_taps);
+        l0_.sync();
+        std::string tag = "inkling2 M=" + std::to_string(M) + " pos=" + std::to_string(pos);
+        l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    } else if (use_graph_replay_ && M <= 16) {
         std::memcpy(h_slot_toks_, tok_ids, (size_t)M * sizeof(int));
         h_slot_pos_[0] = pos;
         auto it = replay_graphs_.find(graph_key);

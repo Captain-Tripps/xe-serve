@@ -141,8 +141,10 @@ public:
     L0Runtime& l0_;
     Inkling2Config cfg_;
     int max_seq_ = 32768;
-    int ring_cap_ = 1216;
-    int max_m_ = 64;
+    // max_m_: largest forward_batch (prompt chunk). Local KV rings keep the 1024-key window plus one chunk
+    // (and DSpark slack), so ring_cap_ follows it: 1152 + max_m_ (1216 at the former max_m_ = 64).
+    int ring_cap_ = 1152 + 512;
+    int max_m_ = 512;
     int num_slots_ = 1;
     bool use_graph_replay_ = true;
 
@@ -204,6 +206,13 @@ public:
     ze_kernel_handle_t k_bf16_xmx_f32_ = nullptr;
     ze_kernel_handle_t k_qkv_xmx_fused_ = nullptr;
     ze_kernel_handle_t k_copy_tap_ = nullptr;
+    // Prompt-chunk MoE (M > 16): expert-sorted routes + XMX grouped GEMMs
+    ze_kernel_handle_t k_moe_sort_xmx_ = nullptr;
+    ze_kernel_handle_t k_moe_gather_rows_ = nullptr;
+    ze_kernel_handle_t k_nvfp4_w13_xmx_ = nullptr;
+    ze_kernel_handle_t k_nvfp4_w2_xmx_ = nullptr;
+    ze_kernel_handle_t k_mxfp8_w13_xmx_ = nullptr;
+    ze_kernel_handle_t k_mxfp8_w2_xmx_ = nullptr;
     ze_kernel_handle_t k_router_topk_ = nullptr;
     ze_kernel_handle_t k_nvfp4_w13_ = nullptr;
     ze_kernel_handle_t k_mxfp8_w13_ = nullptr;
@@ -310,6 +319,11 @@ public:
     int* h_slot_toks_ = nullptr;         // pinned host [16]
     int* h_slot_pos_ = nullptr;          // pinned host [16]
     int* h_slot_out_ = nullptr;          // pinned host [16]
+    void* moe_xmx_sorted_ = nullptr;     // I32  [max_m * 8] original route per sorted row
+    void* moe_xmx_tiles_ = nullptr;      // I32x4 [max_m * 8 / 32 + 128] (expert, row0, count, 0)
+    void* moe_xmx_ntiles_ = nullptr;     // I32  [1]
+    void* moe_xmx_xg_ = nullptr;         // BF16 [max_m * 8, 2304] gathered MoE inputs (sorted order)
+    void* moe_xmx_act_ = nullptr;        // BF16 [max_m * 8, 1152] SwiGLU output (sorted order)
 
     std::unordered_map<int, ze_command_list_handle_t> replay_graphs_;
     std::unordered_map<int, ze_command_list_handle_t> slot_graphs_;
