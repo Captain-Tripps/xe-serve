@@ -178,6 +178,17 @@ TARGETS = [
     ("qwen4_multislot", "qwen4_multislot.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      14, True, None),
+    # Native EXL3 MUL1 Xe2 kernels (kernels/qwen4_exl3.cl): all 9 bitrates (b4..b16, incl. fractional b5/b7).
+    # 55 = 7 prep/glue + 9 dense dec + 4 lm_head FP32 dec + 7 MoE dec + 6 dense i8 pre + 6 MoE i8 pre + 9 dense f16 pre + 7 MoE f16 pre.
+    ("qwen4_exl3", "qwen4_exl3.cl",
+     "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
+     55, True, None),
+    ("qwen4_exl3_decode128", "qwen4_exl3.cl",
+     "-cl-std=CL3.0 -cl-mad-enable",
+     55, False, (
+         "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
+         "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_",
+     )),
 ]
 
 def ze_info_text(payload: bytes) -> str:
