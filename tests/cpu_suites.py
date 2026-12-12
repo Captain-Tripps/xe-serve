@@ -166,6 +166,7 @@ SUITES = [
     cpp("test_nemotron_h_ref_cpu"),
     cpp("test_digit_combine_exact_cpu"),
     cpp("test_kernel_spill_gate_cpu"),
+    cpp("test_llama_inkling2_exl3_cpu", flags=PTHREAD),
     cpp("test_llama_kv_i8_cpu"),
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_xe_core_cpu"),
