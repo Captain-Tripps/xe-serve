@@ -608,25 +608,30 @@ struct Exl3Config {
 
 // =========================================================================
 // Canonical 128-K Super-Tile Repacker (matches kernels/qwen4_exl3.cl byte-for-byte)
-//   Raw HF EXL3 trellis: [K/16, N/16, 8*bits2] uint16 (little-endian int16/uint16)
-//   Output W_pack:       [(K/128) * (2*bits2), N] uint32
-//   Supports ALL 9 bitrates: integer b4,b6,b8,b10,b12,b14,b16 AND fractional b5,b7!
+//   Raw HF EXL3 trellis: [full_K/16, full_N/16, 8*bits2] uint16 (little-endian int16/uint16)
+//   Output W_pack:       [(k_len/128) * (2*bits2), n_len] uint32
+//   Supports ALL 9 bitrates: integer b4,b6,b8,b10,b12,b14,b16 AND fractional b5,b7,
+//   plus arbitrary TP-aligned sub-slices (k_start/k_len % 128 == 0, n_start/n_len % 16 == 0).
 // =========================================================================
 
-inline void exl3_pack_supertile_block(const uint16_t* raw_u16, int K, int N, int bits2,
-                                      int blk_begin, int blk_end, uint32_t* w_pack) {
-    const int tn = N / 16;
+inline void exl3_pack_supertile_slice_block(const uint16_t* raw_u16, int full_K, int full_N, int bits2,
+                                            int k_start, int n_start, int n_len,
+                                            int blk_begin, int blk_end, uint32_t* w_pack) {
+    const int full_tn = full_N / 16;
+    const int tn_start = n_start / 16;
+    const int tn_len = n_len / 16;
+    const int tk_start = k_start / 16;
     const int nw16 = 8 * bits2;
     const int rpb = 2 * bits2;
 
     uint16_t h_cat[8 * 16]; // max 8 * bits2 = 128 halfwords
     for (int blk = blk_begin; blk < blk_end; ++blk) {
         const size_t blk_row0 = static_cast<size_t>(blk) * static_cast<size_t>(rpb);
-        for (int c = 0; c < tn; ++c) {
+        for (int c = 0; c < tn_len; ++c) {
             const uint16_t* tile_ptrs[8];
             for (int kt = 0; kt < 8; ++kt) {
-                tile_ptrs[kt] = raw_u16 + (static_cast<size_t>(blk * 8 + kt) * static_cast<size_t>(tn) +
-                                           static_cast<size_t>(c)) * static_cast<size_t>(nw16);
+                tile_ptrs[kt] = raw_u16 + (static_cast<size_t>(tk_start + blk * 8 + kt) * static_cast<size_t>(full_tn) +
+                                           static_cast<size_t>(tn_start + c)) * static_cast<size_t>(nw16);
             }
             const size_t col_base = static_cast<size_t>(c) * 16u;
             for (int c0 = 0; c0 < 8; ++c0) {
@@ -645,29 +650,44 @@ inline void exl3_pack_supertile_block(const uint16_t* raw_u16, int K, int N, int
                                         static_cast<uint32_t>(h_cat[4 * r + 1]);
                     const uint32_t s1 = (static_cast<uint32_t>(h_cat[4 * r + 2]) << 16) |
                                         static_cast<uint32_t>(h_cat[4 * r + 3]);
-                    uint32_t* dst = w_pack + (blk_row0 + static_cast<size_t>(r)) * static_cast<size_t>(N) + col_base;
+                    uint32_t* dst = w_pack + (blk_row0 + static_cast<size_t>(r)) * static_cast<size_t>(n_len) + col_base;
                     dst[c0]     = s0;
                     dst[c0 + 8] = s1;
                 }
             }
         }
     }
-    (void)K;
+    (void)full_K;
 }
 
-inline void exl3_pack_supertile_into(const uint16_t* raw_u16, int K, int N, int bits2,
-                                     uint32_t* w_pack, int num_threads = 1) {
+inline void exl3_pack_supertile_block(const uint16_t* raw_u16, int K, int N, int bits2,
+                                      int blk_begin, int blk_end, uint32_t* w_pack) {
+    exl3_pack_supertile_slice_block(raw_u16, K, N, bits2, 0, 0, N, blk_begin, blk_end, w_pack);
+}
+
+inline void exl3_pack_supertile_slice_into(const uint16_t* raw_u16, int full_K, int full_N, int bits2,
+                                           int k_start, int k_len, int n_start, int n_len,
+                                           uint32_t* w_pack, int num_threads = 1) {
     if (!exl3_valid_bits2(bits2)) {
-        throw std::runtime_error("Fail-closed: exl3_pack_supertile unsupported bits2=" + std::to_string(bits2));
+        throw std::runtime_error("Fail-closed: exl3_pack_supertile_slice unsupported bits2=" + std::to_string(bits2));
     }
-    if (K <= 0 || (K & 127) != 0 || N <= 0 || (N & 15) != 0) {
-        throw std::runtime_error("Fail-closed: exl3_pack_supertile requires K % 128 == 0 and N % 16 == 0 (got K=" +
-                                 std::to_string(K) + ", N=" + std::to_string(N) + ")");
+    if (full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 15) != 0) {
+        throw std::runtime_error("Fail-closed: exl3_pack_supertile_slice requires full_K % 128 == 0 and full_N % 16 == 0 (got K=" +
+                                 std::to_string(full_K) + ", N=" + std::to_string(full_N) + ")");
     }
-    const int n_blk = K / 128;
+    if (k_start < 0 || k_len <= 0 || (k_start & 127) != 0 || (k_len & 127) != 0 || k_start + k_len > full_K ||
+        n_start < 0 || n_len <= 0 || (n_start & 15) != 0 || (n_len & 15) != 0 || n_start + n_len > full_N) {
+        throw std::runtime_error("Fail-closed: exl3_pack_supertile_slice invalid slice bounds (K=[" +
+                                 std::to_string(k_start) + "+" + std::to_string(k_len) + "/" + std::to_string(full_K) +
+                                 "], N=[" + std::to_string(n_start) + "+" + std::to_string(n_len) + "/" + std::to_string(full_N) + "])");
+    }
+    if (!raw_u16 || !w_pack) {
+        throw std::runtime_error("Fail-closed: exl3_pack_supertile_slice null pointer");
+    }
+    const int n_blk = k_len / 128;
     const int nt = std::max(1, std::min(num_threads, n_blk));
-    if (nt <= 1 || static_cast<size_t>(K) * static_cast<size_t>(N) < (1ULL << 20)) {
-        exl3_pack_supertile_block(raw_u16, K, N, bits2, 0, n_blk, w_pack);
+    if (nt <= 1 || static_cast<size_t>(k_len) * static_cast<size_t>(n_len) < (1ULL << 20)) {
+        exl3_pack_supertile_slice_block(raw_u16, full_K, full_N, bits2, k_start, n_start, n_len, 0, n_blk, w_pack);
         return;
     }
     std::vector<std::thread> workers;
@@ -676,27 +696,40 @@ inline void exl3_pack_supertile_into(const uint16_t* raw_u16, int K, int N, int 
         const int b0 = (t * n_blk) / nt;
         const int b1 = ((t + 1) * n_blk) / nt;
         workers.emplace_back([=]() {
-            exl3_pack_supertile_block(raw_u16, K, N, bits2, b0, b1, w_pack);
+            exl3_pack_supertile_slice_block(raw_u16, full_K, full_N, bits2, k_start, n_start, n_len, b0, b1, w_pack);
         });
     }
-    exl3_pack_supertile_block(raw_u16, K, N, bits2, 0, n_blk / nt, w_pack);
+    exl3_pack_supertile_slice_block(raw_u16, full_K, full_N, bits2, k_start, n_start, n_len, 0, n_blk / nt, w_pack);
     for (auto& w : workers) w.join();
+}
+
+inline void exl3_pack_supertile_slice(const uint16_t* raw_u16, int full_K, int full_N, int bits2,
+                                      int k_start, int k_len, int n_start, int n_len,
+                                      std::vector<uint32_t>& w_pack, int num_threads = 0) {
+    if (!exl3_valid_bits2(bits2) || full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 15) != 0 ||
+        k_start < 0 || k_len <= 0 || (k_start & 127) != 0 || (k_len & 127) != 0 || k_start + k_len > full_K ||
+        n_start < 0 || n_len <= 0 || (n_start & 15) != 0 || (n_len & 15) != 0 || n_start + n_len > full_N) {
+        exl3_pack_supertile_slice_into(raw_u16, full_K, full_N, bits2, k_start, k_len, n_start, n_len, nullptr, 1);
+    }
+    w_pack.resize(exl3_supertile_words(k_len, n_len, bits2));
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    const int nt = (num_threads > 0) ? num_threads : std::max(1, std::min(16, hw > 0 ? hw : 4));
+    exl3_pack_supertile_slice_into(raw_u16, full_K, full_N, bits2, k_start, k_len, n_start, n_len, w_pack.data(), nt);
+}
+
+inline void exl3_pack_supertile_into(const uint16_t* raw_u16, int K, int N, int bits2,
+                                     uint32_t* w_pack, int num_threads = 1) {
+    exl3_pack_supertile_slice_into(raw_u16, K, N, bits2, 0, K, 0, N, w_pack, num_threads);
 }
 
 inline void exl3_pack_supertile(const uint16_t* raw_u16, int K, int N, int bits2,
                                 uint32_t* w_pack, int num_threads = 1) {
-    exl3_pack_supertile_into(raw_u16, K, N, bits2, w_pack, num_threads);
+    exl3_pack_supertile_slice_into(raw_u16, K, N, bits2, 0, K, 0, N, w_pack, num_threads);
 }
 
 inline void exl3_pack_supertile(const uint16_t* raw_u16, int K, int N, int bits2,
                                 std::vector<uint32_t>& w_pack, int num_threads = 0) {
-    if (!exl3_valid_bits2(bits2) || K <= 0 || (K & 127) != 0 || N <= 0 || (N & 15) != 0) {
-        exl3_pack_supertile_into(raw_u16, K, N, bits2, nullptr, 1); // throws fail-closed
-    }
-    w_pack.resize(exl3_supertile_words(K, N, bits2));
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
-    const int nt = (num_threads > 0) ? num_threads : std::max(1, std::min(16, hw > 0 ? hw : 4));
-    exl3_pack_supertile_into(raw_u16, K, N, bits2, w_pack.data(), nt);
+    exl3_pack_supertile_slice(raw_u16, K, N, bits2, 0, K, 0, N, w_pack, num_threads);
 }
 
 // =========================================================================
@@ -825,43 +858,56 @@ inline void exl3_decode_raw_trellis_to_T(const uint16_t* raw_u16, int K, int N, 
     }
 }
 
-// Fast multi-threaded cache-tiled EXL3 -> native int8_had128 unpacker for dense spine layers (bits2 >= 12):
+// Fast multi-threaded cache-tiled EXL3 -> native int8_had128 unpacker for dense spine layers (bits2 >= 12),
+// supporting full matrices and 128-aligned TP sub-slices [k_start..k_start+k_len) x [n_start..n_start+n_len):
 //   W(k, n)      = suh[k] * (H128 * T * H128)[k, n] * svh[n]
-//   w'[n, k]     = FWHT128_k(signs[k] * W(k, n))   (per 128-K block)
+//   w'[n, k]     = FWHT128_k(signs[k] * W(k, n))   (per 128-K block; k_start/k_len/n_start/n_len % 128 == 0)
 //   out_s[n]     = max(|w'[n, :]|, 1e-12) / 127.0
 //   out_q[n, k]  = clamp(lrintf(w'[n, k] / out_s[n]), -127, 127)
+// suh_f16 (len k_len), svh_f16 (len n_len), and signs_k (len k_len) are already sliced to the target range.
 // Processes 128-N stripes in parallel with only ~1-2 MiB scratch per thread (zero full FP32 matrix allocation).
-inline void exl3_unpack_part_to_i8_had128(const uint16_t* raw_u16,
-                                          const uint16_t* suh_f16,
-                                          const uint16_t* svh_f16,
-                                          const int8_t* signs_k,
-                                          int K, int N, int bits2,
-                                          int8_t* out_q,
-                                          float* out_s,
-                                          int num_threads = 0) {
-    if (!exl3_valid_bits2(bits2) || K <= 0 || (K & 127) != 0 || N <= 0 || (N & 127) != 0) {
-        throw std::runtime_error("Fail-closed: exl3_unpack_part_to_i8_had128 invalid geometry/bits2 (K=" +
-                                 std::to_string(K) + ", N=" + std::to_string(N) + ", bits2=" + std::to_string(bits2) + ")");
+inline void exl3_unpack_part_slice_to_i8_had128(const uint16_t* raw_u16,
+                                                const uint16_t* suh_f16,
+                                                const uint16_t* svh_f16,
+                                                const int8_t* signs_k,
+                                                int full_K, int full_N,
+                                                int k_start, int k_len,
+                                                int n_start, int n_len,
+                                                int bits2,
+                                                int8_t* out_q,
+                                                float* out_s,
+                                                int num_threads = 0) {
+    if (!exl3_valid_bits2(bits2) ||
+        full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 127) != 0 ||
+        k_start < 0 || k_len <= 0 || (k_start & 127) != 0 || (k_len & 127) != 0 || k_start + k_len > full_K ||
+        n_start < 0 || n_len <= 0 || (n_start & 127) != 0 || (n_len & 127) != 0 || n_start + n_len > full_N) {
+        throw std::runtime_error("Fail-closed: exl3_unpack_part_slice_to_i8_had128 invalid geometry/bits2 (full=" +
+                                 std::to_string(full_K) + "x" + std::to_string(full_N) +
+                                 ", K=[" + std::to_string(k_start) + "+" + std::to_string(k_len) +
+                                 "], N=[" + std::to_string(n_start) + "+" + std::to_string(n_len) +
+                                 "], bits2=" + std::to_string(bits2) + ")");
     }
     if (!raw_u16 || !suh_f16 || !svh_f16 || !signs_k || !out_q || !out_s) {
-        throw std::runtime_error("Fail-closed: exl3_unpack_part_to_i8_had128 null pointer");
+        throw std::runtime_error("Fail-closed: exl3_unpack_part_slice_to_i8_had128 null pointer");
     }
-    const auto& lut  = exl3_mul1_lut();
-    const auto  win  = exl3_make_bit_windows(bits2);
-    const int n_kblk = K / 128;
-    const int n_nblk = N / 128;
-    const int tn     = N / 16;
-    const int nw16   = 8 * bits2;
-    const int nwords = 4 * bits2;
+    const auto& lut   = exl3_mul1_lut();
+    const auto  win   = exl3_make_bit_windows(bits2);
+    const int n_kblk  = k_len / 128;
+    const int n_nblk  = n_len / 128;
+    const int kb_off  = k_start / 128;
+    const int nb_off  = n_start / 128;
+    const int full_tn = full_N / 16;
+    const int nw16    = 8 * bits2;
+    const int nwords  = 4 * bits2;
 
-    std::vector<float> suh(static_cast<size_t>(K));
-    std::vector<float> svh(static_cast<size_t>(N));
-    for (int k = 0; k < K; ++k) suh[static_cast<size_t>(k)] = exl3_f16_to_f32(suh_f16[k]);
-    for (int n = 0; n < N; ++n) svh[static_cast<size_t>(n)] = exl3_f16_to_f32(svh_f16[n]);
+    std::vector<float> suh(static_cast<size_t>(k_len));
+    std::vector<float> svh(static_cast<size_t>(n_len));
+    for (int k = 0; k < k_len; ++k) suh[static_cast<size_t>(k)] = exl3_f16_to_f32(suh_f16[k]);
+    for (int n = 0; n < n_len; ++n) svh[static_cast<size_t>(n)] = exl3_f16_to_f32(svh_f16[n]);
 
     auto run_nblks = [&](int nb0, int nb1) {
         alignas(64) float tile128[128 * 128];
-        std::vector<float> w_stripe(128u * static_cast<size_t>(K));
+        std::vector<float> w_stripe(128u * static_cast<size_t>(k_len));
         for (int nb = nb0; nb < nb1; ++nb) {
             const int n0 = nb * 128;
             const float* sv_blk = svh.data() + n0;
@@ -872,7 +918,8 @@ inline void exl3_unpack_part_to_i8_had128(const uint16_t* raw_u16,
 
                 // 1. Decode 8x8 trellis tiles into 128x128 L1-resident block
                 for (int kt = 0; kt < 8; ++kt) {
-                    const size_t tr_row = static_cast<size_t>(kb * 8 + kt) * static_cast<size_t>(tn) + static_cast<size_t>(nb * 8);
+                    const size_t tr_row = static_cast<size_t>((kb_off + kb) * 8 + kt) * static_cast<size_t>(full_tn) +
+                                          static_cast<size_t>((nb_off + nb) * 8);
                     for (int nt = 0; nt < 8; ++nt) {
                         const uint16_t* tsrc = raw_u16 + (tr_row + static_cast<size_t>(nt)) * static_cast<size_t>(nw16);
                         exl3_decode_tile16_fast(tsrc, nwords, win, lut,
@@ -897,7 +944,7 @@ inline void exl3_unpack_part_to_i8_had128(const uint16_t* raw_u16,
                     }
                 }
 
-                // 3. Apply (1/sqrt(128)) * suh[k], Right H128 along N, apply svh[n] * signs[k], transpose -> w_stripe[128, K]
+                // 3. Apply (1/sqrt(128)) * suh[k], Right H128 along N, apply svh[n] * signs[k], transpose -> w_stripe[128, k_len]
                 for (int k = 0; k < 128; ++k) {
                     float* row = tile128 + static_cast<size_t>(k) * 128u;
                     const float su = su_blk[k] * kExl3InvSqrt128;
@@ -905,30 +952,30 @@ inline void exl3_unpack_part_to_i8_had128(const uint16_t* raw_u16,
                     exl3_fwht_inplace(row, 128);
                     const float sg = static_cast<float>(sg_blk[k]);
                     for (int c = 0; c < 128; ++c) {
-                        w_stripe[static_cast<size_t>(c) * static_cast<size_t>(K) + static_cast<size_t>(k0 + k)] =
+                        w_stripe[static_cast<size_t>(c) * static_cast<size_t>(k_len) + static_cast<size_t>(k0 + k)] =
                             (row[c] * sv_blk[c]) * sg;
                     }
                 }
 
                 // 4. Fold int8_had128 FWHT128 along K for this 128-K block
                 for (int c = 0; c < 128; ++c) {
-                    exl3_fwht_inplace(w_stripe.data() + static_cast<size_t>(c) * static_cast<size_t>(K) + k0, 128);
+                    exl3_fwht_inplace(w_stripe.data() + static_cast<size_t>(c) * static_cast<size_t>(k_len) + k0, 128);
                 }
             }
 
-            // 5. Per-row symmetric INT8 quantization into out_q[n0..n0+127, K] and out_s[n0..n0+127]
+            // 5. Per-row symmetric INT8 quantization into out_q[n0..n0+127, k_len] and out_s[n0..n0+127]
             for (int c = 0; c < 128; ++c) {
-                const float* wr = w_stripe.data() + static_cast<size_t>(c) * static_cast<size_t>(K);
+                const float* wr = w_stripe.data() + static_cast<size_t>(c) * static_cast<size_t>(k_len);
                 float amax = 0.0f;
-                for (int k = 0; k < K; ++k) {
+                for (int k = 0; k < k_len; ++k) {
                     const float a = std::fabs(wr[k]);
                     if (a > amax) amax = a;
                 }
                 const float sc = std::max(amax, 1e-12f) / 127.0f;
                 const float inv = 1.0f / sc;
                 out_s[n0 + c] = sc;
-                int8_t* dst = out_q + static_cast<size_t>(n0 + c) * static_cast<size_t>(K);
-                for (int k = 0; k < K; ++k) {
+                int8_t* dst = out_q + static_cast<size_t>(n0 + c) * static_cast<size_t>(k_len);
+                for (int k = 0; k < k_len; ++k) {
                     const long q = std::lrintf(wr[k] * inv);
                     dst[k] = static_cast<int8_t>(q > 127 ? 127 : (q < -127 ? -127 : q));
                 }
@@ -939,7 +986,7 @@ inline void exl3_unpack_part_to_i8_had128(const uint16_t* raw_u16,
     const int hw = static_cast<int>(std::thread::hardware_concurrency());
     int nt = (num_threads > 0) ? num_threads : std::max(1, std::min(16, hw > 0 ? hw : 4));
     nt = std::max(1, std::min(nt, n_nblk));
-    if (nt <= 1 || static_cast<size_t>(K) * static_cast<size_t>(N) < (1ULL << 19)) {
+    if (nt <= 1 || static_cast<size_t>(k_len) * static_cast<size_t>(n_len) < (1ULL << 19)) {
         run_nblks(0, n_nblk);
         return;
     }
@@ -952,6 +999,18 @@ inline void exl3_unpack_part_to_i8_had128(const uint16_t* raw_u16,
     }
     run_nblks(0, n_nblk / nt);
     for (auto& w : workers) w.join();
+}
+
+inline void exl3_unpack_part_to_i8_had128(const uint16_t* raw_u16,
+                                          const uint16_t* suh_f16,
+                                          const uint16_t* svh_f16,
+                                          const int8_t* signs_k,
+                                          int K, int N, int bits2,
+                                          int8_t* out_q,
+                                          float* out_s,
+                                          int num_threads = 0) {
+    exl3_unpack_part_slice_to_i8_had128(raw_u16, suh_f16, svh_f16, signs_k,
+                                        K, N, 0, K, 0, N, bits2, out_q, out_s, num_threads);
 }
 
 // Reconstructs a full EXL3 matrix into HF [N, K] BF16 layout:

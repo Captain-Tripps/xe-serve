@@ -746,6 +746,191 @@ void test_exl3_cpu_cold_supertile_parity() {
     }
 }
 
+void test_exl3_tp2_supertile_sharding_all_9_bitrates() {
+    std::mt19937 rng(0x7B2E313u);
+    std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> sdist(0.3f, 1.4f);
+    const int K = 256, N = 256;
+
+    std::vector<float> x((size_t)K);
+    for (auto& v : x) v = xdist(rng);
+
+    auto eval_exl3_slice_f32 = [](const float* x_in, const uint16_t* raw_full,
+                                  const uint16_t* suh_slice, const uint16_t* svh_slice,
+                                  int full_K, int full_N,
+                                  int k_start, int k_len, int n_start, int n_len,
+                                  int bits2) -> std::vector<float> {
+        std::vector<float> T_full;
+        exl3_decode_raw_trellis_to_T(raw_full, full_K, full_N, bits2, T_full);
+        std::vector<float> xh((size_t)k_len);
+        for (int k = 0; k < k_len; ++k) {
+            xh[(size_t)k] = x_in[k_start + k] * exl3_f16_to_f32(suh_slice[k]);
+        }
+        for (int k0 = 0; k0 < k_len; k0 += 128) exl3_fwht_inplace(xh.data() + k0, 128);
+        std::vector<float> y((size_t)n_len, 0.0f);
+        for (int k = 0; k < k_len; ++k) {
+            const float* trow = T_full.data() + (size_t)(k_start + k) * (size_t)full_N + (size_t)n_start;
+            for (int n = 0; n < n_len; ++n) y[(size_t)n] += xh[(size_t)k] * trow[n];
+        }
+        for (int n0 = 0; n0 < n_len; n0 += 128) exl3_fwht_inplace(y.data() + n0, 128);
+        for (int n = 0; n < n_len; ++n) y[(size_t)n] *= exl3_f16_to_f32(svh_slice[n]);
+        return y;
+    };
+
+    for (int bits2 : kExl3AllBits2) {
+        const size_t n_u16 = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(8 * bits2);
+        std::vector<uint16_t> raw(n_u16);
+        for (auto& v : raw) v = static_cast<uint16_t>(rng());
+        std::vector<uint16_t> suh((size_t)K), svh((size_t)N);
+        for (int k = 0; k < K; ++k) suh[(size_t)k] = exl3_f32_to_f16(((rng() & 1u) ? 1.0f : -1.0f) * sdist(rng));
+        for (int n = 0; n < N; ++n) svh[(size_t)n] = exl3_f32_to_f16(((rng() & 1u) ? 1.0f : -1.0f) * sdist(rng));
+
+        std::vector<uint32_t> w_full;
+        exl3_pack_supertile(raw.data(), K, N, bits2, w_full, 2);
+
+        // 1. Column-parallel TP=2: exact bit-for-bit equality against column halves of w_full
+        const int n_loc = N / 2;
+        const int total_rows = (K / 128) * (2 * bits2);
+        for (int r = 0; r < 2; ++r) {
+            std::vector<uint32_t> w_col_st, w_col_mt;
+            exl3_pack_supertile_slice(raw.data(), K, N, bits2, 0, K, r * n_loc, n_loc, w_col_st, 1);
+            exl3_pack_supertile_slice(raw.data(), K, N, bits2, 0, K, r * n_loc, n_loc, w_col_mt, 2);
+            check(w_col_st == w_col_mt, "TP=2 col-slice ST == MT");
+            for (int row = 0; row < total_rows; ++row) {
+                const uint32_t* ref = w_full.data() + (size_t)row * (size_t)N + (size_t)(r * n_loc);
+                const uint32_t* got = w_col_st.data() + (size_t)row * (size_t)n_loc;
+                check(std::memcmp(ref, got, (size_t)n_loc * sizeof(uint32_t)) == 0,
+                      "TP=2 col-slice packed words match w_full bit-for-bit");
+            }
+        }
+
+        // 2. Row-parallel TP=2: exact bit-for-bit equality against super-tile K-block halves of w_full
+        const int k_loc = K / 2;
+        const int rows_half = (k_loc / 128) * (2 * bits2);
+        for (int r = 0; r < 2; ++r) {
+            std::vector<uint32_t> w_row_st, w_row_mt;
+            exl3_pack_supertile_slice(raw.data(), K, N, bits2, r * k_loc, k_loc, 0, N, w_row_st, 1);
+            exl3_pack_supertile_slice(raw.data(), K, N, bits2, r * k_loc, k_loc, 0, N, w_row_mt, 2);
+            check(w_row_st == w_row_mt, "TP=2 row-slice ST == MT");
+            const uint32_t* ref = w_full.data() + (size_t)(r * rows_half) * (size_t)N;
+            check(std::memcmp(ref, w_row_st.data(), (size_t)rows_half * (size_t)N * sizeof(uint32_t)) == 0,
+                  "TP=2 row-slice packed words match w_full bit-for-bit");
+        }
+
+        // 3. Algebraic parity: full vs col-parallel concat vs row-parallel all-reduce (with per-rank H128 + svh!)
+        auto y_full = eval_exl3_slice_f32(x.data(), raw.data(), suh.data(), svh.data(), K, N, 0, K, 0, N, bits2);
+        auto y_c0   = eval_exl3_slice_f32(x.data(), raw.data(), suh.data(), svh.data(), K, N, 0, K, 0, n_loc, bits2);
+        auto y_c1   = eval_exl3_slice_f32(x.data(), raw.data(), suh.data(), svh.data() + n_loc, K, N, 0, K, n_loc, n_loc, bits2);
+        auto y_r0   = eval_exl3_slice_f32(x.data(), raw.data(), suh.data(), svh.data(), K, N, 0, k_loc, 0, N, bits2);
+        auto y_r1   = eval_exl3_slice_f32(x.data(), raw.data(), suh.data() + k_loc, svh.data(), K, N, k_loc, k_loc, 0, N, bits2);
+        double max_col_err = 0.0, max_row_err = 0.0;
+        for (int n = 0; n < N; ++n) {
+            const float yc = (n < n_loc) ? y_c0[(size_t)n] : y_c1[(size_t)(n - n_loc)];
+            const float yr = y_r0[(size_t)n] + y_r1[(size_t)n];
+            max_col_err = std::max(max_col_err, std::fabs((double)yc - (double)y_full[(size_t)n]));
+            max_row_err = std::max(max_row_err, std::fabs((double)yr - (double)y_full[(size_t)n]));
+        }
+        check(max_col_err < 1e-5, "EXL3 TP=2 col-parallel algebraic exactness");
+        check(max_row_err < 1e-5, "EXL3 TP=2 row-parallel svh+H128 all-reduce algebraic exactness");
+    }
+
+    // Fail-closed alignment & bounds checks
+    std::vector<uint16_t> raw_sm((size_t)(K / 16) * (size_t)(N / 16) * (8 * 8), 0);
+    std::vector<uint32_t> dst;
+    expect_throw([&] { exl3_pack_supertile_slice(raw_sm.data(), K, N, 8, 64, 128, 0, N, dst, 1); },
+                 "reject unaligned k_start=64");
+    expect_throw([&] { exl3_pack_supertile_slice(raw_sm.data(), K, N, 8, 0, 64, 0, N, dst, 1); },
+                 "reject unaligned k_len=64");
+    expect_throw([&] { exl3_pack_supertile_slice(raw_sm.data(), K, N, 8, 0, K, 8, 128, dst, 1); },
+                 "reject unaligned n_start=8");
+    expect_throw([&] { exl3_pack_supertile_slice(raw_sm.data(), K, N, 8, 128, 256, 0, N, dst, 1); },
+                 "reject OOB k_start+k_len > full_K");
+    expect_throw([&] { exl3_pack_supertile_slice(raw_sm.data(), K, N, 8, 0, K, 128, 256, dst, 1); },
+                 "reject OOB n_start+n_len > full_N");
+}
+
+void test_exl3_tp2_dense_i8_had128_sharding() {
+    std::mt19937 rng(0xD187B2u);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    const int K = 256, N = 256;
+    std::vector<uint16_t> suh((size_t)K), svh((size_t)N);
+    std::vector<int8_t> signs((size_t)K);
+    std::vector<float> x((size_t)K), x_rot((size_t)K);
+    for (int k = 0; k < K; ++k) {
+        suh[(size_t)k] = exl3_f32_to_f16(dist(rng) + (k & 1 ? 0.08f : -0.08f));
+        signs[(size_t)k] = (rng() & 1u) ? int8_t{1} : int8_t{-1};
+        x[(size_t)k] = dist(rng);
+    }
+    for (int n = 0; n < N; ++n) svh[(size_t)n] = exl3_f32_to_f16(dist(rng) + (n & 1 ? -0.1f : 0.1f));
+    for (int k0 = 0; k0 < K; k0 += 128) {
+        for (int j = 0; j < 128; ++j) x_rot[(size_t)(k0 + j)] = x[(size_t)(k0 + j)] * (float)signs[(size_t)(k0 + j)];
+        exl3_fwht_inplace(x_rot.data() + k0, 128);
+    }
+
+    for (int bits2 : {12, 14, 16}) {
+        const size_t n_u16 = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(8 * bits2);
+        std::vector<uint16_t> raw(n_u16);
+        for (auto& v : raw) v = static_cast<uint16_t>(rng() & 0xFFFFu);
+
+        std::vector<int8_t> q_full((size_t)N * K);
+        std::vector<float>  s_full((size_t)N);
+        exl3_unpack_part_to_i8_had128(raw.data(), suh.data(), svh.data(), signs.data(),
+                                      K, N, bits2, q_full.data(), s_full.data(), 2);
+
+        // 1. Column-parallel TP=2 must match full unpack bit-for-bit on both ranks!
+        const int n_loc = N / 2;
+        for (int r = 0; r < 2; ++r) {
+            std::vector<int8_t> q_c((size_t)n_loc * K);
+            std::vector<float>  s_c((size_t)n_loc);
+            exl3_unpack_part_slice_to_i8_had128(raw.data(), suh.data(), svh.data() + r * n_loc, signs.data(),
+                                                K, N, 0, K, r * n_loc, n_loc, bits2, q_c.data(), s_c.data(), 2);
+            check(std::memcmp(q_c.data(), q_full.data() + (size_t)(r * n_loc) * K, q_c.size()) == 0,
+                  "EXL3->i8_had128 TP=2 col-slice weights bit-exact");
+            check(std::memcmp(s_c.data(), s_full.data() + r * n_loc, (size_t)n_loc * sizeof(float)) == 0,
+                  "EXL3->i8_had128 TP=2 col-slice scales bit-exact");
+        }
+
+        // 2. Row-parallel TP=2: sum of rank 0 + rank 1 partial matmuls matches full matmul
+        const int k_loc = K / 2;
+        std::vector<int8_t> q_r0((size_t)N * k_loc), q_r1((size_t)N * k_loc);
+        std::vector<float>  s_r0((size_t)N), s_r1((size_t)N);
+        exl3_unpack_part_slice_to_i8_had128(raw.data(), suh.data(), svh.data(), signs.data(),
+                                            K, N, 0, k_loc, 0, N, bits2, q_r0.data(), s_r0.data(), 2);
+        exl3_unpack_part_slice_to_i8_had128(raw.data(), suh.data() + k_loc, svh.data(), signs.data() + k_loc,
+                                            K, N, k_loc, k_loc, 0, N, bits2, q_r1.data(), s_r1.data(), 2);
+
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int n = 0; n < N; ++n) {
+            double yf = 0.0, ytp = 0.0;
+            for (int k = 0; k < K; ++k) {
+                yf += (double)q_full[(size_t)n * K + k] * (double)s_full[(size_t)n] * (double)x_rot[(size_t)k];
+            }
+            for (int k = 0; k < k_loc; ++k) {
+                ytp += (double)q_r0[(size_t)n * k_loc + k] * (double)s_r0[(size_t)n] * (double)x_rot[(size_t)k];
+                ytp += (double)q_r1[(size_t)n * k_loc + k] * (double)s_r1[(size_t)n] * (double)x_rot[(size_t)(k_loc + k)];
+            }
+            dot += yf * ytp;
+            na  += yf * yf;
+            nb  += ytp * ytp;
+        }
+        const double cos_sim = dot / std::sqrt(na * nb);
+        check(cos_sim > 0.9999, "EXL3->i8_had128 TP=2 row-parallel all-reduce cosine > 0.9999");
+    }
+
+    // Fail-closed checks
+    std::vector<uint16_t> raw_sm((size_t)(K / 16) * (size_t)(N / 16) * (8 * 16), 0);
+    std::vector<int8_t> q(128 * 128);
+    std::vector<float> s(128);
+    expect_throw([&] {
+        exl3_unpack_part_slice_to_i8_had128(raw_sm.data(), suh.data(), svh.data(), signs.data(),
+                                            K, N, 64, 128, 0, 128, 16, q.data(), s.data());
+    }, "reject unaligned k_start in i8_had128 slice");
+    expect_throw([&] {
+        exl3_unpack_part_slice_to_i8_had128(raw_sm.data(), suh.data(), svh.data(), signs.data(),
+                                            K, N, 0, 128, 64, 128, 16, q.data(), s.data());
+    }, "reject unaligned n_start in i8_had128 slice");
+}
+
 int main() {
     test_config_parser();
     test_prefill_policy_matrix();
@@ -758,6 +943,8 @@ int main() {
     test_exl3_moe_cache_layout_and_autosize();
     test_exl3_xepk_header_and_packed_tier_store();
     test_exl3_cpu_cold_supertile_parity();
+    test_exl3_tp2_supertile_sharding_all_9_bitrates();
+    test_exl3_tp2_dense_i8_had128_sharding();
     std::printf("[PASS] test_qwen4_exl3_cpu (%d checks)\n", g_pass);
     return 0;
 }

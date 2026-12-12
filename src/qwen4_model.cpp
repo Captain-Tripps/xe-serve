@@ -521,6 +521,12 @@ static Q4Linear load_bf16_as_int8_g32_linear(L0Runtime& l0, const SafetensorsSto
 // ===========================================================================
 // Native EXL3 (mul1) loaders: super-tile repack on CPU + H2D upload (0-conversion).
 // ===========================================================================
+struct ColSliceSpec {
+    std::string prefix;
+    int col_start;
+    int col_len;
+};
+
 static std::vector<uint16_t> exl3_read_f16_vec(const SafetensorsStore& st, const std::string& key, size_t expected_elems) {
     const auto& tv = st.get(key);
     size_t elems = 1;
@@ -543,8 +549,24 @@ static std::vector<uint16_t> exl3_read_f16_vec(const SafetensorsStore& st, const
     return out;
 }
 
-static Q4Exl3Part load_exl3_part(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
-                                 const std::string& prefix, int expected_K, int col_offset) {
+static void exl3_copy_f16_scale_slice(const TensorView& tv, size_t elem_offset, uint16_t* dst, size_t cnt) {
+    if (tv.dtype == "F16") {
+        std::memcpy(dst, reinterpret_cast<const uint16_t*>(tv.data) + elem_offset, cnt * 2);
+    } else if (tv.dtype == "BF16") {
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data) + elem_offset;
+        for (size_t i = 0; i < cnt; ++i) dst[i] = exl3_f32_to_f16(bf16_to_f32_host(src[i]));
+    } else if (tv.dtype == "F32") {
+        const float* src = reinterpret_cast<const float*>(tv.data) + elem_offset;
+        for (size_t i = 0; i < cnt; ++i) dst[i] = exl3_f32_to_f16(src[i]);
+    } else {
+        throw std::runtime_error("Fail-closed EXL3 scale dtype: " + tv.dtype);
+    }
+}
+
+static Q4Exl3Part load_exl3_part_slice(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
+                                       const std::string& prefix, int expected_full_K,
+                                       int k_start, int k_len, int n_start, int n_len,
+                                       int col_offset, int num_threads = 0) {
     const Exl3TensorMeta* meta = ecfg.find_matrix(prefix);
     if (!meta) {
         throw std::runtime_error("Fail-closed: EXL3 tensor '" + prefix + "' missing from quantization_config.json");
@@ -559,22 +581,31 @@ static Q4Exl3Part load_exl3_part(L0Runtime& l0, const SafetensorsStore& st, cons
     const int k_tiles = (int)tv_tr.shape[0];
     const int n_tiles = (int)tv_tr.shape[1];
     const int words_per_tile = (int)tv_tr.shape[2];
-    const int K = k_tiles * 16;
-    const int N = n_tiles * 16;
-    if (K != expected_K || words_per_tile != 8 * meta->bits2 || (K & 127) != 0 || (N & 127) != 0) {
+    const int full_K = k_tiles * 16;
+    const int full_N = n_tiles * 16;
+    if (full_K != expected_full_K || words_per_tile != 8 * meta->bits2 || (full_K & 127) != 0 || (full_N & 127) != 0) {
         throw std::runtime_error("Fail-closed EXL3 geometry mismatch for " + prefix +
-                                 " (K=" + std::to_string(K) + ", N=" + std::to_string(N) +
+                                 " (K=" + std::to_string(full_K) + ", N=" + std::to_string(full_N) +
                                  ", words=" + std::to_string(words_per_tile) + ", bits2=" + std::to_string(meta->bits2) + ")");
     }
-    auto suh_h = exl3_read_f16_vec(st, prefix + ".suh", (size_t)K);
-    auto svh_h = exl3_read_f16_vec(st, prefix + ".svh", (size_t)N);
+    if (k_start < 0 || k_len <= 0 || (k_start & 127) != 0 || (k_len & 127) != 0 || k_start + k_len > full_K ||
+        n_start < 0 || n_len <= 0 || (n_start & 127) != 0 || (n_len & 127) != 0 || n_start + n_len > full_N) {
+        throw std::runtime_error("Fail-closed EXL3 TP slice alignment/bounds mismatch for " + prefix +
+                                 " (K=[" + std::to_string(k_start) + "+" + std::to_string(k_len) + "/" + std::to_string(full_K) +
+                                 "], N=[" + std::to_string(n_start) + "+" + std::to_string(n_len) + "/" + std::to_string(full_N) + "])");
+    }
+    auto suh_full = exl3_read_f16_vec(st, prefix + ".suh", (size_t)full_K);
+    auto svh_full = exl3_read_f16_vec(st, prefix + ".svh", (size_t)full_N);
+    std::vector<uint16_t> suh_h(suh_full.begin() + k_start, suh_full.begin() + k_start + k_len);
+    std::vector<uint16_t> svh_h(svh_full.begin() + n_start, svh_full.begin() + n_start + n_len);
     std::vector<uint32_t> st_buf;
-    exl3_pack_supertile(reinterpret_cast<const uint16_t*>(tv_tr.data), K, N, meta->bits2, st_buf);
+    exl3_pack_supertile_slice(reinterpret_cast<const uint16_t*>(tv_tr.data), full_K, full_N, meta->bits2,
+                              k_start, k_len, n_start, n_len, st_buf, num_threads);
 
     Q4Exl3Part part;
     part.bits2 = meta->bits2;
-    part.K = K;
-    part.N = N;
+    part.K = k_len;
+    part.N = n_len;
     part.col_offset = col_offset;
     part.suh = l0.alloc_device(suh_h.size() * sizeof(uint16_t), 64);
     part.svh = l0.alloc_device(svh_h.size() * sizeof(uint16_t), 64);
@@ -586,8 +617,19 @@ static Q4Exl3Part load_exl3_part(L0Runtime& l0, const SafetensorsStore& st, cons
     return part;
 }
 
+static Q4Exl3Part load_exl3_part(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
+                                 const std::string& prefix, int expected_K, int col_offset, int num_threads = 0) {
+    const auto& tv_tr = st.get(prefix + ".trellis");
+    if (tv_tr.dtype != "I16" || tv_tr.shape.size() != 3) {
+        throw std::runtime_error("Fail-closed EXL3 trellis shape/dtype for " + prefix);
+    }
+    const int full_N = (int)tv_tr.shape[1] * 16;
+    return load_exl3_part_slice(l0, st, ecfg, prefix, expected_K, 0, expected_K, 0, full_N, col_offset, num_threads);
+}
+
 static Q4Linear load_exl3_linear(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
-                                 const std::vector<std::string>& prefixes, int expected_K, int expected_N) {
+                                 const std::vector<std::string>& prefixes, int expected_K, int expected_N,
+                                 int num_threads = 0) {
     Q4Linear lin;
     lin.bits = 0;
     lin.is_exl3 = true;
@@ -596,7 +638,7 @@ static Q4Linear load_exl3_linear(L0Runtime& l0, const SafetensorsStore& st, cons
     int col_off = 0;
     lin.exl3_parts.reserve(prefixes.size());
     for (const auto& p : prefixes) {
-        Q4Exl3Part part = load_exl3_part(l0, st, ecfg, p, expected_K, col_off);
+        Q4Exl3Part part = load_exl3_part(l0, st, ecfg, p, expected_K, col_off, num_threads);
         col_off += part.N;
         lin.exl3_parts.push_back(part);
     }
@@ -604,6 +646,40 @@ static Q4Linear load_exl3_linear(L0Runtime& l0, const SafetensorsStore& st, cons
         throw std::runtime_error("Fail-closed EXL3 linear total N mismatch on " + prefixes[0] +
                                  ": got " + std::to_string(col_off) + ", expected " + std::to_string(expected_N));
     }
+    return lin;
+}
+
+static Q4Linear load_exl3_linear_col_slices(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
+                                            const std::vector<ColSliceSpec>& specs, int expected_K,
+                                            int num_threads = 0) {
+    int total_N = 0;
+    for (const auto& sp : specs) total_N += sp.col_len;
+    Q4Linear lin;
+    lin.bits = 0;
+    lin.is_exl3 = true;
+    lin.K = expected_K;
+    lin.N = total_N;
+    int col_off = 0;
+    lin.exl3_parts.reserve(specs.size());
+    for (const auto& sp : specs) {
+        Q4Exl3Part part = load_exl3_part_slice(l0, st, ecfg, sp.prefix, expected_K,
+                                               0, expected_K, sp.col_start, sp.col_len, col_off, num_threads);
+        col_off += part.N;
+        lin.exl3_parts.push_back(part);
+    }
+    return lin;
+}
+
+static Q4Linear load_exl3_linear_row_slice(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
+                                           const std::string& prefix, int full_K, int k_start, int k_len,
+                                           int expected_N, int num_threads = 0) {
+    Q4Linear lin;
+    lin.bits = 0;
+    lin.is_exl3 = true;
+    lin.K = k_len;
+    lin.N = expected_N;
+    lin.exl3_parts.push_back(load_exl3_part_slice(l0, st, ecfg, prefix, full_K,
+                                                  k_start, k_len, 0, expected_N, 0, num_threads));
     return lin;
 }
 
@@ -615,7 +691,7 @@ Q4Linear i8_upload_linear(L0Runtime& l0, const int8_t* w, size_t w_bytes, const 
 // rotations, and M=1 fused GDN core with 0 B extra VRAM at 8.0 bpw.
 static Q4Linear load_exl3_linear_as_i8_had128(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
                                               const std::vector<std::string>& prefixes, int expected_K, int expected_N,
-                                              const int8_t* signs_k) {
+                                              const int8_t* signs_k, int num_threads = 0) {
     if (!signs_k || expected_K <= 0 || (expected_K & 127) != 0 || expected_N <= 0 || (expected_N & 127) != 0) {
         throw std::runtime_error("Fail-closed EXL3->int8_had128 invalid geometry/signs on " + prefixes[0]);
     }
@@ -665,7 +741,7 @@ static Q4Linear load_exl3_linear_as_i8_had128(L0Runtime& l0, const SafetensorsSt
                                       ps.suh.data(), ps.svh.data(), signs_k,
                                       expected_K, ps.N, ps.bits2,
                                       w_all.data() + (size_t)n_off * (size_t)expected_K,
-                                      s_all.data() + (size_t)n_off);
+                                      s_all.data() + (size_t)n_off, num_threads);
         n_off += ps.N;
     }
     const i8tiers::Meta meta{/*group_size=*/0, /*had_block=*/128};
@@ -673,20 +749,117 @@ static Q4Linear load_exl3_linear_as_i8_had128(L0Runtime& l0, const SafetensorsSt
                             meta, expected_K, expected_N);
 }
 
-static Q4MoE load_exl3_moe_proj(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
-                                const std::string& layer_prefix, const char* proj_name, int E, int K, int N) {
+static Q4Linear load_exl3_linear_col_slices_as_i8_had128(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
+                                                         const std::vector<ColSliceSpec>& specs, int expected_K,
+                                                         const int8_t* signs_k, int num_threads = 0) {
+    int total_N = 0;
+    for (const auto& sp : specs) total_N += sp.col_len;
+    if (!signs_k || expected_K <= 0 || (expected_K & 127) != 0 || total_N <= 0 || (total_N & 127) != 0) {
+        throw std::runtime_error("Fail-closed EXL3->int8_had128 col-slices invalid geometry/signs on " + specs[0].prefix);
+    }
+    std::vector<int8_t> w_all((size_t)total_N * (size_t)expected_K);
+    std::vector<float>  s_all((size_t)total_N);
+    int n_off = 0;
+    for (const auto& sp : specs) {
+        const Exl3TensorMeta* meta = ecfg.find_matrix(sp.prefix);
+        if (!meta || !exl3_dense_i8_eligible_bits2(meta->bits2)) {
+            throw std::runtime_error("Fail-closed EXL3->int8_had128 col-slice ineligible part " + sp.prefix);
+        }
+        const auto& tv_tr = st.get(sp.prefix + ".trellis");
+        if (tv_tr.dtype != "I16" || tv_tr.shape.size() != 3) {
+            throw std::runtime_error("Fail-closed EXL3 trellis shape/dtype for " + sp.prefix);
+        }
+        const int full_K = (int)tv_tr.shape[0] * 16;
+        const int full_N = (int)tv_tr.shape[1] * 16;
+        const int wpt = (int)tv_tr.shape[2];
+        if (full_K != expected_K || wpt != 8 * meta->bits2 || (full_K & 127) != 0 || (full_N & 127) != 0 ||
+            sp.col_start < 0 || sp.col_len <= 0 || (sp.col_start & 127) != 0 || (sp.col_len & 127) != 0 ||
+            sp.col_start + sp.col_len > full_N) {
+            throw std::runtime_error("Fail-closed EXL3->int8_had128 col-slice geometry/bounds mismatch on " + sp.prefix);
+        }
+        auto suh = exl3_read_f16_vec(st, sp.prefix + ".suh", (size_t)full_K);
+        auto svh = exl3_read_f16_vec(st, sp.prefix + ".svh", (size_t)full_N);
+        exl3_unpack_part_slice_to_i8_had128(reinterpret_cast<const uint16_t*>(tv_tr.data),
+                                            suh.data(), svh.data() + sp.col_start, signs_k,
+                                            full_K, full_N, 0, full_K, sp.col_start, sp.col_len, meta->bits2,
+                                            w_all.data() + (size_t)n_off * (size_t)expected_K,
+                                            s_all.data() + (size_t)n_off, num_threads);
+        n_off += sp.col_len;
+    }
+    const i8tiers::Meta meta{/*group_size=*/0, /*had_block=*/128};
+    return i8_upload_linear(l0, w_all.data(), w_all.size(), s_all.data(), s_all.size() * sizeof(float),
+                            meta, expected_K, total_N);
+}
+
+static Q4Linear load_exl3_linear_row_slice_as_i8_had128(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
+                                                        const std::string& prefix, int full_K, int k_start, int k_len,
+                                                        int expected_N, const int8_t* signs_k_slice, int num_threads = 0) {
+    const Exl3TensorMeta* meta = ecfg.find_matrix(prefix);
+    if (!meta || !exl3_dense_i8_eligible_bits2(meta->bits2)) {
+        throw std::runtime_error("Fail-closed EXL3->int8_had128 row-slice ineligible part " + prefix);
+    }
+    const auto& tv_tr = st.get(prefix + ".trellis");
+    if (tv_tr.dtype != "I16" || tv_tr.shape.size() != 3) {
+        throw std::runtime_error("Fail-closed EXL3 trellis shape/dtype for " + prefix);
+    }
+    const int tr_K = (int)tv_tr.shape[0] * 16;
+    const int tr_N = (int)tv_tr.shape[1] * 16;
+    const int wpt = (int)tv_tr.shape[2];
+    if (!signs_k_slice || tr_K != full_K || tr_N != expected_N || wpt != 8 * meta->bits2 ||
+        (full_K & 127) != 0 || (expected_N & 127) != 0 ||
+        k_start < 0 || k_len <= 0 || (k_start & 127) != 0 || (k_len & 127) != 0 || k_start + k_len > full_K) {
+        throw std::runtime_error("Fail-closed EXL3->int8_had128 row-slice geometry/bounds mismatch on " + prefix);
+    }
+    auto suh = exl3_read_f16_vec(st, prefix + ".suh", (size_t)full_K);
+    auto svh = exl3_read_f16_vec(st, prefix + ".svh", (size_t)expected_N);
+    std::vector<int8_t> w_all((size_t)expected_N * (size_t)k_len);
+    std::vector<float>  s_all((size_t)expected_N);
+    exl3_unpack_part_slice_to_i8_had128(reinterpret_cast<const uint16_t*>(tv_tr.data),
+                                        suh.data() + k_start, svh.data(), signs_k_slice,
+                                        full_K, expected_N, k_start, k_len, 0, expected_N, meta->bits2,
+                                        w_all.data(), s_all.data(), num_threads);
+    const i8tiers::Meta i8m{/*group_size=*/0, /*had_block=*/128};
+    return i8_upload_linear(l0, w_all.data(), w_all.size(), s_all.data(), s_all.size() * sizeof(float),
+                            i8m, k_len, expected_N);
+}
+
+static Q4MoE load_exl3_moe_proj_tp(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
+                                   const std::string& layer_prefix, const char* proj_name, int E,
+                                   int full_K, int full_N, int tp_rank, int tp_size, bool is_col_parallel) {
+    if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size) {
+        throw std::runtime_error("Fail-closed: EXL3 MoE TP invalid rank/size");
+    }
     const int bits2 = ecfg.validate_uniform_moe_layer(layer_prefix, proj_name, E);
     if (!exl3_moe_valid_bits2(bits2)) {
         throw std::runtime_error("Fail-closed: EXL3 MoE '" + layer_prefix + ".mlp.experts.*." + proj_name +
                                  "' has unsupported MoE bits2=" + std::to_string(bits2) + " (supported: b4..b12)");
     }
-    if ((K & 127) != 0 || (N & 127) != 0) {
+    if ((full_K & 127) != 0 || (full_N & 127) != 0) {
         throw std::runtime_error("Fail-closed: EXL3 MoE requires K%128==0 and N%128==0");
     }
-    const int k_tiles = K / 16;
-    const int n_tiles = N / 16;
+    int k_start = 0, k_len = full_K;
+    int n_start = 0, n_len = full_N;
+    if (tp_size > 1) {
+        if (is_col_parallel) {
+            if ((full_N % (tp_size * 128)) != 0) {
+                throw std::runtime_error("Fail-closed: EXL3 MoE col-parallel N=" + std::to_string(full_N) +
+                                         " not divisible by tp_size*128 (" + std::to_string(tp_size * 128) + ")");
+            }
+            n_len = full_N / tp_size;
+            n_start = tp_rank * n_len;
+        } else {
+            if ((full_K % (tp_size * 128)) != 0) {
+                throw std::runtime_error("Fail-closed: EXL3 MoE row-parallel K=" + std::to_string(full_K) +
+                                         " not divisible by tp_size*128 (" + std::to_string(tp_size * 128) + ")");
+            }
+            k_len = full_K / tp_size;
+            k_start = tp_rank * k_len;
+        }
+    }
+    const int k_tiles = full_K / 16;
+    const int n_tiles = full_N / 16;
     const int words_per_tile = 8 * bits2;
-    const size_t st_words_per_e = exl3_supertile_words(K, N, bits2);
+    const size_t st_words_per_e = exl3_supertile_words(k_len, n_len, bits2);
 
     std::vector<const TensorView*> tr_views((size_t)E, nullptr);
     std::vector<const TensorView*> suh_views((size_t)E, nullptr);
@@ -700,7 +873,7 @@ static Q4MoE load_exl3_moe_proj(L0Runtime& l0, const SafetensorsStore& st, const
         }
         const auto& tv_su = st.get(p + ".suh");
         const auto& tv_sv = st.get(p + ".svh");
-        if (tv_su.shape.size() != 1 || tv_su.shape[0] != K || tv_sv.shape.size() != 1 || tv_sv.shape[0] != N) {
+        if (tv_su.shape.size() != 1 || tv_su.shape[0] != full_K || tv_sv.shape.size() != 1 || tv_sv.shape[0] != full_N) {
             throw std::runtime_error("Fail-closed EXL3 MoE suh/svh shape mismatch for " + p);
         }
         tr_views[(size_t)e] = &tv_tr;
@@ -708,36 +881,27 @@ static Q4MoE load_exl3_moe_proj(L0Runtime& l0, const SafetensorsStore& st, const
         svh_views[(size_t)e] = &tv_sv;
     }
 
-    std::vector<uint16_t> suh_all((size_t)E * K);
-    std::vector<uint16_t> svh_all((size_t)E * N);
+    std::vector<uint16_t> suh_all((size_t)E * (size_t)k_len);
+    std::vector<uint16_t> svh_all((size_t)E * (size_t)n_len);
     std::vector<uint32_t> st_all((size_t)E * st_words_per_e);
 
     const unsigned hw = std::thread::hardware_concurrency();
-    const int nthr = std::min(E, std::max(1, (int)std::min(hw ? hw : 4u, 16u)));
+    const int max_thr = std::max(1, (int)std::min(hw ? hw : 4u, 16u) / tp_size);
+    const int nthr = std::min(E, max_thr);
     std::vector<std::thread> threads;
     threads.reserve((size_t)nthr);
     for (int t = 0; t < nthr; ++t) {
         const int e0 = (int)((int64_t)t * E / nthr);
         const int e1 = (int)((int64_t)(t + 1) * E / nthr);
         threads.emplace_back([&, e0, e1]() {
-            auto copy_f16 = [](const TensorView& tv, uint16_t* dst, size_t cnt) {
-                if (tv.dtype == "F16") {
-                    std::memcpy(dst, tv.data, cnt * 2);
-                } else if (tv.dtype == "BF16") {
-                    const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data);
-                    for (size_t i = 0; i < cnt; ++i) dst[i] = exl3_f32_to_f16(bf16_to_f32_host(src[i]));
-                } else if (tv.dtype == "F32") {
-                    const float* src = reinterpret_cast<const float*>(tv.data);
-                    for (size_t i = 0; i < cnt; ++i) dst[i] = exl3_f32_to_f16(src[i]);
-                } else {
-                    throw std::runtime_error("Fail-closed EXL3 MoE scale dtype: " + tv.dtype);
-                }
-            };
             for (int e = e0; e < e1; ++e) {
-                copy_f16(*suh_views[(size_t)e], suh_all.data() + (size_t)e * K, (size_t)K);
-                copy_f16(*svh_views[(size_t)e], svh_all.data() + (size_t)e * N, (size_t)N);
-                exl3_pack_supertile_into(reinterpret_cast<const uint16_t*>(tr_views[(size_t)e]->data),
-                                         K, N, bits2, st_all.data() + (size_t)e * st_words_per_e, 1);
+                exl3_copy_f16_scale_slice(*suh_views[(size_t)e], (size_t)k_start,
+                                          suh_all.data() + (size_t)e * (size_t)k_len, (size_t)k_len);
+                exl3_copy_f16_scale_slice(*svh_views[(size_t)e], (size_t)n_start,
+                                          svh_all.data() + (size_t)e * (size_t)n_len, (size_t)n_len);
+                exl3_pack_supertile_slice_into(reinterpret_cast<const uint16_t*>(tr_views[(size_t)e]->data),
+                                               full_K, full_N, bits2, k_start, k_len, n_start, n_len,
+                                               st_all.data() + (size_t)e * st_words_per_e, 1);
             }
         });
     }
@@ -748,8 +912,8 @@ static Q4MoE load_exl3_moe_proj(L0Runtime& l0, const SafetensorsStore& st, const
     m.is_exl3 = true;
     m.exl3_bits2 = bits2;
     m.E = E;
-    m.K = K;
-    m.N = N;
+    m.K = k_len;
+    m.N = n_len;
     m.q_pack = l0.alloc_device(st_all.size() * sizeof(uint32_t), 64);
     m.suh    = l0.alloc_device(suh_all.size() * sizeof(uint16_t), 64);
     m.svh    = l0.alloc_device(svh_all.size() * sizeof(uint16_t), 64);
@@ -758,6 +922,11 @@ static Q4MoE load_exl3_moe_proj(L0Runtime& l0, const SafetensorsStore& st, const
     l0.h2d(m.svh, svh_all.data(), svh_all.size() * sizeof(uint16_t));
     l0.sync();
     return m;
+}
+
+static Q4MoE load_exl3_moe_proj(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
+                                const std::string& layer_prefix, const char* proj_name, int E, int K, int N) {
+    return load_exl3_moe_proj_tp(l0, st, ecfg, layer_prefix, proj_name, E, K, N, 0, 1, true);
 }
 
 static void exl3_copy_f16_scale(const TensorView& tv, uint16_t* dst, size_t cnt) {
@@ -1149,12 +1318,6 @@ static void* upload_exl3_unpacked_bf16(L0Runtime& l0, const SafetensorsStore& st
     return dev;
 }
 
-
-struct ColSliceSpec {
-    std::string prefix;
-    int col_start;
-    int col_len;
-};
 
 // ===========================================================================
 // W8A16 INT8 tier tensors (XeBit4.9 / 5.5 / 6.2 / 8.3). src/qwen4_i8_tiers.hpp owns the contract:
@@ -1697,14 +1860,24 @@ void* upload_bf16_row_slices(L0Runtime& l0, const SafetensorsStore& st,
                              const std::vector<ColSliceSpec>& specs, int row_width) {
     int total_rows = 0;
     for (const auto& sp : specs) total_rows += sp.col_len;
-    std::vector<uint16_t> buf((size_t)total_rows * row_width);
+    std::vector<uint16_t> buf((size_t)total_rows * (size_t)row_width);
     int off = 0;
     for (const auto& sp : specs) {
         const auto& tv = st.get(sp.prefix);
-        const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data);
-        std::memcpy(buf.data() + (size_t)off * row_width,
-                    src + (size_t)sp.col_start * row_width,
-                    (size_t)sp.col_len * row_width * 2);
+        const size_t need_elems = (size_t)(sp.col_start + sp.col_len) * (size_t)row_width;
+        if (sp.col_start < 0 || sp.col_len < 0 || need_elems * 2 > tv.nbytes) {
+            throw std::runtime_error("Fail-closed upload_bf16_row_slices out-of-bounds slice for " + sp.prefix);
+        }
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data) + (size_t)sp.col_start * (size_t)row_width;
+        uint16_t* dst = buf.data() + (size_t)off * (size_t)row_width;
+        const size_t cnt = (size_t)sp.col_len * (size_t)row_width;
+        if (tv.dtype == "BF16") {
+            std::memcpy(dst, src, cnt * 2);
+        } else if (tv.dtype == "F16") {
+            for (size_t i = 0; i < cnt; ++i) dst[i] = f32_to_bf16_rn(exl3_f16_to_f32(src[i]));
+        } else {
+            throw std::runtime_error("Fail-closed upload_bf16_row_slices unsupported dtype for " + sp.prefix + ": " + tv.dtype);
+        }
         off += sp.col_len;
     }
     void* dev = l0.alloc_device(buf.size() * 2, 64);
@@ -1715,12 +1888,29 @@ void* upload_bf16_row_slices(L0Runtime& l0, const SafetensorsStore& st,
 
 void* upload_as_f32_slice(L0Runtime& l0, const SafetensorsStore& st, const std::string& name, int start, int len) {
     const auto& tv = st.get(name);
+    if (start < 0 || len < 0) {
+        throw std::runtime_error("Fail-closed upload_as_f32_slice negative range for " + name);
+    }
     std::vector<float> tmp((size_t)len);
     if (tv.dtype == "F32") {
+        if ((size_t)(start + len) * 4 > tv.nbytes) {
+            throw std::runtime_error("Fail-closed upload_as_f32_slice out-of-bounds F32 slice for " + name);
+        }
         std::memcpy(tmp.data(), reinterpret_cast<const float*>(tv.data) + start, (size_t)len * 4);
-    } else {
+    } else if (tv.dtype == "BF16") {
+        if ((size_t)(start + len) * 2 > tv.nbytes) {
+            throw std::runtime_error("Fail-closed upload_as_f32_slice out-of-bounds BF16 slice for " + name);
+        }
         const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data) + start;
         for (int i = 0; i < len; ++i) tmp[i] = bf16_to_f32_host(src[i]);
+    } else if (tv.dtype == "F16") {
+        if ((size_t)(start + len) * 2 > tv.nbytes) {
+            throw std::runtime_error("Fail-closed upload_as_f32_slice out-of-bounds F16 slice for " + name);
+        }
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data) + start;
+        for (int i = 0; i < len; ++i) tmp[i] = exl3_f16_to_f32(src[i]);
+    } else {
+        throw std::runtime_error("Fail-closed upload_as_f32_slice unsupported dtype for " + name + ": " + tv.dtype);
     }
     void* dev = l0.alloc_device((size_t)len * 4, 64);
     l0.h2d(dev, tmp.data(), (size_t)len * 4);
@@ -1731,8 +1921,18 @@ void* upload_as_f32_slice(L0Runtime& l0, const SafetensorsStore& st, const std::
 Q4Linear load_bf16_as_int8_linear_slice(L0Runtime& l0, const SafetensorsStore& st,
                                         const std::string& key, int K, int row_start, int row_len) {
     const auto& tv = st.get(key);
+    if (row_start < 0 || row_len < 0 || (size_t)(row_start + row_len) * (size_t)K * 2 > tv.nbytes) {
+        throw std::runtime_error("Fail-closed BF16->INT8 slice out of bounds for " + key);
+    }
+    if (tv.dtype == "F16") {
+        const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data) + (size_t)row_start * (size_t)K;
+        const size_t cnt = (size_t)row_len * (size_t)K;
+        std::vector<uint16_t> bf16_buf(cnt);
+        for (size_t i = 0; i < cnt; ++i) bf16_buf[i] = f32_to_bf16_rn(exl3_f16_to_f32(src[i]));
+        return upload_bf16_rows_as_int8_vnni(l0, bf16_buf.data(), row_len, K);
+    }
     if (tv.dtype != "BF16") throw std::runtime_error("Fail-closed BF16->INT8 slice dtype for " + key);
-    const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data) + (size_t)row_start * K;
+    const uint16_t* src = reinterpret_cast<const uint16_t*>(tv.data) + (size_t)row_start * (size_t)K;
     return upload_bf16_rows_as_int8_vnni(l0, src, row_len, K);
 }
 
@@ -2542,10 +2742,6 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     is_exl3_ = Exl3Config::is_exl3_dir(model_dir);
     Exl3Config exl3_cfg;
     if (is_exl3_) {
-        if (tp_size_ > 1) {
-            throw std::runtime_error("Fail-closed: native EXL3 checkpoints currently support --tp 1 only (got --tp " +
-                                     std::to_string(tp_size_) + ")");
-        }
         if (layer_begin_ != 0 || layer_end_ >= 0) {
             throw std::runtime_error("Fail-closed: native EXL3 checkpoints do not yet support --pp pipeline parallelism");
         }
@@ -2872,11 +3068,12 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         draft_vocab_n_ = std::min(32768, cfg_.vocab_size);
     }
 
+    const int exl3_threads = std::max(1, std::min(16, (int)std::max(1u, std::thread::hardware_concurrency()) / std::max(1, tp_size_)));
     // Vocab-Parallel target lm_head on GPU (Rank r holds [vocab_start_ .. vocab_start_ + vocab_local_)); last PP stage only
     if (!pp_back()) {
         // no lm_head on this stage
     } else if (is_exl3_ && st.has("lm_head.trellis")) {
-        lm_head_exl3_ = load_exl3_linear(l0_, st, exl3_cfg, {"lm_head"}, cfg_.hidden_size, vocab_local_);
+        lm_head_exl3_ = load_exl3_linear_col_slices(l0_, st, exl3_cfg, {{"lm_head", vocab_start_, vocab_local_}}, cfg_.hidden_size, exl3_threads);
         use_int8_lmh_ = false;
     } else if (use_int8_lmh_) {
         auto lmi = load_bf16_as_int8_linear_slice(l0_, st, "lm_head.weight", cfg_.hidden_size, vocab_start_, vocab_local_);
@@ -2943,12 +3140,59 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                 }
                 if (all_i8_eligible) {
                     return load_exl3_linear_as_i8_had128(l0_, st, exl3_cfg, prefixes, expected_K, expected_N,
-                                                         host_signs_by_k_.at(expected_K).data());
+                                                         host_signs_by_k_.at(expected_K).data(), exl3_threads);
                 }
-                return load_exl3_linear(l0_, st, exl3_cfg, prefixes, expected_K, expected_N);
+                return load_exl3_linear(l0_, st, exl3_cfg, prefixes, expected_K, expected_N, exl3_threads);
             }
         }
         return load_q4_linear(l0_, st, prefixes, expected_K, expected_N, i8tab, &weight_stream);
+    };
+    auto load_linear_col_slices_auto = [&](const std::vector<ColSliceSpec>& specs, int expected_K) -> Q4Linear {
+        if (is_exl3_) {
+            int n_exl3 = 0;
+            for (const auto& sp : specs) n_exl3 += st.has(sp.prefix + ".trellis") ? 1 : 0;
+            if (n_exl3 > 0) {
+                if (n_exl3 != (int)specs.size()) {
+                    throw std::runtime_error("Fail-closed: fused TP column-slice mixes EXL3 .trellis with non-EXL3 at " + specs[0].prefix);
+                }
+                int total_N = 0;
+                bool all_i8_eligible = exl3_dense_i8_ && ((expected_K & 127) == 0) &&
+                                       (host_signs_by_k_.find(expected_K) != host_signs_by_k_.end());
+                for (const auto& sp : specs) {
+                    total_N += sp.col_len;
+                    if ((sp.col_start & 127) != 0 || (sp.col_len & 127) != 0) all_i8_eligible = false;
+                    const Exl3TensorMeta* meta = exl3_cfg.find_matrix(sp.prefix);
+                    if (!meta || !exl3_dense_i8_eligible_bits2(meta->bits2)) all_i8_eligible = false;
+                }
+                if (all_i8_eligible && (total_N & 127) == 0) {
+                    return load_exl3_linear_col_slices_as_i8_had128(
+                        l0_, st, exl3_cfg, specs, expected_K, host_signs_by_k_.at(expected_K).data(), exl3_threads);
+                }
+                return load_exl3_linear_col_slices(l0_, st, exl3_cfg, specs, expected_K, exl3_threads);
+            }
+        }
+        return load_q4_linear_col_slices(l0_, st, specs, expected_K, i8tab);
+    };
+    auto load_linear_row_slice_auto = [&](const std::string& prefix, int full_K, int k_start, int k_len, int expected_N) -> Q4Linear {
+        if (is_exl3_ && st.has(prefix + ".trellis")) {
+            const Exl3TensorMeta* meta = exl3_cfg.find_matrix(prefix);
+            const bool i8_eligible = exl3_dense_i8_ && meta != nullptr &&
+                                     exl3_dense_i8_eligible_bits2(meta->bits2) &&
+                                     (full_K & 127) == 0 && (k_start & 127) == 0 &&
+                                     (k_len & 127) == 0 && (expected_N & 127) == 0 &&
+                                     host_signs_by_k_.find(full_K) != host_signs_by_k_.end();
+            if (i8_eligible) {
+                Q4Linear lin = load_exl3_linear_row_slice_as_i8_had128(
+                    l0_, st, exl3_cfg, prefix, full_K, k_start, k_len, expected_N,
+                    host_signs_by_k_.at(full_K).data() + k_start, exl3_threads);
+                lin.signs = static_cast<char*>(signs_by_k_.at(full_K)) + k_start;
+                return lin;
+            }
+            return load_exl3_linear_row_slice(l0_, st, exl3_cfg, prefix, full_K, k_start, k_len, expected_N, exl3_threads);
+        }
+        Q4Linear lin = load_q4_linear_row_slice(l0_, st, prefix, full_K, k_start, k_len, expected_N, i8tab);
+        lin.signs = static_cast<char*>(signs_by_k_.at(full_K)) + k_start;
+        return lin;
     };
     for (int l = layer_begin_; l < layer_end_; ++l) {
         if (l > layer_begin_ && tp_size_ == 1) st.drop_pages();
@@ -2997,18 +3241,17 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                 int k0 = gdn_k_dim + tp_rank_ * qk_loc;
                 int v0 = 2 * gdn_k_dim + tp_rank_ * vz_loc;
                 int z0 = tp_rank_ * vz_loc;
-                lw.in_proj_qkvz = load_q4_linear_col_slices(l0_, st, {
+                lw.in_proj_qkvz = load_linear_col_slices_auto({
                     {lp + ".linear_attn.in_proj_qkv", q0, qk_loc},
                     {lp + ".linear_attn.in_proj_qkv", k0, qk_loc},
                     {lp + ".linear_attn.in_proj_qkv", v0, vz_loc},
                     {lp + ".linear_attn.in_proj_z",   z0, vz_loc},
-                }, H, i8tab);
+                }, H);
                 lw.in_proj_ab_w = upload_bf16_row_slices(l0_, st, {
                     {lp + ".linear_attn.in_proj_a.weight", tp_rank_ * gdn_hv_local_, gdn_hv_local_},
                     {lp + ".linear_attn.in_proj_b.weight", tp_rank_ * gdn_hv_local_, gdn_hv_local_},
                 }, H);
-                lw.gdn_out_proj = load_q4_linear_row_slice(l0_, st, lp + ".linear_attn.out_proj", gdn_v_dim, z0, vz_loc, H, i8tab);
-                lw.gdn_out_proj.signs = static_cast<char*>(signs_by_k_.at(gdn_v_dim)) + z0;
+                lw.gdn_out_proj = load_linear_row_slice_auto(lp + ".linear_attn.out_proj", gdn_v_dim, z0, vz_loc, H);
                 lw.conv1d_w     = upload_bf16_row_slices(l0_, st, {
                     {lp + ".linear_attn.conv1d.weight", q0, qk_loc},
                     {lp + ".linear_attn.conv1d.weight", k0, qk_loc},
@@ -3028,14 +3271,13 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                 int kv_head_start = (tp_rank_ * cfg_.num_kv_heads) / tp_size_;
                 int kv_start = kv_head_start * cfg_.head_dim;
                 int kv_len   = qsa_hkv_local_ * cfg_.head_dim;
-                lw.qkv_gate_proj = load_q4_linear_col_slices(l0_, st, {
+                lw.qkv_gate_proj = load_linear_col_slices_auto({
                     {lp + ".self_attn.q_proj", q_start,  q_len},
                     {lp + ".self_attn.k_proj", kv_start, kv_len},
                     {lp + ".self_attn.v_proj", kv_start, kv_len},
-                }, H, i8tab);
-                lw.attn_o_proj = load_q4_linear_row_slice(l0_, st, lp + ".self_attn.o_proj",
-                                                          qsa_q_dim, tp_rank_ * qsa_hq_local_ * cfg_.head_dim, qsa_hq_local_ * cfg_.head_dim, H, i8tab);
-                lw.attn_o_proj.signs = static_cast<char*>(signs_by_k_.at(qsa_q_dim)) + tp_rank_ * qsa_hq_local_ * cfg_.head_dim;
+                }, H);
+                lw.attn_o_proj = load_linear_row_slice_auto(lp + ".self_attn.o_proj",
+                                                            qsa_q_dim, tp_rank_ * qsa_hq_local_ * cfg_.head_dim, qsa_hq_local_ * cfg_.head_dim, H);
             }
             lw.q_norm        = upload_bf16(l0_, st, lp + ".self_attn.q_norm.weight", cfg_.head_dim);
             lw.k_norm        = upload_bf16(l0_, st, lp + ".self_attn.k_norm.weight", cfg_.head_dim);
@@ -3058,13 +3300,12 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             lw.sh_gate_up  = load_linear_auto({sh + ".gate_proj", sh + ".up_proj"}, H, 2 * I_sh);
             lw.sh_down     = load_linear_auto({sh + ".down_proj"}, I_sh, H);
         } else {
-            lw.sh_gate_up  = load_q4_linear_col_slices(l0_, st, {
+            lw.sh_gate_up  = load_linear_col_slices_auto({
                 {sh + ".gate_proj", tp_rank_ * shared_i_local_, shared_i_local_},
                 {sh + ".up_proj",   tp_rank_ * shared_i_local_, shared_i_local_},
-            }, H, i8tab);
-            lw.sh_down     = load_q4_linear_row_slice(l0_, st, sh + ".down_proj",
-                                                      I_sh, tp_rank_ * shared_i_local_, shared_i_local_, H, i8tab);
-            lw.sh_down.signs = static_cast<char*>(signs_by_k_.at(I_sh)) + tp_rank_ * shared_i_local_;
+            }, H);
+            lw.sh_down     = load_linear_row_slice_auto(sh + ".down_proj",
+                                                        I_sh, tp_rank_ * shared_i_local_, shared_i_local_, H);
         }
         if (E == 0) {
             // nothing routed
@@ -3074,9 +3315,9 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                 lw.exp_exl3_up = peek_exl3_moe_for_cache(st, exl3_cfg, lp, "up_proj",   E, H, I_moe);
                 lw.exp_down    = peek_exl3_moe_for_cache(st, exl3_cfg, lp, "down_proj", E, I_moe, H);
             } else {
-                lw.exp_gate_up = load_exl3_moe_proj(l0_, st, exl3_cfg, lp, "gate_proj", E, H, I_moe);
-                lw.exp_exl3_up = load_exl3_moe_proj(l0_, st, exl3_cfg, lp, "up_proj",   E, H, I_moe);
-                lw.exp_down    = load_exl3_moe_proj(l0_, st, exl3_cfg, lp, "down_proj", E, I_moe, H);
+                lw.exp_gate_up = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "gate_proj", E, H, I_moe, tp_rank_, tp_size_, true);
+                lw.exp_exl3_up = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "up_proj",   E, H, I_moe, tp_rank_, tp_size_, true);
+                lw.exp_down    = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "down_proj", E, I_moe, H, tp_rank_, tp_size_, false);
             }
         } else if (moe_opt_.enabled) {
             lw.exp_gate_up = peek_q4_moe_for_cache(st, lp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe);
@@ -3267,8 +3508,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         const double moe_dn_bpw = first.exp_down.is_exl3 ? 0.5 * first.exp_down.exl3_bits2 : (double)first.exp_down.bits;
         const double lmh_bpw = lm_head_exl3_.is_exl3 && !lm_head_exl3_.exl3_parts.empty()
                                    ? 0.5 * lm_head_exl3_.exl3_parts[0].bits2 : (use_int8_lmh_ ? 8.0 : 16.0);
-        std::fprintf(stderr, "[Qwen4] Loaded %dL EXL3 (mul1, dense=%.1fb%s, moe=%.1f/%.1fb, hc=%s, lmh=%.1fb, prefill=%s, mtp=%s) in %.2fs | VRAM weights=%.2f GiB\n",
-                     local_layers(), dense_bpw, dense_mode, moe_gu_bpw, moe_dn_bpw, hc_tag, lmh_bpw,
+        std::fprintf(stderr, "[Qwen4] Loaded %dL EXL3 (mul1, tp=%d/%d, dense=%.1fb%s, moe=%.1f/%.1fb, hc=%s, lmh=%.1fb, prefill=%s, mtp=%s) in %.2fs | VRAM weights=%.2f GiB\n",
+                     local_layers(), tp_rank_, tp_size_, dense_bpw, dense_mode, moe_gu_bpw, moe_dn_bpw, hc_tag, lmh_bpw,
                      exl3_prefill_dtype_name(exl3_prefill_dtype_), cfg_.has_mtp ? "yes" : "no",
                      dt, (double)l0_.alloc_device_bytes_ / (1024.0 * 1024.0 * 1024.0));
     } else {
@@ -6407,10 +6648,10 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         l0_.d2h(dst, d_topk_ids_, (size_t)P * sizeof(int));
         ue_seen_[(size_t)ue_layer] = 1;
     }
-    void* eg_signs = eg.signs ? eg.signs : signs_by_k_.at(eg.K);
-    void* sh_signs = lw.sh_gate_up.signs ? lw.sh_gate_up.signs : signs_by_k_.at(lw.sh_gate_up.K);
-    void* ed_signs = ed.signs ? ed.signs : signs_by_k_.at(ed.K);
-    void* sd_signs = lw.sh_down.signs ? lw.sh_down.signs : signs_by_k_.at(lw.sh_down.K);
+    void* eg_signs = eg.is_exl3 ? nullptr : (eg.signs ? eg.signs : signs_by_k_.at(eg.K));
+    void* sh_signs = lw.sh_gate_up.is_exl3 ? nullptr : (lw.sh_gate_up.signs ? lw.sh_gate_up.signs : signs_by_k_.at(lw.sh_gate_up.K));
+    void* ed_signs = ed.is_exl3 ? nullptr : (ed.signs ? ed.signs : signs_by_k_.at(ed.K));
+    void* sd_signs = lw.sh_down.is_exl3 ? nullptr : (lw.sh_down.signs ? lw.sh_down.signs : signs_by_k_.at(lw.sh_down.K));
     // Wave 4 D1-a: Fold shared expert into routed MoE decode kernels (-160 launches/step!)
     static const bool enable_sh_fold = !env_flag_on("XE_NO_MOE_SH_FOLD");
     const bool sh_fold = !cpu_cold_eligible && !has_sh_lora && enable_sh_fold && M <= moe_dec_max &&
@@ -6561,7 +6802,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     const bool use_inv_perm = (allow_inv_perm && !mc && use_t128_pre && (cfg_.num_experts + 1) <= 513 &&
                                (!ed_i8 || sorted_inter_pre) && k_moe_red_sh_inv_ != nullptr);
     bool pre_gathered_i8 = false;
-    if (!mc && M > 8 && !eg_i8 && shared_x_rot == nullptr &&
+    if (!mc && M > 8 && !eg_i8 && !eg.is_exl3 && shared_x_rot == nullptr &&
         linear_writes_actq8_d_xi8(lw.sh_gate_up, M, shared_x_rot, exact_m1) &&
         sh_signs == eg_signs && lw.sh_gate_up.K == eg.K) {
         launch_moe_bucket(P, use_t128_pre ? 128 : 64, use_inv_perm);
@@ -13091,11 +13332,29 @@ void Qwen4TPGroup::read_topk_logits(int M, int K, float* out_vals, int* out_idxs
 }
 
 void Qwen4TPGroup::read_all_logits(float* dst, int rows) {
-    if (tp_size_ == 1 || last_was_mtp_) {
+    if (tp_size_ == 1) {
         ranks_[0]->read_all_logits(dst, rows);
         return;
     }
     const int V = cfg_.vocab_size;
+    if (last_was_mtp_) {
+        auto& r0 = *ranks_[0];
+        const int eff_V = r0.has_shadow_lm_head_ ? r0.lm_head_draft_.N : r0.vocab_local_;
+        if (eff_V == V) {
+            r0.read_all_logits(dst, rows);
+            return;
+        }
+        r0.ensure_logits_d2h_stage((size_t)rows * (size_t)eff_V);
+        r0.l0_.d2h(r0.logits_d2h_stage_.get(), r0.d_logits_, (size_t)rows * (size_t)eff_V * sizeof(float));
+        r0.l0_.sync();
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        for (int m = 0; m < rows; ++m) {
+            float* row_dst = dst + (size_t)m * (size_t)V;
+            std::memcpy(row_dst, r0.logits_d2h_stage_.get() + (size_t)m * (size_t)eff_V, (size_t)eff_V * sizeof(float));
+            std::fill(row_dst + eff_V, row_dst + V, neg_inf);
+        }
+        return;
+    }
     // Every stage exists before the first copy is queued, then all ranks copy side by side.
     for (auto& rk : ranks_) rk->ensure_logits_d2h_stage((size_t)rows * rk->vocab_local_);
     for (auto& rk : ranks_) {
