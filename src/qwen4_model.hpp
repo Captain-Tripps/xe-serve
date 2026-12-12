@@ -534,28 +534,33 @@ public:
     // zero overhead on XeBit / INT8 checkpoints. Every loaded kernel is verified 0-spill via zeKernelGetProperties.
     bool is_exl3_ = false;
     bool exl3_loaded_ = false;
+    bool exl3_dense_i8_ = true;
+    int  exl3_moe_pre_tile_ = 0; // 0 = auto, 32 = force 32M (128-GRF), 128 = force 128M (256-GRF)
     Exl3PrefillDtype exl3_prefill_dtype_ = Exl3PrefillDtype::Auto;
     ze_module_handle_t mod_exl3_     = nullptr; // 256-GRF prefill GEMMs
-    ze_module_handle_t mod_exl3_128_ = nullptr; // 128-GRF prep/glue + decode/verify
+    ze_module_handle_t mod_exl3_128_ = nullptr; // 128-GRF prep/glue + decode/verify + 32M MoE prefill
     ze_kernel_handle_t k_exl3_in_f16_        = nullptr;
     ze_kernel_handle_t k_exl3_in_i8_         = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_f16_    = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_gu_f16_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_i8_     = nullptr;
     ze_kernel_handle_t k_exl3_moe_silu_f16_  = nullptr;
     ze_kernel_handle_t k_exl3_moe_silu_i8_   = nullptr;
     ze_kernel_handle_t k_exl3_moe_red_       = nullptr;
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_dec_{};     // b4..b16 (128-GRF)
     std::array<ze_kernel_handle_t, 9> k_exl3_lmhead_dec_{};    // b8,b10,b12,b16 (128-GRF)
-    std::array<ze_kernel_handle_t, 9> k_exl3_moe_dec_{};       // b4..b12 (128-GRF)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_dec_{};       // b4..b12 (128-GRF, grouped M=1..16 + dual gate/up)
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_i8_{};  // b4..b10 (256-GRF)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8_{};    // b4..b10 (256-GRF)
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_f16_{}; // b4..b16 (256-GRF)
-    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_f16_{};   // b4..b12 (256-GRF)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_f16_{};   // b4..b12 (256-GRF, 128M tile)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre32_f16_{}; // b4..b12 (128-GRF, 32M tile)
     Q4Linear lm_head_exl3_;
-    void* d_exl3_a_f16_    = nullptr; // [max(M*max_lin_k, P_max*max(H,I_moe))] FP16
+    void* d_exl3_a_f16_    = nullptr; // [max(M*max_lin_k, P_max*max(H,I_moe), 2*P_dec*H)] FP16
+    size_t exl3_a_f16_elems_ = 0;
     void* d_exl3_sx_       = nullptr; // [max((max_lin_k/128)*M, (max(H,I_moe)/128)*P_max)] FP32
     void* d_exl3_xhat_     = nullptr; // [max(M, P_max)] FP32
-    void* d_exl3_part_out_ = nullptr; // [M, max_part_n] BF16 for multi-part EXL3 dense M>1
+    void* d_exl3_part_out_ = nullptr; // [M, max_part_n] BF16 for multi-part EXL3 dense M>1 (if any)
 
     // Kernels from qwen4_ops.cl
     ze_kernel_handle_t k_embed_rep4_ = nullptr;
@@ -1565,7 +1570,8 @@ private:
     void launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot,
                                void* pre_xi8 = nullptr, void* pre_sx = nullptr);
     void launch_exl3_linear(const Q4Linear& lin, void* x, void* out, int M, bool exact_m1 = false);
-    void launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false);
+    void launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false,
+                         bool grp_ready = false, bool grp_m16 = false, int grp_stride = 0);
     void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M);
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
     void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
@@ -1676,6 +1682,9 @@ private:
         const bool top8 = (cfg_.top_k == 8 && cfg_.num_experts == 256);
         if (top8 && k_router_group_m16_ == nullptr) return false;
         if (!top8 && (k_router_gen_ == nullptr || kMaxSingleVerifyM * cfg_.top_k > 256)) return false;
+        if (eg.is_exl3) {
+            return lw.exp_exl3_up.is_exl3 && ed.is_exl3;
+        }
         const bool fold_sh = (std::getenv("XE_NO_MOE_SH_FOLD") == nullptr &&
             eg.bits == 4 && ed.bits == 4 && lw.sh_gate_up.bits == 4 && lw.sh_down.bits == 4 &&
             lw.sh_gate_up.K == eg.K && lw.sh_gate_up.N == 2 * I &&
@@ -1738,6 +1747,14 @@ private:
     void* mlp_hc_rot_signs(const Q4LayerWeights& lw, int M, bool allow_m16 = false) const {
         if (cfg_.num_experts == 0) return nullptr;
         const Q4MoE& eg = lw.exp_gate_up;
+        if (eg.is_exl3) {
+            // Unpacked int8_had128 shared expert reuses MLP HC fused FWHT128 rotation (-40 launches/tok!).
+            if (linear_takes_prerot(lw.sh_gate_up, M) && lw.sh_gate_up.K == cfg_.hidden_size &&
+                hc_can_fuse_rot(lw.mlp_hc, M, allow_m16)) {
+                return lw.sh_gate_up.signs ? lw.sh_gate_up.signs : signs_by_k_.at(lw.sh_gate_up.K);
+            }
+            return nullptr;
+        }
         if (!hc_can_fuse_rot(lw.mlp_hc, M, allow_m16) || !(eg.bits == 4 || eg.bits == 3) || eg.K != cfg_.hidden_size) return nullptr;
         if (M > 8 && !moe_m16_single_pass_ok(lw)) return nullptr;
         // At M=1, qwen4_router_gemv_topk8_m1 rotates d_moe_x_rot_ in WG 64 without a global barrier.

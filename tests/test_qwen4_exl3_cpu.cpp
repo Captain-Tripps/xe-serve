@@ -139,15 +139,22 @@ void test_prefill_policy_matrix() {
         // fp16 policy is ALWAYS fp16
         check(!exl3_prefill_uses_int8(Exl3PrefillDtype::Fp16, b2, false, false), "dense fp16");
         check(!exl3_prefill_uses_int8(Exl3PrefillDtype::Fp16, b2, true,  false), "moe fp16");
-        // auto policy: int8 ONLY on routed MoE with bits2 in {8, 10}
-        const bool exp_auto_moe = (b2 == 8 || b2 == 10);
+        // auto policy: exact fp16 for routed MoE & dense EXL3 (faster & 0 dKL on 256-expert MoE)
         check(!exl3_prefill_uses_int8(Exl3PrefillDtype::Auto, b2, false, false), "dense auto fp16");
-        check(exl3_prefill_uses_int8(Exl3PrefillDtype::Auto, b2, true, false) == exp_auto_moe, "moe auto policy");
-        // int8 policy: int8 on all bits2 <= 10, fp16 on bits2 >= 12
+        check(!exl3_prefill_uses_int8(Exl3PrefillDtype::Auto, b2, true,  false), "moe auto fp16");
+        // int8 policy: opt-in int8 on all bits2 <= 10, fp16 on bits2 >= 12
         const bool exp_i8 = (b2 <= 10);
         check(exl3_prefill_uses_int8(Exl3PrefillDtype::Int8, b2, false, false) == exp_i8, "dense int8 policy");
         check(exl3_prefill_uses_int8(Exl3PrefillDtype::Int8, b2, true,  false) == exp_i8, "moe int8 policy");
+        // dense spine i8_had128 eligibility: bits2 >= 12 only
+        check(exl3_dense_i8_eligible_bits2(b2) == (b2 >= 12), "dense i8 eligible bits2 >= 12");
     }
+    check(exl3_parse_dense_i8_env(nullptr) == true, "dense_i8 null -> true");
+    check(exl3_parse_dense_i8_env("") == true, "dense_i8 empty -> true");
+    check(exl3_parse_dense_i8_env("1") == true, "dense_i8 1 -> true");
+    check(exl3_parse_dense_i8_env("0") == false, "dense_i8 0 -> false");
+    expect_throw([] { (void)exl3_parse_dense_i8_env("true"); }, "reject dense_i8 true");
+    expect_throw([] { (void)exl3_parse_dense_i8_env("2"); }, "reject dense_i8 2");
 }
 
 // Reconstruct raw HF 16x16 tiles back from packed 128-K super-tile for ALL 9 bitrates
@@ -389,11 +396,91 @@ void test_cpu_cold_pool_affinity_reset() {
 
 } // namespace
 
+void test_unpack_part_to_i8_had128() {
+    std::mt19937 rng(0x51A7E18Cu);
+    std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+    const int K = 256, N = 256;
+    std::vector<uint16_t> suh(K), svh(N);
+    std::vector<int8_t> signs(K);
+    for (int k = 0; k < K; ++k) {
+        suh[k] = exl3_f32_to_f16(dist(rng) + (k & 1 ? 0.08f : -0.08f));
+        signs[k] = (rng() & 1u) ? int8_t{1} : int8_t{-1};
+    }
+    for (int n = 0; n < N; ++n) svh[n] = exl3_f32_to_f16(dist(rng) + (n & 1 ? -0.1f : 0.1f));
+
+    for (int bits2 : {5, 8, 12, 14, 16}) {
+        const size_t n_u16 = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(8 * bits2);
+        std::vector<uint16_t> raw(n_u16);
+        for (auto& v : raw) v = (uint16_t)(rng() & 0xFFFFu);
+
+        // Reference FP32 path: decode T -> left H128 * suh -> right H128 * svh -> signs * H128 -> row INT8
+        std::vector<float> T;
+        exl3_decode_raw_trellis_to_T(raw.data(), K, N, bits2, T);
+        std::vector<float> su_f(K), sv_f(N);
+        for (int k = 0; k < K; ++k) su_f[k] = exl3_f16_to_f32(suh[k]);
+        for (int n = 0; n < N; ++n) sv_f[n] = exl3_f16_to_f32(svh[n]);
+        float col[128];
+        for (int k0 = 0; k0 < K; k0 += 128) {
+            for (int n = 0; n < N; ++n) {
+                for (int j = 0; j < 128; ++j) col[j] = T[(size_t)(k0 + j) * N + n];
+                exl3_fwht_inplace(col, 128);
+                for (int j = 0; j < 128; ++j) T[(size_t)(k0 + j) * N + n] = col[j] * su_f[k0 + j];
+            }
+        }
+        std::vector<float> W_ref((size_t)N * K);
+        for (int k = 0; k < K; ++k) {
+            float* row = T.data() + (size_t)k * N;
+            for (int n0 = 0; n0 < N; n0 += 128) exl3_fwht_inplace(row + n0, 128);
+            for (int n = 0; n < N; ++n) W_ref[(size_t)n * K + k] = row[n] * sv_f[n];
+        }
+        std::vector<float> W_rot = W_ref;
+        for (int n = 0; n < N; ++n) {
+            for (int k0 = 0; k0 < K; k0 += 128) {
+                for (int j = 0; j < 128; ++j) W_rot[(size_t)n * K + k0 + j] *= (float)signs[k0 + j];
+                exl3_fwht_inplace(W_rot.data() + (size_t)n * K + k0, 128);
+            }
+        }
+
+        // Fast multi-threaded cache-tiled unpacker under test
+        std::vector<int8_t> q_fast((size_t)N * K);
+        std::vector<float>  s_fast(N);
+        exl3_unpack_part_to_i8_had128(raw.data(), suh.data(), svh.data(), signs.data(),
+                                      K, N, bits2, q_fast.data(), s_fast.data(), 2);
+
+        // Verify dot product y = W_ref @ x vs (q_fast * s_fast) @ FWHT128(signs * x)
+        std::vector<float> x(K), x_rot(K);
+        for (int k = 0; k < K; ++k) x[k] = dist(rng);
+        for (int k0 = 0; k0 < K; k0 += 128) {
+            for (int j = 0; j < 128; ++j) x_rot[k0 + j] = x[k0 + j] * (float)signs[k0 + j];
+            exl3_fwht_inplace(x_rot.data() + k0, 128);
+        }
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (int n = 0; n < N; ++n) {
+            double y_ref = 0.0, y_i8 = 0.0;
+            for (int k = 0; k < K; ++k) {
+                y_ref += (double)W_ref[(size_t)n * K + k] * (double)x[k];
+                y_i8  += (double)q_fast[(size_t)n * K + k] * (double)s_fast[n] * (double)x_rot[k];
+            }
+            dot += y_ref * y_i8;
+            na  += y_ref * y_ref;
+            nb  += y_i8  * y_i8;
+        }
+        const double cos_sim = dot / std::sqrt(na * nb);
+        check(cos_sim > 0.99985, "exl3_unpack_part_to_i8_had128 matmul cosine > 0.99985");
+    }
+    expect_throw([&] {
+        std::vector<int8_t> q(128 * 128);
+        std::vector<float> s(128);
+        exl3_unpack_part_to_i8_had128(nullptr, suh.data(), svh.data(), signs.data(), 128, 128, 16, q.data(), s.data());
+    }, "exl3_unpack_part_to_i8_had128 rejects null pointer");
+}
+
 int main() {
     test_config_parser();
     test_prefill_policy_matrix();
     test_supertile_repacker_all_9_bitrates();
     test_unpack_matrix_bf16();
+    test_unpack_part_to_i8_had128();
     test_unpack_embed_tokens_bf16();
     test_exl3_vec_avx2_alu_parity();
     test_cpu_cold_pool_affinity_reset();

@@ -107,8 +107,8 @@ inline constexpr size_t exl3_supertile_words(int K, int N, int bits2) noexcept {
 // =========================================================================
 
 enum class Exl3PrefillDtype {
-    Auto = 0, // INT8 (W8 x g128 A8) for routed MoE bits2 in {8, 10}; exact FP16 for bits2 <= 7, bits2 >= 12 spine, lm_head
-    Int8 = 1, // INT8 (W8 x g128 A8) for all bits2 <= 10 (K <= 5); exact FP16 for bits2 >= 12 and lm_head
+    Auto = 0, // Exact FP16 DPAS for routed MoE & dense EXL3 (measured +5.1%..8.8% faster & 0 dKL on 256-expert MoE vs W8xA8)
+    Int8 = 1, // Opt-in Zero-Bias INT8 (W8 x g128 A8) for all bits2 <= 10 (K <= 5); exact FP16 for bits2 >= 12 and lm_head
     Fp16 = 2  // Exact FP16 DPAS everywhere
 };
 
@@ -134,18 +134,30 @@ inline Exl3PrefillDtype parse_exl3_prefill_dtype(const char* raw) {
 
 inline constexpr bool exl3_prefill_uses_int8(Exl3PrefillDtype policy, int bits2,
                                              bool is_routed_moe, bool is_lm_head = false) noexcept {
+    (void)is_routed_moe;
     if (is_lm_head) return false;
     if (!exl3_valid_bits2(bits2)) return false;
     if (bits2 >= 12) return false; // K >= 6 always exact FP16 DPAS
     switch (policy) {
         case Exl3PrefillDtype::Fp16:
-            return false;
         case Exl3PrefillDtype::Auto:
-            return is_routed_moe && (bits2 == 8 || bits2 == 10);
+            return false;
         case Exl3PrefillDtype::Int8:
             return bits2 <= 10;
     }
     return false;
+}
+
+inline bool exl3_parse_dense_i8_env(const char* raw) {
+    if (raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "1") == 0) return true;
+    if (std::strcmp(raw, "0") == 0) return false;
+    throw std::runtime_error("Fail-closed: XE_EXL3_DENSE_I8 must be 0 or 1 (got '" + std::string(raw) + "')");
+}
+
+// Dense spine projections with bits2 >= 12 (>= 6.0 bpw) unpack cleanly into native fused int8_had128
+// (367 TOPS W8A8 prefill, fused qkvz/qkv/sh_gate_up, fused HC/GDN/QSA/SiLU rotations, 0 B extra VRAM at 8.0b).
+inline constexpr bool exl3_dense_i8_eligible_bits2(int bits2) noexcept {
+    return exl3_valid_bits2(bits2) && bits2 >= 12;
 }
 
 // =========================================================================
@@ -734,53 +746,212 @@ inline std::array<int, 256> exl3_bit_end_positions(int bits2) {
     return ends;
 }
 
+struct Exl3BitWindow {
+    uint8_t w0;
+    uint8_t w1;
+    uint8_t bo;
+    uint8_t dst; // tensor_core_perm[j] in 0..255
+};
+
+inline std::array<Exl3BitWindow, 256> exl3_make_bit_windows(int bits2) {
+    const auto& perm = exl3_tensor_core_perm();
+    const auto  ends = exl3_bit_end_positions(bits2);
+    const int nbits  = 128 * bits2;
+    const int nwords = 4 * bits2;
+    std::array<Exl3BitWindow, 256> win{};
+    for (int j = 0; j < 256; ++j) {
+        int start = ends[static_cast<size_t>(j)] - 16;
+        if (start < 0) start += nbits;
+        const int w0 = start >> 5;
+        const int bo = start & 31;
+        const int w1 = (w0 + 1 == nwords) ? 0 : (w0 + 1);
+        win[static_cast<size_t>(j)] = {
+            static_cast<uint8_t>(w0),
+            static_cast<uint8_t>(w1),
+            static_cast<uint8_t>(bo),
+            static_cast<uint8_t>(perm[static_cast<size_t>(j)])
+        };
+    }
+    return win;
+}
+
+inline void exl3_decode_tile16_fast(const uint16_t* tile, int nwords,
+                                    const std::array<Exl3BitWindow, 256>& win,
+                                    const std::array<float, 65536>& lut,
+                                    float* dst_base, size_t dst_stride) noexcept {
+    uint32_t words[64]; // max 4 * 16 = 64
+    for (int w = 0; w < nwords; ++w) {
+        words[w] = static_cast<uint32_t>(tile[2 * w]) |
+                   (static_cast<uint32_t>(tile[2 * w + 1]) << 16);
+    }
+    float tile_out[256];
+    for (int j = 0; j < 256; ++j) {
+        const auto& b = win[static_cast<size_t>(j)];
+        uint32_t st;
+        if (b.bo <= 16u) {
+            st = (words[b.w0] >> (16u - b.bo)) & 0xFFFFu;
+        } else {
+            st = ((words[b.w0] << (b.bo - 16u)) | (words[b.w1] >> (48u - b.bo))) & 0xFFFFu;
+        }
+        tile_out[b.dst] = lut[st];
+    }
+    for (int rr = 0; rr < 16; ++rr) {
+        std::memcpy(dst_base + static_cast<size_t>(rr) * dst_stride, tile_out + rr * 16, 16 * sizeof(float));
+    }
+}
+
 // Decodes raw HF EXL3 trellis [K/16, N/16, 8*bits2] uint16 -> exact FP32 T[K, N] (pre-H128).
 inline void exl3_decode_raw_trellis_to_T(const uint16_t* raw_u16, int K, int N, int bits2,
                                          std::vector<float>& T_kn) {
     if (!exl3_valid_bits2(bits2) || K <= 0 || (K & 15) != 0 || N <= 0 || (N & 15) != 0) {
         throw std::runtime_error("Fail-closed: exl3_decode_raw_trellis_to_T invalid geometry/bits2");
     }
-    const auto& perm = exl3_tensor_core_perm();
     const auto& lut  = exl3_mul1_lut();
-    const auto  ends = exl3_bit_end_positions(bits2);
-    const int tk = K / 16;
-    const int tn = N / 16;
-    const int nw16 = 8 * bits2;
-    const int nbits = 128 * bits2;
+    const auto  win  = exl3_make_bit_windows(bits2);
+    const int tk     = K / 16;
+    const int tn     = N / 16;
+    const int nw16   = 8 * bits2;
+    const int nwords = 4 * bits2;
 
     T_kn.assign(static_cast<size_t>(K) * static_cast<size_t>(N), 0.0f);
-    std::vector<uint8_t> bits(static_cast<size_t>(nbits));
-
     for (int r = 0; r < tk; ++r) {
         for (int c = 0; c < tn; ++c) {
             const uint16_t* tile = raw_u16 + (static_cast<size_t>(r) * static_cast<size_t>(tn) +
                                               static_cast<size_t>(c)) * static_cast<size_t>(nw16);
-            for (int w = 0; w < nw16 / 2; ++w) {
-                const uint32_t u = static_cast<uint32_t>(tile[2 * w]) |
-                                   (static_cast<uint32_t>(tile[2 * w + 1]) << 16);
-                for (int b = 0; b < 32; ++b) {
-                    bits[static_cast<size_t>(w * 32 + b)] = static_cast<uint8_t>((u >> (31 - b)) & 1u);
+            exl3_decode_tile16_fast(tile, nwords, win, lut,
+                                    T_kn.data() + static_cast<size_t>(r * 16) * static_cast<size_t>(N) + static_cast<size_t>(c * 16),
+                                    static_cast<size_t>(N));
+        }
+    }
+}
+
+// Fast multi-threaded cache-tiled EXL3 -> native int8_had128 unpacker for dense spine layers (bits2 >= 12):
+//   W(k, n)      = suh[k] * (H128 * T * H128)[k, n] * svh[n]
+//   w'[n, k]     = FWHT128_k(signs[k] * W(k, n))   (per 128-K block)
+//   out_s[n]     = max(|w'[n, :]|, 1e-12) / 127.0
+//   out_q[n, k]  = clamp(lrintf(w'[n, k] / out_s[n]), -127, 127)
+// Processes 128-N stripes in parallel with only ~1-2 MiB scratch per thread (zero full FP32 matrix allocation).
+inline void exl3_unpack_part_to_i8_had128(const uint16_t* raw_u16,
+                                          const uint16_t* suh_f16,
+                                          const uint16_t* svh_f16,
+                                          const int8_t* signs_k,
+                                          int K, int N, int bits2,
+                                          int8_t* out_q,
+                                          float* out_s,
+                                          int num_threads = 0) {
+    if (!exl3_valid_bits2(bits2) || K <= 0 || (K & 127) != 0 || N <= 0 || (N & 127) != 0) {
+        throw std::runtime_error("Fail-closed: exl3_unpack_part_to_i8_had128 invalid geometry/bits2 (K=" +
+                                 std::to_string(K) + ", N=" + std::to_string(N) + ", bits2=" + std::to_string(bits2) + ")");
+    }
+    if (!raw_u16 || !suh_f16 || !svh_f16 || !signs_k || !out_q || !out_s) {
+        throw std::runtime_error("Fail-closed: exl3_unpack_part_to_i8_had128 null pointer");
+    }
+    const auto& lut  = exl3_mul1_lut();
+    const auto  win  = exl3_make_bit_windows(bits2);
+    const int n_kblk = K / 128;
+    const int n_nblk = N / 128;
+    const int tn     = N / 16;
+    const int nw16   = 8 * bits2;
+    const int nwords = 4 * bits2;
+
+    std::vector<float> suh(static_cast<size_t>(K));
+    std::vector<float> svh(static_cast<size_t>(N));
+    for (int k = 0; k < K; ++k) suh[static_cast<size_t>(k)] = exl3_f16_to_f32(suh_f16[k]);
+    for (int n = 0; n < N; ++n) svh[static_cast<size_t>(n)] = exl3_f16_to_f32(svh_f16[n]);
+
+    auto run_nblks = [&](int nb0, int nb1) {
+        alignas(64) float tile128[128 * 128];
+        std::vector<float> w_stripe(128u * static_cast<size_t>(K));
+        for (int nb = nb0; nb < nb1; ++nb) {
+            const int n0 = nb * 128;
+            const float* sv_blk = svh.data() + n0;
+            for (int kb = 0; kb < n_kblk; ++kb) {
+                const int k0 = kb * 128;
+                const float* su_blk = suh.data() + k0;
+                const int8_t* sg_blk = signs_k + k0;
+
+                // 1. Decode 8x8 trellis tiles into 128x128 L1-resident block
+                for (int kt = 0; kt < 8; ++kt) {
+                    const size_t tr_row = static_cast<size_t>(kb * 8 + kt) * static_cast<size_t>(tn) + static_cast<size_t>(nb * 8);
+                    for (int nt = 0; nt < 8; ++nt) {
+                        const uint16_t* tsrc = raw_u16 + (tr_row + static_cast<size_t>(nt)) * static_cast<size_t>(nw16);
+                        exl3_decode_tile16_fast(tsrc, nwords, win, lut,
+                                                tile128 + static_cast<size_t>(kt * 16) * 128u + static_cast<size_t>(nt * 16),
+                                                128u);
+                    }
+                }
+
+                // 2. Left H128 along K (vectorized across 128 columns n=0..127)
+                for (int len = 1; len < 128; len <<= 1) {
+                    for (int i = 0; i < 128; i += 2 * len) {
+                        for (int j = 0; j < len; ++j) {
+                            float* r0 = tile128 + static_cast<size_t>(i + j) * 128u;
+                            float* r1 = tile128 + static_cast<size_t>(i + j + len) * 128u;
+                            for (int c = 0; c < 128; ++c) {
+                                const float a = r0[c];
+                                const float b = r1[c];
+                                r0[c] = a + b;
+                                r1[c] = a - b;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Apply (1/sqrt(128)) * suh[k], Right H128 along N, apply svh[n] * signs[k], transpose -> w_stripe[128, K]
+                for (int k = 0; k < 128; ++k) {
+                    float* row = tile128 + static_cast<size_t>(k) * 128u;
+                    const float su = su_blk[k] * kExl3InvSqrt128;
+                    for (int c = 0; c < 128; ++c) row[c] *= su;
+                    exl3_fwht_inplace(row, 128);
+                    const float sg = static_cast<float>(sg_blk[k]);
+                    for (int c = 0; c < 128; ++c) {
+                        w_stripe[static_cast<size_t>(c) * static_cast<size_t>(K) + static_cast<size_t>(k0 + k)] =
+                            (row[c] * sv_blk[c]) * sg;
+                    }
+                }
+
+                // 4. Fold int8_had128 FWHT128 along K for this 128-K block
+                for (int c = 0; c < 128; ++c) {
+                    exl3_fwht_inplace(w_stripe.data() + static_cast<size_t>(c) * static_cast<size_t>(K) + k0, 128);
                 }
             }
-            float tile_out[256];
-            for (int j = 0; j < 256; ++j) {
-                const int end = ends[static_cast<size_t>(j)];
-                uint32_t st = 0;
-                for (int b = 0; b < 16; ++b) {
-                    int idx = (end - 16 + b) % nbits;
-                    if (idx < 0) idx += nbits;
-                    st = (st << 1) | bits[static_cast<size_t>(idx)];
+
+            // 5. Per-row symmetric INT8 quantization into out_q[n0..n0+127, K] and out_s[n0..n0+127]
+            for (int c = 0; c < 128; ++c) {
+                const float* wr = w_stripe.data() + static_cast<size_t>(c) * static_cast<size_t>(K);
+                float amax = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    const float a = std::fabs(wr[k]);
+                    if (a > amax) amax = a;
                 }
-                tile_out[perm[static_cast<size_t>(j)]] = lut[st & 0xFFFFu];
-            }
-            for (int rr = 0; rr < 16; ++rr) {
-                for (int cc = 0; cc < 16; ++cc) {
-                    T_kn[static_cast<size_t>(r * 16 + rr) * static_cast<size_t>(N) +
-                         static_cast<size_t>(c * 16 + cc)] = tile_out[rr * 16 + cc];
+                const float sc = std::max(amax, 1e-12f) / 127.0f;
+                const float inv = 1.0f / sc;
+                out_s[n0 + c] = sc;
+                int8_t* dst = out_q + static_cast<size_t>(n0 + c) * static_cast<size_t>(K);
+                for (int k = 0; k < K; ++k) {
+                    const long q = std::lrintf(wr[k] * inv);
+                    dst[k] = static_cast<int8_t>(q > 127 ? 127 : (q < -127 ? -127 : q));
                 }
             }
         }
+    };
+
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    int nt = (num_threads > 0) ? num_threads : std::max(1, std::min(16, hw > 0 ? hw : 4));
+    nt = std::max(1, std::min(nt, n_nblk));
+    if (nt <= 1 || static_cast<size_t>(K) * static_cast<size_t>(N) < (1ULL << 19)) {
+        run_nblks(0, n_nblk);
+        return;
     }
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(nt - 1));
+    for (int t = 1; t < nt; ++t) {
+        const int nb0 = (t * n_nblk) / nt;
+        const int nb1 = ((t + 1) * n_nblk) / nt;
+        workers.emplace_back([=]() { run_nblks(nb0, nb1); });
+    }
+    run_nblks(0, n_nblk / nt);
+    for (auto& w : workers) w.join();
 }
 
 // Reconstructs a full EXL3 matrix into HF [N, K] BF16 layout:
