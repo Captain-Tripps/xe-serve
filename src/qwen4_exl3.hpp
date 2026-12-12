@@ -1091,4 +1091,288 @@ inline void exl3_unpack_embed_tokens_bf16(const uint16_t* trellis_u16,
     for (auto& w : workers) w.join();
 }
 
+// =========================================================================
+// EXL3 3-Tier MoE Cache Layout, Auto-Sizer, & XEPK v1 NVMe Backing Contract
+// =========================================================================
+
+inline constexpr int kExl3MoeTensorsPerLayer = 9; // gate.{q,suh,svh}, up.{q,suh,svh}, down.{q,suh,svh}
+inline constexpr size_t kExl3PackAlign = 4096;
+inline constexpr size_t kExl3SubAlign  = 64;
+inline constexpr uint32_t kExl3PackVersion = 1;
+inline constexpr int kExl3PackMaxLayers = 250; // 64 + 250 * 16 = 4064 <= 4096
+
+struct Exl3MoeExpertLayout {
+    int H = 0;
+    int I = 0;
+    int bg = 0;
+    int bu = 0;
+    int bd = 0;
+    std::array<size_t, kExl3MoeTensorsPerLayer> tensor_bytes{}; // exact GPU slab bytes per expert
+    std::array<size_t, kExl3MoeTensorsPerLayer> sub_off{};      // 64B-aligned offset inside XEPK record
+    size_t vram_bytes = 0;                                       // sum(tensor_bytes)
+    size_t rec_bytes = 0;                                        // 4096B-aligned XEPK record stride per expert
+};
+
+inline Exl3MoeExpertLayout exl3_moe_expert_layout(int H, int I, int bg, int bu, int bd) {
+    if (H <= 0 || (H & 127) != 0 || I <= 0 || (I & 127) != 0) {
+        throw std::runtime_error("Fail-closed: exl3_moe_expert_layout requires positive H,I multiples of 128");
+    }
+    if (!exl3_moe_valid_bits2(bg) || !exl3_moe_valid_bits2(bu) || !exl3_moe_valid_bits2(bd)) {
+        throw std::runtime_error("Fail-closed: exl3_moe_expert_layout unsupported MoE bits2 (" +
+                                 std::to_string(bg) + "," + std::to_string(bu) + "," + std::to_string(bd) + ")");
+    }
+    Exl3MoeExpertLayout lay;
+    lay.H = H;
+    lay.I = I;
+    lay.bg = bg;
+    lay.bu = bu;
+    lay.bd = bd;
+    lay.tensor_bytes = {
+        exl3_supertile_words(H, I, bg) * sizeof(uint32_t),
+        static_cast<size_t>(H) * sizeof(uint16_t),
+        static_cast<size_t>(I) * sizeof(uint16_t),
+        exl3_supertile_words(H, I, bu) * sizeof(uint32_t),
+        static_cast<size_t>(H) * sizeof(uint16_t),
+        static_cast<size_t>(I) * sizeof(uint16_t),
+        exl3_supertile_words(I, H, bd) * sizeof(uint32_t),
+        static_cast<size_t>(I) * sizeof(uint16_t),
+        static_cast<size_t>(H) * sizeof(uint16_t),
+    };
+    size_t off = 0;
+    size_t raw = 0;
+    for (int t = 0; t < kExl3MoeTensorsPerLayer; ++t) {
+        off = (off + kExl3SubAlign - 1u) / kExl3SubAlign * kExl3SubAlign;
+        lay.sub_off[static_cast<size_t>(t)] = off;
+        off += lay.tensor_bytes[static_cast<size_t>(t)];
+        raw += lay.tensor_bytes[static_cast<size_t>(t)];
+    }
+    lay.vram_bytes = raw;
+    lay.rec_bytes = (off + kExl3PackAlign - 1u) / kExl3PackAlign * kExl3PackAlign;
+    return lay;
+}
+
+struct Exl3MoeLayerSpec {
+    int H = 0;
+    int I = 0;
+    int bg = 0;
+    int bu = 0;
+    int bd = 0;
+};
+
+struct Exl3MoeAutoSizeResult {
+    uint64_t bytes_per_expert_all_layers = 0;
+    uint64_t total_routed_bytes = 0;
+    bool full_fits = false;
+    std::vector<std::vector<int>> groups; // residency classes (grouped by exact (H,I,bg,bu,bd))
+    std::vector<int> class_slots;         // S per class
+    uint64_t total_slab_bytes = 0;
+};
+
+inline Exl3MoeAutoSizeResult exl3_moe_plan_autosize(const std::vector<Exl3MoeLayerSpec>& layers,
+                                                    int E, int requested_slots, bool global_policy,
+                                                    int float_slots, uint64_t free_bytes,
+                                                    uint64_t max_alloc_bytes = 0) {
+    if (layers.empty() || E <= 0) {
+        throw std::runtime_error("Fail-closed: exl3_moe_plan_autosize requires layers and E > 0");
+    }
+    Exl3MoeAutoSizeResult res;
+    std::vector<Exl3MoeExpertLayout> lays;
+    lays.reserve(layers.size());
+    std::unordered_map<std::string, size_t> by_sig;
+    for (size_t l = 0; l < layers.size(); ++l) {
+        const auto& sp = layers[l];
+        auto lay = exl3_moe_expert_layout(sp.H, sp.I, sp.bg, sp.bu, sp.bd);
+        res.bytes_per_expert_all_layers += lay.vram_bytes;
+        const std::string key = std::to_string(sp.H) + ":" + std::to_string(sp.I) + ":" +
+                                std::to_string(sp.bg) + ":" + std::to_string(sp.bu) + ":" + std::to_string(sp.bd);
+        auto it = by_sig.find(key);
+        if (it == by_sig.end()) {
+            it = by_sig.emplace(key, res.groups.size()).first;
+            res.groups.emplace_back();
+        }
+        res.groups[it->second].push_back(static_cast<int>(l));
+        lays.push_back(lay);
+    }
+    res.total_routed_bytes = res.bytes_per_expert_all_layers * static_cast<uint64_t>(E);
+    res.full_fits = (free_bytes >= res.total_routed_bytes);
+    const double n_real = (res.bytes_per_expert_all_layers > 0)
+                              ? (static_cast<double>(free_bytes) / static_cast<double>(res.bytes_per_expert_all_layers))
+                              : 0.0;
+    res.class_slots.resize(res.groups.size(), 0);
+    for (size_t c = 0; c < res.groups.size(); ++c) {
+        const int Lc = static_cast<int>(res.groups[c].size());
+        int sc = (requested_slots > 0) ? (requested_slots * Lc + (global_policy ? 0 : float_slots))
+                                       : static_cast<int>(std::floor(n_real * static_cast<double>(Lc)));
+        const auto& lay0 = lays[static_cast<size_t>(res.groups[c][0])];
+        if (max_alloc_bytes > 0) {
+            uint64_t cap = UINT64_MAX;
+            for (size_t tb : lay0.tensor_bytes) {
+                if (tb > 0) cap = std::min<uint64_t>(cap, max_alloc_bytes / tb);
+            }
+            if (sc > 0 && static_cast<uint64_t>(sc) > cap) sc = static_cast<int>(cap);
+        }
+        res.class_slots[c] = sc;
+        if (sc > 0) res.total_slab_bytes += static_cast<uint64_t>(sc) * lay0.vram_bytes;
+    }
+    return res;
+}
+
+// Software Castagnoli CRC32C (0x82F63B78) for XEPK v1 header integrity.
+inline uint32_t exl3_crc32c(const void* data, size_t len, uint32_t seed = 0u) noexcept {
+    static const std::array<uint32_t, 256> tbl = []() {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b) c = (c & 1u) ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
+            t[i] = c;
+        }
+        return t;
+    }();
+    uint32_t crc = ~seed;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) crc = tbl[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+    return ~crc;
+}
+
+inline uint64_t exl3_fnv1a64(uint64_t h, const void* data, size_t len) noexcept {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+struct Exl3PackLayerDesc {
+    uint64_t file_off = 0;
+    uint32_t rec_bytes = 0;
+    uint16_t bg = 0;
+    uint16_t bu = 0;
+    uint16_t bd = 0;
+    uint16_t reserved = 0;
+};
+static_assert(sizeof(Exl3PackLayerDesc) == 24 || sizeof(Exl3PackLayerDesc) == 16, "Exl3PackLayerDesc size");
+
+struct Exl3PackHeader {
+    uint32_t version = kExl3PackVersion;
+    uint32_t num_layers = 0;
+    uint32_t num_experts = 0;
+    uint32_t hidden_size = 0;
+    uint32_t intermediate_size = 0;
+    uint64_t identity_hash = 0;
+    uint64_t total_payload_bytes = 0;
+    std::vector<Exl3PackLayerDesc> layers;
+};
+
+inline void exl3_pack_put_u16(uint8_t* dst, uint16_t v) noexcept { std::memcpy(dst, &v, 2); }
+inline void exl3_pack_put_u32(uint8_t* dst, uint32_t v) noexcept { std::memcpy(dst, &v, 4); }
+inline void exl3_pack_put_u64(uint8_t* dst, uint64_t v) noexcept { std::memcpy(dst, &v, 8); }
+inline uint16_t exl3_pack_get_u16(const uint8_t* src) noexcept { uint16_t v; std::memcpy(&v, src, 2); return v; }
+inline uint32_t exl3_pack_get_u32(const uint8_t* src) noexcept { uint32_t v; std::memcpy(&v, src, 4); return v; }
+inline uint64_t exl3_pack_get_u64(const uint8_t* src) noexcept { uint64_t v; std::memcpy(&v, src, 8); return v; }
+
+// Builds the expected XEPK v1 header + 4 KiB-aligned per-layer file offsets.
+inline Exl3PackHeader exl3_pack_build_header(const std::vector<Exl3MoeLayerSpec>& specs,
+                                             int E, uint64_t identity_hash) {
+    if (specs.empty() || static_cast<int>(specs.size()) > kExl3PackMaxLayers || E <= 0) {
+        throw std::runtime_error("Fail-closed: exl3_pack_build_header invalid layer/expert count");
+    }
+    Exl3PackHeader hdr;
+    hdr.version = kExl3PackVersion;
+    hdr.num_layers = static_cast<uint32_t>(specs.size());
+    hdr.num_experts = static_cast<uint32_t>(E);
+    hdr.hidden_size = static_cast<uint32_t>(specs[0].H);
+    hdr.intermediate_size = static_cast<uint32_t>(specs[0].I);
+    hdr.identity_hash = identity_hash;
+    hdr.layers.resize(specs.size());
+
+    uint64_t cur_off = kExl3PackAlign;
+    for (size_t l = 0; l < specs.size(); ++l) {
+        if (specs[l].H != specs[0].H || specs[l].I != specs[0].I) {
+            throw std::runtime_error("Fail-closed: XEPK v1 requires uniform (H, I) across routed layers");
+        }
+        const auto lay = exl3_moe_expert_layout(specs[l].H, specs[l].I, specs[l].bg, specs[l].bu, specs[l].bd);
+        auto& d = hdr.layers[l];
+        d.file_off = cur_off;
+        d.rec_bytes = static_cast<uint32_t>(lay.rec_bytes);
+        d.bg = static_cast<uint16_t>(specs[l].bg);
+        d.bu = static_cast<uint16_t>(specs[l].bu);
+        d.bd = static_cast<uint16_t>(specs[l].bd);
+        d.reserved = 0;
+        cur_off += static_cast<uint64_t>(E) * lay.rec_bytes;
+    }
+    hdr.total_payload_bytes = cur_off - kExl3PackAlign;
+    return hdr;
+}
+
+// Serializes an XEPK v1 header into an exact 4096-byte page with CRC32C at bytes [56..59].
+inline std::array<uint8_t, kExl3PackAlign> exl3_pack_encode_header(const Exl3PackHeader& hdr) {
+    if (hdr.layers.size() != hdr.num_layers || hdr.num_layers == 0 || hdr.num_layers > kExl3PackMaxLayers) {
+        throw std::runtime_error("Fail-closed: exl3_pack_encode_header invalid layer count");
+    }
+    std::array<uint8_t, kExl3PackAlign> page{};
+    page[0] = 'X'; page[1] = 'E'; page[2] = 'P'; page[3] = 'K';
+    exl3_pack_put_u32(page.data() +  4, hdr.version);
+    exl3_pack_put_u32(page.data() +  8, hdr.num_layers);
+    exl3_pack_put_u32(page.data() + 12, hdr.num_experts);
+    exl3_pack_put_u32(page.data() + 16, hdr.hidden_size);
+    exl3_pack_put_u32(page.data() + 20, hdr.intermediate_size);
+    exl3_pack_put_u64(page.data() + 24, hdr.identity_hash);
+    exl3_pack_put_u64(page.data() + 32, hdr.total_payload_bytes);
+    // bytes [40..55] reserved = 0; [56..59] header_crc32c; [60..63] reserved = 0
+    for (size_t l = 0; l < hdr.layers.size(); ++l) {
+        uint8_t* p = page.data() + 64 + l * 16;
+        exl3_pack_put_u64(p +  0, hdr.layers[l].file_off);
+        exl3_pack_put_u32(p +  8, hdr.layers[l].rec_bytes);
+        p[12] = static_cast<uint8_t>(hdr.layers[l].bg);
+        p[13] = static_cast<uint8_t>(hdr.layers[l].bu);
+        p[14] = static_cast<uint8_t>(hdr.layers[l].bd);
+        p[15] = 0;
+    }
+    const size_t crc_span = 64 + hdr.layers.size() * 16;
+    const uint32_t crc = exl3_crc32c(page.data(), crc_span);
+    exl3_pack_put_u32(page.data() + 56, crc);
+    return page;
+}
+
+// Strict fail-closed validation of an on-disk XEPK v1 4096-byte header page + file size against expected header.
+inline bool exl3_pack_validate_header(const uint8_t* page, size_t page_len, uint64_t actual_file_size,
+                                      const Exl3PackHeader& expect, std::string* reason = nullptr) noexcept {
+    auto fail = [&](const char* msg) -> bool {
+        if (reason) *reason = msg;
+        return false;
+    };
+    if (page == nullptr || page_len < kExl3PackAlign) return fail("header page truncated");
+    if (page[0] != 'X' || page[1] != 'E' || page[2] != 'P' || page[3] != 'K') return fail("bad magic");
+    if (exl3_pack_get_u32(page + 4) != kExl3PackVersion) return fail("version mismatch");
+    const uint32_t nl = exl3_pack_get_u32(page + 8);
+    if (nl != expect.num_layers || nl == 0 || nl > kExl3PackMaxLayers) return fail("layer count mismatch");
+    if (exl3_pack_get_u32(page + 12) != expect.num_experts) return fail("expert count mismatch");
+    if (exl3_pack_get_u32(page + 16) != expect.hidden_size) return fail("hidden_size mismatch");
+    if (exl3_pack_get_u32(page + 20) != expect.intermediate_size) return fail("intermediate_size mismatch");
+    if (exl3_pack_get_u64(page + 24) != expect.identity_hash) return fail("identity_hash mismatch");
+    const uint64_t payload = exl3_pack_get_u64(page + 32);
+    if (payload != expect.total_payload_bytes) return fail("payload_bytes mismatch");
+    if (actual_file_size != kExl3PackAlign + expect.total_payload_bytes) return fail("file size mismatch");
+
+    // Verify CRC32C with crc field zeroed
+    const uint32_t stored_crc = exl3_pack_get_u32(page + 56);
+    std::array<uint8_t, kExl3PackAlign> tmp{};
+    std::memcpy(tmp.data(), page, kExl3PackAlign);
+    exl3_pack_put_u32(tmp.data() + 56, 0u);
+    const uint32_t calc_crc = exl3_crc32c(tmp.data(), 64 + static_cast<size_t>(nl) * 16);
+    if (stored_crc != calc_crc) return fail("header crc32c mismatch");
+
+    for (size_t l = 0; l < nl; ++l) {
+        const uint8_t* p = page + 64 + l * 16;
+        const auto& ed = expect.layers[l];
+        if (exl3_pack_get_u64(p + 0) != ed.file_off) return fail("layer file_off mismatch");
+        if (exl3_pack_get_u32(p + 8) != ed.rec_bytes) return fail("layer rec_bytes mismatch");
+        if (p[12] != static_cast<uint8_t>(ed.bg) ||
+            p[13] != static_cast<uint8_t>(ed.bu) ||
+            p[14] != static_cast<uint8_t>(ed.bd)) return fail("layer bits2 mismatch");
+    }
+    return true;
+}
+
 } // namespace xe2

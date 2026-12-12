@@ -3,14 +3,18 @@
 
 #include "../src/qwen4_exl3.hpp"
 #include "../src/qwen4_moe_cpu_cold.hpp"
+#include "../src/qwen4_moe_residency.hpp"
+#include "../src/qwen4_moe_tiers.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace xe2;
@@ -475,6 +479,273 @@ void test_unpack_part_to_i8_had128() {
     }, "exl3_unpack_part_to_i8_had128 rejects null pointer");
 }
 
+void test_exl3_moe_cache_layout_and_autosize() {
+    const int H = 2048, I = 512, E = 256;
+    for (int b2 : {4, 5, 6, 7, 8, 10, 12}) {
+        const auto lay = exl3_moe_expert_layout(H, I, b2, b2, b2);
+        const size_t q_bytes = exl3_supertile_words(H, I, b2) * sizeof(uint32_t);
+        check(lay.tensor_bytes[0] == q_bytes, "gate q_pack bytes");
+        check(lay.tensor_bytes[1] == (size_t)H * 2, "gate suh bytes");
+        check(lay.tensor_bytes[2] == (size_t)I * 2, "gate svh bytes");
+        check(lay.tensor_bytes[3] == q_bytes, "up q_pack bytes");
+        check(lay.tensor_bytes[6] == exl3_supertile_words(I, H, b2) * sizeof(uint32_t), "down q_pack bytes");
+        check(lay.vram_bytes == 3 * q_bytes + 3 * ((size_t)H + (size_t)I) * 2, "total vram_bytes");
+        check((lay.rec_bytes % kExl3PackAlign) == 0, "rec_bytes 4 KiB aligned");
+        for (int t = 0; t < kExl3MoeTensorsPerLayer; ++t) {
+            check((lay.sub_off[(size_t)t] % kExl3SubAlign) == 0, "sub_off 64B aligned");
+            if (t + 1 < kExl3MoeTensorsPerLayer) {
+                check(lay.sub_off[(size_t)t] + lay.tensor_bytes[(size_t)t] <= lay.sub_off[(size_t)(t + 1)],
+                      "sub_off non-overlapping");
+            } else {
+                check(lay.sub_off[(size_t)t] + lay.tensor_bytes[(size_t)t] <= lay.rec_bytes,
+                      "last tensor fits in rec_bytes");
+            }
+        }
+    }
+    expect_throw([] { (void)exl3_moe_expert_layout(2048, 512, 14, 8, 8); }, "reject b14 MoE");
+    expect_throw([] { (void)exl3_moe_expert_layout(2000, 512, 8, 8, 8); }, "reject unaligned H");
+
+    std::vector<Exl3MoeLayerSpec> uniform40(40, {H, I, 8, 8, 8});
+    const uint64_t b580_free = 6ULL << 30;
+    const auto u_res = exl3_moe_plan_autosize(uniform40, E, /*requested_slots=*/0, /*global=*/true, 64, b580_free);
+    check(u_res.groups.size() == 1 && u_res.groups[0].size() == 40, "uniform 40 layers -> 1 class");
+    check(!u_res.full_fits, "6 GiB free does not full-fit 15.15 GiB");
+    check(u_res.total_slab_bytes <= b580_free && u_res.total_slab_bytes > b580_free - (128ULL << 20),
+          "auto-sizer fills free VRAM tightly");
+    check(u_res.class_slots[0] > 3500 && u_res.class_slots[0] < 4200, "B580 auto slot count sanity");
+
+    std::vector<Exl3MoeLayerSpec> mixed;
+    for (int i = 0; i < 10; ++i) mixed.push_back({H, I, 6, 6, 8});
+    for (int i = 0; i < 20; ++i) mixed.push_back({H, I, 5, 5, 6});
+    for (int i = 0; i < 10; ++i) mixed.push_back({H, I, 4, 4, 4});
+    const uint64_t b570_free = 4ULL << 30;
+    const auto m_res = exl3_moe_plan_autosize(mixed, E, 0, true, 64, b570_free);
+    check(m_res.groups.size() == 3, "heterogeneous layers -> 3 residency classes");
+    check(m_res.total_slab_bytes <= b570_free, "heterogeneous slabs stay within free_bytes");
+    check(m_res.class_slots[1] >= m_res.class_slots[0] * 2 - 2 && m_res.class_slots[1] <= m_res.class_slots[0] * 2 + 2,
+          "proportional slot sizing across mixed classes");
+
+    const auto f_res = exl3_moe_plan_autosize(uniform40, E, 0, true, 64, 20ULL << 30);
+    check(f_res.full_fits, "20 GiB free full-fits 15.15 GiB EXL3");
+
+    MoeResidency res_g(2, 128, 140, 4, /*global=*/true);
+    int ids0[4] = {0, 1, 2, 3};
+    auto p0 = res_g.route_decode(0, ids0, 4, 4, 1);
+    check(p0.n_distinct == 4 && p0.loads.size() == 4, "cold decode loads 4 experts");
+    auto p0_hit = res_g.route_decode(0, ids0, 4, 4, 2);
+    check(p0_hit.loads.empty(), "repeat decode is 100% cache hit");
+    for (int i = 0; i < 4; ++i) check(p0_hit.slot_ids[i] == p0.slot_ids[i], "same slot ids on hit");
+    // Fill all 140 slots across both layers, then trigger LRU eviction cleanly.
+    uint64_t clk = 3;
+    for (int b = 4; b < 128; b += 4) {
+        int batch[4] = {b, b + 1, b + 2, b + 3};
+        auto pb = res_g.route_decode(0, batch, 4, 4, clk++);
+        check(pb.loads.size() == 4, "layer 0 fills slots");
+    }
+    for (int b = 0; b < 24; b += 4) {
+        int batch[4] = {b, b + 1, b + 2, b + 3};
+        auto pb = res_g.route_decode(1, batch, 4, 4, clk++);
+        check(pb.loads.size() == 4, "layer 1 fills & evicts slots cleanly");
+        for (int i = 0; i < 4; ++i) check(pb.slot_ids[i] >= 0 && pb.slot_ids[i] < 140, "evicted slot ids in range");
+    }
+}
+
+void test_exl3_xepk_header_and_packed_tier_store() {
+    const int H = 128, I = 128, E = 4;
+    std::vector<Exl3MoeLayerSpec> specs = {{H, I, 4, 4, 6}, {H, I, 8, 8, 8}};
+    std::vector<Exl3MoeExpertLayout> lays = {
+        exl3_moe_expert_layout(H, I, 4, 4, 6),
+        exl3_moe_expert_layout(H, I, 8, 8, 8),
+    };
+    const uint64_t id_hash = 0x1122334455667788ULL;
+    const Exl3PackHeader hdr = exl3_pack_build_header(specs, E, id_hash);
+    const auto page = exl3_pack_encode_header(hdr);
+    const uint64_t fsz = kExl3PackAlign + hdr.total_payload_bytes;
+    check(exl3_pack_validate_header(page.data(), page.size(), fsz, hdr), "XEPK valid header");
+
+    {
+        auto bad = page; bad[0] = 'Z';
+        check(!exl3_pack_validate_header(bad.data(), bad.size(), fsz, hdr), "reject bad magic");
+    }
+    {
+        auto bad = page; bad[70] ^= 0x01;
+        check(!exl3_pack_validate_header(bad.data(), bad.size(), fsz, hdr), "reject CRC32C tamper");
+    }
+    check(!exl3_pack_validate_header(page.data(), page.size(), fsz - 4096, hdr), "reject truncated file size");
+    {
+        Exl3PackHeader wrong_id = hdr; wrong_id.identity_hash ^= 1ULL;
+        check(!exl3_pack_validate_header(page.data(), page.size(), fsz, wrong_id), "reject identity mismatch");
+    }
+
+    const std::string tmp_path = "/tmp/xe_test_xepk_" + std::to_string((long)::getpid()) + ".xepk";
+    std::vector<std::vector<uint8_t>> expected_recs(2);
+    std::mt19937 rng(0xE3E3u);
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        check(ofs.good(), "open temp XEPK");
+        ofs.write(reinterpret_cast<const char*>(page.data()), (std::streamsize)page.size());
+        for (size_t l = 0; l < 2; ++l) {
+            expected_recs[l].resize((size_t)E * lays[l].rec_bytes);
+            for (auto& b : expected_recs[l]) b = static_cast<uint8_t>(rng() & 0xFFu);
+            ofs.write(reinterpret_cast<const char*>(expected_recs[l].data()), (std::streamsize)expected_recs[l].size());
+        }
+        ofs.close();
+    }
+
+    std::vector<std::vector<uint8_t>> owned_bufs;
+    auto alloc_aligned = [&](size_t bytes) -> uint8_t* {
+        owned_bufs.emplace_back(bytes + kMoeIoAlign);
+        uintptr_t p = reinterpret_cast<uintptr_t>(owned_bufs.back().data());
+        p = (p + kMoeIoAlign - 1u) & ~(uintptr_t)(kMoeIoAlign - 1u);
+        return reinterpret_cast<uint8_t*>(p);
+    };
+    std::vector<std::vector<MoeColdRow>> cold(2);
+    std::vector<std::vector<size_t>> sub_off(2);
+    for (size_t l = 0; l < 2; ++l) {
+        cold[l].push_back({0u, hdr.layers[l].file_off, (size_t)hdr.layers[l].rec_bytes});
+        sub_off[l].assign(lays[l].sub_off.begin(), lays[l].sub_off.end());
+    }
+    try {
+        MoeTierStore store(E, cold, {tmp_path}, /*host_slots=*/4, /*ring_slots=*/4, alloc_aligned,
+                           expected_recs[0].data(), /*threads=*/2, "buffered", nullptr, nullptr, sub_off);
+        check(store.tensors(0) == kExl3MoeTensorsPerLayer && store.tensors(1) == kExl3MoeTensorsPerLayer,
+              "packed store reports 9 tensors/layer");
+        check(store.slot_bytes() == std::max(lays[0].rec_bytes, lays[1].rec_bytes), "packed store exact slot_bytes");
+
+        for (int l = 0; l < 2; ++l) {
+            int exps[2] = {1, 3};
+            const uint8_t* out_ptrs[2 * kExl3MoeTensorsPerLayer]{};
+            store.resolve_decode(l, exps, 2, out_ptrs);
+            for (int i = 0; i < 2; ++i) {
+                const uint8_t* ref = expected_recs[(size_t)l].data() + (size_t)exps[i] * lays[(size_t)l].rec_bytes;
+                for (int t = 0; t < kExl3MoeTensorsPerLayer; ++t) {
+                    const uint8_t* got = out_ptrs[i * kExl3MoeTensorsPerLayer + t];
+                    const uint8_t* exp_t = ref + lays[(size_t)l].sub_off[(size_t)t];
+                    check(std::memcmp(got, exp_t, lays[(size_t)l].tensor_bytes[(size_t)t]) == 0,
+                          "XEPK Tier-3 packed decode tensor bytes exact match");
+                }
+            }
+        }
+        const uint8_t* hold_ptrs[kExl3MoeTensorsPerLayer]{};
+        int hold_slot = -1;
+        check(store.try_acquire_tier2(1, 3, hold_ptrs, hold_slot) && hold_slot >= 0, "tier2 hit for (1,3)");
+        const uint8_t* ref13 = expected_recs[1].data() + 3u * lays[1].rec_bytes;
+        for (int t = 0; t < kExl3MoeTensorsPerLayer; ++t) {
+            check(std::memcmp(hold_ptrs[t], ref13 + lays[1].sub_off[(size_t)t], lays[1].tensor_bytes[(size_t)t]) == 0,
+                  "tier2 hold tensor exact match");
+        }
+        store.release_tier2_hold(hold_slot);
+    } catch (...) {
+        ::unlink(tmp_path.c_str());
+        throw;
+    }
+    ::unlink(tmp_path.c_str());
+}
+
+void test_exl3_cpu_cold_supertile_parity() {
+    std::mt19937 rng(0xC01DE3u);
+    std::uniform_real_distribution<float> xdist(-0.5f, 0.5f);
+    std::uniform_real_distribution<float> sdist(0.5f, 1.5f);
+    const int H = 256, I = 128;
+
+    auto make_proj = [&](int K, int N, int bits2,
+                         std::vector<uint16_t>& raw,
+                         std::vector<uint32_t>& pack,
+                         std::vector<uint16_t>& suh,
+                         std::vector<uint16_t>& svh) {
+        raw.resize((size_t)(K / 16) * (size_t)(N / 16) * (size_t)(8 * bits2));
+        for (auto& v : raw) v = static_cast<uint16_t>(rng());
+        exl3_pack_supertile(raw.data(), K, N, bits2, pack, 1);
+        suh.resize((size_t)K);
+        svh.resize((size_t)N);
+        for (int k = 0; k < K; ++k) suh[(size_t)k] = exl3_f32_to_f16(((rng() & 1u) ? 1.0f : -1.0f) * sdist(rng));
+        for (int n = 0; n < N; ++n) svh[(size_t)n] = exl3_f32_to_f16(((rng() & 1u) ? 1.0f : -1.0f) * sdist(rng));
+    };
+
+    auto ref_matvec = [&](const uint16_t* x_bf16, const uint16_t* raw, const uint16_t* suh, const uint16_t* svh,
+                          int K, int N, int bits2) -> std::vector<float> {
+        std::vector<float> T;
+        exl3_decode_raw_trellis_to_T(raw, K, N, bits2, T);
+        std::vector<float> xh((size_t)K);
+        for (int k = 0; k < K; ++k) xh[(size_t)k] = exl3_bf16_to_f32(x_bf16[k]) * exl3_f16_to_f32(suh[k]);
+        for (int k0 = 0; k0 < K; k0 += 128) exl3_fwht_inplace(xh.data() + k0, 128);
+        std::vector<float> y((size_t)N, 0.0f);
+        for (int k = 0; k < K; ++k) {
+            for (int n = 0; n < N; ++n) y[(size_t)n] += xh[(size_t)k] * T[(size_t)k * (size_t)N + (size_t)n];
+        }
+        for (int n0 = 0; n0 < N; n0 += 128) exl3_fwht_inplace(y.data() + n0, 128);
+        for (int n = 0; n < N; ++n) y[(size_t)n] *= exl3_f16_to_f32(svh[n]);
+        return y;
+    };
+
+    std::vector<uint16_t> x_bf16((size_t)2 * H);
+    for (auto& v : x_bf16) v = exl3_f32_to_bf16_rtne(xdist(rng));
+
+    for (int bits2 : {4, 6, 8}) {
+        std::vector<uint16_t> raw_g, su_g, sv_g, raw_u, su_u, sv_u, raw_d, su_d, sv_d;
+        std::vector<uint32_t> pack_g, pack_u, pack_d;
+        make_proj(H, I, bits2, raw_g, pack_g, su_g, sv_g);
+        make_proj(H, I, bits2, raw_u, pack_u, su_u, sv_u);
+        make_proj(I, H, bits2, raw_d, pack_d, su_d, sv_d);
+
+        auto rg = ref_matvec(x_bf16.data(), raw_g.data(), su_g.data(), sv_g.data(), H, I, bits2);
+        auto ru = ref_matvec(x_bf16.data(), raw_u.data(), su_u.data(), sv_u.data(), H, I, bits2);
+        std::vector<uint16_t> act_ref((size_t)I);
+        for (int i = 0; i < I; ++i) {
+            const float g = exl3_bf16_to_f32(exl3_f32_to_bf16_rtne(rg[(size_t)i]));
+            const float u = exl3_bf16_to_f32(exl3_f32_to_bf16_rtne(ru[(size_t)i]));
+            act_ref[(size_t)i] = exl3_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
+        }
+        auto rd = ref_matvec(act_ref.data(), raw_d.data(), su_d.data(), sv_d.data(), I, H, bits2);
+
+        CpuColdExpertTask tk{};
+        tk.row = 0;
+        tk.topk_w = 0.75f;
+        tk.is_exl3 = true;
+        tk.exl3_bg = bits2;
+        tk.exl3_bu = bits2;
+        tk.exl3_bd = bits2;
+        tk.W_g = pack_g.data(); tk.Suh_g = su_g.data(); tk.Svh_g = sv_g.data();
+        tk.W_u = pack_u.data(); tk.Suh_u = su_u.data(); tk.Svh_u = sv_u.data();
+        tk.W_d = pack_d.data(); tk.Suh_d = su_d.data(); tk.Svh_d = sv_d.data();
+
+        std::vector<float> y_scalar((size_t)H, 0.0f), y_auto((size_t)H, 0.0f);
+        cpu_cold_eval_exl3_expert_sync(CpuColdIsa::Scalar, x_bf16.data(), tk, I, H, y_scalar.data());
+        cpu_cold_eval_exl3_expert_sync(CpuColdIsa::Auto,   x_bf16.data(), tk, I, H, y_auto.data());
+
+        double dot_ref = 0.0, na = 0.0, nb = 0.0, max_isa_diff = 0.0;
+        for (int c = 0; c < H; ++c) {
+            const double rv = (double)rd[(size_t)c] * (double)tk.topk_w;
+            const double av = (double)y_auto[(size_t)c];
+            dot_ref += rv * av;
+            na += rv * rv;
+            nb += av * av;
+            max_isa_diff = std::max(max_isa_diff, std::fabs((double)y_scalar[(size_t)c] - av));
+        }
+        const double cos_ref = dot_ref / std::sqrt(na * nb);
+        check(cos_ref > 0.9999, "EXL3 CPU-cold supertile expert vs exact FP32 cos > 0.9999");
+        check(max_isa_diff < 1e-3, "EXL3 CPU-cold scalar vs AVX2 parity");
+
+        CpuColdMoePool pool(4, H, I, CpuColdMoeMode::ExactW4A15, CpuColdIsa::Auto, 10);
+        std::vector<uint16_t> out_pool((size_t)H, 0);
+        pool.submit_async(x_bf16.data(), &tk, 1, nullptr, 1, I, H, out_pool.data());
+        pool.wait();
+        for (int c = 0; c < H; ++c) {
+            check(out_pool[(size_t)c] == cpu_cold_f32_to_bf16_rtne(y_auto[(size_t)c]),
+                  "CpuColdMoePool N-split 1-task EXL3 exact BF16 match");
+        }
+        CpuColdExpertTask tks2[2] = {tk, tk};
+        tks2[1].row = 1;
+        tks2[1].topk_w = 0.25f;
+        std::vector<uint16_t> out_pool2((size_t)2 * H, 0);
+        pool.submit_async(x_bf16.data(), tks2, 2, nullptr, 2, I, H, out_pool2.data());
+        pool.wait();
+        for (int c = 0; c < H; ++c) {
+            check(out_pool2[(size_t)c] == out_pool[(size_t)c], "CpuColdMoePool 2-task row 0 match");
+        }
+    }
+}
+
 int main() {
     test_config_parser();
     test_prefill_policy_matrix();
@@ -484,6 +755,9 @@ int main() {
     test_unpack_embed_tokens_bf16();
     test_exl3_vec_avx2_alu_parity();
     test_cpu_cold_pool_affinity_reset();
+    test_exl3_moe_cache_layout_and_autosize();
+    test_exl3_xepk_header_and_packed_tier_store();
+    test_exl3_cpu_cold_supertile_parity();
     std::printf("[PASS] test_qwen4_exl3_cpu (%d checks)\n", g_pass);
     return 0;
 }

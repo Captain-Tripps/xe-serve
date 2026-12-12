@@ -197,6 +197,19 @@ inline constexpr bool cpu_cold_moe_layer_eligible(int gu_bits, int dn_bits, bool
            gu_K == H && gu_N == 2 * I && dn_N == H;
 }
 
+inline constexpr bool cpu_cold_exl3_bits2_supported(int bits2) noexcept {
+    return bits2 == 4 || bits2 == 6 || bits2 == 8;
+}
+
+inline constexpr bool cpu_cold_exl3_layer_eligible(int bg, int bu, int bd, int top_k, int H, int I) noexcept {
+    return cpu_cold_exl3_bits2_supported(bg) &&
+           cpu_cold_exl3_bits2_supported(bu) &&
+           cpu_cold_exl3_bits2_supported(bd) &&
+           top_k >= 1 && top_k <= kCpuColdMaxTopK &&
+           H > 0 && (H & 127) == 0 &&
+           I > 0 && (I & 127) == 0;
+}
+
 inline constexpr bool cpu_cold_moe_step_eligible(int M, int step_decode_rows, int top_k) noexcept {
     return M >= 1 && M <= 8 && M <= step_decode_rows &&
            top_k >= 1 && top_k <= kCpuColdMaxTopK &&
@@ -962,8 +975,9 @@ inline void cpu_cold_xebit_gemv_kslice(int bits, CpuColdIsa isa,
 struct CpuColdExpertTask {
     int row = 0;                       // token index m in [0, M)
     float topk_w = 0.0f;               // router weight for this (m, top_k) pair
-    int gu_bits = 4;                   // 3 (XeBit3) or 4 (XeBit4)
-    int dn_bits = 4;                   // 3 (XeBit3) or 4 (XeBit4)
+    bool is_exl3 = false;              // true = native EXL3 super-tiled expert (uses W_g/u/d + Suh/Svh)
+    int gu_bits = 4;                   // XeBit: 3 or 4
+    int dn_bits = 4;                   // XeBit: 3 or 4
     const uint32_t* W_gu = nullptr;    // [3*(H/32), 2*I] for 3b or [H/8, 2*I] for 4b
     const uint16_t* U_gu = nullptr;    // [H/64, 2*I]
     const float*    D_gu = nullptr;    // [2*I]
@@ -972,6 +986,19 @@ struct CpuColdExpertTask {
     const uint16_t* U_dn = nullptr;    // [I/64, H]
     const float*    D_dn = nullptr;    // [H]
     const float*    Bias_dn = nullptr; // [H] or nullptr
+    // Native EXL3 (mul1) fields (used when is_exl3 == true):
+    int exl3_bg = 0;                   // gate bits2 in {4, 6, 8}
+    int exl3_bu = 0;                   // up bits2 in {4, 6, 8}
+    int exl3_bd = 0;                   // down bits2 in {4, 6, 8}
+    const uint32_t* W_g = nullptr;
+    const uint16_t* Suh_g = nullptr;
+    const uint16_t* Svh_g = nullptr;
+    const uint32_t* W_u = nullptr;
+    const uint16_t* Suh_u = nullptr;
+    const uint16_t* Svh_u = nullptr;
+    const uint32_t* W_d = nullptr;
+    const uint16_t* Suh_d = nullptr;
+    const uint16_t* Svh_d = nullptr;
 };
 
 struct CpuColdStats {
@@ -1354,6 +1381,175 @@ inline void exl3_vec_gemv_alu(CpuColdIsa isa, int kbits,
     (void)use_avx2;
 }
 
+inline float cpu_cold_f16_to_f32(uint16_t h) noexcept {
+    const uint32_t s = static_cast<uint32_t>(h >> 15) << 31;
+    uint32_t e = (h >> 10) & 0x1Fu;
+    uint32_t m = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (e == 0) {
+        if (m == 0) {
+            bits = s;
+        } else {
+            e = 1;
+            while ((m & 0x400u) == 0) { m <<= 1; --e; }
+            m &= 0x3FFu;
+            bits = s | ((e + (127u - 15u)) << 23) | (m << 13);
+        }
+    } else if (e == 31) {
+        bits = s | 0x7F800000u | (m << 13);
+    } else {
+        bits = s | ((e + (127u - 15u)) << 23) | (m << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline void cpu_cold_fwht128_inplace_f32(float* v, int K) noexcept {
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    for (int base = 0; base < K; base += 128) {
+        float* p = v + base;
+        for (int len = 1; len < 128; len <<= 1) {
+            for (int i = 0; i < 128; i += 2 * len) {
+                for (int j = 0; j < len; ++j) {
+                    const float a = p[i + j];
+                    const float b = p[i + j + len];
+                    p[i + j] = a + b;
+                    p[i + j + len] = a - b;
+                }
+            }
+        }
+        for (int i = 0; i < 128; ++i) p[i] *= kInvSqrt128;
+    }
+}
+
+// Prepares pre-permuted rotated input xp_all[K] for exl3_vec_gemv_alu from BF16 x[K] and FP16 suh[K].
+// Returns sum(x_rot) so callers can remove the 0.268-LSB integer-510 DC bias cleanly.
+inline float cpu_cold_exl3_prep_input(const uint16_t* x_bf16, const uint16_t* suh_f16,
+                                      float* x_rot_tmp, float* xp_all, int K) noexcept {
+    for (int k = 0; k < K; ++k) {
+        x_rot_tmp[k] = cpu_cold_bf16_to_f32(x_bf16[k]) * cpu_cold_f16_to_f32(suh_f16[k]);
+    }
+    cpu_cold_fwht128_inplace_f32(x_rot_tmp, K);
+    float x_sum = 0.0f;
+    const int nt_k = K / 16;
+    for (int tk = 0; tk < nt_k; ++tk) {
+        const float* xr = x_rot_tmp + tk * 16;
+        float* xp = xp_all + tk * 16;
+        for (int c = 0; c < 4; ++c) {
+            const float v0 = xr[2 * c + 0];
+            const float v1 = xr[2 * c + 1];
+            const float v2 = xr[2 * c + 8];
+            const float v3 = xr[2 * c + 9];
+            xp[c * 4 + 0] = v0;
+            xp[c * 4 + 1] = v1;
+            xp[c * 4 + 2] = v2;
+            xp[c * 4 + 3] = v3;
+            x_sum += v0 + v1 + v2 + v3;
+        }
+    }
+    return x_sum;
+}
+
+// Extracts 16-column strip `tn` across all K/16 tiles from GPU super-tile W_pack[(K/128)*(2*bits2), N]
+// into [K/16, 8*kbits] u32 for exl3_vec_gemv_alu (bits2 in {4, 6, 8} => kbits in {2, 3, 4}).
+inline void cpu_cold_exl3_extract_strip(const uint32_t* __restrict__ W_pack,
+                                        int K, int N, int bits2, int tn,
+                                        uint32_t* __restrict__ strip_out) noexcept {
+    const int kbits = bits2 / 2;
+    const int wpt = 8 * kbits;
+    const int n_blk = K / 128;
+    const int rpb = 2 * bits2; // 4 * kbits
+    const size_t col_base = static_cast<size_t>(tn) * 16u;
+    uint32_t s_cat[32]; // max 2 * rpb = 32 for kbits = 4
+    for (int blk = 0; blk < n_blk; ++blk) {
+        const size_t blk_row0 = static_cast<size_t>(blk) * static_cast<size_t>(rpb);
+        for (int c0 = 0; c0 < 8; ++c0) {
+            for (int r = 0; r < rpb; ++r) {
+                const uint32_t* row_p = W_pack + (blk_row0 + static_cast<size_t>(r)) * static_cast<size_t>(N) + col_base;
+                s_cat[2 * r + 0] = row_p[c0];
+                s_cat[2 * r + 1] = row_p[c0 + 8];
+            }
+            for (int kt = 0; kt < 8; ++kt) {
+                uint32_t* dst = strip_out + static_cast<size_t>(blk * 8 + kt) * static_cast<size_t>(wpt) +
+                                static_cast<size_t>(c0 * kbits);
+                for (int m = 0; m < kbits; ++m) dst[m] = s_cat[kt * kbits + m];
+            }
+        }
+    }
+}
+
+// Evaluates y[n0..n1) = (FWHT128(exl3_gemv(xp_all, W_pack)) * svh)[n0..n1) in 128-N blocks
+// directly on GPU super-tiled EXL3 weights using exl3_vec_avx2_alu (bits2 in {4, 6, 8}).
+inline void cpu_cold_exl3_supertile_gemv_nblks(CpuColdIsa isa, int bits2,
+                                               const float* __restrict__ xp_all, float x_sum,
+                                               const uint32_t* __restrict__ W_pack,
+                                               const uint16_t* __restrict__ svh_f16,
+                                               uint32_t* __restrict__ strip_scratch,
+                                               float* __restrict__ y_out,
+                                               int K, int N, int nb_begin, int nb_end) noexcept {
+    // Exact DC bias correction: (1024 * C_MUL1 + D_MUL1) - (-510 * C_MUL1) = -0.0018157958984375f
+    constexpr float kDcCorr = -0.0018157958984375f;
+    const float dc_add = x_sum * kDcCorr;
+    const int kbits = bits2 / 2;
+    const int nt_k = K / 16;
+    for (int nb = nb_begin; nb < nb_end; ++nb) {
+        float* yb = y_out + nb * 128;
+        for (int t = 0; t < 8; ++t) {
+            const int tn = nb * 8 + t;
+            cpu_cold_exl3_extract_strip(W_pack, K, N, bits2, tn, strip_scratch);
+            exl3_vec_gemv_alu(isa, kbits, xp_all, strip_scratch, yb + t * 16, 0, 1, nt_k);
+        }
+        if (dc_add != 0.0f) {
+            for (int i = 0; i < 128; ++i) yb[i] += dc_add;
+        }
+        cpu_cold_fwht128_inplace_f32(yb, 128);
+        const uint16_t* sv = svh_f16 + nb * 128;
+        for (int i = 0; i < 128; ++i) yb[i] *= cpu_cold_f16_to_f32(sv[i]);
+    }
+}
+
+inline void cpu_cold_eval_exl3_expert_sync(CpuColdIsa isa,
+                                           const uint16_t* x_row_bf16,
+                                           const CpuColdExpertTask& task,
+                                           int I, int H,
+                                           float* out_f32_accum) {
+    if (!task.is_exl3 ||
+        !cpu_cold_exl3_bits2_supported(task.exl3_bg) ||
+        !cpu_cold_exl3_bits2_supported(task.exl3_bu) ||
+        !cpu_cold_exl3_bits2_supported(task.exl3_bd)) {
+        throw std::invalid_argument("cpu_cold_eval_exl3_expert_sync: unsupported EXL3 bits2");
+    }
+    const CpuColdIsa eff_isa = resolve_cpu_cold_isa(isa);
+    const int max_k = std::max(H, I);
+    std::vector<float> x_rot(static_cast<size_t>(max_k));
+    std::vector<float> xp(static_cast<size_t>(max_k));
+    std::vector<uint32_t> strip(static_cast<size_t>(max_k / 16) * 32u);
+    std::vector<float> g_out(static_cast<size_t>(I));
+    std::vector<float> u_out(static_cast<size_t>(I));
+    std::vector<uint16_t> act_bf16(static_cast<size_t>(I));
+    std::vector<float> d_out(static_cast<size_t>(H));
+
+    const float xg_sum = cpu_cold_exl3_prep_input(x_row_bf16, task.Suh_g, x_rot.data(), xp.data(), H);
+    cpu_cold_exl3_supertile_gemv_nblks(eff_isa, task.exl3_bg, xp.data(), xg_sum,
+                                       task.W_g, task.Svh_g, strip.data(), g_out.data(), H, I, 0, I / 128);
+    const float xu_sum = cpu_cold_exl3_prep_input(x_row_bf16, task.Suh_u, x_rot.data(), xp.data(), H);
+    cpu_cold_exl3_supertile_gemv_nblks(eff_isa, task.exl3_bu, xp.data(), xu_sum,
+                                       task.W_u, task.Svh_u, strip.data(), u_out.data(), H, I, 0, I / 128);
+    for (int i = 0; i < I; ++i) {
+        const float g = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(g_out[static_cast<size_t>(i)]));
+        const float u = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(u_out[static_cast<size_t>(i)]));
+        act_bf16[static_cast<size_t>(i)] = cpu_cold_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
+    }
+    const float xd_sum = cpu_cold_exl3_prep_input(act_bf16.data(), task.Suh_d, x_rot.data(), xp.data(), I);
+    cpu_cold_exl3_supertile_gemv_nblks(eff_isa, task.exl3_bd, xp.data(), xd_sum,
+                                       task.W_d, task.Svh_d, strip.data(), d_out.data(), I, H, 0, H / 128);
+    for (int c = 0; c < H; ++c) {
+        const float out_e = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(d_out[static_cast<size_t>(c)]));
+        out_f32_accum[c] += out_e * task.topk_w;
+    }
+}
+
 // Reset inherited single-CPU affinity mask on Linux worker threads (fixes OMP_PROC_BIND=close livelock
 // where OpenMP pins the main thread to 1 core and spawned std::thread workers inherit that 1-core mask).
 inline void cpu_cold_reset_worker_affinity_if_pinned() noexcept {
@@ -1397,6 +1593,7 @@ public:
             throw std::invalid_argument("CpuColdMoePool: max_H and max_I must be positive multiples of 128");
         }
         const int max_n = std::max(2 * max_I_, max_H_);
+        const int max_k = std::max(max_H_, max_I_);
         // Allocate nt_ scratch slots: [0 .. n_workers_-1] for workers, [n_workers_] for calling thread.
         scratch_.resize(static_cast<size_t>(nt_));
         for (auto& sc : scratch_) {
@@ -1406,11 +1603,20 @@ public:
             sc.qi.resize(static_cast<size_t>(max_I_ / 16));
             sc.dn.resize(static_cast<size_t>(max_H_));
             sc.ks_part.resize(static_cast<size_t>(max_n));
+            sc.exl3_xrot.resize(static_cast<size_t>(max_k));
+            sc.exl3_xp.resize(static_cast<size_t>(max_k));
+            sc.exl3_strip.resize(static_cast<size_t>(max_k / 16) * 32u);
         }
         row_qh_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_ / 16));
         ks_qi_.resize(static_cast<size_t>(max_I_ / 16));
         ks_act_bf16_.resize(static_cast<size_t>(max_I_));
         ks_act_rot_.resize(static_cast<size_t>(max_I_));
+        exl3_ks_xg_.resize(static_cast<size_t>(max_H_));
+        exl3_ks_xu_.resize(static_cast<size_t>(max_H_));
+        exl3_ks_xd_.resize(static_cast<size_t>(max_I_));
+        exl3_ks_g_.resize(static_cast<size_t>(max_I_));
+        exl3_ks_u_.resize(static_cast<size_t>(max_I_));
+        exl3_ks_d_.resize(static_cast<size_t>(max_H_));
         pair_out_.resize(static_cast<size_t>(kMaxPairs) * static_cast<size_t>(max_H_));
         final_f32_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
 
@@ -1472,28 +1678,49 @@ public:
         job_H_ = H;
         job_n_tasks_ = n_tasks;
         job_ed_signs_ = ed_signs;
+        job_x_bf16_ = x_rot_bf16;
         job_out_bf16_ = out_bf16;
+        job_is_exl3_ = tasks[0].is_exl3;
         row_used_.fill(0u);
         for (int i = 0; i < n_tasks; ++i) {
             if (tasks[i].row < 0 || tasks[i].row >= M) {
                 throw std::invalid_argument("CpuColdMoePool: task row out of range [0, M)");
             }
-            if ((tasks[i].gu_bits != 3 && tasks[i].gu_bits != 4) ||
-                (tasks[i].dn_bits != 3 && tasks[i].dn_bits != 4)) {
-                throw std::invalid_argument("CpuColdMoePool: task gu_bits and dn_bits must be 3 or 4");
+            if (tasks[i].is_exl3 != job_is_exl3_) {
+                throw std::invalid_argument("CpuColdMoePool: mixed EXL3 and XeBit tasks in one batch");
+            }
+            if (job_is_exl3_) {
+                if (!cpu_cold_exl3_bits2_supported(tasks[i].exl3_bg) ||
+                    !cpu_cold_exl3_bits2_supported(tasks[i].exl3_bu) ||
+                    !cpu_cold_exl3_bits2_supported(tasks[i].exl3_bd)) {
+                    throw std::invalid_argument("CpuColdMoePool: EXL3 task bits2 must be 4, 6, or 8");
+                }
+            } else {
+                if ((tasks[i].gu_bits != 3 && tasks[i].gu_bits != 4) ||
+                    (tasks[i].dn_bits != 3 && tasks[i].dn_bits != 4)) {
+                    throw std::invalid_argument("CpuColdMoePool: task gu_bits and dn_bits must be 3 or 4");
+                }
             }
             job_tasks_[static_cast<size_t>(i)] = tasks[i];
             row_used_[static_cast<size_t>(tasks[i].row)] = 1u;
         }
-        // Pre-quantize each active input row ONCE (shared across all cold experts for that row).
-        const int ng_h = H / 16;
-        for (int m = 0; m < M; ++m) {
-            if (row_used_[static_cast<size_t>(m)]) {
-                cpu_cold_quantize_x_groups_bf16(
-                    x_rot_bf16 + static_cast<size_t>(m) * static_cast<size_t>(H),
-                    row_qh_.data() + static_cast<size_t>(m) * static_cast<size_t>(ng_h),
-                    H);
+        if (!job_is_exl3_) {
+            // Pre-quantize each active input row ONCE (shared across all cold experts for that row).
+            const int ng_h = H / 16;
+            for (int m = 0; m < M; ++m) {
+                if (row_used_[static_cast<size_t>(m)]) {
+                    cpu_cold_quantize_x_groups_bf16(
+                        x_rot_bf16 + static_cast<size_t>(m) * static_cast<size_t>(H),
+                        row_qh_.data() + static_cast<size_t>(m) * static_cast<size_t>(ng_h),
+                        H);
+                }
             }
+        } else if (n_tasks == 1 && n_workers_ > 0) {
+            const auto& tk = job_tasks_[0];
+            const uint16_t* xr = job_x_bf16_ + static_cast<size_t>(tk.row) * static_cast<size_t>(H);
+            auto& sc = scratch_[static_cast<size_t>(n_workers_)];
+            exl3_ks_xg_sum_ = cpu_cold_exl3_prep_input(xr, tk.Suh_g, sc.exl3_xrot.data(), exl3_ks_xg_.data(), H);
+            exl3_ks_xu_sum_ = cpu_cold_exl3_prep_input(xr, tk.Suh_u, sc.exl3_xrot.data(), exl3_ks_xu_.data(), H);
         }
 
         active_ = true;
@@ -1567,6 +1794,9 @@ private:
         std::vector<CpuColdQuantXGroup> qi;
         std::vector<float> dn;
         std::vector<float> ks_part;
+        std::vector<float> exl3_xrot;
+        std::vector<float> exl3_xp;
+        std::vector<uint32_t> exl3_strip;
     };
 
     static inline void cpu_pause() noexcept {
@@ -1593,6 +1823,30 @@ private:
         const CpuColdExpertTask& tk = job_tasks_[static_cast<size_t>(task_idx)];
         const int H = job_H_;
         const int I = job_I_;
+        if (tk.is_exl3) {
+            const uint16_t* xr = job_x_bf16_ + static_cast<size_t>(tk.row) * static_cast<size_t>(H);
+            const float xg_sum = cpu_cold_exl3_prep_input(xr, tk.Suh_g, sc.exl3_xrot.data(), sc.exl3_xp.data(), H);
+            cpu_cold_exl3_supertile_gemv_nblks(isa_, tk.exl3_bg, sc.exl3_xp.data(), xg_sum,
+                                               tk.W_g, tk.Svh_g, sc.exl3_strip.data(), sc.gu.data(), H, I, 0, I / 128);
+            const float xu_sum = cpu_cold_exl3_prep_input(xr, tk.Suh_u, sc.exl3_xrot.data(), sc.exl3_xp.data(), H);
+            cpu_cold_exl3_supertile_gemv_nblks(isa_, tk.exl3_bu, sc.exl3_xp.data(), xu_sum,
+                                               tk.W_u, tk.Svh_u, sc.exl3_strip.data(), sc.gu.data() + I, H, I, 0, I / 128);
+            for (int i = 0; i < I; ++i) {
+                const float g = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(sc.gu[static_cast<size_t>(i)]));
+                const float u = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(sc.gu[static_cast<size_t>(I + i)]));
+                sc.act_bf16[static_cast<size_t>(i)] = cpu_cold_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
+            }
+            const float xd_sum = cpu_cold_exl3_prep_input(sc.act_bf16.data(), tk.Suh_d, sc.exl3_xrot.data(), sc.exl3_xp.data(), I);
+            cpu_cold_exl3_supertile_gemv_nblks(isa_, tk.exl3_bd, sc.exl3_xp.data(), xd_sum,
+                                               tk.W_d, tk.Svh_d, sc.exl3_strip.data(), sc.dn.data(), I, H, 0, H / 128);
+            float* dst = pair_out_.data() + static_cast<size_t>(task_idx) * static_cast<size_t>(H);
+            const float w = tk.topk_w;
+            for (int c = 0; c < H; ++c) {
+                const float out_e = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(sc.dn[static_cast<size_t>(c)]));
+                dst[c] = out_e * w;
+            }
+            return;
+        }
         const int n2 = 2 * I;
         const CpuColdQuantXGroup* qh = row_qh_.data() + static_cast<size_t>(tk.row) * static_cast<size_t>(H / 16);
 
@@ -1651,6 +1905,61 @@ private:
         const CpuColdExpertTask& tk = job_tasks_[0];
         const int H = job_H_;
         const int I = job_I_;
+        if (tk.is_exl3) {
+            auto& sc = scratch_[static_cast<size_t>(wid)];
+            const int n_nb_i = I / 128;
+            const int tot_gu_nb = 2 * n_nb_i; // [0..n_nb_i): gate, [n_nb_i..2*n_nb_i): up
+            const int ns_gu = std::min(n_workers_, tot_gu_nb);
+            if (wid < ns_gu) {
+                const int b0 = (wid * tot_gu_nb) / ns_gu;
+                const int b1 = ((wid + 1) * tot_gu_nb) / ns_gu;
+                if (b0 < n_nb_i) {
+                    cpu_cold_exl3_supertile_gemv_nblks(isa_, tk.exl3_bg, exl3_ks_xg_.data(), exl3_ks_xg_sum_,
+                                                       tk.W_g, tk.Svh_g, sc.exl3_strip.data(), exl3_ks_g_.data(),
+                                                       H, I, b0, std::min(b1, n_nb_i));
+                }
+                if (b1 > n_nb_i) {
+                    cpu_cold_exl3_supertile_gemv_nblks(isa_, tk.exl3_bu, exl3_ks_xu_.data(), exl3_ks_xu_sum_,
+                                                       tk.W_u, tk.Svh_u, sc.exl3_strip.data(), exl3_ks_u_.data(),
+                                                       H, I, std::max(b0, n_nb_i) - n_nb_i, b1 - n_nb_i);
+                }
+            }
+            if (ks_phase1_rem_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                for (int i = 0; i < I; ++i) {
+                    const float g = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(exl3_ks_g_[static_cast<size_t>(i)]));
+                    const float u = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(exl3_ks_u_[static_cast<size_t>(i)]));
+                    ks_act_bf16_[static_cast<size_t>(i)] = cpu_cold_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
+                }
+                exl3_ks_xd_sum_ = cpu_cold_exl3_prep_input(ks_act_bf16_.data(), tk.Suh_d,
+                                                           sc.exl3_xrot.data(), exl3_ks_xd_.data(), I);
+                ks_phase2_ready_.store(ep, std::memory_order_release);
+            } else {
+                while (ks_phase2_ready_.load(std::memory_order_acquire) != ep) cpu_pause();
+            }
+            const int n_nb_h = H / 128;
+            const int ns_dn = std::min(n_workers_, n_nb_h);
+            if (wid < ns_dn) {
+                const int b0 = (wid * n_nb_h) / ns_dn;
+                const int b1 = ((wid + 1) * n_nb_h) / ns_dn;
+                cpu_cold_exl3_supertile_gemv_nblks(isa_, tk.exl3_bd, exl3_ks_xd_.data(), exl3_ks_xd_sum_,
+                                                   tk.W_d, tk.Svh_d, sc.exl3_strip.data(), exl3_ks_d_.data(),
+                                                   I, H, b0, b1);
+            }
+            if (ks_phase2_rem_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                const int M = job_M_;
+                if (M > 1) {
+                    std::memset(job_out_bf16_, 0, static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(uint16_t));
+                }
+                uint16_t* dst = job_out_bf16_ + static_cast<size_t>(tk.row) * static_cast<size_t>(H);
+                const float wt = tk.topk_w;
+                for (int c = 0; c < H; ++c) {
+                    const float out_e = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(exl3_ks_d_[static_cast<size_t>(c)]));
+                    dst[c] = cpu_cold_f32_to_bf16_rtne(out_e * wt);
+                }
+                job_done_.store(true, std::memory_order_release);
+            }
+            return;
+        }
         const int n2 = 2 * I;
         const int n_kb_gu = H >> 6;
         const int ns_gu = std::min(n_workers_, n_kb_gu);
@@ -1774,7 +2083,12 @@ private:
     int job_H_ = 0;
     int job_n_tasks_ = 0;
     const int8_t* job_ed_signs_ = nullptr;
+    const uint16_t* job_x_bf16_ = nullptr;
     uint16_t* job_out_bf16_ = nullptr;
+    bool job_is_exl3_ = false;
+    float exl3_ks_xg_sum_ = 0.0f;
+    float exl3_ks_xu_sum_ = 0.0f;
+    float exl3_ks_xd_sum_ = 0.0f;
     std::array<CpuColdExpertTask, kMaxPairs> job_tasks_{};
     std::array<uint8_t, kMaxRows> row_used_{};
 
@@ -1784,6 +2098,12 @@ private:
     std::vector<CpuColdQuantXGroup> ks_qi_;
     std::vector<uint16_t> ks_act_bf16_;
     std::vector<float> ks_act_rot_;
+    std::vector<float> exl3_ks_xg_;
+    std::vector<float> exl3_ks_xu_;
+    std::vector<float> exl3_ks_xd_;
+    std::vector<float> exl3_ks_g_;
+    std::vector<float> exl3_ks_u_;
+    std::vector<float> exl3_ks_d_;
     std::vector<float> pair_out_;
     std::vector<float> final_f32_;
 

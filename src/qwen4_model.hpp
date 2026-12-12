@@ -561,6 +561,10 @@ public:
     void* d_exl3_sx_       = nullptr; // [max((max_lin_k/128)*M, (max(H,I_moe)/128)*P_max)] FP32
     void* d_exl3_xhat_     = nullptr; // [max(M, P_max)] FP32
     void* d_exl3_part_out_ = nullptr; // [M, max_part_n] BF16 for multi-part EXL3 dense M>1 (if any)
+    Exl3Config exl3_cfg_;             // held across load -> init_moe_cache when --moe-cache-slots is enabled, then cleared
+    int exl3_pack_init_fd_ = -1;      // temporary read fd into XEPK v1 backing file during init_moe_cache() only
+    std::vector<Exl3PackLayerDesc> exl3_pack_init_layers_;
+    std::vector<std::array<size_t, kExl3MoeTensorsPerLayer>> exl3_pack_init_sub_off_;
 
     // Kernels from qwen4_ops.cl
     ze_kernel_handle_t k_embed_rep4_ = nullptr;
@@ -1302,6 +1306,8 @@ public:
         int gu_w = -1, gu_u = -1, gu_d = -1, gu_b = -1;
         int dn_w = -1, dn_u = -1, dn_d = -1, dn_b = -1;
         int gu_bits = 4, dn_bits = 4;
+        bool is_exl3 = false;
+        int exl3_bg = 0, exl3_bu = 0, exl3_bd = 0;
         bool eligible = false;
         const int8_t* ed_signs = nullptr;
     };
@@ -1571,7 +1577,8 @@ private:
                                void* pre_xi8 = nullptr, void* pre_sx = nullptr);
     void launch_exl3_linear(const Q4Linear& lin, void* x, void* out, int M, bool exact_m1 = false);
     void launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false,
-                         bool grp_ready = false, bool grp_m16 = false, int grp_stride = 0);
+                         bool grp_ready = false, bool grp_m16 = false, int grp_stride = 0,
+                         const void* ids_override = nullptr);
     void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M);
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
     void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
@@ -1590,10 +1597,11 @@ private:
     // shared expert -> moe_cache_route_finish (wait that event only, plan, copies, slot ids) -> wait_loads -> routed.
     // Same kernels on the same inputs in both orders (src/qwen4_moe_route_order.hpp).
     void init_moe_cache();
-    void moe_cache_route(const Q4LayerWeights& lw, int M, bool defer_loads = false, bool cpu_cold = false);
+    void moe_h2d_init_expert(const MoeClass& mc, int model_layer, int expert, int dst_slot, std::vector<uint8_t>& stage_buf);
+    void moe_cache_route(const Q4LayerWeights& lw, int M, bool defer_loads = false, bool cpu_cold = false, void* x_in = nullptr);
     // Overlapped order (XE_MOE_ROUTE_OVERLAP=1): _begin queues the ids D2H plus a barrier event, the caller queues the
     // slot-independent shared expert, _finish waits for that event only, plans, issues the copies and uploads slot ids.
-    void moe_cache_route_begin(const Q4LayerWeights& lw, int M, bool cpu_cold = false);
+    void moe_cache_route_begin(const Q4LayerWeights& lw, int M, bool cpu_cold = false, void* x_in = nullptr);
     void moe_cache_route_finish(const Q4LayerWeights& lw, int M, bool cpu_cold = false);
     void moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool defer_loads, bool cpu_cold,
                                std::chrono::steady_clock::time_point t0,
@@ -1622,6 +1630,7 @@ private:
     void moe_hot_save(const char* when) noexcept;
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
+    void moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int M, int I);
     // Tile GEMM kernel of one XeBit3 / XeBit4 routed projection. The bucket pass emits a single
     // tile size for both projections, so a tile is only used when each projection has a kernel
     // for it.
