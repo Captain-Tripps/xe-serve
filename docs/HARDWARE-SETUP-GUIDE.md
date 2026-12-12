@@ -30,6 +30,13 @@ Quick-start routes, copy-paste `xe-serve serve` recipes, and honest performance 
 3. **Prefix caching & bit-exact serving:** Default `--serve` enables the Tier-2 hybrid prefix cache on Qwen4 (aligned to natural 64-row GDN boundaries, async GPU D2D+BCS capture, COW block deduplication) and, in `v0.14.0`, enables the Gemma-4 Tier-2 COW host prefix cache by default when no drafter is active (`4.96×` faster restore, `exact = True`). On Qwen4 hosts with tight RAM, add opt-in Tier-3 NVMe `XEP3 v1` spillover (`--prefix-cache-nvme-dir <dir>`). Pass `--no-prefix-cache` to disable Tier-2/Tier-3 caching altogether.
 4. **Keep the display off the inference GPU (Issue #29):** A desktop compositor (or browser) rendering on the same Arc card throttles decode. Reported symptom on `1× Arc Pro B70` (`Qwen4-35B-A3B-XeBit4.9`): GPU utilization stuck at `43–55%` and serial decode at about half speed. Fix: move all monitors to the iGPU (or run the card headless). Community result on `v0.7.1`: serial decode **`75.5 tok/s`** with the desktop on the card -> **`107.8 tok/s`** after moving the display off it. One CPU core at `100%` during decode is normal (`L0Runtime::sync()` busy-waits on `zeCommandListHostSynchronize` for low-latency completion).
 
+5. **ZFS users: give the PLE table its own dataset (Issue #93):** The PLE n-gram table (`ngram_int8_row128.bin`) is read with small random `O_DIRECT` lookups. If it lives on a ZFS dataset tuned for sequential model weights (`recordsize=1M`, `compression=lz4`), each lookup reads a full 1M record: measured `~306x` read amplification (`57.97 GiB` of physical NVMe reads for `194.2 MiB` of lookups) on `1x Arc Pro B70` (`v0.13.0`). Put the PLE table on a child dataset instead; keep `1M` + `lz4` for the weights themselves:
+   ```
+   sudo zfs create -o recordsize=4K -o compression=off -o atime=off <pool>/models/ple
+   cp /path/to/ngram_int8_row128.bin /<pool>/models/ple/ngram_int8_row128.bin
+   ```
+   Measured on identical prompts and container (`[measured native B70]`, Issue #93): physical reads `57.97 GiB -> 359.8 MiB` (`165x` less), short decode `114.14 -> 166.20 tok/s` (`+45.6%`), `8K` prefill `+63.6%`, full-suite decode `116.51 -> 153.53 tok/s` (`+31.8%`).
+
 ---
 
 ## 2. Card-by-Card Setup Matrix (`v0.14.0`)
