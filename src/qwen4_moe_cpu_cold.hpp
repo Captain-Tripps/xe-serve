@@ -29,6 +29,11 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <sched.h>
+#include <unistd.h>
+#endif
+
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define XE2_CPU_COLD_X86_SIMD 1
@@ -1090,6 +1095,286 @@ inline void cpu_cold_eval_expert_sync(CpuColdMoeMode mode, CpuColdIsa isa,
 }
 
 // =========================================================================
+// EXL3 Pure-Vector AVX2 ALU GEMV Helper (0 KiB LUT, Kbits in {2, 3, 4})
+//   Operates on [N/16, K/16, 8*Kbits] u32 tile-packed EXL3 weights (mul1
+//   codebook 0x83DCD12D) and pre-permuted rotated input xp_all[K] (FP32).
+//   Verified cos >= 0.999991 vs exact FP32 reference; ready for EXL3 CPU-cold.
+// =========================================================================
+
+inline constexpr uint32_t kCpuColdExl3Mul1Const = 0x83DCD12Du;
+inline constexpr float    kCpuColdExl3KInvF32   = 0.00676727294921875f; // 0x1EEE FP16 exact
+
+inline float cpu_cold_exl3_mul1_scalar(uint32_t st16) noexcept {
+    const uint32_t p = (st16 & 0xFFFFu) * kCpuColdExl3Mul1Const;
+    const int bsum = static_cast<int>((p & 0xFFu) + ((p >> 8) & 0xFFu) + ((p >> 16) & 0xFFu) + ((p >> 24) & 0xFFu));
+    return static_cast<float>(bsum - 510);
+}
+
+template <int Kbits>
+inline void exl3_vec_scalar_alu(const float* __restrict__ xp_all,
+                                const uint32_t* __restrict__ tiles_nk,
+                                float* __restrict__ y_rot,
+                                int tn_begin, int tn_end, int nt_k) noexcept {
+    static_assert(Kbits == 2 || Kbits == 3 || Kbits == 4, "exl3_vec_scalar_alu supports Kbits in {2, 3, 4}");
+    constexpr int wpt = 8 * Kbits;
+    for (int tn = tn_begin; tn < tn_end; ++tn) {
+        float acc[16] = {};
+        const uint32_t* row_tiles = tiles_nk + static_cast<size_t>(tn) * static_cast<size_t>(nt_k) * static_cast<size_t>(wpt);
+        for (int tk = 0; tk < nt_k; ++tk) {
+            const uint32_t* tile = row_tiles + static_cast<size_t>(tk) * static_cast<size_t>(wpt);
+            const float* xp = xp_all + tk * 16;
+            uint32_t prev = tile[wpt - 1];
+            for (int g = 0; g < 8; ++g) {
+                uint32_t st[32];
+                if constexpr (Kbits == 4) {
+                    const uint32_t w0 = tile[g * 4 + 0];
+                    const uint32_t w1 = tile[g * 4 + 1];
+                    const uint32_t w2 = tile[g * 4 + 2];
+                    const uint32_t w3 = tile[g * 4 + 3];
+                    const uint32_t ws[5] = {prev, w0, w1, w2, w3};
+                    for (int c = 0; c < 4; ++c) {
+                        for (int l = 0; l < 8; ++l) {
+                            const int shl = (l < 4) ? (4 * (l + 1)) : 32;
+                            const int shr = 28 - 4 * l;
+                            const uint32_t hi = (shl < 32) ? (ws[c] << shl) : 0u;
+                            st[c * 8 + l] = (hi | (ws[c + 1] >> shr)) & 0xFFFFu;
+                        }
+                    }
+                    prev = w3;
+                } else if constexpr (Kbits == 2) {
+                    const uint32_t w0 = tile[g * 2 + 0];
+                    const uint32_t w1 = tile[g * 2 + 1];
+                    for (int l = 0; l < 8; ++l) {
+                        const int shl = 2 * (l + 1);
+                        const int shr0 = 30 - 2 * l;
+                        const int shr1 = 14 - 2 * l;
+                        st[0 * 8 + l] = ((prev << shl) | (w0 >> shr0)) & 0xFFFFu;
+                        st[1 * 8 + l] = (w0 >> shr1) & 0xFFFFu;
+                        st[2 * 8 + l] = ((w0 << shl) | (w1 >> shr0)) & 0xFFFFu;
+                        st[3 * 8 + l] = (w1 >> shr1) & 0xFFFFu;
+                    }
+                    prev = w1;
+                } else if constexpr (Kbits == 3) {
+                    const uint32_t w0 = tile[g * 3 + 0];
+                    const uint32_t w1 = tile[g * 3 + 1];
+                    const uint32_t w2 = tile[g * 3 + 2];
+                    constexpr int c0_l[8] = {3, 6, 9, 12, 15, 32, 32, 32};
+                    constexpr int c0_r[8] = {29, 26, 23, 20, 17, 14, 11, 8};
+                    constexpr int c1_a[8] = {5, 2, 32, 32, 32, 32, 32, 32};
+                    constexpr int c1_l[8] = {32, 32, 1, 4, 7, 10, 13, 16};
+                    constexpr int c1_r[8] = {32, 32, 31, 28, 25, 22, 19, 16};
+                    constexpr int c2_a[8] = {13, 10, 7, 4, 1, 32, 32, 32};
+                    constexpr int c2_l[8] = {32, 32, 32, 32, 32, 2, 5, 8};
+                    constexpr int c2_r[8] = {32, 32, 32, 32, 32, 30, 27, 24};
+                    constexpr int c3_l[8] = {11, 14, 32, 32, 32, 32, 32, 32};
+                    constexpr int c3_r[8] = {21, 18, 15, 12, 9, 6, 3, 0};
+                    auto shl32 = [](uint32_t v, int s) -> uint32_t { return s < 32 ? (v << s) : 0u; };
+                    auto shr32 = [](uint32_t v, int s) -> uint32_t { return s < 32 ? (v >> s) : 0u; };
+                    for (int l = 0; l < 8; ++l) {
+                        st[0 * 8 + l] = (shl32(prev, c0_l[l]) | shr32(w0, c0_r[l])) & 0xFFFFu;
+                        st[1 * 8 + l] = (shr32(w0, c1_a[l]) | shl32(w0, c1_l[l]) | shr32(w1, c1_r[l])) & 0xFFFFu;
+                        st[2 * 8 + l] = (shr32(w1, c2_a[l]) | shl32(w1, c2_l[l]) | shr32(w2, c2_r[l])) & 0xFFFFu;
+                        st[3 * 8 + l] = (shl32(w1, c3_l[l]) | shr32(w2, c3_r[l])) & 0xFFFFu;
+                    }
+                    prev = w2;
+                }
+                for (int c = 0; c < 4; ++c) {
+                    for (int q = 0; q < 4; ++q) {
+                        acc[g]     += cpu_cold_exl3_mul1_scalar(st[c * 8 + q])     * xp[c * 4 + q];
+                        acc[g + 8] += cpu_cold_exl3_mul1_scalar(st[c * 8 + q + 4]) * xp[c * 4 + q];
+                    }
+                }
+            }
+        }
+        for (int c = 0; c < 16; ++c) y_rot[tn * 16 + c] = acc[c] * kCpuColdExl3KInvF32;
+    }
+}
+
+#if defined(XE2_CPU_COLD_X86_SIMD)
+template <int Kbits>
+__attribute__((target("avx2,fma")))
+inline void exl3_vec_avx2_alu(const float* __restrict__ xp_all,
+                              const uint32_t* __restrict__ tiles_nk,
+                              float* __restrict__ y_rot,
+                              int tn_begin, int tn_end, int nt_k) noexcept {
+    static_assert(Kbits == 2 || Kbits == 3 || Kbits == 4, "exl3_vec_avx2_alu supports Kbits in {2, 3, 4}");
+    const __m256i vmul    = _mm256_set1_epi32(static_cast<int>(kCpuColdExl3Mul1Const));
+    const __m256i vffff   = _mm256_set1_epi32(0xFFFF);
+    const __m256i vones8  = _mm256_set1_epi8(1);
+    const __m256i vones16 = _mm256_set1_epi16(1);
+    const __m256i v510    = _mm256_set1_epi32(510);
+    const __m256  vkinv   = _mm256_set1_ps(kCpuColdExl3KInvF32);
+    constexpr int wpt = 8 * Kbits;
+
+    const __m256i k4_shl  = _mm256_setr_epi32(4, 8, 12, 16, 32, 32, 32, 32);
+    const __m256i k4_shr  = _mm256_setr_epi32(28, 24, 20, 16, 12, 8, 4, 0);
+    const __m256i k2_shl0 = _mm256_setr_epi32(2, 4, 6, 8, 10, 12, 14, 16);
+    const __m256i k2_shr0 = _mm256_setr_epi32(30, 28, 26, 24, 22, 20, 18, 16);
+    const __m256i k2_shr1 = _mm256_setr_epi32(14, 12, 10, 8, 6, 4, 2, 0);
+    const __m256i k3_c0_l = _mm256_setr_epi32(3, 6, 9, 12, 15, 32, 32, 32);
+    const __m256i k3_c0_r = _mm256_setr_epi32(29, 26, 23, 20, 17, 14, 11, 8);
+    const __m256i k3_c1_a = _mm256_setr_epi32(5, 2, 32, 32, 32, 32, 32, 32);
+    const __m256i k3_c1_l = _mm256_setr_epi32(32, 32, 1, 4, 7, 10, 13, 16);
+    const __m256i k3_c1_r = _mm256_setr_epi32(32, 32, 31, 28, 25, 22, 19, 16);
+    const __m256i k3_c2_a = _mm256_setr_epi32(13, 10, 7, 4, 1, 32, 32, 32);
+    const __m256i k3_c2_l = _mm256_setr_epi32(32, 32, 32, 32, 32, 2, 5, 8);
+    const __m256i k3_c2_r = _mm256_setr_epi32(32, 32, 32, 32, 32, 30, 27, 24);
+    const __m256i k3_c3_l = _mm256_setr_epi32(11, 14, 32, 32, 32, 32, 32, 32);
+    const __m256i k3_c3_r = _mm256_setr_epi32(21, 18, 15, 12, 9, 6, 3, 0);
+    (void)k4_shl; (void)k4_shr; (void)k2_shl0; (void)k2_shr0; (void)k2_shr1;
+    (void)k3_c0_l; (void)k3_c0_r; (void)k3_c1_a; (void)k3_c1_l; (void)k3_c1_r;
+    (void)k3_c2_a; (void)k3_c2_l; (void)k3_c2_r; (void)k3_c3_l; (void)k3_c3_r;
+
+#define XE2_EXL3_AVX2_MUL1_8(ST8) \
+    _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_mullo_epi32((ST8), vmul), vones8), vones16), v510))
+
+    for (int tn = tn_begin; tn < tn_end; ++tn) {
+        __m256 acc[8];
+        for (int g = 0; g < 8; ++g) acc[g] = _mm256_setzero_ps();
+        const uint32_t* row_tiles = tiles_nk + static_cast<size_t>(tn) * static_cast<size_t>(nt_k) * static_cast<size_t>(wpt);
+
+        for (int tk = 0; tk < nt_k; ++tk) {
+            const uint32_t* tile = row_tiles + static_cast<size_t>(tk) * static_cast<size_t>(wpt);
+            const __m256 x0 = _mm256_broadcast_ps(reinterpret_cast<const __m128*>(xp_all + tk * 16 + 0));
+            const __m256 x1 = _mm256_broadcast_ps(reinterpret_cast<const __m128*>(xp_all + tk * 16 + 4));
+            const __m256 x2 = _mm256_broadcast_ps(reinterpret_cast<const __m128*>(xp_all + tk * 16 + 8));
+            const __m256 x3 = _mm256_broadcast_ps(reinterpret_cast<const __m128*>(xp_all + tk * 16 + 12));
+
+            if constexpr (Kbits == 4) {
+                __m256i vprev = _mm256_set1_epi32(static_cast<int>(tile[31]));
+                for (int g = 0; g < 8; ++g) {
+                    const uint32_t* tp = tile + g * 4;
+                    const __m256i vw0 = _mm256_set1_epi32(static_cast<int>(tp[0]));
+                    const __m256i vw1 = _mm256_set1_epi32(static_cast<int>(tp[1]));
+                    const __m256i vw2 = _mm256_set1_epi32(static_cast<int>(tp[2]));
+                    const __m256i vw3 = _mm256_set1_epi32(static_cast<int>(tp[3]));
+
+                    const __m256i s0 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vprev, k4_shl), _mm256_srlv_epi32(vw0, k4_shr)), vffff);
+                    const __m256i s1 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vw0,   k4_shl), _mm256_srlv_epi32(vw1, k4_shr)), vffff);
+                    const __m256i s2 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vw1,   k4_shl), _mm256_srlv_epi32(vw2, k4_shr)), vffff);
+                    const __m256i s3 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vw2,   k4_shl), _mm256_srlv_epi32(vw3, k4_shr)), vffff);
+                    vprev = vw3;
+
+                    __m256 a = acc[g];
+                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s0), x0, a);
+                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s1), x1, a);
+                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s2), x2, a);
+                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s3), x3, a);
+                    acc[g] = a;
+                }
+            } else if constexpr (Kbits == 2) {
+                __m256i vprev = _mm256_set1_epi32(static_cast<int>(tile[15]));
+                for (int g = 0; g < 8; ++g) {
+                    const uint32_t* tp = tile + g * 2;
+                    const __m256i vw0 = _mm256_set1_epi32(static_cast<int>(tp[0]));
+                    const __m256i vw1 = _mm256_set1_epi32(static_cast<int>(tp[1]));
+
+                    const __m256i s0 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vprev, k2_shl0), _mm256_srlv_epi32(vw0, k2_shr0)), vffff);
+                    const __m256i s1 = _mm256_and_si256(_mm256_srlv_epi32(vw0, k2_shr1), vffff);
+                    const __m256i s2 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vw0,   k2_shl0), _mm256_srlv_epi32(vw1, k2_shr0)), vffff);
+                    const __m256i s3 = _mm256_and_si256(_mm256_srlv_epi32(vw1, k2_shr1), vffff);
+                    vprev = vw1;
+
+                    __m256 a = acc[g];
+                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s0), x0, a);
+                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s1), x1, a);
+                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s2), x2, a);
+                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s3), x3, a);
+                    acc[g] = a;
+                }
+            } else if constexpr (Kbits == 3) {
+                __m256i vprev = _mm256_set1_epi32(static_cast<int>(tile[23]));
+                for (int g = 0; g < 8; ++g) {
+                    const uint32_t* tp = tile + g * 3;
+                    const __m256i vw0 = _mm256_set1_epi32(static_cast<int>(tp[0]));
+                    const __m256i vw1 = _mm256_set1_epi32(static_cast<int>(tp[1]));
+                    const __m256i vw2 = _mm256_set1_epi32(static_cast<int>(tp[2]));
+
+                    const __m256i s0 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vprev, k3_c0_l), _mm256_srlv_epi32(vw0, k3_c0_r)), vffff);
+                    const __m256i s1 = _mm256_and_si256(_mm256_or_si256(
+                        _mm256_or_si256(_mm256_srlv_epi32(vw0, k3_c1_a), _mm256_sllv_epi32(vw0, k3_c1_l)),
+                        _mm256_srlv_epi32(vw1, k3_c1_r)), vffff);
+                    const __m256i s2 = _mm256_and_si256(_mm256_or_si256(
+                        _mm256_or_si256(_mm256_srlv_epi32(vw1, k3_c2_a), _mm256_sllv_epi32(vw1, k3_c2_l)),
+                        _mm256_srlv_epi32(vw2, k3_c2_r)), vffff);
+                    const __m256i s3 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vw1, k3_c3_l), _mm256_srlv_epi32(vw2, k3_c3_r)), vffff);
+                    vprev = vw2;
+
+                    __m256 a = acc[g];
+                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s0), x0, a);
+                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s1), x1, a);
+                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s2), x2, a);
+                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s3), x3, a);
+                    acc[g] = a;
+                }
+            }
+        }
+#undef XE2_EXL3_AVX2_MUL1_8
+        const __m256 h01 = _mm256_hadd_ps(acc[0], acc[1]);
+        const __m256 h23 = _mm256_hadd_ps(acc[2], acc[3]);
+        const __m256 s03 = _mm256_mul_ps(_mm256_hadd_ps(h01, h23), vkinv);
+        const __m256 h45 = _mm256_hadd_ps(acc[4], acc[5]);
+        const __m256 h67 = _mm256_hadd_ps(acc[6], acc[7]);
+        const __m256 s47 = _mm256_mul_ps(_mm256_hadd_ps(h45, h67), vkinv);
+        _mm256_storeu_ps(y_rot + tn * 16,     _mm256_permute2f128_ps(s03, s47, 0x20));
+        _mm256_storeu_ps(y_rot + tn * 16 + 8, _mm256_permute2f128_ps(s03, s47, 0x31));
+    }
+}
+#endif // XE2_CPU_COLD_X86_SIMD
+
+inline void exl3_vec_gemv_alu(CpuColdIsa isa, int kbits,
+                              const float* __restrict__ xp_all,
+                              const uint32_t* __restrict__ tiles_nk,
+                              float* __restrict__ y_rot,
+                              int tn_begin, int tn_end, int nt_k) {
+    const CpuColdIsa eff = resolve_cpu_cold_isa(isa);
+    const bool use_avx2 = (eff == CpuColdIsa::Avx2 || eff == CpuColdIsa::Avx512Vnni);
+    switch (kbits) {
+        case 2:
+#if defined(XE2_CPU_COLD_X86_SIMD)
+            if (use_avx2) { exl3_vec_avx2_alu<2>(xp_all, tiles_nk, y_rot, tn_begin, tn_end, nt_k); return; }
+#endif
+            exl3_vec_scalar_alu<2>(xp_all, tiles_nk, y_rot, tn_begin, tn_end, nt_k);
+            return;
+        case 3:
+#if defined(XE2_CPU_COLD_X86_SIMD)
+            if (use_avx2) { exl3_vec_avx2_alu<3>(xp_all, tiles_nk, y_rot, tn_begin, tn_end, nt_k); return; }
+#endif
+            exl3_vec_scalar_alu<3>(xp_all, tiles_nk, y_rot, tn_begin, tn_end, nt_k);
+            return;
+        case 4:
+#if defined(XE2_CPU_COLD_X86_SIMD)
+            if (use_avx2) { exl3_vec_avx2_alu<4>(xp_all, tiles_nk, y_rot, tn_begin, tn_end, nt_k); return; }
+#endif
+            exl3_vec_scalar_alu<4>(xp_all, tiles_nk, y_rot, tn_begin, tn_end, nt_k);
+            return;
+        default:
+            throw std::invalid_argument("exl3_vec_gemv_alu: unsupported kbits=" + std::to_string(kbits) + " (expected 2, 3, or 4)");
+    }
+    (void)use_avx2;
+}
+
+// Reset inherited single-CPU affinity mask on Linux worker threads (fixes OMP_PROC_BIND=close livelock
+// where OpenMP pins the main thread to 1 core and spawned std::thread workers inherit that 1-core mask).
+inline void cpu_cold_reset_worker_affinity_if_pinned() noexcept {
+#if defined(__linux__)
+    cpu_set_t cur;
+    CPU_ZERO(&cur);
+    if (sched_getaffinity(0, sizeof(cur), &cur) == 0 && CPU_COUNT(&cur) == 1) {
+        const long nconf = sysconf(_SC_NPROCESSORS_CONF);
+        const int ncpu = static_cast<int>(std::min<long>(nconf > 1 ? nconf : static_cast<long>(std::thread::hardware_concurrency()),
+                                                         static_cast<long>(CPU_SETSIZE)));
+        if (ncpu > 1) {
+            cpu_set_t all;
+            CPU_ZERO(&all);
+            for (int c = 0; c < ncpu; ++c) CPU_SET(c, &all);
+            (void)sched_setaffinity(0, sizeof(all), &all);
+        }
+    }
+#endif
+}
+
+// =========================================================================
 // Persistent Low-Latency Hybrid Spin-Then-Sleep Thread Pool
 // =========================================================================
 
@@ -1434,6 +1719,7 @@ private:
     }
 
     void worker_loop(int wid) noexcept {
+        cpu_cold_reset_worker_affinity_if_pinned();
         uint64_t seen_epoch = 0;
         for (;;) {
             uint64_t cur = job_epoch_.load(std::memory_order_acquire);

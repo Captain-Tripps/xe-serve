@@ -829,6 +829,27 @@ void L0Runtime::d2d(void* dst_dev, const void* src_dev, size_t bytes) {
     ze_check(zeCommandListAppendMemoryCopy(active_cl_, dst_dev, src_dev, bytes, nullptr, 0, nullptr), "d2d");
 }
 
+void L0Runtime::d2d_2d(void* dst_dev, size_t dst_pitch_bytes, size_t dst_col_bytes,
+                       const void* src_dev, size_t src_pitch_bytes,
+                       size_t width_bytes, size_t height_rows) {
+    if (width_bytes == 0 || height_rows == 0) return;
+    drain_before_imm_append();
+    const ze_copy_region_t dst_reg{
+        static_cast<uint32_t>(dst_col_bytes), 0u, 0u,
+        static_cast<uint32_t>(width_bytes), static_cast<uint32_t>(height_rows), 0u
+    };
+    const ze_copy_region_t src_reg{
+        0u, 0u, 0u,
+        static_cast<uint32_t>(width_bytes), static_cast<uint32_t>(height_rows), 0u
+    };
+    ze_check(zeCommandListAppendMemoryCopyRegion(
+        active_cl_, dst_dev, &dst_reg,
+        static_cast<uint32_t>(dst_pitch_bytes), 0u,
+        src_dev, &src_reg,
+        static_cast<uint32_t>(src_pitch_bytes), 0u,
+        nullptr, 0, nullptr), "d2d_2d");
+}
+
 void L0Runtime::memset_zero(void* dst_dev, size_t bytes) {
     if (bytes == 0) return;
     drain_before_imm_append();

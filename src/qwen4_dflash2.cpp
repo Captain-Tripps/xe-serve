@@ -499,11 +499,12 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
         head_ = Head::Shadow;
         head_v_ = ranks_[0]->head_v_ = target_.lm_head_draft_.N;
     } else {
-        head_ = target_.use_int8_lmh_ ? Head::TargetInt8 : Head::TargetBf16;
+        head_ = target_.lm_head_exl3_.is_exl3 ? Head::TargetExl3
+              : (target_.use_int8_lmh_ ? Head::TargetInt8 : Head::TargetBf16);
         for (auto& rk : ranks_) {
             rk->head_v_ = rk->target_.vocab_local_;
             rk->head_id_offset_ = rk->target_.vocab_start_;
-            rk->lm_wg_ = (head_ == Head::TargetInt8) ? (rk->head_v_ + 127) / 128 : (rk->head_v_ + 7) / 8;
+            rk->lm_wg_ = (head_ == Head::TargetInt8 || head_ == Head::TargetExl3) ? (rk->head_v_ + 127) / 128 : (rk->head_v_ + 7) / 8;
             head_v_ += rk->head_v_;
             // 9..16 head rows read every target block once: the table names the whole shard in place.
             if (head_ == Head::TargetInt8 && rk->k_lmh_blk_m16_ != nullptr) {
@@ -575,6 +576,7 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     for (int L : cfg_.target_layer_ids) taps += (taps.empty() ? "" : ",") + std::to_string(L);
     const char* head_name = (head_ == Head::Shadow)     ? "shadow-xebit4"
                           : (head_ == Head::TargetInt8) ? "target-int8"
+                          : (head_ == Head::TargetExl3) ? "target-exl3"
                           : (head_ == Head::TargetBf16) ? "target-bf16"
                           : head_w4_ ? "compact-w4" : head_inplace_ ? "compact-int8-inplace" : "compact-int8";
     std::string head_cover;
@@ -1597,6 +1599,8 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_draft_logits(void* h_rows, int K) {
         const int tot = K * head_v_;
         l0_.launch(k_bf16_to_f32_, (uint32_t)((tot + 255) / 256), 1, 1, 256, 1, 1,
                    d_logits_bf16_, d_logits_, tot);
+    } else if (d_.head_ == Head::TargetExl3) {
+        target_.launch_exl3_lm_head_logits(h_rows, d_logits_, K);
     } else if (d_.head_ == Head::TargetInt8 || d_.head_ == Head::CompactInt8) {
         const bool compact = (d_.head_ == Head::CompactInt8);
         l0_.launch(k_lmh_actq8_, (uint32_t)K, 1, 1, 256, 1, 1, h_rows, d_lm_xi8_, d_lm_sx_, H);

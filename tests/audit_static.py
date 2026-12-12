@@ -715,6 +715,30 @@ def check_readme_hygiene():
     print(f"[PASS] README.md, translations, CASCADIA.md & issue-template onboarding gate (README {len(lines)}/200 lines)")
 
 
+def check_igc_dot_acc_sat_bug():
+    """Block Intel IGC's miscompiled dot_acc_sat(..., (uchar4)(a, b, c, d), ...) pattern with non-uniform constants.
+
+    On Intel Battlemage IGC, dot_acc_sat(val, (uchar4)(1, 1, 0, 0), acc) silently miscompiles byte-lane
+    selection. Uniform constants like (uchar4)(1, 1, 1, 1) are safe; mixed constants must never appear
+    in kernels/*.cl.
+    """
+    pat = re.compile(
+        r"dot_acc_sat\s*\([^;]*?\(\s*u?char4\s*\)\s*\(\s*([^,)]+)\s*,\s*([^,)]+)\s*,\s*([^,)]+)\s*,\s*([^,)]+)\s*\)",
+        re.S,
+    )
+    bad = []
+    for cl_path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
+        txt = open(cl_path).read()
+        for m in pat.finditer(txt):
+            comps = [c.strip() for c in m.groups()]
+            if len(set(comps)) > 1:
+                line_no = txt.count("\n", 0, m.start()) + 1
+                bad.append(f"{os.path.relpath(cl_path, ROOT)}:{line_no}: non-uniform uchar4 constant ({', '.join(comps)}) in dot_acc_sat")
+    if bad:
+        raise AssertionError("IGC dot_acc_sat miscompile hazard detected:\n  " + "\n  ".join(bad))
+    print("[PASS] IGC dot_acc_sat non-uniform uchar4 hazard gate")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
@@ -730,4 +754,5 @@ if __name__ == "__main__":
     check_doc_cli_flags_and_env()
     check_release_claim_and_sha_hygiene()
     check_readme_hygiene()
+    check_igc_dot_acc_sat_bug()
     print("ALL STATIC STABILITY GATES PASSED!")

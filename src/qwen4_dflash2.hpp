@@ -453,7 +453,7 @@ private:
     // head row; XE_DFLASH_HEAD_W4 requantizes these same rows by groups of 128, including LRU updates. On one GPU
     // under TP the far-row INT8 block is shared across slots (read-only). Each slot keeps its own ring.
     // With XE_DFLASH_TP=1 each GPU holds half the fixed rows and a ring of the ids its own lm-head shard owns.
-    enum class Head { Shadow, TargetInt8, TargetBf16, CompactInt8 };
+    enum class Head { Shadow, TargetInt8, TargetBf16, TargetExl3, CompactInt8 };
     static constexpr int kMaxSplits = 16; // key splits for block attention
 
     Qwen4Engine& target_;               // rank 0

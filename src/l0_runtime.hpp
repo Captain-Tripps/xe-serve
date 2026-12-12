@@ -306,6 +306,10 @@ public:
     void h2d(void* dst_dev, const void* src_host, size_t bytes);
     void d2h(void* dst_host, const void* src_dev, size_t bytes);
     void d2d(void* dst_dev, const void* src_dev, size_t bytes);
+    // 2D device-to-device copy (works on both immediate and recorded command lists).
+    void d2d_2d(void* dst_dev, size_t dst_pitch_bytes, size_t dst_col_bytes,
+                const void* src_dev, size_t src_pitch_bytes,
+                size_t width_bytes, size_t height_rows);
     void memset_zero(void* dst_dev, size_t bytes);
     void barrier();
     void sync();

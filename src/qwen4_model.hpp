@@ -14,6 +14,7 @@
 #include "mem_summary.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_idx_rows.hpp"
+#include "qwen4_exl3.hpp"
 #include "qwen4_kv_layout.hpp"
 #include "qwen4_mlp_geometry.hpp"
 #include "qwen4_moe_cpu_cold.hpp"
@@ -155,6 +156,8 @@ struct Q4Linear {
     void* signs = nullptr;    // optional Hadamard signs offset (for TP row-slices!)
     int K = 0;
     int N = 0;
+    bool is_exl3 = false;     // Native EXL3 (mul1) super-tiled weights (bits == 0)
+    std::vector<Q4Exl3Part> exl3_parts;
 };
 
 // Row-wise symmetric INT8 of BF16 rows [N, K] (host), packed VNNI [N/16, K/32, 8, 16] for the
@@ -176,6 +179,10 @@ struct Q4MoE {
     int E = 256;
     int K = 0;
     int N = 0;
+    bool is_exl3 = false;     // Native EXL3 (mul1) super-tiled routed experts (bits == 0)
+    int exl3_bits2 = 0;       // 2 * bits_per_weight in {4,5,6,7,8,10,12}
+    void* suh = nullptr;      // [E, K] FP16
+    void* svh = nullptr;      // [E, N] FP16
 };
 
 // Checkpoint W8A16 INT8 tensor (int8_g128 or int8_had128): served by the qwen4_i8_tiers kernels.
@@ -258,7 +265,8 @@ struct Q4LayerWeights {
     void* sh_gate_w = nullptr;      // [H] BF16
     Q4Linear sh_gate_up;            // fused [H -> 1024]
     Q4Linear sh_down;               // [512 -> H]
-    Q4MoE exp_gate_up;              // [256, H -> 1024]; with a MoE cache: [K slots, ...] and E == K
+    Q4MoE exp_gate_up;              // [256, H -> 1024]; with EXL3: gate_proj [256, H -> 512]; with MoE cache: [K slots, ...]
+    Q4MoE exp_exl3_up;              // Native EXL3 only: up_proj [256, H -> 512]
     Q4MoE exp_down;                 // [256, 512 -> H]; with a MoE cache: [K slots, ...] and E == K
     int moe_cache_idx = -1;         // index into Qwen4Engine::moe_classes_ when this layer's experts are cached, else -1
     int moe_local = 0;              // this layer's index inside that class (the planner's `layer`)
@@ -521,6 +529,33 @@ public:
     bool i8_tiers_needed_ = false;    // a loaded tensor is a checkpoint INT8 tier
     bool i8_tiers_loaded_ = false;
     bool has_i8_had128_ = false;      // at least one int8_had128 tensor: prefill needs d_i8_x_rot_
+
+    // Native EXL3 (mul1) modules & kernels (kernels/qwen4_exl3.cl). Loaded lazily ONLY when is_exl3_ is true:
+    // zero overhead on XeBit / INT8 checkpoints. Every loaded kernel is verified 0-spill via zeKernelGetProperties.
+    bool is_exl3_ = false;
+    bool exl3_loaded_ = false;
+    Exl3PrefillDtype exl3_prefill_dtype_ = Exl3PrefillDtype::Auto;
+    ze_module_handle_t mod_exl3_     = nullptr; // 256-GRF prefill GEMMs
+    ze_module_handle_t mod_exl3_128_ = nullptr; // 128-GRF prep/glue + decode/verify
+    ze_kernel_handle_t k_exl3_in_f16_        = nullptr;
+    ze_kernel_handle_t k_exl3_in_i8_         = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_f16_    = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_i8_     = nullptr;
+    ze_kernel_handle_t k_exl3_moe_silu_f16_  = nullptr;
+    ze_kernel_handle_t k_exl3_moe_silu_i8_   = nullptr;
+    ze_kernel_handle_t k_exl3_moe_red_       = nullptr;
+    std::array<ze_kernel_handle_t, 9> k_exl3_dense_dec_{};     // b4..b16 (128-GRF)
+    std::array<ze_kernel_handle_t, 9> k_exl3_lmhead_dec_{};    // b8,b10,b12,b16 (128-GRF)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_dec_{};       // b4..b12 (128-GRF)
+    std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_i8_{};  // b4..b10 (256-GRF)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8_{};    // b4..b10 (256-GRF)
+    std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_f16_{}; // b4..b16 (256-GRF)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_f16_{};   // b4..b12 (256-GRF)
+    Q4Linear lm_head_exl3_;
+    void* d_exl3_a_f16_    = nullptr; // [max(M*max_lin_k, P_max*max(H,I_moe))] FP16
+    void* d_exl3_sx_       = nullptr; // [max((max_lin_k/128)*M, (max(H,I_moe)/128)*P_max)] FP32
+    void* d_exl3_xhat_     = nullptr; // [max(M, P_max)] FP32
+    void* d_exl3_part_out_ = nullptr; // [M, max_part_n] BF16 for multi-part EXL3 dense M>1
 
     // Kernels from qwen4_ops.cl
     ze_kernel_handle_t k_embed_rep4_ = nullptr;
@@ -1504,6 +1539,7 @@ public:
 private:
     void load_kernels(const std::string& kernel_dir);
     void load_i8_tier_kernels();
+    void load_exl3_kernels();
     void load_multislot_kernels();
     void load_config_and_weights(const std::string& model_dir, const std::string& ngram_path, const SafetensorsStore* shared_st = nullptr);
     void alloc_scratch_and_kv();
@@ -1528,6 +1564,9 @@ private:
     bool i8_tier_uses_w8a8_pre(const Q4Linear& lin, int M) const;
     void launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot,
                                void* pre_xi8 = nullptr, void* pre_sx = nullptr);
+    void launch_exl3_linear(const Q4Linear& lin, void* x, void* out, int M, bool exact_m1 = false);
+    void launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false);
+    void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M);
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
     void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
