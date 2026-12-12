@@ -3073,6 +3073,11 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     if (!pp_back()) {
         // no lm_head on this stage
     } else if (is_exl3_ && st.has("lm_head.trellis")) {
+        if (env_flag_on("XE_BF16_LMH")) {
+            throw std::runtime_error(
+                "Fail-closed: --bf16-head is not supported on EXL3 checkpoints with quantized lm_head.trellis "
+                "(no BF16 lm_head.weight in checkpoint)");
+        }
         lm_head_exl3_ = load_exl3_linear_col_slices(l0_, st, exl3_cfg, {{"lm_head", vocab_start_, vocab_local_}}, cfg_.hidden_size, exl3_threads);
         use_int8_lmh_ = false;
     } else if (use_int8_lmh_) {
