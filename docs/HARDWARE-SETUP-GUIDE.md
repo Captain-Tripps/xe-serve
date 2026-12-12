@@ -5,10 +5,10 @@ Quick-start routes, copy-paste `xe-serve serve` recipes, and honest performance 
 > **Measurement & Claim Boundary:**
 > - **`[measured B70]`**: Measured directly on `1×` or `2× Intel Arc Pro B70` (`bmg_g31`, `30.30 GiB` usable VRAM, `608 GB/s` GDDR6, PCIe 4.0 x8).
 > - **`[measured capped-B70, vX.Y.Z]`**: Measured on B70 using `--vram-cap` to enforce `15.0 / 11.2 / 9.2 GiB` VRAM budgets (validates VRAM residency, MoE slot count `K`, LRU hit rate, PCIe/NVMe transfer overhead, and `ndiff = 0` parity). These are **simulations**, not native card speeds.
-> - **`[measured native B50]`**: Measured by the community on a real `1× Intel Arc Pro B50` (`bmg_g21`, `16 GB`, `224 GB/s`, PCI `8086:e212`) — `@VisorDTE` (Issue `#40`, `v0.6.0`) & `@arryndoestech` (PR `#58`, `1207` MTP + Vision). See Section C.
+> - **`[measured native B50]`**: Measured by the community on a real `1× Intel Arc Pro B50` (`bmg_g21`, `16 GB`, `224 GB/s`, PCI `8086:e212`) — `@VisorDTE` (Issues `#40` `v0.6.0` & `#74` `v0.10.0` / `v0.14.0`) & `@arryndoestech` (PR `#58`, `1207` MTP + Vision). See Section C.
 > - **`[measured native B580]`**: Measured by the community on a real `1× Intel Arc B580` (`bmg_g21`, `12 GB`, `456 GB/s`) — `@vogeligor-oss`, Issues `#43` (`v0.6.0`) and `#49` (`v0.8.0` / `v0.8.1`). See Section B.
-> - **`[measured native B60]`**: Measured by the community on a real `1× Intel Arc Pro B60` (`bmg_g21`, `24 GB`, `456 GB/s`) — `@jds1-ai`, Issues `#3` (`v0.4.2`) and `#59` (`v0.8.1` / `v0.9.0`). See Section D.
-> - **`[measured native B65]`**: Measured by the community on a real `1× Intel Arc Pro B65` (`bmg_g31`, `32 GB`, `608 GB/s`, `0xe222`) — `@timnevits`, Issues `#36` (`v0.6.0`) and `#55` (`v0.9.0`). See Section D2.
+> - **`[measured native B60]`**: Measured by the community on a real `1×` / `2× Intel Arc Pro B60` (`bmg_g21`, `24 GB`, `456 GB/s`) — `@jds1-ai` (Issues `#3` `v0.4.2`, `#59` `v0.8.1`/`v0.9.0`, `#77` `v0.11.0`) & `@maxious` (Issues `#133` `1× B60` `XeBit4.9` & `#132` `2× B60 TP=2` `XeBit6.1 Ultra`, `v0.14.1`, real sampling). See Sections D and E2.
+> - **`[measured native B65]`**: Measured by the community on a real `1× Intel Arc Pro B65` (`bmg_g31`, `32 GB`, `608 GB/s`, `0xe222`) — `@timnevits`, Issues `#36` (`v0.6.0`), `#55` (`v0.9.0` / `v0.12.0` / `v0.13.0`), and `#106` (`v0.14.0`, `1M` populated `k8v4`). See Section D2.
 > - **`[derived bmg_g21]`**: Bandwidth-scaled estimate for native `Arc B570` (`380 GB/s`), `Arc B580` (`456 GB/s`), `Arc Pro B50` (`224 GB/s`), and `Arc Pro B60` (`456 GB/s`). A native receipt replaces the estimate for the model and shape it covers. All **`26` required AOT kernel modules (`78` files)** compile with **`0 B` register spill** on both `bmg_g21` and `bmg_g31`, and `v0.14.0` enforces a runtime `zeKernelGetProperties().spillMemSize == 0` load-time gate.
 
 ---
@@ -29,6 +29,11 @@ Quick-start routes, copy-paste `xe-serve serve` recipes, and honest performance 
      ```
 3. **Prefix caching & bit-exact serving:** Default `--serve` enables the Tier-2 hybrid prefix cache on Qwen4 (aligned to natural 64-row GDN boundaries, async GPU D2D+BCS capture, COW block deduplication) and, in `v0.14.0`, enables the Gemma-4 Tier-2 COW host prefix cache by default when no drafter is active (`4.96×` faster restore, `exact = True`). On Qwen4 hosts with tight RAM, add opt-in Tier-3 NVMe `XEP3 v1` spillover (`--prefix-cache-nvme-dir <dir>`). Pass `--no-prefix-cache` to disable Tier-2/Tier-3 caching altogether.
 4. **Keep the display off the inference GPU (Issue #29):** A desktop compositor (or browser) rendering on the same Arc card throttles decode. Reported symptom on `1× Arc Pro B70` (`Qwen4-35B-A3B-XeBit4.9`): GPU utilization stuck at `43–55%` and serial decode at about half speed. Fix: move all monitors to the iGPU (or run the card headless). Community result on `v0.7.1`: serial decode **`75.5 tok/s`** with the desktop on the card -> **`107.8 tok/s`** after moving the display off it. One CPU core at `100%` during decode is normal (`L0Runtime::sync()` busy-waits on `zeCommandListHostSynchronize` for low-latency completion).
+5. **ZFS datasets & NVMe PLE tables (Issue `#93`, `@dtarkent2-sys`):** Storing `ngram_int8_row128.bin` / `ngram_lm4_row128.bin` on a sequential-tuned ZFS dataset (`recordsize=1M`, `compression=lz4`) causes **`~256–306×`** read amplification on random `O_DIRECT` PLE lookups. Placing the PLE file on a dedicated child dataset with `recordsize=4K`, `compression=off`, `atime=off` cuts physical NVMe reads **`165×`** (`57.97 GiB -> 359.8 MiB`) and boosts decode **`+25%` to `+46%`** and `8K` prefill **`+64%`** on identical token streams:
+   ```bash
+   sudo zfs create -o recordsize=4K -o compression=off -o atime=off <pool>/models/ple
+   cp /path/to/ngram_int8_row128.bin /<pool>/models/ple/ngram_int8_row128.bin
+   ```
 
 ---
 
@@ -181,13 +186,16 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native `456 GB/
     - **Residency lines:** `K=190 of 256 slots/layer × 40 layers` (`10.06 GiB` VRAM), **`12.09 GiB` pinned host**, Tier-3 `O_DIRECT`; `device total 14.06 GiB of 15.13 GiB`; PLE `LM4_GLOBAL_ROW128, 9.54 GiB, residency=nvme, o_direct=yes`. Load `24.96 s`, health in ~`35 s` (warm page cache).
     - **`--moe-host-gb` is the decisive knob on this card.** `12 GiB` vs `8 GiB` (`v0.6.0`, native B50 `#40`): decode `41.5–42.2` vs `34.2 tok/s`, cold prefill `702–847` vs `128–256 tok/s`, and a prefill-heavy 7-case run took `164.5–195.7 s` vs `361.0 s` (about **`2.2×`**). Raise to `--moe-host-gb 14` (or leave `auto` on `32+ GB` RAM hosts) to hold every routed expert of `XeBit4.3` (`~13.55 GiB`) in pinned host RAM and remove Tier-3 expert reads entirely.
   - **Native B50 `1207` MTP + Vision receipt `[measured native B50]`** (`@arryndoestech`, post-`v0.9.0` PR `#58` branch, `Qwen4-35B-A3B-XeBit4.3`, `--moe-cache-slots auto --moe-host-gb auto --kv-quant int8 --max-seq 131072 --vision ... --mtp-k 2`): **`77.9 tok/s`** with `1207` MTP `K=2` + Vision vs **`51.4 tok/s`** plain (`+51.6%`, `ndiff = 0`, verified across `3k–88k` char prompts followed by image requests). The `131072` token context was configured but not filled end-to-end in this receipt, and the measurement is not a tagged-release run.
+  - **Native B50 `v0.10.0` `128K–1M` INT8 KV scaling & `v0.14.0` DFlash-2 production receipt `[measured native B50]`** (`@VisorDTE`, Issue `#74`):
+    - **`v0.10.0` `128K–1M` INT8 KV sweep** (`--max-concurrent 1 --kv-quant int8 --moe-host-gb 14 --no-vision --no-mtp`, greedy `128` tok): `XeBit4.3` holds **`44.9 tok/s`** @ `120K` (`K=190`, `2,560 tok/s` prefill), **`42.2 tok/s`** @ `240K` (`K=165`, `2,241` prefill), and **`38.5 tok/s`** @ `480K` (`K=114`, `1,708` prefill); `XeBit3` holds **`50.3 tok/s`** @ `240K` (`K=195`) and **`44.3 tok/s`** @ `480K` (`K=139`), and fits `1M` (`K=26`, `39.4 tok/s` short context). A `3`-slot `32K` concurrent workload (`3 × 28K`) finished `1.19×` faster than serial (`42.4 s` vs `50.6 s`).
+    - **`v0.14.0` production RAG workload (`XeBit3` + `LM4` PLE + DFlash-2 `K=7` + `--prefill-layer-slice 2`, `~20–21K` shared prompt prefix, `~142–190` output tok):** single-client `1`-slot reached **`103.7 tok/s`** decode (`53.8%` DFlash acceptance, `773.4 tok/s` prefill, **`95.5%`** prefix cache hit, `2.16 s/req` wall across `61/61` requests); `2`-slot batched DFlash-2 held **`42–52.1 tok/s` per slot** (`56.8%` acceptance, `94.1%` cache hit). *(Note: `#74` also noted unreclaimable Linux `7.0.0-44` `xe` kernel slab `SUnreclaim` growth across repeated engine start/exit cycles.)*
 
-### D. `1× Intel Arc Pro B60` (`24 GB` VRAM, `456 GB/s`, `bmg_g21`) — Native Community Verified (`@jds1-ai`)
-- **Best models:** `Qwen4-35B-A3B-XeBit4.3` or `XeBit4.9` and `Gemma-4-26B-A4B` fit **100% VRAM-resident** (no `--moe-cache-slots` needed).
-- **Copy-paste launch (`XeBit4.3` + `1207` MTP `K=3` + zero-stall layer-sliced prefill):**
+### D. `1× Intel Arc Pro B60` (`24 GB` VRAM, `456 GB/s`, `bmg_g21`) — Native Community Verified (`@jds1-ai`, `@maxious`)
+- **Best models:** `Qwen4-35B-A3B-XeBit4.3` or `XeBit4.9` and `Gemma-4-26B-A4B` fit **100% VRAM-resident** (no `--moe-cache-slots` needed). **`XeBit6.1` Ultra does not fit on `1× B60`** (exceeds `22.71 GiB` usable VRAM and `--moe-cache-slots` fails closed on `down_proj` INT8 experts; verified in `#133`).
+- **Copy-paste launch (`XeBit4.9` + `1207` MTP `K=2/3` + zero-stall layer-sliced prefill):**
   ```bash
   xe-serve serve \
-    --model /path/to/Qwen4-35B-A3B-XeBit4.3 \
+    --model /path/to/Qwen4-35B-A3B-XeBit4.9 \
     --ngram-table /path/to/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
     --max-concurrent 4 --mtp-k 3 --prefill-layer-slice 2 \
     --kv-quant int8 --max-seq 131072 --port 8000
@@ -200,9 +208,13 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native `456 GB/
     --dflash --dflash-k 7 --max-concurrent 2 --prefill-layer-slice 2 \
     --kv-quant int8 --max-seq 131072 --port 8000
   ```
-- **What to expect (`[measured native B60]` by `@jds1-ai`, Issues `#3` & `#59`):**
-  - **`v0.9.0` `XeBit4.3` + `1207` MTP `K=3` (`#59`, 4 exllamav3 prompts, 512 greedy tok, rp0 2400 MHz):** **`98.9 tok/s`** median plain -> **`147.7–152.1 tok/s`** median with `1207` MTP `K=3` (**`198.5 tok/s`** on `id_code`, `+18.5%` over old MTP head).
-  - **`v0.4.2` DFlash-2 (`#3`):** **`170 tok/s`** DFlash-2.
+- **What to expect (`[measured native B60]` by `@maxious` & `@jds1-ai`, Issues `#133`, `#59`, `#3`):**
+  - **`v0.14.1` `XeBit4.9` real model-card sampling (`#133`, `@maxious`, `T=1.0, P=0.95, K=20, seed=42`, `22.71 GiB` usable, `--no-vision`, `ndiff = 0` greedy parity):**
+    - Standard decode (`0K`, 2-rep median): **`105.06 tok/s`** serial · **`141.53 tok/s`** `1207` MTP `K=2` (`1.35×`) · **`144.24 tok/s`** DFlash-2 `K=7` (`1.37×`).
+    - Context-depth curve (`INT8` KV, `0K -> 112K` live): serial **`104.81 -> 97.31 tok/s`** (`-7.2%`), prefill **`6,418 -> 5,113 tok/s`** (`22.4 s` TTFT @ `112K`), `19K` `k8v4` `6,350 tok/s` prefill / `92.68 tok/s` decode, `XE_GDN_SSTATE=bf16` `101.59 tok/s`.
+    - Concurrency & layer slicing: **`312.91–348.30 tok/s`** `C=8` plain aggregate (`3.0–3.3×` single-slot), `145.42 tok/s` `C=8` DFlash-2 swarm (`18.5 ms` p95 TBT), prefix cache `5.45×` (`1,497 -> 275 ms`), and **`--prefill-layer-slice 2`** cuts interfering `p99 TBT` **`130.9 -> 15.9 ms` (`8.25×`)**.
+  - **`v0.9.0` `XeBit4.3` + `1207` MTP `K=3` (`#59`, `@jds1-ai`, 4 exllamav3 prompts, 512 greedy tok, rp0 2400 MHz):** **`98.9 tok/s`** median plain -> **`147.7–152.1 tok/s`** median with `1207` MTP `K=3` (**`198.5 tok/s`** on `id_code`, `+18.5%` over old MTP head).
+  - **`v0.4.2` DFlash-2 (`#3`, `@jds1-ai`):** **`170 tok/s`** DFlash-2.
 
 ### D2. `1× Intel Arc Pro B65` (`32 GB` VRAM, `608 GB/s`, `bmg_g31`, `0xe222`, `200 W`) — Native Community Verified (`@timnevits`)
 - **Best models:** `Qwen4-35B-A3B-XeBit4.9` or `XeBit6.1` Ultra (100% resident) + DFlash-2 / `1207` MTP, `1M` single-card via `--kv-quant k8v4`, `Gemma-4-26B-A4B`, `Qwen3.8-Flash-Next-XeBit3` (via `--moe-cache-slots auto`).
@@ -214,7 +226,12 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native `456 GB/
     --max-concurrent 4 --mtp-k 3 --prefill-layer-slice 2 \
     --kv-quant int8 --max-seq 262144 --port 8000
   ```
-- **What to expect (`[measured native B65]` by `@timnevits`, Issues `#36` & `#55`):**
+- **What to expect (`[measured native B65]` by `@timnevits`, Issues `#106`, `#55`, `#36`):**
+  - **`v0.14.0` real model-card sampling & live `1M` `k8v4` (`#106`, `XeBit4.9`, `T=1.0, P=0.95, K=20, seed=42`):**
+    - **`1,048,320` populated `k8v4` live context:** **`2,960 tok/s`** cold prefill, **`78.2 tok/s`** decode, **`27.70 GiB`** peak VRAM, **`317 ms`** live follow-up, **`4/4` exact fields** (`LM4` PLE cross-check on 27 GiB RAM host also verified `4/4` exact at `256K` & `512K` in `21.73–23.80 GiB` peak VRAM).
+    - **Quick harness (`v0.13.0 -> v0.14.0`):** serial `120.0 ->` **`123.6 tok/s`**, MTP `K=2` `138.9 ->` **`161.9 tok/s`**, DFlash-2 `K=7` `171.8 ->` **`228.3 tok/s`** (`3.31 tok/step`), `9.5K` INT8 KV **`7,015 / 117.7 tok/s`**, `9.5K` `k8v4` (`--max-seq 1048576`) `6,671 / 109.0 tok/s` (`18.82 GiB` alloc).
+    - **Layer-sliced prefill (`--prefill-layer-slice 2`, `C=2`, `8.2K` interfering cold request):** sampled SSE `p99` gap **`119.5 -> 15.1 ms`** (`7.9×`), worst gap `119.7 -> 24.1 ms` (`10/10` greedy byte-identical).
+    - **GPU top-p fix (`v0.13.0 -> v0.13.1`, `K=0`):** **`45.84 -> 121.65 tok/s` (`2.65×`)**, `6/6` replies byte-identical.
   - **`v0.13.0` `XeBit4.9` + `1207` MTP (`K=3`, INT8 KV, prefix cache disabled):** at `C=4`, **`218.5 / 149.1 / 140.5 tok/s` aggregate** from short / 8.2K / 32.8K populated prompts, with **`36/36`** HTTP replies matching their one-slot target-only references (visible and reasoning output, completion length, and finish reason). The four-slot run peaked at **`21.88 GiB`** sampled VRAM. At `C=2`, the same inputs reached **`193.9 / 154.8 / 141.6 tok/s` aggregate**, with **`36/36`** replies matching. At 32.8K, median cold TTFT was **`11.61 s`** at `C=2` and **`24.00 s`** at `C=4`. Each request generated up to 256 tokens. The aggregate window runs from the first output on any stream through the last output on any stream and can include other requests' prompt work.
   - **`v0.13.0` `XeBit4.9` + DFlash-2 (`K=7`, `C=2`, INT8 KV):** **`20/20`** concurrent HTTP replies matched their solo references in visible output, reasoning output, and completion length, across 8K, 16K, 32K and 128K prompts. Both copies matched in all five identical-input pairs. [Parity and measured throughput, Issue #83](https://github.com/SergiioB/xe-serve/issues/83#issuecomment-7571757215)
   - **`v0.13.0` `XeBit4.9` + ManifoldKV (`C=2`, 16 GiB host prefix cache):** two populated 262,144-token chats with exact structured retrieval in each format. Manifold 4-bit peaked at **`22.94 GiB`** VRAM and restored through first token in **`0.369–0.868 s`**. Manifold 5-bit peaked at **`23.63 GiB`** with **`0.515–0.860 s`** restores. Both formats hit RAM snapshots on both post-displacement requests. [Run and correctness details, PR #80](https://github.com/SergiioB/xe-serve/pull/80#issuecomment-7571758654)
@@ -264,6 +281,9 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native `456 GB/
   - **Zero-stall Layer-Sliced Prefill (`--prefill-layer-slice 2`, `exact = True`):** `8K` release-bench stall **`p99 TBT` `118.5 -> 12.8 ms`** (**`9.25×` lower**), worst stall **`280.5 -> 18.4 ms`** (**`15.2×` lower**); `10K` `--prefill-chunk 4096` receipt: `p95 89.5 -> 12.1 ms`, **`p99 136.2 -> 15.2 ms` (`9.0×` lower)**, worst `253.7 -> 71.7 ms`.
   - **Tier-3 NVMe `XEP3 v1` Prefix Spillover (`--prefix-cache-mb 1024`, `io=direct`, `exact = True`):** alternating two `61K` sessions drops return E2E from `7,848.9 ms` (`0` cached) to **`2,521.1 ms`** (`61,184/61,236` cached = `99.92%`, **`3.11×`**); `9.6K` tight-RAM sessions drop `1,430.6 -> 842.5 ms` (**`1.70×`**).
   - **Opt-in BF16 GDN `S_state` (`XE_GDN_SSTATE=bf16`):** **`30 MiB/slot`** (`2.0×` less vs `60 MiB` FP32: `-480 MiB` @ `C=16`, `-960 MiB` @ `C=32`), **`+5.1%`** decode @ `65K` (`115.16 -> 120.98 tok/s`), `4/4` depths exact (`4K/16K/32K/65K`), `P-dec KL=0.0154, p99=0.0950, top5=99.0%`.
+  - **Community `1× B70` receipts:**
+    - **`v0.14.0` `1M` `k8v4` needle verification (`#77`, `@jds1-ai`):** unified pool covers `1M` (`30.29 / 30.30 GiB`, `9.93 GiB` KV pool), `3/3` needle recall at `130.7K` & `255.5K`, `6,603 tok/s` `256K` prefill, `~120 tok/s` serial decode.
+    - **`v0.13.0` `512K` INT8 KV + `C=2` + `--vision-residency ram` + ZFS PLE A/B (`#93`, `@dtarkent2-sys`):** `3/3` needle recall at `322K` (`49.33 s`) & `502K` (`133.18 s`), `C=2` `ndiff = 0`, `0.11 s` Vision (`0 MiB` idle VRAM), and `recordsize=4K` ZFS dataset cut NVMe PLE read traffic **`165×`** (`57.97 GiB -> 359.8 MiB`, `+25%` to `+46%` decode, `+64%` `8K` prefill).
   - **Historical `v0.10.0` / `v0.6.0` B70 receipts (not re-measured in `v0.14.0`):** `XeBit4.9` BF16/INT8 prefill `11,850.5 tok/s` (`8K`) / `10,782.7` (`32K`) / `8,789.3` (`128K` INT8); `XeBit4.3` `9,721.7` `8K` prefill, `125.9` serial (`17.65 GiB`); `Looped-Qwen4` (`v0.6.0`) `126.6 tok/s` (`T=2, C=4`) / `104.0` (`T=3, C=4`).
 
 ### E2. `2× Intel Arc Pro B50 / B60 / B70` (`--tp 2`, `32–64 GB` VRAM)
@@ -283,8 +303,12 @@ These ran on a B70 limited to `11.2 GiB` and are faster than the native `456 GB/
     - P2P `11.1K`: `12,020.7 -> 13,145.3 tok/s` (**`+9.36%`**)
     - P2P `16.7K`: `13,044.6 -> 13,898.5 tok/s` (**`+6.55%`**)
     - Host-USM `11.1K`: `11,433.0 -> 13,065.5 tok/s` (**`+14.28%`**)
+  - **`[measured native 2× B70, v0.14.0, #77]` (`@jds1-ai`, `XeBit4.9` + DFlash-2 `K=7`, 4 exllamav3 prompts, rp0 2800 MHz):** **`275.69 tok/s`** 4-prompt median (`~1.05×` faster/round vs `v0.11.0`), **`266.7 tok/s`** `C=4` aggregate, `9,964 tok/s` `11K` prefill.
   - **`[measured 2× B70, v0.8.1]` decode:** `143 tok/s` serial · **`256.0 tok/s`** `1207` MTP `K=3` · **`222–315 tok/s`** DFlash-2.
-  - **`[measured native 2× B60, v0.4.2, #3]`:** `126–142 tok/s` serial / `211–220 tok/s` DFlash-2.
+  - **`[measured native 2× B60, v0.14.1, #132]` (`@maxious`, `XeBit6.1 Ultra` TP=2, `--tp-collective-dtype int8 --kv-quant int8 --no-vision`, real model-card sampling `T=1.0, P=0.95, K=20, seed=42`, `ndiff = 0` greedy parity):**
+    - Standard (`0K`, 2-rep median): **`137.30 tok/s`** serial · **`195.22 tok/s`** `1207` MTP `K=2` · `163.21 tok/s` DFlash-2 `K=7` · `8,427 tok/s` `19K` prefill · **`334.76–359.23 tok/s`** `C=8` plain aggregate · `5.62×` prefix cache (`1,218 -> 217 ms`).
+    - Context-depth curve (`0K -> 256K` live, `128` gen tok): serial `137.52 -> 121.23 tok/s` (`-11.8%`), MTP `K=2` **`209.13 -> 194.43 tok/s`** (`-7%`), and DFlash-2 `K=7` crosses over at `>= 64K` to **`217.02 tok/s` @ `256K`** (**`1.79×`** serial); prefill `8,892 -> 5,973 tok/s` (`43.8 s` TTFT @ `256K`). Confirms `--kv-quant k8v4`, `--prefill-layer-slice`, and batched `--dflash` (`C > 1`) fail closed on `--tp 2`.
+  - **`[measured native 2× B60, v0.11.0, #77]` (`@jds1-ai`, `XeBit4.3` + DFlash-2 `K=7`):** **`188.05 tok/s`** 4-prompt median, `190.0 tok/s` `C=4` aggregate, `6.62 s` `32K` TTFT (`v0.4.2`, `#3`: `126–142` serial / `211–220` DFlash-2).
 
 ### F. `16 GB Host RAM` PCs (Any `10–16 GB` Arc Card + NVMe)
 - When `MemAvailable` cannot hold the full routed-expert set, `xe-serve` automatically activates **3-tier `VRAM -> RAM -> NVMe`** with zero-bounce `zexDriverImportExternalPointer` + `O_DIRECT` (verify `[MoE-Tier] ... io=direct` in startup log).
@@ -421,7 +445,7 @@ python3 tools/bench_moe_policy.py --xe-serve <xe-serve-binary> --model <model_di
 
 ## 4. Submit Your Native Hardware Results (B570 / B580 / Pro B50 / Pro B60 / B65)
 
-Because we currently only own Arc Pro B70s, the `10 GB` B570 entry above is a `--vram-cap` fit verification until measured natively; native community receipts now cover `[measured native B50]` (`#40`, `#58`), `[measured native B580]` (`#43`, `#49`), `[measured native B60]` (`#3`, `#59`), and `[measured native B65]` (`#36`, `#55`).
+Because we currently only own Arc Pro B70s, the `10 GB` B570 entry above is a `--vram-cap` fit verification until measured natively; native community receipts now cover `[measured native B50]` (`#40`, `#58`, `#74`), `[measured native B580]` (`#43`, `#49`), `[measured native B60]` (`#3`, `#59`, `#77`, `#132`, `#133`), `[measured native B65]` (`#36`, `#55`, `#106`), and `[measured B70]` (`#77`, `#93`).
 
 If you run `xe-serve v0.14.0` on a real **Arc B570, B580, Pro B50, Pro B60, Pro B65**, multi-GPU setup, or **16 GB RAM PC**, please share your `tools/xe_release_bench.py` report (or real-text prefill/decode speeds across `0K`, `2K`, `8K`, `32K` plus `[MoE-Cache]` / `[MoE-Tier]` startup lines). Use real-text prompts, not `--bench-depth` (see Section B):
 
