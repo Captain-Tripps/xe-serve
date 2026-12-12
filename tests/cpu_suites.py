@@ -67,6 +67,7 @@ SUITES = [
     cpp("test_eos_ids_cpu"),
     cpp("test_gdn_bf16_sstate_cpu"),
     cpp("test_gdn_wy_recur_slm_cpu"),
+    cpp("test_gemma4_exl3_cpu", flags=PTHREAD),
     cpp("test_host_pipeline_cpu", flags=PTHREAD),
     cpp("test_i8_decode_pf_cpu", flags=["-ffp-contract=off", "-pthread"]),
     cpp("test_i8_tiers_and_prefix", flags=PTHREAD),
