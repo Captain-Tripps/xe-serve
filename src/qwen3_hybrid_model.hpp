@@ -134,6 +134,11 @@ public:
     ze_kernel_handle_t k_exl3_in_f16_ = nullptr;
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_dec_{};     // b4..b16 (128-GRF, M = 1..16)
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_f16_{}; // b4..b16 (256-GRF, M > 16)
+    ze_kernel_handle_t k_exl3_in_i8_ = nullptr;                // opt-in --exl3-prefill-dtype int8: rotate + g128 A8
+    std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_i8_{};  // b4..b10 (256-GRF, zero-bias W8 x g128 A8)
+    Exl3PrefillDtype exl3_prefill_dtype_ = Exl3PrefillDtype::Auto;
+    void* d_exl3_sx_   = nullptr;     // [max_batch_ * max_K / 128] FP32 per-group activation scales (int8 prefill)
+    void* d_exl3_xhat_ = nullptr;     // [max_batch_] FP32 per-row sum of the quantized rotated activations
     std::array<ze_kernel_handle_t, 9> k_exl3_lmhead_dec_{};    // b8, b10, b12, b16 (128-GRF, FP32 logits)
     Q3PackedLinear lm_head_exl3_;
     void* d_exl3_a_f16_    = nullptr; // [max(max_batch_, 16) * max_K] FP16 rotated activations

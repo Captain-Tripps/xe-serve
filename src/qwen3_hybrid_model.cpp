@@ -652,6 +652,14 @@ void Qwen3HybridEngine::load_exl3_kernels(const std::string& kernel_dir) {
         const std::string nm = std::string("exl3_mul1_lmhead_dec_") + kBitNames[i];
         k_exl3_lmhead_dec_[i] = zero_spill(l0_.get_kernel(mod_exl3_128_, nm), nm);
     }
+    // Opt-in INT8 prefill kernels: only looked up when the policy asks for them.
+    if (parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE")) == Exl3PrefillDtype::Int8) {
+        k_exl3_in_i8_ = zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_input_had128_actq_g128"), "exl3_input_had128_actq_g128");
+        for (size_t i = 0; i < (size_t)kExl3NumI8Bitrates; ++i) {
+            const std::string nm = std::string("exl3_mul1_dense_pre_i8_") + kBitNames[i];
+            k_exl3_dense_pre_i8_[i] = zero_spill(l0_.get_kernel(mod_exl3_, nm), nm);
+        }
+    }
 }
 
 void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
@@ -1112,10 +1120,7 @@ void Qwen3HybridEngine::load_config_and_weights(const std::string& model_dir,
 // qwen3_exl3.hpp). The embedding, norms, GDN conv/A_log/dt_bias and the tiny in_proj_a/in_proj_b stay plain.
 void Qwen3HybridEngine::load_exl3_weights(const std::string& model_dir) {
     const Exl3Config ecfg = Exl3Config::load_dir(model_dir);
-    if (parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE")) == Exl3PrefillDtype::Int8) {
-        throw std::runtime_error("Fail-closed: --exl3-prefill-dtype int8 is not wired for Qwen3 hybrid EXL3 "
-                                 "(dense prefill is exact FP16 DPAS; use auto or fp16)");
-    }
+    exl3_prefill_dtype_ = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
     (void)exl3_parse_dense_i8_env(std::getenv("XE_EXL3_DENSE_I8")); // validated; the spine stays native EXL3 here
     {
         const char* nm = std::getenv("XE_NO_MTP");
@@ -1359,6 +1364,10 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         d_exl3_a_f16_ = l0_.alloc_device(std::max<size_t>(M, (size_t)kQ3MaxVerifyRows) * exl3_dims.max_k * 2, 64);
         d_exl3_part_out_ = l0_.alloc_device(M * (size_t)exl3_dims.max_part_n * 2, 64);
         exl3_part_out_rows_ = M;
+        if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8) {
+            d_exl3_sx_ = l0_.alloc_device(M * (size_t)(exl3_dims.max_k / 128) * sizeof(float), 64);
+            d_exl3_xhat_ = l0_.alloc_device(M * sizeof(float), 64);
+        }
     }
 
     if (rank0_mtp) {
@@ -1618,10 +1627,17 @@ void Qwen3HybridEngine::launch_exl3_linear(const Q3PackedLinear& lin, void* x, v
         void* dst = out;
         const bool staged = multi_part && M > 1;
         if (multi_part) dst = staged ? d_exl3_part_out_ : static_cast<uint16_t*>(out) + part.col_offset;
-        l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u, x, part.suh, d_exl3_a_f16_, M, part.K);
+        const bool i8_prefill = !use_dec && exl3_prefill_uses_int8(exl3_prefill_dtype_, part.bits2, /*is_routed_moe=*/false);
+        if (!i8_prefill) {
+            l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u, x, part.suh, d_exl3_a_f16_, M, part.K);
+        }
         if (use_dec) {
             l0_.launch(k_exl3_dense_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
                        d_exl3_a_f16_, part.w_pack, part.svh, dst, M, part.N, part.K, apply_h128);
+        } else if (i8_prefill) {
+            l0_.launch(k_exl3_in_i8_, (uint32_t)M, 1u, 1u, 128u, 1u, 1u, x, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, part.K);
+            l0_.launch(k_exl3_dense_pre_i8_[(size_t)slot], (uint32_t)((part.N + 127) / 128), (uint32_t)((M + 127) / 128), 1u,
+                       128u, 1u, 1u, d_xi8_, d_exl3_sx_, d_exl3_xhat_, part.w_pack, part.svh, dst, M, part.N, part.K, apply_h128);
         } else {
             l0_.launch(k_exl3_dense_pre_f16_[(size_t)slot], (uint32_t)((part.N + 127) / 128), (uint32_t)((M + 127) / 128), 1u,
                        128u, 1u, 1u, d_exl3_a_f16_, part.w_pack, part.svh, dst, M, part.N, part.K, apply_h128);
