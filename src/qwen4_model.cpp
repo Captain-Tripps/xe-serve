@@ -5473,9 +5473,11 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                                d_moe_tiles_, d_moe_ntiles_, gate_buf, ed.suh, a_down, sx_d, asum_d_r,
                                P, eu.N, eu.K, E);
                 }
-                // Down: Per-row Zero-Bias i8 x u8 (367 TOPS INT8 DPAS). Use 128M x 512N when N % 512 == 0 (reads a_down 2x less!).
-                static const bool force_dn_t256 = env_flag_on("XE_EXL3_DN_T256");
-                if (!force_dn_t256 && (ed.N & 511) == 0 && k_d_i8u8_512 != nullptr) {
+                // Down: Per-row Zero-Bias i8 x u8 (367 TOPS INT8 DPAS).
+                // Default to t256 (33 KiB SLM, Local=256, 2 WGs/Xe-core) instead of 65 KiB t512:
+                // verified faster on both 1x and TP2 B70 (override via XE_EXL3_DN_T512=1).
+                static const bool force_dn_t512 = env_flag_on("XE_EXL3_DN_T512") && !env_flag_on("XE_EXL3_DN_T256");
+                if (force_dn_t512 && (ed.N & 511) == 0 && k_d_i8u8_512 != nullptr) {
                     l0_.launch(k_d_i8u8_512, (uint32_t)(max_tiles * (ed.N / 512)), 1u, 1u, 512u, 1u, 1u,
                                a_down, sx_d, asum_d_r, ed.q_pack, ed.svh, dn_perm,
                                d_moe_tiles_, d_moe_ntiles_, d_exp_out_,
@@ -6059,9 +6061,10 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
 // Bit-exact with one launch: prep is per 64-token chunk and recur carries its FP32 state through S_state.
 // XE_WY_SUB sets the sub-range in tokens (rounded down to 64; below 64 = one launch).
 void Qwen4Engine::launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit_flag) {
-    static const int sub_env = [] { const char* e = std::getenv("XE_WY_SUB"); return e ? std::atoi(e) : 256; }();
+    static const int sub_env = [] { const char* e = std::getenv("XE_WY_SUB"); return e ? std::atoi(e) : -1; }();
+    const int sub_cfg = (sub_env >= 0) ? sub_env : ((Hv <= 16) ? 1024 : 256);
     // An uncommitted pass must leave S_state untouched, so it cannot be split.
-    const int sub = (commit_flag && sub_env >= 64) ? (sub_env & ~63) : M;
+    const int sub = (commit_flag && sub_cfg >= 64) ? (sub_cfg & ~63) : M;
     const size_t qkv_row = (size_t)2 * Hk * cfg_.gdn_k_head_dim + (size_t)Hv * cfg_.gdn_v_head_dim;
     const size_t k_row = (size_t)Hk * cfg_.gdn_k_head_dim;
     const size_t o_row = (size_t)Hv * cfg_.gdn_v_head_dim;
@@ -6091,10 +6094,10 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
                                         int c_qkv, int in_stride, int z_off, int ab_stride,
                                         int commit_flag, void* out_buf, int row0) {
     auto* positions = static_cast<int*>(d_positions_) + row0;
-    // Track A3 Win B: Pipeline conv1d -> prep_qkab -> wy_prep -> wy_recur -> norm_had_actq8 inside
-    // 256-token sub-slices so d_wy_* + d_qkv_conv_ + d_gdn_{qn,kn,o}_ (~19 MiB at Hv=32) fit inside 24 MiB L2.
+    // Track A3 Win B + L2-aware head scaling: keep d_wy_* inside L2 while filling Xe2 waves on sharded Hv <= 16.
+    // Hv <= 16 (TP2) -> 1024 tokens (~18 MiB, 2.0 waves, 4x fewer launches); Hv > 16 (1x) -> 256 tokens (~9 MiB L2-hot).
     static const int sub_env = [] { const char* e = std::getenv("XE_WY_SUB"); return e ? std::atoi(e) : -1; }();
-    const int sub_cfg = (sub_env >= 0) ? sub_env : 256;
+    const int sub_cfg = (sub_env >= 0) ? sub_env : ((Hv <= 16) ? 1024 : 256);
     const int sub = (commit_flag && sub_cfg >= 64) ? (sub_cfg & ~63) : M;
     const size_t o_row = (size_t)Hv * cfg_.gdn_v_head_dim;
     const int write_out = 1;
@@ -10929,7 +10932,39 @@ struct Q4TPOverlap {
         if (rp[0].hc_calls == 0) throw std::runtime_error("Fail-closed: TP overlap plan recorded no eligible HC calls");
     }
 
-    void issue() {
+    void build_bcs_cls(ze_command_list_handle_t out[2]) const {
+        out[0] = nullptr;
+        out[1] = nullptr;
+        if (env_flag_on("XE_NO_BCS_REPLAY")) return;
+        if (!rp[0].e->l0_.has_bcs_replay() || !rp[1].e->l0_.has_bcs_replay()) return;
+        try {
+            for (int r = 0; r < 2; ++r) {
+                L0Runtime& l0 = rp[(size_t)r].e->l0_;
+                ze_command_list_handle_t cl = l0.begin_record_bcs();
+                out[r] = cl;
+                for (const Copy& c : rp[(size_t)r].copies) {
+                    l0.append_bcs_copy(cl, c.dst, c.src, c.bytes, c.signal, c.nwait,
+                                       const_cast<ze_event_handle_t*>(c.waits));
+                }
+                l0.end_record_bcs(cl);
+            }
+        } catch (...) {
+            for (int r = 0; r < 2; ++r) {
+                if (out[r]) {
+                    try { rp[(size_t)r].e->l0_.destroy_recorded_bcs(out[r]); } catch (...) {}
+                    out[r] = nullptr;
+                }
+            }
+        }
+    }
+
+    void issue(const ze_command_list_handle_t bcs_cl[2] = nullptr) {
+        if (bcs_cl != nullptr && bcs_cl[0] != nullptr && bcs_cl[1] != nullptr) {
+            for (int r = 0; r < 2; ++r) {
+                rp[(size_t)r].e->l0_.submit_recorded_bcs(bcs_cl[r]);
+            }
+            return;
+        }
         const size_t nops = rp[0].copies.size();
         for (size_t i = 0; i < nops; ++i) {
             for (int r = 0; r < 2; ++r) {
@@ -13176,6 +13211,9 @@ void Qwen4TPGroup::clear_overlap_graphs(bool destroy_cls) noexcept {
                 if (ranks_[r] && kv.second.cl[r]) {
                     try { ranks_[r]->l0_.destroy_recorded(kv.second.cl[r]); } catch (...) {}
                 }
+                if (ranks_[r] && kv.second.bcs_cl[r]) {
+                    try { ranks_[r]->l0_.destroy_recorded_bcs(kv.second.bcs_cl[r]); } catch (...) {}
+                }
             }
         }
     }
@@ -13464,13 +13502,45 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
                                  std::to_string(std::min(max_decode_batch_, Qwen4Engine::kMaxSingleVerifyM)));
     }
     // tp_size_ > 1 ignores compute_topk: the argmax below comes from the per-rank top-64 lists.
-    // Gather host PLE + embeddings once on rank 0; every rank aliases the same pinned stage.
-    ranks_[0]->gather_host_inputs(tok_ids, positions[0], M, /*commit_hist=*/!is_verify);
-    for (int r = 1; r < tp_size_; ++r) {
-        ranks_[r]->active_stage_bank_ = ranks_[0]->active_stage_bank_;
-        ranks_[r]->mrope_step_active_ = ranks_[0]->mrope_step_active_;
-        ranks_[r]->mrope_pool_prev_ = ranks_[0]->mrope_pool_prev_;
+    // On a cold text-prefill overlap miss, overlap CPU PLE+embed gather with parallel 2-rank CL recording:
+    // validate token IDs and fill h_pos_stage_ synchronously first (so recording reads immutable positions).
+    auto& r0 = *ranks_[0];
+    const bool use_vis = r0.vision_ctx_.active();
+    const bool prefetch_hit = (!is_verify && !use_vis && M > r0.max_decode_batch_ &&
+                               r0.prefetch_ready_bank_ >= 0 && r0.prefetch_pos0_ == positions[0] &&
+                               r0.prefetch_M_ == M &&
+                               r0.prefetch_hash_ == q4_hash_tokens(tok_ids, M));
+    const bool defer_cold_gather = !is_verify && !use_vis && r0.vision_ctx_.spans.empty() &&
+                                   M > r0.max_decode_batch_ && !prefetch_hit &&
+                                   !env_flag_on("XE_NO_TP_GATHER_OVERLAP");
+    if (defer_cold_gather) {
+        const int pos0 = positions[0];
+        if ((int)r0.token_history_.size() < pos0 + M) r0.token_history_.resize((size_t)(pos0 + M), r0.cfg_.eos_token_id);
+        for (int m = 0; m < M; ++m) {
+            const int tid = tok_ids[m];
+            if (tid < 0 || tid >= r0.cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
+            r0.token_history_[pos0 + m] = tid;
+            r0.h_pos_stage_[m] = pos0 + m;
+        }
+        r0.active_stage_bank_ = 0;
+        r0.prefetch_ready_bank_ = -1;
+        r0.mrope_step_active_ = false;
+    } else {
+        // Gather host PLE + embeddings once on rank 0; every rank aliases the same pinned stage.
+        r0.gather_host_inputs(tok_ids, positions[0], M, /*commit_hist=*/!is_verify);
     }
+    for (int r = 1; r < tp_size_; ++r) {
+        ranks_[r]->active_stage_bank_ = r0.active_stage_bank_;
+        ranks_[r]->mrope_step_active_ = r0.mrope_step_active_;
+        ranks_[r]->mrope_pool_prev_ = r0.mrope_pool_prev_;
+    }
+    auto run_deferred_gather_sync = [&]() {
+        if (!defer_cold_gather) return;
+        const HostScope prof(HostPhase::Gather);
+        r0.ngram_table_.gather_batch_with_embeds(r0.token_history_.data(), positions[0], M, r0.h_ple_stage_,
+                                                 r0.h_embed_tokens_.data(), r0.cfg_.hidden_size,
+                                                 r0.h_emb_stage_, nullptr);
+    };
     int pos_max = positions[M - 1];
     for (int r = 0; r < tp_size_; ++r) ranks_[r]->ensure_slot_kv_capacity(ranks_[r]->active_slot_, pos_max + 1);
     int bucket  = ranks_[0]->depth_bucket(pos_max);
@@ -13540,6 +13610,7 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     bool overlap_submitting = false;
     try {
         if (cached_ov != nullptr) {
+            run_deferred_gather_sync();
             for (int r = 0; r < 2; ++r) {
                 ranks_[r]->ue_reset_forward();
                 if (ranks_[r]->imm_dirty_) { ranks_[r]->l0_.sync(); ranks_[r]->imm_dirty_ = false; }
@@ -13555,10 +13626,25 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
                 overlap_submitting = true;
                 ranks_[r]->l0_.submit_recorded(cached_ov->cl[r]);
             }
-            active_plan->issue();
+            active_plan->issue(cached_ov->bcs_cl);
         } else if (overlap_plan != nullptr) {
-            // Record both ranks in parallel (2 threads: cuts cold CL recording ~2x; Q4TPOverlap mutates only rp[r] per rank).
+            // Record both ranks in parallel AND overlap cold PLE+embed gather (3 threads total).
+            // Q4TPOverlap mutates only rp[r] per rank; h_pos_stage_ is already filled and immutable.
             std::array<std::exception_ptr, 2> rec_err{};
+            std::exception_ptr gather_err{};
+            std::thread t_gather;
+            if (defer_cold_gather) {
+                t_gather = std::thread([&]() {
+                    try {
+                        const HostScope prof(HostPhase::Gather);
+                        r0.ngram_table_.gather_batch_with_embeds(r0.token_history_.data(), positions[0], M, r0.h_ple_stage_,
+                                                                 r0.h_embed_tokens_.data(), r0.cfg_.hidden_size,
+                                                                 r0.h_emb_stage_, nullptr);
+                    } catch (...) {
+                        gather_err = std::current_exception();
+                    }
+                });
+            }
             std::thread t1([&]() {
                 try {
                     ranks_[1]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify, can_cache_overlap);
@@ -13572,8 +13658,9 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
                 rec_err[0] = std::current_exception();
             }
             t1.join();
+            if (t_gather.joinable()) t_gather.join();
             clear_overlap_ptrs();
-            if (rec_err[0] || rec_err[1]) {
+            if (rec_err[0] || rec_err[1] || gather_err) {
                 if (can_cache_overlap) {
                     for (int r = 0; r < 2; ++r) {
                         if (ranks_[r]->pending_cl_) {
@@ -13582,7 +13669,7 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
                         }
                     }
                 }
-                std::rethrow_exception(rec_err[0] ? rec_err[0] : rec_err[1]);
+                std::rethrow_exception(rec_err[0] ? rec_err[0] : (rec_err[1] ? rec_err[1] : gather_err));
             }
             try {
                 overlap_plan->validate();
@@ -13616,10 +13703,12 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
                         ranks_[r]->l0_.sync_queue();
                         ranks_[r]->l0_.sync_bcs();
                         if (oldest->second.cl[r]) ranks_[r]->l0_.destroy_recorded(oldest->second.cl[r]);
+                        if (oldest->second.bcs_cl[r]) ranks_[r]->l0_.destroy_recorded_bcs(oldest->second.bcs_cl[r]);
                     }
                     overlap_graphs_.erase(oldest);
                 }
                 CachedOverlapGraph entry;
+                overlap_plan->build_bcs_cls(entry.bcs_cl);
                 entry.plan = std::move(overlap_plan);
                 entry.cl[0] = cl[0];
                 entry.cl[1] = cl[1];
@@ -13635,8 +13724,9 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
                 overlap_submitting = true;
                 ranks_[r]->l0_.submit_recorded(cl[r]);
             }
-            active_plan->issue();
+            active_plan->issue(cached_ov ? cached_ov->bcs_cl : nullptr);
         } else {
+            run_deferred_gather_sync();
             // 2. Phase 1: record/prepare CLs on ALL ranks BEFORE submitting any rank (P1-2: zero barrier spin during recording!)
             for (int r = 0; r < tp_size_; ++r) {
                 ranks_[r]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify);
@@ -13647,6 +13737,85 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
             }
         }
         ranks_[0]->prefetch_next_chunk(hint, M, is_verify, compute_lm_head);
+        // Best-effort inter-chunk overlap graph pre-recording while both GPUs execute the current chunk.
+        if (active_plan != nullptr && can_cache_overlap && !env_flag_on("XE_NO_TP_PRERECORD") &&
+            !r0.ue_collect_ && !ranks_[1]->ue_collect_ &&
+            r0.prefetch_ready_bank_ >= 0 && hint.next_M == M &&
+            overlap_graphs_.size() < kOverlapGraphCacheSize &&
+            hint.next_pos0 >= 0 && hint.next_pos0 + M <= max_seq_) {
+            for (int r = 1; r < tp_size_; ++r) {
+                ranks_[r]->h_emb_prefetch_ = r0.h_emb_prefetch_;
+                ranks_[r]->h_ple_prefetch_ = r0.h_ple_prefetch_;
+                ranks_[r]->h_pos_prefetch_ = r0.h_pos_prefetch_;
+            }
+            const bool next_lm = (hint.next_pos0 + M == hint.full_prompt_len);
+            const int next_end0 = hint.next_pos0 + (M / 2) - 1;
+            const int next_end1 = hint.next_pos0 + M - 1;
+            const int next_bkt = r0.depth_bucket(next_end1);
+            const int decode_rows = q4_step_decode_rows(/*is_verify=*/false, max_decode_batch_);
+            const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
+            OverlapGraphKey nk = ov_key;
+            nk.stage_bank = r0.prefetch_ready_bank_;
+            nk.lm_head = next_lm;
+            if (use_full_overlap) {
+                nk.bkt0 = r0.depth_bucket(next_end0);
+                nk.bkt1 = next_bkt;
+                nk.qsa0 = q4_qsa_replay_shape(q4_qsa_chunk_shape(M / 2, decode_rows, next_end0, max_g, cfg_.qsa_index()), nk.bkt0, max_g);
+                nk.qsa1 = q4_qsa_replay_shape(q4_qsa_chunk_shape(M / 2, decode_rows, next_end1, max_g, cfg_.qsa_index()), nk.bkt1, max_g);
+            } else {
+                nk.bkt0 = next_bkt;
+                nk.bkt1 = next_bkt;
+                nk.qsa0 = r0.step_qsa_shape(M, next_bkt, /*replayable=*/true, /*is_verify=*/false);
+                nk.qsa1 = nk.qsa0;
+            }
+            if (overlap_graphs_.find(nk) == overlap_graphs_.end()) {
+                const int saved_bank[2] = {ranks_[0]->active_stage_bank_, ranks_[1]->active_stage_bank_};
+                const bool saved_lur[2] = {ranks_[0]->last_used_recorded_, ranks_[1]->last_used_recorded_};
+                auto next_plan = std::make_unique<Q4TPOverlap>(ranks_[0].get(), ranks_[1].get(), M, tp_overlap_serial_, use_full_overlap);
+                for (int r = 0; r < 2; ++r) {
+                    ranks_[r]->active_stage_bank_ = nk.stage_bank;
+                    ranks_[r]->tp_overlap_ = next_plan.get();
+                }
+                std::array<std::exception_ptr, 2> pre_err{};
+                std::thread t_pre1([&]() {
+                    try {
+                        ranks_[1]->prepare_forward_batch_cl(M, next_bkt, next_lm, /*is_verify=*/false, /*replayable_overlap=*/true);
+                    } catch (...) {
+                        pre_err[1] = std::current_exception();
+                    }
+                });
+                try {
+                    ranks_[0]->prepare_forward_batch_cl(M, next_bkt, next_lm, /*is_verify=*/false, /*replayable_overlap=*/true);
+                } catch (...) {
+                    pre_err[0] = std::current_exception();
+                }
+                t_pre1.join();
+                ze_command_list_handle_t ncl[2] = {ranks_[0]->pending_cl_, ranks_[1]->pending_cl_};
+                for (int r = 0; r < 2; ++r) {
+                    ranks_[r]->pending_cl_ = nullptr;
+                    ranks_[r]->tp_overlap_ = nullptr;
+                    ranks_[r]->active_stage_bank_ = saved_bank[r];
+                    ranks_[r]->last_used_recorded_ = saved_lur[r];
+                }
+                bool pre_ok = !pre_err[0] && !pre_err[1] && ncl[0] != nullptr && ncl[1] != nullptr;
+                if (pre_ok) {
+                    try { next_plan->validate(); } catch (...) { pre_ok = false; }
+                }
+                if (pre_ok) {
+                    CachedOverlapGraph entry;
+                    next_plan->build_bcs_cls(entry.bcs_cl);
+                    entry.plan = std::move(next_plan);
+                    entry.cl[0] = ncl[0];
+                    entry.cl[1] = ncl[1];
+                    entry.last_use = ++overlap_use_seq_;
+                    overlap_graphs_.emplace(nk, std::move(entry));
+                } else {
+                    for (int r = 0; r < 2; ++r) {
+                        if (ncl[r]) try { ranks_[r]->l0_.destroy_recorded(ncl[r]); } catch (...) {}
+                    }
+                }
+            }
+        }
         // 3. Synchronize all ranks and fail-closed on any TP barrier timeout (P0-2)
         for (int r = 0; r < tp_size_; ++r) {
             ranks_[r]->finish_forward_batch_sync(M, compute_lm_head, is_verify, nullptr, dump_last_logits, active_plan != nullptr);
@@ -13675,6 +13844,7 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
                 ranks_[r]->poison_for_teardown();
                 if (ranks_[r]->l0_.queue_) (void)zeCommandQueueSynchronize(ranks_[r]->l0_.queue_, 1000000000ULL);
                 if (ranks_[r]->l0_.copy_cl_) (void)zeCommandListHostSynchronize(ranks_[r]->l0_.copy_cl_, 1000000000ULL);
+                if (ranks_[r]->l0_.copy_queue_) (void)zeCommandQueueSynchronize(ranks_[r]->l0_.copy_queue_, 1000000000ULL);
             }
         } else {
             for (int r = 0; r < tp_size_; ++r) {

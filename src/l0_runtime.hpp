@@ -105,6 +105,10 @@ public:
     bool has_compression_hints_ext_ = false;
 
     ze_command_list_handle_t copy_cl_   = nullptr; // immediate list on the copy-only queue group (BCS)
+    ze_command_queue_handle_t copy_queue_ = nullptr; // regular queue on the copy-only queue group (BCS replay)
+    uint32_t                 copy_ord_  = UINT32_MAX;
+    bool                     bcs_replay_submitted_ = false;
+    std::vector<ze_command_list_handle_t> recorded_bcs_cls_;
     ze_event_pool_handle_t   copy_pool_ = nullptr;
     std::vector<ze_event_handle_t> copy_events_;   // host-visible events shared by the compute (CCS) and copy (BCS) lists
     bool                     copy_probed_ = false;
@@ -290,6 +294,13 @@ public:
     // Waiting on an event before its signal is queued is legal. Events 0..n_events-1 are copy_event(i).
     bool init_copy_engine(uint32_t n_events, bool all_devices = false);
     bool has_copy_engine() const { return copy_cl_ != nullptr; }
+    bool has_bcs_replay() const { return copy_queue_ != nullptr && copy_ord_ != UINT32_MAX; }
+    ze_command_list_handle_t begin_record_bcs();
+    void append_bcs_copy(ze_command_list_handle_t cl, void* dst, const void* src, size_t bytes,
+                         ze_event_handle_t signal, uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
+    void end_record_bcs(ze_command_list_handle_t cl);
+    void submit_recorded_bcs(ze_command_list_handle_t cl);
+    void destroy_recorded_bcs(ze_command_list_handle_t cl);
     ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
     void event_host_reset(ze_event_handle_t ev);
     void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)

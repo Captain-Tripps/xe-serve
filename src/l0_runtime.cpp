@@ -298,6 +298,7 @@ bool L0Runtime::try_drain_for_teardown() noexcept {
     if (cmdlist_ && zeCommandListHostSynchronize(cmdlist_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
     if (queue_ && zeCommandQueueSynchronize(queue_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
     if (copy_cl_ && zeCommandListHostSynchronize(copy_cl_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
+    if (copy_queue_ && zeCommandQueueSynchronize(copy_queue_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
     if (!drained) dma_fault_poisoned_ = true;
     return drained;
 }
@@ -310,6 +311,8 @@ L0Runtime::~L0Runtime() {
     // Destroy command lists & queues BEFORE kernels, modules, and device memory!
     for (auto ev : ts_events_) zeEventDestroy(ev);
     if (ts_pool_) zeEventPoolDestroy(ts_pool_);
+    for (auto rc : recorded_bcs_cls_) zeCommandListDestroy(rc);
+    if (copy_queue_) zeCommandQueueDestroy(copy_queue_);
     if (copy_cl_) zeCommandListDestroy(copy_cl_);
     for (auto ev : copy_events_) zeEventDestroy(ev);
     if (copy_pool_) zeEventPoolDestroy(copy_pool_);
@@ -743,8 +746,52 @@ bool L0Runtime::init_copy_engine(uint32_t n_events, bool all_devices) {
         }
         evs.push_back(ev);
     }
-    copy_cl_ = cl; copy_pool_ = pool; copy_events_ = std::move(evs); copy_pool_all_devices_ = all_devices;
+    copy_cl_ = cl; copy_ord_ = (uint32_t)copy_ord; copy_pool_ = pool; copy_events_ = std::move(evs); copy_pool_all_devices_ = all_devices;
+    ze_command_queue_desc_t rqd{}; rqd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+    rqd.ordinal = copy_ord_; rqd.index = 0;
+    rqd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+    rqd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+    rqd.flags = 0;
+    ze_command_queue_handle_t cq = nullptr;
+    if (zeCommandQueueCreate(context_, device_, &rqd, &cq) == ZE_RESULT_SUCCESS) {
+        copy_queue_ = cq;
+    }
     return true;
+}
+
+ze_command_list_handle_t L0Runtime::begin_record_bcs() {
+    if (!has_bcs_replay()) throw std::runtime_error("begin_record_bcs without BCS replay queue");
+    ze_command_list_desc_t desc{}; desc.stype = ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC;
+    desc.commandQueueGroupOrdinal = copy_ord_;
+    desc.flags = ZE_COMMAND_LIST_FLAG_IN_ORDER;
+    ze_command_list_handle_t cl = nullptr;
+    ze_check(zeCommandListCreate(context_, device_, &desc, &cl), "zeCommandListCreate(bcs_record)");
+    recorded_bcs_cls_.push_back(cl);
+    return cl;
+}
+
+void L0Runtime::append_bcs_copy(ze_command_list_handle_t cl, void* dst, const void* src, size_t bytes,
+                                ze_event_handle_t signal, uint32_t wait_count, ze_event_handle_t* waits) {
+    if (bytes == 0) throw std::runtime_error("append_bcs_copy of zero bytes cannot signal its event");
+    ze_check(zeCommandListAppendMemoryCopy(cl, dst, src, bytes, signal, wait_count, waits), "append_bcs_copy");
+}
+
+void L0Runtime::end_record_bcs(ze_command_list_handle_t cl) {
+    ze_check(zeCommandListClose(cl), "zeCommandListClose(bcs)");
+}
+
+void L0Runtime::submit_recorded_bcs(ze_command_list_handle_t cl) {
+    const HostScope prof(HostPhase::Submit);
+    ze_check(zeCommandQueueExecuteCommandLists(copy_queue_, 1, &cl, nullptr), "zeCommandQueueExecuteCommandLists(bcs)");
+    bcs_replay_submitted_ = true;
+}
+
+void L0Runtime::destroy_recorded_bcs(ze_command_list_handle_t cl) {
+    if (!cl) return;
+    ze_check(zeCommandListDestroy(cl), "zeCommandListDestroy(bcs_recorded)");
+    for (auto it = recorded_bcs_cls_.begin(); it != recorded_bcs_cls_.end(); ++it) {
+        if (*it == cl) { recorded_bcs_cls_.erase(it); break; }
+    }
 }
 
 void L0Runtime::event_host_reset(ze_event_handle_t ev) {
@@ -809,6 +856,10 @@ void L0Runtime::ccs_barrier_signal(ze_event_handle_t ev) {
 void L0Runtime::sync_bcs() {
     const HostScope prof(HostPhase::Sync);
     if (copy_cl_) ze_check(zeCommandListHostSynchronize(copy_cl_, UINT64_MAX), "sync_bcs");
+    if (copy_queue_ && bcs_replay_submitted_) {
+        ze_check(zeCommandQueueSynchronize(copy_queue_, UINT64_MAX), "sync_bcs(queue)");
+        bcs_replay_submitted_ = false;
+    }
 }
 
 void L0Runtime::h2d(void* dst_dev, const void* src_host, size_t bytes) {

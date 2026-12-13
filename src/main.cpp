@@ -7724,7 +7724,10 @@ static int run_main(int argc, char** original_argv) {
                     if (max_concurrent > 1) est_bytes += (uint64_t)(max_concurrent - 1) * (76ULL << 20);
                     est_bytes += vision_reserve_bytes;
                     if (!dflash_dir.empty()) est_bytes += 1536ULL << 20;
-                    if (min_vram > est_bytes + xe2::vram_reserve_bytes() + (2560ULL << 20)) {
+                    if (min_vram >= (28ULL << 30) && max_seq >= 8192 &&
+                        min_vram > est_bytes + xe2::vram_reserve_bytes() + (5120ULL << 20)) {
+                        chunk = 8192;
+                    } else if (min_vram > est_bytes + xe2::vram_reserve_bytes() + (2560ULL << 20)) {
                         chunk = 4096;
                     }
                 }

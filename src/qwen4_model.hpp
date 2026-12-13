@@ -1910,9 +1910,10 @@ public:
     struct CachedOverlapGraph {
         std::unique_ptr<Q4TPOverlap> plan;
         ze_command_list_handle_t cl[2] = {nullptr, nullptr};
+        ze_command_list_handle_t bcs_cl[2] = {nullptr, nullptr};
         uint64_t last_use = 0;
     };
-    static constexpr size_t kOverlapGraphCacheSize = 8;
+    static constexpr size_t kOverlapGraphCacheSize = 16;
     std::unordered_map<OverlapGraphKey, CachedOverlapGraph, OverlapGraphKeyHash> overlap_graphs_;
     uint64_t overlap_use_seq_ = 0;
     void clear_overlap_graphs(bool destroy_cls = true) noexcept;
