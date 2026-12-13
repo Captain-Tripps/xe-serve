@@ -9,14 +9,19 @@
 //   5. Logit softcap monotonicity & exact FP32 values (30.0 * tanh(x / 30.0))
 //   6. Super-tile repacking + CPU reference parity across all 9 EXL3 bitrates + padded-tail zeroing
 //   7. EXL3 ring embed_tokens unpacking at Gemma-4 12B H=3840 (15 * 256)
+//   8. L2-strip dense prefill policy (Auto stays exact FP16; opt-in INT8; exact FP16 strip at M>=1536) & source contracts
 
+#include "../src/exl3_dense_prefill_plan.hpp"
 #include "../src/gemma4_exl3.hpp"
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -311,6 +316,68 @@ void test_gemma4_ring_embed_unpack_h3840() {
     check(nonzero, "H=3840 ring embed unpack produces non-zero embeddings");
 }
 
+void test_gemma4_l2strip_policy_and_contracts() {
+    // Gemma-4 Auto policy stays exact FP16 (INT8 fails strict <= 2e-3 KL parity due to 48-layer BF16 residual + softcap sensitivity).
+    check(!kGemma4Exl3DpAutoInt8, "kGemma4Exl3DpAutoInt8 must be false");
+    for (int b2 : kExl3AllBits2) {
+        check(!gemma4_exl3_dense_prefill_uses_int8(Exl3PrefillDtype::Auto, b2), "Gemma-4 Auto never selects INT8");
+        check(!gemma4_exl3_dense_prefill_uses_int8(Exl3PrefillDtype::Fp16, b2), "Gemma-4 Fp16 never selects INT8");
+        check(gemma4_exl3_dense_prefill_uses_int8(Exl3PrefillDtype::Int8, b2) == (b2 <= 10),
+              "Gemma-4 explicit Int8 selects INT8 iff bits2 <= 10");
+
+        // Auto chooses Legacy at default M=512 and exact StripFp16 at M>=1536 (never StripInt8)
+        check(exl3_dp_choose(Exl3PrefillDtype::Auto, kGemma4Exl3DpAutoInt8, b2, 512, 4096, 3840) == Exl3DpPath::Legacy,
+              "Gemma-4 Auto M=512 uses Legacy exact FP16");
+        check(exl3_dp_choose(Exl3PrefillDtype::Auto, kGemma4Exl3DpAutoInt8, b2, 1536, 4096, 3840) == Exl3DpPath::StripFp16,
+              "Gemma-4 Auto M=1536 uses exact StripFp16");
+        check(exl3_dp_choose(Exl3PrefillDtype::Auto, kGemma4Exl3DpAutoInt8, b2, 2048, 30720, 3840) == Exl3DpPath::StripFp16,
+              "Gemma-4 Auto M=2048 uses exact StripFp16");
+
+        // Explicit --exl3-prefill-dtype int8 enables StripInt8 for bits2 <= 10 at M >= 256
+        check(exl3_dp_choose(Exl3PrefillDtype::Int8, kGemma4Exl3DpAutoInt8, b2, 512, 4096, 3840) ==
+              (b2 <= 10 ? Exl3DpPath::StripInt8 : Exl3DpPath::Legacy),
+              "Gemma-4 opt-in Int8 M=512 selects StripInt8 for bits2<=10");
+        check(exl3_dp_choose(Exl3PrefillDtype::Int8, kGemma4Exl3DpAutoInt8, b2, 2048, 4096, 3840) ==
+              (b2 <= 10 ? Exl3DpPath::StripInt8 : Exl3DpPath::StripFp16),
+              "Gemma-4 opt-in Int8 M=2048 selects StripInt8 for bits2<=10 else StripFp16");
+
+        // Explicit --exl3-prefill-dtype fp16 stays exact FP16
+        check(exl3_dp_choose(Exl3PrefillDtype::Fp16, kGemma4Exl3DpAutoInt8, b2, 512, 4096, 3840) == Exl3DpPath::Legacy,
+              "Gemma-4 Fp16 M=512 uses Legacy");
+        check(exl3_dp_choose(Exl3PrefillDtype::Fp16, kGemma4Exl3DpAutoInt8, b2, 2048, 4096, 3840) == Exl3DpPath::StripFp16,
+              "Gemma-4 Fp16 M=2048 uses StripFp16");
+
+        // lm_head never enters strip path
+        check(exl3_dp_choose(Exl3PrefillDtype::Int8, kGemma4Exl3DpAutoInt8, b2, 2048, 262144, 3840, true) == Exl3DpPath::Legacy,
+              "Gemma-4 lm_head stays Legacy");
+    }
+
+    // Strip plans for Gemma-4 12B shapes fit within kExl3DpStripBytes
+    const int shapes[][2] = {{8192, 3840}, {4608, 3840}, {3840, 4096}, {30720, 3840}, {3840, 15360}};
+    for (const auto& sh : shapes) {
+        const auto pf = exl3_dp_plan_strips(sh[0], sh[1], Exl3DpPath::StripFp16, 2048);
+        check(pf.num_strips >= 1 && pf.strip_cols >= 128 && (pf.strip_cols % 128) == 0 && pf.strip_bytes <= kExl3DpStripBytes,
+              "Gemma-4 12B StripFp16 plan valid");
+        const auto pi = exl3_dp_plan_strips(sh[0], sh[1], Exl3DpPath::StripInt8, 1024);
+        check(pi.num_strips >= 1 && pi.strip_cols >= 128 && (pi.strip_cols % 128) == 0 && pi.strip_bytes <= kExl3DpStripBytes,
+              "Gemma-4 12B StripInt8 plan valid");
+    }
+
+    // Source contracts: verify gemma4_model.cpp wires exl3_dense_prefill.hpp cleanly
+    namespace fs = std::filesystem;
+    const fs::path root = fs::absolute(__FILE__).parent_path().parent_path();
+    std::ifstream ifs(root / "src" / "gemma4_model.cpp");
+    check((bool)ifs, "open src/gemma4_model.cpp");
+    std::stringstream ss;
+    ss << ifs.rdbuf();
+    const std::string g4_src = ss.str();
+    check(g4_src.find("exl3_dp_load_kernels") != std::string::npos, "gemma4_model.cpp loads L2-strip kernels");
+    check(g4_src.find("exl3_dp_launch_part") != std::string::npos, "gemma4_model.cpp dispatches L2-strip prefill");
+    check(g4_src.find("kGemma4Exl3DpAutoInt8") != std::string::npos, "gemma4_model.cpp uses kGemma4Exl3DpAutoInt8 policy");
+    check(g4_src.find("exl3_dp_scratch_bytes") != std::string::npos, "gemma4_model.cpp allocates L2-strip scratch");
+    check(g4_src.find("l2strip=") != std::string::npos, "gemma4_model.cpp logs l2strip mode");
+}
+
 } // namespace
 
 int main() {
@@ -319,6 +386,7 @@ int main() {
     test_vram_estimator_and_softcap();
     test_supertile_repack_and_padded_tail_parity();
     test_gemma4_ring_embed_unpack_h3840();
+    test_gemma4_l2strip_policy_and_contracts();
     std::printf("[PASS] test_gemma4_exl3_cpu: %d checks passed\n", g_pass);
     return 0;
 }

@@ -347,9 +347,14 @@ LlamaDenseEngine::LlamaDenseEngine(L0Runtime& l0, const std::string& kernel_dir,
     record_m1_graphs();
     auto t1 = std::chrono::steady_clock::now();
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    std::printf("[llama:%s] Loaded %d layers (%s, H=%d, I=%d, Hq=%d, Hkv=%d, D=%d, V=%d, max_seq=%d, slots=%d, kv=%s) in %.1f ms | GPU alloc: %.2f GiB\n",
+    const std::string exl3_tag = cfg_.is_exl3
+        ? (std::string(", prefill=") + exl3_prefill_dtype_name(cfg_.exl3_prefill_dtype) +
+           ", l2strip=" + (exl3_dp_enabled_ ? (exl3_dp_int8_ ? "int8" : "fp16") : "off"))
+        : std::string();
+    std::printf("[llama:%s] Loaded %d layers (%s%s, H=%d, I=%d, Hq=%d, Hkv=%d, D=%d, V=%d, max_seq=%d, slots=%d, kv=%s) in %.1f ms | GPU alloc: %.2f GiB\n",
                 cfg_.model_type.c_str(), cfg_.num_layers,
                 cfg_.is_exl3 ? "EXL3-mul1" : "XeBit4",
+                exl3_tag.c_str(),
                 cfg_.hidden_size, cfg_.intermediate_size,
                 cfg_.num_heads, cfg_.num_kv_heads, cfg_.head_dim, cfg_.vocab_size,
                 max_seq_, num_slots_, kv_int8_ ? "int8" : "bf16", ms,
@@ -435,6 +440,15 @@ void LlamaDenseEngine::load_exl3_kernels(const std::string& kernel_dir) {
     k_exl3_dense_pre_f16_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b12"), "exl3_mul1_dense_pre_f16_b12");
     k_exl3_dense_pre_f16_[7] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b14"), "exl3_mul1_dense_pre_f16_b14");
     k_exl3_dense_pre_f16_[8] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_f16_b16"), "exl3_mul1_dense_pre_f16_b16");
+
+    // L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): M >= exl3_dp_min_rows(path).
+    // XE_EXL3_DENSE_STRIP=0 keeps every prefill projection on the per-tile kernels (same-binary A/B control).
+    exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
+    exl3_dp_int8_ = (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Int8) ||
+                    (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Auto && kLlamaExl3DpAutoInt8);
+    if (exl3_dp_enabled_) {
+        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);
+    }
 }
 
 void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, const std::string& kernel_dir) {
@@ -865,6 +879,10 @@ void LlamaDenseEngine::alloc_scratch_and_kv() {
         d_exl3_zero_i32_ = l0_.alloc_device(64, 64);
         l0_.memset_zero(d_exl3_zero_i32_, 64);
         l0_.sync();
+        if (exl3_dp_enabled_) {
+            d_exl3_strip_ = l0_.alloc_device(exl3_dp_scratch_bytes(), 64);
+            exl3_dp_scratch_ = Exl3DpScratch{d_exl3_strip_, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
+        }
     }
 
     h_tok_ids_   = static_cast<int*>(l0_.alloc_host(M * 256 * sizeof(int), 64));
@@ -882,6 +900,7 @@ void LlamaDenseEngine::launch_exl3_linear(const LlamaPackedLinear& lin, void* x,
     const bool use_dec = (M <= 16) || exact_dec;
     const bool multi_part = (lin.exl3_parts.size() > 1);
     const int apply_h128 = 1;
+    bool prev_prep_valid = false;
     bool prev_used_i8 = false;
 
     for (size_t pi = 0; pi < lin.exl3_parts.size(); ++pi) {
@@ -890,6 +909,23 @@ void LlamaDenseEngine::launch_exl3_linear(const LlamaPackedLinear& lin, void* x,
         const int slot = exl3_bits2_index(part.bits2);
         if (slot < 0) {
             throw std::runtime_error("Fail-closed: launch_exl3_linear invalid bits2=" + std::to_string(part.bits2));
+        }
+
+        // L2-strip dequant-once prefill: decode each N-strip once into L2 scratch and write BF16 straight into
+        // the fused output row (ldc = lin.N, col_off = part.col_offset), eliminating part d2d_2d staging copies.
+        if (!use_dec && exl3_dp_enabled_) {
+            const Exl3DpPath dp = exl3_dp_choose(cfg_.exl3_prefill_dtype, kLlamaExl3DpAutoInt8,
+                                                 part.bits2, M, part.N, part.K);
+            if (dp != Exl3DpPath::Legacy) {
+                Exl3DpPart dpp;
+                dpp.x = x; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = out;
+                dpp.M = M; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
+                dpp.ldc = lin.N; dpp.col_off = part.col_offset; dpp.apply_h128 = apply_h128;
+                exl3_dp_launch_part(l0_, exl3_dp_, exl3_dp_scratch_, dp, dpp);
+                prev_prep_valid = false;
+                prev_used_i8 = false;
+                continue;
+            }
         }
 
         // M=1 dual-part fusion (e.g. k+v and gate+up): reads X ONCE via exl3_moe_input_had128_gu_bf16
@@ -910,6 +946,7 @@ void LlamaDenseEngine::launch_exl3_linear(const LlamaPackedLinear& lin, void* x,
                            a0, part.w_pack, part.svh, o0,
                            a1, p2.w_pack,   p2.svh,   o1,
                            d_exl3_zero_i32_, null_ptr, 1, part.N, part.K, 1, 1, 0, 0, apply_h128);
+                prev_prep_valid = false;
                 prev_used_i8 = false;
                 ++pi;
                 continue;
@@ -919,7 +956,7 @@ void LlamaDenseEngine::launch_exl3_linear(const LlamaPackedLinear& lin, void* x,
         // L2-hot exact M-invariant decode slices for C=17..32: keeps part.w_pack hot in 24 MiB L2
         // across consecutive 16-row slices while preserving strict ndiff=0 greedy parity vs C=1!
         if (use_dec && M > 16) {
-            const bool can_reuse = (pi > 0) && lpart.reuse_prev_suh && !prev_used_i8;
+            const bool can_reuse = prev_prep_valid && (pi > 0) && lpart.reuse_prev_suh && !prev_used_i8;
             if (!can_reuse) {
                 l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
                            x, part.suh, d_exl3_a_f16_, M, part.K);
@@ -933,6 +970,7 @@ void LlamaDenseEngine::launch_exl3_linear(const LlamaPackedLinear& lin, void* x,
                 l0_.launch(k_exl3_dense_dec_[(size_t)slot], (uint32_t)((part.N + 127) / 128), 1u, 1u, 512u, 1u, 1u,
                            ar, part.w_pack, part.svh, dr, rm, part.N, part.K, apply_h128);
             }
+            prev_prep_valid = true;
             prev_used_i8 = false;
             if (multi_part) {
                 l0_.d2d_2d(out, (size_t)lin.N * 2, (size_t)part.col_offset * 2,
@@ -951,7 +989,7 @@ void LlamaDenseEngine::launch_exl3_linear(const LlamaPackedLinear& lin, void* x,
             }
         }
         const bool want_i8 = !use_dec && dense_exl3_prefill_uses_int8(cfg_.exl3_prefill_dtype, part.bits2);
-        const bool can_reuse = (pi > 0) && lpart.reuse_prev_suh && (want_i8 == prev_used_i8);
+        const bool can_reuse = prev_prep_valid && (pi > 0) && lpart.reuse_prev_suh && (want_i8 == prev_used_i8);
         if (use_dec) {
             if (!can_reuse) {
                 l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
@@ -977,6 +1015,7 @@ void LlamaDenseEngine::launch_exl3_linear(const LlamaPackedLinear& lin, void* x,
                        (uint32_t)((part.N + 127) / 128), (uint32_t)((M + 127) / 128), 1u, 128u, 1u, 1u,
                        d_exl3_a_f16_, part.w_pack, part.svh, dst, M, part.N, part.K, apply_h128);
         }
+        prev_prep_valid = true;
         prev_used_i8 = want_i8;
         if (need_d2d) {
             l0_.d2d_2d(out, (size_t)lin.N * 2, (size_t)part.col_offset * 2,
@@ -1298,6 +1337,7 @@ void LlamaDenseEngine::forward_batch(const int* tok_ids, const int* positions, i
 void LlamaDenseEngine::prefill_slot(int slot, const int* tok_ids, const int* positions, int M,
                                     int* out_next_tokens, bool compute_lm_head,
                                     float* dump_last_logits) {
+    eval_prefill_rows_ = 0;
     if (slot < 0 || slot >= num_slots_) {
         throw std::runtime_error("LlamaDenseEngine::prefill_slot slot out of range");
     }
@@ -1369,9 +1409,23 @@ void LlamaDenseEngine::prefill_slot(int slot, const int* tok_ids, const int* pos
     void* logits_ptr = compute_lm_head ? d_logits_ : nullptr;
 
     imm_dirty_ = true;
+    const bool ts_prof = l0_.ts_enabled_ && (M > max_decode_batch_);
+    auto t_ts0 = std::chrono::steady_clock::now();
+    if (ts_prof) l0_.ts_begin();
     enqueue_step_body(M, num_splits, compute_lm_head, logits_ptr, slot);
+    if (ts_prof) {
+        l0_.sync();
+        imm_dirty_ = false;
+        const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ts0).count();
+        char tag[64];
+        std::snprintf(tag, sizeof(tag), "llama M=%d pos0=%d", M, positions[0]);
+        l0_.ts_dump(tag, wms);
+    }
 
-    if (!compute_lm_head) return;
+    if (!compute_lm_head) {
+        eval_prefill_rows_ = M;
+        return;
+    }
 
     l0_.d2h(h_out_tok_, d_out_tok_, (size_t)lm_M * sizeof(int));
     if (dump_last_logits != nullptr) {
@@ -1615,6 +1669,23 @@ void LlamaDenseEngine::read_top64_and_mass_row(int row, float temperature, GpuTo
 
 void LlamaDenseEngine::read_top64_and_mass(float temperature, GpuTop64Mass& out) {
     read_top64_and_mass_batch(1, temperature, &out);
+}
+
+void LlamaDenseEngine::read_prefill_logits_rows(int row0, int rows, float* dst) {
+    if (row0 < 0 || rows < 1 || row0 + rows > eval_prefill_rows_) {
+        throw std::runtime_error("Fail-closed: prefill logits row range is outside the latest compute_lm_head=false forward");
+    }
+    if (rows > max_logits_rows_) {
+        throw std::runtime_error("Fail-closed: prefill logits row slice exceeds the decode-sized logits buffer");
+    }
+    const int H = cfg_.hidden_size;
+    void* hid = static_cast<uint16_t*>(d_hidden_) + (size_t)row0 * (size_t)H;
+    l0_.launch(k_rmsnorm_, (uint32_t)rows, 1, 1, 256, 1, 1,
+               hid, final_norm_, d_norm_, H, cfg_.rms_norm_eps);
+    launch_lm_head(d_norm_, d_logits_, rows);
+    l0_.d2h(dst, d_logits_, (size_t)rows * (size_t)cfg_.vocab_size * sizeof(float));
+    l0_.sync();
+    imm_dirty_ = false;
 }
 
 } // namespace xe2

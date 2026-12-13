@@ -783,6 +783,15 @@ void Gemma4Engine::load_exl3_kernels() {
         k_exl3_moe_pre32_f16_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b12"), "exl3_mul1_moe_pre32_f16_b12");
     }
 
+    // L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): M >= exl3_dp_min_rows(path).
+    // XE_EXL3_DENSE_STRIP=0 keeps every prefill projection on the per-tile kernels (same-binary A/B control).
+    exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
+    exl3_dp_int8_ = (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8) ||
+                    (exl3_prefill_dtype_ == Exl3PrefillDtype::Auto && kGemma4Exl3DpAutoInt8);
+    if (exl3_dp_enabled_) {
+        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir_, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);
+    }
+
     exl3_loaded_ = true;
 }
 
@@ -795,10 +804,10 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         constexpr int kExl3DenseDefaultChunk = 512;
         if (requested_prefill_chunk_ == 0) {
             max_batch_ = kExl3DenseDefaultChunk;
-        } else if (requested_prefill_chunk_ >= 1 && requested_prefill_chunk_ <= 1024) {
+        } else if (requested_prefill_chunk_ >= 1 && requested_prefill_chunk_ <= 2048) {
             max_batch_ = std::max(128, requested_prefill_chunk_);
         } else {
-            throw std::runtime_error("Fail-closed: Gemma-4 EXL3 --prefill-chunk must be in [1, 1024]");
+            throw std::runtime_error("Fail-closed: Gemma-4 EXL3 --prefill-chunk must be in [1, 2048]");
         }
     } else {
         max_batch_ = gemma4_prefill_max_batch(cfg_, requested_prefill_chunk_, max_batch_);
@@ -867,8 +876,9 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
                                     : "model";
         {
             const size_t est_weights = (size_t)gemma4_exl3_weight_bytes(cfg_, exl3_cfg, pfx, has_drafter_);
+            const size_t extra_chunk_scratch = (max_batch_ > 512) ? (size_t)(max_batch_ - 512) * 262144ULL : 0ULL;
             const std::string what = gemma4_model_label(cfg_) + " EXL3 (weights + KV + scratch)";
-            l0_.check_vram_budget(est_weights + estimate_kv_bytes() + (384ULL << 20), what.c_str());
+            l0_.check_vram_budget(est_weights + estimate_kv_bytes() + (384ULL << 20) + extra_chunk_scratch, what.c_str());
         }
 
         // Load embed_tokens: supports BOTH BF16/F16/F32 .weight AND EXL3 ring (.trellis + .signs).
@@ -1016,11 +1026,12 @@ void Gemma4Engine::load_config_and_weights(const std::string& model_dir) {
         }
         l0_.sync();
         st.close_all();
-        std::printf("[exl3-gemma4] native mul1 %.2f bpw | lm_head=%s | embed=%s | prefill=%s | weights=%.2f GiB\n",
+        std::printf("[exl3-gemma4] native mul1 %.2f bpw | lm_head=%s | embed=%s | prefill=%s | l2strip=%s | weights=%.2f GiB\n",
                     exl3_cfg.bits,
                     lm_head_exl3_.is_exl3 ? ("exl3-b" + std::to_string(lm_bits2)).c_str() : "tied-bf16",
                     embed_tokens_ ? "gpu-bf16" : "host-bf16",
                     exl3_prefill_dtype_name(exl3_prefill_dtype_),
+                    exl3_dp_enabled_ ? (exl3_dp_int8_ ? "int8" : "fp16") : "off",
                     l0_.alloc_device_bytes_ / 1073741824.0);
         return;
     }
@@ -1186,7 +1197,8 @@ void Gemma4Engine::alloc_scratch_and_kv() {
                 est_kv += 2ULL * max_seq_ * lw.num_kv_heads * lw.head_dim * sizeof(uint16_t);
             }
         }
-        size_t est_scratch = (size_t)max_decode_batch_ * cfg_.vocab_size * sizeof(float) + (384ULL << 20);
+        size_t est_scratch = (size_t)max_decode_batch_ * cfg_.vocab_size * sizeof(float) + (384ULL << 20)
+                           + ((max_batch_ > 512) ? (size_t)(max_batch_ - 512) * 262144ULL : 0ULL);
         const std::string what = gemma4_model_label(cfg_) + " (KV + scratch)";
         l0_.check_vram_budget(est_kv + est_scratch, what.c_str());
     }
@@ -1312,6 +1324,10 @@ void Gemma4Engine::alloc_scratch_and_kv() {
         d_exl3_sx_        = l0_.alloc_device((max_k_act / 128u) * (size_t)M * sizeof(float), 64);
         d_exl3_xhat_      = l0_.alloc_device((size_t)M * sizeof(float), 64);
         d_exl3_part_out_  = l0_.alloc_device(rows_a * max_part_n * sizeof(uint16_t), 64);
+        if (exl3_dp_enabled_) {
+            d_exl3_strip_ = l0_.alloc_device(exl3_dp_scratch_bytes(), 64);
+            exl3_dp_scratch_ = Exl3DpScratch{d_exl3_strip_, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
+        }
         d_exl3_zero_id_   = l0_.alloc_device(16u * sizeof(int), 64);
         d_exl3_grp_table_ = l0_.alloc_device(17u * 4u * sizeof(int), 64);
         l0_.memset_zero(d_exl3_zero_id_, 16u * sizeof(int));
@@ -1532,6 +1548,20 @@ void Gemma4Engine::launch_exl3_linear(const PackedLinear& lin, void* x, void* ou
         const int slot = exl3_bits2_index(part.bits2);
         if (slot < 0) {
             throw std::runtime_error("Fail-closed: launch_exl3_linear invalid bits2=" + std::to_string(part.bits2));
+        }
+        // L2-strip dequant-once prefill: decode each N-strip once into L2 scratch and write BF16 straight into
+        // the fused output row (ldc = lin.N, col_off = part.col_offset), eliminating part d2d_2d staging copies.
+        if (exl3_dp_enabled_) {
+            const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype_, kGemma4Exl3DpAutoInt8,
+                                                 part.bits2, M, part.N, part.K);
+            if (dp != Exl3DpPath::Legacy) {
+                Exl3DpPart dpp;
+                dpp.x = x; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = out;
+                dpp.M = M; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
+                dpp.ldc = lin.N; dpp.col_off = part.col_offset; dpp.apply_h128 = apply_h128;
+                exl3_dp_launch_part(l0_, exl3_dp_, exl3_dp_scratch_, dp, dpp);
+                continue;
+            }
         }
         void* dst = out;
         bool need_d2d = false;
