@@ -6715,6 +6715,8 @@ static int run_main(int argc, char** original_argv) {
     bool print_token_ids = false;
     bool enable_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
+    bool cli_effort_explicit = false;
+    bool cli_effort_medium = false;
     int thinking_token_budget = -1;
     bool prefix_cache_enabled = true;
     bool prefix_cache_asked = false;  // --prefix-cache given (and not undone by a later --no-prefix-cache)
@@ -6957,7 +6959,7 @@ static int run_main(int argc, char** original_argv) {
             prefix_cache_nvme_gb_set = true;
             prefix_cache_nvme_gb_arg = next_val(a, i);
         }
-        else if (a == "--no-think") { enable_thinking = false; default_reasoning_effort = ThinkEffort::Off; }
+        else if (a == "--no-think") { enable_thinking = false; default_reasoning_effort = ThinkEffort::Off; cli_effort_explicit = true; cli_effort_medium = false; }
         else if (a == "--thinking-token-budget" && i + 1 < argc) {
             thinking_token_budget = parse_int(a, next_val(a, i));
             if (thinking_token_budget < -1) {
@@ -6967,6 +6969,8 @@ static int run_main(int argc, char** original_argv) {
             if (thinking_token_budget == 0) {
                 enable_thinking = false;
                 default_reasoning_effort = ThinkEffort::Off;
+                cli_effort_explicit = true;
+                cli_effort_medium = false;
             }
         }
         else if (a == "--reasoning-effort" || a == "--thinking") {
@@ -6975,6 +6979,13 @@ static int run_main(int argc, char** original_argv) {
                 throw std::runtime_error("Invalid " + a + " '" + val + "' (expected off, low, medium, high, or xhigh)");
             }
             enable_thinking = (default_reasoning_effort != ThinkEffort::Off);
+            cli_effort_explicit = true;
+            std::string k;
+            for (unsigned char c : val) {
+                if (c <= ' ') continue;
+                k.push_back((c >= 'A' && c <= 'Z') ? char(c - 'A' + 'a') : char(c));
+            }
+            cli_effort_medium = (k == "medium");
         }
         else if (a == "--dump-logits") dump_logits_path = next_val(a, i);
         else if (a == "--eval-seq-logits") {
@@ -7583,6 +7594,14 @@ static int run_main(int argc, char** original_argv) {
         auto tt1 = std::chrono::steady_clock::now();
         double tms = std::chrono::duration<double, std::milli>(tt1 - tt0).count();
         std::printf("[tokenizer] Loaded %zu tokens in %.1f ms\n", tok.vocab_size(), tms);
+        if (tok.is_o11y_flash_template()) {
+            std::printf("[tokenizer] O11y-1 Flash chat template (SHA-256 %.12s...)\n", Tokenizer::kO11yFlashChatTemplateSha256);
+        } else if (!tok.o11y_template_unknown_sha256().empty()) {
+            std::fprintf(stderr,
+                         "[tokenizer] Warning: chat template looks like O11y-1 Flash but its SHA-256 %s is not the "
+                         "supported revision; chat requests for qwen3_5 models will be refused\n",
+                         tok.o11y_template_unknown_sha256().c_str());
+        }
     }
 
     std::vector<int> prompt;
@@ -7624,6 +7643,8 @@ static int run_main(int argc, char** original_argv) {
             copt.add_generation_prompt = true;
             copt.enable_thinking = (model_type != "gemma4") ? enable_thinking : false;
             copt.effort = copt.enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+            copt.effort_explicit = copt.enable_thinking && cli_effort_explicit;
+            copt.is_medium_effort = copt.enable_thinking && cli_effort_medium;
             prompt = tok.encode_chat(model_type, msgs, copt);
             stop_on_eos = true;
         } else if (!prompt_text.empty()) {
@@ -8014,6 +8035,8 @@ static int run_main(int argc, char** original_argv) {
         hc.model_card_top_k = model_card_top_k;
         hc.default_thinking = (model_type != "gemma4") ? enable_thinking : false;
         hc.default_reasoning_effort = hc.default_thinking ? default_reasoning_effort : ThinkEffort::Off;
+        hc.default_effort_explicit = hc.default_thinking && cli_effort_explicit;
+        hc.default_effort_medium = hc.default_thinking && cli_effort_medium;
         hc.default_thinking_token_budget = thinking_token_budget;
         hc.api_key = api_key;
         hc.idle_exit_seconds = idle_exit_seconds;

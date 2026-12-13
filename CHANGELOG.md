@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+- **`grafanalabs/o11y-1-flash` on `Qwen3HybridEngine`: 8-bit checkpoints, its chat template and converters (`src/qwen3_hybrid_model.*`, `src/qwen3_hybrid_layout.hpp`, `src/tokenizer.*`, `src/http_server.*`, `src/main.cpp`, `tools/quantize_o11y_flash_xebit.py`, `tools/quantize_o11y_dflash2_xebit4.py`, `docs/O11Y-FLASH-2xB70-GUIDE.md`).**
+  - `int8_had128_v1` (`XeBit8.6`) and mixed 8/4-bit `xebit_mixed_v1` (`XeBit5.8`) checkpoints run through the existing 0-spill `qwen4_i8_tiers`, `qwen4_i8_tiers_decode128` and `qwen4_moe_kernels_decode128` modules (no kernel changes). Their 8-bit linears are told apart from the unrotated INT8 VNNI projections (MTP layer loaded from BF16, EXL3 `in_proj_a/b`) by the Hadamard block (`128` vs `0`), and any other 8-bit combination is refused. Fail-closed: `int8_had128_v1` needs `group_size 0` and only 8-bit modules; every 8-bit module needs a manifest entry with its shape, `had_block 128`, `group_size 0`, no `bias_corr` and finite, non-negative scales; each part of a fused projection (q/k/v, GDN qkv/z/a/b, gate/up) must have the width the model config gives, for every format. `XE_I8_DEC_KS` and `XE_I8_DEC_PFD` are parsed strictly.
+  - O11y-1 Flash chat template, selected by the SHA-256 of `chat_template.jinja` (revision `fa9d1604`); a template with the O11y markers and another hash is refused at render time. For that revision 20 of 24 conversations (tools, string and object arguments, reasoning history, every effort value) are token-identical to the template rendered by transformers; the other 4 are differences by design, listed in the guide. `/v1/capabilities` reports `low`, `medium`, `high` and `xhigh` with the template's `medium` default.
+  - String tool-call `arguments` keep their validated client text for this renderer (numbers and escapes as written) when the text is strict JSON; `arguments_json` and every other renderer are unchanged.
+  - Converters: `tools/quantize_o11y_flash_xebit.py` (`--tier 8.6 | 5.8 | 4.0`, checks a source `SHA256SUMS` when present, Hadamard-128 SQNR gates that fail on non-finite values, refuses `--dst` equal to the source, atomic shard commits, `tensor_sha256_manifest.json`) and `tools/quantize_o11y_dflash2_xebit4.py` (DFlash-2 drafter plus a compact head sliced from the target `lm_head`; the manifest covers the head).
+  - Tests: `tests/test_qwen3_i8_and_o11y_cpu.cpp` (renderer, token spans, argument branches, capabilities, 8-bit dispatch, quantization config, per-part widths and tensor validation; 20 requests through the server's request path against the prompts the checkpoint's template renders, pinned in `tests/fixtures/o11y_flash_chat/oracle.json` by `tests/o11y_flash_chat_oracle.py`) and `tests/test_quantize_o11y_flash_cpu.py` (`py-torch`: all three tiers and the DFlash-2 converter).
+
+---
+
 ## [0.15.0] - 2026-12-13
 
 > **Native EXL3 on all six engines + Glimpse v1 drafter, new kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz` (from `v0.15.0-rc.3`), SHA-256 `376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797`: `87` files (`29` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 30th module `qwen3_verify_shared_kv` is optional). All `30` modules build with `0 B` spill on `bmg_g21` and `bmg_g31` and pass the load-time `spillMemSize == 0` gate. Upgrade steps: [`docs/AGENT-UPGRADE-v0.15.0.md`](docs/AGENT-UPGRADE-v0.15.0.md). XeBit checkpoints keep working. Every figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.
