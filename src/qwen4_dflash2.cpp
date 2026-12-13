@@ -217,6 +217,9 @@ struct Qwen4DFlash2Drafter::RankCtx {
     static constexpr size_t kBatchIngestGraphCacheSize = 64;
     std::unordered_map<BatchIngestGraphKey, BatchProposeCachedGraph, BatchIngestGraphKeyHash> batch_ingest_graphs_;
     uint64_t batch_ingest_tick_ = 0;
+    static constexpr int kBatchIngestMetaMaxRows = 32;
+    static constexpr int kBatchIngestMetaMaxSlots = 16;
+    ze_command_list_handle_t graph_batch_ingest_meta_[kBatchIngestMetaMaxRows + 1]{}; // keyed strictly by n_tot (2..32)
 
     ze_module_handle_t mod_df2_ = nullptr;      // qwen3_dflash2 (shared DFlash2DraftModel kernels)
     ze_module_handle_t mod_q4df_ = nullptr;     // qwen4_dflash2 (256-GRF)
@@ -232,6 +235,9 @@ struct Qwen4DFlash2Drafter::RankCtx {
     ze_kernel_handle_t k_taps_gather_ = nullptr;
     ze_kernel_handle_t k_taps_gather_dev_ = nullptr;
     ze_kernel_handle_t k_ctx_kv_dev_ = nullptr;
+    ze_kernel_handle_t k_taps_gather_rows_ = nullptr;
+    ze_kernel_handle_t k_ctx_kv_rows_bf16_ = nullptr;
+    ze_kernel_handle_t k_ctx_kv_rows_i8_ = nullptr;
     ze_kernel_handle_t k_taps_actq8_dev_ = nullptr;
     ze_kernel_handle_t k_rmsnorm_actq8_ = nullptr;
     ze_kernel_handle_t k_gconv_pre_actq8_ = nullptr;
@@ -372,6 +378,11 @@ struct Qwen4DFlash2Drafter::RankCtx {
     void* d_anchor_ = nullptr;          // I32  [2] {anchor_pos, anchor_tok}, copied from h_anchor_ each step
     void* d_ingest_args_ = nullptr;     // I32  [2] {pos0, r0}, copied from h_ingest_args_ each ingest step
     void* d_ingest_args2_ = nullptr;    // I32  [2] {pos0+8, r0+8} for n = 9..16 recorded ingest
+    void* d_ingest_row_meta_ = nullptr; // I32  [32 * 4] {tap_row, pos, slot_idx, 0}
+    int*  h_ingest_row_meta_ = nullptr; // pinned [32 * 4]
+    void* d_ingest_kv_ptrs_  = nullptr; // U64  [num_layers * 4 * 16] {k, v, ks, vs} per slot
+    uint64_t* h_ingest_kv_ptrs_ = nullptr; // pinned [num_layers * 4 * 16]
+    size_t ingest_kv_ptrs_bytes_ = 0;
 
     int* h_cand_idx_ = nullptr;           // pinned [8, top_k]
     float* h_cand_val_ = nullptr;         // pinned [8, top_k] (XE_DFLASH_TP=1)
@@ -399,6 +410,12 @@ struct Qwen4DFlash2Drafter::RankCtx {
             }
             batch_ingest_graphs_.clear();
         }
+        try {
+            if (d_ingest_row_meta_) { l0_.free_device(d_ingest_row_meta_, (size_t)kBatchIngestMetaMaxRows * 4u * sizeof(int)); d_ingest_row_meta_ = nullptr; }
+            if (h_ingest_row_meta_) { l0_.free_host(h_ingest_row_meta_); h_ingest_row_meta_ = nullptr; }
+            if (d_ingest_kv_ptrs_)  { l0_.free_device(d_ingest_kv_ptrs_, ingest_kv_ptrs_bytes_); d_ingest_kv_ptrs_ = nullptr; }
+            if (h_ingest_kv_ptrs_)  { l0_.free_host(h_ingest_kv_ptrs_); h_ingest_kv_ptrs_ = nullptr; }
+        } catch (...) {}
     }
 
     void load_kernels(const std::string& kernel_dir);
@@ -418,6 +435,7 @@ struct Qwen4DFlash2Drafter::RankCtx {
     // and 5 layers of context KV projection + K-norm/RoPE/ring store. No per-step value is a by-value kernel arg.
     void enqueue_ingest(int n);
     void enqueue_ingest_batch(const Q4DFlash2IngestSlot* slots, int n_slots, int n_tot);
+    void enqueue_ingest_batch_meta(int n_tot);
     void enqueue_prefill_ingest(int pos0, int n, int r0);
     void enqueue_topk64(int rows, int top_k) {
         if (k_topk64_s1_fast_ && k_topk64_s2_fast_ && d_topk_wit_val_ && d_topk_wit_idx_ && topk_chunks_ <= 128) {
@@ -584,8 +602,11 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     use_w4_ = env_switch_default("XE_DFLASH_W4", xedraft_auto_w4);
     head_w4_ = env_switch("XE_DFLASH_HEAD_W4");
     fused_head_ = env_switch_default("XE_DFLASH_FUSED_HEAD", head_w4_);
-    const bool xe_auto_inplace = is_xedraft_ && xedraft_cfg_.in_place_lm_head && target_.use_int8_lmh_ &&
-                                 target_.vocab_start_ == 0;
+    const bool exl3_compact = target_.lm_head_exl3_.is_exl3 &&
+                              (target_.vocab_start_ != 0 || target_.vocab_local_ != cfg_.vocab_size ||
+                               env_switch("XE_DFLASH_EXL3_COMPACT_HEAD"));
+    const bool xe_auto_inplace = is_xedraft_ && xedraft_cfg_.in_place_lm_head &&
+                                 ((target_.use_int8_lmh_ && target_.vocab_start_ == 0) || exl3_compact);
     head_inplace_ = env_switch_default("XE_DFLASH_HEAD_INPLACE", xe_auto_inplace);
     if (is_xedraft_) {
         xe_hash_hist_.init(static_cast<uint32_t>(xedraft_cfg_.suffix_ring_cap));
@@ -874,6 +895,15 @@ void Qwen4DFlash2Drafter::RankCtx::load_kernels(const std::string& kernel_dir) {
     k_taps_gather_        = l0_.get_kernel(mod_q4df_, "q4df_taps_gather_bf16");
     k_taps_gather_dev_    = l0_.get_kernel(mod_q4df_128_, "q4df_taps_gather_dev_bf16");
     k_ctx_kv_dev_         = l0_.get_kernel(mod_q4df_128_, "q4df_ctx_kv_norm_rope_store_dev_bf16");
+    k_taps_gather_rows_   = l0_.try_get_kernel(mod_q4df_128_, "q4df_taps_gather_rows_bf16");
+    k_ctx_kv_rows_bf16_   = l0_.try_get_kernel(mod_q4df_128_, "q4df_ctx_kv_norm_rope_store_rows_bf16");
+    k_ctx_kv_rows_i8_     = l0_.try_get_kernel(mod_q4df_128_, "q4df_ctx_kv_norm_rope_store_rows_i8");
+    for (ze_kernel_handle_t k : {k_ctx_kv_rows_bf16_, k_ctx_kv_rows_i8_}) {
+        if (k != nullptr) {
+            ze_check(zeKernelSetIndirectAccess(k, ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE),
+                     "zeKernelSetIndirectAccess(dflash2_ctx_kv_rows)");
+        }
+    }
     k_taps_actq8_dev_     = l0_.get_kernel(mod_q4df_128_, "q4df_taps_gather_actq8_dev");
     k_rmsnorm_actq8_      = l0_.get_kernel(mod_q4df_128_, "q4df_rmsnorm_actq8");
     k_gconv_pre_actq8_    = l0_.get_kernel(mod_q4df_128_, "q4df_gconv_pre_actq8");
@@ -1147,18 +1177,96 @@ void Qwen4DFlash2Drafter::init_xedraft_head(const std::string& draft_dir, const 
 
     RankCtx& rk = *ranks_[0];
     if (target_.lm_head_exl3_.is_exl3) {
-        if (tp_size() > 1 || target_.vocab_start_ != 0 || target_.vocab_local_ != V) {
-            df_fail("XeDraft TargetExl3 head requires a full unsharded EXL3 lm_head on rank 0 (got tp=" +
-                    std::to_string(tp_size()) + ", vocab_start=" + std::to_string(target_.vocab_start_) +
-                    ", vocab_local=" + std::to_string(target_.vocab_local_) + " vs V=" + std::to_string(V) + ")");
+        if (tp_size() > 1) {
+            df_fail("XeDraft EXL3 head does not support XE_DFLASH_TP=1 (run with default rank-0 drafter under --tp 2)");
         }
-        head_ = Head::TargetExl3;
-        head_inplace_ = false;
-        static_n_ = 0;
-        ring_n_ = 0;
-        rk.head_v_ = target_.vocab_local_;
-        rk.head_id_offset_ = target_.vocab_start_;
-        rk.lm_wg_ = (rk.head_v_ + 127) / 128;
+        const bool sharded_target = (target_.vocab_start_ != 0 || target_.vocab_local_ != V);
+        const bool want_compact_exl3 = sharded_target || env_switch("XE_DFLASH_EXL3_COMPACT_HEAD");
+        if (!want_compact_exl3) {
+            head_ = Head::TargetExl3;
+            head_inplace_ = false;
+            static_n_ = 0;
+            ring_n_ = 0;
+            rk.head_v_ = target_.vocab_local_;
+            rk.head_id_offset_ = target_.vocab_start_;
+            rk.lm_wg_ = (rk.head_v_ + 127) / 128;
+            head_v_ = rk.head_v_;
+            return;
+        }
+        // Unpack EXL3 lm_head.trellis once on rank 0 into a shared INT8 VNNI table (far_), then serve a
+        // compact in-place head + 4096-token dynamic context ring (unlocks --tp 2 and fast compact INT8 on EXL3).
+        head_ = Head::CompactInt8;
+        const int ring_n = env_int("XE_DFLASH_COMPACT_RING", 4096, 0, 4096);
+        const RankCtx* src = shared ? shared->ranks_[0].get() : nullptr;
+        const bool reuse_far = (src != nullptr && src->far_.q_pack != nullptr && src->head_split_ == 0);
+        const size_t far_bytes = reuse_far ? 0 : (size_t)V * (size_t)(H + 4);
+        const bool use_inplace = head_inplace_ && rk.k_lmh_blk_m8_ != nullptr && rk.k_lmh_blk_m16_ != nullptr;
+        head_inplace_ = use_inplace;
+        if (use_inplace) {
+            InPlaceMap widened = widen_map_in_place(mapped, (int)mapped.size(), V, V, kInPlaceMaxReadAmp);
+            mapped.swap(widened.ids);
+            static_n_ = widened.n_fixed;
+            inplace_read_amp_ = widened.read_amplification;
+        } else {
+            static_n_ = (int)mapped.size();
+        }
+        DflashCompactState whole = make_dflash_compact_state(mapped, static_n_, ring_n, V);
+        ring_n_ = whole.ring_n;
+        const size_t copy_rows = use_inplace ? (size_t)ring_n_ : whole.slot_id.size();
+        const size_t copy_pad = (copy_rows + 15) / 16 * 16;
+        const size_t head_bytes_need = copy_pad * (size_t)(H + 4) + whole.slot_id.size() * 8 +
+                                       ((size_t)(static_n_ + ring_n_) / kHeadBlockRows) * 4 + far_bytes;
+        l0_.check_vram_budget(head_bytes_need, "XeDraft EXL3 compact INT8 head");
+        if (reuse_far) {
+            rk.far_ = src->far_;
+        } else {
+            if (target_dir.empty()) df_fail("XeDraft EXL3 compact head needs the target checkpoint dir");
+            SafetensorsStore st;
+            st.open_dir(target_dir);
+            if (!st.has("lm_head.trellis") || !st.has("lm_head.suh") || !st.has("lm_head.svh")) {
+                df_fail("XeDraft EXL3 compact head requires lm_head.{trellis,suh,svh} in target checkpoint");
+            }
+            const TensorView& tr = st.get("lm_head.trellis");
+            if (tr.shape.size() != 3 || tr.dtype != "I16") {
+                df_fail("XeDraft EXL3 compact head: invalid lm_head.trellis rank/dtype");
+            }
+            const int bits2 = static_cast<int>(tr.shape[2] / 8);
+            const int full_K = static_cast<int>(tr.shape[0] * 16);
+            const int full_N = static_cast<int>(tr.shape[1] * 16);
+            if (!exl3_valid_bits2(bits2) || full_K < H || full_N < V) {
+                df_fail("XeDraft EXL3 compact head: lm_head.trellis geometry/bits2 mismatch");
+            }
+            auto read_f32_vec = [&](const TensorView& tv, int expected_len, const char* name) {
+                if (tv.shape.size() != 1 || tv.shape[0] != expected_len) {
+                    df_fail(std::string("XeDraft EXL3 compact head: invalid shape for ") + name);
+                }
+                std::vector<float> out((size_t)expected_len);
+                if (tv.dtype == "F32") {
+                    std::memcpy(out.data(), tv.data, (size_t)expected_len * sizeof(float));
+                } else if (tv.dtype == "F16") {
+                    const auto* p = reinterpret_cast<const uint16_t*>(tv.data);
+                    for (int i = 0; i < expected_len; ++i) out[(size_t)i] = exl3_f16_to_f32(p[i]);
+                } else if (tv.dtype == "BF16") {
+                    const auto* p = reinterpret_cast<const uint16_t*>(tv.data);
+                    for (int i = 0; i < expected_len; ++i) out[(size_t)i] = exl3_bf16_to_f32(p[i]);
+                } else {
+                    df_fail(std::string("XeDraft EXL3 compact head: unsupported dtype for ") + name + ": " + tv.dtype);
+                }
+                return out;
+            };
+            const std::vector<float> suh = read_f32_vec(st.get("lm_head.suh"), full_K, "lm_head.suh");
+            const std::vector<float> svh = read_f32_vec(st.get("lm_head.svh"), full_N, "lm_head.svh");
+            std::vector<uint16_t> lm_bf16((size_t)V * (size_t)H);
+            const int n_thr = std::max(1, std::min(16, (int)std::max(1u, std::thread::hardware_concurrency())));
+            exl3_unpack_matrix_bf16_crop(reinterpret_cast<const uint16_t*>(tr.data),
+                                         suh.data(), svh.data(), full_K, full_N, H, V, bits2,
+                                         lm_bf16.data(), n_thr);
+            rk.far_ = upload_bf16_rows_as_int8_vnni(l0_, lm_bf16.data(), V, H);
+        }
+        rk.head_split_ = 0;
+        rk.head_w0_ = rk.head_w1_ = rk.far_.q_pack;
+        rk.head_sc0_ = rk.head_sc1_ = rk.far_.d_row;
+        rk.build_compact_head(std::move(whole));
         head_v_ = rk.head_v_;
         return;
     }
@@ -1985,6 +2093,14 @@ void Qwen4DFlash2Drafter::RankCtx::alloc_scratch() {
     d_anchor_        = l0_.alloc_device(2 * sizeof(int), 64);
     d_ingest_args_   = l0_.alloc_device(2 * sizeof(int), 64);
     d_ingest_args2_  = l0_.alloc_device(2 * sizeof(int), 64);
+    if (d_.batch_propose_ && d_.tp_size() == 1 && rank_ == 0 &&
+        k_taps_gather_rows_ != nullptr && k_ctx_kv_rows_bf16_ != nullptr && k_ctx_kv_rows_i8_ != nullptr) {
+        ingest_kv_ptrs_bytes_ = (size_t)cfg.num_layers * 4u * (size_t)kBatchIngestMetaMaxSlots * sizeof(uint64_t);
+        d_ingest_row_meta_ = l0_.alloc_device((size_t)kBatchIngestMetaMaxRows * 4u * sizeof(int), 64);
+        h_ingest_row_meta_ = static_cast<int*>(l0_.alloc_host((size_t)kBatchIngestMetaMaxRows * 4u * sizeof(int), 64));
+        d_ingest_kv_ptrs_  = l0_.alloc_device(ingest_kv_ptrs_bytes_, 64);
+        h_ingest_kv_ptrs_  = static_cast<uint64_t*>(l0_.alloc_host(ingest_kv_ptrs_bytes_, 64));
+    }
 }
 
 size_t Qwen4DFlash2Drafter::kv_ring_bytes(int valid_tokens) const {
@@ -2259,6 +2375,44 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_ingest_batch(const Q4DFlash2IngestSlo
     }
 }
 
+void Qwen4DFlash2Drafter::RankCtx::enqueue_ingest_batch_meta(int n_tot) {
+    const int H = d_.cfg_.hidden_size;
+    const int Hkv = d_.tp_plan_.num_kv_heads_local;
+    const int fc_k = d_.n_taps_ * H;
+    const int kv_n = 2 * Hkv * 128;
+    if (d_.async_commit_) l0_.barrier();
+
+    l0_.h2d(d_ingest_row_meta_, h_ingest_row_meta_, (size_t)n_tot * 4u * sizeof(int));
+    l0_.h2d(d_ingest_kv_ptrs_, h_ingest_kv_ptrs_, ingest_kv_ptrs_bytes_);
+    l0_.launch(k_taps_gather_rows_, (uint32_t)((fc_k / 8 + 63) / 64), (uint32_t)n_tot, 1, 64, 1, 1,
+               target_.dflash_taps_, d_ctx_in_, d_ingest_row_meta_, H, d_.n_taps_, target_.max_batch_);
+    if (d_.use_w4_) launch_w4(d_ctx_in_, fc_w4_, d_fc_out_, n_tot, H, fc_k);
+    else target_.launch_bf16_linear(d_ctx_in_, fc_w_, d_fc_out_, n_tot, H, fc_k);
+    l0_.launch(k_rmsnorm_, (uint32_t)n_tot, 1, 1, 256, 1, 1,
+               d_fc_out_, hidden_norm_w_, d_ctx_norm_, H, d_.cfg_.rms_norm_eps);
+    const size_t kv_row0 = (size_t)d_.tp_plan_.q_dim_local * (size_t)H;
+    for (int l = 0; l < (int)layers_.size(); ++l) {
+        const auto& lw = layers_[(size_t)l];
+        if (d_.use_w4_) launch_w4(d_ctx_norm_, lw.kv_w4, d_ctx_kv_, n_tot, kv_n, H);
+        else target_.launch_bf16_linear(d_ctx_norm_, static_cast<uint16_t*>(lw.qkv_proj) + kv_row0,
+                                        d_ctx_kv_, n_tot, kv_n, H);
+        auto* ptrs_l = static_cast<uint64_t*>(d_ingest_kv_ptrs_) + (size_t)l * 4u * (size_t)kBatchIngestMetaMaxSlots;
+        void* k_ptrs  = static_cast<void*>(ptrs_l + 0 * kBatchIngestMetaMaxSlots);
+        void* v_ptrs  = static_cast<void*>(ptrs_l + 1 * kBatchIngestMetaMaxSlots);
+        void* ks_ptrs = static_cast<void*>(ptrs_l + 2 * kBatchIngestMetaMaxSlots);
+        void* vs_ptrs = static_cast<void*>(ptrs_l + 3 * kBatchIngestMetaMaxSlots);
+        if (d_.kv_i8_) {
+            l0_.launch(k_ctx_kv_rows_i8_, (uint32_t)Hkv, (uint32_t)n_tot, 1, 64, 1, 1,
+                       d_ctx_kv_, lw.k_norm, d_inv_freq_, k_ptrs, v_ptrs, ks_ptrs, vs_ptrs,
+                       d_ingest_row_meta_, Hkv, d_.ring_cap_, d_.cfg_.rms_norm_eps);
+        } else {
+            l0_.launch(k_ctx_kv_rows_bf16_, (uint32_t)Hkv, (uint32_t)n_tot, 1, 64, 1, 1,
+                       d_ctx_kv_, lw.k_norm, d_inv_freq_, k_ptrs, v_ptrs,
+                       d_ingest_row_meta_, Hkv, d_.ring_cap_, d_.cfg_.rms_norm_eps);
+        }
+    }
+}
+
 void Qwen4DFlash2Drafter::RankCtx::enqueue_ingest(int n) {
     // XE_ASYNC_COMMIT: this list may follow a deferred commit on the replay queue. A barrier without wait events
     // waits for all earlier work on the queue (Level Zero spec), so the order does not rest on driver behaviour.
@@ -2406,7 +2560,10 @@ void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
 }
 
 bool Qwen4DFlash2Drafter::can_batch_ingest(const Q4DFlash2IngestSlot* slots, int n_slots) const {
-    if (!batch_propose_ || tp_size() != 1 || slots == nullptr || n_slots < 2 || n_slots > 8) return false;
+    const RankCtx& rk = *ranks_[0];
+    const bool meta_ok = !use_ingest_i8_ && rk.d_ingest_row_meta_ != nullptr && rk.d_ingest_kv_ptrs_ != nullptr;
+    const int max_slots = meta_ok ? RankCtx::kBatchIngestMetaMaxSlots : 8;
+    if (!batch_propose_ || tp_size() != 1 || slots == nullptr || n_slots < 2 || n_slots > max_slots) return false;
     int n_tot = 0;
     for (int i = 0; i < n_slots; ++i) {
         const auto& sl = slots[i];
@@ -2419,7 +2576,8 @@ bool Qwen4DFlash2Drafter::can_batch_ingest(const Q4DFlash2IngestSlot* slots, int
         }
         n_tot += sl.n;
     }
-    const int max_n = use_ingest_i8_ ? scratch_rows_ : kQ4DraftMaxRows;
+    const int max_n = meta_ok ? RankCtx::kBatchIngestMetaMaxRows
+                              : (use_ingest_i8_ ? scratch_rows_ : kQ4DraftMaxRows);
     return n_tot >= 2 && n_tot <= max_n;
 }
 
@@ -2436,6 +2594,60 @@ void Qwen4DFlash2Drafter::ingest_context_batch(const Q4DFlash2IngestSlot* slots,
     RankCtx& rk = *ranks_[0];
     rk.l0_.wait_submission(rk.ingest_seq_);
     int n_tot = 0;
+    const bool use_meta = !use_ingest_i8_ && rk.d_ingest_row_meta_ != nullptr && rk.d_ingest_kv_ptrs_ != nullptr;
+    if (use_meta) {
+        const int L = (int)rk.layers_.size();
+        for (int i = 0; i < n_slots; ++i) {
+            const auto& sl = slots[i];
+            RankCtx* rk_s = sl.drafter->ranks_[0].get();
+            rk_s->l0_.wait_submission(rk_s->ingest_seq_);
+            sl.drafter->target_slot_ = sl.target_slot;
+            for (int l = 0; l < L; ++l) {
+                const auto& lw = rk_s->layers_[(size_t)l];
+                const size_t base = (size_t)l * 4u * (size_t)RankCtx::kBatchIngestMetaMaxSlots;
+                rk.h_ingest_kv_ptrs_[base + 0 * RankCtx::kBatchIngestMetaMaxSlots + (size_t)i] = (uint64_t)(uintptr_t)lw.k_cache;
+                rk.h_ingest_kv_ptrs_[base + 1 * RankCtx::kBatchIngestMetaMaxSlots + (size_t)i] = (uint64_t)(uintptr_t)lw.v_cache;
+                rk.h_ingest_kv_ptrs_[base + 2 * RankCtx::kBatchIngestMetaMaxSlots + (size_t)i] = (uint64_t)(uintptr_t)lw.k_scale;
+                rk.h_ingest_kv_ptrs_[base + 3 * RankCtx::kBatchIngestMetaMaxSlots + (size_t)i] = (uint64_t)(uintptr_t)lw.v_scale;
+            }
+            for (int t = 0; t < sl.n; ++t) {
+                rk.h_ingest_row_meta_[n_tot * 4 + 0] = sl.r0 + t;
+                rk.h_ingest_row_meta_[n_tot * 4 + 1] = sl.pos0 + t;
+                rk.h_ingest_row_meta_[n_tot * 4 + 2] = i;
+                rk.h_ingest_row_meta_[n_tot * 4 + 3] = 0;
+                ++n_tot;
+            }
+        }
+        if (use_graph_ && !l0_.ts_enabled_) {
+            ze_command_list_handle_t& g = rk.graph_batch_ingest_meta_[n_tot];
+            if (g == nullptr) {
+                g = rk.l0_.begin_record();
+                try {
+                    rk.enqueue_ingest_batch_meta(n_tot);
+                    rk.l0_.end_record(g);
+                } catch (...) {
+                    rk.l0_.abort_record();
+                    rk.l0_.destroy_recorded(g);
+                    g = nullptr;
+                    throw;
+                }
+            }
+            if (rk.target_.imm_dirty_) { rk.l0_.sync(); rk.target_.imm_dirty_ = false; }
+            rk.l0_.submit_recorded(g);
+            if (defer && async_commit_) {
+                const uint64_t seq = rk.l0_.defer_last_submission();
+                rk.ingest_seq_ = seq;
+                for (int i = 0; i < n_slots; ++i) slots[i].drafter->ranks_[0]->ingest_seq_ = seq;
+            } else {
+                rk.l0_.sync_queue();
+            }
+        } else {
+            rk.enqueue_ingest_batch_meta(n_tot);
+            rk.l0_.sync();
+            rk.target_.imm_dirty_ = false;
+        }
+        return;
+    }
     RankCtx::BatchIngestGraphKey gkey{};
     gkey.n_slots = static_cast<uint8_t>(n_slots);
     for (int i = 0; i < n_slots; ++i) {
@@ -2515,10 +2727,12 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_draft_logits(void* h_rows, int K) {
         if (block_head(K)) {
             // One pass over the block table for all K rows: target blocks read in place, copied blocks from
             // d_head_w_. Same logits as the 8-row slices below (exact int32 sums, same FP32 order).
-            void* cp_w = d_head_w_ ? d_head_w_ : target_.lm_head_i8_w_;
-            void* cp_sc = d_head_sc_ ? d_head_sc_ : target_.lm_head_i8_sc_;
+            void* tgt_w  = target_.lm_head_i8_w_  ? target_.lm_head_i8_w_  : far_.q_pack;
+            void* tgt_sc = target_.lm_head_i8_sc_ ? target_.lm_head_i8_sc_ : far_.d_row;
+            void* cp_w   = d_head_w_  ? d_head_w_  : tgt_w;
+            void* cp_sc  = d_head_sc_ ? d_head_sc_ : tgt_sc;
             l0_.launch(K > kDraftSliceRows ? k_lmh_blk_m16_ : k_lmh_blk_m8_, (uint32_t)((head_blk_n_ + 7) / 8), 1, 1,
-                       128, 1, 1, d_lm_xi8_, d_lm_sx_, target_.lm_head_i8_w_, target_.lm_head_i8_sc_, cp_w, cp_sc,
+                       128, 1, 1, d_lm_xi8_, d_lm_sx_, tgt_w, tgt_sc, cp_w, cp_sc,
                        d_head_blk_, d_logits_, K, head_v_, H);
             return;
         }
@@ -3188,27 +3402,31 @@ void Qwen4DFlash2Drafter::RankCtx::enqueue_draft_logits_batch(void* h_rows, cons
         const Q4CompactHeadSplit sp = q4_dflash_compact_head_split(d_.static_n_, head_v_);
         l0_.launch(k_lmh_actq8_, (uint32_t)K_tot, 1, 1, 256, 1, 1, h_rows, d_lm_xi8_, d_lm_sx_, H);
         if (sp.shared_grid_x > 0) {
-            void* cp_w  = d_head_w_ ? d_head_w_ : target_.lm_head_i8_w_;
-            void* cp_sc = d_head_sc_ ? d_head_sc_ : target_.lm_head_i8_sc_;
+            void* tgt_w  = target_.lm_head_i8_w_  ? target_.lm_head_i8_w_  : far_.q_pack;
+            void* tgt_sc = target_.lm_head_i8_sc_ ? target_.lm_head_i8_sc_ : far_.d_row;
+            void* cp_w   = d_head_w_  ? d_head_w_  : tgt_w;
+            void* cp_sc  = d_head_sc_ ? d_head_sc_ : tgt_sc;
             l0_.launch(K_tot > kDraftSliceRows ? k_lmh_blk_m16_ : k_lmh_blk_m8_,
                        (uint32_t)sp.shared_grid_x, 1, 1, 128, 1, 1,
-                       d_lm_xi8_, d_lm_sx_, target_.lm_head_i8_w_, target_.lm_head_i8_sc_,
+                       d_lm_xi8_, d_lm_sx_, tgt_w, tgt_sc,
                        cp_w, cp_sc, d_head_blk_, d_logits_, K_tot, head_v_, H);
         }
         if (sp.tail_rows > 0) {
             const int tail_blks = (sp.tail_rows + kHeadBlockRows - 1) / kHeadBlockRows;
             void* blk_tail = static_cast<int32_t*>(d_head_blk_) + sp.tail_blk_offset;
+            void* tgt_w  = target_.lm_head_i8_w_  ? target_.lm_head_i8_w_  : far_.q_pack;
+            void* tgt_sc = target_.lm_head_i8_sc_ ? target_.lm_head_i8_sc_ : far_.d_row;
             int k_off = 0;
             for (int i = 0; i < n_slots; ++i) {
                 const int ki = slots[i].k;
                 const RankCtx* rk_s = slots[i].drafter->ranks_[0].get();
                 void* xi = static_cast<int8_t*>(d_lm_xi8_) + (size_t)k_off * (size_t)H;
                 void* sx = f32_at(d_lm_sx_, (size_t)k_off);
-                void* cp_w_s  = rk_s->d_head_w_ ? rk_s->d_head_w_ : target_.lm_head_i8_w_;
-                void* cp_sc_s = rk_s->d_head_sc_ ? rk_s->d_head_sc_ : target_.lm_head_i8_sc_;
+                void* cp_w_s  = rk_s->d_head_w_  ? rk_s->d_head_w_  : tgt_w;
+                void* cp_sc_s = rk_s->d_head_sc_ ? rk_s->d_head_sc_ : tgt_sc;
                 l0_.launch(ki > kDraftSliceRows ? k_lmh_blk_m16_ : k_lmh_blk_m8_,
                            (uint32_t)((tail_blks + 7) / 8), 1, 1, 128, 1, 1,
-                           xi, sx, target_.lm_head_i8_w_, target_.lm_head_i8_sc_,
+                           xi, sx, tgt_w, tgt_sc,
                            cp_w_s, cp_sc_s, blk_tail, d_ring_logits_, ki, sp.tail_rows, H);
                 for (int r = 0; r < ki; ++r) {
                     l0_.d2d(f32_at(d_logits_, (size_t)(k_off + r) * (size_t)head_v_ + (size_t)sp.shared_rows),

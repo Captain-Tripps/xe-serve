@@ -2668,3 +2668,174 @@ kernel void q4df_i8_lm_head_inplace_m16(
 ) {
     q4df_lmh_blk(X_i8, X_sx, W_tgt, sc_tgt, W_cp, sc_cp, blk, logits, M, V, H, 1);
 }
+
+// -------------------------------------------------------------------------
+// 19. Metadata-driven batched multi-slot tap gather & context KV store.
+//     row_meta[m] = {tap_row, pos, slot_idx, 0} for packed rows m = 0..n_tot-1.
+//     Allows ONE recorded ingest_context_batch graph per n_tot (2..32), zero
+//     graph misses across arbitrary slot sets and per-slot accepted lengths.
+// -------------------------------------------------------------------------
+kernel void q4df_taps_gather_rows_bf16(
+    global const ushort* restrict taps,
+    global ushort*       restrict out,
+    global const int4*   restrict row_meta, // [n_tot] {tap_row, pos, slot_idx, 0}
+    const int H,
+    const int n_taps,
+    const int tap_rows
+) {
+    const int r = (int)get_group_id(1);
+    const int i8 = (int)get_global_id(0);
+    const int row_chunks = (n_taps * H) >> 3;
+    if (i8 >= row_chunks) return;
+    const int tap_r = row_meta[r].x;
+    const int col = i8 << 3;
+    const int t = col / H;
+    const int c = col - t * H;
+    global const uint4* src = (global const uint4*)(taps + ((long)t * tap_rows + tap_r) * H + c);
+    global uint4* dst = (global uint4*)(out + (long)r * n_taps * H + col);
+    *dst = *src;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_ctx_kv_norm_rope_store_rows_bf16(
+    global const ushort* restrict kv_in,     // [n_tot, 2*Hkv*128]
+    global const ushort* restrict k_norm_w,  // [128]
+    global const float*  restrict inv_freq,  // [64]
+    global const ulong*  restrict k_ptrs,    // [16] -> k_cache [ring_cap, Hkv, 128]
+    global const ulong*  restrict v_ptrs,    // [16] -> v_cache [ring_cap, Hkv, 128]
+    global const int4*   restrict row_meta,  // [n_tot] {tap_row, pos, slot_idx, 0}
+    const int Hkv,
+    const int ring_cap,
+    const float eps
+) {
+    const int hk   = (int)get_group_id(0);
+    const int m    = (int)get_group_id(1);
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    local float sg_sq[4];
+
+    const int4 mt  = row_meta[m];
+    const int pos  = mt.y;
+    const int sidx = mt.z;
+    const int slot = pos % ring_cap;
+    global ushort* k_cache = (global ushort*)(ulong)k_ptrs[sidx];
+    global ushort* v_cache = (global ushort*)(ulong)v_ptrs[sidx];
+
+    const long row_stride = (long)2 * Hkv * 128;
+    global const ushort* row = kv_in + (long)m * row_stride;
+    global const ushort* ks = row + (long)hk * 128;
+    global const ushort* vs = row + (long)(Hkv + hk) * 128;
+
+    float x0 = q4df_bf16(ks[lid]);
+    float x1 = q4df_bf16(ks[lid + 64]);
+
+    float sq = sub_group_reduce_add(fma(x0, x0, x1 * x1));
+    if (lane == 0) sg_sq[sg] = sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float t = (lane < 4) ? sg_sq[lane] : 0.0f;
+        t = sub_group_reduce_add(t);
+        if (lane == 0) sg_sq[0] = rsqrt(t / 128.0f + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_r = sg_sq[0];
+
+    x0 = q4df_bf16(q4df_f32_to_bf16(x0 * inv_r * q4df_bf16(k_norm_w[lid])));
+    x1 = q4df_bf16(q4df_f32_to_bf16(x1 * inv_r * q4df_bf16(k_norm_w[lid + 64])));
+
+    const float angle = (float)pos * inv_freq[lid];
+    const float cs = cos(angle);
+    const float sn = sin(angle);
+    const float y0 = fma(x0, cs, -x1 * sn);
+    const float y1 = fma(x1, cs,  x0 * sn);
+
+    const long dst_off = ((long)slot * Hkv + hk) * 128;
+    k_cache[dst_off + lid]      = q4df_f32_to_bf16(y0);
+    k_cache[dst_off + lid + 64] = q4df_f32_to_bf16(y1);
+    v_cache[dst_off + lid]      = vs[lid];
+    v_cache[dst_off + lid + 64] = vs[lid + 64];
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_ctx_kv_norm_rope_store_rows_i8(
+    global const ushort* restrict kv_in,     // [n_tot, 2*Hkv*128]
+    global const ushort* restrict k_norm_w,  // [128]
+    global const float*  restrict inv_freq,  // [64]
+    global const ulong*  restrict k_ptrs,    // [16] -> k_cache [ring_cap, Hkv, 128] INT8
+    global const ulong*  restrict v_ptrs,    // [16] -> v_cache [ring_cap, Hkv, 128] INT8
+    global const ulong*  restrict ks_ptrs,   // [16] -> k_scale [ring_cap, Hkv] FP32
+    global const ulong*  restrict vs_ptrs,   // [16] -> v_scale [ring_cap, Hkv] FP32
+    global const int4*   restrict row_meta,  // [n_tot] {tap_row, pos, slot_idx, 0}
+    const int Hkv,
+    const int ring_cap,
+    const float eps
+) {
+    const int hk   = (int)get_group_id(0);
+    const int m    = (int)get_group_id(1);
+    const int lid  = (int)get_local_id(0);
+    const int sg   = lid >> 4;
+    const int lane = lid & 15;
+    local float sg_sq[4];
+    local float sg_mx[8];
+
+    const int4 mt  = row_meta[m];
+    const int pos  = mt.y;
+    const int sidx = mt.z;
+    const int slot = pos % ring_cap;
+    global char*  k_cache = (global char*)(ulong)k_ptrs[sidx];
+    global char*  v_cache = (global char*)(ulong)v_ptrs[sidx];
+    global float* k_scale = (global float*)(ulong)ks_ptrs[sidx];
+    global float* v_scale = (global float*)(ulong)vs_ptrs[sidx];
+
+    const long row_stride = (long)2 * Hkv * 128;
+    global const ushort* row = kv_in + (long)m * row_stride;
+    global const ushort* ks = row + (long)hk * 128;
+    global const ushort* vs = row + (long)(Hkv + hk) * 128;
+
+    float x0 = q4df_bf16(ks[lid]);
+    float x1 = q4df_bf16(ks[lid + 64]);
+
+    float sq = sub_group_reduce_add(fma(x0, x0, x1 * x1));
+    if (lane == 0) sg_sq[sg] = sq;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0) {
+        float t = (lane < 4) ? sg_sq[lane] : 0.0f;
+        t = sub_group_reduce_add(t);
+        if (lane == 0) sg_sq[0] = rsqrt(t / 128.0f + eps);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float inv_r = sg_sq[0];
+
+    x0 = q4df_bf16(q4df_f32_to_bf16(x0 * inv_r * q4df_bf16(k_norm_w[lid])));
+    x1 = q4df_bf16(q4df_f32_to_bf16(x1 * inv_r * q4df_bf16(k_norm_w[lid + 64])));
+
+    const float angle = (float)pos * inv_freq[lid];
+    const float cs = cos(angle);
+    const float sn = sin(angle);
+    const float k0 = q4df_bf16(q4df_f32_to_bf16(fma(x0, cs, -x1 * sn)));
+    const float k1 = q4df_bf16(q4df_f32_to_bf16(fma(x1, cs,  x0 * sn)));
+    const float v0 = q4df_bf16(vs[lid]);
+    const float v1 = q4df_bf16(vs[lid + 64]);
+
+    const float mk = sub_group_reduce_max(fmax(fabs(k0), fabs(k1)));
+    const float mv = sub_group_reduce_max(fmax(fabs(v0), fabs(v1)));
+    if (lane == 0) {
+        sg_mx[sg]     = mk;
+        sg_mx[4 + sg] = mv;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float sk = fmax(fmax(sg_mx[0], sg_mx[1]), fmax(sg_mx[2], sg_mx[3])) / 127.0f;
+    const float sv = fmax(fmax(sg_mx[4], sg_mx[5]), fmax(sg_mx[6], sg_mx[7])) / 127.0f;
+
+    const long srow = (long)slot * Hkv + hk;
+    const long dst_off = srow * 128;
+    k_cache[dst_off + lid]      = q4df_kv_q8(k0, sk);
+    k_cache[dst_off + lid + 64] = q4df_kv_q8(k1, sk);
+    v_cache[dst_off + lid]      = q4df_kv_q8(v0, sv);
+    v_cache[dst_off + lid + 64] = q4df_kv_q8(v1, sv);
+    if (lid == 0) {
+        k_scale[srow] = sk;
+        v_scale[srow] = sv;
+    }
+}
