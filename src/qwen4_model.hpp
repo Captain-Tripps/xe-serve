@@ -61,11 +61,12 @@ public:
     uint64_t max_chunks = 0;        // pool size
     int capacity_tokens = 0;        // largest single request the pool can hold
 
-    Q4KvPoolExhausted(int slot, int needed, uint64_t need_chunks, uint64_t free_ch, uint64_t max_ch, int capacity_tok)
+    Q4KvPoolExhausted(int slot, int needed, uint64_t need_chunks, uint64_t free_ch, uint64_t max_ch, int capacity_tok,
+                      const std::string& driver_detail = {})
         : std::runtime_error("Unified KV pool exhausted on slot " + std::to_string(slot) + ": growing to " +
                              std::to_string(needed) + " tokens needs " + std::to_string(need_chunks) +
                              " more chunks, " + std::to_string(free_ch) + " of " + std::to_string(max_ch) +
-                             " are free (largest single request " + std::to_string(capacity_tok) +
+                             " are free" + driver_detail + " (largest single request " + std::to_string(capacity_tok) +
                              " tokens; use --kv-quant int8 or int4, reduce --max-concurrent, or increase --kv-pool-mb)"),
           slot_id(slot), needed_tokens(needed), needed_chunks(need_chunks), free_chunks(free_ch), max_chunks(max_ch),
           capacity_tokens(capacity_tok) {}

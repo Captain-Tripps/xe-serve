@@ -1121,14 +1121,22 @@ bool L0Runtime::vmem_map_next_unlocked(VmemRange& r) {
         pd.stype = ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC;
         pd.size = vmem_chunk_bytes_;
         ze_physical_mem_handle_t pm = nullptr;
-        if (zePhysicalMemCreate(context_, device_, &pd, &pm) != ZE_RESULT_SUCCESS || !pm) return false;
+        const ze_result_t res = zePhysicalMemCreate(context_, device_, &pd, &pm);
+        if (res != ZE_RESULT_SUCCESS || !pm) {
+            last_vmem_op_ = "zePhysicalMemCreate";
+            last_vmem_result_ = res;
+            return false;
+        }
         phys_id = static_cast<int>(vmem_phys_.size());
         vmem_phys_.push_back(pm);
         alloc_device_bytes_ += vmem_chunk_bytes_;
     }
     void* chunk_va = static_cast<uint8_t*>(r.va_base) + c * vmem_chunk_bytes_;
-    if (zeVirtualMemMap(context_, chunk_va, vmem_chunk_bytes_, vmem_phys_[static_cast<size_t>(phys_id)], 0,
-                        ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE) != ZE_RESULT_SUCCESS) {
+    const ze_result_t map_res = zeVirtualMemMap(context_, chunk_va, vmem_chunk_bytes_, vmem_phys_[static_cast<size_t>(phys_id)], 0,
+                                                ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE);
+    if (map_res != ZE_RESULT_SUCCESS) {
+        last_vmem_op_ = "zeVirtualMemMap";
+        last_vmem_result_ = map_res;
         vmem_free_chunks_.push_back(phys_id);
         return false;
     }
@@ -1140,6 +1148,8 @@ bool L0Runtime::vmem_map_next_unlocked(VmemRange& r) {
 bool L0Runtime::vmem_ensure_mapped_all(std::span<const VmemGrow> grows) {
     std::lock_guard<std::mutex> lk(vmem_mu_);
     if (!vmem_ready_) return false;
+    last_vmem_op_.clear();
+    last_vmem_result_ = ZE_RESULT_SUCCESS;
     size_t need = 0;
     for (const VmemGrow& g : grows) {
         if (g.range_id < 0 || static_cast<size_t>(g.range_id) >= vmem_ranges_.size()) return false;

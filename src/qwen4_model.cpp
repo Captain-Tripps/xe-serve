@@ -14395,7 +14395,7 @@ void Qwen4Engine::ensure_slot_kv_capacity(int slot_id, int needed_tokens) {
     while (!l0_.vmem_ensure_mapped_all(grows)) {
         if (!kv_evict_idle_cb_ || !kv_evict_idle_cb_()) {
             throw Q4KvPoolExhausted(slot_id, req_tok, need_chunks(), l0_.vmem_available_chunks(), l0_.vmem_max_chunks(),
-                                    kv_pool_capacity_tokens());
+                                    kv_pool_capacity_tokens(), l0_.vmem_last_failure());
         }
     }
 

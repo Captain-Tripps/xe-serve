@@ -33,6 +33,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Release comparisons now match concurrent prefill gaps by layer slice. Builds before v0.14 contribute the default measurement only. The hardware report shows the effect of enabling two-layer slices within one build.
 - `tools/xe_census.py` no longer applies main-decoder `dense_bits` to packed MTP sidecar modules, so official mixed-precision Qwen4 tiers census cleanly while strict main-decoder validation remains fail-closed.
 - Qwen/LLaMA regex pretokenizers now recognize the full Unicode `General_Category=Number` range table (`Nd|Nl|No`), splitting leading spaces before Roman numerals, fractions, superscripts, and circled numbers instead of merging them into punctuation tokens.
+- Unified KV virtual-memory growth now preserves the failing Level-Zero operation and hexadecimal `ze_result_t`; when the pool still has free chunks, `Q4KvPoolExhausted` reports whether `zePhysicalMemCreate` or `zeVirtualMemMap` refused the allocation.
 
 ---
 
