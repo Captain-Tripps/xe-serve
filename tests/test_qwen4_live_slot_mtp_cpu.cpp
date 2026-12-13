@@ -76,7 +76,8 @@ int main() {
     c = q4_choose_live_slot(free_ids, both, prompt, true, false, no_images, dt, false);
     check("below the limit only the slot with in-sync MTP state matches", c.index == 1 && c.mtp_in_sync);
 
-    const std::vector<Q4LiveSlotState> mixed = {slot_of({11, 12, 13, 14}, true), slot_of({11, 12, 13, 14, 15, 16}, false)};
+    std::vector<Q4LiveSlotState> mixed = {slot_of({11, 12, 13, 14}, true), slot_of({11, 12, 13, 14, 15, 16}, false)};
+    mixed[0].mtp_next_token = 15; // the token after its four-token prefix in this prompt
     c = q4_choose_live_slot(free_ids, mixed, prompt, true, false, no_images, dt, true);
     check("above the limit the longer match wins even without MTP state", c.index == 1 && c.len == 6 && !c.mtp_in_sync);
     c = q4_choose_live_slot(free_ids, mixed, prompt, true, false, no_images, dt, false);
