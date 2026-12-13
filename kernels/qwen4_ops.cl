@@ -6587,23 +6587,28 @@ inline void qsa3_prefill(
     // and key pair vp (keys 2vp, 2vp+1) of D-half vh of V.
     uint8   kr  = (uint8)(0u);   uint4  kr8 = (uint4)(0u);     // BF16 / INT8: 16 dims of the lane's key
     ushort8 va  = (ushort8)(0),  vb  = (ushort8)(0);           // BF16 V half rows of keys 2vp, 2vp+1
-    uchar8  va8 = (uchar8)(0),   vb8 = (uchar8)(0);            // INT8 V half rows
+    uint2   va8 = (uint2)(0u),   vb8 = (uint2)(0u);            // INT8 V half rows (kept packed to avoid eager byte-unpack stall)
     global const uchar* kc = k_cache + hk * kv_row + sg * (kv_row >> 4);  // this kv head's 16 dims of token 0
     global const uchar* vc = v_cache + hk * kv_row + vh * (kv_row >> 1);  // ... V half row
     // An empty slot keeps the previous contents: its row mask is 0, so its score is never used.
+    // For INT8 KV, every stored byte is finite (no NaN/Inf possible), so clamping TL < 0 to token 0 eliminates
+    // the branch/join PHI that otherwise forces an immediate blocking wait on the global K/V loads.
     #define QSA3_LOAD_K(TL) { \
-        if ((TL) >= 0) { \
-            global const uint* _q3kp = (global const uint*)(kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok); \
-            if (is_i8) kr8 = vload4(0, _q3kp); \
-            else       kr  = vload8(0, _q3kp); \
+        if (is_i8) { \
+            const int _q3tk = max((TL), 0); \
+            kr8 = vload4(0, (global const uint*)(kc + (ulong)(uint)_q3tk * (ulong)(uint)kv_tok)); \
+        } else if ((TL) >= 0) { \
+            kr = vload8(0, (global const uint*)(kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok)); \
         } \
     }
     #define QSA3_LOAD_V(TL) { \
         const int _q3ta = sub_group_broadcast((TL), 2 * vp); \
         const int _q3tb = sub_group_broadcast((TL), 2 * vp + 1); \
         if (is_i8) { \
-            va8 = (_q3ta >= 0) ? intel_sub_group_block_read_uc8(vc + (ulong)(uint)_q3ta * (ulong)(uint)kv_tok) : (uchar8)(0); \
-            vb8 = (_q3tb >= 0) ? intel_sub_group_block_read_uc8(vc + (ulong)(uint)_q3tb * (ulong)(uint)kv_tok) : (uchar8)(0); \
+            const int _q3va = max(_q3ta, 0); \
+            const int _q3vb = max(_q3tb, 0); \
+            va8 = as_uint2(intel_sub_group_block_read_uc8(vc + (ulong)(uint)_q3va * (ulong)(uint)kv_tok)); \
+            vb8 = as_uint2(intel_sub_group_block_read_uc8(vc + (ulong)(uint)_q3vb * (ulong)(uint)kv_tok)); \
         } else { \
             va  = (_q3ta >= 0) ? intel_sub_group_block_read_us8((global const ushort*)(vc + (ulong)(uint)_q3ta * (ulong)(uint)kv_tok)) : (ushort8)(0); \
             vb  = (_q3tb >= 0) ? intel_sub_group_block_read_us8((global const ushort*)(vc + (ulong)(uint)_q3tb * (ulong)(uint)kv_tok)) : (ushort8)(0); \
@@ -6612,9 +6617,12 @@ inline void qsa3_prefill(
     // K into tile buffer B: one block write of [8 dim pairs][16 keys]. INT8 -> BF16 is exact.
     #define QSA3_STORE_K(B) { \
         local uint* _q3ks = k_slm + (B) * QSA3_KT + sg * 128; \
-        if (is_i8) \
-            intel_sub_group_block_write8(_q3ks, as_uint8(intel_convert_bfloat1616_as_ushort16(convert_float16(as_char16(kr8))))); \
-        else \
+        if (is_i8) { \
+            const ushort8 _lo = intel_convert_bfloat168_as_ushort8(convert_float8(as_char8(kr8.lo))); \
+            const ushort8 _hi = intel_convert_bfloat168_as_ushort8(convert_float8(as_char8(kr8.hi))); \
+            intel_sub_group_block_write4(_q3ks,      as_uint4(_lo)); \
+            intel_sub_group_block_write4(_q3ks + 64, as_uint4(_hi)); \
+        } else \
             intel_sub_group_block_write8(_q3ks, kr); \
     }
     // V into tile buffer B: element e of a lane is dim 128*vh + 16*e + lane.
@@ -6622,8 +6630,12 @@ inline void qsa3_prefill(
         local uint* _q3vs = v_slm + (B) * QSA3_VT + vh * 1024 + vp * 16; \
         ushort8 _q3a = va, _q3b = vb; \
         if (is_i8) { \
-            _q3a = intel_convert_bfloat168_as_ushort8(convert_float8(as_char8(va8))); \
-            _q3b = intel_convert_bfloat168_as_ushort8(convert_float8(as_char8(vb8))); \
+            const ushort4 _a0 = intel_convert_bfloat164_as_ushort4(convert_float4(as_char4(va8.s0))); \
+            const ushort4 _a1 = intel_convert_bfloat164_as_ushort4(convert_float4(as_char4(va8.s1))); \
+            const ushort4 _b0 = intel_convert_bfloat164_as_ushort4(convert_float4(as_char4(vb8.s0))); \
+            const ushort4 _b1 = intel_convert_bfloat164_as_ushort4(convert_float4(as_char4(vb8.s1))); \
+            _q3a = (ushort8)(_a0, _a1); \
+            _q3b = (ushort8)(_b0, _b1); \
         } \
         intel_sub_group_block_write(_q3vs +   0, as_uint((ushort2)(_q3a.s0, _q3b.s0))); \
         intel_sub_group_block_write(_q3vs + 128, as_uint((ushort2)(_q3a.s1, _q3b.s1))); \
@@ -6720,9 +6732,9 @@ inline void qsa3_prefill(
         barrier(CLK_LOCAL_MEM_FENCE);
         if (stage) {
             QSA3_STORE_K(cur);           // tile i+2
-            QSA3_LOAD_K(t3);             // tile i+3
             QSA3_STORE_V(cur ^ 1);       // tile i+1
-            QSA3_LOAD_V(t2);             // tile i+2
+            QSA3_LOAD_K(t3);             // tile i+3 (stays in-flight across softmax + PV + next QK)
+            QSA3_LOAD_V(t2);             // tile i+2 (stays in-flight across softmax + PV + next QK)
             if (is_i8) {
                 const int _q3ws = ((i + 2) & 3) * 32;
                 if (sg == 0) {
