@@ -79,6 +79,11 @@ inline constexpr bool dense_exl3_prefill_uses_int8(Exl3PrefillDtype policy, int 
     return policy == Exl3PrefillDtype::Int8;
 }
 
+// Whether Llama dense EXL3 L2-strip prefill (exl3_dense_prefill_l2.cl) selects INT8 strips under --exl3-prefill-dtype auto.
+// Enabled by default: Llama-3.1-8B EXL3 4bpw passed both speed (1.43x 4K, 1.17x 16K, 1.09x 32K on 1x B70) and strict
+// quality parity (WT2 KL 1.06e-3, code KL 1.41e-3 <= 2e-3 vs exact FP16; greedy 128/128 ndiff=0; C=16 ndiff=0).
+inline constexpr bool kLlamaExl3DpAutoInt8 = true;
+
 // =========================================================================
 // Exact Super-Tile Merge Along N (for QKV / Gate+Up with Shared suh & bits2)
 // =========================================================================

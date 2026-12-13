@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "exl3_dense_prefill.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
@@ -134,6 +135,10 @@ public:
     ze_kernel_handle_t k_dpas_m128_ = nullptr;
 
     // Native EXL3 (mul1) kernels (reused from qwen4_exl3 & qwen4_exl3_decode128, 0 B spill)
+    bool exl3_dp_enabled_ = false;
+    bool exl3_dp_int8_ = false;
+    Exl3DpKernels exl3_dp_{};
+    Exl3DpScratch exl3_dp_scratch_{};
     ze_kernel_handle_t k_exl3_in_f16_ = nullptr;
     ze_kernel_handle_t k_exl3_in_i8_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_f16_ = nullptr;
@@ -176,6 +181,7 @@ public:
     void* d_ci32_dummy_ = nullptr;
 
     // EXL3 activation scratch
+    void* d_exl3_strip_ = nullptr;
     void* d_exl3_a_f16_ = nullptr;
     void* d_exl3_part_out_ = nullptr;
     void* d_exl3_sx_ = nullptr;
@@ -230,8 +236,11 @@ public:
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
     }
+    // Scores rows [row0, row0 + rows) of the latest compute_lm_head=false prefill forward.
+    void read_prefill_logits_rows(int row0, int rows, float* dst);
 
 private:
+    int eval_prefill_rows_ = 0;
     void load_kernels(const std::string& kernel_dir);
     void load_exl3_kernels(const std::string& kernel_dir);
     void load_config_and_weights(const std::string& model_dir, const std::string& kernel_dir);

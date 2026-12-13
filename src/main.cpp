@@ -6065,6 +6065,16 @@ static int run_gemma4_eval_prefill_logits(xe2::Gemma4Engine& engine, const std::
         [] {});
 }
 
+static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const std::string& in_path, const std::string& out_path,
+                                         int prefill_chunk) {
+    return run_eval_prefill_logits_impl(engine, in_path, out_path, prefill_chunk,
+        [&](const int* toks, const int* pos, int rows) {
+            engine.forward_batch(toks, pos, rows, nullptr, /*compute_lm_head=*/false, nullptr);
+        },
+        [&](int row0, int rows, float* dst) { engine.read_prefill_logits_rows(row0, rows, dst); },
+        [] {});
+}
+
 static void print_usage() {
     std::fprintf(stderr,
         "xe-serve " XE_SERVE_VERSION " — Native Intel Xe2 Level-Zero Inference Engine\n\n"
@@ -6091,7 +6101,7 @@ static void print_usage() {
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid and Gemma-4 E4B up to 4096, default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -6128,12 +6138,14 @@ static void print_usage() {
         "                                layer slices (<= 15 ms p99 TBT target during long prefill; bit-exact ndiff = 0).\n"
         "                                Rejects --pp, --tp > 1, and --loop.\n"
         "  --exl3-prefill-dtype auto|int8|fp16  Native EXL3 (mul1) checkpoints: prefill (M > 16) compute policy (env: XE_EXL3_PREFILL_DTYPE).\n"
-        "                                auto (default): exact FP16 DPAS for routed MoE and dense EXL3 (>=6 bpw dense spine unpacks to fused INT8).\n"
-        "                                int8: opt-in Zero-Bias W8 x g128 A8 for <=5 bpw tensors; fp16: exact FP16 DPAS everywhere.\n"
+        "                                auto (default): INT8 L2-strip dequant-once DPAS for <=5 bpw dense EXL3 on Qwen3.5/3.8 hybrid & Llama\n"
+        "                                (XE_EXL3_DENSE_STRIP=0 disables strips), exact FP16 DPAS for Gemma-4, routed MoE, and >=6 bpw\n"
+        "                                (Gemma-4 uses exact FP16 L2-strip at --prefill-chunk >= 1536). int8: force Zero-Bias W8 x g128 A8\n"
+        "                                for <=5 bpw (L2-strip on Qwen3 hybrid, Gemma-4, Llama); fp16: exact FP16 DPAS fallback everywhere.\n"
         "  --print-tokens               Print numeric token IDs in --prompt/--chat instead of decoded text\n"
         "  --eval-seq-logits IN OUT     Write teacher-forced decode/verify row logits as [S,L,V] FP16.\n"
         "  --eval-prefill-logits IN OUT Write row logits scored after the real chunked prefill path as [S,L,V] FP16\n"
-        "                                (single-GPU Qwen4; unsupported shapes fail closed).\n"
+        "                                (single-GPU Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, Llama/Qwen3 dense; unsupported shapes fail closed).\n"
         "  --eval-prefill-split P       With --eval-seq-logits: prefill [0,P), score [P,L) as [S,L-P,V] FP16.\n"
         "  --moe-cache-slots N|auto|off  Qwen4 MoE / Gemma-4-26B-A4B: keep N routed experts per layer-equivalent on the GPU and the rest\n"
         "                                in pinned host RAM or checkpoint-backed tiers (LRU, bit-exact). auto sizes N from free VRAM and keeps\n"
@@ -6899,9 +6911,9 @@ static int run_main(int argc, char** original_argv) {
         // serve renders every chat request with the C++ copy of the checkpoint's template: refuse a different one.
         if (serve_mode || !chat_text.empty()) xe2::nemotron_h_check_chat_template(model_dir);
     }
-    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && model_type != "nemotron_h" && prefill_chunk > 128) {
-        // Gemma-4 validates the chunk in the engine (E4B up to 4096, the other Gemma-4 models 128).
-        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h and Gemma-4 E4B");
+    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && model_type != "nemotron_h" && prefill_chunk > 128) {
+        // Gemma-4 and Llama/Qwen3 validate the chunk in the engine (E4B up to 4096, Gemma-4/Llama EXL3 up to 2048).
+        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, and Gemma-4");
     }
     xe2::Q4KvLayout kv_layout = xe2::q4_kv_layout_from_cli(kv_quant_str);
     const xe2::Q4KvQuant kv_quant = kv_layout.asymmetric() ? xe2::Q4KvQuant::Bf16 : kv_layout.k_quant;
@@ -6943,10 +6955,13 @@ static int run_main(int argc, char** original_argv) {
         }
     }
     const bool gemma4_type = (model_type == "gemma4" || model_type == "gemma4_text");
-    const bool eval_logits_requested = !eval_seq_in.empty() || !eval_prefill_in.empty();
-    const bool eval_logits_supported = qwen4_moe_type || qwen3_hybrid_type || gemma4_type;
-    if (eval_logits_requested && !eval_logits_supported) {
-        throw std::runtime_error("Fail-closed: --eval-seq-logits/--eval-prefill-logits are supported on Qwen4, Qwen3.5/3.8 hybrid, and Gemma-4 only (got model_type=" + model_type + ")");
+    const bool eval_seq_supported = qwen4_moe_type || qwen3_hybrid_type || gemma4_type;
+    const bool eval_prefill_supported = eval_seq_supported || llama_dense_type;
+    if (!eval_seq_in.empty() && !eval_seq_supported) {
+        throw std::runtime_error("Fail-closed: --eval-seq-logits is supported on Qwen4, Qwen3.5/3.8 hybrid, and Gemma-4 only (got model_type=" + model_type + ")");
+    }
+    if (!eval_prefill_in.empty() && !eval_prefill_supported) {
+        throw std::runtime_error("Fail-closed: --eval-prefill-logits is supported on Qwen4, Qwen3.5/3.8 hybrid, Gemma-4, and Llama/Qwen3 dense only (got model_type=" + model_type + ")");
     }
     if (want_dflash && qwen3_hybrid_type) {
         if (!dflash2_dir.empty()) {
@@ -8178,7 +8193,6 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Llama/Qwen dense engine currently supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
         }
-        int chunk = (prefill_chunk > 0) ? prefill_chunk : 128;
         const char* llama_i8_env = std::getenv("XE_LLAMA_KV_INT8");
         const bool llama_i8_env_off = llama_i8_env != nullptr && llama_i8_env[0] != '\0' && std::strcmp(llama_i8_env, "0") == 0;
         const bool llama_kv_int8 = (kv_quant == xe2::Q4KvQuant::Int8 || (!kv_quant_explicit && xe2::env_flag_on("XE_LLAMA_KV_INT8"))) && !llama_i8_env_off;
@@ -8186,7 +8200,14 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "[llama] XE_LLAMA_KV_INT8=0: using BF16 KV despite --kv-quant int8\n");
         }
         xe2::LlamaDenseEngine engine(l0, kernel_dir, model_dir, max_seq, llama_kv_int8);
+        if (prefill_chunk > engine.max_batch_) {
+            throw std::runtime_error("Fail-closed: Llama/Qwen3 --prefill-chunk must be in [1, " +
+                                     std::to_string(engine.max_batch_) + "] (got " + std::to_string(prefill_chunk) + ")");
+        }
+        int chunk = (prefill_chunk > 0) ? prefill_chunk
+                                        : (engine.cfg_.is_exl3 ? engine.max_batch_ : 128);
         if (no_graph) engine.use_graph_replay_ = false;
+        if (!eval_prefill_in.empty()) return run_llama_eval_prefill_logits(engine, eval_prefill_in, eval_prefill_out, chunk);
         if (serve_mode) {
             auto hcfg = make_http_cfg();
             hcfg.thinking_budget_enforced = true;

@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "exl3_dense_prefill.hpp"
 #include "gemma4_config.hpp"
 #include "gemma4_exl3.hpp"
 #include "gemma4_prefix_cache.hpp"
@@ -113,6 +114,10 @@ public:
     bool exl3_loaded_ = false;
     bool has_drafter_ = false;
     Exl3PrefillDtype exl3_prefill_dtype_ = Exl3PrefillDtype::Auto;
+    bool exl3_dp_enabled_ = false;
+    bool exl3_dp_int8_ = false;
+    Exl3DpKernels exl3_dp_{};
+    Exl3DpScratch exl3_dp_scratch_{};
     int mlp_inter_stride_ = 0;
     int moe_inter_stride_ = 0;
 
@@ -267,6 +272,7 @@ public:
     void* d_moe_sx_ = nullptr;       // fp32[max_batch * top_k]
 
     // Native EXL3 static scratch buffers (allocated only when is_exl3_)
+    void* d_exl3_strip_ = nullptr;     // exl3_dp_scratch_bytes() L2-resident dequantized weight strip
     void* d_exl3_a_f16_ = nullptr;     // fp16[max_batch, max_k]
     void* d_exl3_sx_ = nullptr;        // fp32[(max_k/128) * max_batch]
     void* d_exl3_xhat_ = nullptr;      // fp32[max_batch]

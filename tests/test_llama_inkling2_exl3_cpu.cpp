@@ -12,6 +12,7 @@
 // Build & run:
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_llama_inkling2_exl3_cpu.cpp -lpthread -o /tmp/test_llama_inkling2_exl3_cpu && /tmp/test_llama_inkling2_exl3_cpu
 
+#include "exl3_dense_prefill_plan.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
 #include <cmath>
 #include <cstdint>
@@ -139,10 +140,38 @@ void test_llama_and_inkling2_tensor_mapping() {
 }
 
 void test_dense_prefill_policy() {
+    check(kLlamaExl3DpAutoInt8, "kLlamaExl3DpAutoInt8 must be true (passed B70 KL <= 2e-3 & ndiff=0 gates)");
     for (int b2 : kExl3AllBits2) {
-        check(!dense_exl3_prefill_uses_int8(Exl3PrefillDtype::Auto, b2), "dense Auto uses exact FP16 DPAS");
+        check(!dense_exl3_prefill_uses_int8(Exl3PrefillDtype::Auto, b2), "dense Inkling-2 Auto uses exact FP16 DPAS");
         check(dense_exl3_prefill_uses_int8(Exl3PrefillDtype::Int8, b2) == (b2 <= 10), "dense Int8 uses INT8 for bits2<=10");
         check(!dense_exl3_prefill_uses_int8(Exl3PrefillDtype::Fp16, b2), "dense Fp16 disables INT8");
+
+        // Llama L2-strip policy via exl3_dp_choose(..., kLlamaExl3DpAutoInt8, ...)
+        check(exl3_dp_choose(Exl3PrefillDtype::Auto, kLlamaExl3DpAutoInt8, b2, 255, 4096, 4096) == Exl3DpPath::Legacy,
+              "Llama Auto M=255 stays Legacy");
+        check(exl3_dp_choose(Exl3PrefillDtype::Auto, kLlamaExl3DpAutoInt8, b2, 256, 4096, 4096) ==
+              (b2 <= 10 ? Exl3DpPath::StripInt8 : Exl3DpPath::Legacy),
+              "Llama Auto M=256 uses StripInt8 for bits2<=10");
+        check(exl3_dp_choose(Exl3PrefillDtype::Auto, kLlamaExl3DpAutoInt8, b2, 2048, 28672, 4096) ==
+              (b2 <= 10 ? Exl3DpPath::StripInt8 : Exl3DpPath::StripFp16),
+              "Llama Auto M=2048 uses StripInt8 for bits2<=10 else StripFp16");
+        check(exl3_dp_choose(Exl3PrefillDtype::Fp16, kLlamaExl3DpAutoInt8, b2, 256, 4096, 4096) == Exl3DpPath::Legacy,
+              "Llama Fp16 fallback M=256 stays Legacy");
+        check(exl3_dp_choose(Exl3PrefillDtype::Fp16, kLlamaExl3DpAutoInt8, b2, 2048, 4096, 4096) == Exl3DpPath::StripFp16,
+              "Llama Fp16 fallback M=2048 uses exact StripFp16");
+        check(exl3_dp_choose(Exl3PrefillDtype::Auto, kLlamaExl3DpAutoInt8, b2, 2048, 128256, 4096, true) == Exl3DpPath::Legacy,
+              "Llama lm_head stays Legacy");
+    }
+
+    // Strip plans for Llama-3.1 8B shapes at default chunk M=2048
+    const int shapes[][2] = {{6144, 4096}, {4096, 4096}, {28672, 4096}, {4096, 14336}};
+    for (const auto& sh : shapes) {
+        const auto pi = exl3_dp_plan_strips(sh[0], sh[1], Exl3DpPath::StripInt8, 2048);
+        check(pi.num_strips >= 1 && pi.strip_cols >= 128 && (pi.strip_cols % 128) == 0 && pi.strip_bytes <= kExl3DpStripBytes,
+              "Llama-3.1 8B StripInt8 plan valid");
+        const auto pf = exl3_dp_plan_strips(sh[0], sh[1], Exl3DpPath::StripFp16, 2048);
+        check(pf.num_strips >= 1 && pf.strip_cols >= 128 && (pf.strip_cols % 128) == 0 && pf.strip_bytes <= kExl3DpStripBytes,
+              "Llama-3.1 8B StripFp16 plan valid");
     }
 }
 
@@ -282,6 +311,11 @@ void test_source_contracts() {
     check(llama_src.find("spillMemSize != 0") != std::string::npos, "llama enforces 0-spill EXL3 gate");
     check(llama_src.find("attn_prefill_gqa_xmx_d128") != std::string::npos, "llama uses XMX prefill attention");
     check(llama_src.find("logit_mass_f32_stage1") != std::string::npos, "llama enables GPU top-p mass");
+    check(llama_src.find("exl3_dp_load_kernels") != std::string::npos, "llama loads L2-strip kernels");
+    check(llama_src.find("exl3_dp_launch_part") != std::string::npos, "llama dispatches L2-strip prefill");
+    check(llama_src.find("kLlamaExl3DpAutoInt8") != std::string::npos, "llama uses kLlamaExl3DpAutoInt8 policy");
+    check(llama_src.find("exl3_dp_scratch_bytes") != std::string::npos, "llama allocates L2-strip scratch");
+    check(llama_src.find("read_prefill_logits_rows") != std::string::npos, "llama implements read_prefill_logits_rows");
 
     const std::string ink_src = read_all(root / "src" / "inkling2_model.cpp");
     check(ink_src.find("Exl3Config::is_exl3_dir") != std::string::npos, "inkling2 auto-detects EXL3");

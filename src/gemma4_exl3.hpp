@@ -103,15 +103,21 @@ inline void gemma4_apply_logit_softcap(float* logits, size_t count, float softca
     }
 }
 
-// Whether dense Gemma-4 EXL3 prefill (M > 16) uses the 367-TOPS Zero-Bias W8 x g128 A8 XMX path.
+// Whether legacy per-tile dense Gemma-4 EXL3 prefill (M > 16, below strip threshold or XE_EXL3_DENSE_STRIP=0)
+// uses Zero-Bias W8 x g128 A8 XMX.
 // Policy:
 //   - Fp16: always exact FP16 DPAS
 //   - Int8: Zero-Bias INT8 DPAS for bits2 <= 10 (<= 5.0 bpw), exact FP16 for bits2 >= 12
-//   - Auto: exact FP16 DPAS by default (zero dKL), opt-in to INT8 via --exl3-prefill-dtype int8
-//           (or XE_EXL3_PREFILL_DTYPE=int8).
+//   - Auto: exact FP16 DPAS on legacy per-tile path (opt-in INT8 via --exl3-prefill-dtype int8).
 inline constexpr bool gemma4_exl3_dense_prefill_uses_int8(Exl3PrefillDtype policy, int bits2) noexcept {
     return exl3_prefill_uses_int8(policy, bits2, /*is_routed_moe=*/false, /*is_lm_head=*/false);
 }
+
+// Whether Gemma-4 dense EXL3 L2-strip prefill (exl3_dense_prefill_l2.cl) selects INT8 strips under --exl3-prefill-dtype auto.
+// Kept false by default: Gemma-4 12B's 48-layer BF16 residual + softcap amplifies INT8 prefill noise past the 2e-3 KL gate
+// (KL 0.18-0.41 vs exact FP16, greedy drift at token 29), while opt-in --exl3-prefill-dtype int8 remains available (+38%..56%
+// prefill, DFlash K=4 ndiff=0) and --prefill-chunk 2048 enables exact FP16 L2-strip (+14%..16% prefill, 3.7x closer to M=1 decode).
+inline constexpr bool kGemma4Exl3DpAutoInt8 = false;
 
 // Estimates device VRAM bytes required for Gemma-4 EXL3 decoder weights + lm_head/embed_tokens.
 inline uint64_t gemma4_exl3_weight_bytes(const Gemma4Config& c, const Exl3Config& ecfg,
