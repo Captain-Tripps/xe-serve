@@ -28,6 +28,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Qwen3 hybrid `--tp 2 --mtp-k > 0` now refreshes distributed MTP top-64 candidates instead of sampling stale target rows, and `xe-serve inspect` honors `layer_types` / `num_nextn_predict_layers` when estimating hybrid KV cache memory.
 - Honor HTTP `top_p=0` even when the most likely token has less than 1% probability. Preserve the requested `top_k` and the CLI range.
 - Avoid a GCC 12 array-bounds warning in Qwen4 INT8 scale validation that broke the `test_qwen4_tp_ctor` build with `-Werror`. The CPU suites, HTTP mock and static audit now use the compiler executable selected by `CXX`, defaulting to `g++`.
+- Base Qwen4 DFlash-2 chaining on the drafter block and available verify rows. A 16-row block can now use K=15 with `XE_DF_KV_INT8=1` without an explicit chain override.
 
 ---
 
