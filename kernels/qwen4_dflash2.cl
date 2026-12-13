@@ -141,6 +141,80 @@ kernel void q4df_block_attn_split_bf16(
     }
 }
 
+// 2a'. XeDraft open-key scalar block attention fallback (XE_DFLASH_NO_XMX_ATTN=1).
+//      Context keys [max(0, anchor_pos - window), anchor_pos) are visible to all block rows; block key j is
+//      visible to row b iff ((open_key_mask[0] >> j) & 1u) || (j <= b). Grid: (Hkv, B, S), Local: (16 * G, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_block_attn_split_open_bf16(
+    global const ushort* restrict q,
+    global const ushort* restrict k_ctx,
+    global const ushort* restrict v_ctx,
+    global const ushort* restrict k_blk,
+    global const ushort* restrict v_blk,
+    global float*        restrict part_o,
+    global float*        restrict part_ml,
+    global const int*    restrict anchor,        // [2] {anchor_pos, anchor_tok}
+    const int B,
+    const int Hq,
+    const int Hkv,
+    const int window,
+    const int ring_cap,
+    global const uint*   restrict open_key_mask, // [1] bit j = 1 iff block key j is known or hinted
+    const float scale
+) {
+    const int hkv  = (int)get_group_id(0);
+    const int b    = (int)get_group_id(1);
+    const int s    = (int)get_group_id(2);
+    const int S    = (int)get_num_groups(2);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int G    = Hq / Hkv;
+    const int hq   = hkv * G + sg;
+
+    const int anchor_pos = anchor[0];
+    const uint open_mask = open_key_mask[0];
+    const int c_lo  = max(0, anchor_pos - window);
+    const int n_ctx = max(0, anchor_pos - c_lo);
+    const int n_tot = n_ctx + B;
+    const int chunk = (n_tot + S - 1) / S;
+    const int t0    = s * chunk;
+    const int t1    = min(n_tot, t0 + chunk);
+
+    const float8 qv = q4df_unpack8(((global const uint4*)(q + ((long)b * Hq + hq) * 128))[lane]);
+    float m = -FLT_MAX;
+    float l = 0.0f;
+    float8 o = (float8)(0.0f);
+    for (int t = t0; t < t1; ++t) {
+        global const ushort* kr;
+        global const ushort* vr;
+        if (t < n_ctx) {
+            const long slot = (long)((c_lo + t) % ring_cap);
+            kr = k_ctx + (slot * Hkv + hkv) * 128;
+            vr = v_ctx + (slot * Hkv + hkv) * 128;
+        } else {
+            const int j = t - n_ctx;
+            if (j > b && !((open_mask >> j) & 1u)) continue;
+            kr = k_blk + ((long)j * Hkv + hkv) * 128;
+            vr = v_blk + ((long)j * Hkv + hkv) * 128;
+        }
+        const float8 kv = q4df_unpack8(((global const uint4*)kr)[lane]);
+        const float sc = sub_group_reduce_add(q4df_dot8(qv, kv)) * scale;
+        const float m_new = fmax(m, sc);
+        const float corr = exp(m - m_new);
+        const float pw = exp(sc - m_new);
+        const float8 vv = q4df_unpack8(((global const uint4*)vr)[lane]);
+        l = l * corr + pw;
+        o = o * corr + vv * pw;
+        m = m_new;
+    }
+    const long base = (long)(b * Hq + hq) * S + s;
+    ((global float8*)(part_o + base * 128))[lane] = o;
+    if (lane == 0) {
+        part_ml[base * 2]     = m;
+        part_ml[base * 2 + 1] = l;
+    }
+}
+
 // 2b. XMX BF16 DPAS sliding-window block attention (split-KV stage 1). Dispatched from the 256-GRF build.
 //     Drop-in replacement for q4df_block_attn_split_bf16 (same 15-arg ABI; feeds q4df_attn_merge_actq8 /
 //     q4df_attn_merge_bf16). Processes all B <= 8 query rows in one 16-SG WG per (8-head GQA group, split):
@@ -180,6 +254,20 @@ inline uint q4df_xmx_key_mask(
         m &= ~((1u << j) - 1u);
     }
     return m;
+}
+
+// XeDraft open-key block attention mask: context keys [anchor_pos - window, anchor_pos) and open (known/hint)
+// block keys are visible to all B query rows; mask block keys remain causal (r >= j).
+inline uint q4df_xmx_open_key_mask(
+    const int u, const int n_ctx_union, const int n_tot_union,
+    const int B, const uint open_mask
+) {
+    if (u >= n_tot_union) return 0u;
+    const uint all_rows = (B >= 16) ? 0xFFFFu : ((1u << B) - 1u);
+    if (u < n_ctx_union) return all_rows;
+    const int j = u - n_ctx_union;
+    if ((open_mask >> j) & 1u) return all_rows;
+    return all_rows & ~((1u << j) - 1u);
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))
@@ -457,6 +545,8 @@ inline void q4df_block_attn_m16_body(
     const int window,
     const int ring_cap,
     const int causal,
+    global const uint*   open_key_mask,  // [1] when use_open_mask == 1
+    const int use_open_mask,
     const float scale,
     const int kv_i8,
     local uint*  k_slm,
@@ -482,7 +572,8 @@ inline void q4df_block_attn_m16_body(
     const int owns      = hvalid && rb < B;   // SG dh = 1 owns rows 8..15 only when B > 8
 
     const int anchor_pos  = anchor[0];
-    const int c_lo_min    = max(0, anchor_pos - (window - 1));
+    const uint open_mask  = use_open_mask ? open_key_mask[0] : 0u;
+    const int c_lo_min    = max(0, anchor_pos - (use_open_mask ? window : (window - 1)));
     const int n_ctx_union = max(0, anchor_pos - c_lo_min);
     const int n_tot_union = n_ctx_union + B;
     const int n_tiles_tot = (n_tot_union + 15) >> 4;
@@ -651,8 +742,11 @@ inline void q4df_block_attn_m16_body(
         if (owns) {
             float8 sc = dh ? sc_hi : sc_lo;
             sc = (sc + as_float8(intel_sub_group_block_read8(xrp + cur * Q4DF_XMX_XT))) * scale;
-            const uint am = (q4df_xmx_key_mask((ti << 4) + lane, c_lo_min, n_ctx_union, n_tot_union,
-                                               anchor_pos, B, window, causal) >> rb) & 0xFFu;
+            const uint km_full = use_open_mask
+                ? q4df_xmx_open_key_mask((ti << 4) + lane, n_ctx_union, n_tot_union, B, open_mask)
+                : q4df_xmx_key_mask((ti << 4) + lane, c_lo_min, n_ctx_union, n_tot_union,
+                                    anchor_pos, B, window, causal);
+            const uint am = (km_full >> rb) & 0xFFu;
             if (sub_group_ballot((am | my_inv) != 0xFFu).x != 0u) {
                 #define Q4DF_M16_MASK_ROW(R) sc.s##R = ((am >> (R)) & 1u) ? sc.s##R : -1e30f;
                 Q4DF_M16_MASK_ROW(0) Q4DF_M16_MASK_ROW(1) Q4DF_M16_MASK_ROW(2) Q4DF_M16_MASK_ROW(3)
@@ -733,7 +827,8 @@ kernel void q4df_block_attn_xmx_m16_bf16(
     local float x_slm[2 * Q4DF_XMX_XT] __attribute__((aligned(64))); // 16 KiB
     q4df_block_attn_m16_body(q, k_ctx, v_ctx, (global const char*)0, (global const char*)0,
                              (global const float*)0, (global const float*)0, k_blk, v_blk, part_o, part_ml, anchor,
-                             B, Hq, Hkv, window, ring_cap, causal, scale, 0, k_slm, v_slm, x_slm);
+                             B, Hq, Hkv, window, ring_cap, causal, (global const uint*)0, 0, scale, 0,
+                             k_slm, v_slm, x_slm);
 }
 
 // k_ctx8 / v_ctx8: INT8 [ring_cap, Hkv, 128]; k_sc / v_sc: FP32 [ring_cap, Hkv] (q4df_ctx_kv_norm_rope_store_dev_i8).
@@ -762,7 +857,66 @@ kernel void q4df_block_attn_xmx_m16_i8kv(
     local float x_slm[2 * Q4DF_XMX_XT] __attribute__((aligned(64))); // 16 KiB
     q4df_block_attn_m16_body(q, (global const ushort*)0, (global const ushort*)0, k_ctx8, v_ctx8, k_sc, v_sc,
                              k_blk, v_blk, part_o, part_ml, anchor,
-                             B, Hq, Hkv, window, ring_cap, causal, scale, 1, k_slm, v_slm, x_slm);
+                             B, Hq, Hkv, window, ring_cap, causal, (global const uint*)0, 0, scale, 1,
+                             k_slm, v_slm, x_slm);
+}
+
+// XeDraft open-key XMX m16 block attention (BF16 context KV ring). Reads device open_key_mask[0].
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_block_attn_xmx_m16_open_bf16(
+    global const ushort* restrict q,
+    global const ushort* restrict k_ctx,
+    global const ushort* restrict v_ctx,
+    global const ushort* restrict k_blk,
+    global const ushort* restrict v_blk,
+    global float*        restrict part_o,
+    global float*        restrict part_ml,
+    global const int*    restrict anchor,        // [2] {anchor_pos, anchor_tok}
+    const int B,
+    const int Hq,
+    const int Hkv,
+    const int window,
+    const int ring_cap,
+    global const uint*   restrict open_key_mask, // [1] bit j = 1 iff block key j is known or hinted
+    const float scale
+) {
+    local uint  k_slm[2 * Q4DF_XMX_KT] __attribute__((aligned(64))); // 8 KiB
+    local uint  v_slm[2 * Q4DF_XMX_VT] __attribute__((aligned(64))); // 8 KiB
+    local float x_slm[2 * Q4DF_XMX_XT] __attribute__((aligned(64))); // 16 KiB
+    q4df_block_attn_m16_body(q, k_ctx, v_ctx, (global const char*)0, (global const char*)0,
+                             (global const float*)0, (global const float*)0, k_blk, v_blk, part_o, part_ml, anchor,
+                             B, Hq, Hkv, window, ring_cap, 1, open_key_mask, 1, scale, 0,
+                             k_slm, v_slm, x_slm);
+}
+
+// XeDraft open-key XMX m16 block attention (INT8 context KV ring). Reads device open_key_mask[0].
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4df_block_attn_xmx_m16_open_i8kv(
+    global const ushort* restrict q,
+    global const char*   restrict k_ctx8,
+    global const char*   restrict v_ctx8,
+    global const float*  restrict k_sc,
+    global const float*  restrict v_sc,
+    global const ushort* restrict k_blk,
+    global const ushort* restrict v_blk,
+    global float*        restrict part_o,
+    global float*        restrict part_ml,
+    global const int*    restrict anchor,        // [2] {anchor_pos, anchor_tok}
+    const int B,
+    const int Hq,
+    const int Hkv,
+    const int window,
+    const int ring_cap,
+    global const uint*   restrict open_key_mask, // [1] bit j = 1 iff block key j is known or hinted
+    const float scale
+) {
+    local uint  k_slm[2 * Q4DF_XMX_KT] __attribute__((aligned(64))); // 8 KiB
+    local uint  v_slm[2 * Q4DF_XMX_VT] __attribute__((aligned(64))); // 8 KiB
+    local float x_slm[2 * Q4DF_XMX_XT] __attribute__((aligned(64))); // 16 KiB
+    q4df_block_attn_m16_body(q, (global const ushort*)0, (global const ushort*)0, k_ctx8, v_ctx8, k_sc, v_sc,
+                             k_blk, v_blk, part_o, part_ml, anchor,
+                             B, Hq, Hkv, window, ring_cap, 1, open_key_mask, 1, scale, 1,
+                             k_slm, v_slm, x_slm);
 }
 
 // 3. Merge S key-split partials -> attn_out [B, Hq * 128] BF16 (o_proj input layout).

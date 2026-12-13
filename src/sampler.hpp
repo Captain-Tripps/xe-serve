@@ -517,6 +517,67 @@ public:
         // candidate may have q = 0, and a draft with q = 0 is never accepted).
         return best;
     }
+
+    // Same as sample_small_logits, but also applies sp.top_k and sp.top_p truncation so the draft proposal
+    // support matches the target's nucleus/top-k support (100% distribution-exact under Leviathan rejection).
+    int sample_small_logits_filtered(const float* scores, int n, const SamplingParams& sp, float* out_probs) {
+        if (sp.temperature <= 0.0f || n <= 1) return sample_small_logits(scores, n, sp.temperature, out_probs);
+        float mx = -std::numeric_limits<float>::infinity();
+        int best = 0;
+        for (int i = 0; i < n; ++i) {
+            if (std::isfinite(scores[i]) && scores[i] > mx) { mx = scores[i]; best = i; }
+        }
+        const float inv_t = 1.0f / sp.temperature;
+        if (!std::isfinite(mx) || !std::isfinite(inv_t) || inv_t > 1e6f) {
+            for (int i = 0; i < n; ++i) out_probs[i] = (i == best) ? 1.0f : 0.0f;
+            return best;
+        }
+        int order[64];
+        const int lim = std::min(n, 64);
+        for (int i = 0; i < lim; ++i) order[i] = i;
+        std::sort(order, order + lim, [&](int a, int b) {
+            const float va = std::isfinite(scores[a]) ? scores[a] : -std::numeric_limits<float>::infinity();
+            const float vb = std::isfinite(scores[b]) ? scores[b] : -std::numeric_limits<float>::infinity();
+            return va > vb;
+        });
+        int keep_n = lim;
+        if (sp.top_k > 0 && sp.top_k < keep_n) keep_n = sp.top_k;
+        double sum = 0.0;
+        double w[64];
+        for (int j = 0; j < keep_n; ++j) {
+            const int idx = order[j];
+            w[j] = std::isfinite(scores[idx]) ? std::exp((double)(scores[idx] - mx) * (double)inv_t) : 0.0;
+            sum += w[j];
+        }
+        if (sum <= 0.0) {
+            for (int i = 0; i < n; ++i) out_probs[i] = (i == best) ? 1.0f : 0.0f;
+            return best;
+        }
+        if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
+            double cum = 0.0;
+            double kept_sum = 0.0;
+            int cut = keep_n;
+            for (int j = 0; j < keep_n; ++j) {
+                const double p = w[j] / sum;
+                if (j > 0 && cum >= (double)sp.top_p) { cut = j; break; }
+                cum += p;
+                kept_sum += w[j];
+            }
+            keep_n = std::max(1, cut);
+            sum = kept_sum;
+        }
+        for (int i = 0; i < n; ++i) out_probs[i] = 0.0f;
+        const double inv_s = 1.0 / sum;
+        for (int j = 0; j < keep_n; ++j) out_probs[order[j]] = (float)(w[j] * inv_s);
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        const double r = uni(rng_);
+        double acc = 0.0;
+        for (int j = 0; j < keep_n; ++j) {
+            acc += out_probs[order[j]];
+            if (r < acc) return order[j];
+        }
+        return order[0];
+    }
 };
 
 } // namespace xe2

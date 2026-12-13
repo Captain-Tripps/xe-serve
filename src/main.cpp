@@ -8109,12 +8109,9 @@ static int run_main(int argc, char** original_argv) {
             // vram keeps the historical 1 GiB for the resident weights; ram needs only one encode's transient.
             if (!vision_weights_path.empty()) moe_cache.reserve_bytes += vision_reserve_bytes;
             if (!dflash_dir.empty()) {
-                std::error_code ec;
-                uint64_t drafter_bytes = 0;
-                for (const auto& de : std::filesystem::recursive_directory_iterator(dflash_dir, ec)) {
-                    if (de.is_regular_file(ec) && de.path().extension() == ".safetensors") drafter_bytes += de.file_size(ec);
-                }
-                moe_cache.reserve_bytes += drafter_bytes + (512ULL << 20);
+                moe_cache.reserve_bytes += xe2::estimate_dflash_vram_reserve_bytes(
+                    dflash_dir, std::max(1, max_concurrent),
+                    std::getenv("XE_DFLASH_W4"), std::getenv("XE_DFLASH_HOST_SEL"));
             }
         }
         if (!kv_quant_explicit && kv_layout == xe2::Q4KvLayout::symmetric(xe2::Q4KvQuant::Bf16) && moe_cache.enabled && max_seq >= 32768 &&

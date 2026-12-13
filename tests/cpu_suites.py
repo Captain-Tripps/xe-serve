@@ -127,7 +127,9 @@ SUITES = [
     cpp("test_vram_reserve_cpu"),
     cpp("test_w3a8_unpack_cpu"),
     cpp("test_wave3_cpu"),
+    cpp("test_xedraft_ar32_cpu"),
     cpp("test_xedraft_contract_cpu"),
+    cpp("test_xedraft_loader_cpu"),
     # Needs the tokenizer and structured-output sources.
     cpp("test_agentic_turbo_cpu", srcs=TOK + STRUCT),
     cpp("test_agentic_turbo_loop_cpu", srcs=TOK + STRUCT),

@@ -59,13 +59,13 @@ TARGETS = [
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      11, True, None),
-    # 29 = 27 + the block-indexed INT8 draft lm_head q4df_i8_lm_head_inplace_m8 / _m16 (read in place, M <= 16).
+    # 32 = 29 + Glimpse v1 causal_open block attention (split_open_bf16, xmx_m16_open_bf16, xmx_m16_open_i8kv).
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     29, True, None),
+     32, True, None),
     ("qwen4_dflash2_decode128", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     29, False, (
+     32, False, (
          "q4df_taps_gather_dev_bf16", "q4df_ctx_kv_norm_rope_store_dev_bf16",
          "q4df_ctx_kv_norm_rope_store_dev_i8",
          "q4df_taps_gather_actq8_dev", "q4df_rmsnorm_actq8",
