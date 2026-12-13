@@ -1475,6 +1475,7 @@ void Qwen3HybridEngine::reset_state() {
     }
     l0_.sync();
     imm_dirty_ = false;
+    mtp_full_logits_ready_ = false;
     for (Qwen3HybridEngine* peer : peers_) peer->reset_state();
 }
 
@@ -2318,6 +2319,7 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
                                       float* dump_last_logits, bool is_verify) {
     drain_deferred();
     eval_prefill_rows_ = 0;
+    mtp_full_logits_ready_ = false;
     if (M < 1 || M > max_batch_) {
         throw std::runtime_error("Qwen3HybridEngine::forward_batch M out of range [1.." + std::to_string(max_batch_) + "]");
     }
@@ -2420,6 +2422,7 @@ void Qwen3HybridEngine::forward_batch(const int* tok_ids, const int* positions, 
 // rank may start while the host is still building another rank's work.
 void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                                          bool compute_lm_head, float* dump_last_logits, bool is_verify) {
+    mtp_full_logits_ready_ = false;
     std::vector<Qwen3HybridEngine*> ranks{this};
     ranks.insert(ranks.end(), peers_.begin(), peers_.end());
 
@@ -2678,8 +2681,31 @@ ze_command_list_handle_t Qwen3HybridEngine::get_or_record_mtp_graph(int M, int b
     return slot;
 }
 
+void Qwen3HybridEngine::sync_mtp_sharded_head(int* out_next_token) {
+    const size_t bytes = (size_t)local_.H * sizeof(uint16_t);
+    if (!h_draft_input_)
+        h_draft_input_ = static_cast<uint16_t*>(l0_.alloc_host((size_t)max_decode_batch_ * local_.H * 2));
+    l0_.d2h(h_draft_input_, d_norm_, bytes);
+    l0_.sync();
+    enqueue_top64(d_logits_, 1);
+    for (auto* e : peers_) {
+        if (!e->d_draft_input_) {
+            e->d_draft_input_ = e->l0_.alloc_device((size_t)max_decode_batch_ * local_.H * 2);
+        }
+        e->l0_.h2d(e->d_draft_input_, h_draft_input_, bytes);
+        e->project_head(e->d_draft_input_, e->d_logits_, 1);
+        e->enqueue_top64(e->d_logits_, 1);
+    }
+    l0_.sync();
+    for (auto* e : peers_) e->l0_.sync();
+    imm_dirty_ = false;
+    for (auto* e : peers_) e->imm_dirty_ = false;
+    merge_candidates(1, merged_val_, merged_idx_, out_next_token);
+}
+
 void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, int M, bool from_target_h,
                                     int* out_next_token, bool compute_lm_head, bool compute_topk) {
+    mtp_full_logits_ready_ = false;
     if (shard_.rank != 0 || !cfg_.has_mtp) {
         throw std::runtime_error("mtp_forward requires rank 0 with loaded MTP weights");
     }
@@ -2711,7 +2737,14 @@ void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, in
         }
         l0_.execute_recorded(cl);
         commit_seq_ = 0; // execute_recorded synced rank 0 queue past any rank-0 deferred commit
-        if (out_next_token) *out_next_token = h_mtp_out_[0];
+        if (lm_head_i8_w_ != nullptr && k_lm_head_i8_vnni_ != nullptr) {
+            mtp_full_logits_ready_ = true;
+            if (out_next_token) *out_next_token = h_mtp_out_[0];
+        } else if (!peers_.empty()) {
+            sync_mtp_sharded_head(out_next_token);
+        } else if (out_next_token) {
+            *out_next_token = h_mtp_out_[0];
+        }
         return;
     }
 
@@ -2736,7 +2769,14 @@ void Qwen3HybridEngine::mtp_forward(const int* tok_ids, const int* positions, in
     l0_.d2h(h_out_tok_, d_out_tok_, sizeof(int));
     l0_.sync();
     imm_dirty_ = false;
-    if (out_next_token) *out_next_token = h_out_tok_[0];
+    if (lm_head_i8_w_ != nullptr && k_lm_head_i8_vnni_ != nullptr) {
+        mtp_full_logits_ready_ = true;
+        if (out_next_token) *out_next_token = h_out_tok_[0];
+    } else if (!peers_.empty()) {
+        sync_mtp_sharded_head(out_next_token);
+    } else if (out_next_token) {
+        *out_next_token = h_out_tok_[0];
+    }
 }
 
 void Qwen3HybridEngine::enable_aux_taps(const std::vector<int>& layer_ids) {
@@ -2790,6 +2830,13 @@ void Qwen3HybridEngine::read_logits_rows(float* dst, int start, int rows) {
 
 void Qwen3HybridEngine::read_all_logits(float* dst, int rows) {
     if (rows < 1 || rows > max_decode_batch_) throw std::runtime_error("Qwen3: invalid logits row count");
+    if (mtp_full_logits_ready_) {
+        if (rows != 1) throw std::runtime_error("Qwen3: MTP full-vocab logits buffer holds 1 row");
+        l0_.d2h(dst, d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
+        l0_.sync();
+        imm_dirty_ = false;
+        return;
+    }
     if (peers_.empty()) {
         l0_.d2h(dst, d_logits_, (size_t)rows * vocab_.count * sizeof(float));
         l0_.sync();
@@ -2850,12 +2897,15 @@ void Qwen3HybridEngine::read_topk_logits(int rows, int K, float* out_val, int* o
     if (rows < 1 || rows > max_decode_batch_ || K < 1 || K > 64) {
         throw std::runtime_error("read_topk_logits invalid rows/K");
     }
-    if (!peers_.empty()) {
+    if (!peers_.empty() && !mtp_full_logits_ready_) {
         for (int m = 0; m < rows; ++m) {
             std::copy_n(merged_val_ + m * 64, K, out_val + m * K);
             std::copy_n(merged_idx_ + m * 64, K, out_idx + m * K);
         }
         return;
+    }
+    if (mtp_full_logits_ready_ && rows != 1) {
+        throw std::runtime_error("Qwen3: MTP full-vocab top-K holds 1 row");
     }
     if (cfg_.vocab_size > 128 * 256 * 12) {
         throw std::runtime_error("GPU top-K supports vocab_size <= 393216 (got " + std::to_string(cfg_.vocab_size) + ")");
@@ -2870,6 +2920,7 @@ void Qwen3HybridEngine::read_topk_logits(int rows, int K, float* out_val, int* o
     l0_.d2h(out_val, d_topk_val_, (size_t)rows * K * sizeof(float));
     l0_.d2h(out_idx, d_topk_idx_, (size_t)rows * K * sizeof(int));
     l0_.sync();
+    imm_dirty_ = false;
 }
 
 Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, bool force_spirv,

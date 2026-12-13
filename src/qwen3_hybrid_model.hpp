@@ -408,12 +408,15 @@ public:
 
 private:
     int eval_prefill_rows_ = 0; // rows in d_hidden_ from the latest successful non-verify forward
+    bool mtp_full_logits_ready_ = false; // true when d_logits_ on rank 0 holds 1 full-vocab row from mtp_forward
     friend class Qwen3HybridTPGroup;
     friend class Qwen3DFlash2Drafter;
     uint16_t* h_draft_input_ = nullptr;
     float* h_logits_stage_ = nullptr;
     void* d_draft_input_ = nullptr;
     void* d_draft_logits_ = nullptr;
+
+    void sync_mtp_sharded_head(int* out_next_token);
 
     void load_kernels(const std::string& kernel_dir);
     void load_config_and_weights(const std::string& model_dir, const std::string& kernel_dir);
