@@ -132,6 +132,7 @@ SUITES = [
     cpp("test_agentic_turbo_loop_cpu", srcs=TOK + STRUCT),
     cpp("test_gemma4_dense_cpu", srcs=TOK),
     cpp("test_reasoning_splitter_cpu", srcs=TOK),
+    cpp("test_unicode_number_cpu"),
     cpp("test_structured_output", srcs=TOK + STRUCT),
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
     # Include src/http_server.cpp or link the HTTP stack.

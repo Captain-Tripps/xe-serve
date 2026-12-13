@@ -32,6 +32,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `tools/xe_release_bench.py` now counts streamed tokens from server usage, validates text and finish reasons and checks for prefill overlap and actual prefix hits. Missing server decode rates and unobserved SSE gaps stay unavailable. Public reports retain the measured machine's metadata, label VRAM-cap simulations, omit throughput for greedy sampling, `top_k=1` or `top_p=0`, and exclude raw errors.
 - Release comparisons now match concurrent prefill gaps by layer slice. Builds before v0.14 contribute the default measurement only. The hardware report shows the effect of enabling two-layer slices within one build.
 - `tools/xe_census.py` no longer applies main-decoder `dense_bits` to packed MTP sidecar modules, so official mixed-precision Qwen4 tiers census cleanly while strict main-decoder validation remains fail-closed.
+- Qwen/LLaMA regex pretokenizers now recognize the full Unicode `General_Category=Number` range table (`Nd|Nl|No`), splitting leading spaces before Roman numerals, fractions, superscripts, and circled numbers instead of merging them into punctuation tokens.
 
 ---
 
