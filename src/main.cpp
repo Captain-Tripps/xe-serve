@@ -3190,7 +3190,18 @@ private:
                                     j.req.max_tokens - j.completion_tokens - 1, engine_.max_seq_ - j.cur_pos - 2});
             k_want[i] = (int8_t)std::max(0, k);
         }
-        const auto plan = xe2::plan_swarm_round(xe2::SwarmCaps{}, engine_.max_decode_batch_,
+        xe2::SwarmCaps swarm_caps{};
+        static const bool force_swarm_m32 = [] {
+            const char* e = std::getenv("XE_DFLASH_SWARM_M32");
+            return e != nullptr && std::string(e) == "1";
+        }();
+        if (engine_.is_exl3_ && slots >= 2 && !force_swarm_m32) {
+            // Keep EXL3 multi-slot speculative verify within one exact grouped M <= 16 pass (avoids 2x slice reads);
+            // at C > 8 (budget 16 leaves < 1 draft/slot), fall back cleanly to pointer-table plain multi-slot.
+            if (slots > 8) return false;
+            swarm_caps.max_verify_rows = 16;
+        }
+        const auto plan = xe2::plan_swarm_round(swarm_caps, engine_.max_decode_batch_,
                                                 (uint16_t)((1u << slots) - 1u), k_want, swarm_state_);
         if (plan.rows == 0) return false;
         int rows = 0;
@@ -3294,6 +3305,9 @@ private:
         const bool shared_verify = (slots >= 2 && active_drafting >= 2);
         std::array<bool, max_lanes> finished{};
         std::array<std::exception_ptr, max_lanes> errors{};
+        std::array<xe2::Q4DFlash2IngestSlot, max_lanes> pending_ingests{};
+        int n_pending_ingests = 0;
+        bool ingest_defer = true;
         for (int i = 0; i < slots; ++i) {
             auto& j = *active[indices[i]];
             const auto& draft = drafts[i];
@@ -3368,7 +3382,9 @@ private:
             const bool defer = j.dflash && j.dflash->async_commit();
             engine_.commit_verify(tokens.data() + draft.row, j.cur_pos, n_commit, defer, draft.row);
             if (j.dflash) {
-                j.dflash->ingest_context(j.cur_pos, n_commit, draft.row, defer);
+                pending_ingests[(size_t)n_pending_ingests++] = xe2::Q4DFlash2IngestSlot{
+                    j.dflash, j.cur_pos, n_commit, draft.row, j.slot_id};
+                ingest_defer = ingest_defer && defer;
                 j.dflash_policy.observe(draft.k, accepted);
             }
             if (live.valid) live.tokens.insert(live.tokens.end(), tokens.data() + draft.row,
@@ -3397,7 +3413,34 @@ private:
                 }
             }
         }
+        if (n_pending_ingests > 0) {
+            if (n_pending_ingests >= 2 && batch_leader != nullptr &&
+                batch_leader->can_batch_ingest(pending_ingests.data(), n_pending_ingests)) {
+                batch_leader->ingest_context_batch(pending_ingests.data(), n_pending_ingests, ingest_defer);
+            } else {
+                for (int k = 0; k < n_pending_ingests; ++k) {
+                    const auto& ig = pending_ingests[(size_t)k];
+                    engine_.select_slot(ig.target_slot);
+                    ig.drafter->ingest_context(ig.pos0, ig.n, ig.r0, ingest_defer);
+                }
+            }
+        }
         const auto t_round1 = std::chrono::steady_clock::now();
+        static const bool dflash_prof = [] {
+            const char* e = std::getenv("XE_DFLASH_PROF");
+            return e != nullptr && std::string(e) == "1";
+        }();
+        if (dflash_prof) {
+            const double pre_ms = std::chrono::duration<double, std::milli>(t_ver0 - t_round0).count();
+            const double ver_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
+            const double post_ms = std::chrono::duration<double, std::milli>(t_round1 - t_ver1).count();
+            int tok_emitted = 0;
+            for (int i = 0; i < slots; ++i) tok_emitted += (int)(active[indices[i]]->spec_accepted);
+            std::fprintf(stderr,
+                         "[dflash-prof] C=%d M=%d rec=%llu pre_ms=%.2f ver_ms=%.2f post_ms=%.2f tot_ms=%.2f\n",
+                         slots, rows, (unsigned long long)(engine_.graph_records() - rec0),
+                         pre_ms, ver_ms, post_ms, pre_ms + ver_ms + post_ms);
+        }
         if (slots == 1 && drafts[0].k > 0 && active[indices[0]]->dflash && !finished[0]) {
             const double verify_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
             const double fixed_ms = std::chrono::duration<double, std::milli>((t_ver0 - t_round0) + (t_round1 - t_ver1)).count();
@@ -4588,11 +4631,15 @@ private:
 
             if (!drafters_[0] && mtp_k_ > 0 && run_mtp_round(active, dec_indices, free_slots)) continue;
 
-            // Non-MTP batched decode fallback (e.g. C=5..8): mark slots' MTP KV stale so we never read out-of-sync MTP state.
+            // Non-MTP/DFlash batched decode fallback (e.g. C > 8 EXL3): mark slots' MTP/DFlash state stale so we never read out-of-sync KV.
             for (size_t idx : dec_indices) {
                 if (active[idx]->mtp_ready) {
                     active[idx]->mtp_ready = false;
                     slot_live_[(size_t)active[idx]->slot_id].has_mtp = false;
+                }
+                if (active[idx]->dflash) {
+                    active[idx]->dflash = nullptr;
+                    slot_live_[(size_t)active[idx]->slot_id].has_dflash = false;
                 }
             }
 

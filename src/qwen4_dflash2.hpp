@@ -377,6 +377,14 @@ struct Q4DFlash2BatchSlot {
     const int* row_tokens = nullptr;
 };
 
+struct Q4DFlash2IngestSlot {
+    Qwen4DFlash2Drafter* drafter = nullptr;
+    int pos0 = 0;
+    int n = 0;
+    int r0 = 0;
+    int target_slot = 0;
+};
+
 class Qwen4DFlash2Drafter {
 public:
     // target_dir: the target checkpoint (BF16 lm_head.weight rows for compact-head ids beyond this rank's shard).
@@ -433,6 +441,10 @@ public:
     // defer (honoured with XE_ASYNC_COMMIT=1 on the recorded n <= 8 path): submit without the host wait; the
     // next propose() syncs the replay queue. Every other path runs synchronously.
     void ingest_context(int pos0, int n, int r0, bool defer = false);
+    // Batched multi-slot context ingest: packs all active slots' committed target taps into ONE shared
+    // fc_proj + 5x kv_proj pass (1x weight read instead of Cx), then stores each slot into its own KV ring.
+    bool can_batch_ingest(const Q4DFlash2IngestSlot* slots, int n_slots) const;
+    void ingest_context_batch(const Q4DFlash2IngestSlot* slots, int n_slots, bool defer = false);
     // Draft K tokens after anchor_tok (sitting at anchor_pos, no target features yet).
     // q_ids_out / q_probs_out: [K, selector_top_k] draft distribution (for sampled verification).
     // conf_out (optional): [K] top_prob_t1 of the selector row each draft is drawn from, taken before the draw.
