@@ -14,7 +14,7 @@
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <b>日本語</b></p>
 
-**`xe-serve`** は、Intel の **Level-Zero** に直接実装したスタンドアロン C++20 LLM 推論エンジンです。0-spill の **Xe2** カーネルを事前ビルドで同梱し、**Linux 上の Intel Arc Battlemage 単体 GPU（`B570` / `B580` / `Pro B50` / `Pro B60` / `Pro B65` / `Pro B70`）** に絞り込んでいます。Intel oneAPI、SYCL コンパイラ、Python、PyTorch はいずれも不要です。
+**`xe-serve`** は、Intel の **Level-Zero** に直接実装したスタンドアロン C++20 LLM 推論エンジンです。0-spill の **Xe2** カーネルを事前ビルドで同梱し、**Linux 上の Intel Arc Battlemage 単体 GPU（`B570` / `B580` / `Pro B50` / `Pro B60` / `Pro B65` / `Pro B65 Super` / `Pro B70`）** に絞り込んでいます。Intel oneAPI、SYCL コンパイラ、Python、PyTorch はいずれも不要です。
 
 > **Linux + Arc Battlemage 単体 GPU 以外の構成ですか？**
 > - **複数 PC の LAN 分散クラスタ、Windows、Intel AI PC（Panther Lake / Lunar Lake / Arrow Lake の iGPU・NPU）：** **[Cascadia](https://github.com/labscommunity/cascadia)**（Apache-2.0）または **[Cascadia Enterprise](https://cascadia.to)** を使ってください。Intel 分散フリート向けの定番ランタイムで、64 GB の Panther Lake AI PC 2 台による `Qwen4-35B-A3B` プレビューでは合計 **`310.1 tok/s`** を実測しています。詳細は **[`docs/CASCADIA.md`](docs/CASCADIA.md)**。
@@ -75,7 +75,7 @@ xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram
 xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --max-concurrent 4 --mtp-weights $MTP --mtp-k 3 --prefill-layer-slice 2 --kv-quant int8 --max-seq 131072 --port 8000
 
-# 1x Arc Pro B65 / B70（32 GB VRAM）— 低レイテンシ（1 枚で 1M は --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1）
+# 1x Arc Pro B65 / B65 Super / B70（32 GB VRAM）— 低レイテンシ（1 枚で 1M は --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1）
 xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
 
@@ -137,7 +137,7 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 
 ## 個人開発者のカード検証にひと手間お借りできますか（任意・約 3 分）
 
-`xe-serve` は、手元の検証機材が限られた個人開発で作っています。**B570 / B580 / Pro B50 / Pro B60 / Pro B65 / マルチ GPU / 16 GB RAM の PC** に `xe-serve` を入れた、あるいは更新したばかりであれば、以下の匿名化レポートを実行していただけると、リリースごとにカード間の実サンプリング速度を比較し続けられます：
+`xe-serve` は、手元の検証機材が限られた個人開発で作っています。**B570 / B580 / Pro B50 / Pro B60 / Pro B65 / Pro B65 Super / マルチ GPU / 16 GB RAM の PC** に `xe-serve` を入れた、あるいは更新したばかりであれば、以下の匿名化レポートを実行していただけると、リリースごとにカード間の実サンプリング速度を比較し続けられます：
 
 ```bash
 # プライバシーを匿名化した Markdown + JSON レポートを生成（ホスト名・IP・ローカルパスは含まず、自動送信もしません）
