@@ -35,6 +35,8 @@ HAD_SEED = 101
 SHARD_LIMIT_BYTES = 4_400_000_000
 
 TIER_ALIASES = {
+    "4.2": "fast",
+    "fast": "fast",
     "4.3": "compact",
     "compact": "compact",
     "4.9": "standard",
@@ -46,6 +48,7 @@ TIER_ALIASES = {
 }
 
 TIER_TAG_MAP = {
+    "fast": "XeBit4.2",
     "compact": "XeBit4.3",
     "standard": "XeBit4.9",
     "ultra": "XeBit6.1",
@@ -204,7 +207,7 @@ def main() -> None:
         "--tier",
         required=True,
         choices=sorted(TIER_ALIASES.keys()),
-        help="Target XeBit tier: 4.3|compact, 4.9|standard, 6.1|ultra, or 8.6|max.",
+        help="Target XeBit tier: 4.2|fast, 4.3|compact, 4.9|standard, 6.1|ultra, or 8.6|max.",
     )
     ap.add_argument(
         "--bf16-dir",
@@ -360,9 +363,10 @@ def main() -> None:
         "model.language_model.hyper_connection_mixer.input_mix_weight_down",
         "model.language_model.hyper_connection_mixer.input_mix_weight_up",
     }
+    dense_i8_suffixes = ("mlp.shared_expert.down_proj",) if tier_key == "fast" else DENSE_SUFFIXES
     for li in range(40):
         lp = f"model.language_model.layers.{li}"
-        for suf in DENSE_SUFFIXES:
+        for suf in dense_i8_suffixes:
             replaced_prefixes.add(f"{lp}.{suf}")
         for suf in HC_SUFFIXES:
             replaced_prefixes.add(f"{lp}.{suf}")
@@ -413,7 +417,7 @@ def main() -> None:
         for suf in HC_SUFFIXES:
             k = f"{lp}.{suf}.weight"
             emit(k, get_bf(k))
-        for suf in DENSE_SUFFIXES:
+        for suf in dense_i8_suffixes:
             bk = f"{lp}.{suf}.weight"
             if bk not in bf_idx:
                 continue

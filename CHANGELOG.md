@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+- **`XeBit4.2` (`--tier 4.2|fast`) quantization tier in `tools/cut_xebit_tiers.py`:** keeps `mlp.shared_expert.down_proj` and `lm_head` in INT8 while quantizing the other dense projections to 4-bit, trimming ~3.8 GiB of VRAM relative to `XeBit4.9` while anchoring residual and logit accuracy.
+
+---
+
 ## [0.14.1] - 2026-12-11
 
 > **Binary-only stability & bugfix release — zero kernel pack rebuild required:** reuses the verified `v0.14.0` 78-file AOT kernel pack (`xe-serve-kernels-v0.14.0.tar.gz`, SHA-256 `bf2708b37bb85fe5dec639e72528fc4a7d181d0c701989f335736b4847f13133`). Existing `v0.14.0` users only need to rebuild or update the `xe-serve` binary (`./install.sh --install-bin`).
