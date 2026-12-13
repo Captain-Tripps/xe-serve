@@ -6,14 +6,14 @@ Plain-English upgrade guide for humans and coding agents.
 
 ## 1. How to Upgrade (Native or Docker)
 
-**Pre-release soak (`v0.15.0-rc.1` — leaves `main` and `:latest` untouched):**
+**Pre-release soak (`v0.15.0-rc.2` — leaves `main` and `:latest` untouched):**
 ```bash
-# Native Linux (downloads & SHA-256-verifies the 87-file pack, compiles binary)
-git fetch --tags && git checkout v0.15.0-rc.1 && ./install.sh --install-bin
-xe-serve --version   # xe-serve 0.15.0-rc.1
+# Native Linux (reuses the verified 87-file v0.15.0-rc.1 kernel pack, compiles binary)
+git fetch --tags && git checkout v0.15.0-rc.2 && ./install.sh --install-bin
+xe-serve --version   # xe-serve 0.15.0-rc.2
 
 # Docker (GHCR — does not move :latest or :0.14)
-docker pull ghcr.io/sergiiob/xe-serve:v0.15.0-rc.1
+docker pull ghcr.io/sergiiob/xe-serve:v0.15.0-rc.2
 ```
 
 **Stable (`v0.15.0` once promoted to `main`):**
@@ -49,13 +49,24 @@ Previously, `xe-serve` relied on our own `XeBit` format. Before `v0.15.0`, we te
 
 ### How to Switch Qwen4 from XeBit to EXL3 (3 Steps)
 
-1. **Download the EXL3 checkpoint** (e.g. `turboderp/Qwen4-35B-A3B-exl3`, revision `4.17bpw_h5_ng8`).
-2. **Reuse your existing PLE table and drafter** — no need to re-download `ngram_int8_row128.bin`, `ngram_lm4_row128.bin`, `1207` MTP, or `DFlash-2`.
+1. **Download ONE EXL3 revision** (pass `--exclude ngram_embedding.safetensors` to skip the duplicate `19.37 GiB` shard and reuse your PLE table):
+   - `24–32 GB` / `2×` / `Pro B50`: `hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17`
+   - `10–16 GB` quality (`-40%` coding error vs XeBit4.3): `--revision 3.65bpw_h5_ng8`
+   - `10–12 GB` max speed (beats XeBit4.3 on B580): `--revision 3.17bpw_h4_ng8`
+2. **Reuse your existing PLE table and drafter** (`ngram_int8_row128.bin`, `ngram_lm4_row128.bin`, `qwen4_mtp_1207_xebit4.safetensors`, or `DFlash-2`).
    - *Optional lossless PLE (`0` extra VRAM):* `ngram_bf16.bin` (`38.15 GiB`, 64+ GB RAM or `--ngram-residency nvme`), exported via `python3 tools/export_qwen4_ngrams.py --bf16-dir <BF16 dir> --out-dir <dir> --formats bf16`.
-3. **Point `--model` at the EXL3 folder** (text startup auto-disables incompatible embedded non-BF16 vision weights cleanly; pass `--vision <bf16-sidecar>` if you need images):
+3. **Launch with the right flags for your card** (incompatible embedded vision & EXL3 `mtp3.safetensors` auto-disable cleanly; pass `--mtp-weights` for `1207` MTP or `--vision` for BF16 images):
 ```bash
-xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
-  --ngram-table ~/models/ngram_int8_row128.bin \
+# 10-12 GB (B570 / B580, 32 GB RAM; use --moe-host-gb 4 on 16 GB RAM)
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.65 --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 14 --mtp-weights ~/models/Qwen4-35B-A3B-PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision
+
+# 16 GB (Pro B50, 32+ GB RAM — use --moe-host-gb 16 for 4.17, or 14 for 3.65/3.17)
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 16 --mtp-weights ~/models/Qwen4-35B-A3B-PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision
+
+# 24-32 GB (Pro B60 / B65 / B70, 100% resident; add --tp 2 --tp-collective-dtype int8 on 2 GPUs)
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
   --kv-quant int8 --max-seq 262144 --dflash --dflash-k 7 --max-concurrent 4 --prefill-layer-slice 2
 ```
 

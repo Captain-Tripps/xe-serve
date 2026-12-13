@@ -51,7 +51,7 @@ Use this table whenever recommending a model, context length, or launch command 
 One unified metric computed by `python3 tools/xe_census.py <dir|gguf> --int8-runtime-head`:
 `effective_bpw = 8 * decoder_weight_bytes / decoder_params` (host/NVMe PLE engram and MTP/shadow heads reported separately).
 
-**From `v0.15.0` the default Qwen4-35B-A3B format on 24–32 GB cards is EXL3 `4.17` (`mul1`, `17.19 GiB`, no conversion; `docs/EXL3-CONVERSION-GUIDE.md`).** XeBit stays the pick on 10–12 GB cards. 4 shipped `Qwen4-35B-A3B` XeBit tiers (`docs/QUANTIZATION-TIERS.md`), zero overlap:
+**From `v0.15.0` the default Qwen4-35B-A3B format across Intel Arc cards is EXL3 (`mul1`, no conversion; `docs/EXL3-CONVERSION-GUIDE.md`): `4.17` (`17.19 GiB`) on 24–32 GB / `2×` GPUs, `3.65` (`15.33 GiB`, `-40%` coding KL vs XeBit4.3) or `3.17` (`13.40 GiB`, beats XeBit4.3 on B580 speed) on 10–16 GB cards.** All 4 shipped `Qwen4-35B-A3B` XeBit tiers (`docs/QUANTIZATION-TIERS.md`) stay supported with zero regressions:
 - **Compact (`XeBit4.3`, `4.29 bpw`, `16.24 GiB` VRAM)** — `1× B570/B580/B50` (`--moe-cache-slots auto`) or `1× B60` (`224K` resident).
 - **Standard (`XeBit4.9`, `4.91 bpw`, `18.74 GiB` VRAM)** — daily driver for `1× B65/B70` (`384K`) / `1× B60` (`112–128K`) / `2× B50` (`256K`).
 - **Ultra (`XeBit6.1`, `6.11 bpw`, `23.66 GiB` VRAM)** — max `1× B70` quality (`192–224K`) / `2× B60` (`768K`) / `2× B70` (`1M + Vision`).

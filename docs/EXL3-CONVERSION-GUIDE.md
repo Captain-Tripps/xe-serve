@@ -72,19 +72,27 @@ xe-serve serve --model "$OUT" --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int
 
 `dense=…(i8_had128)` = INT8 fast spine; `(exl3)` = slower native path. The census counts the host embedding, so its bpw is higher than the repo name. Contributors: `python3 tests/release_smoke_matrix.py --model "$OUT"` (`ndiff = 0` parity) and `docs/QUANTIZING-MODELS.md` for KL.
 
-**Qwen4 vision.** Upstream EXL3 Qwen4 checkpoints embed `F16` `model.visual.*` tensors. `xe-serve` auto-disables vision with a `[Vision] Auto-disabled embedded vision weights ...` notice. For images, pass `--vision <bf16-vision-sidecar>`; `--no-vision` silences the notice.
+**Qwen4 vision & embedded MTP.** Upstream EXL3 Qwen4 checkpoints embed `F16` `model.visual.*` tensors and an EXL3-quantized `mtp3.safetensors`. `xe-serve` auto-disables both on startup with clear notices; pass `--vision <bf16-vision-sidecar>` for images, `--mtp-weights <qwen4_mtp_1207_xebit4.safetensors> --mtp-k 2` for MTP, or `--no-vision --no-mtp` to silence.
 
-## 5. Run it
+## 5. Run it (all cards & 6 families)
 
 ```bash
-hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE
+# Download Qwen4 EXL3 without the duplicate 19.37 GiB ngram_embedding.safetensors (pick ONE revision):
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.65bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-3.65
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.17bpw_h4_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-3.17
+hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin ngram_lm4_row128.bin qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE
+PLE=~/models/Qwen4-35B-A3B-PLE
 
-# Qwen4, 24-32 GB card (B60 / B65 / B70), whole model in VRAM (1M: --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1)
-xe-serve serve --model "$OUT" --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
-  --mtp-weights ~/models/Qwen4-35B-A3B-PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2 --kv-quant int8 --max-seq 262144 --port 8000
-# Qwen4, 2 GPUs (adds --tp 2 --tp-collective-dtype int8; no --moe-cache-slots with --tp 2)
-# Qwen4, 12-16 GB card: add --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 --no-vision
-#   Pro B50 + 32 GB RAM: EXL3 4.17 routed experts are 15.15 GiB, so use --moe-host-gb 16 (14 spills to NVMe: 2.14x slower serial)
+# Qwen4, B570 / B580 (10-12 GB, 32 GB RAM): EXL3 3.65 (quality) or 3.17 (speed) — use --moe-host-gb 4 + ngram_lm4_row128.bin on 16 GB RAM
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.65 --ngram-table $PLE/ngram_lm4_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 \
+  --mtp-weights $PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+# Qwen4, Pro B50 (16 GB, 32+ GB RAM): EXL3 4.17 needs --moe-host-gb 16 (15.15 GiB experts); 3.65 / 3.17 fit --moe-host-gb 14
+# Qwen4, Pro B60 / B65 / B70 (24-32 GB), 100% resident (1M on 32 GB: --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1)
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
+  --mtp-weights $PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
+# Qwen4, 2 GPUs: add --tp 2 --tp-collective-dtype int8 (no --moe-cache-slots with --tp 2)
 # Gemma-4 12B (DFlash: add --dflash ~/models/gemma4-12B-it-DFlash --dflash-k 4)
 xe-serve serve --model ~/models/gemma-4-12B-it-exl3 --kv-dtype bf16 --max-seq 32768 --port 8000
 # Qwen3.8-27B
@@ -109,13 +117,14 @@ xe-serve --model ~/models/Nemotron-3.5-Lightning-30B-A3B-exl3 --max-seq 8192 --c
 
 ## 7. Which EXL3 size, which card (Qwen4-35B-A3B)
 
-| Card | Pick | GPU weights | Evidence |
+| Card | Pick | GPU weights | Evidence (`VRAM-cap sim on B70` unless noted Native) |
 |---|---|---:|---|
-| B570 / B580 (10–12 GB) | `XeBit4.3` for speed; EXL3 4.17 for quality | `16.24` / `17.19 GiB` + expert cache | `VRAM-cap sim on B70`: EXL3 `80.50` vs XeBit4.3 `91.92 tok/s` plain (`11.2 GiB` cap). EXL3 experts are `1.52 MiB` vs `1.38 MiB`, so fewer fit |
-| Pro B50 (16 GB) | `XeBit4.3 --moe-host-gb 14` or EXL3 4.17 `--moe-host-gb 16` | `17.19 GiB` | `VRAM-cap sim on B70`: EXL3 `92.97` serial / `123.49` MTP-K2 at `16` |
-| Pro B60 (24 GB) | **EXL3 4.17**, 100% resident | `17.21 GiB` (`-1.08 GiB` vs XeBit4.9) | `VRAM-cap sim on B70`: `124.53 tok/s`, `+0.51 GiB` KV |
-| B65 / B70 (32 GB) | **EXL3 4.17** | `17.19 GiB` | Native B70: `11,570` → `8,873 tok/s` prefill (`4K` → `256K`), `125.1` → `115.5` decode |
-| 2× B60 / B65 / B70 | EXL3 4.17 `--tp 2` | `8.89 GiB` per GPU | Native `2× B70`: `13,909` P2P prefill at `4K`, `148.97` decode |
+| B570 (10 GB) | **EXL3 3.65** (quality) or **EXL3 3.17** (speed) | `15.33` / `13.40 GiB` + cache | `9.2 GiB` cap (`host 14`, `ndiff=0`): `3.17` **`94.18` / `123.66`** MTP-K2 · `3.65` **`88.12` / `101.89`** |
+| B580 (12 GB) | **EXL3 3.65** (`-40%` coding KL vs XeBit4.3) or **EXL3 3.17** | `15.33` / `13.40 GiB` + cache | `11.2 GiB` cap (`host 14`, `ndiff=0`): `3.17` **`94.32` / `122.13`** (beats XeBit4.3 `91.92`/`119.66`) · `3.65` **`89.51` / `110.57`** (`4,861` slots) |
+| Pro B50 (16 GB) | **EXL3 4.17** (`--moe-host-gb 16`), **EXL3 3.65/3.17** (`14`), or `XeBit4.3` | `17.19` / `15.33` / `13.40 GiB` | `15.0 GiB` cap: `4.17` (`host 16`) **`92.97` / `123.49`** · `3.17` (`host 14`) **`95.03` / `125.24`** · `3.65` **`89.63` / `115.65`** |
+| Pro B60 (24 GB) | **EXL3 4.17** (default) or **EXL3 3.65** (max KV), 100% resident | `17.21` / `15.33 GiB` | `22.8 GiB` cap: `4.17` **`124.53` / `175.21`** (`+0.51 GiB` KV vs XeBit4.9) · `3.65` **`125.10` / `181.47`** (`5.35 GiB` KV) |
+| B65 / B70 (32 GB) | **EXL3 4.17** | `17.19 GiB` | Native B70: `11,570` → `8,873 tok/s` prefill (`4K` → `256K`), `125.1` → `115.5` decode, `298.2` DFlash-7 |
+| 2× B60 / B65 / B70 | **EXL3 4.17 `--tp 2`** | `8.89 GiB` per GPU | Native `2× B70`: `13,909–15,502` P2P prefill, `148.97` decode, `241.31` MTP-K2 |
 
 Net KL over the BF16 floor (5-domain suite, lower is better): EXL3 4.17 (`17.20 GiB`) prose `0.04778` / code `0.03764`; 3.17 (`13.22`) `0.10100` / `0.10792`; 2.65 (`11.18`) `0.16527` / `0.17519`.
 

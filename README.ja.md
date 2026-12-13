@@ -43,48 +43,44 @@ xe-serve quickstart
 # `hf` コマンド未導入なら先に入れておく（Ubuntu 24.04 以降は --break-system-packages を付与）：
 pip3 install --user huggingface_hub
 
-# モデルを 1 つ選ぶ：10–16 GB のカードは EXL3 3.65/3.17 または XeBit4.3、24–32 GB のカードは EXL3 4.17（変換不要）または XeBit4.9
-hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17   # 17.19 GiB
-hf download SergiioB/Qwen4-35B-A3B-XeBit4.3 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.3   # 16.24 GiB
-hf download SergiioB/Qwen4-35B-A3B-XeBit4.9 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.9   # 18.74 GiB
+# モデルを 1 つ選ぶ（EXL3 優先・変換不要。--exclude で重複する 19.37 GiB ngram を省略。XeBit4.3/4.9 も動作）：
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17   # 17.19 GiB（16–32 GB）
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.65bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-3.65   # 15.33 GiB（10–16 GB 品質重視、速度重視は 3.17bpw_h4_ng8）
 
-# PLE n-gram テーブルを 1 つ選ぶ（すべて SergiioB/Qwen4-35B-A3B-PLE に収録、追加 VRAM 0）：
-hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_lm4_row128.bin  --local-dir ~/models/Qwen4-35B-A3B-PLE  # 9.54 GiB（16 GB RAM の PC 向け）
-hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin --local-dir ~/models/Qwen4-35B-A3B-PLE  # 19.37 GiB（32 GB 以上の RAM 向け）
-# ngram_bf16.bin（38.15 GiB、ロスレス。64 GB 以上の RAM か --ngram-residency nvme）：docs/EXL3-CONVERSION-GUIDE.md を参照
+# PLE テーブルを 1 つ選ぶ + 任意 1207 MTP（SergiioB/Qwen4-35B-A3B-PLE、追加 VRAM 0）：
+hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_lm4_row128.bin qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE    # 9.54 GiB（16 GB RAM）
+hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE   # 19.37 GiB（32 GB 以上）
+# ロスレス BF16 PLE（38.15 GiB、64 GB 以上または --ngram-residency nvme）：docs/EXL3-CONVERSION-GUIDE.md を参照
 
 # 任意：Apache-2.0 の DFlash-2 ドラフター（24–32 GB のカードで最も効く）：
 xe-serve addon install dflash
 ```
 
 ### 3. 起動（カードと RAM 別のコピペ用レシピ）
-*（`10–16 GB` のカードでは、`--moe-host-gb` がコールドエキスパート用にピン留めするホスト RAM の上限を決め、`--moe-hot-profile` は初回起動時に自動生成されてホットなエキスパートを VRAM に常駐させます。`--no-vision` を付けると `10–12 GB` のカードで `~1 GiB` の VRAM が空きます。）*
+*（`10–16 GB` のカードでは `--moe-host-gb` でピン留めホスト RAM を指定し、`--moe-hot-profile` でホットエキスパートを VRAM に保持します。`--no-vision` で `10–12 GB` カードの VRAM が `~1 GiB` 空きます。）*
 ```bash
-# 1x Arc B570 / B580（10–12 GB VRAM）+ 16 GB RAM
-xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin \
-  --moe-cache-slots auto --moe-host-gb 4 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 \
-  --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+PLE=~/models/Qwen4-35B-A3B-PLE; MTP=$PLE/qwen4_mtp_1207_xebit4.safetensors
 
-# 1x Arc Pro B50（16 GB VRAM）+ 32 GB RAM（EXL3 の場合：exl3-4.17 ディレクトリに --moe-host-gb 16 --no-vision）
-xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
-  --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 \
-  --mtp-k 2 --kv-quant int8 --max-seq 131072 --port 8000
+# 1x Arc B570 / B580（10–12 GB VRAM）：16 GB RAM は --moe-host-gb 4、32 GB は 14；exl3-3.65（品質）または exl3-3.17（速度）
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.65 --ngram-table $PLE/ngram_lm4_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 \
+  --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
-# 1x Arc Pro B60（24 GB VRAM）+ 32 GB 以上の RAM — EXL3 4.17、全体が VRAM に常駐
-xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
-  --max-concurrent 4 --mtp-k 3 --prefill-layer-slice 2 --max-seq 131072 --port 8000
+# 1x Arc Pro B50（16 GB VRAM）+ 32 GB 以上 — EXL3 4.17 は --moe-host-gb 16（exl3-3.65 / XeBit4.3 は 14）
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 16 --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 \
+  --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
-# 1x Arc Pro B65 / B70（32 GB VRAM）— 低レイテンシのコーディング向け（1 枚で 1M を狙うなら --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1）
-xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
+# 1x Arc Pro B60（24 GB VRAM）+ 32 GB 以上 — EXL3 4.17 常駐（exl3-3.65 で KV +54%）
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
+  --max-concurrent 4 --mtp-weights $MTP --mtp-k 3 --prefill-layer-slice 2 --kv-quant int8 --max-seq 131072 --port 8000
+
+# 1x Arc Pro B65 / B70（32 GB VRAM）— 低レイテンシ（1 枚で 1M は --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1）
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
 
 # 2x Arc Pro B60 / B70（TP=2）
-xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --tp 2 --tp-collective-dtype int8 --dflash --dflash-k 7 --max-seq 1048576 --port 8000
 ```
 

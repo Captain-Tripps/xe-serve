@@ -121,6 +121,13 @@ When wiring an engine, document and test:
 
 Unsupported combinations must fail at CLI/config validation time where possible. “Silently ignored” is not acceptable.
 
+## 4b. Quantization format priority: EXL3-first (`v0.15.0+`)
+
+**Every new model family added to `xe-serve` should target native `EXL3 (mul1)` first** (not a bespoke scalar converter):
+- Reuse `qwen4_exl3` / `qwen4_exl3_decode128` (`0 B` spill) for decode and `src/exl3_dense_prefill.hpp` (`exl3_dense_prefill_l2`) for L2-Strip dense prefill (`auto` INT8 strips for `<= 5 bpw` when `3 × 2048` KL vs exact FP16 is `<= 2.0e-3`; keep exact FP16 on `auto` if deep BF16 residual + logit softcap amplifies INT8 noise, as on Gemma-4 12B).
+- Enforce fail-closed checks: `mul1` codebook only, supported bitrates (`2.0/2.5/3.0/3.5/4.0/5.0/6.0`), matched `q/k/v` storage, load-time `spillMemSize == 0`, and clean auto-disable of incompatible embedded vision/MTP sidecars when not explicitly requested.
+- See `skills/xe-serve-quantization-and-moe-offload/SKILL.md` for the full EXL3-first rationale (27-checkpoint Pareto across 6 formats) and measured dead ends to avoid.
+
 ## 5. Kernels and static gates
 
 If the model needs new OpenCL kernels:

@@ -39,37 +39,39 @@ On a 16 GB RAM PC, `--moe-host-gb 4` streams experts `VRAM → RAM → O_DIRECT 
 ## 3. Recipes (copy, set paths)
 
 ```bash
-# One-time downloads (pick ONE model; see QUANTIZATION-TIERS.md)
-hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17
-hf download SergiioB/Qwen4-35B-A3B-XeBit4.3 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.3
+# One-time downloads (pick ONE Qwen4 EXL3 revision; --exclude skips the duplicate 19.37 GiB ngram shard)
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17  # 16-32 GB cards
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.65bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-3.65  # 10-16 GB quality
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.17bpw_h4_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-3.17  # 10-12 GB speed
 hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin ngram_lm4_row128.bin qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE
-PLE=~/models/Qwen4-35B-A3B-PLE; EXL3=~/models/Qwen4-35B-A3B-exl3-4.17; XB=~/models/Qwen4-35B-A3B-XeBit4.3
+PLE=~/models/Qwen4-35B-A3B-PLE; MTP=$PLE/qwen4_mtp_1207_xebit4.safetensors
+E417=~/models/Qwen4-35B-A3B-exl3-4.17; E365=~/models/Qwen4-35B-A3B-exl3-3.65; E317=~/models/Qwen4-35B-A3B-exl3-3.17
 
-# B570 / B580, 16 GB RAM
-xe-serve serve --model $XB --ngram-table $PLE/ngram_lm4_row128.bin --moe-cache-slots auto --moe-host-gb 4 \
-  --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+# B570 / B580 (10-12 GB), 16 GB RAM (NVMe 3-tier spillover; swap $E365 for $E317 for max speed)
+xe-serve serve --model $E365 --ngram-table $PLE/ngram_lm4_row128.bin --moe-cache-slots auto --moe-host-gb 4 \
+  --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 32768 --no-vision --port 8000
 
-# B580, 32 GB RAM (full pinned mirror, zero NVMe expert reads)
-xe-serve serve --model $XB --ngram-table $PLE/ngram_lm4_row128.bin --moe-cache-slots auto --moe-host-gb 14 \
-  --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+# B580 (12 GB), 32 GB RAM (full pinned RAM mirror, 0 NVMe expert reads; use $E365 for quality or $E317 for speed)
+xe-serve serve --model $E365 --ngram-table $PLE/ngram_lm4_row128.bin --moe-cache-slots auto --moe-host-gb 14 \
+  --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
-# Pro B50, 32 GB RAM: EXL3 (--moe-host-gb 16)  |  XeBit4.3 (use $XB and --moe-host-gb 14)
-xe-serve serve --model $EXL3 --ngram-table $PLE/ngram_int8_row128.bin --moe-cache-slots auto --moe-host-gb 16 \
-  --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+# Pro B50 (16 GB), 32+ GB RAM: EXL3 4.17 (--moe-host-gb 16)  |  EXL3 3.65 / 3.17 (use $E365 / $E317 + --moe-host-gb 14)
+xe-serve serve --model $E417 --ngram-table $PLE/ngram_int8_row128.bin --moe-cache-slots auto --moe-host-gb 16 \
+  --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
-# Pro B60, 32+ GB RAM (100% resident)
-xe-serve serve --model $EXL3 --ngram-table $PLE/ngram_int8_row128.bin --max-concurrent 4 --mtp-k 3 \
+# Pro B60 (24 GB), 32+ GB RAM (100% resident; swap $E417 for $E365 for +54% KV headroom)
+xe-serve serve --model $E417 --ngram-table $PLE/ngram_int8_row128.bin --max-concurrent 4 --mtp-weights $MTP --mtp-k 3 \
   --prefill-layer-slice 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
-# B65 / B70 daily driver (add XE_GDN_SSTATE=bf16 and --max-concurrent 16..32 for many users)
-xe-serve serve --model $EXL3 --ngram-table $PLE/ngram_int8_row128.bin --dflash --dflash-k 7 \
+# B65 / B70 (32 GB) daily driver (add XE_GDN_SSTATE=bf16 and --max-concurrent 16..32 for many users)
+xe-serve serve --model $E417 --ngram-table $PLE/ngram_int8_row128.bin --dflash --dflash-k 7 \
   --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
 # B65 / B70, full 1M context on one card
-xe-serve serve --model $EXL3 --ngram-table $PLE/ngram_int8_row128.bin \
+xe-serve serve --model $E417 --ngram-table $PLE/ngram_int8_row128.bin \
   --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1 --port 8000
 # 2x B60 / B70
-xe-serve serve --model $EXL3 --ngram-table $PLE/ngram_int8_row128.bin --tp 2 --tp-collective-dtype int8 \
-  --mtp-weights $PLE/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2 --kv-quant int8 --max-seq 1048576 --no-vision --port 8000
+xe-serve serve --model $E417 --ngram-table $PLE/ngram_int8_row128.bin --tp 2 --tp-collective-dtype int8 \
+  --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 1048576 --no-vision --port 8000
 ```
 
 Notes: `--moe-hot-profile` is created on first run and keeps your hottest experts in VRAM. `--no-vision` frees `~1 GiB` on 10–12 GB cards. Add `--prefix-cache-nvme-dir <dir> --prefix-cache-nvme-gb 64` (Qwen4 only) to spill cold prefix snapshots to `O_DIRECT` NVMe (`3.11×` faster `61K` return at `0` extra RAM, `exact = True`). `--tp 2` does not combine with `--moe-cache-slots`.

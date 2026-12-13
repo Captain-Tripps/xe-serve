@@ -43,48 +43,44 @@ xe-serve quickstart
 # 还没装 Hugging Face CLI？先装上（Ubuntu 24.04+ 需加 --break-system-packages）：
 pip3 install --user huggingface_hub
 
-# 模型只选一个：10–16 GB 显卡选 EXL3 3.65/3.17 或 XeBit4.3；24–32 GB 显卡选 EXL3 4.17（无需转换）或 XeBit4.9
-hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17   # 17.19 GiB
-hf download SergiioB/Qwen4-35B-A3B-XeBit4.3 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.3   # 16.24 GiB
-hf download SergiioB/Qwen4-35B-A3B-XeBit4.9 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.9   # 18.74 GiB
+# 模型只选一个（优先 EXL3，无需转换；--exclude 跳过重复的 19.37 GiB ngram 分片；XeBit4.3/4.9 仍可用）：
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17   # 17.19 GiB（16–32 GB）
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.65bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-3.65   # 15.33 GiB（10–16 GB 质量档；或 3.17bpw_h4_ng8 速度档）
 
-# PLE n-gram 表同样只选一个（都在 SergiioB/Qwen4-35B-A3B-PLE 仓库里，额外显存 0）：
-hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_lm4_row128.bin  --local-dir ~/models/Qwen4-35B-A3B-PLE  # 9.54 GiB（16 GB 内存主机）
-hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin --local-dir ~/models/Qwen4-35B-A3B-PLE  # 19.37 GiB（32+ GB 内存主机）
-# ngram_bf16.bin（38.15 GiB，无损；64+ GB 内存或 --ngram-residency nvme）：见 docs/EXL3-CONVERSION-GUIDE.md
+# PLE 表只选一个 + 可选 1207 MTP 伴随文件（SergiioB/Qwen4-35B-A3B-PLE，额外显存 0）：
+hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_lm4_row128.bin qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE    # 9.54 GiB（16 GB 内存）
+hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE   # 19.37 GiB（32+ GB 内存）
+# 无损 BF16 PLE（38.15 GiB，64+ GB 内存或 --ngram-residency nvme）：见 docs/EXL3-CONVERSION-GUIDE.md
 
 # 可选：Apache-2.0 许可的 DFlash-2 草稿模型（24–32 GB 显卡上效果最好）：
 xe-serve addon install dflash
 ```
 
 ### 3. 启动（现成命令，按显卡和内存对号入座）
-*（在 `10–16 GB` 显卡上，`--moe-host-gb` 用于限制冷专家可占用的锁页主机内存；`--moe-hot-profile` 会在首次运行时自动生成，让最热的专家常驻显存；在 `10–12 GB` 显卡上，`--no-vision` 可释放 `~1 GiB` 显存。）*
+*（在 `10–16 GB` 显卡上，`--moe-host-gb` 限制冷专家锁页内存，`--moe-hot-profile` 让热专家常驻显存；`--no-vision` 在 `10–12 GB` 卡上释放 `~1 GiB` 显存。）*
 ```bash
-# 1x Arc B570 / B580（10–12 GB 显存）+ 16 GB 内存
-xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin \
-  --moe-cache-slots auto --moe-host-gb 4 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 \
-  --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+PLE=~/models/Qwen4-35B-A3B-PLE; MTP=$PLE/qwen4_mtp_1207_xebit4.safetensors
 
-# 1x Arc Pro B50（16 GB 显存）+ 32 GB 内存（改用 EXL3：用 exl3-4.17 目录，加 --moe-host-gb 16 --no-vision）
-xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
-  --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 \
-  --mtp-k 2 --kv-quant int8 --max-seq 131072 --port 8000
+# 1x Arc B570 / B580（10–12 GB 显存）：16 GB 内存用 --moe-host-gb 4，32 GB 用 14；exl3-3.65（质量）或 exl3-3.17（速度）
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.65 --ngram-table $PLE/ngram_lm4_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 \
+  --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
-# 1x Arc Pro B60（24 GB 显存）+ 32+ GB 内存 —— EXL3 4.17，全部常驻显存
-xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
-  --max-concurrent 4 --mtp-k 3 --prefill-layer-slice 2 --max-seq 131072 --port 8000
+# 1x Arc Pro B50（16 GB 显存）+ 32+ GB 内存 —— EXL3 4.17 需 --moe-host-gb 16（exl3-3.65 / XeBit4.3 用 14）
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 16 --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 \
+  --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
-# 1x Arc Pro B65 / B70（32 GB 显存）—— 主打低延迟编程（想跑单卡 1M 上下文，改用 --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1）
-xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
+# 1x Arc Pro B60（24 GB 显存）+ 32+ GB 内存 —— EXL3 4.17 全部常驻（或 exl3-3.65 获得 +54% KV）
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
+  --max-concurrent 4 --mtp-weights $MTP --mtp-k 3 --prefill-layer-slice 2 --kv-quant int8 --max-seq 131072 --port 8000
+
+# 1x Arc Pro B65 / B70（32 GB 显存）—— 低延迟编程（单卡 1M 上下文改用 --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1）
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
 
 # 2x Arc Pro B60 / B70（TP=2）
-xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --tp 2 --tp-collective-dtype int8 --dflash --dflash-k 7 --max-seq 1048576 --port 8000
 ```
 

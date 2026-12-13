@@ -43,48 +43,44 @@ Prefer zero-build Docker? Pull `ghcr.io/sergiiob/xe-serve:latest` (see [`docs/HA
 # Install the Hugging Face CLI if you don't have `hf` yet (add --break-system-packages on Ubuntu 24.04+):
 pip3 install --user huggingface_hub
 
-# Pick ONE model: EXL3 3.65/3.17 or XeBit4.3 for 10–16 GB cards; EXL3 4.17 (no conversion) or XeBit4.9 for 24–32 GB cards
-hf download SergiioB/Qwen4-35B-A3B-XeBit4.3 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.3   # 16.24 GiB
-hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17   # 17.19 GiB
-hf download SergiioB/Qwen4-35B-A3B-XeBit4.9 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.9   # 18.74 GiB
+# Pick ONE model (EXL3-first, no conversion; --exclude skips the duplicate 19.37 GiB ngram shard; XeBit4.3/4.9 still work):
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17   # 17.19 GiB (16–32 GB)
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.65bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-3.65   # 15.33 GiB (10–16 GB quality; or 3.17bpw_h4_ng8 for max speed)
 
-# Pick ONE PLE n-gram table (all live in SergiioB/Qwen4-35B-A3B-PLE; 0 extra VRAM):
-hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_lm4_row128.bin  --local-dir ~/models/Qwen4-35B-A3B-PLE  # 9.54 GiB (16 GB RAM PCs)
-hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin --local-dir ~/models/Qwen4-35B-A3B-PLE  # 19.37 GiB (32+ GB RAM PCs)
-# ngram_bf16.bin (38.15 GiB, lossless; 64+ GB RAM or --ngram-residency nvme): see docs/EXL3-CONVERSION-GUIDE.md
+# Pick ONE PLE table + optional 1207 MTP sidecar (SergiioB/Qwen4-35B-A3B-PLE; 0 extra VRAM):
+hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_lm4_row128.bin qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE    # 9.54 GiB (16 GB RAM)
+hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin qwen4_mtp_1207_xebit4.safetensors --local-dir ~/models/Qwen4-35B-A3B-PLE   # 19.37 GiB (32+ GB RAM)
+# Lossless BF16 PLE (38.15 GiB, 64+ GB RAM or --ngram-residency nvme): see docs/EXL3-CONVERSION-GUIDE.md
 
 # Optional Apache-2.0 DFlash-2 drafter (best on 24–32 GB cards):
 xe-serve addon install dflash
 ```
 
 ### 3. Launch (Exact Recipes — Pick Your Card & RAM)
-*(On `10–16 GB` cards, `--moe-host-gb` caps pinned host RAM for cold experts and `--moe-hot-profile` is auto-created on first run to keep your hottest experts warm in VRAM; `--no-vision` frees `~1 GiB` VRAM on `10–12 GB` cards.)*
+*(On `10–16 GB` cards, `--moe-host-gb` caps pinned host RAM for cold experts and `--moe-hot-profile` keeps hot experts warm in VRAM; `--no-vision` frees `~1 GiB` on `10–12 GB` cards.)*
 ```bash
-# 1x Arc B570 / B580 (10–12 GB VRAM) + 16 GB RAM
-xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin \
-  --moe-cache-slots auto --moe-host-gb 4 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 \
-  --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+PLE=~/models/Qwen4-35B-A3B-PLE; MTP=$PLE/qwen4_mtp_1207_xebit4.safetensors
 
-# 1x Arc Pro B50 (16 GB VRAM) + 32 GB RAM (EXL3 instead: use the exl3-4.17 dir, --moe-host-gb 16 --no-vision)
-xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
-  --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 \
-  --mtp-k 2 --kv-quant int8 --max-seq 131072 --port 8000
+# 1x Arc B570 / B580 (10–12 GB VRAM): --moe-host-gb 4 (16 GB RAM) or 14 (32 GB RAM); exl3-3.65 (quality) or exl3-3.17 (speed)
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.65 --ngram-table $PLE/ngram_lm4_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 \
+  --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
-# 1x Arc Pro B60 (24 GB VRAM) + 32+ GB RAM — EXL3 4.17, 100% resident
-xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
-  --max-concurrent 4 --mtp-k 3 --prefill-layer-slice 2 --max-seq 131072 --port 8000
+# 1x Arc Pro B50 (16 GB VRAM) + 32+ GB RAM — EXL3 4.17 needs --moe-host-gb 16 (or exl3-3.65 / XeBit4.3 with 14)
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 16 --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 \
+  --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+
+# 1x Arc Pro B60 (24 GB VRAM) + 32+ GB RAM — EXL3 4.17, 100% resident (or exl3-3.65 for +54% KV)
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
+  --max-concurrent 4 --mtp-weights $MTP --mtp-k 3 --prefill-layer-slice 2 --kv-quant int8 --max-seq 131072 --port 8000
 
 # 1x Arc Pro B65 / B70 (32 GB VRAM) — low-latency coding (or --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1 for 1M)
-xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
 
 # 2x Arc Pro B60 / B70 (TP=2)
-xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
-  --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --tp 2 --tp-collective-dtype int8 --dflash --dflash-k 7 --max-seq 1048576 --port 8000
 ```
 

@@ -129,39 +129,49 @@ CLI validation lives in `src/main.cpp`: Qwen4 global/rrip accepts 5..512 slots a
 - **`L2 Design F` Direct Host-USM GPU reads — CLOSED dead end:** letting Xe2 GPU warps read uncached cold MoE experts directly over PCIe Host-USM regressed **`-31%`** vs BCS copy + VRAM because PCIe read latency stalls Xe2 warps. Do not re-attempt direct PCIe expert reads on Battlemage.
 - **`L1 / L1-v2` Hybrid CPU-GPU cold MoE (`XE_MOE_CPU_COLD`, opt-in approximate research arm, not shipped in `v0.14.0` serving):** evaluates uncached cold experts on write-back pinned host RAM via AVX2/VNNI K-split instead of evicting warm VRAM experts. Cuts PCIe H2D traffic `46–57%` and wins `-4%` to `-10%` true `ms/step` under tight `10–12 GB` VRAM (`B570`/`B580`) + MTP (`>= 15–20` misses/step), while staying explicitly approximate (outside `ndiff = 0`) and irrelevant on VRAM-resident `24–32 GB` cards.
 
-## Native EXL3 (`mul1`) contract (`v0.15.0`)
+## Native EXL3 (`mul1`) EXL3-first strategy & contract (`v0.15.0`)
 
-`v0.15.0` runs open EXL3 checkpoints with zero conversion on all 6 engines (Qwen4-35B-A3B, Gemma-4 12B, Qwen3.8-27B hybrid, NemotronH 30B-A3B, Llama-3.1 8B, Inkling-2). Loaders and kernels: `src/*_exl3.hpp`, `src/exl3_dense_prefill*.hpp`; user guide: `docs/EXL3-CONVERSION-GUIDE.md`. Upstream `exllamav3` (v1.7.4) is MIT; `QTIP` and `QuIP#` reference repos are GPL-3.0, so never copy code from them.
+### Why `xe-serve` is EXL3-first across all Intel Arc cards (10 GB to 2× 32 GB)
 
-Four rules a PR must keep:
+Before `v0.15.0`, we evaluated **27 quantized `Qwen4-35B-A3B` checkpoints across 6 formats** (`EXL3`, `EXLR8`, `Unsloth GGUF`, `XeBit`, `FITQ`, `ISTA`) on the exact same `B=1` FP32 KL harness (`4,096` prose + code tokens, exact BF16 PLE):
 
-1. **`mul1` codebook only.** Any other codebook (including turboderp's `Llama-3.1-8B-Instruct-exl3` `4.0bpw` branch), a routed-expert bitrate outside `2.0 / 2.5 / 3.0 / 3.5 / 4.0 / 5.0 / 6.0`, or mixed `q/k/v` storage fails closed. Never infer the codebook from a filename or shape.
-2. **Spine at `>= 6.0 bpw`.** Dense spine tensors below 6 bpw cost decode speed (5-bit spine: `-13.8%` decode, `-24.7%` prefill at `4K`, `1× B70`, `n=3`). At load the `>= 6 bpw` spine unpacks to INT8 `int8_had128` (`XE_EXL3_DENSE_I8=1`, default); `XE_EXL3_DENSE_I8=0` keeps the trellis form and makes `--tp 2` token-identical to 1 GPU.
+- **Trellis coding owns the entire practical frontier (`11.5–25.1 GiB`):** all `11` Pareto-frontier checkpoints in that range are trellis formats (`EXL3`/`EXLR8`/`FITQ`); zero scalar `XeBit` or `GGUF` checkpoints sit on it. On real Qwen4 weights at ~4 bpw, EXL3 reaches `23.67–23.70 dB` (`4.07–4.09 bpw`) vs shipped XeBit `22.17–22.22 dB` (`4.27–4.31 bpw`) — `~0.45 bpw` ahead, and only `0.41 dB` below the Shannon limit. **Do not invest in a proprietary `XeBit-v2` scalar format.**
+- **Zero conversion & open Hugging Face ecosystem:** standard `mul1` EXL3 checkpoints run natively on all 6 engines (`Qwen4-35B-A3B`, `Gemma-4 12B`, `Qwen3.8-27B` hybrid, `NemotronH 30B-A3B`, `Llama-3.1 8B`, `Inkling-2`). Loaders & kernels live in `src/*_exl3.hpp` and `src/exl3_dense_prefill*.hpp`; user guide: `docs/EXL3-CONVERSION-GUIDE.md`. Upstream `exllamav3` (`v1.7.4`) is MIT; `QTIP` and `QuIP#` reference repos are GPL-3.0, so never copy code from them.
+- **Native Xe2 ISA fit:** lookup-free shift-register `mul1` uses 1-cycle `dp4a` (`dot_acc_sat`) at `3.63–4.00 ops/wt` with zero SLM LUT traffic (unlike `QuIP# E8P` / `HYB-256`, which choke on Xe2 LSC SLM bank conflicts).
+- **Per-card EXL3 defaults (all `96/96` `ndiff = 0` verified):** `EXL3 4.17` (`17.19 GiB`) for `24–32 GB` / `2×` GPUs (`-1.08 GiB` weights vs `XeBit4.9`, `+0.51 GiB` / `+17.2%` KV on Pro B60, `1M k8v4` fits `1× B70`); **`EXL3 3.65`** (`15.33 GiB`, `13.27 GiB` experts, `-40%` net coding error vs `XeBit4.3`) or **`EXL3 3.17`** (`13.40 GiB`, `11.40 GiB` experts, beats `XeBit4.3` on B580 speed `94.3/122.1` vs `91.9/119.7` MTP-K2) for `10–16 GB` cards (`--moe-host-gb 14`; `4.17` on Pro B50 needs `--moe-host-gb 16`). Existing `XeBit` checkpoints keep working with zero regressions (`+22.6%` faster `256K` prefill in `v0.15.0`).
+
+### Four hard format rules a PR must keep
+
+1. **`mul1` codebook only.** Any other codebook (including turboderp's legacy `Llama-3.1-8B-Instruct-exl3` `4.0bpw` branch), a routed-expert bitrate outside `2.0 / 2.5 / 3.0 / 3.5 / 4.0 / 5.0 / 6.0`, or mixed `q/k/v` storage fails closed. Never infer the codebook from a filename or shape.
+2. **Spine at `>= 6.0 bpw`.** Dense spine tensors below 6 bpw hurt both speed and quality (5-bit spine: `-13.8%` decode, `-24.7%` prefill at `4K`, `1× B70`, `n=3`). At load the `>= 6 bpw` spine unpacks to INT8 `int8_had128` (`XE_EXL3_DENSE_I8=1`, default); `XE_EXL3_DENSE_I8=0` keeps the trellis form and makes `--tp 2` token-identical to 1 GPU.
 3. **Qwen4 calibrates with `-cc 4096`.** The QSA indexer first goes sparse at `first_sparse_pos=2051`; a 2K-token calibration set never exercises that path. `-cc 4096` crosses it.
-4. **Keep the PLE table exact.** A lossy count-pruned table cost `+46.4%` Code KL (`0.19152 -> 0.35759`) with identical GPU weights.
+4. **Keep the PLE table exact.** A lossy count-pruned table cost `+46.4%` Code KL (`0.19152 -> 0.35759`) with identical GPU weights. Skip duplicate `ngram_embedding.safetensors` (`19.37 GiB`) when downloading upstream EXL3 repos (`--exclude ngram_embedding.safetensors`) and pass `--ngram-table`.
 
-Gates and fallbacks:
+### Gates, fallbacks & major `v0.15.0` breakthroughs (what WORKED)
 
-- Every EXL3 kernel is checked at load with `zeKernelGetProperties().spillMemSize == 0`, on top of the build-time 0-spill gate on `bmg_g21` and `bmg_g31`.
-- `--tp 2` is Qwen4-only, and fails closed with `--moe-cache-slots`.
-- Embedded non-BF16 `model.visual.*` auto-disables vision with a `[Vision] Auto-disabled ...` notice; a BF16 sidecar passed to `--vision` re-enables images.
-- `--exl3-prefill-dtype auto|fp16|int8` (`XE_EXL3_PREFILL_DTYPE`) picks prefill precision. `auto` means INT8 L2-Strip on Qwen3.8 and Llama, exact FP16 on Gemma-4, INT8 experts at `<= 5 bpw` on Qwen4.
+- **Zero-spill enforcement:** Every EXL3 kernel is checked at load with `zeKernelGetProperties().spillMemSize == 0` on top of the build-time `0 B` spill gate on `bmg_g21` & `bmg_g31`.
+- **Clean out-of-the-box HF startup:** Upstream EXL3 Qwen4 repos embed non-BF16 `model.visual.*` and EXL3-quantized `mtp3.safetensors`; both auto-disable cleanly with clear stderr notices when not explicitly requested (`--vision` / `--mtp-weights` still fail closed on bad sidecars).
+- **Zero-bias `W8×U8` 367-TOPS MoE prefill + shared HC/GDN BF16 conv:** Lifted `1× B70` Qwen4 EXL3 prefill `+39%` (`11,570 -> 8,873 tok/s`, `4K -> 256K`), `XeBit4.9` `+22.6%` at `256K`, and `2× B70 --tp 2` to `15,502 tok/s` (`32K`, peak `15,935`, `ndiff = 0` P2P vs Host-USM).
+- **L2-Strip dequant-once dense EXL3 prefill (`exl3_dense_prefill_l2`, `--exl3-prefill-dtype auto|fp16|int8`):** Cuts dense projections into `<= 12 MiB` L2-resident column strips, decodes once, runs one `256×128` XMX GEMM with fused `H128` + `svh` + zero-bias epilogue writing directly into fused output rows (`199 -> 3.4 ms` GPU gaps). Gains at `4K`: `Qwen3.8-27B` `1.97×` (`2,561 tok/s`), `Llama-3.1 8B` `1.43×` (`4,734 tok/s`), `Gemma-4 12B` exact FP16 `+14.2%` (`2,423 tok/s`).
+- **3-tier EXL3 MoE cache (`VRAM -> pinned RAM -> XEPK v1 O_DIRECT NVMe`):** `EXL3 4.17` routed experts total `15.15 GiB` (`1.52 MiB`/expert) so Pro B50 needs `--moe-host-gb 16` (`92.97 / 123.49` MTP-K2 vs `43.40 / 51.20` NVMe spill at `14`). Smaller tiers fit `--moe-host-gb 14` with zero NVMe reads: `EXL3 3.65` (`13.27 GiB` experts, `4,861` B580 slots, `89.51 / 110.57`) and `EXL3 3.17` (`11.40 GiB` experts, `5,714` B580 slots, `94.32 / 122.13` — faster than `XeBit4.3` `91.92 / 119.66`, all `96/96` `ndiff = 0`). `--tp 2` stays Qwen4-only and fails closed with `--moe-cache-slots`.
 
-### 3-tier MoE cache and Pro B50
+### Measured dead ends (what did NOT work — do not retry without new evidence)
 
-The expert cache is VRAM, then pinned RAM, then `O_DIRECT` NVMe (`XEPK v1` pack). EXL3 experts are `1.52 MiB` vs XeBit4.3's `1.38 MiB`, so a full pinned mirror is `15.15 GiB` vs `13.55 GiB`. On a Pro B50 EXL3 needs `--moe-host-gb 16`; at `14` it spills to NVMe (`VRAM-cap sim on B70`, `15.0 GiB`: `43.40` / `51.20` vs `92.97` / `123.49 tok/s`, serial / MTP-K2). XeBit4.3 keeps `--moe-host-gb 14`. Fewer cache slots is why XeBit4.3 stays faster than EXL3 on a `11.2 GiB` B580 (`91.92` vs `80.50`).
-
-### Measured dead ends (do not retry without new evidence)
-
-| Idea | Result | Verdict |
+| Idea | Measured result | Verdict |
 |---|---|---|
-| Per-expert bits from routing popularity | `0 / 72` cells pass the `+0.25` bit gate | Closed |
+| Proprietary `XeBit-v2` scalar codec | `0.45 bpw` behind trellis EXL3 on real weights; `0/11` frontier points | Closed — EXL3-first |
+| Per-expert bits from routing popularity | `0 / 72` cells pass the `+0.25` bit gate (median `+0.0244`) | Closed |
 | Data-free 4-bit spine | `+0.0348` prose / `+0.0717` code raw KL | Closed |
+| 5-bit calibrated spine | `-13.8%` decode, `-24.7%` prefill at `4K` (`1× B70`, `n=3`) | Keep spine `>= 6 bpw` |
 | Shared low-rank basis across experts | cosine `0.0000` on `up` / `down` | Closed |
-| Lossy pruned PLE tables | `+46.4%` Code KL | PLE stays exact |
-| Own trellis codebook | `<= +0.15 dB` at 4 bit | Deferred |
+| Lossy pruned PLE tables | `+46.4%` Code KL with identical GPU weights | PLE stays exact |
+| Own trellis codebook | `<= +0.15 dB` over `mul1` at 4 bit (`0.41 dB` from Shannon) | Deferred |
 | Spine dither | layer-0 GDN drift `+16%`, `-1.6 dB` | Closed |
-| `XE_MOE_CPU_COLD` for EXL3 | `96.6%` hit rate, `70.03-72.15` vs `86.31 tok/s` (`VRAM-cap sim on B70`) | Off; outside `ndiff = 0` |
+| `XE_MOE_CPU_COLD` for EXL3 | `96.6%` hit rate, `70.03–72.15` vs `86.31 tok/s` (`VRAM-cap sim on B70`) | Off; outside `ndiff = 0` |
+| Gemma-4 12B `auto` INT8 L2-Strip prefill | 48L BF16 residual + logit softcap amplifies INT8 noise (`KL 0.18–0.41`, greedy drift @ tok 29) | Keep `auto` exact FP16; INT8 opt-in only |
+| `EXL3 4.17` with `--moe-host-gb 14` on Pro B50 | `15.15 GiB` experts spill to NVMe (`43.40` vs `92.97 tok/s`) | Use `--moe-host-gb 16` for `4.17` or `3.65`/`3.17` with `14` |
+| SLM LUT formats (`QuIP# E8P`, `HYB-256`) on Xe2 | LSC SLM bank conflicts cap bandwidth at `236–441 GB/s` | Use lookup-free `mul1` `dp4a` |
+| `2K` calibration (`-cc 2048`) on Qwen4 EXL3 | Never triggers QSA sparse indexer (`first_sparse_pos=2051`) | Always calibrate with `-cc 4096` |
 
 Hardware notes that still hold: on Xe2 decode, 1-cycle `dp4a` (`dot_acc_sat`) keeps `mul1` decode ALU at `3.63-4.00 ops/wt`, hidden behind GDDR6; prefill dequantizes once into L2 (L2-Strip) and runs one INT8 or FP16 XMX GEMM. For `Qwen3.8-Flash-Next 180B` (`XeBit3`, `46.05 GiB` routed experts), `256K` context runs on `1× B70` + `64 GB` RAM with `--kv-quant k8v4`.
 
