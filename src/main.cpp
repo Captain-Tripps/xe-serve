@@ -6896,8 +6896,35 @@ static int run_main(int argc, char** original_argv) {
     const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4"); // --tp, --max-concurrent, --dflash
     // Vision residency. The flag is a request and fails closed when the checkpoint cannot honour it; the environment
     // alone is a default. Resolved once: the auto-sizers and both serving paths read it.
-    const std::string vision_weights_path = (qwen4_moe_type && !no_vision)
+    std::string vision_weights_path = (qwen4_moe_type && !no_vision)
         ? xe2::vision::discover_vision_weights_path(model_dir, vision_path) : std::string();
+    // Upstream EXL3 Qwen4 checkpoints often embed non-BF16 (e.g. F16/trellis) model.visual.* tensors.
+    // When vision was auto-discovered (not requested via --vision or --image), auto-disable it cleanly
+    // instead of failing text startup; explicit --vision / --image still fails closed.
+    if (!vision_weights_path.empty() && !want_vision && vision_path.empty() && cli_image_paths.empty() &&
+        vision_weights_path == model_dir) {
+        xe2::Qwen4VisionConfig probe_vcfg;
+        if (xe2::vision::load_vision_config_from_dir(model_dir, probe_vcfg)) {
+            try {
+                xe2::SafetensorsStore probe_vst;
+                xe2::vision::open_vision_safetensors(probe_vst, vision_weights_path);
+                std::string probe_err;
+                if (!xe2::vision::validate_vision_safetensors(probe_vst, probe_vcfg, probe_err)) {
+                    std::fprintf(stderr,
+                        "[Vision] Auto-disabled embedded vision weights (%s); pass --vision <bf16-vision-sidecar> "
+                        "for multimodal or --no-vision to silence.\n", probe_err.c_str());
+                    no_vision = true;
+                    vision_weights_path.clear();
+                }
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr,
+                    "[Vision] Auto-disabled embedded vision weights (%s); pass --vision <bf16-vision-sidecar> "
+                    "for multimodal or --no-vision to silence.\n", ex.what());
+                no_vision = true;
+                vision_weights_path.clear();
+            }
+        }
+    }
     const xe2::VisionWeightResidency vision_residency = xe2::resolve_vision_residency({
         vision_residency_flag, vision_residency_arg, std::getenv("XE_VISION_RESIDENCY"), no_vision,
         !vision_weights_path.empty(), qwen4_moe_type, model_type});

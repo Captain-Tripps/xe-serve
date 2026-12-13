@@ -113,15 +113,17 @@ def main():
     model_extra_args = []
     if args.ngram_table:
         model_extra_args += ["--ngram-table", args.ngram_table]
-    if args.mtp_weights:
-        model_extra_args += ["--mtp-weights", args.mtp_weights]
+    mtp_extra_args = ["--mtp-weights", args.mtp_weights] if args.mtp_weights else []
     is_exl3_model = False
     qcfg_path = Path(args.model) / "quantization_config.json"
     if qcfg_path.is_file():
         try:
-            is_exl3_model = '"quant_method"' in qcfg_path.read_text(errors="ignore")[:4096] and '"exl3"' in qcfg_path.read_text(errors="ignore")[:4096]
+            qcfg_head = qcfg_path.read_text(errors="ignore")[:4096]
+            is_exl3_model = ('"quant_method"' in qcfg_head or '"quant_format"' in qcfg_head) and '"exl3"' in qcfg_head
         except Exception:
             is_exl3_model = False
+    if is_exl3_model:
+        model_extra_args += ["--no-vision"]
 
     results = []
     def record(name, ok, detail, dt=0.0):
@@ -164,7 +166,7 @@ def main():
     if is_exl3_model and not args.mtp_weights:
         record("S2b.1x_mtp_k2_parity", True, "EXL3 checkpoint without --mtp-weights (skipped)", 0.0)
     else:
-        rc2, o2, e2, dt2 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, *model_extra_args,
+        rc2, o2, e2, dt2 = run_cmd([str(BIN), "--model", args.model, "--kernels", str(KDIR), *dev_args, *model_extra_args, *mtp_extra_args,
                                     "--max-seq", "16384", "--prompt", prompt, "--max-tokens", "96", "--temp", "0", "--mtp-k", "2", "--print-tokens"])
         g2 = extract_token_ids(o2 + "\n" + e2); tps2 = extract_decode_tps(o2 + "\n" + e2)
         record("S2b.1x_mtp_k2_parity", rc2 == 0 and g2 == g1, f"bit_exact={g2 == g1}, {tps2:.2f} tok/s", dt2)
