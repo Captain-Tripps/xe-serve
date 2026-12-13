@@ -512,6 +512,9 @@ public:
     ze_kernel_handle_t k_hc_down_w8g32_pre_s16_      = nullptr; // qwen4_hc_down_w8g32_pre_s16 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_down_w8g32_pre_n64_      = nullptr; // qwen4_hc_down_w8g32_pre_n64 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_up_w8g32_pre_v3_         = nullptr; // qwen4_hc_up_w8g32_pre_v3 (128-GRF, 0-spill)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_m64_n64_  = nullptr; // qwen4_hc_down_w8g32_pre_m64_n64 (256-GRF, 0-spill, bit-exact 64M)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n256_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n256 (256-GRF, 0-spill, SK=2 32Mx256N)
+    ze_kernel_handle_t k_hc_up_w8g32_pre_m64_        = nullptr; // qwen4_hc_up_w8g32_pre_m64 (256-GRF, 0-spill, bit-exact 64M x 64H)
     bool has_hc_g32_kernels() const {
         return k_hc_down_w8g32_dec_sk4_ != nullptr && k_hc_down_w8g32_dec_sk4_m16_ != nullptr &&
                k_hc_up_w8g32_dec_fast_sk4_m1_ != nullptr && k_hc_up_w8g32_dec_fast_sk4_m8_ != nullptr &&
@@ -541,9 +544,12 @@ public:
     ze_module_handle_t mod_exl3_128_ = nullptr; // 128-GRF prep/glue + decode/verify + 32M MoE prefill
     ze_kernel_handle_t k_exl3_in_f16_        = nullptr;
     ze_kernel_handle_t k_exl3_in_i8_         = nullptr;
-    ze_kernel_handle_t k_exl3_moe_in_f16_    = nullptr;
-    ze_kernel_handle_t k_exl3_moe_in_gu_f16_ = nullptr;
-    ze_kernel_handle_t k_exl3_moe_in_i8_     = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_f16_        = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_gu_f16_     = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_gu_pos_f16_ = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_gu_pos_i8_  = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_gu_tok_i8_  = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_i8_         = nullptr;
     ze_kernel_handle_t k_exl3_moe_silu_f16_  = nullptr;
     ze_kernel_handle_t k_exl3_moe_silu_i8_   = nullptr;
     ze_kernel_handle_t k_exl3_moe_red_       = nullptr;
@@ -555,6 +561,14 @@ public:
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_f16_{}; // b4..b16 (256-GRF)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_f16_{};   // b4..b12 (256-GRF, 128M tile)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre32_f16_{}; // b4..b12 (128-GRF, 32M tile)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_raw_t128_{};      // b4..b12 (256-GRF, 128Mx128N pure)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_raw_t256_{};      // b4..b12 (256-GRF, 128Mx256N pure gate/down)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_raw_t256_silu_{}; // b4..b12 (256-GRF, 128Mx256N fused up+SiLU)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t256_{};             // b4..b10 (256-GRF, 128Mx256N i8xu8 gate/down)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t256_silu_{};        // b4..b10 (256-GRF, 128Mx256N i8xu8 fused up+SiLU -> FP16)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t256_silu_row_{};    // b4..b10 (256-GRF, 128Mx256N i8xu8 fused up+SiLU -> per-row INT8, I=256)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t512_{};             // b4..b10 (256-GRF, 128Mx512N i8xu8 gate, reads A_gate 1x)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t512_silu_row_{};    // b4..b10 (256-GRF, 128Mx512N i8xu8 fused up+SiLU -> per-row INT8, I=512)
     Q4Linear lm_head_exl3_;
     void* d_exl3_a_f16_    = nullptr; // [max(M*max_lin_k, P_max*max(H,I_moe), 2*P_dec*H)] FP16
     size_t exl3_a_f16_elems_ = 0;
@@ -603,7 +617,9 @@ public:
     ze_kernel_handle_t k_lm_head_actq8_       = nullptr;
     ze_kernel_handle_t k_lm_head_i8_vnni_     = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_      = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_g12_  = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_   = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_i8_g12_ = nullptr;
     ze_kernel_handle_t k_gdn_wy_prep_         = nullptr;
     ze_kernel_handle_t k_gdn_conv_wy_prep_    = nullptr;
     ze_kernel_handle_t k_gdn_wy_recur_        = nullptr;
@@ -1375,7 +1391,7 @@ public:
     void tp_reduce_scatter_rows(void* buf, int M);
     void tp_all_gather_rows(void* src, void* peer_table, int M, int row_elems);
     void copy_host_stage_from(const Qwen4Engine& src, int M);
-    void prepare_forward_batch_cl(int M, int bucket, bool compute_lm_head, bool is_verify);
+    void prepare_forward_batch_cl(int M, int bucket, bool compute_lm_head, bool is_verify, bool replayable_overlap = false);
     void submit_prepared_forward_cl();
     void finish_forward_batch_sync(int M, bool compute_lm_head, bool is_verify, int* out_next_tokens, float* dump_last_logits,
                                    bool group_recovers = false);
@@ -1666,7 +1682,7 @@ private:
         return lin.bits == 4 && M >= 1 && M <= minv_m_max_ && !use_dpas_m1_ && (lin.K & 127) == 0 && lin.K <= 8192;
     }
     bool hc_m16_single_pass_ok(const Q4HyperConn& hc) const {
-        if (no_m16_single_pass_ || !use_w8a16_hc_ || no_hc_sk4_m8_) return false;
+        if (no_m16_single_pass_ || !use_w8a16_hc_) return false;
         static const bool force_hc_sk8 = (std::getenv("XE_HC_SK8") != nullptr &&
                                           std::atoi(std::getenv("XE_HC_SK8")) != 0);
         if (force_hc_sk8) return false;
@@ -1674,6 +1690,7 @@ private:
         if (g32) {
             if (k_hc_down_w8g32_dec_sk4_m16_ == nullptr || k_hc_up_w8g32_dec_fast_sk4_m16_ == nullptr) return false;
         } else {
+            if (no_hc_sk4_m8_) return false;
             if (k_hc_down_w8a16_dec_sk4_m16_ == nullptr || k_hc_up_w8a16_dec_fast_sk4_m16_ == nullptr) return false;
             if (!q4_is_vnni_row_i8(hc.down_proj) || !q4_is_vnni_row_i8(hc.up_proj)) return false;
         }
@@ -1860,6 +1877,45 @@ public:
     } pending_group_snap_;
     std::vector<float> h_merged_topk_val_;
     std::vector<int>   h_merged_topk_idx_;
+
+    // Bounded LRU cache of recorded TP=2 overlap prefill graphs (eliminates ~20-25 ms/chunk CL recording on chunks 1..N!).
+    struct OverlapGraphKey {
+        int M = 0;
+        int slot = 0;
+        int bkt0 = 0;
+        int bkt1 = 0;
+        Q4QsaChunkShape qsa0;
+        Q4QsaChunkShape qsa1;
+        int stage_bank = 0;
+        bool lm_head = false;
+        bool full = false;
+        bool serial = false;
+        bool use_int8 = false;
+        bool dflash_taps = false;
+        uint8_t gdn_state_dtype = 0;
+        bool operator==(const OverlapGraphKey&) const = default;
+    };
+    struct OverlapGraphKeyHash {
+        size_t operator()(const OverlapGraphKey& k) const noexcept {
+            uint64_t h = 14695981039346656037ULL;
+            const int flags = (k.lm_head ? 1 : 0) | (k.full ? 2 : 0) | (k.serial ? 4 : 0) |
+                              (k.use_int8 ? 8 : 0) | (k.dflash_taps ? 16 : 0);
+            for (int v : {k.M, k.slot, k.bkt0, k.bkt1, k.qsa0.m_dense, k.qsa0.score_stride,
+                          k.qsa1.m_dense, k.qsa1.score_stride, k.stage_bank, flags, (int)k.gdn_state_dtype}) {
+                h = (h ^ (uint64_t)(uint32_t)v) * 1099511628211ULL;
+            }
+            return (size_t)h;
+        }
+    };
+    struct CachedOverlapGraph {
+        std::unique_ptr<Q4TPOverlap> plan;
+        ze_command_list_handle_t cl[2] = {nullptr, nullptr};
+        uint64_t last_use = 0;
+    };
+    static constexpr size_t kOverlapGraphCacheSize = 8;
+    std::unordered_map<OverlapGraphKey, CachedOverlapGraph, OverlapGraphKeyHash> overlap_graphs_;
+    uint64_t overlap_use_seq_ = 0;
+    void clear_overlap_graphs(bool destroy_cls = true) noexcept;
 
     Qwen4TPGroup(const std::vector<int>& device_indices,
                  bool force_spirv,
