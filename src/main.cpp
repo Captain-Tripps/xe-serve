@@ -7696,6 +7696,40 @@ static int run_main(int argc, char** original_argv) {
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
         const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && max_concurrent > 1 && loop_depth <= 1);
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
+        if (prefill_chunk == 0 && tp_size == 2 && max_seq >= 4096 && loop_depth <= 1) {
+            // Auto-upgrade TP=2 to 4096-token prefill chunks when per-GPU VRAM leaves >= 2.5 GiB headroom
+            // (enables full-layer BCS/CCS overlap + doubles MoE rows/expert; keeps 2x B50 16 GiB safe at 2048).
+            try {
+                auto visible = xe2::L0Runtime::probe_devices();
+                const double cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
+                uint64_t min_vram = UINT64_MAX;
+                for (int d : dev_list) {
+                    if (d < 0 || d >= (int)visible.size()) { min_vram = 0; break; }
+                    uint64_t vb = visible[(size_t)d].vram_bytes;
+                    if (cap_gib > 0.0) vb = std::min<uint64_t>(vb ? vb : UINT64_MAX, (uint64_t)(cap_gib * 1073741824.0));
+                    min_vram = std::min(min_vram, vb);
+                }
+                if (min_vram != UINT64_MAX && min_vram >= (20ULL << 30)) {
+                    const auto census = xe2::qwen4_pp_census(model_dir);
+                    uint64_t layer_sum = 0;
+                    for (uint64_t b : census.layer_bytes) layer_sum += b;
+                    // Conservative per-rank weight estimate (replicated norms/HC/embeddings + sharded layers/lm_head).
+                    uint64_t est_bytes = census.front_extra + census.back_extra / (uint64_t)tp_size +
+                                         layer_sum / (uint64_t)tp_size + (1024ULL << 20);
+                    const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_layout, !xe2::env_flag_on("XE_NO_MTP")) / (uint64_t)tp_size;
+                    const uint64_t kv_all_slots = kv_slot_bytes * (uint64_t)std::max(1, max_concurrent);
+                    est_bytes += !kv_unified ? kv_all_slots
+                               : (kv_pool_bytes > 0) ? kv_pool_bytes
+                               : std::min(kv_all_slots, std::max<uint64_t>(kv_slot_bytes, 4ULL << 30));
+                    if (max_concurrent > 1) est_bytes += (uint64_t)(max_concurrent - 1) * (76ULL << 20);
+                    est_bytes += vision_reserve_bytes;
+                    if (!dflash_dir.empty()) est_bytes += 1536ULL << 20;
+                    if (min_vram > est_bytes + xe2::vram_reserve_bytes() + (2560ULL << 20)) {
+                        chunk = 4096;
+                    }
+                }
+            } catch (...) {}
+        }
         int req_decode_batch = std::max(8, max_concurrent);
         if (mtp_k > 0 && max_concurrent > 1) {
             req_decode_batch = std::max(req_decode_batch, std::min(xe2::kQ4ExactVerifyRows, max_concurrent * (mtp_k + 1)));
@@ -7903,6 +7937,13 @@ static int run_main(int argc, char** original_argv) {
                 if (!dflash_dir.empty()) est_bytes += 1536ULL << 20;
                 if (l0.total_vram_bytes_ > est_bytes + xe2::vram_reserve_bytes() + (2560ULL << 20)) {
                     chunk = 4096;
+                    // On 28+ GiB single-GPU EXL3 (e.g. B70 32 GiB), M=8192 adds ~1.0 GiB scratch and doubles
+                    // MoE rows/expert on >=8K prompts while preserving 1M single-card fit and multi-slot KV pools.
+                    if (xe2::Exl3Config::is_exl3_dir(model_dir) && max_concurrent <= 1 && loop_depth <= 1 &&
+                        max_seq >= 8192 && max_seq <= 278528 && l0.total_vram_bytes_ >= (28ULL << 30) &&
+                        l0.total_vram_bytes_ > est_bytes + xe2::vram_reserve_bytes() + (4608ULL << 20)) {
+                        chunk = 8192;
+                    }
                 }
             } catch (...) {}
         }
