@@ -19,6 +19,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **`--exl3-prefill-dtype auto` now takes INT8 strips for dense EXL3 projections up to `5 bpw` (`bits2 <= 10`) on the Qwen3.8 hybrid engine (`src/exl3_dense_prefill_plan.hpp`):** projections above `5 bpw` use exact FP16 strips, and the `lm_head` keeps the per-tile kernels. A chunk keeps the per-tile kernels when it is shorter than the strip path's minimum: `256` rows for INT8 strips, `1,536` rows for exact FP16 strips (measured prefill wall time of one chunk on a B70, per-tile -> strips: INT8 `263 -> 229 ms` at `256` rows and `806 -> 432 ms` at `1,024`; exact FP16 `263 -> 597 ms` at `256` rows, `806 -> 884 ms` at `1,024`, `1,187 -> 1,153 ms` at `1,536`). `--exl3-prefill-dtype fp16` forces exact FP16 strips for chunks of `1,536` rows or more (`1,476 tok/s` at `4K`, `1,344` at `16K`, `1,199` at `32K`); `--exl3-prefill-dtype int8` forces INT8 strips; `XE_EXL3_DENSE_STRIP=0` restores the per-tile kernels for same-binary A/B runs. The Qwen4 MoE EXL3 path is unchanged and stays on exact FP16 for `auto`.
   - Provenance: only `bmg_g31` (B70) has run these kernels on silicon. `bmg_g21` cards (B50, B60, B580) pass the `0 B` spill gate but are untested, and the `12 MiB` strip size is tuned for the `24 MiB` L2 of a B70.
 
+### Fixed
+- Qwen4 now reuses an MTP prefix only when the token immediately after it matches the embedding used for its last draft row. Live slots, RAM snapshots, shared blocks and NVMe restores respect this boundary. Target-only requests can still use the full prefix.
+
 ---
 
 ## [0.14.1] - 2026-12-11

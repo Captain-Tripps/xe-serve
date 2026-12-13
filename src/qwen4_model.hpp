@@ -1348,6 +1348,7 @@ public:
         bool active = false;
         int len = 0;
         bool has_mtp = false;
+        int32_t mtp_next_token = -1;
         size_t total_bytes = 0;
         Q4PrefixCache* cache = nullptr;
         std::vector<int32_t> tokens;
@@ -1427,7 +1428,7 @@ public:
     Q4RankSnapshot finish_async_rank_snapshot();
     void cancel_async_rank_snapshot() noexcept;
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
-                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {});
+                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry();
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
@@ -1882,6 +1883,7 @@ public:
         Q4PrefixCache* cache = nullptr;
         std::vector<int32_t> tokens;
         bool include_mtp = false;
+        int32_t mtp_next_token = -1;
         int split_len = 0;
         std::vector<Qwen4ImageKey> images;
     } pending_group_snap_;
@@ -1966,7 +1968,7 @@ public:
     // is bit-identical to that cold run.
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
-                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {});
+                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry();
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
@@ -2111,7 +2113,7 @@ public:
     void restore_prefix_entry(const Q4PrefixEntry& entry);
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
-                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {});
+                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry();
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
