@@ -310,12 +310,14 @@ def check_docker_and_release_parity():
     ver_txt = open(ver_hpp).read()
 
     # 1. Keep version pins aligned across src/version.hpp, CMakeLists.txt, and install.sh.
+    #    CMake project(VERSION ...) accepts numeric MAJOR.MINOR.PATCH only, so pre-release suffixes
+    #    (e.g. 0.15.0-rc.1) must match verbatim between version.hpp and install.sh and share CMake's core tuple.
     m_hpp = re.search(r'#define\s+XE_SERVE_VERSION\s+"([^"]+)"', ver_txt)
     m_cm = re.search(r"project\s*\(\s*xe_serve\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)", cmake_txt)
     m_in = re.search(r'^XE_SERVE_VERSION="v?([^"]+)"', inst_txt, re.M)
     if not (m_hpp and m_cm and m_in):
         raise AssertionError("Could not parse version strings in src/version.hpp, CMakeLists.txt, or install.sh")
-    if not (m_hpp.group(1) == m_cm.group(1) == m_in.group(1)):
+    if not (m_hpp.group(1) == m_in.group(1) and m_hpp.group(1).split("-", 1)[0] == m_cm.group(1)):
         raise AssertionError(
             f"Version mismatch: version.hpp={m_hpp.group(1)}, CMakeLists.txt={m_cm.group(1)}, install.sh={m_in.group(1)}"
         )
@@ -571,6 +573,7 @@ def check_release_claim_and_sha_hygiene():
     """Gate B+C: SHA parity across active release docs, no greedy headline tok/s, VRAM-cap provenance, bench version compare."""
     ver_src = open(f"{ROOT}/src/version.hpp").read()
     ver = re.search(r'XE_SERVE_VERSION\s+"([^"]+)"', ver_src).group(1)
+    ver_core = ver.split("-", 1)[0]
     inst_src = open(f"{ROOT}/install.sh").read()
     sha_m = re.search(r'KERNELS_SHA256="([0-9a-f]{64})"', inst_src)
     assert sha_m, "install.sh missing KERNELS_SHA256"
@@ -580,9 +583,10 @@ def check_release_claim_and_sha_hygiene():
     # 1. Check kernel-pack SHA consistency in README, upgrade guide, and top CHANGELOG section
     changelog = open(f"{ROOT}/CHANGELOG.md").read()
     top_cl = changelog.split("\n## [")[1] if "\n## [" in changelog else changelog
+    upgrade_doc = f"docs/AGENT-UPGRADE-v{ver_core}.md"
     sha_targets = [
         ("README.md", open(f"{ROOT}/README.md").read()),
-        (f"docs/AGENT-UPGRADE-v{ver}.md", open(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md").read() if os.path.exists(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md") else ""),
+        (upgrade_doc, open(f"{ROOT}/{upgrade_doc}").read() if os.path.exists(f"{ROOT}/{upgrade_doc}") else ""),
         ("docs/HARDWARE-SETUP-GUIDE.md", open(f"{ROOT}/docs/HARDWARE-SETUP-GUIDE.md").read() if os.path.exists(f"{ROOT}/docs/HARDWARE-SETUP-GUIDE.md") else ""),
         ("CHANGELOG.md (top release)", top_cl),
     ]
@@ -597,7 +601,7 @@ def check_release_claim_and_sha_hygiene():
     for label, text in [
         ("README.md", open(f"{ROOT}/README.md").read()),
         ("AGENTS.md", open(f"{ROOT}/AGENTS.md").read()),
-        (f"docs/AGENT-UPGRADE-v{ver}.md", open(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md").read() if os.path.exists(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md") else ""),
+        (upgrade_doc, open(f"{ROOT}/{upgrade_doc}").read() if os.path.exists(f"{ROOT}/{upgrade_doc}") else ""),
         ("CHANGELOG.md (top release)", top_cl),
     ]:
         for ln, line in enumerate(text.splitlines(), 1):
@@ -620,8 +624,8 @@ def check_release_claim_and_sha_hygiene():
         ("AGENTS.md", open(f"{ROOT}/AGENTS.md").read()),
         ("CHANGELOG.md (top release)", top_cl),
     ]
-    if os.path.exists(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md"):
-        hygiene_targets.append((f"docs/AGENT-UPGRADE-v{ver}.md", open(f"{ROOT}/docs/AGENT-UPGRADE-v{ver}.md").read()))
+    if os.path.exists(f"{ROOT}/{upgrade_doc}"):
+        hygiene_targets.append((upgrade_doc, open(f"{ROOT}/{upgrade_doc}").read()))
     for label, text in hygiene_targets:
         for ln, line in enumerate(text.splitlines(), 1):
             if "tok/s" in line and re.search(r'\b(greedy|--greedy|temp\s*=\s*0)\b', line, re.IGNORECASE):
