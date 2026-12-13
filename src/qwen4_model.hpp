@@ -632,6 +632,7 @@ public:
     ze_kernel_handle_t k_moe_x4_dn_sh_    = nullptr;
     ze_kernel_handle_t k_moe_group_m8_    = nullptr;
     ze_kernel_handle_t k_moe_group_m16_   = nullptr;
+    ze_kernel_handle_t k_moe_group_m32_   = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_grp_   = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_grp_   = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_grp_routed_ = nullptr;
@@ -1624,7 +1625,7 @@ private:
         bool* fused = nullptr;
     };
     void launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false,
-                         bool grp_ready = false, bool grp_m16 = false, int grp_stride = 0,
+                         bool grp_ready = false, int grp_mode = 0, int grp_stride = 0,
                          const void* ids_override = nullptr, const Q4RsFuse* rs = nullptr);
     void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M);
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.

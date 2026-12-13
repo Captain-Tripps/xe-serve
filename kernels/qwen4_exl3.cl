@@ -1846,7 +1846,7 @@ kernel void KNAME( \
     const int top_k, const int gs, const int is_m16, const int apply_out_h128 \
 ) { \
     local float slm_part[4][8][8][16]; \
-    local int   slm_pairs[16]; \
+    local int   slm_pairs[32]; \
     const int wg_n0 = (int)get_group_id(0) * 128; \
     const int is_up = (int)get_group_id(1); \
     const int u     = (int)get_group_id(2); \
@@ -1880,26 +1880,33 @@ kernel void KNAME( \
         const uint mask    = (uint)Grp[gs + u]; \
         const uint slot_lo = (uint)Grp[2 * gs + u]; \
         const uint slot_hi = (is_m16 != 0) ? (uint)Grp[3 * gs + u] : 0u; \
+        const uint slot_2  = (is_m16 >= 2) ? (uint)Grp[4 * gs + u] : 0u; \
+        const uint slot_3  = (is_m16 >= 2) ? (uint)Grp[5 * gs + u] : 0u; \
         n_tok = popcount(mask); \
         if (n_tok <= 0) return; \
         if (n_tok == 1) { \
             const int t = ctz(mask); \
-            const uint sl = (t < 8) ? ((slot_lo >> (4 * t)) & 0xFu) : ((slot_hi >> (4 * (t - 8))) & 0xFu); \
+            const uint sl = (t < 16) \
+                ? ((t < 8) ? ((slot_lo >> (4 * t)) & 0xFu) : ((slot_hi >> (4 * (t - 8))) & 0xFu)) \
+                : ((t < 24) ? ((slot_2 >> (4 * (t - 16))) & 0xFu) : ((slot_3 >> (4 * (t - 24))) & 0xFu)); \
             p0 = t * top_k + (int)sl; \
         } else { \
             if (sg == 0 && lane == 0) { \
                 uint mb = mask; \
                 int idx = 0; \
                 int first_p = 0; \
-                while (mb != 0u && idx < 16) { \
+                while (mb != 0u && idx < 32) { \
                     const int t = ctz(mb); \
                     mb &= mb - 1u; \
-                    const uint sl = (t < 8) ? ((slot_lo >> (4 * t)) & 0xFu) : ((slot_hi >> (4 * (t - 8))) & 0xFu); \
+                    const uint sl = (t < 16) \
+                        ? ((t < 8) ? ((slot_lo >> (4 * t)) & 0xFu) : ((slot_hi >> (4 * (t - 8))) & 0xFu)) \
+                        : ((t < 24) ? ((slot_2 >> (4 * (t - 16))) & 0xFu) : ((slot_3 >> (4 * (t - 24))) & 0xFu)); \
                     const int pv = t * top_k + (int)sl; \
                     if (idx == 0) first_p = pv; \
                     slm_pairs[idx++] = pv; \
                 } \
-                for (; idx < 16; ++idx) slm_pairs[idx] = first_p; \
+                const int pad_lim = (idx + 7) & ~7; \
+                for (; idx < pad_lim && idx < 32; ++idx) slm_pairs[idx] = first_p; \
             } \
             barrier(CLK_LOCAL_MEM_FENCE); \
         } \

@@ -2224,6 +2224,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_moe_x4_dn_sh_        = l0_.get_kernel(mod_q4m128_, "qwen4_moe_x4_down_red_prerot_sh");
     k_moe_group_m8_        = l0_.get_kernel(mod_q4m128_, "qwen4_moe_group_m8");
     k_moe_group_m16_       = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_group_m16");
+    k_moe_group_m32_       = l0_.try_get_kernel(mod_q4m128_, "qwen4_moe_group_m32");
     k_moe_x4_gu_grp_       = l0_.get_kernel(mod_q4m128_, "qwen4_moe_x4_gu_silu_prerot_grp");
     k_moe_x4_dn_grp_       = l0_.get_kernel(mod_q4m128_, "qwen4_moe_x4_down_red_prerot_grp");
     k_moe_x4_dn_grp_routed_= l0_.get_kernel(mod_q4m128_, "qwen4_moe_x4_down_red_prerot_grp_routed");
@@ -3822,7 +3823,8 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     // M = 9..16 single-pass uses [4 * moe_grp_stride16_] (stride 128 for top_k <= 8, 256 for top_k <= 16).
     moe_grp_stride_   = (8 * cfg_.top_k <= 64) ? 64 : 128;
     moe_grp_stride16_ = (kMaxSingleVerifyM * cfg_.top_k <= 128) ? 128 : 256;
-    d_moe_grp_        = l0_.alloc_device((size_t)4 * moe_grp_stride16_ * sizeof(int), 64);
+    const size_t grp_ints = std::max((size_t)4 * (size_t)moe_grp_stride16_, (size_t)6 * 256u);
+    d_moe_grp_        = l0_.alloc_device(grp_ints * sizeof(int), 64);
     ph_moe.add(&d_moe_ntiles_, 64 * sizeof(int)); // [64] I32: one tile count per prefill wave
     ph_moe.add(&d_moe_xi8_,  (size_t)P_max * H);
     ph_moe.add(&d_moe_sx_,   (size_t)P_max * sizeof(float));
@@ -5291,7 +5293,7 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
 }
 
 void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1,
-                                  bool grp_ready, bool grp_m16, int grp_stride,
+                                  bool grp_ready, int grp_mode, int grp_stride,
                                   const void* ids_override, const Q4RsFuse* rs) {
     const auto& eg = lw.exp_gate_up;
     const auto& eu = lw.exp_exl3_up;
@@ -5317,11 +5319,11 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
 
     if (use_dec) {
         void* null_perm = nullptr;
-        const bool use_grp = grp_ready && M >= 2 && M <= kMaxSingleVerifyM && grp_stride > 0;
+        const bool use_grp = grp_ready && M >= 2 && (M <= kMaxSingleVerifyM || grp_mode == 2) && grp_stride > 0;
         void* grp_ptr = use_grp ? d_moe_grp_ : nullptr;
         const uint32_t gz = use_grp ? (uint32_t)std::min(P, grp_stride) : (uint32_t)P;
         const int gs_arg  = use_grp ? grp_stride : 0;
-        const int is_m16  = (use_grp && grp_m16) ? 1 : 0;
+        const int is_m16  = use_grp ? grp_mode : 0;
         const bool fuse_gu = (sg_slot == su_slot && eg.K == eu.K && eg.N == eu.N &&
                               (size_t)2 * (size_t)P * (size_t)eg.K <= exl3_a_f16_elems_);
 
@@ -6779,7 +6781,10 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         launch_dense_mlp(lw, x, out, M, exact_m1);
         return;
     }
-    if (exact_m1 && M > kMaxSingleVerifyM) {
+    static const bool disable_exl3_m32_grp = env_flag_on("XE_NO_EXL3_M32_GRP");
+    const bool exl3_global_m32 = (!disable_exl3_m32_grp && lw.exp_gate_up.is_exl3 && lw.moe_cache_idx < 0 &&
+                                  M > kMaxSingleVerifyM && M <= 32 && cfg_.top_k <= 8 && k_moe_group_m32_ != nullptr);
+    if (exact_m1 && M > kMaxSingleVerifyM && !exl3_global_m32) {
         // Wider than one exact pass: <= 16-row slices, each on the exact path of its width. A rotation the HC
         // fused for all M rows is not reused: every slice rotates its own rows (same FWHT, same bits).
         const int H = cfg_.hidden_size;
@@ -6853,14 +6858,15 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                                k_moe_group_m8_ != nullptr && (!top8 || k_router_group_m8_ != nullptr));
     const bool exl3_grp_m16 = (!disable_exl3_moe_grp && eg.is_exl3 && !mc && M > 8 && M <= kMaxSingleVerifyM &&
                                k_moe_group_m16_ != nullptr && (!top8 || k_router_group_m16_ != nullptr));
+    const bool exl3_grp_m32 = (!disable_exl3_moe_grp && exl3_global_m32);
     const bool m16_grp = m16_sp || exl3_grp_m16;
-    const int  gs   = m16_grp ? moe_grp_stride16_ : moe_grp_stride_;
+    const int  gs   = exl3_grp_m32 ? 256 : (m16_grp ? moe_grp_stride16_ : moe_grp_stride_);
     const bool routed_grp_x4 = (!fold_sh_cand && moe_grp_verify_ && M >= 2 && M <= moe_dec_max &&
                                 lw.exp_gate_up.bits == 4 && lw.exp_gate_up.K == H && lw.exp_gate_up.N == 2 * I);
     const bool will_group =
         (fold_sh_cand && ((moe_bf16_xmx_ > 0 && M >= (moe_bf16_xmx_ >= 2 ? 1 : 2) && M <= moe_dec_max) ||
                           (moe_grp_verify_ && M >= 2 && M <= 8))) ||
-        routed_grp_x4 || exl3_grp_m8 || exl3_grp_m16;
+        routed_grp_x4 || exl3_grp_m8 || exl3_grp_m16 || exl3_grp_m32;
     if (M == 1 && !will_group && !disable_router_fuse && !disable_bf16_fast_r &&
         top8 && k_router_gemv_m1_ != nullptr && d_router_cnt_ != nullptr &&
         (H & 127) == 0 && H >= 1024 && H <= 8192) {
@@ -6914,7 +6920,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         if (fuse_x_rot) x_rot_ready = true;
     } else {
         launch_bf16_linear(x, lw.router_w, d_router_logits_, M, cfg_.num_experts + 1, H);
-        if (will_group && top8) {
+        if (will_group && top8 && !exl3_grp_m32) {
             if (m16_grp) {
                 l0_.launch(k_router_group_m16_, 1u, 1u, 1u, 256u, 1u, 1u,
                            d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, d_moe_grp_, M, cfg_.num_experts);
@@ -6925,6 +6931,10 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         } else if (top8) {
             l0_.launch(k_router_from_lg_, (uint32_t)M, 1, 1, 16, 1, 1,
                        d_router_logits_, x, lw.sh_gate_w, d_topk_ids_, d_topk_w_, d_sh_gate_, H);
+            if (exl3_grp_m32) {
+                l0_.launch(k_moe_group_m32_, 1u, 1u, 1u, 256u, 1u, 1u,
+                           d_topk_ids_, d_moe_grp_, P, cfg_.num_experts, cfg_.top_k);
+            }
         } else {
             // E <= 512, top_k <= 16: one 256-thread workgroup per token (Flash-Next E=512, top_k=10).
             if (k_router_gen_ == nullptr) {
@@ -6932,7 +6942,10 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             }
             l0_.launch(k_router_gen_, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, cfg_.num_experts, cfg_.top_k);
-            if (will_group) l0_.launch(m16_grp ? k_moe_group_m16_ : k_moe_group_m8_, 1, 1, 1, (uint32_t)gs, 1, 1, d_topk_ids_, d_moe_grp_, P, cfg_.num_experts, cfg_.top_k);
+            if (will_group) {
+                l0_.launch(exl3_grp_m32 ? k_moe_group_m32_ : (m16_grp ? k_moe_group_m16_ : k_moe_group_m8_),
+                           1, 1, 1, (uint32_t)gs, 1, 1, d_topk_ids_, d_moe_grp_, P, cfg_.num_experts, cfg_.top_k);
+            }
         }
     }
     const int ue_layer = (lw.moe_layer >= 0) ? lw.moe_layer
@@ -7186,7 +7199,8 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     }
 
     if (eg.is_exl3) {
-        launch_exl3_moe(lw, x, out, M, exact_m1, exl3_grp_m8 || exl3_grp_m16, exl3_grp_m16, gs, ids_p, rs);
+        const int exl3_gmode = exl3_grp_m32 ? 2 : (exl3_grp_m16 ? 1 : 0);
+        launch_exl3_moe(lw, x, out, M, exact_m1, exl3_grp_m8 || exl3_grp_m16 || exl3_grp_m32, exl3_gmode, gs, ids_p, rs);
         return;
     }
 

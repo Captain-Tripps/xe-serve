@@ -2240,6 +2240,71 @@ kernel void qwen4_moe_group_m16(
     }
 }
 
+// Global M = 17..32 grouped MoE table (top_k <= 8, P <= 256 pairs, 1 WG of 256 threads).
+// Output layout [6 * gs]:
+//   [0*gs + u] = expert id e (or -1)
+//   [1*gs + u] = uint32 bitmask of tokens t in [0..31] routed to e
+//   [2*gs + u] = 4-bit top-k slots for tokens  0.. 7
+//   [3*gs + u] = 4-bit top-k slots for tokens  8..15
+//   [4*gs + u] = 4-bit top-k slots for tokens 16..23
+//   [5*gs + u] = 4-bit top-k slots for tokens 24..31
+kernel void qwen4_moe_group_m32(
+    global const int* Ids,  // [P]
+    global int*       Grp,  // [6 * gs]
+    const int P, const int E, const int top_k
+) {
+    local int s_e[256];
+    local int s_lead[256];
+    const int gs = (int)get_local_size(0);
+    const int q  = (int)get_local_id(0);
+    int e = -1;
+    if (q < P) {
+        const int id = Ids[q];
+        e = (id >= 0 && id < E) ? id : -1;
+    }
+    s_e[q] = e;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int lead = (e >= 0) ? 1 : 0;
+    for (int j = 0; j < q; ++j) {
+        if (s_e[j] == e) lead = 0;
+    }
+    s_lead[q] = lead;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int u = 0, n_groups = 0;
+    for (int j = 0; j < gs; ++j) {
+        n_groups += s_lead[j];
+        if (j < q) u += s_lead[j];
+    }
+    if (lead) {
+        uint mask = 0u, slot0 = 0u, slot1 = 0u, slot2 = 0u, slot3 = 0u;
+        for (int j = q; j < P; ++j) {
+            if (s_e[j] == e) {
+                const int t = j / top_k;
+                const uint sl = (uint)(j - t * top_k);
+                mask |= 1u << t;
+                if (t < 8)       slot0 |= sl << (4 * t);
+                else if (t < 16) slot1 |= sl << (4 * (t - 8));
+                else if (t < 24) slot2 |= sl << (4 * (t - 16));
+                else             slot3 |= sl << (4 * (t - 24));
+            }
+        }
+        Grp[u]          = e;
+        Grp[gs + u]     = (int)mask;
+        Grp[2 * gs + u] = (int)slot0;
+        Grp[3 * gs + u] = (int)slot1;
+        Grp[4 * gs + u] = (int)slot2;
+        Grp[5 * gs + u] = (int)slot3;
+    }
+    if (q >= n_groups) {
+        Grp[q]          = -1;
+        Grp[gs + q]     = 0;
+        Grp[2 * gs + q] = 0;
+        Grp[3 * gs + q] = 0;
+        Grp[4 * gs + q] = 0;
+        Grp[5 * gs + q] = 0;
+    }
+}
+
 // The 16 nibbles of one (wa, wb) word pair as floats, in q4_dot16_u4_pair_lane's lane order.
 inline void q4_unpack16_f(const uint wa, const uint wb, float wf[16]) {
     wf[0]  = (float)( wa        & 0xFu); wf[1]  = (float)((wa >>  8) & 0xFu);
