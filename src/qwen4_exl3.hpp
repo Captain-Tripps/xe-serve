@@ -107,8 +107,9 @@ inline constexpr size_t exl3_supertile_words(int K, int N, int bits2) noexcept {
 // =========================================================================
 
 enum class Exl3PrefillDtype {
-    Auto = 0, // Exact FP16 DPAS for routed MoE & dense EXL3 (measured +5.1%..8.8% faster & 0 dKL on 256-expert MoE vs W8xA8)
-    Int8 = 1, // Opt-in Zero-Bias INT8 (W8 x g128 A8) for all bits2 <= 10 (K <= 5); exact FP16 for bits2 >= 12 and lm_head
+    Auto = 0, // Routed MoE: exact FP16 DPAS (measured +5.1%..8.8% faster & 0 dKL on 256-expert MoE vs W8xA8).
+              // Dense EXL3 on the Qwen3 hybrid engine (exl3_dense_prefill_plan.hpp): INT8 L2-strip prefill for bits2 <= 10, exact FP16 above.
+    Int8 = 1, // Zero-Bias INT8 (W8 x g128 A8) for all bits2 <= 10 (K <= 5); exact FP16 for bits2 >= 12 and lm_head
     Fp16 = 2  // Exact FP16 DPAS everywhere
 };
 
