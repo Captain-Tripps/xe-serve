@@ -764,6 +764,7 @@ public:
     ze_kernel_handle_t k_qkv_gate_rope_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_mrope_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_rope_i8_ = nullptr;
+    ze_kernel_handle_t k_qkv_gate_rope_i8_v2_ = nullptr;
     ze_kernel_handle_t k_qkv_gate_mrope_i8_ = nullptr;
     ze_kernel_handle_t k_attn_gate_mul_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_ = nullptr;

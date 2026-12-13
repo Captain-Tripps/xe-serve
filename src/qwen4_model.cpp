@@ -2416,6 +2416,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     }
     k_qkv_gate_rope_= l0_.get_kernel(mod_gdn_, "qwen3_qkv_gate_norm_rope_store_bf16");
     k_qkv_gate_rope_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8");
+    k_qkv_gate_rope_i8_v2_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8_v2");
     mod_vis_        = l0_.load_module(kdir, "qwen4_vision");
     k_qkv_gate_mrope_= l0_.get_kernel(mod_vis_, "qwen4_qkv_gate_norm_mrope_store_bf16");
     k_qkv_gate_mrope_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_mrope_store_i8");
@@ -6378,9 +6379,17 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                        d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
                        d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
         } else if (kv_sym(Q4KvQuant::Int8)) {
-            l0_.launch(k_qkv_gate_rope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
-                       d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
-                       d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
+            static const bool no_qkv_i8_v2 = env_flag_on("XE_NO_QKV_I8_V2");
+            if (k_qkv_gate_rope_i8_v2_ != nullptr && !no_qkv_i8_v2) {
+                l0_.launch(k_qkv_gate_rope_i8_v2_, (uint32_t)(M >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)M, 1,
+                           M >= 16 ? 128 : 16, 1, 1,
+                           d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
+                           d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
+            } else {
+                l0_.launch(k_qkv_gate_rope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)M, 1, 128, 1, 1,
+                           d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
+                           d_q_, d_gate_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, Hq, Hkv, cfg_.rms_norm_eps);
+            }
         } else {
             l0_.launch(k_qkv_gate_rope_, (uint32_t)(M >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)M, 1, M >= 16 ? 128 : 16, 1, 1,
                        d_qkv_gate_, positions, d_inv_freq_, lw.q_norm, lw.k_norm,
@@ -12200,10 +12209,19 @@ void Qwen4Engine::enqueue_mtp_slots_body(const MtpSlotRequest* reqs, int num_slo
                            q_m, g_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
                            Hq, Hkv, cfg_.rms_norm_eps);
             } else if (kv_sym(Q4KvQuant::Int8)) {
-                l0_.launch(k_qkv_gate_rope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
-                           qkvg_m, pos_m, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
-                           q_m, g_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
-                           Hq, Hkv, cfg_.rms_norm_eps);
+                static const bool no_qkv_i8_v2 = env_flag_on("XE_NO_QKV_I8_V2");
+                if (k_qkv_gate_rope_i8_v2_ != nullptr && !no_qkv_i8_v2) {
+                    l0_.launch(k_qkv_gate_rope_i8_v2_, (uint32_t)(n >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)n, 1,
+                               n >= 16 ? 128 : 16, 1, 1,
+                               qkvg_m, pos_m, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
+                               q_m, g_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                               Hq, Hkv, cfg_.rms_norm_eps);
+                } else {
+                    l0_.launch(k_qkv_gate_rope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
+                               qkvg_m, pos_m, d_inv_freq_, mtp_layer_.q_norm, mtp_layer_.k_norm,
+                               q_m, g_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                               Hq, Hkv, cfg_.rms_norm_eps);
+                }
             } else {
                 l0_.launch(k_qkv_gate_rope_, (uint32_t)(n >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)n, 1,
                            n >= 16 ? 128 : 16, 1, 1,
@@ -14851,9 +14869,17 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                        qkvg_m, pos_m, d_inv_freq_, lw.q_norm, lw.k_norm,
                                        q_m, g_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], Hq, Hkv, cfg_.rms_norm_eps);
                         } else if (kv_sym(Q4KvQuant::Int8)) {
-                            l0_.launch(k_qkv_gate_rope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
-                                       qkvg_m, pos_m, d_inv_freq_, lw.q_norm, lw.k_norm,
-                                       q_m, g_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], Hq, Hkv, cfg_.rms_norm_eps);
+                            static const bool no_qkv_i8_v2 = env_flag_on("XE_NO_QKV_I8_V2");
+                            if (k_qkv_gate_rope_i8_v2_ != nullptr && !no_qkv_i8_v2) {
+                                l0_.launch(k_qkv_gate_rope_i8_v2_, (uint32_t)(n >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)n, 1,
+                                           n >= 16 ? 128 : 16, 1, 1,
+                                           qkvg_m, pos_m, d_inv_freq_, lw.q_norm, lw.k_norm,
+                                           q_m, g_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], Hq, Hkv, cfg_.rms_norm_eps);
+                            } else {
+                                l0_.launch(k_qkv_gate_rope_i8_, (uint32_t)(Hq + Hkv), (uint32_t)n, 1, 128, 1, 1,
+                                           qkvg_m, pos_m, d_inv_freq_, lw.q_norm, lw.k_norm,
+                                           q_m, g_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], Hq, Hkv, cfg_.rms_norm_eps);
+                            }
                         } else {
                             l0_.launch(k_qkv_gate_rope_, (uint32_t)(n >= 16 ? (Hq + Hkv + 7) / 8 : Hq + Hkv), (uint32_t)n, 1, n >= 16 ? 128 : 16, 1, 1,
                                        qkvg_m, pos_m, d_inv_freq_, lw.q_norm, lw.k_norm,
