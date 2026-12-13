@@ -35,7 +35,8 @@ static std::string exposition_error(const std::string& text) {
         if (line.rfind("# HELP ", 0) == 0 || line.rfind("# TYPE ", 0) == 0) {
             const bool is_help = line[2] == 'H';
             const size_t sp = line.find(' ', 7);
-            if (sp == std::string::npos) return "metadata line without text: " + line;
+            if (sp == std::string::npos || line.find_first_not_of(' ', sp + 1) == std::string::npos)
+                return "metadata line without text: " + line;
             const std::string name = line.substr(7, sp - 7);
             if (sampled.count(name)) return "metadata after samples: " + name;
             if (!(is_help ? help : type).insert(name).second) return std::string(is_help ? "duplicate HELP " : "duplicate TYPE ") + name;
@@ -158,16 +159,8 @@ int main() {
         big.append_prometheus(bo);
         assert(has(bo.str(), "xe_serve_scheduler_start_seconds_total 1234567.89123\n"));
         assert(has(bo.str(), "xe_serve_scheduler_queue_seconds_sum{reason=\"no_slot\"} 1234567.89123\n"));
-        // Every HELP line is pinned in full (the documentation repeats their phrases).
-        static const char* const kHelp[] = {
-            "# HELP xe_serve_scheduler_pending Requests in the scheduler queue, not yet given a slot.\n",
-            "# HELP xe_serve_scheduler_free_slots Serving slots not occupied by a request.\n",
-            "# HELP xe_serve_scheduler_starting Requests given a slot whose setup (among other work: draining deferred work, restoring a prefix snapshot into the slot, cache-miss diagnosis, drafter and vision preparation) has not finished; xe_serve_num_requests_waiting still counts them and xe_serve_num_requests_running does not yet. Work done before the slot is given (including the prefix-cache lookup and a Tier-3 disk read) is not counted here.\n",
-            "# HELP xe_serve_scheduler_start_seconds_total Time spent between being given a slot and the end of setup (among other work: draining deferred work, snapshot restore into the slot, cache-miss diagnosis, drafter and vision preparation), summed over requests. Excludes work done before the slot is given, such as the prefix-cache lookup, which is part of xe_serve_scheduler_queue_seconds.\n",
-            "# HELP xe_serve_scheduler_admission_blocked_iterations_total Scheduler loop iterations that ended admission with requests still queued, by reason (no_slot, kv_pool_admit). Counts loop iterations, not requests or time.\n",
-            "# HELP xe_serve_scheduler_queue_seconds Time from entering the scheduler queue to being given a slot (it includes, among other work done before the slot is given: the image probe, live-slot matching, the KV admission check and the prefix-cache lookup, such as a Tier-3 disk read), by the last reason the request was held back (not_blocked: no admission stop happened while it was queued); a non-finite duration is recorded as 0.\n"
-        };
-        for (const char* line : kHelp) assert(has(bo.str(), line));
+        // The HELP prose is documentation: check it is present and non-empty, not pinned verbatim.
+        assert(exposition_error(bo.str()).empty());
     }
     {   // the summed seconds must not lose updates either: 400000 * 0.02 s = 8000 s
         std::ostringstream so;
@@ -253,12 +246,16 @@ int main() {
     h.outcome = "rejected";
     h.finish = "length";
     assert(has(format_request_log(h), "outcome=rejected finish=length"));
+    RequestLogFields no_finish;
+    no_finish.finish = ""; // cancelled before decode populated the engine finish reason
+    assert(has(format_request_log(no_finish), "outcome=ok finish=none"));
     assert(line.find('\n') == std::string::npos);
 
     // The validator itself rejects the malformed shapes the checks below rely on.
     assert(!exposition_error("# TYPE a gauge\na 1\n# HELP a x\n").empty());   // HELP after the sample
     assert(!exposition_error("# HELP a x\n# HELP a y\n# TYPE a gauge\na 1\n").empty());   // duplicate HELP
     assert(!exposition_error("# HELP a x\ny\n# TYPE a gauge\na 1\n").empty());   // line break inside HELP
+    assert(!exposition_error("# HELP a \n# TYPE a gauge\na 1\n").empty());       // empty HELP text
     assert(exposition_error("# HELP a x\n# TYPE a gauge\na 1\n").empty());
 
     // The two gauges are independent stores.

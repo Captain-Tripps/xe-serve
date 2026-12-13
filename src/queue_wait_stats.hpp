@@ -204,7 +204,7 @@ inline std::string format_request_log(const RequestLogFields& f) {
     s += std::string(" queue_ms=") + ms;
     s += std::string(" wait_reason=") + queue_wait_reason_name(f.wait_reason);
     s += " outcome=" + std::string(f.outcome);
-    s += " finish=" + std::string(f.finish);
+    s += " finish=" + std::string(f.finish.empty() ? std::string_view("none") : f.finish);
     return s;
 }
 
