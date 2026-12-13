@@ -150,6 +150,8 @@ public:
     std::vector<int> vmem_free_chunks_;
     std::vector<VmemRange> vmem_ranges_;
     mutable std::mutex vmem_mu_;
+    std::string last_vmem_op_;
+    ze_result_t last_vmem_result_ = ZE_RESULT_SUCCESS;
 
 private:
     // Unmaps the range's pages above `keep_chunks`, top down, updating the book-keeping page by page.
@@ -209,6 +211,15 @@ public:
     size_t vmem_chunk_bytes() const {
         std::lock_guard<std::mutex> lk(vmem_mu_);
         return vmem_chunk_bytes_;
+    }
+    // Formatted driver refusal from the latest failed physical-page create/map, or empty when the last
+    // ensure request stopped for capacity rather than a driver error.
+    std::string vmem_last_failure() const {
+        std::lock_guard<std::mutex> lk(vmem_mu_);
+        if (last_vmem_op_.empty()) return {};
+        char hex[32];
+        std::snprintf(hex, sizeof(hex), "0x%08x", static_cast<unsigned>(last_vmem_result_));
+        return " (L0 driver refused " + last_vmem_op_ + ": " + hex + ")";
     }
     // Grow request: range `range_id` must have its first `byte_end` bytes mapped.
     struct VmemGrow {

@@ -61,11 +61,12 @@ public:
     uint64_t max_chunks = 0;        // pool size
     int capacity_tokens = 0;        // largest single request the pool can hold
 
-    Q4KvPoolExhausted(int slot, int needed, uint64_t need_chunks, uint64_t free_ch, uint64_t max_ch, int capacity_tok)
+    Q4KvPoolExhausted(int slot, int needed, uint64_t need_chunks, uint64_t free_ch, uint64_t max_ch, int capacity_tok,
+                      const std::string& driver_detail = {})
         : std::runtime_error("Unified KV pool exhausted on slot " + std::to_string(slot) + ": growing to " +
                              std::to_string(needed) + " tokens needs " + std::to_string(need_chunks) +
                              " more chunks, " + std::to_string(free_ch) + " of " + std::to_string(max_ch) +
-                             " are free (largest single request " + std::to_string(capacity_tok) +
+                             " are free" + driver_detail + " (largest single request " + std::to_string(capacity_tok) +
                              " tokens; use --kv-quant int8 or int4, reduce --max-concurrent, or increase --kv-pool-mb)"),
           slot_id(slot), needed_tokens(needed), needed_chunks(need_chunks), free_chunks(free_ch), max_chunks(max_ch),
           capacity_tokens(capacity_tok) {}
@@ -1348,6 +1349,7 @@ public:
         bool active = false;
         int len = 0;
         bool has_mtp = false;
+        int32_t mtp_next_token = -1;
         size_t total_bytes = 0;
         Q4PrefixCache* cache = nullptr;
         std::vector<int32_t> tokens;
@@ -1427,7 +1429,7 @@ public:
     Q4RankSnapshot finish_async_rank_snapshot();
     void cancel_async_rank_snapshot() noexcept;
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
-                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {});
+                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry();
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
@@ -1540,6 +1542,20 @@ public:
     // temperature and whether the row holds a NaN (kernels/xe2_ops.cl logit_mass_f32_stage1/2), for
     // Sampler::sample_nucleus_from_topk.
     void read_top64_and_mass(float temperature, GpuTop64Mass& out);
+    // The draft head writes only this prefix of the shared logits buffer.
+    // Its tail can still contain target logits from the previous verify.
+    int read_mtp_logits(float* dst, int rows = 1) {
+        if (dst == nullptr || rows < 1 || rows > max_decode_batch_)
+            throw std::invalid_argument("read_mtp_logits: invalid destination or row count");
+        const int n = q4_mtp_logit_count(has_shadow_lm_head_, lm_head_draft_.N, vocab_local_, cfg_.vocab_size);
+        const float* src = static_cast<const float*>(d_logits_);
+        for (int r = 0; r < rows; ++r) {
+            l0_.d2h(dst + (size_t)r * (size_t)cfg_.vocab_size,
+                    src + (size_t)r * (size_t)n, (size_t)n * sizeof(float));
+        }
+        l0_.sync();
+        return n;
+    }
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
@@ -1882,6 +1898,7 @@ public:
         Q4PrefixCache* cache = nullptr;
         std::vector<int32_t> tokens;
         bool include_mtp = false;
+        int32_t mtp_next_token = -1;
         int split_len = 0;
         std::vector<Qwen4ImageKey> images;
     } pending_group_snap_;
@@ -1966,7 +1983,7 @@ public:
     // is bit-identical to that cold run.
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
-                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {});
+                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry();
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
@@ -2047,6 +2064,10 @@ public:
     void mtp_forward_slots(const Qwen4Engine::MtpSlotRequest* reqs, int num_slots, bool from_target_h,
                            int* out_next_tokens, bool compute_topk = true);
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs);
+    int read_mtp_logits(float* dst, int rows = 1) {
+        if (!last_was_mtp_) throw std::runtime_error("MTP logits require a preceding draft");
+        return ranks_[0]->read_mtp_logits(dst, rows);
+    }
     void read_all_logits(float* dst, int rows);
     void read_logits_row(int row, float* dst);
 };
@@ -2111,7 +2132,7 @@ public:
     void restore_prefix_entry(const Q4PrefixEntry& entry);
     std::shared_ptr<Q4PrefixEntry> capture_prefix_prefix(const std::vector<int32_t>& prompt, int len, bool include_mtp);
     void enqueue_async_prefix_entry(Q4PrefixCache& cache, std::vector<int32_t> tokens, bool include_mtp,
-                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {});
+                                    int split_len = 0, std::vector<Qwen4ImageKey> images = {}, int mtp_next_token = -1);
     void flush_async_prefix_entry();
     void init_slot_pool(int max_slots);
     void select_slot(int slot_id);
@@ -2187,6 +2208,7 @@ public:
         throw std::runtime_error("Fail-closed: MTP is not supported with --pp");
     }
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs) { ranks_.back()->read_topk_logits(M, K, out_vals, out_idxs); }
+    int read_mtp_logits(float*, int = 1) { throw std::runtime_error("MTP is not supported with --pp"); }
     void read_all_logits(float* dst, int rows) { ranks_.back()->read_all_logits(dst, rows); }
     void read_logits_row(int row, float* dst) { ranks_.back()->read_logits_row(row, dst); }
 };
