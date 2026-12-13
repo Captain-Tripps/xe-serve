@@ -1064,6 +1064,111 @@ inline std::vector<uint16_t> exl3_unpack_matrix_bf16(const uint16_t* raw_u16,
     return out;
 }
 
+// Fast multi-threaded cache-tiled EXL3 mul1 -> [out_N, out_K] BF16 unpacker with optional
+// 128-padded source cropping (e.g., Vision ViT linear_fc1/fc2 padded 4304 -> 4352).
+// Computes W(in, out) = diag(suh) * H128 * T * H128 * diag(svh) and writes transposed
+// [out_N, out_K] BF16 (RTNE) into out_bf16 using only ~64 KiB scratch per worker thread.
+inline void exl3_unpack_matrix_bf16_crop(const uint16_t* raw_u16,
+                                         const float* suh,
+                                         const float* svh,
+                                         int full_K, int full_N,
+                                         int out_K, int out_N,
+                                         int bits2,
+                                         uint16_t* out_bf16,
+                                         int num_threads = 0) {
+    if (!exl3_valid_bits2(bits2) ||
+        full_K <= 0 || (full_K & 127) != 0 || full_N <= 0 || (full_N & 127) != 0 ||
+        out_K <= 0 || out_K > full_K || out_N <= 0 || out_N > full_N) {
+        throw std::runtime_error("Fail-closed: exl3_unpack_matrix_bf16_crop invalid geometry/bits2 (full=" +
+                                 std::to_string(full_K) + "x" + std::to_string(full_N) +
+                                 ", out=" + std::to_string(out_K) + "x" + std::to_string(out_N) +
+                                 ", bits2=" + std::to_string(bits2) + ")");
+    }
+    if (!raw_u16 || !suh || !svh || !out_bf16) {
+        throw std::runtime_error("Fail-closed: exl3_unpack_matrix_bf16_crop null pointer");
+    }
+    const auto& lut  = exl3_mul1_lut();
+    const auto  win  = exl3_make_bit_windows(bits2);
+    const int n_kblk = (out_K + 127) / 128;
+    const int n_nblk = (out_N + 127) / 128;
+    const int full_tn = full_N / 16;
+    const int nw16   = 8 * bits2;
+    const int nwords = 4 * bits2;
+
+    auto run_nblks = [&](int nb0, int nb1) {
+        alignas(64) float tile128[128 * 128];
+        for (int nb = nb0; nb < nb1; ++nb) {
+            const int n0 = nb * 128;
+            const int n_lim = std::min(128, out_N - n0);
+            const float* sv_blk = svh + n0;
+            for (int kb = 0; kb < n_kblk; ++kb) {
+                const int k0 = kb * 128;
+                const int k_lim = std::min(128, out_K - k0);
+                const float* su_blk = suh + k0;
+
+                for (int kt = 0; kt < 8; ++kt) {
+                    const size_t tr_row = static_cast<size_t>(kb * 8 + kt) * static_cast<size_t>(full_tn) +
+                                          static_cast<size_t>(nb * 8);
+                    for (int nt = 0; nt < 8; ++nt) {
+                        const uint16_t* tsrc = raw_u16 + (tr_row + static_cast<size_t>(nt)) * static_cast<size_t>(nw16);
+                        exl3_decode_tile16_fast(tsrc, nwords, win, lut,
+                                                tile128 + static_cast<size_t>(kt * 16) * 128u + static_cast<size_t>(nt * 16),
+                                                128u);
+                    }
+                }
+
+                // Left H128 along K
+                for (int len = 1; len < 128; len <<= 1) {
+                    for (int i = 0; i < 128; i += 2 * len) {
+                        for (int j = 0; j < len; ++j) {
+                            float* r0 = tile128 + static_cast<size_t>(i + j) * 128u;
+                            float* r1 = tile128 + static_cast<size_t>(i + j + len) * 128u;
+                            for (int c = 0; c < 128; ++c) {
+                                const float a = r0[c];
+                                const float b = r1[c];
+                                r0[c] = a + b;
+                                r1[c] = a - b;
+                            }
+                        }
+                    }
+                }
+
+                // Apply 1/sqrt(128), then suh[k] (matching exl3_unpack_matrix_bf16 bit-for-bit),
+                // Right H128 along N, svh[n], transpose -> out_bf16[out_N, out_K]
+                const float inv_s128 = 1.0f / std::sqrt(128.0f);
+                for (int k = 0; k < k_lim; ++k) {
+                    float* row = tile128 + static_cast<size_t>(k) * 128u;
+                    const float su = su_blk[k];
+                    for (int c = 0; c < 128; ++c) row[c] = (row[c] * inv_s128) * su;
+                    exl3_fwht_inplace(row, 128);
+                    const size_t k_col = static_cast<size_t>(k0 + k);
+                    for (int c = 0; c < n_lim; ++c) {
+                        out_bf16[static_cast<size_t>(n0 + c) * static_cast<size_t>(out_K) + k_col] =
+                            exl3_f32_to_bf16_rtne(row[c] * sv_blk[c]);
+                    }
+                }
+            }
+        }
+    };
+
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    int nt = (num_threads > 0) ? num_threads : std::max(1, std::min(16, hw > 0 ? hw : 4));
+    nt = std::max(1, std::min(nt, n_nblk));
+    if (nt <= 1 || static_cast<size_t>(out_K) * static_cast<size_t>(out_N) < (1ULL << 18)) {
+        run_nblks(0, n_nblk);
+        return;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(nt - 1));
+    for (int t = 1; t < nt; ++t) {
+        const int nb0 = (t * n_nblk) / nt;
+        const int nb1 = ((t + 1) * n_nblk) / nt;
+        workers.emplace_back([=]() { run_nblks(nb0, nb1); });
+    }
+    run_nblks(0, n_nblk / nt);
+    for (auto& w : workers) w.join();
+}
+
 // =========================================================================
 // CPU EXL3 Embedding Ring Unpacker (matches bench_sota_trellis_pareto.py)
 //   trellis: [vocab_size, row_words] int16/uint16

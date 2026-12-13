@@ -55,7 +55,7 @@ Previously, `xe-serve` relied on our own `XeBit` format. Before `v0.15.0`, we te
    - `10–12 GB` max speed (beats XeBit4.3 on B580): `--revision 3.17bpw_h4_ng8`
 2. **Reuse your existing PLE table and drafter** (`ngram_int8_row128.bin`, `ngram_lm4_row128.bin`, `qwen4_mtp_1207_xebit4.safetensors`, or `DFlash-2`).
    - *Optional lossless PLE (`0` extra VRAM):* `ngram_bf16.bin` (`38.15 GiB`, 64+ GB RAM or `--ngram-residency nvme`), exported via `python3 tools/export_qwen4_ngrams.py --bf16-dir <BF16 dir> --out-dir <dir> --formats bf16`.
-3. **Launch with the right flags for your card** (incompatible embedded vision & EXL3 `mtp3.safetensors` auto-disable cleanly; pass `--mtp-weights` for `1207` MTP or `--vision` for BF16 images):
+3. **Launch with the right flags for your card** (embedded `F16`/EXL3 `mul1` Qwen4 vision loads natively out of the box — pass `--no-vision` on 10–12 GB cards or for `1M` context, and `--mtp-weights` for `1207` MTP since EXL3 `mtp3.safetensors` auto-disables cleanly):
 ```bash
 # 10-12 GB (B570 / B580, 32 GB RAM; use --moe-host-gb 4 on 16 GB RAM)
 xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.65 --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_lm4_row128.bin \

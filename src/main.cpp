@@ -7036,9 +7036,10 @@ static int run_main(int argc, char** original_argv) {
     // alone is a default. Resolved once: the auto-sizers and both serving paths read it.
     std::string vision_weights_path = (qwen4_moe_type && !no_vision)
         ? xe2::vision::discover_vision_weights_path(model_dir, vision_path) : std::string();
-    // Upstream EXL3 Qwen4 checkpoints often embed non-BF16 (e.g. F16/trellis) model.visual.* tensors.
-    // When vision was auto-discovered (not requested via --vision or --image), auto-disable it cleanly
-    // instead of failing text startup; explicit --vision / --image still fails closed.
+    // Upstream checkpoints can occasionally embed unsupported (e.g. non-mul1 EXL3 or corrupt) model.visual.* tensors.
+    // Standard BF16, F16/F32, and EXL3 mul1 vision weights validate and load natively; when auto-discovered vision
+    // fails validation (and the user did not pass --vision or --image), auto-disable it cleanly instead of failing
+    // text startup; explicit --vision / --image still fails closed.
     if (!vision_weights_path.empty() && !want_vision && vision_path.empty() && cli_image_paths.empty() &&
         vision_weights_path == model_dir) {
         try {
