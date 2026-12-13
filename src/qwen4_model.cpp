@@ -3491,7 +3491,18 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
     }
     if (!no_mtp && !pp_stage() && mtp_src->has("mtp.pre_fc_norm_embedding.weight")) {
-        cfg_.has_mtp = true;
+        const bool mtp_is_exl3_trellis = mtp_src->has("mtp.fc_embedding.trellis") &&
+                                         !mtp_src->has("mtp.fc_embedding.q_pack") &&
+                                         !mtp_src->has("mtp.fc_embedding.weight");
+        if (mtp_is_exl3_trellis && mtp_src == &st) {
+            if (tp_rank_ == 0) {
+                std::fprintf(stderr,
+                    "[Qwen4-MTP] Auto-disabled embedded EXL3 MTP weights (trellis MTP is not yet supported); "
+                    "pass --mtp-weights <qwen4_mtp_1207_xebit4.safetensors> for MTP or --no-mtp to silence.\n");
+            }
+        } else {
+            cfg_.has_mtp = true;
+        }
     }
     if (cfg_.has_mtp && tp_rank_ == 0) {
         const SafetensorsStore& mst = *mtp_src;

@@ -15,11 +15,10 @@ Pick your card and RAM, copy one recipe. Every number carries its provenance tag
 
 | Card | RAM | Model | PLE table | Key flags | Measured |
 |---|---|---|---|---|---|
-| **B570** (10 GB) | 16 GB | XeBit4.3 | `LM4` | `--moe-cache-slots auto --moe-host-gb 4 --no-vision` | `VRAM-cap sim on B70`: `66.6–93.1 tok/s` (`9.2 GiB`, `ndiff = 0`); native B570 untested |
-| **B570** | 32 GB | XeBit4.3 | `INT8` | `--moe-cache-slots auto --no-mtp --no-vision` | `VRAM-cap sim on B70`: `101.4 tok/s` serial (`9.2 GiB`, `K=93`, `97.0%` hit) |
-| **B580** (12 GB) | 16 GB | XeBit4.3 | `LM4` | `--moe-host-gb 4 --mtp-k 2` | Same flags as B570 16 GB; B580 at `11.2 GiB` with 4 GiB RAM not re-measured in `v0.15.0`. `VRAM-cap sim on B70` (16 GB RAM PC row below) |
-| **B580** | 32 GB | XeBit4.3 | `LM4` | `--moe-host-gb 14 --mtp-k 2` (`~23 GiB` RAM, `0` NVMe expert reads) | `VRAM-cap sim on B70` (`11.2 GiB`): `91.92` serial, `119.66` MTP-K2. Native `#49`: `98–123` MTP |
-| **Pro B50** (16 GB) | 32 GB | XeBit4.3 | `INT8` | `--moe-host-gb 14 --mtp-k 2` | `VRAM-cap sim on B70` (`15.0 GiB`): `98.34` serial, `143.68` MTP-K2. Native `#74`: `103.7` DFlash-2 |
+| **B570** (10 GB) | 16–32 GB | **EXL3 3.65** / **3.17** or XeBit4.3 | `LM4` / `INT8` | `--moe-cache-slots auto --moe-host-gb 4\|14 --no-vision` | `VRAM-cap sim on B70` (`9.2 GiB`, `host 14`): `EXL3 3.17` `94.18` / `123.66` MTP-K2; `EXL3 3.65` `88.12` / `101.89`; XeBit4.3 `66.6–101.4` (`v0.6.0`); native B570 untested |
+| **B580** (12 GB) | 16 GB | **EXL3 3.65** / XeBit4.3 | `LM4` | `--moe-host-gb 4 --mtp-k 2` | Same flags as B570 16 GB; `VRAM-cap sim on B70` (16 GB RAM PC row below) |
+| **B580** | 32 GB | **EXL3 3.65** (quality), **EXL3 3.17** (speed), or XeBit4.3 | `LM4` | `--moe-host-gb 14 --mtp-k 2` (`~23 GiB` RAM, `0` NVMe expert reads) | `VRAM-cap sim on B70` (`11.2 GiB`): **`EXL3 3.17`** `94.32` / **`122.13`** MTP-K2 (beats XeBit4.3 `91.92` / `119.66`); **`EXL3 3.65`** `89.51` / `110.57` (`-40%` coding KL vs XeBit4.3). Native `#49` XeBit4.3: `98–123` MTP |
+| **Pro B50** (16 GB) | 32 GB | **EXL3 3.65** / **3.17** or XeBit4.3 | `INT8` | `--moe-host-gb 14 --mtp-k 2` | `VRAM-cap sim on B70` (`15.0 GiB`): `EXL3 3.17` `95.03` / `125.24`, `EXL3 3.65` `89.63` / `115.65`, XeBit4.3 `98.34` / `143.68`. Native `#74`: `103.7` DFlash-2 |
 | **Pro B50** | 32 GB+ | **EXL3 4.17** | `INT8` | `--moe-host-gb 16 --mtp-k 2` (full `15.15 GiB` mirror) | `VRAM-cap sim on B70`: `92.97` serial, `123.49` MTP-K2. At `14`: `43.40` / `51.20` (Tier-3 NVMe) |
 | **Pro B60** (24 GB) | 32 GB+ | **EXL3 4.17**, 100% resident | `INT8` | `--max-concurrent 4 --mtp-k 3 --prefill-layer-slice 2` | `VRAM-cap sim on B70` (`22.8 GiB`): `124.53` serial, `175.21` MTP-K2, `18.32 GiB`, `+0.51 GiB` KV vs XeBit4.9. Native `#133`: XeBit4.9 `105.1` |
 | **1× B65 / B70** (32 GB) | 32 GB+ | **EXL3 4.17** or XeBit4.9 | `INT8` or `BF16` | `--dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8` | Native B70: EXL3 `125.14` serial, `219.39` MTP-K2, `298.19` DFlash-7; XeBit4.9 `125.41` / `233.17` / `272.69` |

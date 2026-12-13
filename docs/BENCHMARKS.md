@@ -81,15 +81,16 @@ Gemma-4 stays on exact FP16 because its 48 layers with BF16 residual and logit s
 
 | Cap (card) | Format | VRAM alloc | Serial | `4K` prefill | MTP `K=2` | `ndiff` |
 |---|---|---:|---:|---:|---:|---|
-| `11.2 GiB` (B580) | EXL3 / XeBit4.3 | `8.71` / `8.71 GiB` | `80.50` / **`91.92`** | `1,452.4` / `2,949.7` | `95.94` / **`119.66`** | `0` |
-| `15.0 GiB` (Pro B50), `--moe-host-gb 14` | EXL3 | `12.51 GiB` | `43.40` cold (`97.24` warm) | `598.5` | `51.20` | `0` |
-| `15.0 GiB` (Pro B50), `--moe-host-gb 16` | EXL3 | `12.51 GiB` | **`92.97`** | n/a | **`123.49`** | `0` |
+| `9.2 GiB` (B570), `--moe-host-gb 14` | EXL3 `3.65` / `3.17` | `7.48` / `7.48 GiB` | `88.12` / **`94.18`** | n/a | `101.89` / **`123.66`** | `0` |
+| `11.2 GiB` (B580), `--moe-host-gb 14` | EXL3 `4.17` / `3.65` / `3.17` / XeBit4.3 | `8.71 GiB` | `80.50` / `89.51` / **`94.32`** / `91.92` | `1,452` (`4.17`) / `2,950` (`XB`) | `95.94` / `110.57` / **`122.13`** / `119.66` | `0` |
+| `15.0 GiB` (Pro B50), `--moe-host-gb 14` | EXL3 `4.17` (spills) / `3.65` / `3.17` | `12.51 GiB` | `43.40` / `89.63` / **`95.03`** | `598.5` (`4.17`) | `51.20` / `115.65` / **`125.24`** | `0` |
+| `15.0 GiB` (Pro B50), `--moe-host-gb 16` | EXL3 `4.17` | `12.51 GiB` | **`92.97`** | n/a | **`123.49`** | `0` |
 | `15.0 GiB` (Pro B50), `--moe-host-gb 14` | XeBit4.3 | `12.51 GiB` | `98.34` | `2,310.6` | `143.68` | `0` |
-| `15.0 GiB`, 16 GB RAM PC, `--moe-host-gb 4` | EXL3 / XeBit4.3 | `13.50 GiB` | `44.13` / `46.51` | n/a | n/a | `0` vs resident |
-| `22.8 GiB` (Pro B60), 100% resident | EXL3 | **`18.32 GiB`** (`3.48` KV) | `124.53` | `11,543.1` | `175.21` | `0` |
+| `15.0 GiB`, 16 GB RAM PC, `--moe-host-gb 4` | EXL3 `4.17` / XeBit4.3 | `13.50 GiB` | `44.13` / `46.51` | n/a | n/a | `0` vs resident |
+| `22.8 GiB` (Pro B60), 100% resident | EXL3 `4.17` / `3.65` / `3.17` | `18.32` / `15.33` / `13.40 GiB` (`3.48` / `5.35` / `7.29` KV) | `124.53` / `125.10` / **`125.31`** | `11,543.1` (`4.17`) | `175.21` / `181.47` / **`196.51`** | `0` |
 | `22.8 GiB` (Pro B60), 100% resident | XeBit4.9 | `18.83 GiB` (`2.97` KV) | `125.66` | `11,409.2` | `198.66` | `0` |
 
-EXL3 routed experts are `15.15 GiB` vs `13.55 GiB` for XeBit4.3, so on 12–16 GB cards XeBit4.3 keeps more expert slots. EXL3 `--moe-host-gb 14` spills to `XEPK v1` NVMe (zero-bounce `O_DIRECT`); `16` pins the full mirror (`2.14×` serial, `2.41×` MTP). On the B60 cap EXL3 saves `0.51 GiB` and gives `+17.2%` KV. B60 prefill at `32K` / `128K`: EXL3 `10,463.6` / `9,566.6`, XeBit4.9 `10,438.6` / `9,494.5`. `--prefill-layer-slice 2` `p99` TBT: EXL3 `81.35 → 14.12 ms` (`5.76×`), XeBit4.9 `77.11 → 14.32 ms` (`5.38×`).
+EXL3 `4.17` routed experts are `15.15 GiB` (needing `--moe-host-gb 16` on Pro B50 to avoid `XEPK v1` NVMe spillover), while **`EXL3 3.65`** (`13.27 GiB` experts, `-40%` net coding error vs XeBit4.3) and **`EXL3 3.17`** (`11.40 GiB` experts, beating XeBit4.3 on B580 plain & MTP-K2) fit inside `--moe-host-gb 14` with `4,861` / `5,714` global GPU cache slots at `11.2 GiB`. On the B60 cap `EXL3 4.17` saves `0.51 GiB` (`+17.2%` KV) and `EXL3 3.65` unlocks `5.35 GiB` KV (`+54%`). B60 prefill at `32K` / `128K`: EXL3 `4.17` `10,463.6` / `9,566.6`, XeBit4.9 `10,438.6` / `9,494.5`. `--prefill-layer-slice 2` `p99` TBT: EXL3 `81.35 → 14.12 ms` (`5.76×`), XeBit4.9 `77.11 → 14.32 ms` (`5.38×`).
 
 ## 6. Community native receipts
 

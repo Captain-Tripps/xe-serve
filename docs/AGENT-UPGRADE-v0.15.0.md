@@ -42,9 +42,9 @@ Previously, `xe-serve` relied on our own `XeBit` format. Before `v0.15.0`, we te
 | Your GPU | Best Choice | Why |
 |---|---|---|
 | **B65 / B70 (`32 GB`)** | **Switch to `EXL3 4.17`** (`17.19 GiB`) | Higher accuracy, `-1.08 GiB` weights, matches `XeBit4.9` speed, `1M` `k8v4` fits |
-| **Pro B60 (`24 GB`)** | **Switch to `EXL3 4.17`** (100% resident) | `VRAM-cap sim on B70`: `-0.51 GiB` total VRAM (`+17.2%` KV headroom), `124.5` serial / `175.2` MTP-K2 |
-| **Pro B50 (`16 GB`, 32 GB+ RAM)** | **`EXL3 4.17` with `--moe-host-gb 16`** or `XeBit4.3` (`14`) | `VRAM-cap sim on B70`: EXL3 needs `16` (`15.15 GiB` experts) → `93.0` / `123.5` MTP-K2 (`14` spills to NVMe: `43.4` / `51.2`) |
-| **B570 / B580 (`10–12 GB`)** | **Keep `XeBit4.3` for now** | `XeBit4.3` experts are smaller (`13.55` vs `15.15 GiB`), so more fit on GPU (`VRAM-cap sim on B70`: `91.9` vs `80.5 tok/s`) |
+| **Pro B60 (`24 GB`)** | **`EXL3 4.17`** (or **`EXL3 3.65`** for max context) | `VRAM-cap sim on B70`: `4.17` saves `-0.51 GiB` (`+17.2%` KV); `3.65` gives `5.35 GiB` KV (`+54%`) at `125.1` / `181.5` MTP-K2 |
+| **Pro B50 (`16 GB`, 32 GB+ RAM)** | **`EXL3 4.17` (`--moe-host-gb 16`)**, **`EXL3 3.65` (`14`)**, or `XeBit4.3` (`14`) | `VRAM-cap sim on B70`: `4.17` needs `16` (`93.0` / `123.5` MTP-K2); `3.65` (`13.27 GiB` experts) & `3.17` (`11.40 GiB`) fit `14` (`89.6–95.0` / `115.7–125.2` MTP-K2) |
+| **B570 / B580 (`10–12 GB`)** | **`EXL3 3.65`** (quality) · **`EXL3 3.17`** (speed) · or `XeBit4.3` | `VRAM-cap sim on B70` (`11.2 GiB`): **`EXL3 3.17`** (`94.3` / **`122.1`** MTP-K2) beats `XeBit4.3` (`91.9` / `119.7`); **`EXL3 3.65`** (`89.5` / `110.6`, `4,861` slots) is smaller and has `-40%` net coding error vs `XeBit4.3` (`EXL3 4.17` is larger: `80.5` / `95.9`) |
 | **2× B60 / B65 / B70 (`--tp 2`)** | **`EXL3 4.17 --tp 2`** | Native `2× B70`: `13,909–15,502` prefill, `149.0` decode, `241.3` MTP-K2 |
 
 ### How to Switch Qwen4 from XeBit to EXL3 (3 Steps)

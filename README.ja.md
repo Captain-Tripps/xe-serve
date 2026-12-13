@@ -43,7 +43,7 @@ xe-serve quickstart
 # `hf` コマンド未導入なら先に入れておく（Ubuntu 24.04 以降は --break-system-packages を付与）：
 pip3 install --user huggingface_hub
 
-# モデルを 1 つ選ぶ：10–16 GB のカードは XeBit4.3、24–32 GB のカードは EXL3 4.17（v0.15.0 新規、変換不要）、XeBit4.9 も可
+# モデルを 1 つ選ぶ：10–16 GB のカードは EXL3 3.65/3.17 または XeBit4.3、24–32 GB のカードは EXL3 4.17（変換不要）または XeBit4.9
 hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17   # 17.19 GiB
 hf download SergiioB/Qwen4-35B-A3B-XeBit4.3 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.3   # 16.24 GiB
 hf download SergiioB/Qwen4-35B-A3B-XeBit4.9 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.9   # 18.74 GiB
@@ -123,7 +123,7 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 | **1× Arc Pro B70 (32 GB)** | 開発者 `v0.15.0`（`T=1.0, P=0.95, K=20`）、コミュニティ [`#143`](https://github.com/SergiioB/xe-serve/issues/143)（`@dtarkent2-sys`、`v0.14.1`）& [`#93`](https://github.com/SergiioB/xe-serve/issues/93) | `Qwen4` EXL3 4.17 / XeBit4.9 & `180B` Flash-Next | EXL3 **`125.1`** シリアル · **`219.4`** MTP-K2 · **`298.2`** DFlash-7 · prefill **`11,570 -> 8,873`**（`4K -> 256K`）· XeBit4.9 `C=32` **`604.3`** · `#143` **`131.8` / `179.4`** シリアル / MTP-K2 · `#93` **`154.0 tok/s` @ `505K`**（`k8v4`） |
 | **2× Arc Pro B70 (64 GB)** | 開発者 `v0.15.0`（EXL3 `--tp 2`、`T=1.0, P=0.95, K=20`） | `Qwen4` EXL3 4.17 | P2P prefill **`13,909 / 15,410 / 15,502`**（`4K / 16K / 32K`）· デコード **`148.97`** · MTP-K2 **`241.31`** |
 | **1× Arc B570 (10 GB) / 16 GB RAM** | `VRAM-cap sim on B70` *（B570 実機ではありません）* | `Qwen4-XeBit4.3` + `LM4` NVMe | 3 段 NVMe で `66.6–93.1 tok/s`（`9.2 GiB` 上限、`ndiff = 0`）— *B570 実機のレポートをお待ちしています* |
-| **Pro B50 / Pro B60 / B580 EXL3** | `VRAM-cap sim on B70` *（VRAM 上限シミュレーション、実機ではない）*、`v0.15.0` | `Qwen4` EXL3 4.17 | Pro B50（`15.0 GiB`、`--moe-host-gb 16`）**`92.97`** シリアル / **`123.49`** MTP-K2 · Pro B60（`22.8 GiB`）**`124.53`** / `175.21`、KV は XeBit4.9 比 `+0.51 GiB` · B580（`11.2 GiB`）は XeBit4.3 が速い（`91.92` 対 `80.50`） |
+| **Pro B50 / Pro B60 / B580 EXL3** | `VRAM-cap sim on B70` *（VRAM 上限シミュレーション、実機ではない）*、`v0.15.0` | `Qwen4` EXL3 `4.17 / 3.65 / 3.17` | Pro B50（`15.0 GiB`）：`4.17`（`host 16`）**`92.97`/`123.49`**、`3.17`（`host 14`）**`95.03`/`125.24`** · Pro B60（`22.8 GiB`）：`4.17` **`124.53`/`175.21`**（KV `+0.51 GiB`）、`3.65` **`125.10`/`181.47`**（`5.35 GiB` KV）· B580（`11.2 GiB`）：**`3.17` `94.32`/`122.13`** が XeBit4.3（`91.92`/`119.66`）を上回る；**`3.65` `89.51`/`110.57`**（コード KL は XeBit4.3 比 `-40%`） |
 
 <p align="center">
   <img src="docs/assets/v015-release-overview.png" alt="xe-serve v0.15.0 ネイティブ EXL3 概要：1x/2x Intel Arc Pro B70 の 4K〜256K 実サンプリング曲線と全 6 アーキテクチャ" width="100%" />

@@ -43,7 +43,7 @@ xe-serve quickstart
 # 还没装 Hugging Face CLI？先装上（Ubuntu 24.04+ 需加 --break-system-packages）：
 pip3 install --user huggingface_hub
 
-# 模型只选一个：10–16 GB 显卡选 XeBit4.3；24–32 GB 显卡选 EXL3 4.17（v0.15.0 新增，无需转换），XeBit4.9 也适用
+# 模型只选一个：10–16 GB 显卡选 EXL3 3.65/3.17 或 XeBit4.3；24–32 GB 显卡选 EXL3 4.17（无需转换）或 XeBit4.9
 hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17   # 17.19 GiB
 hf download SergiioB/Qwen4-35B-A3B-XeBit4.3 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.3   # 16.24 GiB
 hf download SergiioB/Qwen4-35B-A3B-XeBit4.9 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.9   # 18.74 GiB
@@ -123,7 +123,7 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 | **1× Arc Pro B70 (32 GB)** | 作者 `v0.15.0` 实测（`T=1.0, P=0.95, K=20`）、社区 [`#143`](https://github.com/SergiioB/xe-serve/issues/143)（`@dtarkent2-sys`，`v0.14.1`）与 [`#93`](https://github.com/SergiioB/xe-serve/issues/93) | `Qwen4` EXL3 4.17 / XeBit4.9 与 `180B` Flash-Next | EXL3 **`125.1`** 串行 · **`219.4`** MTP-K2 · **`298.2`** DFlash-7 · prefill **`11,570 -> 8,873`**（`4K -> 256K`）· XeBit4.9 `C=32` **`604.3`** · `#143` **`131.8` / `179.4`** 串行 / MTP-K2 · `#93` **`154.0 tok/s` @ `505K`**（`k8v4`） |
 | **2× Arc Pro B70 (64 GB)** | 作者 `v0.15.0` 实测（EXL3 `--tp 2`，`T=1.0, P=0.95, K=20`） | `Qwen4` EXL3 4.17 | P2P prefill **`13,909 / 15,410 / 15,502`**（`4K / 16K / 32K`）· 解码 **`148.97`** · MTP-K2 **`241.31`** |
 | **1× Arc B570 (10 GB) / 16 GB 内存** | `VRAM-cap sim on B70` *（显存上限模拟，并非 B570 真机）* | `Qwen4-XeBit4.3` + `LM4` NVMe | `66.6–93.1 tok/s`，3 级 NVMe 流式（`9.2 GiB` 显存上限，`ndiff = 0`）—— *欢迎提交 B570 真机实测数据，见下文* |
-| **Pro B50 / Pro B60 / B580 EXL3** | `VRAM-cap sim on B70` *（显存上限模拟，非真机）*，`v0.15.0` | `Qwen4` EXL3 4.17 | Pro B50（`15.0 GiB`，`--moe-host-gb 16`）**`92.97`** 串行 / **`123.49`** MTP-K2 · Pro B60（`22.8 GiB`）**`124.53`** / `175.21`，KV 比 XeBit4.9 多 `0.51 GiB` · B580（`11.2 GiB`）XeBit4.3 更快（`91.92` 对 `80.50`） |
+| **Pro B50 / Pro B60 / B580 EXL3** | `VRAM-cap sim on B70` *（显存上限模拟，非真机）*，`v0.15.0` | `Qwen4` EXL3 `4.17 / 3.65 / 3.17` | Pro B50（`15.0 GiB`）：`4.17`（`host 16`）**`92.97`/`123.49`**，`3.17`（`host 14`）**`95.03`/`125.24`** · Pro B60（`22.8 GiB`）：`4.17` **`124.53`/`175.21`**（KV `+0.51 GiB`），`3.65` **`125.10`/`181.47`**（`5.35 GiB` KV）· B580（`11.2 GiB`）：**`3.17` `94.32`/`122.13`** 超越 XeBit4.3（`91.92`/`119.66`）；**`3.65` `89.51`/`110.57`**（代码 KL 比 XeBit4.3 低 `40%`） |
 
 <p align="center">
   <img src="docs/assets/v015-release-overview.png" alt="xe-serve v0.15.0 原生 EXL3 总览：1x/2x Intel Arc Pro B70 从 4K 到 256K 实采样曲线与全部 6 个模型架构" width="100%" />

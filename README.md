@@ -43,7 +43,7 @@ Prefer zero-build Docker? Pull `ghcr.io/sergiiob/xe-serve:latest` (see [`docs/HA
 # Install the Hugging Face CLI if you don't have `hf` yet (add --break-system-packages on Ubuntu 24.04+):
 pip3 install --user huggingface_hub
 
-# Pick ONE model: XeBit4.3 for 10–16 GB cards, EXL3 4.17 (new in v0.15.0, no conversion) for 24–32 GB cards, XeBit4.9 also fits 24–32 GB
+# Pick ONE model: EXL3 3.65/3.17 or XeBit4.3 for 10–16 GB cards; EXL3 4.17 (no conversion) or XeBit4.9 for 24–32 GB cards
 hf download SergiioB/Qwen4-35B-A3B-XeBit4.3 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.3   # 16.24 GiB
 hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17   # 17.19 GiB
 hf download SergiioB/Qwen4-35B-A3B-XeBit4.9 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.9   # 18.74 GiB
@@ -123,7 +123,7 @@ Real third-party community machines alongside our `1×` / `2×` Arc Pro B70 refe
 | **1× Arc Pro B70 (32 GB)** | Author `v0.15.0` (`T=1.0, P=0.95, K=20`), community [`#143`](https://github.com/SergiioB/xe-serve/issues/143) (`@dtarkent2-sys`, `v0.14.1`) & [`#93`](https://github.com/SergiioB/xe-serve/issues/93) | `Qwen4` EXL3 4.17 / XeBit4.9 & `180B` Flash-Next | EXL3 **`125.1`** serial · **`219.4`** MTP-K2 · **`298.2`** DFlash-7 · prefill **`11,570 -> 8,873`** (`4K -> 256K`) · XeBit4.9 **`604.3`** `C=32` · `#143` **`131.8` / `179.4`** serial / MTP-K2 · `#93` **`154.0 tok/s` @ `505K`** (`k8v4`) |
 | **2× Arc Pro B70 (64 GB)** | Author `v0.15.0` (EXL3 `--tp 2`, `T=1.0, P=0.95, K=20`) | `Qwen4` EXL3 4.17 | **`13,909 / 15,410 / 15,502`** P2P prefill (`4K / 16K / 32K`) · **`148.97`** decode · **`241.31`** MTP-K2 |
 | **1× Arc B570 (10 GB) / 16 GB RAM** | `VRAM-cap sim on B70` *(not native B570)* | `Qwen4-XeBit4.3` + `LM4` NVMe | `66.6–93.1 tok/s` 3-tier NVMe (`9.2 GiB` cap, `ndiff = 0`) — *native B570 receipts welcome below* |
-| **Pro B50 / Pro B60 / B580 EXL3** | `VRAM-cap sim on B70` *(not native)*, `v0.15.0` | `Qwen4` EXL3 4.17 | Pro B50 (`15.0 GiB`, `--moe-host-gb 16`) **`92.97`** serial / **`123.49`** MTP-K2 · Pro B60 (`22.8 GiB`) **`124.53`** / `175.21`, `+0.51 GiB` KV vs XeBit4.9 · B580 (`11.2 GiB`) XeBit4.3 stays faster (`91.92` vs `80.50`) |
+| **Pro B50 / Pro B60 / B580 EXL3** | `VRAM-cap sim on B70` *(not native)*, `v0.15.0` | `Qwen4` EXL3 `4.17 / 3.65 / 3.17` | Pro B50 (`15.0 GiB`): `4.17` (`host 16`) **`92.97`/`123.49`**, `3.17` (`host 14`) **`95.03`/`125.24`** · Pro B60 (`22.8 GiB`): `4.17` **`124.53`/`175.21`** (`+0.51 GiB` KV), `3.65` **`125.10`/`181.47`** (`5.35 GiB` KV) · B580 (`11.2 GiB`): **`3.17` `94.32`/`122.13`** beats XeBit4.3 (`91.92`/`119.66`); **`3.65` `89.51`/`110.57`** (`-40%` coding KL vs XeBit4.3) |
 
 <p align="center">
   <img src="docs/assets/v015-release-overview.png" alt="xe-serve v0.15.0 native EXL3 release overview: 4K to 256K real-sampling scaling on 1x and 2x Arc Pro B70 plus all 6 supported architectures" width="100%" />

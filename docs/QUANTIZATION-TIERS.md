@@ -1,6 +1,6 @@
 # Quantization Tiers: EXL3 and XeBit, and the Intel Arc Picker
 
-From `v0.15.0` the recommended Qwen4-35B-A3B format on 24–32 GB cards is **EXL3 `4.17`** (open `mul1` trellis format, no conversion; see [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md)). The 4 XeBit tiers stay supported and stay the faster pick on 10–12 GB cards. All tiers share one PLE table repo ([`SergiioB/Qwen4-35B-A3B-PLE`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE)). Upgrade steps: [`AGENT-UPGRADE-v0.15.0.md`](AGENT-UPGRADE-v0.15.0.md). Per-card recipes: [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). Speeds: [`BENCHMARKS.md`](BENCHMARKS.md).
+From `v0.15.0` the recommended Qwen4-35B-A3B format across Intel Arc cards is **EXL3** (`4.17` on 24–32 GB, **`3.65`** / **`3.17`** on 10–16 GB; open `mul1` trellis format, no conversion; see [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md)). All 4 XeBit tiers stay supported with zero regressions. All tiers share one PLE table repo ([`SergiioB/Qwen4-35B-A3B-PLE`](https://huggingface.co/SergiioB/Qwen4-35B-A3B-PLE)). Upgrade steps: [`AGENT-UPGRADE-v0.15.0.md`](AGENT-UPGRADE-v0.15.0.md). Per-card recipes: [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md). Speeds: [`BENCHMARKS.md`](BENCHMARKS.md).
 
 Peak GDDR6 bandwidth: **B70 / B65 `608 GB/s` · B60 / B580 `456` · B570 `380` · Pro B50 `224`**.
 
@@ -12,10 +12,10 @@ Peak GDDR6 bandwidth: **B70 / B65 `608 GB/s` · B60 / B580 `456` · B570 `380` �
 
 | GPU | Pick | Context | Evidence |
 |---|---|---|---|
-| **B570** (10 GB) | XeBit4.3 + `--moe-cache-slots auto` | `32K` | `VRAM-cap sim on B70` (`9.2 GiB`, `v0.6.0`), not native. Gemma-4 12B (`8.82 GiB`) fits resident |
-| **B580** (12 GB) | XeBit4.3 + MTP-K2 | `128K` INT8 KV | Native `#43` / `#49` (`98–123 tok/s` MTP). `VRAM-cap sim on B70` (`v0.15.0`): XeBit4.3 `91.92`, EXL3 `80.50 tok/s` plain |
-| **Pro B50** (16 GB) | XeBit4.3 `--moe-host-gb 14`, or EXL3 `--moe-host-gb 16` | `512K` INT8 live | Native `#74`: `103.7 tok/s`. `VRAM-cap sim on B70`: EXL3 `92.97` serial / `123.49` MTP-K2 |
-| **Pro B60** (24 GB) | **EXL3 4.17** or XeBit4.9 (100% resident; XeBit6.1 does not fit) | `112–128K` live | Native `#133` XeBit4.9 `105.1` serial. `VRAM-cap sim on B70`: EXL3 `18.32 GiB`, `+0.51 GiB` KV vs XeBit4.9 |
+| **B570** (10 GB) | **EXL3 3.65** (quality) / **EXL3 3.17** (speed) or XeBit4.3 | `32K` | `VRAM-cap sim on B70` (`9.2 GiB`): `3.17` `94.18` / `123.66` MTP-K2; `3.65` `88.12` / `101.89`; Gemma-4 12B (`6.95 GiB` EXL3) fits resident |
+| **B580** (12 GB) | **EXL3 3.65** (`-40%` coding KL vs XeBit4.3), **EXL3 3.17**, or XeBit4.3 | `128K` INT8 KV | Native `#43` / `#49` XeBit4.3 (`98–123` MTP). `VRAM-cap sim on B70` (`11.2 GiB`): `EXL3 3.17` `94.32` / `122.13` MTP-K2 (beats XeBit4.3 `91.92` / `119.66`); `EXL3 3.65` `89.51` / `110.57` (`4,861` slots) |
+| **Pro B50** (16 GB) | **EXL3 4.17** (`--moe-host-gb 16`), **EXL3 3.65** (`14`), or XeBit4.3 (`14`) | `512K` INT8 live | Native `#74`: `103.7 tok/s`. `VRAM-cap sim on B70` (`15.0 GiB`): `4.17` `92.97` / `123.49` (`host 16`); `3.65` `89.63` / `115.65` (`host 14`); `3.17` `95.03` / `125.24` (`host 14`) |
+| **Pro B60** (24 GB) | **EXL3 4.17** (default) or **EXL3 3.65** (max KV) / XeBit4.9 | `112–256K` | Native `#133` XeBit4.9 `105.1`. `VRAM-cap sim on B70` (`22.8 GiB`): `4.17` `18.32 GiB` (`+0.51 GiB` KV); `3.65` `15.33 GiB` (`5.35 GiB` KV, `125.1` / `181.5` MTP-K2) |
 | **B65 / B70** (32 GB) | **EXL3 4.17** or XeBit4.9 / 6.1 | `1,048,576` (`k8v4`) | Native B70 `v0.15.0`; native B65 `#106` (`1,048,320` live) |
 | **2× B60** (`--tp 2`) | EXL3 4.17 or XeBit6.1 Ultra | `256K` live | Native `#132` (`217.0 tok/s` DFlash-7 at `256K`) |
 | **2× B65 / B70** (`--tp 2`) | EXL3 4.17 `--tp 2`, XeBit6.1 / 8.6 | `1M + Vision` | Native `2× B70`: `13,909` prefill (`4K`), `148.97` decode; `#77` `275.7` DFlash-7 |
@@ -24,9 +24,10 @@ Peak GDDR6 bandwidth: **B70 / B65 `608 GB/s` · B60 / B580 `456` · B570 `380` �
 
 | Checkpoint | GPU GiB | Net KL prose / code / math / agentic / multilingual | Status |
 |---|---:|---|---|
-| EXL3 `4.17` (`4.17bpw_h5_ng8`) | `17.19` | `0.04778 / 0.03764 / 0.02110 / 0.03616 / 0.04542` | Run on `1× B70`, `2× B70`, `VRAM-cap sim on B70` |
-| EXL3 `3.17` | `13.22` | `0.10100 / 0.10792 / 0.04080 / 0.04860 / 0.11999` | Measured KL; no speed run |
-| EXL3 `2.65` | `11.18` | `0.16527 / 0.17519 / 0.06227 / 0.05945 / 0.20471` | Measured KL; no speed run |
+| EXL3 `4.17` (`4.17bpw_h5_ng8`) | `17.19` | `0.03225 / 0.04732` (same-harness WT2/Code ΔKL) | Run on `1× B70`, `2× B70`, `VRAM-cap sim on B70` (`24–32 GB` default) |
+| EXL3 `3.65` (`3.65bpw_h5_ng8`) | `15.33` | `0.05688 / 0.07236` (`-40%` Code ΔKL vs XeBit4.3) | `VRAM-cap sim on B70`: B570 `88.1`/`101.9`, B580 `89.5`/`110.6`, B50 `89.6`/`115.7`, B60 `125.1`/`181.5` MTP-K2 |
+| EXL3 `3.17` (`3.17bpw_h4_ng8`) | `13.40` | `0.09203 / 0.15793` | `VRAM-cap sim on B70`: B570 `94.2`/`123.7`, B580 `94.3`/`122.1` (beats XeBit4.3), B50 `95.0`/`125.2`, B60 `125.3`/`196.5` MTP-K2 |
+| EXL3 `2.65` (`2.65bpw_h4_ng8`) | `11.18` | `0.16408 / 0.25320` | Measured KL; no speed run |
 
 Larger rungs (`5.13`, `6.08`) have kernels but no `xe-serve` run yet. Quality on `1× B70` against BF16 logits: WikiText-2 KL `0.0599`, Code KL `0.1127` (prefill), `0.0584` / `0.0953` (sequential); convert new Qwen4 checkpoints with `4,096`-token calibration (guide rule 3).
 
