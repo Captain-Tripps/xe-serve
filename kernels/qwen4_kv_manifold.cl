@@ -599,9 +599,9 @@ inline void q4mf_partial_rope(
 }
 
 // SLM stride in uints (padded by +2 for unaligned 3b/5b word shifts) & cooperative global load/stage macros.
-#define Q4MF_SLM_UINTS_2 16
+#define Q4MF_SLM_UINTS_2 20
 #define Q4MF_SLM_UINTS_3 24
-#define Q4MF_SLM_UINTS_4 32
+#define Q4MF_SLM_UINTS_4 36
 #define Q4MF_SLM_UINTS_5 40
 
 #define Q4MF_ISSUE_2(SO, K_IN0, K_IN1, K_IN2, V_IN0, V_IN1, V_IN2) \
@@ -879,13 +879,13 @@ inline uint q4mf_pre_tile_mask(const int J, const int tl, const int is_sparse, c
 
 #define Q4MF_ONLINE_SOFTMAX(SC, VS) \
     if ((SC) > m_max) { \
-        const float _al = native_exp2((m_max - (SC)) * LOG2E); \
+        const float _al = native_exp2(m_max - (SC)); \
         ov0 = fma(vf0, (float8)(VS), ov0 * _al); \
         ov1 = fma(vf1, (float8)(VS), ov1 * _al); \
         l_sum = fma(l_sum, _al, 1.0f); \
         m_max = (SC); \
     } else { \
-        const float _bt = native_exp2(((SC) - m_max) * LOG2E); \
+        const float _bt = native_exp2((SC) - m_max); \
         const float _pv = _bt * (VS); \
         ov0 = fma(vf0, (float8)(_pv), ov0); \
         ov1 = fma(vf1, (float8)(_pv), ov1); \
@@ -954,11 +954,13 @@ inline uint q4mf_pre_tile_mask(const int J, const int tl, const int is_sparse, c
     if (s1 > t_end) s1 = t_end; \
     Q4MF_DEC_LUT_DECL_##BITS(dec_lut) \
     global const ushort* qptr = q_in + ((long)m * Hq + hq) * D; \
-    float8 qv0 = q4mf_load_bf16_8(qptr + lane * 8) * scale; \
-    float8 qv1 = q4mf_load_bf16_8(qptr + 128 + lane * 8) * scale; \
+    const float LOG2E = 1.4426950408889634f; \
+    const float INV_LOG2E = 0.6931471805599453f; \
+    const float scale_l2 = scale * LOG2E; \
+    float8 qv0 = q4mf_load_bf16_8(qptr + lane * 8) * scale_l2; \
+    float8 qv1 = q4mf_load_bf16_8(qptr + 128 + lane * 8) * scale_l2; \
     float8 ov0 = (float8)(0.0f); \
     float8 ov1 = (float8)(0.0f); \
-    const float LOG2E = 1.4426950408889634f; \
     float m_max = -1e30f; \
     float l_sum = 0.0f; \
     local uint  dk_slm[2][8][Q4MF_SLM_UINTS_##BITS] __attribute__((aligned(64))); \
@@ -1044,7 +1046,7 @@ inline uint q4mf_pre_tile_mask(const int J, const int tl, const int is_sparse, c
         vstore8(ov1, 0, mid_o + base_o + 128 + lane * 8); \
         if (lane == 0) { \
             const long base_ml = (((long)m * Hq + hq) * num_splits + sp) * 2; \
-            mid_ml[base_ml]     = m_max; \
+            mid_ml[base_ml]     = m_max * INV_LOG2E; \
             mid_ml[base_ml + 1] = l_sum; \
         } \
     }
@@ -1079,11 +1081,13 @@ inline uint q4mf_pre_tile_mask(const int J, const int tl, const int is_sparse, c
         g_slm[lid] = (blk < 512) ? sgrp[blk] : -2; \
     } \
     global const ushort* qptr = Q + ((long)m * Hq + hq) * 256; \
-    float8 qv0 = q4mf_load_bf16_8(qptr + lane * 8) * scale; \
-    float8 qv1 = q4mf_load_bf16_8(qptr + 128 + lane * 8) * scale; \
+    const float LOG2E = 1.4426950408889634f; \
+    const float INV_LOG2E = 0.6931471805599453f; \
+    const float scale_l2 = scale * LOG2E; \
+    float8 qv0 = q4mf_load_bf16_8(qptr + lane * 8) * scale_l2; \
+    float8 qv1 = q4mf_load_bf16_8(qptr + 128 + lane * 8) * scale_l2; \
     float8 ov0 = (float8)(0.0f); \
     float8 ov1 = (float8)(0.0f); \
-    const float LOG2E = 1.4426950408889634f; \
     float m_max = -1e30f; \
     float l_sum = 0.0f; \
     barrier(CLK_LOCAL_MEM_FENCE); \
@@ -1145,7 +1149,7 @@ inline uint q4mf_pre_tile_mask(const int J, const int tl, const int is_sparse, c
     vstore8(ov1, 0, Mid_o + mo + 128 + lane * 8); \
     if (lane == 0) { \
         const long ml = (((long)m * Hq + hq) * num_splits + sid) * 2; \
-        Mid_ml[ml + 0] = m_max; \
+        Mid_ml[ml + 0] = m_max * INV_LOG2E; \
         Mid_ml[ml + 1] = l_sum; \
     }
 
