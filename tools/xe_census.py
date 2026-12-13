@@ -198,7 +198,7 @@ def declared_xebit_bits(base: str, qc: dict) -> int | None:
                 return bits
 
     dense_bits = qc.get("dense_bits")
-    if dense_bits is not None:
+    if dense_bits is not None and not mtp:
         if not isinstance(dense_bits, dict):
             raise RuntimeError("Fail-closed: quantization_config.dense_bits must be an object")
         family = None
@@ -243,7 +243,9 @@ def validate_declared_xebit_bits(base: str, q_k: int, u_k: int, qc: dict) -> tup
     shape_bits = shape_ratio_xebit_bits(q_k, u_k, base)
     declared = declared_xebit_bits(base, qc)
     if declared is None:
-        return shape_bits, True
+        lower = base.lower()
+        mtp_sidecar = lower.startswith("mtp.") or ".mtp." in lower or "nextn" in lower
+        return shape_bits, not (mtp_sidecar and shape_bits == 4)
     if declared not in (2, 3, 4):
         raise RuntimeError(
             f"Fail-closed: {base} carries q_pack/u_pack but quantization_config declares bits={declared} "
