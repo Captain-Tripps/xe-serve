@@ -191,6 +191,12 @@ TARGETS = [
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
      )),
+    # L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): decode a 128-multiple column strip of the
+    # trellis weights into an L2-resident VNNI scratch once, then run a pure XMX GEMM with a fused H128/svh/bias epilogue.
+    # 17 = 6 INT8 strip dequant (b4,b5,b6,b7,b8,b10) + 9 exact FP16 strip dequant (b4..b16) + INT8 g128 GEMM + FP16 GEMM.
+    ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
+     "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
+     17, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

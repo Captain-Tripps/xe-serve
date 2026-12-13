@@ -5,6 +5,7 @@
 #include "l0_runtime.hpp"
 #include "qwen3_hybrid_layout.hpp"
 #include "qwen4_exl3.hpp"
+#include "exl3_dense_prefill.hpp"
 #include "safetensors.hpp"
 #include <array>
 #include <cstdint>
@@ -142,6 +143,13 @@ public:
     std::array<ze_kernel_handle_t, 9> k_exl3_lmhead_dec_{};    // b8, b10, b12, b16 (128-GRF, FP32 logits)
     Q3PackedLinear lm_head_exl3_;
     void* d_exl3_a_f16_    = nullptr; // [max(max_batch_, 16) * max_K] FP16 rotated activations
+    // L2-strip dequant-once prefill (kernels/exl3_dense_prefill_l2.cl, src/exl3_dense_prefill.hpp): M >= exl3_dp_min_rows(path).
+    // XE_EXL3_DENSE_STRIP=0 keeps every prefill projection on the per-tile decode kernels (same-binary A/B control).
+    bool exl3_dp_enabled_ = false;
+    bool exl3_dp_int8_    = false;    // INT8 strips are reachable under the active --exl3-prefill-dtype policy
+    Exl3DpKernels exl3_dp_{};
+    Exl3DpScratch exl3_dp_scratch_{};
+    void* d_exl3_strip_ = nullptr;    // exl3_dp_scratch_bytes() L2-resident dequantized weight strip
     void* d_exl3_part_out_ = nullptr; // [max_batch_ * max_part_N] BF16 staging for multi-part projections at M > 1
     size_t exl3_part_out_rows_ = 0;
 

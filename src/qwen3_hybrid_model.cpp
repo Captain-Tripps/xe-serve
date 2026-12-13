@@ -652,13 +652,23 @@ void Qwen3HybridEngine::load_exl3_kernels(const std::string& kernel_dir) {
         const std::string nm = std::string("exl3_mul1_lmhead_dec_") + kBitNames[i];
         k_exl3_lmhead_dec_[i] = zero_spill(l0_.get_kernel(mod_exl3_128_, nm), nm);
     }
-    // Opt-in INT8 prefill kernels: only looked up when the policy asks for them.
-    if (parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE")) == Exl3PrefillDtype::Int8) {
+    // INT8 prefill kernels: only looked up when the policy can reach them (an explicit int8 policy, or auto when the
+    // quality gate made INT8 the auto choice for <= 5 bpw projections).
+    const Exl3PrefillDtype policy = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+    exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
+    exl3_dp_int8_ = policy == Exl3PrefillDtype::Int8 || (policy == Exl3PrefillDtype::Auto && kExl3DpAutoInt8);
+    if (policy == Exl3PrefillDtype::Int8 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
         k_exl3_in_i8_ = zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_input_had128_actq_g128"), "exl3_input_had128_actq_g128");
+    }
+    if (policy == Exl3PrefillDtype::Int8) {
         for (size_t i = 0; i < (size_t)kExl3NumI8Bitrates; ++i) {
             const std::string nm = std::string("exl3_mul1_dense_pre_i8_") + kBitNames[i];
             k_exl3_dense_pre_i8_[i] = zero_spill(l0_.get_kernel(mod_exl3_, nm), nm);
         }
+    }
+    // L2-strip dequant-once engine (kernels/exl3_dense_prefill_l2.cl): prefill chunks of >= exl3_dp_min_rows(path) rows.
+    if (exl3_dp_enabled_) {
+        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);
     }
 }
 
@@ -1364,10 +1374,11 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         d_exl3_a_f16_ = l0_.alloc_device(std::max<size_t>(M, (size_t)kQ3MaxVerifyRows) * exl3_dims.max_k * 2, 64);
         d_exl3_part_out_ = l0_.alloc_device(M * (size_t)exl3_dims.max_part_n * 2, 64);
         exl3_part_out_rows_ = M;
-        if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8) {
+        if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
             d_exl3_sx_ = l0_.alloc_device(M * (size_t)(exl3_dims.max_k / 128) * sizeof(float), 64);
             d_exl3_xhat_ = l0_.alloc_device(M * sizeof(float), 64);
         }
+        if (exl3_dp_enabled_) d_exl3_strip_ = l0_.alloc_device(exl3_dp_scratch_bytes(), 64);
     }
 
     if (rank0_mtp) {
@@ -1410,6 +1421,9 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     d_topk_idx_     = l0_.alloc_device((size_t)max_decode_batch_ * 64 * sizeof(int), 64);
 
     d_xi8_        = l0_.alloc_device(xi8_rows * per.xi8, 64);
+    if (is_exl3_ && exl3_dp_enabled_) {
+        exl3_dp_scratch_ = Exl3DpScratch{d_exl3_strip_, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
+    }
     d_sx_         = l0_.alloc_device(xi8_rows * sizeof(float), 64);
     d_ci32_dummy_ = l0_.alloc_device(64, 64);
 
@@ -1624,6 +1638,19 @@ void Qwen3HybridEngine::launch_exl3_linear(const Q3PackedLinear& lin, void* x, v
     for (const Q4Exl3Part& part : lin.exl3_parts) {
         const int slot = exl3_bits2_index(part.bits2);
         if (slot < 0) throw std::runtime_error("Fail-closed: launch_exl3_linear invalid bits2=" + std::to_string(part.bits2));
+        // Prefill chunks: decode the part once per N-strip into an L2-resident scratch and run one XMX GEMM per strip.
+        // The fused epilogue writes straight into the output row (ldc = lin.N, col_off = part.col_offset): no staging copy.
+        if (!use_dec && exl3_dp_enabled_) {
+            const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype_, kExl3DpAutoInt8, part.bits2, M, part.N, part.K);
+            if (dp != Exl3DpPath::Legacy) {
+                Exl3DpPart dpp;
+                dpp.x = x; dpp.suh = part.suh; dpp.w_pack = part.w_pack; dpp.svh = part.svh; dpp.out = out;
+                dpp.M = M; dpp.N = part.N; dpp.K = part.K; dpp.bits2 = part.bits2;
+                dpp.ldc = lin.N; dpp.col_off = part.col_offset; dpp.apply_h128 = apply_h128;
+                exl3_dp_launch_part(l0_, exl3_dp_, exl3_dp_scratch_, dp, dpp);
+                continue;
+            }
+        }
         void* dst = out;
         const bool staged = multi_part && M > 1;
         if (multi_part) dst = staged ? d_exl3_part_out_ : static_cast<uint16_t*>(out) + part.col_offset;
