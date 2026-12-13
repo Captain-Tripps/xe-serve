@@ -222,3 +222,10 @@ The AOT spill gate passed on `bmg_g21` and `bmg_g31`. On B70 the seven checked k
 ### 4.6 Device-selection trap verified in the lab
 
 `ZE_AFFINITY_MASK=1` renumbers devices inside the OpenCL ICD. An OpenCL harness then sees the masked card as index 0, so `--device 1` fails with **“Device index out of range”**. The robust selector is to leave the affinity mask unset and pin the PCI bus address instead (example placeholder: second B70 at `<pci-bdf>`). This affects both Level-Zero and OpenCL harnesses that mix mask-based and index-based selection.
+
+### 4.7 EXL3 L2-Strip dense prefill: dequantize once, then one XMX GEMM (xe-serve v0.15.0)
+
+- **Pattern:** a per-tile EXL3 dense prefill kernel re-dequantizes every weight tile for each M block. L2-Strip dequantizes a weight strip once into L2, then runs a single XMX GEMM over all M. Measured on one B70 at 4K prompt, real sampling: Qwen3.8-27B `1.97x` and Llama-3.1 8B `1.43x` with INT8; both keep the 0 B spill build on `bmg_g21` and `bmg_g31`.
+- **INT8 is a per-model choice, not a default.** On Gemma-4 12B (48 layers, residual stream plus final-logit softcap) INT8 prefill noise compounds across layers and the softcap amplifies it, so the shipped default is exact FP16 L2-Strip with `M=2048` tiles: `2,327 tok/s` at 4K (`+14.2%`) and `1,977 tok/s` at 32K (`+15.7%`) over the per-tile path. Check KL against the FP16 path before enabling INT8 on any deeper or softcapped model.
+- **Fixed-order reductions near ties.** On NemotronH 30B-A3B the router scores of several experts are nearly tied, so the FP32 summation order inside `add_rmsnorm_bf16` decides which experts run. Changing that order flipped routing on a few layers (`21` of `23` layers stayed bit-identical in the check). Treat any reduction-order change in a norm that feeds a router as a behavior change and compare per-layer outputs bit for bit.
+

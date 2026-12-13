@@ -28,7 +28,7 @@
 # Ubuntu/Debian の前提パッケージ（Level-Zero GPU ランタイムと C++20 コンパイラのみ。oneAPI / SYCL / Python は不要）：
 sudo apt update && sudo apt install -y libze1 libze-dev libze-intel-gpu1 cmake g++
 
-# Linux ネイティブ（推奨 — SHA-256 検証済みの 78 ファイル Xe2 カーネルパックを取得して xe-serve をビルド）：
+# Linux ネイティブ（推奨 — SHA-256 検証済みの 87 ファイル Xe2 カーネルパックを取得して xe-serve をビルド）：
 git clone https://github.com/SergiioB/xe-serve.git && cd xe-serve
 ./install.sh --install-bin
 xe-serve --list-devices
@@ -43,13 +43,15 @@ xe-serve quickstart
 # `hf` コマンド未導入なら先に入れておく（Ubuntu 24.04 以降は --break-system-packages を付与）：
 pip3 install --user huggingface_hub
 
-# モデルティアを 1 つ選ぶ（トークナイザと設定を同梱）：10–24 GB のカードは XeBit4.3、24–32 GB のカードは XeBit4.9
+# モデルを 1 つ選ぶ：10–16 GB のカードは XeBit4.3、24–32 GB のカードは EXL3 4.17（v0.15.0 新規、変換不要）、XeBit4.9 も可
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17   # 17.19 GiB
 hf download SergiioB/Qwen4-35B-A3B-XeBit4.3 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.3   # 16.24 GiB
 hf download SergiioB/Qwen4-35B-A3B-XeBit4.9 --local-dir ~/models/Qwen4-35B-A3B-XeBit4.9   # 18.74 GiB
 
-# PLE n-gram テーブルを 1 つ選ぶ（どちらも SergiioB/Qwen4-35B-A3B-PLE に収録）：
+# PLE n-gram テーブルを 1 つ選ぶ（すべて SergiioB/Qwen4-35B-A3B-PLE に収録、追加 VRAM 0）：
 hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_lm4_row128.bin  --local-dir ~/models/Qwen4-35B-A3B-PLE  # 9.54 GiB（16 GB RAM の PC 向け）
-hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin --local-dir ~/models/Qwen4-35B-A3B-PLE  # 19.4 GiB（32 GB 以上の RAM 向け）
+hf download SergiioB/Qwen4-35B-A3B-PLE --include ngram_int8_row128.bin --local-dir ~/models/Qwen4-35B-A3B-PLE  # 19.37 GiB（32 GB 以上の RAM 向け）
+# ngram_bf16.bin（38.15 GiB、ロスレス。64 GB 以上の RAM か --ngram-residency nvme）：docs/EXL3-CONVERSION-GUIDE.md を参照
 
 # 任意：Apache-2.0 の DFlash-2 ドラフター（24–32 GB のカードで最も効く）：
 xe-serve addon install dflash
@@ -64,34 +66,34 @@ xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
   --moe-cache-slots auto --moe-host-gb 4 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 \
   --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
-# 1x Arc Pro B50（16 GB VRAM）+ 32 GB RAM
+# 1x Arc Pro B50（16 GB VRAM）+ 32 GB RAM（EXL3 の場合：exl3-4.17 ディレクトリに --moe-host-gb 16 --no-vision）
 xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
   --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
   --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 \
   --mtp-k 2 --kv-quant int8 --max-seq 131072 --port 8000
 
-# 1x Arc Pro B60（24 GB VRAM）+ 32 GB 以上の RAM
-xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
+# 1x Arc Pro B60（24 GB VRAM）+ 32 GB 以上の RAM — EXL3 4.17、全体が VRAM に常駐
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
   --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
   --max-concurrent 4 --mtp-k 3 --prefill-layer-slice 2 --max-seq 131072 --port 8000
 
 # 1x Arc Pro B65 / B70（32 GB VRAM）— 低レイテンシのコーディング向け（1 枚で 1M を狙うなら --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1）
-xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.9 \
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
   --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
   --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
 
 # 2x Arc Pro B60 / B70（TP=2）
-xe-serve serve --model ~/models/Qwen4-35B-A3B-XeBit4.9 \
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
   --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int8_row128.bin \
   --tp 2 --tp-collective-dtype int8 --dflash --dflash-k 7 --max-seq 1048576 --port 8000
 ```
 
 ### 4. コーディングエージェントを直接つなぐ（OpenAI / Anthropic / Responses API）
 ```bash
-xe-serve agent claude   --model ~/models/Qwen4-35B-A3B-XeBit4.9   # ネイティブ /v1/messages
-xe-serve agent codex    --model ~/models/Qwen4-35B-A3B-XeBit4.9   # ネイティブ /v1/responses（ステートフル）
+xe-serve agent claude   --model ~/models/Qwen4-35B-A3B-exl3-4.17   # ネイティブ /v1/messages
+xe-serve agent codex    --model ~/models/Qwen4-35B-A3B-exl3-4.17   # ネイティブ /v1/responses（ステートフル）
 xe-serve agent opencode                                           # :8000 で稼働中のサーバーを再利用
-xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-XeBit4.9
+xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 ```
 
 ---
@@ -100,10 +102,10 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-XeBit4.9
 
 | Intel Arc PC で効いてくる点 | `xe-serve` の解き方 |
 |---|---|
-| **oneAPI / SYCL の環境構築が要らない** | 0-spill の Xe2 Level-Zero カーネル 78 ファイルを事前ビルドで同梱し、本体は小さな C++20 バイナリ（`./install.sh --install-bin` か Docker）。Python も PyTorch も oneAPI SDK も不要です。 |
+| **oneAPI / SYCL の環境構築が要らない** | 0-spill の Xe2 Level-Zero カーネル 87 ファイルを事前ビルドで同梱し、本体は小さな C++20 バイナリ（`./install.sh --install-bin` か Docker）。Python も PyTorch も oneAPI SDK も不要です。 |
 | **`10–16 GB` の GPU、`16 GB` RAM の PC でも動く** | コールドな MoE エキスパートを `VRAM -> RAM -> O_DIRECT NVMe` の 3 段でストリーミングし、`9.54 GiB` の `LM4` PLE テーブルを併用。コールドなプレフィックスキャッシュは NVMe へ退避（`--prefix-cache-nvme-dir`）するので、45–64 GB の RAM という壁はありません。 |
-| **1 枚で本物の `1M` コンテキスト、並列も滑らか** | 32 GB の GPU 1 枚に `1,048,576` トークンを収容（`--kv-quant k8v4`）。`--prefill-layer-slice 2` で並列時のデコード詰まり `p99 TBT` を **`9.5×`** 削減し、`C=32` スロットまでスケール（実サンプリングで `536.1 tok/s`）。 |
-| **6 モデル系統・3 API・数字は嘘をつかない** | Qwen4、Gemma-4、Qwen3.5/3.8（`180B` Flash-Next 含む）、Inkling-2、Nemotron-H Lightning、Llama/Qwen Dense に対応。OpenAI + Anthropic + Responses API を実装。公表する速度はすべてモデルカード通りの実サンプリングで計測し、`--greedy` は `ndiff = 0` の一致検証だけに使います。 |
+| **1 枚で本物の `1M` コンテキスト、並列も滑らか** | 32 GB の GPU 1 枚に `1,048,576` トークンを収容（`--kv-quant k8v4`）。`--prefill-layer-slice 2` で並列時のデコード詰まり `p99 TBT` を **`9.5×`** 削減し、`C=32` スロットまでスケール（XeBit4.9 の実サンプリングで `604.3 tok/s`、`v0.15.0`）。 |
+| **6 モデル系統・ネイティブ EXL3・3 API・数字は嘘をつかない** | Qwen4、Gemma-4、Qwen3.8、NemotronH、Llama-3.1、Inkling-2 をオープンな EXL3（`mul1`）チェックポイントのまま変換なしで実行（XeBit と `180B` Flash-Next も対応）。OpenAI + Anthropic + Responses API に対応し、公表する速度は実サンプリングのみ（`--greedy` は `ndiff = 0` の一致検証専用）。 |
 
 ---
 
@@ -118,8 +120,10 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-XeBit4.9
 | **1× & 2× Arc Pro B60 (24 GB)** | コミュニティ [`#133`](https://github.com/SergiioB/xe-serve/issues/133) / [`#132`](https://github.com/SergiioB/xe-serve/issues/132)（`@maxious`、`v0.14.1`）& [`#59`](https://github.com/SergiioB/xe-serve/issues/59)（`@jds1-ai`） | `XeBit4.9`（1 枚）& `XeBit6.1`（2 枚 `TP=2`） | `1× B60`（`4.9` 実サンプリング）: DFlash-7 **`144.2`** · `C=8` **`348.3`** · `slice=2` **`8.25×`** TBT · `2× B60`（`6.1`）: **`256K` で `217.0 tok/s`** DFlash-7 |
 | **1× Arc Pro B50 (16 GB, 70W)** | コミュニティ [`#74`](https://github.com/SergiioB/xe-serve/issues/74) / [`#40`](https://github.com/SergiioB/xe-serve/issues/40)（`@VisorDTE`、`v0.14.0`）& [`PR #58`](https://github.com/SergiioB/xe-serve/pull/58) | `Qwen4-XeBit3 / 4.3`、DFlash-2 / MTP-K2 | `v0.14.0` RAG（`XeBit3` + DFlash-2 + `slice=2`）: **`103.7 tok/s`**（キャッシュ命中 `95.5%`）· `512K` INT8 実走 · MTP-K2 + Vision **`77.9 tok/s`**（`PR #58`） |
 | **1× Arc B580 (12 GB)** | コミュニティ [`#43`](https://github.com/SergiioB/xe-serve/issues/43) / [`#49`](https://github.com/SergiioB/xe-serve/issues/49)（`@vogeligor-oss`） | `Qwen4-XeBit4.3` & `Gemma-4 12B` | Qwen4 MTP **`98–123 tok/s`**（`119K` で `59.2`）· Gemma-4 12B は DFlash `K=4` で **`73.2 tok/s`**（バッチ時 `96.1`） |
-| **1× Arc Pro B70 (32 GB)** | 開発者 `v0.14.0`（`T=1.0, P=0.95, K=20`）& [`#93`](https://github.com/SergiioB/xe-serve/issues/93) | `Qwen4-XeBit4.9` & `180B` Flash-Next | シリアル **`131.8`** · MTP-K2 **`174.1`** · DFlash-7 **`183.3`** · `C=32` 通常 **`536.1`** · `505K` で **`154.0 tok/s`**（`k8v4`）· `180B` の `250K` で `33–39 tok/s` |
+| **1× Arc Pro B70 (32 GB)** | 開発者 `v0.15.0`（`T=1.0, P=0.95, K=20`）、コミュニティ [`#143`](https://github.com/SergiioB/xe-serve/issues/143)（`@dtarkent2-sys`、`v0.14.1`）& [`#93`](https://github.com/SergiioB/xe-serve/issues/93) | `Qwen4` EXL3 4.17 / XeBit4.9 & `180B` Flash-Next | EXL3 **`125.1`** シリアル · **`219.4`** MTP-K2 · **`298.2`** DFlash-7 · prefill **`11,570 -> 8,873`**（`4K -> 256K`）· XeBit4.9 `C=32` **`604.3`** · `#143` **`131.8` / `179.4`** シリアル / MTP-K2 · `#93` **`154.0 tok/s` @ `505K`**（`k8v4`） |
+| **2× Arc Pro B70 (64 GB)** | 開発者 `v0.15.0`（EXL3 `--tp 2`、`T=1.0, P=0.95, K=20`） | `Qwen4` EXL3 4.17 | P2P prefill **`13,909 / 15,410 / 15,502`**（`4K / 16K / 32K`）· デコード **`148.97`** · MTP-K2 **`241.31`** |
 | **1× Arc B570 (10 GB) / 16 GB RAM** | `VRAM-cap sim on B70` *（B570 実機ではありません）* | `Qwen4-XeBit4.3` + `LM4` NVMe | 3 段 NVMe で `66.6–93.1 tok/s`（`9.2 GiB` 上限、`ndiff = 0`）— *B570 実機のレポートをお待ちしています* |
+| **Pro B50 / Pro B60 / B580 EXL3** | `VRAM-cap sim on B70` *（VRAM 上限シミュレーション、実機ではない）*、`v0.15.0` | `Qwen4` EXL3 4.17 | Pro B50（`15.0 GiB`、`--moe-host-gb 16`）**`92.97`** シリアル / **`123.49`** MTP-K2 · Pro B60（`22.8 GiB`）**`124.53`** / `175.21`、KV は XeBit4.9 比 `+0.51 GiB` · B580（`11.2 GiB`）は XeBit4.3 が速い（`91.92` 対 `80.50`） |
 
 <p align="center">
   <img src="docs/assets/v014-context-scaling-curve.png" alt="Intel Arc Pro B70 単体における 4K から 505K までのコンテキスト長スケーリング曲線（モデルカード通りの実サンプリング）" width="100%" />
@@ -129,7 +133,7 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-XeBit4.9
 
 ## 対応モデル & リクエスト
 
-- **対応ファミリー：** **Qwen4 MoE + Vision**（`XeBit4.3 / 4.9 / 6.1 / 8.6`）、**Gemma-4**（`12B` Dense を `8.82 GiB` + DFlash、`26B-A4B` MoE）、**Qwen3.5 / Qwen3.8 Hybrid**（B70 1 枚で `256K` まで動く **`180B` Flash-Next** を含む）、**Inkling-2-Mini**（`NVFP4` / `MXFP8` + DSpark）、**Nemotron-H Lightning 30B-A3B**（単一 GPU の CLI / シリアル）、**Llama / Qwen Dense**（INT8 KV 対応）。
+- **対応する 6 つの EXL3 エンジン（`v0.15.0`、[変換ガイド](docs/EXL3-CONVERSION-GUIDE.md)）：** **Qwen4-35B-A3B**（`XeBit4.3 / 4.9 / 6.1 / 8.6` も可）、**Gemma-4 12B**（`8.82 GiB` + DFlash）、**Qwen3.8-27B** ハイブリッド（B70 1 枚で `256K` まで動く **`180B` Flash-Next** も含む）、**NemotronH 30B-A3B**（単一 GPU の CLI）、**Llama-3.1 8B**、**Inkling-2**（合成チェックポイントで検証済み）。
 - **量子化済み Hugging Face コレクション：** [Qwen4-35B-A3B の各ティア + PLE + DFlash-2](https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f) · [Qwen3.8 / Gemma-4 / Xe2 モデル](https://huggingface.co/collections/SergiioB/xe-serve-qwen38-gemma-4-and-xe2-models-6b13db5e1608b0905bca833f)。
 - **欲しいモデルが見当たりませんか？** **[Model Support Request](https://github.com/SergiioB/xe-serve/issues/new?template=model-request.yml)** から、Hugging Face のリポジトリ ID とライセンス、`config.json` の `model_type`/`architectures`、手元の Intel Arc カードとホスト RAM を添えて起票してください。
 
@@ -151,6 +155,6 @@ python3 tools/xe_release_bench.py report \
 
 ## ドキュメント・コミュニティ・ライセンス
 
-- **[アップグレードガイド（`v0.14.x`）](docs/AGENT-UPGRADE-v0.14.0.md)** · **[ハードウェア設定ガイド](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI リファレンス](docs/CLI-REFERENCE.md)** · **[ベンチマーク](docs/BENCHMARKS.md)** · **[量子化ティア](docs/QUANTIZATION-TIERS.md)** · **[モデルの量子化](docs/QUANTIZING-MODELS.md)** · **[ドラフティング設計](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia マルチ PC & エンタープライズ](docs/CASCADIA.md)** · **[変更履歴](CHANGELOG.md)**
+- **[アップグレードガイド（`v0.15.0`）](docs/AGENT-UPGRADE-v0.15.0.md)** · **[EXL3 変換ガイド](docs/EXL3-CONVERSION-GUIDE.md)** · **[ハードウェア設定ガイド](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI リファレンス](docs/CLI-REFERENCE.md)** · **[ベンチマーク](docs/BENCHMARKS.md)** · **[量子化ティア](docs/QUANTIZATION-TIERS.md)** · **[モデルの量子化](docs/QUANTIZING-MODELS.md)** · **[ドラフティング設計](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia マルチ PC & エンタープライズ](docs/CASCADIA.md)** · **[変更履歴](CHANGELOG.md)**
 - **コミュニティ & サポート：** [Discord](https://discord.gg/VvJ5urCfva) · [Ko-fi](https://ko-fi.com/sergiiobs) · [b70-launcher GUI](https://github.com/SergiioB/b70-launcher)
 - **ライセンス：** [Apache-2.0](LICENSE) — 再配布する際は [`NOTICE`](NOTICE) を残し、引用には [`CITATION.cff`](CITATION.cff) を参照してください。

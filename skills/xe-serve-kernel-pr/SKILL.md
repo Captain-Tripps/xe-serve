@@ -43,7 +43,10 @@ python3 tests/test_kernel_manifest.py
 
 Required outcomes:
 
-- **26-module / 78-file required kernel pack (`v0.14.0`):** `26` required modules (`78` files across `bmg_g21`, `bmg_g31`, and `.spv`; `27` modules / `81` files when optional `qwen3_verify_shared_kv` is built). Key `v0.14.0` kernel counts: `xe2_ops` (`53`), `qwen4_ops` / `qwen4_ops_decode128` (`137`), `qwen4_dflash2` / `qwen4_dflash2_decode128` (`27`), `qwen4_kv_manifold` / `qwen4_kv_manifold_decode128` (`26`), `qwen4_multislot` (`14`), `qwen3_gdn` (`16`), `qwen3_dflash2` (`12`), and the new `inkling2_ops_decode128` twin (`41`).
+- **29-module / 87-file required kernel pack (`v0.15.0`):** `29` required modules x (`.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`) = `87` files; `30` modules build with `0 B` spill and the optional `qwen3_verify_shared_kv` is not packed. New in `v0.15.0`: `qwen4_exl3`, `qwen4_exl3_decode128`, `exl3_dense_prefill_l2`. The loader re-checks `spillMemSize == 0` for every kernel.
+- **L2-Strip dense prefill (`exl3_dense_prefill_l2`):** INT8 is the default on Qwen3.8-27B and Llama-3.1 8B; Gemma-4 12B defaults to exact FP16 because its `48`-layer residual + softcap amplifies INT8 noise. A kernel PR that changes the dtype default needs a KL run against FP16.
+- **Router-sensitive reductions:** on NemotronH 30B-A3B the FP32 summation order in `add_rmsnorm_bf16` flips near-tied MoE routing. Reordering that reduction is a behavior change, so compare per-layer outputs bit for bit.
+- **26-module / 78-file pack (`v0.14.0`, historical):** `26` required modules (`78` files across `bmg_g21`, `bmg_g31`, and `.spv`; `27` modules / `81` files when optional `qwen3_verify_shared_kv` is built). Key `v0.14.0` kernel counts: `xe2_ops` (`53`), `qwen4_ops` / `qwen4_ops_decode128` (`137`), `qwen4_dflash2` / `qwen4_dflash2_decode128` (`27`), `qwen4_kv_manifold` / `qwen4_kv_manifold_decode128` (`26`), `qwen4_multislot` (`14`), `qwen3_gdn` (`16`), `qwen3_dflash2` (`12`), and the new `inkling2_ops_decode128` twin (`41`).
 - 0 spills for every dispatched kernel on both `bmg_g21` and `bmg_g31`;
 - exact kernel counts updated when kernels are added or removed;
 - every decode-dispatched prefix covered by the `_decode128` filter (enforced by static gate `VER-019` in `tests/audit_static.py`);

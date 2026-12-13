@@ -85,6 +85,14 @@ Verification compares target outputs against drafts and emits the target replace
 | `XeBit8.6` Max | all-W8A16 INT8 across dense, shared, and routed experts |
 | `XeBit3.6m` | mixed 3/4-bit XeBit format superseded in the Qwen4 ladder but still shipped for supported Qwen3.5/3.8-family checkpoints |
 
+### Native EXL3 and L2-Strip prefill (`v0.15.0`)
+
+All 6 engines also load open EXL3 (`mul1`) checkpoints with no conversion (`src/*_exl3.hpp`; rules in `skills/xe-serve-quantization-and-moe-offload/SKILL.md`). Dense prefill uses L2-Strip (`src/exl3_dense_prefill*.hpp`, kernel `exl3_dense_prefill_l2`): dequantize once into L2, then one XMX GEMM. `--exl3-prefill-dtype auto` picks INT8 on Qwen3.8-27B (`1.97x`) and Llama-3.1 8B (`1.43x`), and exact FP16 on Gemma-4 12B (`+14.2%` at `4K`, `+15.7%` at `32K`): its `48`-layer residual + softcap amplifies INT8 noise.
+
+NemotronH 30B-A3B routes through near-tied MoE router scores, so the FP32 summation order in `add_rmsnorm_bf16` changes which experts win. Keep that reduction order fixed, and compare layer outputs bit for bit before touching it (`21` of `23` layers were bit-identical in the `v0.15.0` check).
+
+The release kernel pack holds `29` required modules (`87` files = `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin` each); `30` modules build with `0 B` spill, and the optional `qwen3_verify_shared_kv` is not packed.
+
 `XeBit` sub-byte weights use blockwise Hadamard-128 rotation and group-16 two-stage scales. W8A16 checkpoint modules are declared as either `int8_g128` or `int8_had128` in `quantization_config`; `src/qwen4_i8_tiers.hpp` validates dtype, shape, scale shape, group size, Hadamard block, and module declarations before launch.
 
 Small adapter-like tensors are a separate contract. The loop adapter loader (`src/qwen4_loop_adapter.hpp`) requires exact BF16 low-rank matrices and FP32 gate/norm vectors, validates tensor count and SHA-256, requires `coda_lora_layers = 0`, and rejects unexpected LoRA tensors. Those tensors are tiny, dynamically applied runtime operands; requantizing them to INT8 is not a drop-in optimization and would need a separate quality plus parity experiment. Large bandwidth-bound projections are the quantization targets.
