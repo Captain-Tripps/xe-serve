@@ -65,7 +65,7 @@ while [ $# -gt 0 ]; do
       echo "Usage: ./install.sh [--install-bin] | [--prebuilt [--bundle <tar.gz>] [--bundle-sha256 <hex>] [--prefix <dir>] [--bin-dir <dir>]]"
       echo "  Default: builds build/xe-serve from source, ensures Xe2 AOT + SPIR-V kernels are present, and verifies Intel GPU detection."
       echo "  --install-bin       Also symlink ~/.local/bin/xe-serve (so 'xe-serve' is in PATH)."
-      echo "  --prebuilt          Install SHA-256-verified prebuilt xe-serve binary + 84 Xe2 kernels (no cmake/g++ required)."
+      echo "  --prebuilt          Install SHA-256-verified prebuilt xe-serve binary + 87 Xe2 kernels (no cmake/g++ required)."
       echo "  --bundle <tar.gz>   Use a local prebuilt bundle archive created by tools/package_release_bundle.sh (implies --prebuilt)."
       echo "  --bundle-sha256 HEX Expected SHA-256 hex digest for the prebuilt tarball."
       echo "  --prefix <dir>      Install directory for --prebuilt (default: ~/.local/share/xe-serve)."

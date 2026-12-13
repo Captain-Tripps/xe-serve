@@ -1,9 +1,12 @@
 # xe-serve Benchmarks
 
-Native Level-Zero C++20 engine for Intel Arc Xe2. Every `tok/s` here uses **real model-card sampling**; `--greedy` is used only for `ndiff = 0` parity. Each row names its hardware, build and sample count. Measure your own before/after with `python3 tools/xe_release_bench.py`. Charts below show `v0.14.0` data; `v0.15.0` charts follow the release.
+Native Level-Zero C++20 engine for Intel Arc Xe2. Every `tok/s` here uses **real model-card sampling**; `--greedy` is used only for `ndiff = 0` parity. Each row names its hardware, build and sample count. Measure your own before/after with `python3 tools/xe_release_bench.py`.
 
 <p align="center">
-  <img src="assets/v014-context-scaling-curve.png" alt="xe-serve v0.14.0 context-depth scaling curve from 4K to 505K on 1x Arc Pro B70 (real sampling)" width="100%">
+  <img src="assets/v015-release-overview.png" alt="xe-serve v0.15.0 release overview: 4K to 256K real-sampling EXL3 scaling on 1x and 2x Arc Pro B70 and all 6 model families" width="100%">
+</p>
+<p align="center">
+  <img src="assets/v015-pareto-and-cards.png" alt="xe-serve v0.15.0 quality vs VRAM comparison and Intel Arc card-tier performance matrix" width="100%">
 </p>
 
 ## 1. `v0.15.0` method

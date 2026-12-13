@@ -126,7 +126,7 @@ Real third-party community machines alongside our `1×` / `2×` Arc Pro B70 refe
 | **Pro B50 / Pro B60 / B580 EXL3** | `VRAM-cap sim on B70` *(not native)*, `v0.15.0` | `Qwen4` EXL3 4.17 | Pro B50 (`15.0 GiB`, `--moe-host-gb 16`) **`92.97`** serial / **`123.49`** MTP-K2 · Pro B60 (`22.8 GiB`) **`124.53`** / `175.21`, `+0.51 GiB` KV vs XeBit4.9 · B580 (`11.2 GiB`) XeBit4.3 stays faster (`91.92` vs `80.50`) |
 
 <p align="center">
-  <img src="docs/assets/v014-context-scaling-curve.png" alt="xe-serve full context-depth scaling curve from 4K to 505K on 1x Intel Arc Pro B70 (real model-card sampling)" width="100%" />
+  <img src="docs/assets/v015-release-overview.png" alt="xe-serve v0.15.0 native EXL3 release overview: 4K to 256K real-sampling scaling on 1x and 2x Arc Pro B70 plus all 6 supported architectures" width="100%" />
 </p>
 
 ---

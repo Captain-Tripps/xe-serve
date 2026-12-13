@@ -126,7 +126,7 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 | **Pro B50 / Pro B60 / B580 EXL3** | `VRAM-cap sim on B70` *（VRAM 上限シミュレーション、実機ではない）*、`v0.15.0` | `Qwen4` EXL3 4.17 | Pro B50（`15.0 GiB`、`--moe-host-gb 16`）**`92.97`** シリアル / **`123.49`** MTP-K2 · Pro B60（`22.8 GiB`）**`124.53`** / `175.21`、KV は XeBit4.9 比 `+0.51 GiB` · B580（`11.2 GiB`）は XeBit4.3 が速い（`91.92` 対 `80.50`） |
 
 <p align="center">
-  <img src="docs/assets/v014-context-scaling-curve.png" alt="Intel Arc Pro B70 単体における 4K から 505K までのコンテキスト長スケーリング曲線（モデルカード通りの実サンプリング）" width="100%" />
+  <img src="docs/assets/v015-release-overview.png" alt="xe-serve v0.15.0 ネイティブ EXL3 概要：1x/2x Intel Arc Pro B70 の 4K〜256K 実サンプリング曲線と全 6 アーキテクチャ" width="100%" />
 </p>
 
 ---

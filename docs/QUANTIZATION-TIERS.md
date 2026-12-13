@@ -4,6 +4,10 @@ From `v0.15.0` the recommended Qwen4-35B-A3B format on 24–32 GB cards is **EXL
 
 Peak GDDR6 bandwidth: **B70 / B65 `608 GB/s` · B60 / B580 `456` · B570 `380` · Pro B50 `224`**.
 
+<p align="center">
+  <img src="assets/v015-27-quant-pareto.png" alt="27-checkpoint quantization Pareto comparison across EXL3, EXLR8, Unsloth GGUF, XeBit, FITQ, and ISTA on Qwen4-35B-A3B (log KL divergence in nats vs GPU decoder GiB)" width="100%">
+</p>
+
 ## 1. Which format on which card (Qwen4-35B-A3B)
 
 | GPU | Pick | Context | Evidence |

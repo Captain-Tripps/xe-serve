@@ -6200,10 +6200,9 @@ static void print_usage() {
         "                                layer slices (<= 15 ms p99 TBT target during long prefill; bit-exact ndiff = 0).\n"
         "                                Rejects --pp, --tp > 1, and --loop.\n"
         "  --exl3-prefill-dtype auto|int8|fp16  Native EXL3 (mul1) checkpoints: prefill (M > 16) compute policy (env: XE_EXL3_PREFILL_DTYPE).\n"
-        "                                auto (default): INT8 L2-strip dequant-once DPAS for <=5 bpw dense EXL3 on Qwen3.5/3.8 hybrid & Llama\n"
-        "                                (XE_EXL3_DENSE_STRIP=0 disables strips), exact FP16 DPAS for Gemma-4, routed MoE, and >=6 bpw\n"
-        "                                (Gemma-4 uses exact FP16 L2-strip at --prefill-chunk >= 1536). int8: force Zero-Bias W8 x g128 A8\n"
-        "                                for <=5 bpw (L2-strip on Qwen3 hybrid, Gemma-4, Llama); fp16: exact FP16 DPAS fallback everywhere.\n"
+        "                                auto (default): Zero-Bias W8 x g128 A8 for <=5 bpw Qwen4 routed MoE and INT8 L2-strip dequant-once DPAS\n"
+        "                                for <=5 bpw Qwen3.5/3.8 hybrid & Llama (XE_EXL3_DENSE_STRIP=0 disables strips); exact FP16 DPAS for Gemma-4\n"
+        "                                (exact FP16 L2-strip at --prefill-chunk >= 1536) and >=6 bpw. int8: force INT8 for <=5 bpw; fp16: exact FP16.\n"
         "  --print-tokens               Print numeric token IDs in --prompt/--chat instead of decoded text\n"
         "  --eval-seq-logits IN OUT     Write teacher-forced decode/verify row logits as [S,L,V] FP16.\n"
         "  --eval-prefill-logits IN OUT Write row logits scored after the real chunked prefill path as [S,L,V] FP16\n"
@@ -6903,26 +6902,25 @@ static int run_main(int argc, char** original_argv) {
     // instead of failing text startup; explicit --vision / --image still fails closed.
     if (!vision_weights_path.empty() && !want_vision && vision_path.empty() && cli_image_paths.empty() &&
         vision_weights_path == model_dir) {
-        xe2::Qwen4VisionConfig probe_vcfg;
-        if (xe2::vision::load_vision_config_from_dir(model_dir, probe_vcfg)) {
-            try {
-                xe2::SafetensorsStore probe_vst;
-                xe2::vision::open_vision_safetensors(probe_vst, vision_weights_path);
-                std::string probe_err;
-                if (!xe2::vision::validate_vision_safetensors(probe_vst, probe_vcfg, probe_err)) {
-                    std::fprintf(stderr,
-                        "[Vision] Auto-disabled embedded vision weights (%s); pass --vision <bf16-vision-sidecar> "
-                        "for multimodal or --no-vision to silence.\n", probe_err.c_str());
-                    no_vision = true;
-                    vision_weights_path.clear();
-                }
-            } catch (const std::exception& ex) {
+        try {
+            xe2::Qwen4VisionConfig probe_vcfg;
+            xe2::vision::load_vision_config_from_dir(model_dir, probe_vcfg);
+            xe2::SafetensorsStore probe_vst;
+            xe2::vision::open_vision_safetensors(probe_vst, vision_weights_path);
+            std::string probe_err;
+            if (!xe2::vision::validate_vision_safetensors(probe_vst, probe_vcfg, probe_err)) {
                 std::fprintf(stderr,
                     "[Vision] Auto-disabled embedded vision weights (%s); pass --vision <bf16-vision-sidecar> "
-                    "for multimodal or --no-vision to silence.\n", ex.what());
+                    "for multimodal or --no-vision to silence.\n", probe_err.c_str());
                 no_vision = true;
                 vision_weights_path.clear();
             }
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr,
+                "[Vision] Auto-disabled embedded vision weights (%s); pass --vision <bf16-vision-sidecar> "
+                "for multimodal or --no-vision to silence.\n", ex.what());
+            no_vision = true;
+            vision_weights_path.clear();
         }
     }
     const xe2::VisionWeightResidency vision_residency = xe2::resolve_vision_residency({
