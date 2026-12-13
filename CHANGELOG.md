@@ -30,6 +30,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Avoid a GCC 12 array-bounds warning in Qwen4 INT8 scale validation that broke the `test_qwen4_tp_ctor` build with `-Werror`. The CPU suites, HTTP mock and static audit now use the compiler executable selected by `CXX`, defaulting to `g++`.
 - Base Qwen4 DFlash-2 chaining on the drafter block and available verify rows. A 16-row block can now use K=15 with `XE_DF_KV_INT8=1` without an explicit chain override.
 
+- `tools/xe_release_bench.py` now counts streamed tokens from server usage, validates text and finish reasons and checks for prefill overlap and actual prefix hits. Missing server decode rates and unobserved SSE gaps stay unavailable. Public reports retain the measured machine's metadata, label VRAM-cap simulations, omit throughput for greedy sampling, `top_k=1` or `top_p=0`, and exclude raw errors.
+- Release comparisons now match concurrent prefill gaps by layer slice. Builds before v0.14 contribute the default measurement only. The hardware report shows the effect of enabling two-layer slices within one build.
+
 ---
 
 ## [0.14.1] - 2026-12-11
