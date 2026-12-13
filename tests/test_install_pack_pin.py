@@ -60,9 +60,21 @@ def ver_tuple(s):
     parts = [int(p) for p in core.split(".")]
     return tuple(parts) if len(parts) == 3 else ()
 
+def pre_num(s):
+    if "-" not in s:
+        return None
+    m = re.search(r"-(rc|alpha|beta)\.(\d+)$", s)
+    return (m.group(1), int(m.group(2))) if m else None
+
 v_tup = ver_tuple(version)
 p_tup = ver_tuple(pack)
-same_or_prior = (pack == version) or (("-" not in pack) and p_tup <= v_tup)
+v_pre = pre_num(version)
+p_pre = pre_num(pack)
+same_or_prior = (
+    (pack == version)
+    or (("-" not in pack) and p_tup <= v_tup)
+    or (p_tup == v_tup and p_pre is not None and v_pre is not None and p_pre[0] == v_pre[0] and p_pre[1] <= v_pre[1])
+)
 check(bool(v_tup) and bool(p_tup) and p_tup[:2] == v_tup[:2] and same_or_prior,
       "KERNEL_PACK_VERSION (%s) is same major.minor and compatible with XE_SERVE_VERSION (%s)" % (pack, version))
 

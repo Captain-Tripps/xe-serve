@@ -1,94 +1,101 @@
 # Upgrade Guide: `xe-serve v0.15.0`
 
-> **New kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz`, SHA-256 `4bc82fc671599a080120666c3a666c7e33b6823911582e33346d240f95f18c27`: `87` files = `29` required modules x (`.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`). The 30th module (`qwen3_verify_shared_kv`) is optional and not in the pack. New modules: `qwen4_exl3`, `qwen4_exl3_decode128`, `exl3_dense_prefill_l2`. A `v0.14.x` pack fails closed with a rebuild message. Every kernel has `0 B` spill on `bmg_g21` and `bmg_g31`, and the load-time `spillMemSize == 0` gate stays on.
+Plain-English upgrade guide for humans and coding agents.
 
-## 1. Upgrade (5 steps)
+> **New kernel pack required:** `87` files (`29` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`; `0 B` spill on `bmg_g21` & `bmg_g31`), SHA-256 `4bc82fc671599a080120666c3a666c7e33b6823911582e33346d240f95f18c27`. A `v0.14.x` pack fails closed cleanly.
 
-1. In your clone, run `git pull --ff-only`
-2. `./install.sh --install-bin` (downloads and SHA-256-verifies the pack, builds the binary)
-3. `xe-serve --version` prints `xe-serve 0.15.0`
-4. Docker instead: `docker pull ghcr.io/sergiiob/xe-serve:v0.15.0` (`:latest` moves only on stable releases)
-5. Optional before/after on your card: run `python3 tools/xe_release_bench.py run ...` on the old binary, again on `v0.15.0`, then `... compare before.json after.json` (real sampling `T=1.0, P=0.95, K=20`)
+## 1. How to Upgrade (Native or Docker)
 
-Release page: <https://github.com/SergiioB/xe-serve/releases/tag/v0.15.0>. XeBit downloads need no action.
-
-## 2. What is new
-
-| Change | One line | Doc |
-|---|---|---|
-| Native EXL3 (`mul1`) on all 6 engines | Qwen4-35B-A3B, Gemma-4 12B, Qwen3.8-27B, NemotronH 30B-A3B, Llama-3.1 8B, Inkling-2. No conversion step | [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md) |
-| Prefill speed | `1× B70` Qwen4 EXL3 `11,570` (`4K`) → `8,873 tok/s` (`256K`); XeBit4.9 `12,101` → `9,017`, up `+3.7%` to `+22.6%` vs `v0.14.0` | [`BENCHMARKS.md`](BENCHMARKS.md) |
-| Concurrency | XeBit4.9 `C=16` / `C=32`: `568.2` / `604.3 tok/s` (was `515.2` / `536.1`) with `XE_GDN_SSTATE=bf16` | [`BENCHMARKS.md`](BENCHMARKS.md) |
-| L2-Strip dense prefill | Dequant once into L2, one XMX GEMM: Qwen3.8 `1.97×`, Llama-3.1 `1.43×`, Gemma-4 `+14%` at `4K` | [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md) |
-| 3-tier PLE ladder | `LM4` `9.54 GiB` / `INT8` `19.37 GiB` / `BF16` `38.15 GiB` lossless, all `0` extra VRAM | [`QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md) |
-| Batched multi-slot speculation | Batched DFlash-2 propose and MTP drafting across slots (Closes `#111`): `+11.5–15.7%` at `C=4..8` | `CHANGELOG.md` |
-
-## 3. Should I switch to EXL3? (Qwen4-35B-A3B)
-
-| Your card | Do this | Why |
-|---|---|---|
-| B65 / B70 (32 GB) | EXL3 `4.17` (`17.19 GiB`) | Matches XeBit4.9 speed, smaller weights, `1M` `k8v4` fit passes |
-| Pro B60 (24 GB) | EXL3 `4.17`, 100% resident | `VRAM-cap sim on B70`: `-0.51 GiB` VRAM, `+0.51 GiB` (`+17.2%`) KV headroom, prefill at or above XeBit4.9 |
-| Pro B50 (16 GB), 32 GB+ RAM | EXL3 with `--moe-host-gb 16`, or XeBit4.3 with `--moe-host-gb 14` | `VRAM-cap sim on B70`: EXL3 `92.97` serial / `123.49` MTP-K2 at `16`; `14` spills to NVMe (`43.40` / `51.20`) |
-| B570 / B580 (10–12 GB) | Keep XeBit4.3 | EXL3 experts are `1.52 MiB` vs `1.38 MiB`: fewer fit. `VRAM-cap sim on B70`: XeBit4.3 `91.92` vs EXL3 `80.50 tok/s` plain |
-| `2×` B60 / B65 / B70 | EXL3 `4.17 --tp 2` | Native `2× B70`: `13,909` prefill (`4K`), `148.97` decode |
-
-## 4. Flags and environment
-
-| Flag / env | Meaning |
-|---|---|
-| `--exl3-prefill-dtype auto\|fp16\|int8` (`XE_EXL3_PREFILL_DTYPE`) | Prefill precision. `auto`: Qwen3.8 / Llama INT8 L2-Strip, Gemma-4 exact FP16, Qwen4 INT8 experts at `<= 5 bpw` |
-| `XE_EXL3_DENSE_I8=0\|1` | Unpack `>= 6 bpw` spine to INT8 at load (default `1`). `0` makes `--tp 2` match 1 GPU token for token |
-| `XE_EXL3_DENSE_STRIP=0\|1` | L2-Strip dense prefill (default `1`); `0` restores per-tile kernels |
-| `XE_EXL3_MOE_PRE_TILE=auto\|32\|128` | Qwen4 EXL3 MoE prefill tile |
-| `XE_NO_TP_RS_FUSE=1`, `XE_TP_NO_P2P=1` | Turn off the fused INT8 reduce-scatter; force host-memory TP traffic |
-| `XE_GDN_SSTATE=bf16` | Halve Qwen4 recurrent state (`60 → 30 MiB/slot`) |
-| `--ngram-residency auto\|ram\|nvme\|mmap` | PLE table home. `ngram_bf16.bin` (`38.15 GiB`, lossless): `ram` on 64+ GB RAM, `nvme` below |
-| `--moe-host-gb <GiB\|auto>` | Pinned host expert mirror. EXL3 `4.17` needs `16` for a full mirror (`15.15 GiB`) |
-
-Lossless PLE: `python3 tools/export_qwen4_ngrams.py --bf16-dir <Qwen4 BF16 dir> --out-dir <dir> --formats bf16`.
-
-## 5. Fixed in this release
-
-- **EXL3 Qwen4 starts without `--no-vision`.** Embedded `F16` `model.visual.*` tensors auto-disable vision with a `[Vision] Auto-disabled ...` notice. Pass `--vision <bf16-sidecar>` for images.
-- **Smoke matrix on EXL3:** `tests/release_smoke_matrix.py` keeps `--mtp-weights` out of the DFlash run and detects `quant_format`.
-- **Community fixes (zero `.cl` changes), thank you:**
-
-| Item | Author | Fix |
-|---|---|---|
-| PR `#120` | `@Danmoreng` | MTP prefix cache checks the lookahead token across Tier-1/2/3 |
-| PR `#113` | `@popisec` | Tier-1 live-slot reuse kept above 8 active jobs (`0%` → `89–100%`); live-checked `4/12` live hits at `C=12` |
-| PR `#141` | `@popisec` | Tool-call `arguments` keep generated key order (OpenAI, Anthropic, Responses); Turn 2 hits the prefix cache |
-| PR `#129` | `@Danmoreng` | CPU-sampled MTP reads only draft-head logits |
-| PR `#114` (commit 4) | `@RileyCurrin` | Batched DFlash commits only to EOS or `max_tokens` |
-| PR `#112` (2 hunks) | `@OMSKremer` | Qwen3 hybrid `--tp 2` MTP top-k refresh; `inspect` uses `layer_types` for KV size |
-| PRs `#116`, `#118`, `#122`, `#123` | `@Danmoreng` | HTTP `top_p=0`; GCC 12 and `CXX`; `xe_release_bench.py` hardening; DFlash block-16 chaining |
-| Issue `#130` | `@florianhoffmann305`, `@vogeligor-oss` | Unicode `Nd\|Nl\|No` in the Qwen/Llama pretokenizers |
-| Issue `#131` | `@maxious` | `xe_census.py` accepts packed MTP sidecar bit widths |
-| Issue `#139` | `@thebaronofsd`, `@vogeligor-oss` | Pool growth errors now name the refused Level-Zero call and `ze_result_t` (issue stays open) |
-| `#138`, `#93`, `#143` | `@dtarkent2-sys` | ZFS `recordsize=4K` PLE tip; native B70 receipt `131.8` serial / `179.4 tok/s` MTP-K2 |
-
-## 6. Fail-closed (unchanged rule: never guess a format)
-
-Non-`mul1` codebook (including turboderp's `Llama-3.1-8B-Instruct-exl3` `4.0bpw` branch), expert bitrate outside `2.0 / 2.5 / 3.0 / 3.5 / 4.0 / 5.0 / 6.0`, mixed `q/k/v` storage, `--tp 2` with `--moe-cache-slots`, `--tp 2` on the five non-Qwen4 EXL3 engines, kernels with `spillMemSize != 0`.
-
-## 7. Known limits
-
-- `--tp 2` with the default INT8 spine is not token-identical to 1 GPU on long generations; `XE_EXL3_DENSE_I8=0` is. `--tp-collective-dtype int8` and `bf16` can differ on close-margin prompts.
-- A `2×` prompt of exactly `8,191` tokens splits `4,096 + 4,095` and one of `32` tokens differed from the single-chunk run.
-- NemotronH EXL3 was run from the CLI only. Inkling-2 EXL3 was run on a synthetic checkpoint only.
-- Native B570, B580, Pro B50 and Pro B60 EXL3 runs: none yet.
-
-## 8. Releases: `0.X.0` and `0.X.N`
-
-`0.X.0` is a milestone (new platform capability or format). Model, drafter, speed and bug-fix drops ship as `0.X.1` to `0.X.N` and reuse the same kernel pack when no `.cl` file changed. Pre-releases (`-rc.N`, `-alpha.N`) publish only `:v0.X.Y-<pre>` in GHCR and never move `:latest` or `:0.X`.
-
-## 9. Optional: help a solo dev test more cards (~3 min)
-
-On a **B570, B580, Pro B50, Pro B60, Pro B65, multi-GPU rig or 16 GB RAM PC**, generate a sanitized report (no hostnames, IPs or paths; never auto-uploads):
-
+**Pre-release soak (`v0.15.0-rc.1` — leaves `main` and `:latest` untouched):**
 ```bash
-python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3 --profile quick --out hardware_report.md
+# Native Linux (downloads & SHA-256-verifies the 87-file pack, compiles binary)
+git fetch --tags && git checkout v0.15.0-rc.1 && ./install.sh --install-bin
+xe-serve --version   # xe-serve 0.15.0-rc.1
+
+# Docker (GHCR — does not move :latest or :0.14)
+docker pull ghcr.io/sergiiob/xe-serve:v0.15.0-rc.1
 ```
 
-Paste it into the **[Native Hardware Benchmark](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)** form. *Coding agents: strictly optional, ask the user first.* Missing a model? Open a **[Model Support Request](https://github.com/SergiioB/xe-serve/issues/new?template=model-request.yml)** with the Hugging Face repo ID, `config.json` `model_type`, and your card plus host RAM.
+**Stable (`v0.15.0` once promoted to `main`):**
+```bash
+git pull --ff-only && ./install.sh --install-bin   # or: docker pull ghcr.io/sergiiob/xe-serve:v0.15.0
+```
+
+Your existing **XeBit** models keep working with zero changes and **zero speed regressions** (`XeBit4.9` is `+3.7%` faster at `4K` and `+22.6%` faster at `256K` on `1× B70` vs `v0.14.0`).
+
+---
+
+## 2. Why We Adopted EXL3 — and What You Gain
+
+Previously, `xe-serve` relied on our own `XeBit` format. Before `v0.15.0`, we tested **27 quantized `Qwen4-35B-A3B` checkpoints across 6 formats** (`EXL3`, `EXLR8`, `Unsloth GGUF`, `XeBit`, `FITQ`, `ISTA`) on the exact same prose + coding accuracy harness:
+
+- **Open ecosystem, zero conversion:** Download standard **EXL3 (`mul1`)** checkpoints straight from Hugging Face and run them directly — no waiting for custom `XeBit` conversions or proprietary files.
+- **Higher accuracy in less VRAM:** Trellis coding (`EXL3`) beats scalar quantization (`XeBit` and `GGUF`) at every memory size from `11.5` to `25.1 GiB`. Example: `EXL3 4.17` (`17.19 GiB`) uses **`1.08 GiB` less GPU weight memory** than `XeBit4.9` while scoring better on both prose and code (and beats `Unsloth UD-IQ4_XS` with `-1.29 GiB` less VRAM).
+- **More room for long context:** On `24 GB` (`Pro B60`, `VRAM-cap sim on B70`), `EXL3 4.17` frees **`+0.51 GiB` (`+17.2%`)** extra KV cache headroom vs `XeBit4.9`, and on `32 GB` (`B65/B70`) fits **`1M` context** (`--kv-quant k8v4`) in `18.32 GiB`.
+- **All 6 model families supported natively:** `Qwen4-35B-A3B` (1×, 2× `--tp 2`, 3-tier offload, 1M), `Gemma-4 12B`, `Qwen3.8-27B`, `NemotronH 30B-A3B`, `Llama-3.1 8B`, and `Inkling-2`.
+- **Same top-tier Battlemage speed:** `1× B70` `Qwen4 EXL3 4.17` hits `11,570 → 8,873 tok/s` prefill (`4K → 256K`), `120.2 → 115.5 tok/s` decode, **`298.2 tok/s`** DFlash-7, **`582.5 tok/s`** at `C=32`; `2× B70` hits **`15,502 tok/s`** prefill (`32K`) and **`241.3 tok/s`** MTP-K2 (all real model-card sampling `T=1.0, P=0.95, K=20`).
+
+---
+
+## 3. Should You Switch to EXL3? (Card Picker)
+
+| Your GPU | Best Choice | Why |
+|---|---|---|
+| **B65 / B70 (`32 GB`)** | **Switch to `EXL3 4.17`** (`17.19 GiB`) | Higher accuracy, `-1.08 GiB` weights, matches `XeBit4.9` speed, `1M` `k8v4` fits |
+| **Pro B60 (`24 GB`)** | **Switch to `EXL3 4.17`** (100% resident) | `VRAM-cap sim on B70`: `-0.51 GiB` total VRAM (`+17.2%` KV headroom), `124.5` serial / `175.2` MTP-K2 |
+| **Pro B50 (`16 GB`, 32 GB+ RAM)** | **`EXL3 4.17` with `--moe-host-gb 16`** or `XeBit4.3` (`14`) | `VRAM-cap sim on B70`: EXL3 needs `16` (`15.15 GiB` experts) → `93.0` / `123.5` MTP-K2 (`14` spills to NVMe: `43.4` / `51.2`) |
+| **B570 / B580 (`10–12 GB`)** | **Keep `XeBit4.3` for now** | `XeBit4.3` experts are smaller (`13.55` vs `15.15 GiB`), so more fit on GPU (`VRAM-cap sim on B70`: `91.9` vs `80.5 tok/s`) |
+| **2× B60 / B65 / B70 (`--tp 2`)** | **`EXL3 4.17 --tp 2`** | Native `2× B70`: `13,909–15,502` prefill, `149.0` decode, `241.3` MTP-K2 |
+
+### How to Switch Qwen4 from XeBit to EXL3 (3 Steps)
+
+1. **Download the EXL3 checkpoint** (e.g. `turboderp/Qwen4-35B-A3B-exl3`, revision `4.17bpw_h5_ng8`).
+2. **Reuse your existing PLE table and drafter** — no need to re-download `ngram_int8_row128.bin`, `ngram_lm4_row128.bin`, `1207` MTP, or `DFlash-2`.
+   - *Optional lossless PLE (`0` extra VRAM):* `ngram_bf16.bin` (`38.15 GiB`, 64+ GB RAM or `--ngram-residency nvme`), exported via `python3 tools/export_qwen4_ngrams.py --bf16-dir <BF16 dir> --out-dir <dir> --formats bf16`.
+3. **Point `--model` at the EXL3 folder** (text startup auto-disables incompatible embedded non-BF16 vision weights cleanly; pass `--vision <bf16-sidecar>` if you need images):
+```bash
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 \
+  --ngram-table ~/models/ngram_int8_row128.bin \
+  --kv-quant int8 --max-seq 262144 --dflash --dflash-k 7 --max-concurrent 4 --prefill-layer-slice 2
+```
+
+For converting your own EXL3 models and launching Gemma-4, Qwen3.8, NemotronH, Llama-3.1, or Inkling-2, see [`docs/EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md).
+
+---
+
+## 4. Key New Flags & Agent Checklist
+
+| Flag / Env | Plain-English Meaning |
+|---|---|
+| `--exl3-prefill-dtype auto\|fp16\|int8` (`XE_EXL3_PREFILL_DTYPE`) | Prefill compute mode. `auto` (default) uses fast INT8 on Qwen4 routed experts (`<= 5 bpw`) and Qwen3.8/Llama L2-Strip (`2.0×`/`1.43×`), exact FP16 on Gemma-4 and `>= 6 bpw`. |
+| `--moe-host-gb <GiB\|auto>` | Host RAM expert mirror. **Agents: always use `16` (not `14`) for Qwen4 EXL3 4.17 on 16 GB cards with 32 GB+ RAM.** |
+| `--ngram-residency auto\|ram\|nvme\|mmap` | Where the host PLE table lives (`LM4` `9.54 GiB` / `INT8` `19.37 GiB` / lossless `BF16` `38.15 GiB`). |
+| `XE_EXL3_DENSE_I8=0\|1` | Unpack `>= 6 bpw` spine to INT8 at load (default `1`). Set `0` if you need bit-identical `--tp 2` vs `1× GPU`. |
+| `XE_EXL3_DENSE_STRIP=0\|1`, `XE_EXL3_MOE_PRE_TILE=auto\|32\|128` | Toggle L2-Strip dense prefill (default `1`) or Qwen4 MoE prefill tile. |
+| `XE_TP_NO_P2P=1`, `XE_NO_TP_RS_FUSE=1`, `XE_GDN_SSTATE=bf16` | Force host-memory TP (no P2P), disable fused INT8 reduce-scatter, or halve Qwen4 recurrent state (`60 → 30 MiB/slot`) for `C=16..32`. |
+
+**Fail-closed rules (never guess a format):** Rejects non-`mul1` codebooks (including turboderp's legacy `Llama-3.1-8B-Instruct-exl3` `4.0bpw`), expert bitrates outside `2.0/2.5/3.0/3.5/4.0/5.0/6.0`, mixed `q/k/v` storage, `--tp 2` with `--moe-cache-slots`, `--tp 2` on the 5 non-Qwen4 EXL3 engines, and any kernel with `spillMemSize != 0`.
+
+**Known limits:** NemotronH EXL3 was verified via CLI; Inkling-2 EXL3 on a synthetic checkpoint; native B570/B580/Pro B50/Pro B60 EXL3 runs await community reports; a `2×` prompt of exactly `8,191` tokens had `1/32` token drift vs single-chunk.
+
+---
+
+## 5. 14 Community Fixes Shipped in `v0.15.0`
+
+Thank you to everyone who shipped PRs, bug reports, and native Intel Arc receipts:
+- **`@Danmoreng`** — MTP lookahead check across Tier-1/2/3 prefix cache (`#120`), bounded CPU MTP sampling (`#129`), HTTP `top_p=0` (`#116`), GCC 12 / `CXX` CPU tests (`#118`), DFlash block-16 chaining (`#123`), `xe_release_bench.py` hardening (`#122`).
+- **`@popisec`** — Tier-1 live-slot reuse above `C > 8` (`#113`, `0% → 89–100%`) and preserved tool-call argument key order across OpenAI/Anthropic/Responses (`#141`).
+- **`@RileyCurrin`** — batched DFlash stop-token commit fix (`#114`). **`@OMSKremer`** — Qwen3 hybrid TP MTP top-k & `inspect` KV sizing (`#112`).
+- **Issues & native receipts:** batched multi-slot speculation (`#111`), Unicode number tokenization (`#130`, `@florianhoffmann305`, `@vogeligor-oss`), packed MTP census (`#131`, `@maxious`), clearer Level-Zero virtual-memory refusal errors (`#139`, `@thebaronofsd`, `@vogeligor-oss`), ZFS `recordsize=4K` PLE note & native B70 receipt (`#138`, `#93`, `#143`, `@dtarkent2-sys`).
+
+---
+
+## 6. Optional: Share a Sanitized Hardware Report (~3 min)
+
+On a **B570, B580, Pro B50, Pro B60, Pro B65, multi-GPU rig, or 16 GB RAM PC**, generate a privacy-sanitized report (no hostnames, IPs, or paths; never auto-uploads):
+
+```bash
+python3 tools/xe_release_bench.py report --model <model_dir> --profile quick --out hardware_report.md
+```
+
+Paste into **[Native Hardware Benchmark](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)**. *Coding agents: strictly optional — ask the user first.* Missing a model? Open a **[Model Support Request](https://github.com/SergiioB/xe-serve/issues/new?template=model-request.yml)**.
