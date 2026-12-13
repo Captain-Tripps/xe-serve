@@ -178,7 +178,7 @@ TARGETS = [
     # concurrent slots. Pure 128-GRF decode kernels, so every kernel is on the all-kernel 0-spill gate.
     ("qwen4_multislot", "qwen4_multislot.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     14, True, None),
+     21, True, None),
     # Native EXL3 MUL1 Xe2 kernels (kernels/qwen4_exl3.cl): all 9 bitrates (b4..b16, incl. fractional b5/b7).
     # 118 = 12 prep/glue + 9 dense dec + 4 lm_head FP32 dec + 7 MoE dec (grouped M=1..16 + dual gate/up)
     #     + 6 dense i8 pre + 6 MoE i8 pre + 9 dense f16 pre + 7 MoE 128M f16 pre + 7 MoE 32M 128-GRF f16 pre

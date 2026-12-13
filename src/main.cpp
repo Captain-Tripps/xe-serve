@@ -3305,6 +3305,9 @@ private:
         const bool shared_verify = (slots >= 2 && active_drafting >= 2);
         std::array<bool, max_lanes> finished{};
         std::array<std::exception_ptr, max_lanes> errors{};
+        std::array<xe2::Qwen4Engine::CommitSlot, max_lanes> pending_commits{};
+        int n_pending_commits = 0;
+        bool commit_defer = true;
         std::array<xe2::Q4DFlash2IngestSlot, max_lanes> pending_ingests{};
         int n_pending_ingests = 0;
         bool ingest_defer = true;
@@ -3378,9 +3381,10 @@ private:
                     }
                 }
             }
-            engine_.select_slot(j.slot_id);
             const bool defer = j.dflash && j.dflash->async_commit();
-            engine_.commit_verify(tokens.data() + draft.row, j.cur_pos, n_commit, defer, draft.row);
+            pending_commits[(size_t)n_pending_commits++] = xe2::Qwen4Engine::CommitSlot{
+                j.slot_id, tokens.data() + draft.row, j.cur_pos, n_commit, draft.row};
+            commit_defer = commit_defer && defer;
             if (j.dflash) {
                 pending_ingests[(size_t)n_pending_ingests++] = xe2::Q4DFlash2IngestSlot{
                     j.dflash, j.cur_pos, n_commit, draft.row, j.slot_id};
@@ -3411,6 +3415,15 @@ private:
                     finished[i] = true;
                     break;
                 }
+            }
+        }
+        if (n_pending_commits > 0) {
+            if (n_pending_commits >= 2) {
+                engine_.commit_verify_batch(pending_commits.data(), n_pending_commits, commit_defer);
+            } else {
+                const auto& cm = pending_commits[0];
+                engine_.select_slot(cm.slot_id);
+                engine_.commit_verify(cm.tok_ids, cm.pos0, cm.n_commit, commit_defer, cm.verify_row);
             }
         }
         if (n_pending_ingests > 0) {

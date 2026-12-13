@@ -2124,12 +2124,22 @@ Qwen4Engine::~Qwen4Engine() {
     if (lm_meta_h2d_ev_) { zeEventDestroy(lm_meta_h2d_ev_); lm_meta_h2d_ev_ = nullptr; }
     if (lm_meta_spare_ev_) { zeEventDestroy(lm_meta_spare_ev_); lm_meta_spare_ev_ = nullptr; }
     if (lm_meta_ev_pool_) { zeEventPoolDestroy(lm_meta_ev_pool_); lm_meta_ev_pool_ = nullptr; }
-    if (d_ms_reg_ || d_ms_tbl_ || h_ms_reg_) {
-        const size_t bytes = (size_t)8 * (size_t)ms_reg_layers_ * (size_t)kMsRows * sizeof(uint64_t);
+    if (d_ms_reg_ || d_ms_tbl_ || h_ms_reg_ || d_ms_ple_rings_ || h_ms_ple_rings_ ||
+        d_ms_spans_ || h_ms_spans_ || d_ms_row_spans_ || h_ms_row_spans_ ||
+        d_ms_commit_meta_ || h_ms_commit_meta_) {
+        const size_t bytes = (size_t)kMsCols * (size_t)ms_reg_layers_ * (size_t)kMsRows * sizeof(uint64_t);
         try {
-            if (d_ms_tbl_) { l0_.free_device(d_ms_tbl_, bytes); d_ms_tbl_ = nullptr; }
-            if (d_ms_reg_) { l0_.free_device(d_ms_reg_, bytes); d_ms_reg_ = nullptr; }
-            if (h_ms_reg_) { l0_.free_host(h_ms_reg_); h_ms_reg_ = nullptr; }
+            if (d_ms_tbl_)         { l0_.free_device(d_ms_tbl_, bytes); d_ms_tbl_ = nullptr; }
+            if (d_ms_reg_)         { l0_.free_device(d_ms_reg_, bytes); d_ms_reg_ = nullptr; }
+            if (h_ms_reg_)         { l0_.free_host(h_ms_reg_); h_ms_reg_ = nullptr; }
+            if (d_ms_ple_rings_)   { l0_.free_device(d_ms_ple_rings_, (size_t)kMsRows * sizeof(uint64_t)); d_ms_ple_rings_ = nullptr; }
+            if (h_ms_ple_rings_)   { l0_.free_host(h_ms_ple_rings_); h_ms_ple_rings_ = nullptr; }
+            if (d_ms_spans_)       { l0_.free_device(d_ms_spans_, (size_t)kMsRows * 2u * sizeof(int)); d_ms_spans_ = nullptr; }
+            if (h_ms_spans_)       { l0_.free_host(h_ms_spans_); h_ms_spans_ = nullptr; }
+            if (d_ms_row_spans_)   { l0_.free_device(d_ms_row_spans_, (size_t)kMsRows * 2u * sizeof(int)); d_ms_row_spans_ = nullptr; }
+            if (h_ms_row_spans_)   { l0_.free_host(h_ms_row_spans_); h_ms_row_spans_ = nullptr; }
+            if (d_ms_commit_meta_) { l0_.free_device(d_ms_commit_meta_, (size_t)kMsRows * 4u * sizeof(int)); d_ms_commit_meta_ = nullptr; }
+            if (h_ms_commit_meta_) { l0_.free_host(h_ms_commit_meta_); h_ms_commit_meta_ = nullptr; }
         } catch (...) {}
     }
     try {
@@ -2560,11 +2570,18 @@ void Qwen4Engine::load_multislot_kernels() {
         return;
     }
     k_ms_build_        = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_build_tables");
+    k_ms_build_meta_   = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_build_tables_meta");
     if (gdn_state_dtype_ == GdnStateDtype::BF16) {
-        k_ms_gdn_core_ = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_gdn_decode_core_m1_bf16s");
+        k_ms_gdn_core_   = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_gdn_decode_core_m1_bf16s");
+        k_ms_gdn_verify_ = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_gdn_verify_spans_bf16s");
+        k_ms_gdn_commit_ = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_gdn_commit_spans_bf16s");
     } else {
-        k_ms_gdn_core_ = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_gdn_decode_core_m1");
+        k_ms_gdn_core_   = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_gdn_decode_core_m1");
+        k_ms_gdn_verify_ = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_gdn_verify_spans");
+        k_ms_gdn_commit_ = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_gdn_commit_spans");
     }
+    k_ms_idx_qk_pool_spans_ = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_idx_qk_pool_spans");
+    k_ms_ple_commit_        = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_ple_commit_spans");
     k_ms_attn_s1_      = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_attn_gqa_bf16_d256_s1");
     k_ms_attn_s1_i8_   = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_attn_gqa_i8_d256_s1");
     k_ms_attn_s2_      = l0_.try_get_kernel(mod_q4_ms_, "qwen4_ms_attn_stage2");
@@ -2586,11 +2603,15 @@ void Qwen4Engine::load_multislot_kernels() {
     }
     // Every pointer-table kernel dereferences device USM allocations loaded from d_ms_tbl_.
     // Declare indirect device access so Level Zero keeps all slot allocations resident across graph replay.
-    for (ze_kernel_handle_t k : {k_ms_gdn_core_, k_ms_attn_s1_, k_ms_attn_s1_i8_, k_ms_qkv_rope_,
+    for (ze_kernel_handle_t k : {k_ms_gdn_core_, k_ms_gdn_verify_, k_ms_idx_qk_pool_spans_,
+                                 k_ms_ple_commit_, k_ms_gdn_commit_,
+                                 k_ms_attn_s1_, k_ms_attn_s1_i8_, k_ms_qkv_rope_,
                                  k_ms_qkv_rope_i8_, k_ms_idx_qk_prep_, k_ms_idx_pool_,
                                  k_ms_idx_score_, k_ms_sparse_s1_, k_ms_sparse_s1_i8_}) {
-        ze_check(zeKernelSetIndirectAccess(k, ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE),
-                 "zeKernelSetIndirectAccess(ms)");
+        if (k != nullptr) {
+            ze_check(zeKernelSetIndirectAccess(k, ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE),
+                     "zeKernelSetIndirectAccess(ms)");
+        }
     }
 }
 
@@ -12014,6 +12035,99 @@ void Qwen4Engine::commit_verify(const int* tok_ids, int pos0, int n_commit, bool
     ts_dump_commit(n_commit, t0);
 }
 
+bool Qwen4Engine::can_commit_verify_batch(int n_slots) const {
+    static const bool ms_batch_disabled = env_flag_on("XE_NO_MS_BATCH");
+    return !ms_batch_disabled && mod_q4_ms_ != nullptr &&
+           k_ms_build_meta_ != nullptr && k_ms_ple_commit_ != nullptr && k_ms_gdn_commit_ != nullptr &&
+           tp_size_ == 1 && !pp_stage() && n_slots >= 2 && n_slots <= kMsRows;
+}
+
+void Qwen4Engine::enqueue_commit_batch_body(int n_slots) {
+    l0_.barrier();
+    l0_.h2d(d_ms_commit_meta_, h_ms_commit_meta_, (size_t)n_slots * 4u * sizeof(int));
+    const int L = total_state_layers();
+    l0_.launch(k_ms_build_meta_, (uint32_t)((kMsCols * L * kMsRows + 255) / 256), 1u, 1u, 256, 1, 1,
+               d_ms_reg_, d_ms_tbl_, d_ms_commit_meta_, n_slots, L, kMsRows);
+    {
+        const int ple_c = cfg_.hc_dim();
+        l0_.launch(k_ms_ple_commit_, (uint32_t)((ple_c + 255) / 256), 1u, (uint32_t)n_slots, 256, 1, 1,
+                   d_ple_gvn_, d_ms_ple_rings_, d_ms_commit_meta_, ple_c);
+    }
+    const int Hk = gdn_hk_local_, Hv = gdn_hv_local_, ab_stride = 2 * Hv;
+    for (int li = 0; li < L; ++li) {
+        const auto& lw = state_layer(li);
+        if (!lw.is_linear) continue;
+        l0_.launch(k_ms_gdn_commit_, (uint32_t)Hv, 1u, (uint32_t)n_slots, 512, 1, 1,
+                   lw.A_log, lw.dt_bias, lw.conv1d_w,
+                   ms_col(6, li), ms_col(7, li), ms_col(8, li), ms_col(9, li),
+                   d_ms_commit_meta_, Hk, Hv, ab_stride);
+    }
+}
+
+ze_command_list_handle_t Qwen4Engine::get_or_record_commit_batch_graph(int n_slots) {
+    auto& graph = graph_commit_batch_[n_slots];
+    if (!graph) {
+        graph = l0_.begin_record();
+        enqueue_commit_batch_body(n_slots);
+        l0_.end_record(graph);
+    }
+    return graph;
+}
+
+void Qwen4Engine::commit_verify_batch(const CommitSlot* items, int n_slots, bool defer) {
+    check_not_poisoned();
+    if (n_slots <= 0) return;
+    if (!can_commit_verify_batch(n_slots) || !ms_registry_current() || !ms_registry_ready()) {
+        for (int s = 0; s < n_slots; ++s) {
+            select_slot(items[s].slot_id);
+            commit_verify(items[s].tok_ids, items[s].pos0, items[s].n_commit, defer, items[s].verify_row);
+        }
+        return;
+    }
+    const HostScope prof(HostPhase::Commit);
+    const int max_c = std::min(max_decode_batch_, kMaxSingleVerifyM);
+    const int S = (int)slots_.size();
+    l0_.wait_submission(commit_batch_stage_seq_);
+    for (int s = 0; s < n_slots; ++s) {
+        const auto& it = items[s];
+        if (it.slot_id < 0 || it.slot_id >= S || it.n_commit <= 0 || it.n_commit > max_c ||
+            it.verify_row < 0 || it.verify_row + it.n_commit > max_decode_batch_) {
+            throw std::runtime_error("commit_verify_batch item out of range");
+        }
+        auto& hist = (it.slot_id == active_slot_) ? token_history_ : slots_[it.slot_id].token_history;
+        if ((int)hist.size() < it.pos0 + it.n_commit) {
+            hist.resize((size_t)(it.pos0 + it.n_commit), cfg_.eos_token_id);
+        }
+        for (int m = 0; m < it.n_commit; ++m) {
+            const int tid = it.tok_ids[m];
+            if (tid < 0 || tid >= cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
+            hist[(size_t)(it.pos0 + m)] = tid;
+        }
+        h_ms_commit_meta_[s * 4 + 0] = it.slot_id;
+        h_ms_commit_meta_[s * 4 + 1] = it.pos0;
+        h_ms_commit_meta_[s * 4 + 2] = it.n_commit;
+        h_ms_commit_meta_[s * 4 + 3] = it.verify_row;
+    }
+    if (use_graph_replay_ && !l0_.ts_enabled_) {
+        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
+        ze_command_list_handle_t g = get_or_record_commit_batch_graph(n_slots);
+        if (defer) {
+            l0_.submit_recorded(g);
+            commit_batch_stage_seq_ = l0_.defer_last_submission();
+        } else {
+            l0_.execute_recorded(g);
+        }
+        return;
+    }
+    l0_.drain_deferred();
+    const auto t0 = std::chrono::steady_clock::now();
+    l0_.ts_begin();
+    enqueue_commit_batch_body(n_slots);
+    l0_.sync();
+    imm_dirty_ = false;
+    ts_dump_commit(n_slots, t0);
+}
+
 void Qwen4Engine::ts_dump_commit(int n_commit, std::chrono::steady_clock::time_point t0) {
     if (!l0_.ts_enabled_) return;
     char tag[64];
@@ -14020,6 +14134,17 @@ void Qwen4TPGroup::commit_verify(const int* tok_ids, int pos0, int n_commit, boo
     ranks_[0]->ts_dump_commit(n_commit, t0);
 }
 
+void Qwen4TPGroup::commit_verify_batch(const Qwen4Engine::CommitSlot* items, int n_slots, bool defer) {
+    if (tp_size_ == 1) {
+        ranks_[0]->commit_verify_batch(items, n_slots, defer);
+        return;
+    }
+    for (int s = 0; s < n_slots; ++s) {
+        select_slot(items[s].slot_id);
+        commit_verify(items[s].tok_ids, items[s].pos0, items[s].n_commit, defer, items[s].verify_row);
+    }
+}
+
 void Qwen4TPGroup::mtp_forward(const int* tok_ids, const int* positions, int M,
                                bool from_target_h, int* out_next_token,
                                bool compute_lm_head, bool compute_topk) {
@@ -14601,13 +14726,17 @@ bool Qwen4Engine::ms_registry_ready() const {
     const int S = (int)slots_.size();
     return L > 0 && S > 0 && S <= kMsRows &&
            d_ms_reg_ != nullptr && d_ms_tbl_ != nullptr &&
+           d_ms_ple_rings_ != nullptr && d_ms_spans_ != nullptr &&
+           d_ms_row_spans_ != nullptr && d_ms_commit_meta_ != nullptr &&
+           h_ms_spans_ != nullptr && h_ms_row_spans_ != nullptr && h_ms_commit_meta_ != nullptr &&
            ms_reg_layers_ == L &&
-           ms_reg_shadow_.size() == (size_t)8 * (size_t)L * (size_t)kMsRows;
+           ms_reg_shadow_.size() == (size_t)kMsCols * (size_t)L * (size_t)kMsRows &&
+           ms_ple_shadow_.size() == (size_t)kMsRows;
 }
 
 // Slot registry behind the batched multi-slot kernels: true when d_ms_reg_ holds the device pointers of
-// every slot. Must be called outside command-list recording (submit_multi_slot_async) so any upload runs
-// on the immediate list and is drained before recorded graphs execute.
+// every slot. Must be called outside command-list recording (submit_multi_slot_async / commit_verify_batch)
+// so any upload runs on the immediate list and is drained before recorded graphs execute.
 bool Qwen4Engine::ms_registry_current() {
     const int L = total_state_layers();
     const int S = (int)slots_.size();
@@ -14622,48 +14751,91 @@ bool Qwen4Engine::ms_registry_current() {
             case 4:  return (uint64_t)(uintptr_t)st.idx_raw_k_ring[lay];
             case 5:  return (uint64_t)(uintptr_t)st.idx_k_pool[lay];
             case 6:  return (uint64_t)(uintptr_t)st.conv_ring[lay];
-            default: return (uint64_t)(uintptr_t)st.S_state[lay];
+            case 7:  return (uint64_t)(uintptr_t)st.S_state[lay];
+            case 8:  return (uint64_t)(uintptr_t)st.raw_qkv_save[lay];
+            default: return (uint64_t)(uintptr_t)st.ab_save[lay];
         }
     };
-    const size_t ent = (size_t)8 * (size_t)L * (size_t)kMsRows;
-    if (d_ms_reg_ != nullptr && ms_reg_layers_ == L && ms_reg_shadow_.size() == ent) {
+    const size_t ent = (size_t)kMsCols * (size_t)L * (size_t)kMsRows;
+    if (ms_registry_ready()) {
         bool same = true;
-        for (int col = 0; same && col < 8; ++col)
+        for (int col = 0; same && col < kMsCols; ++col)
             for (int lay = 0; same && lay < L; ++lay) {
                 const uint64_t* sh = ms_reg_shadow_.data() + ((size_t)col * L + lay) * kMsRows;
                 for (int s = 0; s < S; ++s)
                     if (sh[s] != ptr_of(col, lay, s)) { same = false; break; }
             }
+        for (int s = 0; same && s < S; ++s) {
+            if (ms_ple_shadow_[(size_t)s] != (uint64_t)(uintptr_t)slots_[s].ple_conv_ring) same = false;
+        }
         if (same) return true;
     }
-    if (d_ms_reg_ == nullptr || ms_reg_layers_ != L) {
+    if (d_ms_reg_ == nullptr || ms_reg_layers_ != L || d_ms_ple_rings_ == nullptr) {
         void* reg = nullptr;
         void* tbl = nullptr;
         uint64_t* host = nullptr;
+        void* ple_d = nullptr;
+        uint64_t* ple_h = nullptr;
+        void* spans_d = nullptr;
+        int* spans_h = nullptr;
+        void* rspans_d = nullptr;
+        int* rspans_h = nullptr;
+        void* cmeta_d = nullptr;
+        int* cmeta_h = nullptr;
         try {
-            if (d_ms_reg_ != nullptr) {
-                const size_t old = (size_t)8 * (size_t)ms_reg_layers_ * (size_t)kMsRows * sizeof(uint64_t);
-                l0_.free_device(d_ms_tbl_, old);
-                l0_.free_device(d_ms_reg_, old);
-                l0_.free_host(h_ms_reg_);
-                d_ms_tbl_ = nullptr;
-                d_ms_reg_ = nullptr;
-                h_ms_reg_ = nullptr;
+            if (d_ms_reg_ != nullptr || d_ms_ple_rings_ != nullptr) {
+                const size_t old = (size_t)kMsCols * (size_t)ms_reg_layers_ * (size_t)kMsRows * sizeof(uint64_t);
+                if (d_ms_tbl_)         { l0_.free_device(d_ms_tbl_, old); d_ms_tbl_ = nullptr; }
+                if (d_ms_reg_)         { l0_.free_device(d_ms_reg_, old); d_ms_reg_ = nullptr; }
+                if (h_ms_reg_)         { l0_.free_host(h_ms_reg_); h_ms_reg_ = nullptr; }
+                if (d_ms_ple_rings_)   { l0_.free_device(d_ms_ple_rings_, (size_t)kMsRows * sizeof(uint64_t)); d_ms_ple_rings_ = nullptr; }
+                if (h_ms_ple_rings_)   { l0_.free_host(h_ms_ple_rings_); h_ms_ple_rings_ = nullptr; }
+                if (d_ms_spans_)       { l0_.free_device(d_ms_spans_, (size_t)kMsRows * 2u * sizeof(int)); d_ms_spans_ = nullptr; }
+                if (h_ms_spans_)       { l0_.free_host(h_ms_spans_); h_ms_spans_ = nullptr; }
+                if (d_ms_row_spans_)   { l0_.free_device(d_ms_row_spans_, (size_t)kMsRows * 2u * sizeof(int)); d_ms_row_spans_ = nullptr; }
+                if (h_ms_row_spans_)   { l0_.free_host(h_ms_row_spans_); h_ms_row_spans_ = nullptr; }
+                if (d_ms_commit_meta_) { l0_.free_device(d_ms_commit_meta_, (size_t)kMsRows * 4u * sizeof(int)); d_ms_commit_meta_ = nullptr; }
+                if (h_ms_commit_meta_) { l0_.free_host(h_ms_commit_meta_); h_ms_commit_meta_ = nullptr; }
                 ms_reg_shadow_.clear();
+                ms_ple_shadow_.clear();
                 ms_reg_layers_ = 0;
             }
-            reg  = l0_.alloc_device(ent * sizeof(uint64_t), 64);
-            tbl  = l0_.alloc_device(ent * sizeof(uint64_t), 64);
-            host = static_cast<uint64_t*>(l0_.alloc_host(ent * sizeof(uint64_t), 64));
-            d_ms_reg_  = reg;
-            d_ms_tbl_  = tbl;
-            h_ms_reg_  = host;
-            ms_reg_layers_ = L;
+            reg      = l0_.alloc_device(ent * sizeof(uint64_t), 64);
+            tbl      = l0_.alloc_device(ent * sizeof(uint64_t), 64);
+            host     = static_cast<uint64_t*>(l0_.alloc_host(ent * sizeof(uint64_t), 64));
+            ple_d    = l0_.alloc_device((size_t)kMsRows * sizeof(uint64_t), 64);
+            ple_h    = static_cast<uint64_t*>(l0_.alloc_host((size_t)kMsRows * sizeof(uint64_t), 64));
+            spans_d  = l0_.alloc_device((size_t)kMsRows * 2u * sizeof(int), 64);
+            spans_h  = static_cast<int*>(l0_.alloc_host((size_t)kMsRows * 2u * sizeof(int), 64));
+            rspans_d = l0_.alloc_device((size_t)kMsRows * 2u * sizeof(int), 64);
+            rspans_h = static_cast<int*>(l0_.alloc_host((size_t)kMsRows * 2u * sizeof(int), 64));
+            cmeta_d  = l0_.alloc_device((size_t)kMsRows * 4u * sizeof(int), 64);
+            cmeta_h  = static_cast<int*>(l0_.alloc_host((size_t)kMsRows * 4u * sizeof(int), 64));
+            d_ms_reg_         = reg;
+            d_ms_tbl_         = tbl;
+            h_ms_reg_         = host;
+            d_ms_ple_rings_   = ple_d;
+            h_ms_ple_rings_   = ple_h;
+            d_ms_spans_       = spans_d;
+            h_ms_spans_       = spans_h;
+            d_ms_row_spans_   = rspans_d;
+            h_ms_row_spans_   = rspans_h;
+            d_ms_commit_meta_ = cmeta_d;
+            h_ms_commit_meta_ = cmeta_h;
+            ms_reg_layers_    = L;
         } catch (...) {
             try {
-                if (host) l0_.free_host(host);
-                if (tbl)  l0_.free_device(tbl, ent * sizeof(uint64_t));
-                if (reg)  l0_.free_device(reg, ent * sizeof(uint64_t));
+                if (cmeta_h)  l0_.free_host(cmeta_h);
+                if (cmeta_d)  l0_.free_device(cmeta_d, (size_t)kMsRows * 4u * sizeof(int));
+                if (rspans_h) l0_.free_host(rspans_h);
+                if (rspans_d) l0_.free_device(rspans_d, (size_t)kMsRows * 2u * sizeof(int));
+                if (spans_h)  l0_.free_host(spans_h);
+                if (spans_d)  l0_.free_device(spans_d, (size_t)kMsRows * 2u * sizeof(int));
+                if (ple_h)    l0_.free_host(ple_h);
+                if (ple_d)    l0_.free_device(ple_d, (size_t)kMsRows * sizeof(uint64_t));
+                if (host)     l0_.free_host(host);
+                if (tbl)      l0_.free_device(tbl, ent * sizeof(uint64_t));
+                if (reg)      l0_.free_device(reg, ent * sizeof(uint64_t));
             } catch (...) {}
             return false; // VRAM budget: the per-span loop needs no registry
         }
@@ -14673,12 +14845,16 @@ bool Qwen4Engine::ms_registry_current() {
     l0_.sync_queue();
     std::fill(h_ms_reg_, h_ms_reg_ + ent, 0);
     size_t i = 0;
-    for (int col = 0; col < 8; ++col)
+    for (int col = 0; col < kMsCols; ++col)
         for (int lay = 0; lay < L; ++lay)
             for (int s = 0; s < kMsRows; ++s, ++i)
                 h_ms_reg_[i] = (s < S) ? ptr_of(col, lay, s) : 0;
     ms_reg_shadow_.assign(h_ms_reg_, h_ms_reg_ + ent);
+    std::fill(h_ms_ple_rings_, h_ms_ple_rings_ + kMsRows, 0);
+    for (int s = 0; s < S; ++s) h_ms_ple_rings_[s] = (uint64_t)(uintptr_t)slots_[s].ple_conv_ring;
+    ms_ple_shadow_.assign(h_ms_ple_rings_, h_ms_ple_rings_ + kMsRows);
     l0_.h2d(d_ms_reg_, h_ms_reg_, ent * sizeof(uint64_t));
+    l0_.h2d(d_ms_ple_rings_, h_ms_ple_rings_, (size_t)kMsRows * sizeof(uint64_t));
     imm_dirty_ = true;
     return true;
 }
@@ -14725,21 +14901,46 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
         }
     }
 
-    // Batched pointer-table path (kernels/qwen4_multislot.cl): serial multi-slot decode, one row per slot, on
-    // a single non-pipelined GPU. Verify rows, mrope, INT4 KV, multi-row spans and TP / --pp stages keep the
-    // per-span loops below. One launch per step turns the slot registry into this step's row tables.
+    // Batched pointer-table path (kernels/qwen4_multislot.cl): supports BOTH serial multi-slot decode
+    // (ms_rows: 1 row/slot) AND multi-slot speculative verify spans (ms_verify: C concurrent spans).
     static const bool ms_batch_disabled = env_flag_on("XE_NO_MS_BATCH");
     bool ms_rows = !ms_batch_disabled && mod_q4_ms_ != nullptr && !verify && !mrope_step_active_ &&
                    (kv_sym(Q4KvQuant::Bf16) || kv_sym(Q4KvQuant::Int8)) && M >= 2 && M <= std::min(kMsRows, max_decode_batch_) &&
                    tp_size_ == 1 && !pp_stage() && ms_registry_ready();
     for (int m = 0; ms_rows && m < M; ++m)
         if (span_size(m) != 1 || slot_ids[m] < 0 || slot_ids[m] >= (int)slots_.size()) ms_rows = false;
-    if (ms_rows) {
+    bool ms_verify = !ms_batch_disabled && mod_q4_ms_ != nullptr && verify && !mrope_step_active_ &&
+                     k_ms_gdn_verify_ != nullptr && k_ms_idx_qk_pool_spans_ != nullptr &&
+                     (kv_sym(Q4KvQuant::Bf16) || kv_sym(Q4KvQuant::Int8)) &&
+                     M >= 2 && M <= std::min(kMsRows, max_decode_batch_) &&
+                     tp_size_ == 1 && !pp_stage() && ms_registry_ready();
+    int ms_num_spans = 0;
+    if (ms_verify) {
+        uint32_t seen_slots = 0u;
+        for (int m = 0; m < M;) {
+            const int sid = slot_ids[m];
+            const int n = span_size(m);
+            if (sid < 0 || sid >= (int)slots_.size() || sid >= 32 || (seen_slots & (1u << sid)) != 0u ||
+                n <= 0 || n > kMaxSingleVerifyM) {
+                ms_verify = false;
+                break;
+            }
+            seen_slots |= (1u << sid);
+            ++ms_num_spans;
+            m += n;
+        }
+        if (ms_num_spans <= 0 || ms_num_spans > kMsRows) ms_verify = false;
+    }
+    if (ms_rows || ms_verify) {
         uint64_t sid[4] = {0u, 0u, 0u, 0u};
         for (int m = 0; m < M; ++m) sid[m >> 3] |= (uint64_t)(slot_ids[m] & 0xFF) << ((m & 7) * 8);
         const int L = total_state_layers();
-        l0_.launch(k_ms_build_, (uint32_t)((8 * L * kMsRows + 255) / 256), 1u, 1u, 256, 1, 1,
+        l0_.launch(k_ms_build_, (uint32_t)((kMsCols * L * kMsRows + 255) / 256), 1u, 1u, 256, 1, 1,
                    d_ms_reg_, d_ms_tbl_, M, L, kMsRows, sid[0], sid[1], sid[2], sid[3]);
+        if (ms_verify) {
+            l0_.h2d(d_ms_spans_, h_ms_spans_, (size_t)ms_num_spans * 2u * sizeof(int));
+            l0_.h2d(d_ms_row_spans_, h_ms_row_spans_, (size_t)M * 2u * sizeof(int));
+        }
     }
 
     static const bool no_fused_ar_ms      = env_flag_on("XE_NO_TP_FUSED_AR");
@@ -14800,6 +15001,12 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 l0_.launch(k_ms_gdn_core_, (uint32_t)Hv, 1u, (uint32_t)M, 512, 1, 1,
                            d_qkvz_, d_ab_, lw.A_log, lw.dt_bias, lw.conv1d_w, ms_col(6, state_l), ms_col(7, state_l),
                            d_positions_, d_gdn_o_, Hk, Hv, in_stride, ab_stride, commit);
+            } else if (ms_verify) {
+                // One fused span-aware GDN verify launch for all concurrent spans (saves raw_qkv_save & ab_save).
+                l0_.launch(k_ms_gdn_verify_, (uint32_t)Hv, 1u, (uint32_t)ms_num_spans, 512, 1, 1,
+                           d_qkvz_, d_ab_, lw.A_log, lw.dt_bias, lw.conv1d_w,
+                           ms_col(6, state_l), ms_col(7, state_l), ms_col(8, state_l), ms_col(9, state_l),
+                           d_positions_, d_ms_spans_, d_gdn_o_, Hk, Hv, in_stride, ab_stride);
             } else {
                 for (int m = 0; m < M;) {
                     const int n = span_size(m);
@@ -14855,7 +15062,7 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                 ms_min_b = std::min(ms_min_b, b);
             }
             const Q4MsAttnPlan ms_plan = q4_plan_ms_attn(
-                ms_rows, kv_sym(Q4KvQuant::Int8), attn_xmx_, k_ms_attn_s1_xmx_ != nullptr,
+                ms_rows || ms_verify, kv_sym(Q4KvQuant::Int8), attn_xmx_, k_ms_attn_s1_xmx_ != nullptr,
                 ms_min_b, ms_max_b, M, std::min(max_batch_, 128), gqa, D);
             if (ms_plan.mode != Q4MsAttnMode::FallbackPerSpan) {
                 void* k_ptrs    = ms_col(0, state_l);
@@ -14873,11 +15080,17 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                                d_qkv_gate_, d_positions_, d_inv_freq_, lw.q_norm, lw.k_norm,
                                k_ptrs, v_ptrs, d_q_, d_gate_, Hq, Hkv, cfg_.rms_norm_eps);
                 }
-                // Match single-slot order: pool completed 4-token group before updating the raw K ring.
-                l0_.launch(k_ms_idx_pool_, 1u, 1u, (uint32_t)M, 64, 1, 1,
-                           d_idx_qk_, ring_ptrs, d_inv_freq_, lw.idx_k_ln, pool_ptrs, d_positions_, cfg_.rms_norm_eps);
-                l0_.launch(k_ms_idx_qk_prep_, 5u, 1u, (uint32_t)M, 64, 1, 1,
-                           d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, ring_ptrs, d_idx_q_, cfg_.rms_norm_eps);
+                if (ms_verify) {
+                    l0_.launch(k_ms_idx_qk_pool_spans_, 5u, 1u, (uint32_t)M, 64, 1, 1,
+                               d_idx_qk_, d_inv_freq_, lw.idx_q_ln, lw.idx_k_ln,
+                               d_idx_q_, ring_ptrs, pool_ptrs, d_positions_, d_ms_row_spans_, cfg_.rms_norm_eps);
+                } else {
+                    // Match single-slot order: pool completed 4-token group before updating the raw K ring.
+                    l0_.launch(k_ms_idx_pool_, 1u, 1u, (uint32_t)M, 64, 1, 1,
+                               d_idx_qk_, ring_ptrs, d_inv_freq_, lw.idx_k_ln, pool_ptrs, d_positions_, cfg_.rms_norm_eps);
+                    l0_.launch(k_ms_idx_qk_prep_, 5u, 1u, (uint32_t)M, 64, 1, 1,
+                               d_idx_qk_, d_positions_, d_inv_freq_, lw.idx_q_ln, ring_ptrs, d_idx_q_, cfg_.rms_norm_eps);
+                }
                 if (ms_plan.mode != Q4MsAttnMode::Sparse) {
                     const int num_splits = ms_plan.num_splits;
                     if (ms_plan.mode == Q4MsAttnMode::DenseInt8) {
@@ -15171,10 +15384,27 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
     ue_reset_forward();
     pending_cl_ = nullptr;
     pending_graph_ = nullptr;
-    if (mod_q4_ms_ != nullptr && !verify && !mrope_step_active_ &&
+    if (mod_q4_ms_ != nullptr && !mrope_step_active_ &&
         (kv_sym(Q4KvQuant::Bf16) || kv_sym(Q4KvQuant::Int8)) && M >= 2 && M <= std::min(kMsRows, max_decode_batch_) &&
         tp_size_ == 1 && !pp_stage()) {
         (void)ms_registry_current();
+    }
+    if (verify && h_ms_spans_ != nullptr && h_ms_row_spans_ != nullptr && M >= 1 && M <= kMsRows) {
+        int sidx = 0;
+        for (int m = 0; m < M;) {
+            int n = 1;
+            while (m + n < M && slot_ids[m + n] == slot_ids[m]) ++n;
+            if (sidx < kMsRows) {
+                h_ms_spans_[sidx * 2 + 0] = m;
+                h_ms_spans_[sidx * 2 + 1] = n;
+                ++sidx;
+            }
+            for (int t = 0; t < n; ++t) {
+                h_ms_row_spans_[(m + t) * 2 + 0] = m;
+                h_ms_row_spans_[(m + t) * 2 + 1] = n;
+            }
+            m += n;
+        }
     }
     if (use_graph_replay_ && !mrope_step_active_ && !l0_.ts_enabled_ && M >= 1 && M <= 32) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
