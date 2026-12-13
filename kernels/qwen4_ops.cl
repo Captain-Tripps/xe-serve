@@ -2052,6 +2052,171 @@ kernel void qwen4_moe_reduce_add_shared_inv_bf16(
     }
 }
 
+// Fused MoE weighted reduce + TP=2 INT8 Reduce-Scatter block-128 quantization (128-GRF, 0 B SLM, 0 B spill).
+// Compiled in qwen4_ops.cl with -cl-fp32-correctly-rounded-divide-sqrt for 0-ULP IEEE divide parity with
+// qwen4_tp_quant_slice_i8_blk128. Own rows write BF16 to `out`; peer rows [peer_row0, peer_row0 + peer_rows)
+// round to BF16 and quantize directly into `rs_dst`, skipping the dead BF16 peer store and trailing quant launch.
+#define Q4RW_OPS_ADD(W, X, OFF) {                                                                          \
+    const float _w = (W); const ushort16 _x = as_ushort16(X);                                              \
+    acc[(OFF) +  0] = fma(_w, intel_convert_as_bfloat16_float(_x.s0), acc[(OFF) +  0]);                    \
+    acc[(OFF) +  1] = fma(_w, intel_convert_as_bfloat16_float(_x.s1), acc[(OFF) +  1]);                    \
+    acc[(OFF) +  2] = fma(_w, intel_convert_as_bfloat16_float(_x.s2), acc[(OFF) +  2]);                    \
+    acc[(OFF) +  3] = fma(_w, intel_convert_as_bfloat16_float(_x.s3), acc[(OFF) +  3]);                    \
+    acc[(OFF) +  4] = fma(_w, intel_convert_as_bfloat16_float(_x.s4), acc[(OFF) +  4]);                    \
+    acc[(OFF) +  5] = fma(_w, intel_convert_as_bfloat16_float(_x.s5), acc[(OFF) +  5]);                    \
+    acc[(OFF) +  6] = fma(_w, intel_convert_as_bfloat16_float(_x.s6), acc[(OFF) +  6]);                    \
+    acc[(OFF) +  7] = fma(_w, intel_convert_as_bfloat16_float(_x.s7), acc[(OFF) +  7]);                    \
+    acc[(OFF) +  8] = fma(_w, intel_convert_as_bfloat16_float(_x.s8), acc[(OFF) +  8]);                    \
+    acc[(OFF) +  9] = fma(_w, intel_convert_as_bfloat16_float(_x.s9), acc[(OFF) +  9]);                    \
+    acc[(OFF) + 10] = fma(_w, intel_convert_as_bfloat16_float(_x.sa), acc[(OFF) + 10]);                    \
+    acc[(OFF) + 11] = fma(_w, intel_convert_as_bfloat16_float(_x.sb), acc[(OFF) + 11]);                    \
+    acc[(OFF) + 12] = fma(_w, intel_convert_as_bfloat16_float(_x.sc), acc[(OFF) + 12]);                    \
+    acc[(OFF) + 13] = fma(_w, intel_convert_as_bfloat16_float(_x.sd), acc[(OFF) + 13]);                    \
+    acc[(OFF) + 14] = fma(_w, intel_convert_as_bfloat16_float(_x.se), acc[(OFF) + 14]);                    \
+    acc[(OFF) + 15] = fma(_w, intel_convert_as_bfloat16_float(_x.sf), acc[(OFF) + 15]);                    \
+}
+#define Q4RW_OPS_PACK(O, OFF) {                                                                            \
+    const ushort8 _lo = intel_convert_bfloat168_as_ushort8((float8)(                                       \
+        acc[(OFF) + 0], acc[(OFF) + 1], acc[(OFF) + 2], acc[(OFF) + 3],                                    \
+        acc[(OFF) + 4], acc[(OFF) + 5], acc[(OFF) + 6], acc[(OFF) + 7]));                                  \
+    const ushort8 _hi = intel_convert_bfloat168_as_ushort8((float8)(                                       \
+        acc[(OFF) +  8], acc[(OFF) +  9], acc[(OFF) + 10], acc[(OFF) + 11],                                \
+        acc[(OFF) + 12], acc[(OFF) + 13], acc[(OFF) + 14], acc[(OFF) + 15]));                              \
+    (O) = as_uint8((ushort16)(_lo, _hi));                                                                  \
+}
+
+inline void q4rw_ops_rs_blk_i8(
+    const float8 a, const int lane, const long blk, const long rs_s_base,
+    global uchar* restrict rs_dst, global uint* err_flag
+) {
+    const ushort8 bf = intel_convert_bfloat168_as_ushort8(a);
+    float v[8];
+    v[0] = intel_convert_as_bfloat16_float(bf.s0); v[1] = intel_convert_as_bfloat16_float(bf.s1);
+    v[2] = intel_convert_as_bfloat16_float(bf.s2); v[3] = intel_convert_as_bfloat16_float(bf.s3);
+    v[4] = intel_convert_as_bfloat16_float(bf.s4); v[5] = intel_convert_as_bfloat16_float(bf.s5);
+    v[6] = intel_convert_as_bfloat16_float(bf.s6); v[7] = intel_convert_as_bfloat16_float(bf.s7);
+    float amax = 0.0f;
+    uint  bad  = 0u;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int fin = isfinite(v[i]);
+        bad |= fin ? 0u : 1u;
+        amax = fin ? fmax(amax, fabs(v[i])) : amax;
+    }
+    amax = sub_group_reduce_max(amax);
+    bad  = sub_group_reduce_max(bad);
+    float scale = amax / 127.0f;
+    float inv   = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (!isfinite(inv)) { inv = 0.0f; scale = 0.0f; }
+    ushort pk[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float v0 = v[2 * k + 0], v1 = v[2 * k + 1];
+        const float q0 = isfinite(v0) ? clamp(rint(v0 * inv), -127.0f, 127.0f) : 0.0f;
+        const float q1 = isfinite(v1) ? clamp(rint(v1 * inv), -127.0f, 127.0f) : 0.0f;
+        const uint  b0 = (uint)(uchar)(char)(int)q0;
+        const uint  b1 = (uint)(uchar)(char)(int)q1;
+        pk[k] = (ushort)(b0 | (b1 << 8));
+    }
+    if (bad != 0u && lane == 0) err_flag[0] = 2u;
+    intel_sub_group_block_write_us4((global ushort*)(rs_dst + (blk << 7)),
+                                    (ushort4)(pk[0], pk[1], pk[2], pk[3]));
+    if (lane == 0) *((global float*)(rs_dst + rs_s_base + (blk << 2))) = scale;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_moe_reduce_add_shared_inv_w_rs_i8_bf16(
+    global const ushort* restrict routed_out, // [P, H] sorted by expert
+    global const int*    restrict inv_perm,   // [M, top_k] -> sorted row in [0, P)
+    global const float*  restrict topk_w,     // [M, top_k]
+    global const ushort* restrict shared_out, // [M, H]
+    global const float*  restrict sh_gate,    // [M]
+    global ushort*       restrict out,        // [M, H] (own rows written as BF16)
+    global uchar*        restrict rs_dst,     // [peer_rows * H + peer_rows * (H / 128) * 4]
+    global uint*                  err_flag,   // [1] non-finite sentinel (2u)
+    const int H,
+    const int top_k,
+    const int M,
+    const int peer_row0,
+    const int peer_rows
+) {
+    const int sg   = (int)get_sub_group_id();
+    const long g   = (long)get_group_id(0) * 16 + sg;
+    const int cpt  = H >> 9;                     // 512-element chunks per row
+    const int m    = (int)(g / cpt);
+    if (m >= M) return;
+    const int c    = (int)(g - (long)m * cpt);   // chunk within the row
+
+    const int   hq    = H >> 1;                  // uints per row
+    const long  tk    = (long)m * top_k;
+    const int   coff  = c << 8;                  // chunk offset in uints
+    global const uint* s_base = (global const uint*)shared_out + (long)m * hq + coff;
+    float acc[32];
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+
+    if (top_k == 8) {
+        const int8   idx = vload8(0, inv_perm + tk);
+        const float8 w   = vload8(0, topk_w + tk);
+        const int   rr[8] = { idx.s0, idx.s1, idx.s2, idx.s3, idx.s4, idx.s5, idx.s6, idx.s7 };
+        const float ww[8] = { w.s0, w.s1, w.s2, w.s3, w.s4, w.s5, w.s6, w.s7 };
+        const float sgate = sh_gate[m];
+        global const uint* b0 = (global const uint*)routed_out + (long)rr[0] * hq + coff;
+        uint8 cur0 = intel_sub_group_block_read8(b0);
+        uint8 cur1 = intel_sub_group_block_read8(b0 + 128);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            global const uint* bn = (r < 7) ? ((global const uint*)routed_out + (long)rr[r + 1] * hq + coff) : s_base;
+            const uint8 nxt0 = intel_sub_group_block_read8(bn);
+            const uint8 nxt1 = intel_sub_group_block_read8(bn + 128);
+            Q4RW_OPS_ADD(ww[r], cur0, 0)
+            Q4RW_OPS_ADD(ww[r], cur1, 16)
+            cur0 = nxt0;
+            cur1 = nxt1;
+        }
+        Q4RW_OPS_ADD(sgate, cur0, 0)
+        Q4RW_OPS_ADD(sgate, cur1, 16)
+    } else {
+        for (int r = 0; r < top_k; ++r) {
+            global const uint* b = (global const uint*)routed_out + (long)inv_perm[tk + r] * hq + coff;
+            const float wr = topk_w[tk + r];
+            uint8 t0 = intel_sub_group_block_read8(b);
+            uint8 t1 = intel_sub_group_block_read8(b + 128);
+            Q4RW_OPS_ADD(wr, t0, 0)
+            Q4RW_OPS_ADD(wr, t1, 16)
+        }
+        uint8 t0 = intel_sub_group_block_read8(s_base);
+        uint8 t1 = intel_sub_group_block_read8(s_base + 128);
+        const float sgate = sh_gate[m];
+        Q4RW_OPS_ADD(sgate, t0, 0)
+        Q4RW_OPS_ADD(sgate, t1, 16)
+    }
+
+    if (m >= peer_row0 && m < peer_row0 + peer_rows) {
+        const int  rm        = m - peer_row0;
+        const long rs_s_base = (long)peer_rows * (long)H;
+        const int  lane      = (int)get_sub_group_local_id();
+        const long blk0      = (long)rm * (H >> 7) + ((long)c << 2);
+        q4rw_ops_rs_blk_i8((float8)(acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7]),
+                           lane, blk0 + 0, rs_s_base, rs_dst, err_flag);
+        q4rw_ops_rs_blk_i8((float8)(acc[8], acc[9], acc[10], acc[11], acc[12], acc[13], acc[14], acc[15]),
+                           lane, blk0 + 1, rs_s_base, rs_dst, err_flag);
+        q4rw_ops_rs_blk_i8((float8)(acc[16], acc[17], acc[18], acc[19], acc[20], acc[21], acc[22], acc[23]),
+                           lane, blk0 + 2, rs_s_base, rs_dst, err_flag);
+        q4rw_ops_rs_blk_i8((float8)(acc[24], acc[25], acc[26], acc[27], acc[28], acc[29], acc[30], acc[31]),
+                           lane, blk0 + 3, rs_s_base, rs_dst, err_flag);
+    } else {
+        global uint* o = (global uint*)out + (long)m * hq + coff;
+        uint8 o0, o1;
+        Q4RW_OPS_PACK(o0, 0)
+        Q4RW_OPS_PACK(o1, 16)
+        intel_sub_group_block_write8(o, o0);
+        intel_sub_group_block_write8(o + 128, o1);
+    }
+}
+#undef Q4RW_OPS_ADD
+#undef Q4RW_OPS_PACK
+
 // 13. MTP Pre-FC Norms (parametrized grouped_2048 = 0 or 1) + Broadcast Add
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_mtp_pre_fc_norms_bf16(

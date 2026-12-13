@@ -2379,6 +2379,12 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     if (k_moe_red_sh_inv_w_ == nullptr) {
         k_moe_red_sh_inv_w_ = l0_.try_get_kernel(mod_q4m_, "qwen4_moe_reduce_add_shared_inv_w_bf16");
     }
+    k_moe_red_sh_inv_rs_i8_ = env_flag_on("XE_MOE_RED_256")
+                                  ? l0_.try_get_kernel(mod_q4_, "qwen4_moe_reduce_add_shared_inv_w_rs_i8_bf16")
+                                  : l0_.try_get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_inv_w_rs_i8_bf16");
+    if (k_moe_red_sh_inv_rs_i8_ == nullptr) {
+        k_moe_red_sh_inv_rs_i8_ = l0_.try_get_kernel(mod_q4_, "qwen4_moe_reduce_add_shared_inv_w_rs_i8_bf16");
+    }
     k_mtp_pre_norms_= l0_.get_kernel(mod_q4_, "qwen4_mtp_pre_fc_norms_bf16");
     k_mtp_add_emb_  = l0_.get_kernel(mod_q4_, "qwen4_mtp_add_fc_embed_bf16");
     mtp_batch_draft_ = q4_mtp_batch_draft_enabled();
@@ -5261,7 +5267,7 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
 
 void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1,
                                   bool grp_ready, bool grp_m16, int grp_stride,
-                                  const void* ids_override) {
+                                  const void* ids_override, const Q4RsFuse* rs) {
     const auto& eg = lw.exp_gate_up;
     const auto& eu = lw.exp_exl3_up;
     const auto& ed = lw.exp_down;
@@ -5604,7 +5610,12 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
 
     // Weighted reduce across top_k routed experts + gated shared expert
     if (use_inv_perm) {
-        if (cfg_.top_k == 8 && (H & 511) == 0 && k_moe_red_sh_inv_w_ != nullptr) {
+        if (rs && rs->dst && rs->rows > 0 && cfg_.top_k == 8 && (H & 511) == 0 && k_moe_red_sh_inv_rs_i8_ != nullptr) {
+            l0_.launch(k_moe_red_sh_inv_rs_i8_, (uint32_t)(((size_t)M * (H >> 9) + 15) / 16), 1u, 1u, 256u, 1u, 1u,
+                       d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out,
+                       rs->dst, rs->err_flag, H, cfg_.top_k, M, rs->row0, rs->rows);
+            if (rs->fused) *rs->fused = true;
+        } else if (cfg_.top_k == 8 && (H & 511) == 0 && k_moe_red_sh_inv_w_ != nullptr) {
             l0_.launch(k_moe_red_sh_inv_w_, (uint32_t)(((size_t)M * (H >> 9) + 15) / 16), 1u, 1u, 256u, 1u, 1u,
                        d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k, M);
         } else {
@@ -6734,7 +6745,8 @@ void Qwen4Engine::launch_moe_w3a8_fused_gu(
     }
 }
 
-void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready, bool exact_m1, int expert_row_base) {
+void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready,
+                             bool exact_m1, int expert_row_base, const Q4RsFuse* rs) {
     if (cfg_.num_experts == 0) {
         launch_dense_mlp(lw, x, out, M, exact_m1);
         return;
@@ -7146,7 +7158,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     }
 
     if (eg.is_exl3) {
-        launch_exl3_moe(lw, x, out, M, exact_m1, exl3_grp_m8 || exl3_grp_m16, exl3_grp_m16, gs, ids_p);
+        launch_exl3_moe(lw, x, out, M, exact_m1, exl3_grp_m8 || exl3_grp_m16, exl3_grp_m16, gs, ids_p, rs);
         return;
     }
 
@@ -7422,7 +7434,12 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
 
     // 4. Weighted reduce + gated shared add
     if (use_inv_perm) {
-        if (cfg_.top_k == 8 && (H & 511) == 0 && k_moe_red_sh_inv_w_ != nullptr) {
+        if (rs && rs->dst && rs->rows > 0 && cfg_.top_k == 8 && (H & 511) == 0 && k_moe_red_sh_inv_rs_i8_ != nullptr) {
+            l0_.launch(k_moe_red_sh_inv_rs_i8_, (uint32_t)(((size_t)M * (H >> 9) + 15) / 16), 1u, 1u, 256u, 1u, 1u,
+                       d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out,
+                       rs->dst, rs->err_flag, H, cfg_.top_k, M, rs->row0, rs->rows);
+            if (rs->fused) *rs->fused = true;
+        } else if (cfg_.top_k == 8 && (H & 511) == 0 && k_moe_red_sh_inv_w_ != nullptr) {
             // Track 2: 16 sub-groups per work-group, each a contiguous 512-element chunk of the 9 rows of a
             // token (flat over M * H / 512 chunks), same per-element accumulation order as the kernel below.
             l0_.launch(k_moe_red_sh_inv_w_, (uint32_t)(((size_t)M * (H >> 9) + 15) / 16), 1u, 1u, 256, 1, 1,
@@ -10880,7 +10897,7 @@ struct Q4TPOverlap {
                     }
                     break;
                 }
-                case Q4PipeOp::Block:
+                case Q4PipeOp::Block: {
                     wait_ab();
                     if (use_int8) {
                         const int ag_elems = rows * H;
@@ -10888,8 +10905,19 @@ struct Q4TPOverlap {
                         e.l0_.launch(e.k_tp_ag_dequant_i8_, gx_d, 1u, 1u, 256u, 1u, 1u,
                                      bf16_row(e.d_mixed_, peer_row, H), ag_recv(e, t), e.d_tp_epoch_, ag_elems, 0);
                     }
-                    block(half_base, bf16_row(e.d_mixed_, half_base, H), bf16_row(e.d_blk_out_, half_base, H));
-                    if (use_int8) {
+                    static const bool no_tp_rs_fuse = env_flag_on("XE_NO_TP_RS_FUSE");
+                    bool rs_fused = false;
+                    Qwen4Engine::Q4RsFuse rs_cfg;
+                    if (use_int8 && !no_tp_rs_fuse) {
+                        rs_cfg.dst = rs_send(e, t);
+                        rs_cfg.err_flag = e.d_tp_err_;
+                        rs_cfg.row0 = peer_row - half_base;
+                        rs_cfg.rows = rows;
+                        rs_cfg.fused = &rs_fused;
+                    }
+                    block(half_base, bf16_row(e.d_mixed_, half_base, H), bf16_row(e.d_blk_out_, half_base, H),
+                          rs_cfg.dst ? &rs_cfg : nullptr);
+                    if (use_int8 && !rs_fused) {
                         const int rs_elems = rows * H;
                         const uint32_t gx_q = (uint32_t)(((size_t)(rs_elems / kQ4TpInt8Block) * 16u + 255u) / 256u);
                         e.l0_.launch(e.k_tp_quant_slice_i8_, gx_q, 1u, 1u, 256u, 1u, 1u,
@@ -10898,6 +10926,7 @@ struct Q4TPOverlap {
                     }
                     e.l0_.ccs_barrier_signal(sig);
                     break;
+                }
                 case Q4PipeOp::SendRS: {
                     if (use_int8) {
                         void* dst = p2p ? rs_recv(*rp[(size_t)p].e, t) : h_rs(e, p, t);
@@ -11326,7 +11355,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     if (full) {
         int prev = -1;
         auto flush_full = [&]() {
-            tp_overlap_->phase(*this, nullptr, prev, [](int, void*, void*) {});
+            tp_overlap_->phase(*this, nullptr, prev, [](int, void*, void*, const Q4RsFuse*) {});
             prev = -1;
         };
         for (int l = layer_begin_; l < layer_end_; ++l) {
@@ -11335,15 +11364,15 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                 if (prev >= 0) flush_full();
                 run_ple(lw);
             }
-            prev = tp_overlap_->phase(*this, &lw.attn_hc, prev, [&](int off, void* x, void* y) {
+            prev = tp_overlap_->phase(*this, &lw.attn_hc, prev, [&](int off, void* x, void* y, const Q4RsFuse*) {
                 if (!dflash_tap_slot_.empty() && dflash_tap_slot_[(size_t)l] >= 0) {
                     l0_.d2d(static_cast<uint16_t*>(dflash_taps_) + ((size_t)dflash_tap_slot_[(size_t)l] * max_batch_ + off) * H,
                             x, (size_t)(M / 2) * H * 2);
                 }
                 run_attention(lw, M / 2, x, y, nullptr, off);
             });
-            prev = tp_overlap_->phase(*this, &lw.mlp_hc, prev, [&](int, void* x, void* y) {
-                launch_moe(lw, x, y, M / 2, false);
+            prev = tp_overlap_->phase(*this, &lw.mlp_hc, prev, [&](int, void* x, void* y, const Q4RsFuse* rs) {
+                launch_moe(lw, x, y, M / 2, false, false, 0, rs);
             });
         }
         flush_full();
@@ -13648,11 +13677,12 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
         } else if (overlap_plan != nullptr) {
             // Record both ranks in parallel AND overlap cold PLE+embed gather (3 threads total).
             // Q4TPOverlap mutates only rp[r] per rank; h_pos_stage_ is already filled and immutable.
+            // Use std::jthread so any thread-creation throw joins t_gather cleanly instead of terminating.
             std::array<std::exception_ptr, 2> rec_err{};
             std::exception_ptr gather_err{};
-            std::thread t_gather;
+            std::jthread t_gather;
             if (defer_cold_gather) {
-                t_gather = std::thread([&]() {
+                t_gather = std::jthread([&]() {
                     try {
                         const HostScope prof(HostPhase::Gather);
                         r0.ngram_table_.gather_batch_with_embeds(r0.token_history_.data(), positions[0], M, r0.h_ple_stage_,
@@ -13663,19 +13693,21 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
                     }
                 });
             }
-            std::thread t1([&]() {
+            {
+                std::jthread t1([&]() {
+                    try {
+                        ranks_[1]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify, can_cache_overlap);
+                    } catch (...) {
+                        rec_err[1] = std::current_exception();
+                    }
+                });
                 try {
-                    ranks_[1]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify, can_cache_overlap);
+                    ranks_[0]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify, can_cache_overlap);
                 } catch (...) {
-                    rec_err[1] = std::current_exception();
+                    rec_err[0] = std::current_exception();
                 }
-            });
-            try {
-                ranks_[0]->prepare_forward_batch_cl(M, bucket, compute_lm_head, is_verify, can_cache_overlap);
-            } catch (...) {
-                rec_err[0] = std::current_exception();
+                t1.join();
             }
-            t1.join();
             if (t_gather.joinable()) t_gather.join();
             clear_overlap_ptrs();
             if (rec_err[0] || rec_err[1] || gather_err) {
@@ -13783,37 +13815,46 @@ void Qwen4TPGroup::forward_batch(const int* tok_ids, const int* positions, int M
             } else {
                 nk.bkt0 = next_bkt;
                 nk.bkt1 = next_bkt;
-                nk.qsa0 = r0.step_qsa_shape(M, next_bkt, /*replayable=*/true, /*is_verify=*/false);
+                nk.qsa0 = q4_qsa_replay_shape(q4_qsa_chunk_shape(M, decode_rows, next_end1, max_g, cfg_.qsa_index()), next_bkt, max_g);
                 nk.qsa1 = nk.qsa0;
             }
             if (overlap_graphs_.find(nk) == overlap_graphs_.end()) {
-                const int saved_bank[2] = {ranks_[0]->active_stage_bank_, ranks_[1]->active_stage_bank_};
-                const bool saved_lur[2] = {ranks_[0]->last_used_recorded_, ranks_[1]->last_used_recorded_};
                 auto next_plan = std::make_unique<Q4TPOverlap>(ranks_[0].get(), ranks_[1].get(), M, tp_overlap_serial_, use_full_overlap);
-                for (int r = 0; r < 2; ++r) {
-                    ranks_[r]->active_stage_bank_ = nk.stage_bank;
-                    ranks_[r]->tp_overlap_ = next_plan.get();
-                }
                 std::array<std::exception_ptr, 2> pre_err{};
-                std::thread t_pre1([&]() {
+                ze_command_list_handle_t ncl[2] = {nullptr, nullptr};
+                auto rec_rank = [&](int r) {
+                    Qwen4Engine& eng = *ranks_[r];
+                    struct StateGuard {
+                        Qwen4Engine& e;
+                        int bank;
+                        bool lur;
+                        Q4TPOverlap* ov;
+                        ~StateGuard() {
+                            e.tp_overlap_ = ov;
+                            e.active_stage_bank_ = bank;
+                            e.last_used_recorded_ = lur;
+                        }
+                    } guard{eng, eng.active_stage_bank_, eng.last_used_recorded_, eng.tp_overlap_};
+                    eng.active_stage_bank_ = nk.stage_bank;
+                    eng.tp_overlap_ = next_plan.get();
                     try {
-                        ranks_[1]->prepare_forward_batch_cl(M, next_bkt, next_lm, /*is_verify=*/false, /*replayable_overlap=*/true);
+                        eng.prepare_forward_batch_cl(M, next_bkt, next_lm, /*is_verify=*/false, /*replayable_overlap=*/true);
+                        ncl[r] = eng.pending_cl_;
+                        eng.pending_cl_ = nullptr;
                     } catch (...) {
-                        pre_err[1] = std::current_exception();
+                        if (eng.pending_cl_) {
+                            try { eng.l0_.destroy_recorded(eng.pending_cl_); } catch (...) {}
+                            eng.pending_cl_ = nullptr;
+                        }
+                        pre_err[r] = std::current_exception();
                     }
-                });
+                };
                 try {
-                    ranks_[0]->prepare_forward_batch_cl(M, next_bkt, next_lm, /*is_verify=*/false, /*replayable_overlap=*/true);
+                    std::jthread t_pre1([&]() { rec_rank(1); });
+                    rec_rank(0);
+                    t_pre1.join();
                 } catch (...) {
-                    pre_err[0] = std::current_exception();
-                }
-                t_pre1.join();
-                ze_command_list_handle_t ncl[2] = {ranks_[0]->pending_cl_, ranks_[1]->pending_cl_};
-                for (int r = 0; r < 2; ++r) {
-                    ranks_[r]->pending_cl_ = nullptr;
-                    ranks_[r]->tp_overlap_ = nullptr;
-                    ranks_[r]->active_stage_bank_ = saved_bank[r];
-                    ranks_[r]->last_used_recorded_ = saved_lur[r];
+                    pre_err[1] = std::current_exception();
                 }
                 bool pre_ok = !pre_err[0] && !pre_err[1] && ncl[0] != nullptr && ncl[1] != nullptr;
                 if (pre_ok) {
