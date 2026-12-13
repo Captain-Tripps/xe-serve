@@ -1541,6 +1541,20 @@ public:
     // temperature and whether the row holds a NaN (kernels/xe2_ops.cl logit_mass_f32_stage1/2), for
     // Sampler::sample_nucleus_from_topk.
     void read_top64_and_mass(float temperature, GpuTop64Mass& out);
+    // The draft head writes only this prefix of the shared logits buffer.
+    // Its tail can still contain target logits from the previous verify.
+    int read_mtp_logits(float* dst, int rows = 1) {
+        if (dst == nullptr || rows < 1 || rows > max_decode_batch_)
+            throw std::invalid_argument("read_mtp_logits: invalid destination or row count");
+        const int n = q4_mtp_logit_count(has_shadow_lm_head_, lm_head_draft_.N, vocab_local_, cfg_.vocab_size);
+        const float* src = static_cast<const float*>(d_logits_);
+        for (int r = 0; r < rows; ++r) {
+            l0_.d2h(dst + (size_t)r * (size_t)cfg_.vocab_size,
+                    src + (size_t)r * (size_t)n, (size_t)n * sizeof(float));
+        }
+        l0_.sync();
+        return n;
+    }
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
@@ -2049,6 +2063,10 @@ public:
     void mtp_forward_slots(const Qwen4Engine::MtpSlotRequest* reqs, int num_slots, bool from_target_h,
                            int* out_next_tokens, bool compute_topk = true);
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs);
+    int read_mtp_logits(float* dst, int rows = 1) {
+        if (!last_was_mtp_) throw std::runtime_error("MTP logits require a preceding draft");
+        return ranks_[0]->read_mtp_logits(dst, rows);
+    }
     void read_all_logits(float* dst, int rows);
     void read_logits_row(int row, float* dst);
 };
@@ -2189,6 +2207,7 @@ public:
         throw std::runtime_error("Fail-closed: MTP is not supported with --pp");
     }
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs) { ranks_.back()->read_topk_logits(M, K, out_vals, out_idxs); }
+    int read_mtp_logits(float*, int = 1) { throw std::runtime_error("MTP is not supported with --pp"); }
     void read_all_logits(float* dst, int rows) { ranks_.back()->read_all_logits(dst, rows); }
     void read_logits_row(int row, float* dst) { ranks_.back()->read_logits_row(row, dst); }
 };
