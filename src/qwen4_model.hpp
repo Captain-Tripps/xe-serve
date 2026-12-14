@@ -1564,6 +1564,9 @@ public:
         bool compute_lm_head = true;
     };
     bool mtp_batch_draft_enabled() const { return mtp_batch_draft_; }
+    // read_mtp_logits expands compact EXL3 rows back to the target host stride.
+    // Other short heads keep the conservative serial-draft fallback.
+    int mtp_batch_host_stride() const { return exl3_draft_cols_ ? cfg_.vocab_size : mtp_draft_vocab(); }
     int mtp_draft_vocab() const {
         if (exl3_draft_cols_) return exl3_draft_cols_;
         return has_shadow_lm_head_ ? lm_head_draft_.N : vocab_local_;
@@ -2101,7 +2104,7 @@ public:
     void drain_deferred() { for (auto& rk : ranks_) rk->drain_deferred(); }
     bool kv_asym() const { return ranks_[0]->kv_asym(); }
     bool mtp_batch_draft_enabled() const { return ranks_[0]->mtp_batch_draft_enabled(); }
-    int mtp_draft_vocab() const { return ranks_[0]->mtp_draft_vocab(); }
+    int mtp_batch_host_stride() const { return ranks_[0]->mtp_batch_host_stride(); }
     void mtp_forward(const int* tok_ids, const int* positions, int M,
                      bool from_target_h, int* out_next_token,
                      bool compute_lm_head = true, bool compute_topk = true);

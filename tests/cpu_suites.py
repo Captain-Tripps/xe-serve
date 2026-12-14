@@ -231,6 +231,7 @@ EXCLUDED = {
     "test_argmax_stage1_gpu": "needs a GPU (argmax launch geometry on Level Zero)",
     "test_qwen4_prompt_chunk_parity": "needs a Qwen4 model directory and a GPU",
     "test_gemma4_prompt_chunk_parity": "needs a Gemma-4 model directory and a GPU",
+    "test_qwen4_exl3_mtp_prefix_gpu": "needs an Intel GPU and compiled kernel modules",
     "test_qwen4_dflash_pair_parity": "needs a Qwen4 model, a DFlash-2 drafter and a GPU",
     "test_tp2_overlap_fault_recovery": "needs two GPUs, a model and a binary built with -DXE_SERVE_FAULT_INJECT=ON",
     "test_qwen4_multi_slot_graph_cache": "needs a GPU, kernels and a Qwen4 model directory",

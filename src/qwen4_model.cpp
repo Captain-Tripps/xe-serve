@@ -3494,7 +3494,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                      adapter.param_count(), (double)adapter.param_count() * 4.0 / 1024.0);
     }
 
-    exl3_draft_cols_ = q4_exl3_mtp_cols(std::getenv("XE_EXL3_MTP_COLS"), vocab_local_);
+    exl3_draft_cols_ = no_mtp ? 0 : q4_exl3_mtp_cols(std::getenv("XE_EXL3_MTP_COLS"), vocab_local_);
     if (exl3_draft_cols_) {
         if (!lm_head_exl3_.is_exl3 || has_shadow_lm_head_ || lm_lora_rank_ > 0 || tp_size_ != 1 || pp_stage())
             throw std::invalid_argument("XE_EXL3_MTP_COLS requires a single-device EXL3 head without a shadow head or lm_head LoRA");
