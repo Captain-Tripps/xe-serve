@@ -11,6 +11,15 @@ fires tool-JSON, thinks for a bit, and streams. Not a synthetic single prompt re
 
 ## Summary
 
+> **Version note (added after measurement).** Every number below was measured on
+> `v0.15.0-rc.2` with the `v0.15.0-rc.1` kernel pack. The released `v0.15.0` needs pack
+> `v0.15.0-rc.3` (sha256 `376343817cc6…b8797`, 87 files) and adds three things that touch this
+> recipe directly: batched MTP drafting is now default-on (`XE_MTP_BATCH_DRAFT=1`, `+13.9%` at
+> `C=4`), `XE_GDN_SSTATE=bf16` is the configuration used in the release's own `C=16`/`C=32`
+> XeBit4.9 receipts, and the Glimpse v1 drafter lands as an alternative to the built-in MTP head.
+> Re-measure with the harness before copying these flags verbatim onto `v0.15.0`; the direction
+> of each lever should hold, the magnitudes will shift.
+
 | regime (weighted by real traffic) | v0.14.1, `--mtp-k 1` | v0.15.0-rc.2, `--mtp-k 3`, `XE_GDN_SSTATE=bf16` | Δ |
 |---|---|---|---|
 | single stream, all contexts | 126.4 tok/s | 151.7 tok/s | **+20.1%** |
