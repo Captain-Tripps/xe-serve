@@ -98,11 +98,13 @@ EXL3 `4.17` routed experts are `15.15 GiB` (needing `--moe-host-gb 16` on Pro B5
 |---|---|---|
 | **1× B70** | `#143` `@dtarkent2-sys`, `v0.14.1` | XeBit4.9: `131.80` serial · `179.44` MTP-K2 · `9,574.6` `9.5K` prefill (INT8 KV) · `9,638.8` (`k8v4`) |
 | **1× B70** | `#93` `@dtarkent2-sys`; `#77` `@jds1-ai`, `v0.14.0` | `502K` needles, ZFS `recordsize=4K` `165×` less PLE I/O; `1M` `k8v4` `3/3` needles |
+| **2× B70** | `#155` `@sneakyjoe-agent`, `v0.15.0-rc.3` | EXL3 `5.13`: `1×` `124.37` / `123.91` (`11,283–11,353` 4K prefill) → `--tp 2` **`159.28`** (`+28%`), **`16,648`** 4K prefill (`+47%`); dual-card live `356K` serve (INT4 KV, Vision, DFlash-7): `327.8` cold / `305.6` warm (`165.4` warm single card) |
 | **2× B70** | `#77` `@jds1-ai`, `v0.14.0` | DFlash-7 `275.7` median · `266.7` `C=4` |
 | **1× B65** | `#106` `@timnevits`, `v0.14.0` | `1,048,320` live `k8v4`: `2,960` prefill, `78.2` decode, `27.70 GiB`; DFlash-7 `228.3` |
 | **1× B60** | `#133` `@maxious`, `v0.14.1` | XeBit4.9: `105.1` serial · `141.5` MTP-K2 · `144.2` DFlash-7 · `348.3` `C=8`; `slice=2` `p99` TBT `130.9 → 15.9 ms` |
 | **2× B60** | `#132` `@maxious`, `v0.14.1` | XeBit6.1: `137.3` serial · `209.1` MTP-K2 · `217.0` DFlash-7 at `256K` · `359.2` `C=8` |
 | **1× Pro B50** | `#74` `@VisorDTE`, `v0.14.0`; `PR #58` | XeBit3 + DFlash-2 + `slice=2` `103.7` (`95.5%` cache hit); MTP-K2 + Vision `77.9` |
+| **1× B580** | `#151` `@Pipshag`, `v0.15.0-rc.2` | **EXL3 `3.65`** (display attached, PCIe 4.0 x8): **`83.00`** serial (`79.4` @ `9.5K` INT8 KV, `2,198.5` prefill); daily serve (`--kv-quant int4 --max-seq 196608 --vision --vision-residency ram --moe-host-gb 14` + `1207` MTP `K=2/3`): **`108–120`** code/think · **`94–114`** at `66K` prompt (`~2,100` prefill) |
 | **1× B580** | `#43`, `#49` `@vogeligor-oss` | XeBit4.3 MTP `98–123` (`v0.8.1`); Gemma-4 12B `73.2` DFlash `K=4` (`v0.8.0`) |
 
 ## 7. Reference: earlier releases (kept for provenance)

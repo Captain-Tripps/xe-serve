@@ -144,6 +144,8 @@ Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-h
 | `XE_EXL3_DENSE_I8` | `1` (default): unpack `>= 6 bpw` EXL3 spine to INT8 at load. `0`: keep native (makes `--tp 2` match 1 GPU token for token) |
 | `XE_EXL3_DENSE_STRIP` | `0` restores per-tile dense EXL3 prefill kernels (same-binary A/B) |
 | `XE_EXL3_MOE_PRE_TILE` | Qwen4 EXL3 MoE prefill tile: `auto`, `32`, `128` |
+| `XE_EXL3_MTP_COLS` | Qwen4 single-GPU EXL3 MTP opt-in draft vocabulary prefix (`0` off, or multiple of `128` up to `vocab/2`, e.g. `65536`; target verification keeps full vocabulary; fails closed with shadow head, LM-head LoRA, TP, or PP) |
+| `XE_MTP_BATCH_K` | Opt-in cap (`1..7`) on per-request MTP draft depth during multi-slot Qwen4 HTTP verification (`slots > 1`; never exceeds `--mtp-k`, leaves single-request depth unchanged) |
 | `XE_NO_TP_RS_FUSE`, `XE_TP_NO_P2P`, `XE_PP_NO_P2P` | Turn off fused INT8 reduce-scatter; force host-memory TP / PP traffic |
 | `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: Qwen4 recurrent state `60 → 30 MiB/slot` |
 | `XE_API_KEY`, `XE_SERVE_API_KEY`; `XE_NO_UPDATE_CHECK`, `XE_SERVE_NO_UPDATE_CHECK` | Auth key when `--api-key` is absent (`XE_API_KEY` wins); opt out of update checks (`DO_NOT_TRACK`, `CI` too) |

@@ -17,7 +17,7 @@ Pick your card and RAM, copy one recipe. Every number carries its provenance tag
 |---|---|---|---|---|---|
 | **B570** (10 GB) | 16–32 GB | **EXL3 3.65** / **3.17** or XeBit4.3 | `LM4` / `INT8` | `--moe-cache-slots auto --moe-host-gb 4\|14 --no-vision` | `VRAM-cap sim on B70` (`9.2 GiB`, `host 14`): `EXL3 3.17` `94.18` / `123.66` MTP-K2; `EXL3 3.65` `88.12` / `101.89`; XeBit4.3 `66.6–101.4` (`v0.6.0`); native B570 untested |
 | **B580** (12 GB) | 16 GB | **EXL3 3.65** / XeBit4.3 | `LM4` | `--moe-host-gb 4 --mtp-k 2` | Same flags as B570 16 GB; `VRAM-cap sim on B70` (16 GB RAM PC row below) |
-| **B580** | 32 GB | **EXL3 3.65** (quality), **EXL3 3.17** (speed), or XeBit4.3 | `LM4` | `--moe-host-gb 14 --mtp-k 2` (`~23 GiB` RAM, `0` NVMe expert reads) | `VRAM-cap sim on B70` (`11.2 GiB`): **`EXL3 3.17`** `94.32` / **`122.13`** MTP-K2 (beats XeBit4.3 `91.92` / `119.66`); **`EXL3 3.65`** `89.51` / `110.57` (`-40%` coding KL vs XeBit4.3). Native `#49` XeBit4.3: `98–123` MTP |
+| **B580** | 32 GB | **EXL3 3.65** (quality), **EXL3 3.17** (speed), or XeBit4.3 | `LM4` | `--moe-host-gb 14 --mtp-k 2` (`~23 GiB` RAM, `0` NVMe expert reads) | **Native `#151` (`@Pipshag`, display attached, EXL3 `3.65`):** `83.0` serial, **`108–120`** MTP-K2/K3 + Vision (`192K` INT4 KV), `94–114` @ `66K` · Native `#49` XeBit4.3: `98–123` MTP · `VRAM-cap sim on B70` (`11.2 GiB`): **`EXL3 3.17`** `94.32` / **`122.13`** MTP-K2 (beats XeBit4.3 `91.92` / `119.66`); `EXL3 3.65` `89.51` / `110.57` (`-40%` coding KL) |
 | **Pro B50** (16 GB) | 32 GB | **EXL3 3.65** / **3.17** or XeBit4.3 | `INT8` | `--moe-host-gb 14 --mtp-k 2` | `VRAM-cap sim on B70` (`15.0 GiB`): `EXL3 3.17` `95.03` / `125.24`, `EXL3 3.65` `89.63` / `115.65`, XeBit4.3 `98.34` / `143.68`. Native `#74`: `103.7` DFlash-2 |
 | **Pro B50** | 32 GB+ | **EXL3 4.17** | `INT8` | `--moe-host-gb 16 --mtp-k 2` (full `15.15 GiB` mirror) | `VRAM-cap sim on B70`: `92.97` serial, `123.49` MTP-K2. At `14`: `43.40` / `51.20` (Tier-3 NVMe) |
 | **Pro B60** (24 GB) | 32 GB+ | **EXL3 4.17**, 100% resident | `INT8` | `--max-concurrent 4 --mtp-k 3 --prefill-layer-slice 2` | `VRAM-cap sim on B70` (`22.8 GiB`): `124.53` serial, `175.21` MTP-K2, `18.32 GiB`, `+0.51 GiB` KV vs XeBit4.9. Native `#133`: XeBit4.9 `105.1` |
@@ -91,11 +91,11 @@ Notes: `--moe-hot-profile` is created on first run and keeps your hottest expert
 |---|---|---|
 | **1× B70** | `#143` `@dtarkent2-sys`, `v0.14.1`, `46 GiB` RAM | XeBit4.9 + NVMe PLE: **`131.80`** serial · **`179.44`** MTP-K2 (`+36.1%`) · **`9,574.6`** `9.5K` prefill (INT8 KV) · `9,638.8` (`k8v4`) |
 | **1× B70** | `#77` `@jds1-ai`, `v0.14.0`; `#93` `@dtarkent2-sys` | `1M` `k8v4` `3/3` needles, `256K` prefill `6,603`; `502K` needles, `0.11 s` Vision-in-RAM |
-| **2× B70** | `#77` `@jds1-ai`, `v0.14.0` | **`275.69`** DFlash-7 median · `266.7` `C=4` · `9,964` `11K` prefill |
+| **2× B70** | `#155` `@sneakyjoe-agent`, `v0.15.0-rc.3`; `#77` `@jds1-ai`, `v0.14.0` | EXL3 `5.13` (`#155`): **`159.28`** `--tp 2` serial (`16,648` 4K prefill), `305.6–327.8` dual-card serve (`356K` live) · `#77`: **`275.69`** DFlash-7 median · `266.7` `C=4` · `9,964` `11K` prefill |
 | **1× B65** | `#106` `@timnevits`, `v0.14.0` | **`1,048,320`** live `k8v4`: `2,960` prefill, `78.2` decode, `27.70 GiB`; `228.3` DFlash-7 |
 | **1× & 2× B60** | `#133` / `#132` `@maxious`, `v0.14.1`; `#59`, `#3` `@jds1-ai` | `1× B60` XeBit4.9: `105.1` serial, `141.5` MTP-K2, `144.2` DFlash-7, `348.3` `C=8`, `slice=2` `p99` TBT `130.9 → 15.9 ms`. `2× B60` XeBit6.1: `137.3` serial, `209.1` MTP-K2, `217.0` DFlash-7 at `256K`, `359.2` `C=8` |
 | **1× B50** | `#40`, `#74` `@VisorDTE`; `PR #58` `@arryndoestech` | `64K` BF16: `41.7` decode (`#40`, `v0.6.0`); `XeBit3` + DFlash-2 + `slice=2`: **`103.7`** (`95.5%` cache hit, `v0.14.0`); `480K` INT8 `38.5`; MTP-K2 + Vision `77.9` vs `51.4` plain |
-| **1× B580** | `#43`, `#49` `@vogeligor-oss` | XeBit4.3: `68–72` plain (`v0.6.0`); `1207` MTP `98–123` (`v0.8.1`, `ndiff = 0`); Gemma-4 12B `40.8 → 73.2` DFlash `K=4` (`v0.8.0`) |
+| **1× B580** | `#151` `@Pipshag`, `v0.15.0-rc.2`; `#43`, `#49` `@vogeligor-oss` | **EXL3 `3.65`** (`#151`, display attached): **`83.0`** serial (`2,199` 9.5K prefill), **`108–120`** `1207` MTP `K=2/3` + Vision (`192K` INT4 KV), **`94–114` @ `66K`** · XeBit4.3 (`#43/#49`): `68–72` plain, `98–123` MTP (`ndiff = 0`); Gemma-4 12B `40.8 → 73.2` DFlash `K=4` |
 
 Capped-B70 reference (not native B580, `11.2 GiB`): `98.72 → 101.38 tok/s` serial after the `v0.14.0` fast-MoE fix (`+2.69%`, `ndiff = 0`).
 

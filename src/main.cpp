@@ -4473,7 +4473,8 @@ private:
                                     }
                                 }
                             },
-                            std::min(xe2::kAgenticTurboMaxBatch, engine_.max_decode_batch_));
+                            1 + engine_.cfg_.qsa_index().cap_verify_draft(
+                                j->cur_pos, std::max(0, std::min(xe2::kAgenticTurboMaxBatch, engine_.max_decode_batch_) - 1)));
                     } catch (...) {
                         any_forced = true;
                         forced_done.emplace_back(idx, std::current_exception());
@@ -5145,7 +5146,8 @@ static int run_qwen4_session(EngineT& engine,
                         engine.commit_verify(f_toks, f_pos[0], fm, /*defer=*/use_mtp);
                     }
                 },
-                std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_));
+                1 + engine.cfg_.qsa_index().cap_verify_draft(
+                    pos, std::max(0, std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_) - 1)));
             if (step.active()) {
                 if (live_state && live_state->valid) {
                     live_state->tokens.insert(live_state->tokens.end(), step.input_tokens.begin(), step.input_tokens.end());
@@ -5819,7 +5821,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                         df.commit_xedraft_history(f_pos[0], f_toks, fm);
                     }
                 },
-                std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_));
+                1 + engine.cfg_.qsa_index().cap_verify_draft(
+                    pos, std::max(0, std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_) - 1)));
             if (step.active()) {
                 if (use_suffix) suffix.ingest(step.emitted_tokens.data(), step.emitted_tokens.size());
                 if (live_state && live_state->valid) {
@@ -5843,7 +5846,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                 continue;
             }
         }
-        const int k_cap = std::min({k_max, remaining - 1, engine.max_seq_ - pos - 2});
+        const int k_cap = std::min({engine.cfg_.qsa_index().cap_verify_draft(pos, k_max),
+                                    remaining - 1, engine.max_seq_ - pos - 2});
         if (k_cap <= 0) {
             if (prefetched_propose && !prefetched_eager) df.sync_propose();
             prefetched_propose = false;
@@ -6094,7 +6098,8 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         }
         const int next_pos = pos + 1 + n_acc;
         const int next_rem = max_tokens - next_gen_n;
-        const int next_k_cap = std::min({k_max, next_rem - 1, engine.max_seq_ - next_pos - 2});
+        const int next_k_cap = std::min({engine.cfg_.qsa_index().cap_verify_draft(next_pos, k_max),
+                                         next_rem - 1, engine.max_seq_ - next_pos - 2});
         const int next_k_df = std::min(k_ceiling.cap(), next_k_cap);
         if (!will_stop && next_gen_n < max_tokens && next_pos < engine.max_seq_ && next_k_cap > 0) {
             if (const int sb = cascade.budget(next_k_cap, suffix_ext_cap); sb > 0) {
