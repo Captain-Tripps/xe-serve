@@ -59,17 +59,19 @@ TARGETS = [
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      11, True, None),
-    # 35 = 32 + metadata-driven multi-slot batched ingest (taps_gather_rows_bf16, ctx_kv_store_rows_{bf16,i8}).
+    # 38 = 35 + masked/row-pos multi-slot propose kernels (gconv_masked, post_inj_masked, qkv_norm_rope_pos).
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     35, True, None),
+     38, True, None),
     ("qwen4_dflash2_decode128", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     35, False, (
+     38, False, (
          "q4df_taps_gather_dev_bf16", "q4df_ctx_kv_norm_rope_store_dev_bf16",
          "q4df_ctx_kv_norm_rope_store_dev_i8",
          "q4df_taps_gather_rows_bf16", "q4df_ctx_kv_norm_rope_store_rows_bf16",
          "q4df_ctx_kv_norm_rope_store_rows_i8",
+         "q4df_gconv_masked_bf16", "q4df_gconv_post_add_rmsnorm_inj_masked_bf16",
+         "q4df_qkv_norm_rope_pos_bf16",
          "q4df_taps_gather_actq8_dev", "q4df_rmsnorm_actq8",
          "q4df_gconv_pre_actq8", "q4df_silu_mul_actq8",
          "q4df_attn_merge_actq8", "q4df_gconv_post_add_rmsnorm_bf16",
