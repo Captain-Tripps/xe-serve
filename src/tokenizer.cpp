@@ -4,6 +4,7 @@
 #include "tokenizer.hpp"
 #include "gemma_tool_format.hpp"
 #include "json_mini.hpp"
+#include "sha256.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -834,6 +835,33 @@ void Tokenizer::init_byte_level_tables() {
 bool Tokenizer::load(const std::string& model_dir) {
     init_byte_level_tables();
     gemma4_native_thinking_ = false;
+    is_o11y_flash_ = false;
+    o11y_template_unknown_sha256_.clear();
+    {
+        // The O11y-1 Flash renderer is a C++ copy of one template revision: select it by the template's SHA-256.
+        // A template that carries the O11y markers but another hash is refused at render time (fail-closed) instead
+        // of rendered with a possibly different format; other qwen3_5 templates are unaffected.
+        std::string tmpl;
+        std::ifstream jf(model_dir + "/chat_template.jinja", std::ios::binary);
+        if (jf) {
+            tmpl.assign(std::istreambuf_iterator<char>(jf), std::istreambuf_iterator<char>());
+        } else if (std::ifstream tf{model_dir + "/tokenizer_config.json", std::ios::binary}) {
+            JsonVal tc;
+            const std::string text{std::istreambuf_iterator<char>(tf), std::istreambuf_iterator<char>()};
+            if (JsonParser::try_parse_strict(text, tc) && tc.has("chat_template") &&
+                tc.at("chat_template").type == JsonVal::String) {
+                tmpl = tc.at("chat_template").str;
+            }
+        }
+        const bool marked = tmpl.find("O11y-1 Flash") != std::string::npos ||
+                            tmpl.find("PromQL, LogQL or TraceQL") != std::string::npos;
+        if (marked) {
+            const std::string got = xe2::sha256_hex(xe2::sha256_bytes(std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(tmpl.data()), tmpl.size())));
+            if (got == kO11yFlashChatTemplateSha256) is_o11y_flash_ = true;
+            else o11y_template_unknown_sha256_ = got;
+        }
+    }
     std::ifstream config_file(model_dir + "/config.json");
     if (config_file) {
         JsonVal config;
@@ -1496,6 +1524,138 @@ static const char* kQwen35XHighSentence =
     "validate key assumptions, consider plausible alternatives, and prioritize "
     "correctness, consistency, and clarity in the final answer.";
 
+static const char* kO11yLowSentence =
+    "Reasoning effort is set to low. Keep your thinking brief and focused, "
+    "moving directly to the conclusion without unnecessary elaboration.";
+
+static const char* kO11yFlashInstructions =
+    "Whenever a step needs a total, count, average, peak or ratio over a time window, "
+    "compute it in a PromQL, LogQL or TraceQL query rather than adding values by hand, "
+    "counting returned log lines or reading it off range-query samples.\n\n"
+    "The following rules apply only when creating or editing a Grafana dashboard: change only what was asked: "
+    "keep the dashboard's schema, time range and refresh, even to fit new data, and its existing panels and variables. "
+    "Every panel object sets its own datasource, matching its queries, not only inside its targets. "
+    "Create new dashboards as classic dashboard JSON: every panel has gridPos; templating.list holds only the variables "
+    "asked for, as label_values(metric, label) queries, and panel queries use the requested filters rather than new "
+    "variables; annotations.list entries have enable: true. Dashboard annotation queries select the requested events' "
+    "raw log lines, without line_format or dashboard variables, using = or =~ rather than == for string filters. "
+    "In dashboards, write variable references with braces, ${name} or ${name:regex}; $name:regex is invalid. "
+    "Before saving a dashboard, run each new panel, variable and annotation query and fix any that fail or return no data, "
+    "and when a save is rejected, fix the field named in the error before continuing.";
+
+static std::string json_respace_o11y(const std::string& v) {
+    std::string out;
+    out.reserve(v.size() + 8);
+    bool in_str = false, esc = false;
+    for (char c : v) {
+        if (in_str) {
+            out.push_back(c);
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_str = false;
+        } else if (c == '"') {
+            out.push_back(c);
+            in_str = true;
+        } else if (c == ',' || c == ':') {
+            out.push_back(c);
+            out.push_back(' ');
+        } else if (c != ' ' && c != '\n' && c != '\r' && c != '\t') {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+// The template's json_unescape macro (string-`arguments` branch): only the escapes for backslash, quote, n, t, r and
+// slash are decoded, in this replace order; unicode (backslash-u), b and f escapes stay literal.
+static std::string o11y_json_unescape(std::string x) {
+    auto replace_all = [](std::string& str, const std::string& from, const std::string& to) {
+        std::string out;
+        out.reserve(str.size());
+        size_t pos = 0;
+        for (size_t hit; (hit = str.find(from, pos)) != std::string::npos; pos = hit + from.size()) {
+            out.append(str, pos, hit - pos);
+            out += to;
+        }
+        out.append(str, pos, std::string::npos);
+        str.swap(out);
+    };
+    replace_all(x, "\\\\", "@@JSON_BACKSLASH@@");
+    replace_all(x, "\\\"", "\"");
+    replace_all(x, "\\n", "\n");
+    replace_all(x, "\\t", "\t");
+    replace_all(x, "\\r", "\r");
+    replace_all(x, "\\/", "/");
+    replace_all(x, "@@JSON_BACKSLASH@@", "\\");
+    return x;
+}
+
+// string_branch: `arguments` arrived as a JSON string, rendered like the template's render_json_string_arguments
+// (keys and string values through json_unescape). Otherwise the arguments were an object (the template's mapping
+// branch), whose string values are emitted decoded.
+static std::string render_o11y_json_arguments(const std::string& raw, const std::string& fn_name, bool string_branch) {
+    const std::string s = py_strip(raw);
+    if (s.empty()) return "";
+    if (s.front() != '{' || s.back() != '}') {
+        throw std::invalid_argument("Tool call arguments for function \"" + fn_name + "\" must be a JSON object.");
+    }
+    JsonVal check_obj;
+    if (!JsonParser::try_parse_strict(s, check_obj) || check_obj.type != JsonVal::Object) {
+        throw std::invalid_argument("Tool call arguments for function \"" + fn_name + "\" are not valid JSON.");
+    }
+    const std::string text = s.substr(1, s.size() - 2) + ",";
+    std::string out;
+    bool in_str = false, esc = false;
+    int depth = 0;
+    size_t start = 0;
+    bool have_key = false;
+    std::string key_raw;
+    for (size_t idx = 0; idx < text.size(); ++idx) {
+        const char c = text[idx];
+        if (in_str) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_str = false;
+        } else if (c == '"') {
+            in_str = true;
+        } else if (c == '{' || c == '[') {
+            ++depth;
+        } else if (c == '}' || c == ']') {
+            --depth;
+        } else if (depth == 0 && c == ':' && !have_key) {
+            key_raw = py_strip(text.substr(start, idx - start));
+            have_key = true;
+            start = idx + 1;
+        } else if (depth == 0 && c == ',') {
+            if (have_key) {
+                JsonVal kj;
+                if (!JsonParser::try_parse_strict(key_raw, kj) || kj.type != JsonVal::String) {
+                    throw std::invalid_argument("Tool call arguments for function \"" + fn_name + "\" are not valid JSON.");
+                }
+                const std::string v = py_strip(text.substr(start, idx - start));
+                out += "<parameter=" + (string_branch ? o11y_json_unescape(key_raw.substr(1, key_raw.size() - 2)) : kj.str) + ">\n";
+                if (!v.empty() && v.front() == '"') {
+                    JsonVal vj;
+                    if (!JsonParser::try_parse_strict(v, vj) || vj.type != JsonVal::String) {
+                        throw std::invalid_argument("Tool call arguments for function \"" + fn_name + "\" are not valid JSON.");
+                    }
+                    out += string_branch ? o11y_json_unescape(v.substr(1, v.size() - 2)) : vj.str;
+                } else if (!v.empty() && (v.front() == '{' || v.front() == '[')) {
+                    out += json_respace_o11y(v);
+                } else {
+                    out += v;
+                }
+                out += "\n</parameter>\n";
+            } else if (!py_strip(text.substr(start, idx - start)).empty()) {
+                throw std::invalid_argument("Tool call arguments for function \"" + fn_name + "\" are not valid JSON.");
+            }
+            have_key = false;
+            start = idx + 1;
+        }
+    }
+    return out;
+}
+
 bool Tokenizer::is_supported_role(const std::string& role) {
     return role == "system" || role == "user" || role == "assistant" || role == "tool" || role == "developer";
 }
@@ -1797,6 +1957,288 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
     };
 
     if (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next") {
+        if (!o11y_template_unknown_sha256_.empty()) {
+            throw std::invalid_argument("O11y-1 Flash chat template with SHA-256 " + o11y_template_unknown_sha256_ +
+                                        " is not the supported revision " + kO11yFlashChatTemplateSha256 +
+                                        "; refusing to render a possibly different prompt format (fail-closed)");
+        }
+        if (is_o11y_flash_) {
+            // grafanalabs/o11y-1-flash chat_template.jinja (selected by the template's SHA-256). Token-level parity with
+            // the template rendered by transformers is pinned in tests/test_qwen3_i8_and_o11y_cpu.cpp:
+            //   - Qwen3.8 XML <function=...><parameter=...> tool preamble & calls
+            //   - Leading system/developer messages trimmed & merged with '\n'
+            //   - Default reasoning_effort="medium" (""), "low"/"minimal" -> kO11yLowSentence,
+            //     explicit "high"/"max"/"xhigh"/"ultra" -> kQwen35XHighSentence
+            //   - Two mandatory O11y-1 Flash instruction paragraphs appended at end of system turn when thinking=true
+            //   - Grouped consecutive role=="tool" turns inside <tool_response>...</tool_response>
+            //   - Assistant <think>\n{reasoning}\n</think>\n\n{content} preservation wrt last_query_index
+            if (messages.empty()) {
+                throw std::invalid_argument("No messages provided.");
+            }
+            auto preview_trimmed = [](const ChatMessage& msg) -> std::string {
+                if (msg.parts.empty()) return py_strip(msg.content);
+                std::string raw;
+                for (const auto& part : msg.parts) {
+                    if (part.kind == ChatContentPart::Kind::Text) raw += part.text;
+                    else if (part.kind == ChatContentPart::Kind::Image) raw += "<|vision_start|><|image_pad|><|vision_end|>";
+                }
+                return py_strip(raw);
+            };
+            auto emit_o11y_trimmed = [&](const ChatMessage& msg, const std::string& trailing_plain, bool emit_trailing_when_empty) -> bool {
+                if (msg.parts.empty()) {
+                    const std::string t = py_strip(msg.content);
+                    if (!t.empty()) {
+                        dt(t + trailing_plain);
+                        return true;
+                    }
+                    if (emit_trailing_when_empty && !trailing_plain.empty()) sp(trailing_plain);
+                    return false;
+                }
+                image_msgs.push_back(&msg);
+                const int32_t vs_id = token_to_id("<|vision_start|>");
+                const int32_t im_id = token_to_id("<|image_pad|>");
+                const int32_t ve_id = token_to_id("<|vision_end|>");
+                // Trim leading py_space across initial text parts and trailing py_space across final text parts.
+                std::vector<ChatContentPart> parts = msg.parts;
+                for (size_t pi = 0; pi < parts.size(); ++pi) {
+                    if (parts[pi].kind == ChatContentPart::Kind::Image) break;
+                    size_t i0 = 0;
+                    while (i0 < parts[pi].text.size()) {
+                        size_t j = i0;
+                        if (!is_py_space(utf8_next(parts[pi].text, j))) break;
+                        i0 = j;
+                    }
+                    parts[pi].text.erase(0, i0);
+                    if (!parts[pi].text.empty()) break;
+                }
+                for (size_t pi = parts.size(); pi-- > 0;) {
+                    if (parts[pi].kind == ChatContentPart::Kind::Image) break;
+                    size_t end = 0, k = 0;
+                    while (k < parts[pi].text.size()) {
+                        size_t j = k;
+                        if (!is_py_space(utf8_next(parts[pi].text, j))) end = j;
+                        k = j;
+                    }
+                    parts[pi].text.erase(end);
+                    if (!parts[pi].text.empty()) break;
+                }
+                int last_nonempty = -1;
+                for (size_t pi = 0; pi < parts.size(); ++pi) {
+                    if (parts[pi].kind == ChatContentPart::Kind::Image || !parts[pi].text.empty()) {
+                        last_nonempty = (int)pi;
+                    }
+                }
+                if (last_nonempty < 0) {
+                    if (emit_trailing_when_empty && !trailing_plain.empty()) sp(trailing_plain);
+                    return false;
+                }
+                for (int pi = 0; pi <= last_nonempty; ++pi) {
+                    const auto& part = parts[(size_t)pi];
+                    const bool is_last = (pi == last_nonempty);
+                    if (part.kind == ChatContentPart::Kind::Text) {
+                        if (!part.text.empty() || (is_last && !trailing_plain.empty())) {
+                            dt(part.text + (is_last ? trailing_plain : std::string()));
+                        }
+                    } else if (part.kind == ChatContentPart::Kind::Image) {
+                        if (vs_id >= 0 && im_id >= 0 && ve_id >= 0) {
+                            spans.push_back({"<|vision_start|>", true, vs_id, 1});
+                            if (part.num_image_tokens > 0) {
+                                spans.push_back({"<|image_pad|>", true, im_id, part.num_image_tokens});
+                            }
+                            spans.push_back({"<|vision_end|>", true, ve_id, 1});
+                        } else {
+                            sp("<|vision_start|>");
+                            for (int k = 0; k < part.num_image_tokens; ++k) sp("<|image_pad|>");
+                            sp("<|vision_end|>");
+                        }
+                        if (is_last && !trailing_plain.empty()) sp(trailing_plain);
+                    }
+                }
+                return true;
+            };
+
+            size_t num_sys = 0;
+            std::string merged_system;
+            for (size_t i = 0; i < messages.size(); ++i) {
+                if (num_sys == i && (messages[i].role == "system" || messages[i].role == "developer")) {
+                    const bool has_img = std::ranges::any_of(messages[i].parts, [](const ChatContentPart& p) {
+                        return p.kind == ChatContentPart::Kind::Image;
+                    });
+                    if (has_img) throw std::invalid_argument("System message cannot contain images.");
+                    const std::string sys_c = preview_trimmed(messages[i]);
+                    if (!sys_c.empty()) {
+                        if (!merged_system.empty()) merged_system.push_back('\n');
+                        merged_system += sys_c;
+                    }
+                    ++num_sys;
+                }
+            }
+
+            std::string reasoning_instructions;
+            std::string o11y_instructions_block;
+            if (thinking) {
+                o11y_instructions_block = kO11yFlashInstructions;
+                if (opt.effort == ThinkEffort::Low) {
+                    reasoning_instructions = kO11yLowSentence;
+                } else if (opt.effort == ThinkEffort::XHigh ||
+                           (opt.effort == ThinkEffort::High && opt.effort_explicit && !opt.is_medium_effort)) {
+                    reasoning_instructions = kQwen35XHighSentence;
+                }
+                // Default (unspecified effort or explicit "medium") -> reasoning_instructions stays empty.
+            }
+
+            if (!opt.tools_json.empty()) {
+                sp("<|im_start|>system\n");
+                if (!reasoning_instructions.empty()) {
+                    sp(reasoning_instructions + "\n\n");
+                }
+                sp("# Tools\n\nYou have access to the following functions:\n\n<tools>\n");
+                for (const auto& tj : opt.tools_json) {
+                    dt(tj + "\n");
+                }
+                std::string choice_note;
+                append_tool_choice_note(choice_note);  // "\n\nYou MUST ..." or empty; carries the client's function name
+                const std::string note_body = choice_note.empty() ? std::string() : choice_note.substr(2);
+                std::string after_tools =
+                    "</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+                    "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+                    "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+                    "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+                    "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within "
+                    "<tool_call></tool_call> XML tags\n"
+                    "- Required parameters MUST be specified\n"
+                    "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+                    "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+                    "</IMPORTANT>";
+                const bool more_after = !merged_system.empty() || !o11y_instructions_block.empty();
+                if (!note_body.empty()) {
+                    sp(after_tools + "\n\n");
+                    dt(note_body + (more_after ? "\n\n" : ""));
+                } else {
+                    sp(after_tools + (more_after ? "\n\n" : ""));
+                }
+                if (!merged_system.empty()) {
+                    if (!o11y_instructions_block.empty()) {
+                        dt(merged_system + "\n\n");
+                        sp(o11y_instructions_block);
+                    } else {
+                        dt(merged_system);
+                    }
+                } else if (!o11y_instructions_block.empty()) {
+                    sp(o11y_instructions_block);
+                }
+                sp("<|im_end|>\n");
+            } else {
+                const bool has_ri = !reasoning_instructions.empty();
+                const bool has_ms = !merged_system.empty();
+                const bool has_oi = !o11y_instructions_block.empty();
+                if (has_ri || has_ms || has_oi) {
+                    sp("<|im_start|>system\n");
+                    if (has_ri) {
+                        sp(reasoning_instructions + ((has_ms || has_oi) ? "\n\n" : ""));
+                    }
+                    if (has_ms) {
+                        dt(merged_system + (has_oi ? "\n\n" : ""));
+                    }
+                    if (has_oi) {
+                        sp(o11y_instructions_block);
+                    }
+                    sp("<|im_end|>\n");
+                }
+            }
+
+            int last_query_index = (int)messages.size() - 1;
+            for (size_t rev = messages.size(); rev-- > 0;) {
+                if (messages[rev].role == "user") {
+                    const std::string c = preview_trimmed(messages[rev]);
+                    const bool is_tr = c.size() >= 31 &&
+                                       c.compare(0, 15, "<tool_response>") == 0 &&
+                                       c.compare(c.size() - 16, 16, "</tool_response>") == 0;
+                    if (!is_tr) {
+                        last_query_index = (int)rev;
+                        break;
+                    }
+                }
+            }
+
+            for (size_t i = num_sys; i < messages.size(); ++i) {
+                const auto& m = messages[i];
+                if (m.role == "system" || m.role == "developer") {
+                    throw std::invalid_argument("System message must be at the beginning.");
+                } else if (m.role == "user") {
+                    sp("<|im_start|>user\n");
+                    emit_o11y_trimmed(m, "", false);
+                    sp("<|im_end|>\n");
+                } else if (m.role == "assistant") {
+                    if (opt.preserve_thinking || (int)i > last_query_index) {
+                        const std::string r = py_strip(m.reasoning);
+                        if (r.empty()) {
+                            // One span: "\n\n" must stay a single token, as when the whole prompt is tokenized at once.
+                            sp("<|im_start|>assistant\n<think>\n\n</think>\n\n");
+                        } else {
+                            sp("<|im_start|>assistant\n<think>\n");
+                            dt(r + "\n");
+                            sp("</think>\n\n");
+                        }
+                    } else {
+                        sp("<|im_start|>assistant\n");
+                    }
+                    emit_o11y_trimmed(m, m.tool_calls.empty() ? "" : "\n\n", false);
+                    for (size_t tci = 0; tci < m.tool_calls.size(); ++tci) {
+                        const auto& tc = m.tool_calls[tci];
+                        if (tc.name.empty()) {
+                            throw std::invalid_argument("Tool call is missing a function name.");
+                        }
+                        sp(tci == 0 ? "<tool_call>\n" : "\n<tool_call>\n");
+                        std::string body = "<function=" + tc.name + ">\n";
+                        body += tc.arguments_raw.empty() ? render_o11y_json_arguments(tc.arguments_json, tc.name, false)
+                                                         : render_o11y_json_arguments(tc.arguments_raw, tc.name, true);
+                        body += "</function>\n";
+                        dt(body);
+                        sp("</tool_call>");
+                    }
+                    sp("<|im_end|>\n");
+                } else if (m.role == "tool") {
+                    std::string lead = "\n";
+                    if (i > 0 && messages[i - 1].role != "tool") {
+                        sp("<|im_start|>user");
+                    } else if (!spans.empty() && spans.back().scaffold && spans.back().direct_token < 0 &&
+                               !spans.back().text.empty() && spans.back().text.back() == '\n') {
+                        // A leading tool turn has no user header (the template's loop.previtem is undefined), so its
+                        // "\n" follows the system turn's "<|im_end|>\n": move that "\n" into this span to keep the
+                        // pair one token, as when the whole prompt is tokenized at once.
+                        spans.back().text.pop_back();
+                        lead = "\n\n";
+                    }
+                    if (preview_trimmed(m).empty()) {
+                        sp(lead + "<tool_response>\n\n</tool_response>");  // one span, see the assistant branch
+                    } else {
+                        sp(lead + "<tool_response>\n");
+                        emit_o11y_trimmed(m, "\n", true);
+                        sp("</tool_response>");
+                    }
+                    if (i + 1 == messages.size() || messages[i + 1].role != "tool") {
+                        sp("<|im_end|>\n");
+                    }
+                } else {
+                    throw std::invalid_argument("Unexpected message role.");
+                }
+            }
+
+            if (add_gen) {
+                sp("<|im_start|>assistant\n");
+                sp(thinking ? "<think>\n" : "<think>\n\n</think>\n\n");
+                if (!thinking && !opt.tools_json.empty()) {
+                    if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
+                        sp("<tool_call>\n");
+                        dt("<function=" + opt.tool_choice_name + ">\n");
+                    } else if (opt.tool_choice_mode == "required") {
+                        sp("<tool_call>\n");
+                    }
+                }
+            }
+            return;
+        }
         std::vector<const ChatMessage*> sys;
         for (const auto& m : messages) {
             if (m.role == "system" || m.role == "developer") sys.push_back(&m);
@@ -2086,7 +2528,8 @@ std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family,
         if (opt.tool_choice_mode == "function") prefix += opt.tool_choice_name + "{";
         return prefix;
     }
-    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4") {
+    if (model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" || model_family == "qwen4" ||
+        (is_o11y_flash_ && (model_family == "qwen3_5" || model_family == "qwen3_5_text" || model_family == "qwen3_next"))) {
         if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()) {
             return "<tool_call>\n<function=" + opt.tool_choice_name + ">\n";
         }
