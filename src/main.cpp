@@ -8807,7 +8807,7 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Inkling-2-Mini supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
         }
-        // Prompt chunks of 512 rows: the prefill MoE reads each expert once per 32-route tile (M > 16 path).
+        // Prompt chunks of 2048 rows: the prefill MoE reads each expert once per 32-route tile (M > 16 path).
         int chunk = (prefill_chunk > 0) ? prefill_chunk : 2048;
         xe2::Inkling2Engine engine(l0, kernel_dir, model_dir, max_seq);
         if (no_graph) engine.use_graph_replay_ = false;

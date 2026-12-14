@@ -429,7 +429,6 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_moe_reduce_sconv_   = l0_.get_kernel(mod_, "ink2_moe_reduce_sconv");
     k_prologue_all_       = l0_.get_kernel(mod_, "ink2_attn_prologue_all");
     k_attn_local_1pass_   = l0_.get_kernel(mod_, "ink2_rel_attn_local_1pass");
-    k_local_attn_dec_   = l0_.get_kernel(mod_, "ink2_local_attn_dec");
     k_attn_dec_split_   = l0_.get_kernel(mod_, "ink2_attn_dec_split");
     k_ar_stats_ = l0_.get_kernel(mod_, "ink2_ar_stats");
     k_ar_mix_   = l0_.get_kernel(mod_, "ink2_ar_mix");

@@ -4289,34 +4289,6 @@ inline void ink2_attn_dec_walk(
         BODY                                                                                                 \
     }
 
-// Local SWA (<= 1024 keys on the ring) + output gate + sink. Grid: (8, M) WGs of 256 threads.
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void ink2_local_attn_dec(
-    __global const ushort* q_in,      // [M, 24, 128]
-    __global const ushort* k_cache,   // [8, kv_cap, 128]
-    __global const ushort* v_cache,
-    __global const ushort* rel_bias,  // [M, 24, 1024]
-    __global const ushort* qside_in,  // [M, 6552]
-    __global ushort*       out,       // [M, 24 * 128]
-    __global const int*    pos_ptr,
-    const int kv_cap
-) {
-    const int hkv = get_group_id(0);
-    const int m = get_group_id(1);
-    const int q_pos = pos_ptr[0] + m;
-    const int k_min = max(0, q_pos - 1023);
-    const int ks = k_min + get_sub_group_id() * 64;
-    const int ke = min(q_pos + 1, ks + 64);
-    float m_i[3], l_i[3];
-    float8 acc[3];
-    ink2_attn_dec_walk(q_in, k_cache, v_cache, rel_bias, m, hkv, q_pos, ks, ke, kv_cap, 1, m_i, l_i, acc);
-    INK2_ATTN_DEC_MERGE({
-        int hq = hkv * 3 + g;
-        float gt = bf16_to_f32(qside_in[(long)m * 6552 + 3456 + (long)hq * 128 + d]);
-        float sk = bf16_to_f32(qside_in[(long)m * 6552 + 6528 + hq]);
-        out[((long)m * 24 + hq) * 128 + d] = f32_to_bf16((o * sigmoid_f32(gt)) * sigmoid_f32(lse - sk));
-    })
-}
 
 // Split-KV partials for ink2_rel_attn_combine_gate_sink (same o_part / lse_part layout as
 // ink2_rel_attn_splitkv): global layers (all keys) or local layers (the 1024-key window on the ring).
