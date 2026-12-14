@@ -32,8 +32,8 @@ Previously, `xe-serve` relied on our own `XeBit` format. Before `v0.15.0`, we te
 - **Open ecosystem, zero conversion:** Download standard **EXL3 (`mul1`)** checkpoints straight from Hugging Face and run them directly — no waiting for custom `XeBit` conversions or proprietary files.
 - **Higher accuracy in less VRAM:** Trellis coding (`EXL3`) beats scalar quantization (`XeBit` and `GGUF`) at every memory size from `11.5` to `25.1 GiB`. Example: `EXL3 4.17` (`17.19 GiB`) uses **`1.08 GiB` less GPU weight memory** than `XeBit4.9` while scoring better on both prose and code (and beats `Unsloth UD-IQ4_XS` with `-1.29 GiB` less VRAM).
 - **More room for long context:** On `24 GB` (`Pro B60`, `VRAM-cap sim on B70`), `EXL3 4.17` frees **`+0.51 GiB` (`+17.2%`)** extra KV cache headroom vs `XeBit4.9`, and on `32 GB` (`B65/B70`) fits **`1M` context** (`--kv-quant k8v4`) in `18.32 GiB`.
-- **All 6 model families supported natively:** `Qwen4-35B-A3B` (1×, 2× `--tp 2`, 3-tier offload, 1M), `Gemma-4 12B`, `Qwen3.8-27B`, `NemotronH 30B-A3B`, `Llama-3.1 8B`, and `Inkling-2`.
-- **Same top-tier Battlemage speed:** `1× B70` `Qwen4 EXL3 4.17` hits `11,570 → 8,873 tok/s` prefill (`4K → 256K`), `120.2 → 115.5 tok/s` decode, **`298.2 tok/s`** DFlash-7, **`582.5 tok/s`** at `C=32`; `2× B70` hits **`15,502 tok/s`** prefill (`32K`) and **`241.3 tok/s`** MTP-K2 (all real model-card sampling `T=1.0, P=0.95, K=20`).
+- **All 7 model families supported natively:** `Qwen4-35B-A3B` (1×, 2× `--tp 2`, 3-tier offload, `1M`, **Glimpse v1** drafter, native Vision), **DeepSeek-V4.1-Flash (`763B` `1214` & `748B` `1017`, EXL3 `mul1` + FP8/MXFP4 + XeBit3 + DSpark + `--pp auto`)**, `Gemma-4 12B`, `Qwen3.8-27B`, `NemotronH 30B-A3B`, `Llama-3.1 8B`, and `Inkling-2`.
+- **Same top-tier Battlemage speed:** `1× B70` `Qwen4 EXL3 4.17` hits `11,570 → 8,873 tok/s` prefill (`4K → 256K`), `120.2 → 115.5 tok/s` decode, **`275.95 tok/s`** EN avg / **`417.5 tok/s`** `C=8` with **Glimpse v1** (`SergiioB/Glimpse-Qwen4-35B-A3B`), **`298.2 tok/s`** DFlash-7, **`582.5 tok/s`** at `C=32`; `2× B70` hits **`15,502 tok/s`** prefill (`32K`), **`241.3 tok/s`** MTP-K2, and **`374.9 tok/s`** Glimpse v1 (all real model-card sampling `T=1.0, P=0.95, K=20`).
 
 ---
 
@@ -74,34 +74,77 @@ For converting your own EXL3 models and launching Gemma-4, Qwen3.8, NemotronH, L
 
 ---
 
-## 4. Key New Flags & Agent Checklist
+## 4. DeepSeek-V4.1-Flash (`763B` `1214` & `748B` `1017`) — Quants, RAM/Disk Sizing & Engram/PLE Guide
+
+`v0.15.0-rc.4` ships full native support for **DeepSeek-V4.1-Flash** — both the **latest `1214` (`763B`, 40L, 512 routed experts)** and `1017` (`748B`) — across **EXL3 `mul1`** (`1.5–6.0 bpw`), native **FP8 + MXFP4** (`fp4`), and **XeBit3** (`xebit3_g16_v1`), with automatic multi-GPU pipeline parallelism (`--pp auto`), `0 B`-spill Xe2 XMX DPAS prefill, native **DSpark** speculative decoding (`--dspark 5`, `ndiff = 0`), and automatic **AMD X3D / large-L3** Engram caching.
+
+### Current Checkpoint Availability for the New `1214` (`763B`) — Honest Status
+- **No public calibrated low-bitrate (`2.25bpw` `mul1`) checkpoint exists yet for `1214` on Hugging Face** (as of `v0.15.0-rc.4`).
+  - **Available today for `1214`:** `PixelML/DeepSeek-V4.1-Flash-1214-EXL3-3bpw` (`mul1` 3.0bpw, `~223 GB` weights + `~203 GB` FP8 Engram — works natively in `xe-serve`, best on `128 GB+` RAM hosts) and the official **FP8 + MXFP4** release (`~320 GB` weights + `~203 GB` FP8 Engram — best on `256–512 GB` RAM hosts).
+  - **Fail-closed warning (`mcg` vs `mul1`):** Community EXL3 uploads quantized with the `mcg` codebook (such as `BobClawblaw`'s) are **rejected fail-closed** — `xe-serve` requires `mul1` EXL3 checkpoints only.
+  - **For `2× Pro B70` + `64 GB` RAM today:** `DeepSeek-V4.1-Flash-1017` calibrated **`EXL3 2.25bpw`** (`~145 GB`, `8.5 MiB`/expert) is the current sweet spot until a calibrated `1214` `2.25bpw` (`mul1`) checkpoint is published or converted via `exllamav3` (`docs/EXL3-CONVERSION-GUIDE.md`).
+
+### Recommended Quant, Flags & Storage by Hardware (GPU × Host RAM × NVMe)
+
+| Hardware Setup | Recommended Quant | Required NVMe Space *(Model + Engram)* | Recommended Flags (`xe-serve serve ...`) | Expected Behavior (Observed) |
+|---|---|---|---|---|
+| **2× Arc Pro B70 (`64 GB` VRAM) + `64 GB` RAM** | **`EXL3 2.25bpw`** (`1017` today; `1214` once available) | **`~350 GB`** *(FP8 Engram)* or **`~245 GB`** *(LM4 Engram)* | `--pp auto --devices 0,1 --moe-host-gb 48 --moe-direct-io --dspark 5 --max-seq 32768` | **Measured live (`T=1.0, P=0.95`):** `96.0` (cold `4K`) → **`252.0` (`8K`) → `263.7` (`16K`) → `271.0 tok/s` (`32K`)** prefill; `8.05–10.88 tok/s` decode; **`15.6–15.7 tok/s`** sustained 6K+ codegen; warm `256`-tok TTFT **`3.95 s`**. |
+| **2× Arc Pro B70 (`64 GB` VRAM) + `128 GB` RAM** | **`EXL3 2.25bpw`** (max speed) or **`1214 EXL3 3.0bpw`** (`~223 GB`) | **`~350 GB`** (`2.25bpw`) / **`~426 GB`** (`3.0bpw`) | `--pp auto --devices 0,1 --moe-host-gb 96 --moe-direct-io --dspark 5 --max-seq 32768` | Fits nearly the entire active routed expert working set in `VRAM + L2 RAM`, eliminating most NVMe expert misses. |
+| **2×–4× Arc Pro B70 + `256–512 GB` RAM** | **`1214 EXL3 3.0bpw`** or **Native `1214` FP8 + MXFP4** | **`~426 GB`** (`3.0bpw`) / **`~520 GB`** (`FP8/MXFP4`) | `--pp auto --devices 0,1 --moe-host-gb 350 --dspark 5 --max-seq 65536` *(adjust `--moe-host-gb` to `RAM - 48 GiB`)* | **100% resident in `VRAM + RAM` with zero NVMe expert misses** (`--moe-direct-io` optional once all experts fit in L1+L2). |
+| **1× Arc Pro B70 / 2× Pro B60 + `64–128 GB` RAM** | **`EXL3 2.25bpw`** (`mul1`) | **`~245–350 GB`** | `--pp auto --moe-host-gb 48 --moe-direct-io --dspark 5 --max-seq 16384` | Lower L1 VRAM cache share → heavier L2 RAM / L3 NVMe reliance; use fastest Gen4/Gen5 NVMe available. |
+
+### Where to Put Engram / PLE Tables & Practical Rules Observed
+1. **Put DeepSeek Engram (`~203 GB` FP8 or `~100 GB` LM4) on fast NVMe — NOT in Host RAM on `64–128 GB` boxes:**
+   - DeepSeek-V4.1-Flash stores massive Engram embedding tables on **layer 1 and layer 14** (`~203 GB` in native FP8, or `~100 GB` if compressed to `engram_layer_<L>_lm4.bin`).
+   - Always keep your host RAM budget dedicated to **`--moe-host-gb`** (hot routed experts), and leave Engram on NVMe via `mmap`/`pread`.
+   - **Multi-NVMe split supported:** Pass **`--engram-dir /nvme1/engram --engram-dir /nvme2/engram`** (repeatable) to split layer 1 and layer 14 across separate NVMe drives so Engram doesn't crowd your model shard disk!
+2. **AMD X3D / Large-L3 CPU Cache Auto-Detection:**
+   - `xe-serve` automatically reads CPU L3 cache topology from Linux `sysfs` (e.g. `96 MiB` L3 on Ryzen 5700X3D / 7800X3D / 9800X3D) and pins hot Engram lookup buckets for L3 residency (**~95.9% L3 hit rate** observed — NVMe Engram overhead drops to near zero with zero extra flags).
+3. **Always pass `--moe-direct-io` when `VRAM + RAM < model weights` (`64–128 GB` RAM):**
+   - Without `O_DIRECT`, the Linux page cache double-buffers streamed cold experts and evicts/starves `--moe-host-gb`. With `--moe-direct-io`, `xe-serve` streams cold experts straight into zero-bounce pinned host buffers (`alloc_imported_host`) while keeping L2 RAM strictly bounded.
+4. **Expect a 1-prompt cold warmup (normal & by design):**
+   - The first cold `4K` prompt populates the L1 VRAM + L2 RAM expert caches (`~42 s` / `96 tok/s` on `2× B70 + 64 GB RAM`). Once warm, anti-thrash L2 admission holds a **`93.4%` L1+L2 hit rate** across `8K → 16K → 32K`, jumping prefill to **`252–271 tok/s`** and dropping warm TTFT to **`3.95 s`**.
+5. **Qwen4 PLE table placement reminder (`0` extra VRAM):**
+   - `16–32 GB` RAM: `ngram_lm4_row128.bin` (`9.54 GiB`, `mmap-fast` on NVMe/RAM).
+   - `32–48 GB` RAM: `ngram_int8_row128.bin` (`19.37 GiB`).
+   - `64+ GB` RAM (or fast NVMe): lossless `ngram_bf16.bin` (`38.15 GiB`, `--ngram-residency ram|nvme`).
+
+---
+
+## 5. Key New Flags & Agent Checklist
 
 | Flag / Env | Plain-English Meaning |
 |---|---|
+| `--pp auto` · `--devices 0,1,...` | Automatic multi-GPU pipeline split across Arc cards (DeepSeek-V4.1-Flash & supported multi-GPU models), sizing each GPU's VRAM expert cache automatically. |
+| `--dspark <N>` | Enable native DeepSeek-V4.1-Flash DSpark speculative drafting (recommended `--dspark 5`; `ndiff = 0` greedy parity verified). |
+| `--moe-direct-io` | Zero-bounce `O_DIRECT` NVMe expert streaming — **mandatory** on `64–128 GB` RAM hosts running `748B/763B` DeepSeek so Linux page cache does not starve `--moe-host-gb`. |
+| `--engram-dir <DIR>` · `--engram-format auto\|fp8\|lm4` | Repeatable directory search paths for DeepSeek Engram tables (lets you split L1 & L14 across two NVMe drives). |
 | `--exl3-prefill-dtype auto\|fp16\|int8` (`XE_EXL3_PREFILL_DTYPE`) | Prefill compute mode. `auto` (default) uses fast INT8 on Qwen4 routed experts (`<= 5 bpw`) and Qwen3.8/Llama L2-Strip (`2.0×`/`1.43×`), exact FP16 on Gemma-4 and `>= 6 bpw`. |
-| `--moe-host-gb <GiB\|auto>` | Host RAM expert mirror. **Agents: always use `16` (not `14`) for Qwen4 EXL3 4.17 on 16 GB cards with 32 GB+ RAM.** |
-| `--ngram-residency auto\|ram\|nvme\|mmap` | Where the host PLE table lives (`LM4` `9.54 GiB` / `INT8` `19.37 GiB` / lossless `BF16` `38.15 GiB`). |
+| `--moe-host-gb <GiB\|auto>` | Host RAM expert mirror. **Agents: use `16` (not `14`) for Qwen4 EXL3 4.17 on 16 GB cards (`32 GB+` RAM); use `48` on `64 GB` RAM / `96` on `128 GB` RAM for DeepSeek.** |
+| `--ngram-residency auto\|ram\|nvme\|mmap` | Where the Qwen4 host PLE table lives (`LM4` `9.54 GiB` / `INT8` `19.37 GiB` / lossless `BF16` `38.15 GiB`). |
 | `XE_EXL3_DENSE_I8=0\|1` | Unpack `>= 6 bpw` spine to INT8 at load (default `1`). Set `0` if you need bit-identical `--tp 2` vs `1× GPU`. |
 | `XE_EXL3_DENSE_STRIP=0\|1`, `XE_EXL3_MOE_PRE_TILE=auto\|32\|128` | Toggle L2-Strip dense prefill (default `1`) or Qwen4 MoE prefill tile. |
 | `XE_TP_NO_P2P=1`, `XE_NO_TP_RS_FUSE=1`, `XE_GDN_SSTATE=bf16` | Force host-memory TP (no P2P), disable fused INT8 reduce-scatter, or halve Qwen4 recurrent state (`60 → 30 MiB/slot`) for `C=16..32`. |
 
-**Fail-closed rules (never guess a format):** Rejects non-`mul1` codebooks (including turboderp's legacy `Llama-3.1-8B-Instruct-exl3` `4.0bpw`), expert bitrates outside `2.0/2.5/3.0/3.5/4.0/5.0/6.0`, mixed `q/k/v` storage, `--tp 2` with `--moe-cache-slots`, `--tp 2` on the 5 non-Qwen4 EXL3 engines, and any kernel with `spillMemSize != 0`.
+**Fail-closed rules (never guess a format):** Rejects non-`mul1` codebooks (including `mcg` DeepSeek EXL3 uploads and turboderp's legacy `Llama-3.1-8B-Instruct-exl3` `4.0bpw`), unsupported expert bitrates, mixed `q/k/v` storage, `--tp 2` with `--moe-cache-slots`, `--tp 2` on non-Qwen4 EXL3 engines, and any kernel with `spillMemSize != 0`.
 
-**Known limits:** NemotronH EXL3 was verified via CLI; Inkling-2 EXL3 on a synthetic checkpoint; native B570/B580/Pro B50/Pro B60 EXL3 runs await community reports; a `2×` prompt of exactly `8,191` tokens had `1/32` token drift vs single-chunk.
+**Known limits:** No public calibrated `1214` `EXL3 2.25bpw` (`mul1`) checkpoint exists on HF yet (`PixelML` `3.0bpw` works today; `1017` `2.25bpw` works today); NemotronH EXL3 was verified via CLI; Inkling-2 EXL3 on a synthetic checkpoint; native B570/Pro B50/Pro B60 EXL3 runs await community reports (`#151` verified native B580 EXL3 `3.65`, `#155` verified `2× B70` EXL3 `5.13`); a `2×` prompt of exactly `8,191` tokens had `1/32` token drift vs single-chunk.
 
 ---
 
-## 5. 14 Community Fixes Shipped in `v0.15.0`
+## 6. Community PRs & Fixes Shipped in `v0.15.0`
 
 Thank you to everyone who shipped PRs, bug reports, and native Intel Arc receipts:
+- **`@sneakyjoe-agent`** — opt-in compact `65,536`-token EXL3 MTP draft vocab & batch depth limits (`#154`), Qwen4 MTP/Glimpse QSA transition boundary fix (`#152`), and native `2× Pro B70` EXL3 `5.13` receipt (`#155`).
+- **`@popisec22`** — `xe_release_bench.py --tp`, Qwen3 MTP & context-depth sweep (`#149`), opt-in penalty history window (`#150`), scheduler queue metrics & `--log-requests` (`#142`).
 - **`@Danmoreng`** — MTP lookahead check across Tier-1/2/3 prefix cache (`#120`), bounded CPU MTP sampling (`#129`), HTTP `top_p=0` (`#116`), GCC 12 / `CXX` CPU tests (`#118`), DFlash block-16 chaining (`#123`), `xe_release_bench.py` hardening (`#122`).
 - **`@popisec`** — Tier-1 live-slot reuse above `C > 8` (`#113`, `0% → 89–100%`) and preserved tool-call argument key order across OpenAI/Anthropic/Responses (`#141`).
 - **`@RileyCurrin`** — batched DFlash stop-token commit fix (`#114`). **`@OMSKremer`** — Qwen3 hybrid TP MTP top-k & `inspect` KV sizing (`#112`).
-- **Issues & native receipts:** batched multi-slot speculation (`#111`), Unicode number tokenization (`#130`, `@florianhoffmann305`, `@vogeligor-oss`), packed MTP census (`#131`, `@maxious`), clearer Level-Zero virtual-memory refusal errors (`#139`, `@thebaronofsd`, `@vogeligor-oss`), ZFS `recordsize=4K` PLE note & native B70 receipt (`#138`, `#93`, `#143`, `@dtarkent2-sys`).
+- **Issues & native receipts:** native Arc B580 EXL3 `3.65` (`#151`, `@Pipshag`), batched multi-slot speculation (`#111`), Unicode number tokenization (`#130`, `@florianhoffmann305`, `@vogeligor-oss`), packed MTP census (`#131`, `@maxious`), clearer Level-Zero virtual-memory refusal errors (`#139`, `@thebaronofsd`, `@vogeligor-oss`), ZFS `recordsize=4K` PLE note & native B70 receipt (`#138`, `#93`, `#143`, `@dtarkent2-sys`).
 
 ---
 
-## 6. Optional: Share a Sanitized Hardware Report (~3 min)
+## 7. Optional: Share a Sanitized Hardware Report (~3 min)
 
 On a **B570, B580, Pro B50, Pro B60, Pro B65, multi-GPU rig, or 16 GB RAM PC**, generate a privacy-sanitized report (no hostnames, IPs, or paths; never auto-uploads):
 
