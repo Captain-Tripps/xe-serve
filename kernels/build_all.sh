@@ -27,17 +27,20 @@ TARGETS = [
     # attn_prefill_gqa_xmx_d128.
     # 64 = 59 (v0.13.1 NemotronH + logit_mass + attn_prefill_gqa_xmx_d128) + 5 (v0.14.0 attn_gqa_xmx_d256,
     # qwen4_ms_attn_gqa_xmx_d256_s1, and 3 Llama INT8 KV kernels).
+    # 67 = 64 + 3 (Gemma-4 shared-U D512 BF16/INT8 XMX prefill + Llama D256 XMX prefill).
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     64, True, None),
+     67, True, None),
+    # 46 = 43 + 3 (ink2_moe_build_tiles32, ink2_gather_f16_rows, ink2_rel_attn_prefill_xmx).
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     43, True, None),
+     46, True, None),
     ("inkling2_ops_decode128", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     43, False, (
+     46, False, (
          "ink2_embed_norm", "ink2_rms_norm", "ink2_pair_rms_norm", "ink2_blend_rms_norm", "ink2_msg_pair_rms",
-         "ink2_attn_res", "ink2_attn_prologue_all", "ink2_rel_attn_", "ink2_sconv_", "ink2_moe_reduce_sconv",
+         "ink2_attn_res", "ink2_attn_prologue_all", "ink2_rel_attn_s", "ink2_rel_attn_decode", "ink2_rel_attn_prefill_s",
+         "ink2_rel_attn_local_1pass", "ink2_rel_attn_combine_gate_sink", "ink2_sconv_", "ink2_moe_reduce_sconv",
          "ink2_bf16_gemv_f32", "ink2_ctrl_down_bf16", "ink2_ctrl_up_f32", "ink2_router_topk",
          "ink2_nvfp4_moe_w13_swiglu", "ink2_nvfp4_moe_w2_expert",
          "ink2_mxfp8_moe_w13_swiglu", "ink2_mxfp8_moe_w2_combine", "ink2_argmax",
@@ -53,9 +56,10 @@ TARGETS = [
     ("qwen3_verify_shared_kv", "qwen3_verify_shared_kv.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      1, True, None),
+    # 8 = 6 + qwen4_loop_lr_down_xmx, qwen4_loop_lr_up_xmx (XMX tiled prefill).
     ("qwen4_loop", "qwen4_loop.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     6, True, None),
+     8, True, None),
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      11, True, None),
@@ -107,12 +111,13 @@ TARGETS = [
          "hf_tq_decode", "hf_tq_dequant", "hf_tq_row_softmax", "hf_tq_lse_merge",
          "mlx_decode",
      )),
+    # 150 = 148 + q4_lora_a_proj_m8_bf16_f32, q4_lora_b_add_bt_m8_f32_bf16.
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     148, True, None),
+     150, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     148, False, (
+     150, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",

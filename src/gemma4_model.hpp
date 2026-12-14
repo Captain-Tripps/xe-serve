@@ -150,6 +150,8 @@ public:
     ze_kernel_handle_t k_attn_su_int8_ = nullptr;
     ze_kernel_handle_t k_attn_pre_su_bf16_ = nullptr;
     ze_kernel_handle_t k_attn_pre_su_int8_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_xmx_su_bf16_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_xmx_su_int8_ = nullptr;
     ze_kernel_handle_t k_gelu_mul_ = nullptr;
     ze_kernel_handle_t k_pre_ffn_triple_ = nullptr;
     ze_kernel_handle_t k_router_gemv_ = nullptr;

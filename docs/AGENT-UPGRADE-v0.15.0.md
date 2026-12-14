@@ -2,7 +2,7 @@
 
 Plain-English upgrade guide for humans and coding agents.
 
-> **New kernel pack required:** `87` files (`29` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`; `0 B` spill on `bmg_g21` & `bmg_g31`), SHA-256 `e347b8c8707b4efaa73be653a6dd531d8e0ed264ab0204b5d873cf04894add14`. A `v0.14.x` (or `v0.15.0-rc.1`/`rc.2`) pack fails closed cleanly.
+> **New kernel pack required:** `87` files (`29` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`; `0 B` spill on `bmg_g21` & `bmg_g31`), SHA-256 `376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797`. A `v0.14.x` (or `v0.15.0-rc.1`/`rc.2`) pack fails closed cleanly.
 
 ## 1. How to Upgrade (Native or Docker)
 

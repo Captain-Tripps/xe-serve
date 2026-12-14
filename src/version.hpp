@@ -10,7 +10,7 @@
 // install.sh (tests/audit_static.py enforces it). The binary does not verify the pack at runtime;
 // these values describe the compatible pack, not the files on disk.
 #define XE_SERVE_KERNEL_PACK_VERSION "v0.15.0-rc.3"
-#define XE_SERVE_KERNEL_PACK_SHA256 "e347b8c8707b4efaa73be653a6dd531d8e0ed264ab0204b5d873cf04894add14"
+#define XE_SERVE_KERNEL_PACK_SHA256 "376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797"
 #define XE_SERVE_KERNEL_PACK_SCHEMA 1
 
 // Frozen HTTP API major version and the feature bits --version reports. Removing or renaming an

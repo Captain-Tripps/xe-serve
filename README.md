@@ -14,7 +14,13 @@
 
 <p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
 
-**`xe-serve`** is a standalone C++20 LLM inference engine built directly on Intel **Level-Zero** with prebuilt 0-spill **Xe2** kernels for **discrete Intel Arc Battlemage GPUs (`B570`, `B580`, `Pro B50`, `Pro B60`, `Pro B65`, `Pro B65 Super`, `Pro B70`) on Linux**. No Intel oneAPI, no SYCL compiler, no Python, and no PyTorch required.
+**`xe-serve`** is a standalone C++20 LLM inference engine built directly on Intel **Level-Zero** with prebuilt, hard-gated **0-spill Xe2** kernels for **discrete Intel Arc Battlemage GPUs (`B570`, `B580`, `Pro B50`, `Pro B60`, `Pro B65`, `Pro B65 Super`, `Pro B70`) on Linux**.
+
+- **Standard Hugging Face weights — zero proprietary baking:** Run public **EXL3 (`mul1`)** checkpoints straight off Hugging Face across **all 6 model families** with zero offline conversion or 100+ GB prep step (every XeBit tier also stays supported).
+- **Zero Intel oneAPI, SYCL, Python, or PyTorch:** Ships as a small C++20 binary (`g++` + `libze1`) + SHA-256-verified 87-file AOT kernel pack (`bmg_g21` + `bmg_g31` + SPIR-V). Installs in seconds with no multi-GB compiler SDK.
+- **Built for every Battlemage card & `16 GB` RAM PCs — not only 32 GB workstation rigs:** Dynamic 3-tier `VRAM -> RAM -> O_DIRECT NVMe` MoE streaming, `9.54 GiB` `LM4` PLE tables, and NVMe prefix-cache spillover bring `Qwen4-35B-A3B` to `10–16 GB` Arc cards and modest host RAM.
+- **6 architectures + multimodal + agentic APIs:** Qwen4 (text + native vision + `--loop` + `--lora` + **Glimpse v1** / DFlash-2 / `1207` MTP), Qwen3.8/3.5 (dense, hybrid & `180B`), Gemma-4 (`E4B`/`12B`/`26B`/`31B`), NemotronH `30B-A3B`, Llama-3.1/3.3, and Inkling-2 — serving **OpenAI Chat**, **Anthropic Messages (`/v1/messages`)**, and **OpenAI Responses (`/v1/responses`)** with fast constrained JSON/tool output and `ndiff = 0` speculative parity.
+- **Verified honesty:** Every headline speed uses **real model-card sampling** across full `4K -> 256K+` context curves (never greedy `temp=0` cherry-picks), backed by a hard 0-spill compiler gate on both `bmg_g21` & `bmg_g31`, 15 static ABI/DMA gates, and 130+ CI suites.
 
 > **Not on Linux with a discrete Intel Arc Battlemage GPU?**
 > - **Distributed multi-PC LAN clusters, Windows, or Intel AI PCs (Panther Lake / Lunar Lake / Arrow Lake iGPU & NPU):** use **[Cascadia](https://github.com/labscommunity/cascadia)** (Apache-2.0) or **[Cascadia Enterprise](https://cascadia.to)** — the go-to runtime for distributed Intel fleets (measured up to **`310.1 tok/s`** aggregate across 2× 64 GB Panther Lake AI PCs on `Qwen4-35B-A3B` preview). See **[`docs/CASCADIA.md`](docs/CASCADIA.md)**.
@@ -98,10 +104,11 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 
 | What Matters on an Intel Arc PC | How `xe-serve` Handles It |
 |---|---|
-| **Zero oneAPI / SYCL friction** | Prebuilt 87-file 0-spill Xe2 Level-Zero kernel pack + small C++20 binary (`./install.sh --install-bin` or Docker). No Python, no PyTorch, no oneAPI SDK. |
-| **Works on `10–16 GB` GPUs & `16 GB` RAM PCs** | Streams cold MoE experts (`VRAM -> RAM -> O_DIRECT NVMe`), uses `9.54 GiB` `LM4` PLE tables, and spills cold prefix cache to NVMe (`--prefix-cache-nvme-dir`) — no 45–64 GB RAM wall. |
-| **True `1M` single-card context & smooth concurrency** | Fits `1,048,576` tokens on one 32 GB GPU (`--kv-quant k8v4`), cuts concurrent prefill decode stutter `p99 TBT` by **`9.5×`** (`--prefill-layer-slice 2`), and scales up to `C=32` slots (`604.3 tok/s` sampled, XeBit4.9, `v0.15.0`). |
-| **6 model families, native EXL3, 3 APIs & strict honesty** | Qwen4, Gemma-4, Qwen3.8, NemotronH, Llama-3.1 and Inkling-2 run straight from open EXL3 (`mul1`) checkpoints, no conversion (plus XeBit and the `180B` Flash-Next); OpenAI + Anthropic + Responses APIs; headline speeds use real model-card sampling (`--greedy` is used strictly for `ndiff = 0` parity). |
+| **Standard HF weights, zero lock-in** | Runs standard public **EXL3 (`mul1`)** checkpoints directly across all 6 model families with zero offline weight-baking or huge prep disk overhead (plus full XeBit compatibility). |
+| **Zero oneAPI / SYCL / Python bloat** | Pure C++20 (`g++` + `libze1`) + prebuilt SHA-256-verified 87-file **0-spill** Xe2 kernel pack (`./install.sh --install-bin` or Docker). No multi-GB compiler SDK or fragile runtime pinning. |
+| **Every Arc card (`10–32 GB`) & `16 GB` RAM PCs** | Streams cold MoE experts (`VRAM -> RAM -> O_DIRECT NVMe`), uses `9.54 GiB` `LM4` PLE tables, and spills cold prefix cache to NVMe (`--prefix-cache-nvme-dir`) — no 45–64 GB RAM wall or workstation-only lock-in. |
+| **True `1M` single-card context & smooth concurrency** | Fits `1,048,576` tokens on one 32 GB GPU (`--kv-quant k8v4`), cuts concurrent prefill decode stutter `p99 TBT` by **`9.5×`** (`--prefill-layer-slice 2`), and scales to `C=32` (`604.3 tok/s` sampled, XeBit4.9). |
+| **6 model families, 3 agent APIs & strict honesty** | Qwen4 (text + vision + `--loop` + `--lora` + **Glimpse v1**), Gemma-4, Qwen3.8 (`27B`/`180B`), NemotronH, Llama-3.1 and Inkling-2; OpenAI + Anthropic + Responses APIs; fast constrained JSON/tools; bit-exact speculative parity (`ndiff = 0`); real model-card sampling across full context curves. |
 
 ---
 

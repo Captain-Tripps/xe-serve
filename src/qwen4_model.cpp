@@ -2402,9 +2402,11 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_bf16_to_f32_  = l0_.get_kernel(mod_q4_, "qwen4_bf16_to_f32");
     // try_get_kernel: a stale prebuilt kernel pack without the LoRA kernels must keep serving non-LoRA
     // models unchanged; --lora itself fails closed in load_config_and_weights when either is missing.
-    k_lora_a_proj_  = l0_.try_get_kernel(mod_q4_, "q4_lora_a_proj_bf16_f32");
-    k_lora_b_add_   = l0_.try_get_kernel(mod_q4_, "q4_lora_b_add_f32_bf16");
-    k_lora_lmh_add_ = l0_.try_get_kernel(mod_q4_, "q4_lora_lmhead_add_f32");
+    k_lora_a_proj_      = l0_.try_get_kernel(mod_q4_, "q4_lora_a_proj_bf16_f32");
+    k_lora_a_proj_m8_   = l0_.try_get_kernel(mod_q4_, "q4_lora_a_proj_m8_bf16_f32");
+    k_lora_b_add_       = l0_.try_get_kernel(mod_q4_, "q4_lora_b_add_f32_bf16");
+    k_lora_b_add_bt_m8_ = l0_.try_get_kernel(mod_q4_, "q4_lora_b_add_bt_m8_f32_bf16");
+    k_lora_lmh_add_     = l0_.try_get_kernel(mod_q4_, "q4_lora_lmhead_add_f32");
 
     // Reused GDN & Attention & LM head kernels
     k_gdn_conv_     = l0_.get_kernel(mod_gdn_, "qwen3_gdn_conv_silu_bf16");
@@ -3447,7 +3449,9 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                 return dev;
             };
             void* dev_a = upload_f32(proj.a);
-            void* dev_b = upload_f32(proj.b);
+            void* dev_b = (k_lora_b_add_bt_m8_ != nullptr)
+                ? upload_f32(qwen4_lora_transpose_b(proj.b, proj.out_dim, proj.rank))
+                : upload_f32(proj.b);
             Q4LoraDevProj& slot = lw.lora[(size_t)qwen4_lora_module_index(proj.module)];
             if (slot.rank != 0) {
                 throw std::runtime_error("Fail-closed: duplicate LoRA " + std::string(qwen4_lora_module_name(proj.module)) +
@@ -4182,6 +4186,17 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
     const size_t blk_mtp_v   = (size_t)Q4CowBuf::kBlockTokens * cfg_.num_kv_heads * v_row().data;
     const size_t blk_mtp_sc  = (size_t)Q4CowBuf::kBlockTokens * cfg_.num_kv_heads * kv_scale_row();
 
+    constexpr size_t kMinSnapStageBytes = 32ULL << 20; // 32 MiB pinned bulk staging buffer
+    if (h_snap_pinned_cap_ < kMinSnapStageBytes) {
+        if (h_snap_pinned_) {
+            l0_.free_host(h_snap_pinned_);
+            h_snap_pinned_ = nullptr;
+            h_snap_pinned_cap_ = 0;
+        }
+        h_snap_pinned_ = static_cast<uint8_t*>(l0_.alloc_host_cached(kMinSnapStageBytes, 64));
+        h_snap_pinned_cap_ = kMinSnapStageBytes;
+    }
+
     auto d2h_cow = [&](Q4CowBuf& dst, const void* src_dev, size_t nbytes, size_t blk_bytes) {
         dst.blocks.clear();
         dst.total_bytes = nbytes;
@@ -4190,6 +4205,24 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
         const size_t step = (blk_bytes > 0) ? blk_bytes : nbytes;
         dst.blocks.reserve((nbytes + step - 1) / step);
         const uint8_t* src_u8 = static_cast<const uint8_t*>(src_dev);
+        // Stage in bulk pinned chunks instead of issuing thousands of unpinned per-block d2h() calls.
+        const size_t max_chunk = (h_snap_pinned_ && h_snap_pinned_cap_ >= step)
+                                     ? (h_snap_pinned_cap_ / step) * step
+                                     : 0;
+        if (max_chunk > 0) {
+            for (size_t chunk_off = 0; chunk_off < nbytes; chunk_off += max_chunk) {
+                const size_t chunk_len = std::min(max_chunk, nbytes - chunk_off);
+                l0_.d2h(h_snap_pinned_, src_u8 + chunk_off, chunk_len);
+                l0_.sync();
+                for (size_t local = 0; local < chunk_len; local += step) {
+                    const size_t bl = std::min(step, chunk_len - local);
+                    auto blk = std::make_shared<Q4PageBytes>(bl);
+                    std::memcpy(blk->data(), h_snap_pinned_ + local, bl);
+                    dst.blocks.push_back(std::move(blk));
+                }
+            }
+            return;
+        }
         for (size_t off = 0; off < nbytes; off += step) {
             const size_t bl = std::min(step, nbytes - off);
             auto blk = std::make_shared<Q4PageBytes>(bl);
@@ -4268,21 +4301,86 @@ void Qwen4Engine::restore_rank_snapshot(const Q4RankSnapshot& snap, const std::v
     // All source buffers belong to caller-owned `snap` and are synchronized by l0_.sync() below. The caller
     // may free `snap` once this throws, so an exception drains the copies first.
     const L0Runtime::DmaUnwindGuard dma_guard(l0_);
-    auto upload_vec = [&](void* dst, const std::vector<uint8_t>& src) {
-        if (!src.empty()) {
-            const void* ptr = src.data();
-            l0_.h2d(dst, ptr, src.size());
+    constexpr size_t kMinRestoreStageBytes = 32ULL << 20; // 32 MiB pinned bulk staging buffer
+    if (h_snap_pinned_cap_ < kMinRestoreStageBytes) {
+        if (h_snap_pinned_) {
+            l0_.free_host(h_snap_pinned_);
+            h_snap_pinned_ = nullptr;
+            h_snap_pinned_cap_ = 0;
         }
+        h_snap_pinned_ = static_cast<uint8_t*>(l0_.alloc_host_cached(kMinRestoreStageBytes, 64));
+        h_snap_pinned_cap_ = kMinRestoreStageBytes;
+    }
+    size_t stage_used = 0;
+    auto flush_stage = [&]() {
+        if (stage_used > 0) {
+            l0_.sync();
+            stage_used = 0;
+        }
+    };
+    auto upload_vec = [&](void* dst, const std::vector<uint8_t>& src) {
+        if (src.empty()) return;
+        if (h_snap_pinned_ && src.size() <= h_snap_pinned_cap_) {
+            if (stage_used + src.size() > h_snap_pinned_cap_) flush_stage();
+            std::memcpy(h_snap_pinned_ + stage_used, src.data(), src.size());
+            l0_.h2d(dst, h_snap_pinned_ + stage_used, src.size());
+            stage_used += src.size();
+            return;
+        }
+        const void* ptr = src.data();
+        l0_.h2d(dst, ptr, src.size());
     };
     auto upload_cow = [&](void* dst, const Q4CowBuf& src) {
         if (src.empty()) return;
         uint8_t* dst_u8 = static_cast<uint8_t*>(dst);
-        size_t off = 0;
+        size_t dst_off = 0;
+        if (h_snap_pinned_ && h_snap_pinned_cap_ > 0) {
+            // Pack contiguous COW blocks into pinned host memory and emit one bulk h2d() per chunk
+            // instead of issuing thousands of unpinned per-block userptr transfers.
+            size_t run_dst_off = 0;
+            size_t run_stage_off = stage_used;
+            size_t run_bytes = 0;
+            auto emit_run = [&]() {
+                if (run_bytes > 0) {
+                    l0_.h2d(dst_u8 + run_dst_off, h_snap_pinned_ + run_stage_off, run_bytes);
+                    run_bytes = 0;
+                }
+            };
+            for (const auto& blk : src.blocks) {
+                if (!blk || blk->empty()) continue;
+                const size_t bl = blk->size();
+                if (bl > h_snap_pinned_cap_) {
+                    emit_run();
+                    const void* ptr = blk->data();
+                    l0_.h2d(dst_u8 + dst_off, ptr, bl);
+                    dst_off += bl;
+                    run_dst_off = dst_off;
+                    run_stage_off = stage_used;
+                    continue;
+                }
+                if (stage_used + bl > h_snap_pinned_cap_) {
+                    emit_run();
+                    flush_stage();
+                    run_dst_off = dst_off;
+                    run_stage_off = 0;
+                }
+                if (run_bytes == 0) {
+                    run_dst_off = dst_off;
+                    run_stage_off = stage_used;
+                }
+                std::memcpy(h_snap_pinned_ + stage_used, blk->data(), bl);
+                stage_used += bl;
+                run_bytes += bl;
+                dst_off += bl;
+            }
+            emit_run();
+            return;
+        }
         for (const auto& blk : src.blocks) {
             if (blk && !blk->empty()) {
                 const void* ptr = blk->data();
-                l0_.h2d(dst_u8 + off, ptr, blk->size());
-                off += blk->size();
+                l0_.h2d(dst_u8 + dst_off, ptr, blk->size());
+                dst_off += blk->size();
             }
         }
     };
@@ -6254,10 +6352,20 @@ void Qwen4Engine::launch_lora_apply(const Q4LoraDevProj& proj, const void* x, vo
     if (d_lora_h_ == nullptr) {
         throw std::runtime_error("Fail-closed: LoRA hidden scratch is not allocated but a layer carries LoRA weights");
     }
-    l0_.launch(k_lora_a_proj_, (uint32_t)proj.rank, (uint32_t)M, 1, 16, 1, 1,
-               x, proj.a, d_lora_h_, M, proj.in_dim, proj.rank);
-    l0_.launch(k_lora_b_add_, (uint32_t)((proj.out_dim + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
-               dst, proj.b, d_lora_h_, M, dst_stride, col_offset, proj.out_dim, proj.rank, scale);
+    if (k_lora_a_proj_m8_ != nullptr) {
+        l0_.launch(k_lora_a_proj_m8_, (uint32_t)proj.rank, (uint32_t)((M + 7) / 8), 1, 64, 1, 1,
+                   x, proj.a, d_lora_h_, M, proj.in_dim, proj.rank);
+    } else {
+        l0_.launch(k_lora_a_proj_, (uint32_t)proj.rank, (uint32_t)M, 1, 16, 1, 1,
+                   x, proj.a, d_lora_h_, M, proj.in_dim, proj.rank);
+    }
+    if (k_lora_b_add_bt_m8_ != nullptr) {
+        l0_.launch(k_lora_b_add_bt_m8_, (uint32_t)((proj.out_dim + 255) / 256), (uint32_t)((M + 7) / 8), 1, 256, 1, 1,
+                   dst, proj.b, d_lora_h_, M, dst_stride, col_offset, proj.out_dim, proj.rank, scale);
+    } else {
+        l0_.launch(k_lora_b_add_, (uint32_t)((proj.out_dim + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
+                   dst, proj.b, d_lora_h_, M, dst_stride, col_offset, proj.out_dim, proj.rank, scale);
+    }
 }
 
 void Qwen4Engine::launch_lora_qkv(const Q4LayerWeights& lw, const void* x, int M) {
@@ -10439,8 +10547,13 @@ void Qwen4Engine::launch_lora_lm_head_delta(const void* h_final, int M, int eff_
         d_lora_h_ == nullptr || eff_V != vocab_local_) {
         throw std::runtime_error("Fail-closed: corrupt runtime lm_head LoRA state");
     }
-    l0_.launch(k_lora_a_proj_, (uint32_t)lm_lora_rank_, (uint32_t)M, 1, 16, 1, 1,
-               h_final, lm_lora_a_, d_lora_h_, M, cfg_.hidden_size, lm_lora_rank_);
+    if (k_lora_a_proj_m8_ != nullptr) {
+        l0_.launch(k_lora_a_proj_m8_, (uint32_t)lm_lora_rank_, (uint32_t)((M + 7) / 8), 1, 64, 1, 1,
+                   h_final, lm_lora_a_, d_lora_h_, M, cfg_.hidden_size, lm_lora_rank_);
+    } else {
+        l0_.launch(k_lora_a_proj_, (uint32_t)lm_lora_rank_, (uint32_t)M, 1, 16, 1, 1,
+                   h_final, lm_lora_a_, d_lora_h_, M, cfg_.hidden_size, lm_lora_rank_);
+    }
     l0_.launch(k_lora_lmh_add_, (uint32_t)((eff_V + 255) / 256), (uint32_t)((M + 7) / 8), 1, 256, 1, 1,
                d_logits_, lm_lora_bt_, d_lora_h_, M, eff_V, lm_lora_rank_, lm_lora_scale_);
     // argmax_f32_stage1 scans 1024 logits per workgroup, so the grid must cover the whole vocabulary.
@@ -10508,8 +10621,10 @@ void Qwen4Engine::attach_loop_adapter(const std::string& kernel_dir, const std::
     mod_loop_ = l0_.load_module(kernel_dir, "qwen4_loop", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     k_loop_entry_prep_ = l0_.get_kernel(mod_loop_, "qwen4_loop_entry_prep");
     k_loop_mixer_prep_ = l0_.get_kernel(mod_loop_, "qwen4_loop_mixer_prep");
-    k_loop_lr_down_    = l0_.get_kernel(mod_loop_, "qwen4_loop_lr_down");
-    k_loop_lr_up_      = l0_.get_kernel(mod_loop_, "qwen4_loop_lr_up");
+    k_loop_lr_down_     = l0_.get_kernel(mod_loop_, "qwen4_loop_lr_down");
+    k_loop_lr_up_       = l0_.get_kernel(mod_loop_, "qwen4_loop_lr_up");
+    k_loop_lr_down_xmx_ = l0_.try_get_kernel(mod_loop_, "qwen4_loop_lr_down_xmx");
+    k_loop_lr_up_xmx_   = l0_.try_get_kernel(mod_loop_, "qwen4_loop_lr_up_xmx");
     k_loop_entry_fin_  = l0_.get_kernel(mod_loop_, "qwen4_loop_entry_finalize");
     k_loop_mixer_fin_  = l0_.get_kernel(mod_loop_, "qwen4_loop_mixer_finalize");
 
@@ -10597,13 +10712,23 @@ void Qwen4Engine::attach_loop_adapter(const std::string& kernel_dir, const std::
 void Qwen4Engine::launch_loop_entry(int pass_idx, void* A, void* S_prev, void* out_bf16, int rows) {
     const auto& pg = loop_.extra_passes[(size_t)pass_idx];
     const int K_entry = 16384;
+    static const bool scalar_prefill = env_flag_on("XE_LOOP_SCALAR_PREFILL");
+    const bool use_xmx = !scalar_prefill && rows >= 16 && k_loop_lr_down_xmx_ != nullptr && k_loop_lr_up_xmx_ != nullptr;
     l0_.launch(k_loop_entry_prep_, 4u, (uint32_t)rows, 1, 256, 1, 1,
                A, S_prev, loop_.norm_a, loop_.norm_s,
                d_loop_cat_, d_loop_rms_a_, d_loop_rms_ns_, rows, cfg_.rms_norm_eps);
-    l0_.launch(k_loop_lr_down_, 8u, (uint32_t)rows, 1, 256, 1, 1,
-               d_loop_cat_, loop_.entry_a_t, d_loop_u128_, rows, K_entry);
-    l0_.launch(k_loop_lr_up_, 32u, (uint32_t)rows, 1, 256, 1, 1,
-               d_loop_u128_, loop_.entry_b_t, d_loop_delta_, rows);
+    if (use_xmx) {
+        const uint32_t m_tiles = (uint32_t)((rows + 31) / 32);
+        l0_.launch(k_loop_lr_down_xmx_, 2u, m_tiles, 1, 128, 1, 1,
+                   d_loop_cat_, loop_.entry_a_t, d_loop_u128_, rows, K_entry);
+        l0_.launch(k_loop_lr_up_xmx_, 128u, m_tiles, 1, 128, 1, 1,
+                   d_loop_u128_, loop_.entry_b_t, d_loop_delta_, rows);
+    } else {
+        l0_.launch(k_loop_lr_down_, 8u, (uint32_t)rows, 1, 256, 1, 1,
+                   d_loop_cat_, loop_.entry_a_t, d_loop_u128_, rows, K_entry);
+        l0_.launch(k_loop_lr_up_, 32u, (uint32_t)rows, 1, 256, 1, 1,
+                   d_loop_u128_, loop_.entry_b_t, d_loop_delta_, rows);
+    }
     l0_.launch(k_loop_entry_fin_, 4u, (uint32_t)rows, 1, 256, 1, 1,
                A, d_loop_cat_, d_loop_delta_, d_loop_rms_a_, d_loop_rms_ns_,
                pg.gs_tanh, pg.gm_tanh, out_bf16, rows, cfg_.rms_norm_eps);
@@ -10613,12 +10738,23 @@ void Qwen4Engine::launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, 
     const auto& mx = loop_.mixers[(size_t)mixer_idx];
     const auto& pg = loop_.extra_passes[(size_t)pass_idx];
     const int K_mix = cfg_.hc_dim();
+    static const bool scalar_prefill = env_flag_on("XE_LOOP_SCALAR_PREFILL");
+    const bool use_xmx = !scalar_prefill && rows >= 16 && (K_mix % 32) == 0 &&
+                         k_loop_lr_down_xmx_ != nullptr && k_loop_lr_up_xmx_ != nullptr;
     l0_.launch(k_loop_mixer_prep_, 4u, (uint32_t)rows, 1, 256, 1, 1,
                S_prev, mx.norm, d_loop_cat_, rows, cfg_.rms_norm_eps);
-    l0_.launch(k_loop_lr_down_, 8u, (uint32_t)rows, 1, 256, 1, 1,
-               d_loop_cat_, mx.mix_a_t, d_loop_u128_, rows, K_mix);
-    l0_.launch(k_loop_lr_up_, 32u, (uint32_t)rows, 1, 256, 1, 1,
-               d_loop_u128_, mx.mix_b_t, d_loop_delta_, rows);
+    if (use_xmx) {
+        const uint32_t m_tiles = (uint32_t)((rows + 31) / 32);
+        l0_.launch(k_loop_lr_down_xmx_, 2u, m_tiles, 1, 128, 1, 1,
+                   d_loop_cat_, mx.mix_a_t, d_loop_u128_, rows, K_mix);
+        l0_.launch(k_loop_lr_up_xmx_, 128u, m_tiles, 1, 128, 1, 1,
+                   d_loop_u128_, mx.mix_b_t, d_loop_delta_, rows);
+    } else {
+        l0_.launch(k_loop_lr_down_, 8u, (uint32_t)rows, 1, 256, 1, 1,
+                   d_loop_cat_, mx.mix_a_t, d_loop_u128_, rows, K_mix);
+        l0_.launch(k_loop_lr_up_, 32u, (uint32_t)rows, 1, 256, 1, 1,
+                   d_loop_u128_, mx.mix_b_t, d_loop_delta_, rows);
+    }
     l0_.launch(k_loop_mixer_fin_, 4u, (uint32_t)rows, 1, 256, 1, 1,
                X_inout, d_loop_delta_, pg.one_plus_dkappa[mixer_idx], pg.gamma_tanh[mixer_idx],
                X_inout, rows, cfg_.rms_norm_eps);

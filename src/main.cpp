@@ -4717,10 +4717,22 @@ private:
 
             next_toks.assign(M, 0);
             // The GPU top-64 is read only for rows that sample from it; greedy, logprobs, penalties and structured rows do not.
+            constexpr bool kHasGpuNucleus = requires(EngineT& e, xe2::GpuTop64Mass& g) {
+                e.read_top64_and_mass(1.0f, g);
+            };
             bool need_topk = false;
+            bool need_batched_full = false;
+            int full_rows_needed = 0;
             for (int m = 0; m < M; ++m) {
                 const auto& jm = active[dec_indices[m]];
-                need_topk |= jm->req.sampling.needs_cpu_selection() && !jm->full_vocab;
+                const bool can_think_topk = jm->req.structured && jm->req.structured->is_thinking() &&
+                                            jm->req.sampling.uses_gpu_topk();
+                const bool can_m1_nucleus = kHasGpuNucleus && (M == 1) && jm->full_vocab && !jm->req.structured &&
+                                            xe2::Sampler::nucleus_from_topk_ok(jm->req.sampling);
+                if ((jm->req.sampling.needs_cpu_selection() && !jm->full_vocab) || can_think_topk || can_m1_nucleus) {
+                    need_topk = true;
+                }
+                if (jm->full_vocab && !can_think_topk && !can_m1_nucleus) ++full_rows_needed;
             }
             if (M == 1) {
                 // Single active user fallback (serial recorded-graph M=1 step)
@@ -4731,6 +4743,12 @@ private:
                 engine_.forward_slots_batch(slot_ids.data(), tok_ids.data(), cur_positions.data(), M, next_toks.data(), need_topk);
             }
             if (need_topk) engine_.read_topk_logits(M, 64, topk_vals.data(), topk_idxs.data());
+            if (M > 1 && full_rows_needed > 1) {
+                // One bulk D2H + sync instead of M serialized per-row syncs.
+                ensure_full_rows(M);
+                engine_.read_all_logits(full_logits.data(), M);
+                need_batched_full = true;
+            }
 
             std::vector<std::pair<size_t, std::exception_ptr>> to_remove;
             for (int m = 0; m < M; ++m) {
@@ -4742,11 +4760,38 @@ private:
                     tok = j->thinking_budget.apply_step(tok);
                     if (j->req.structured) j->req.structured->accept(tok);
                 } else if (j->req.sampling.needs_cpu_selection() || j->req.structured) {
-                    if (j->full_vocab) {
-                        ensure_full_rows(1);
-                        engine_.read_logits_row(m, full_logits.data());
+                    const bool can_think_topk = j->req.structured && j->req.structured->is_thinking() &&
+                                                j->req.sampling.uses_gpu_topk();
+                    const bool can_m1_nucleus = kHasGpuNucleus && (M == 1) && j->full_vocab && !j->req.structured &&
+                                                xe2::Sampler::nucleus_from_topk_ok(j->req.sampling);
+                    if (can_think_topk &&
+                        j->req.structured->thinking_topk_unblocked(topk_vals.data() + (size_t)m * 64,
+                                                                   topk_idxs.data() + (size_t)m * 64,
+                                                                   j->req.sampling.top_k, eos_ids_)) {
+                        tok = j->sampler.sample_from_topk(topk_vals.data() + (size_t)m * 64,
+                                                          topk_idxs.data() + (size_t)m * 64, 64, j->req.sampling);
+                        if (!eos_ids_.count(tok)) j->req.structured->accept(tok);
+                    } else if (can_m1_nucleus) {
+                        if constexpr (kHasGpuNucleus) {
+                            xe2::GpuTop64Mass g;
+                            engine_.read_top64_and_mass(j->req.sampling.temperature, g);
+                            if (!j->sampler.sample_nucleus_from_topk(g, vocab_size, j->req.sampling, tok)) {
+                                ensure_full_rows(1);
+                                engine_.read_logits_row(m, full_logits.data());
+                                tok = j->sampler.sample_one(full_logits.data(), vocab_size, j->req.sampling);
+                            }
+                        }
+                    } else if (j->full_vocab) {
+                        float* row_ptr = nullptr;
+                        if (need_batched_full) {
+                            row_ptr = full_logits.data() + (size_t)m * vocab_size;
+                        } else {
+                            ensure_full_rows(1);
+                            engine_.read_logits_row(m, full_logits.data());
+                            row_ptr = full_logits.data();
+                        }
                         try {
-                            tok = xe2::sample_structured_target(j->sampler, full_logits.data(), vocab_size,
+                            tok = xe2::sample_structured_target(j->sampler, row_ptr, vocab_size,
                                                 j->req.sampling, j->req.structured.get(), eos_ids_);
                         } catch (...) {
                             to_remove.emplace_back(dec_indices[m], std::current_exception());
@@ -5317,9 +5362,10 @@ static int run_qwen4_session(EngineT& engine,
                 engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                    (int)last_accepted_toks.size(), true, nullptr, false, false);
             int next_tok = 0;
+            const bool think_topk = io.structured && io.structured->is_thinking() && sp.uses_gpu_topk();
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
-                                 (do_sample && !use_gpu_topk && !gpu_nucleus) ? logits_host.data() : nullptr,
-                                 /*is_verify=*/false, /*compute_topk=*/use_gpu_topk || gpu_nucleus);
+                                 (do_sample && !use_gpu_topk && !gpu_nucleus && !think_topk) ? logits_host.data() : nullptr,
+                                 /*is_verify=*/false, /*compute_topk=*/use_gpu_topk || gpu_nucleus || think_topk);
             if (io.thinking_budget && io.thinking_budget->must_force_close()) {
                 next_tok = io.thinking_budget->apply_step(next_tok);
                 if (io.structured) io.structured->accept(next_tok);
@@ -5328,6 +5374,15 @@ static int run_qwen4_session(EngineT& engine,
                     if (use_gpu_topk) {
                         engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                         next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                    } else if (think_topk) {
+                        engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                        if (io.structured->thinking_topk_unblocked(topk_vals.data(), topk_idxs.data(), sp.top_k, eos_ids)) {
+                            next_tok = sampler.sample_from_topk(topk_vals.data(), topk_idxs.data(), 64, sp);
+                            if (!eos_ids.count(next_tok)) io.structured->accept(next_tok);
+                        } else {
+                            engine.read_all_logits(logits_host.data(), 1);
+                            next_tok = xe2::sample_structured_target(sampler, logits_host.data(), vocab_size, sp, io.structured, eos_ids);
+                        }
                     } else if (gpu_nucleus) {
                         if constexpr (requires(xe2::GpuTop64Mass& g) { engine.read_top64_and_mass(1.0f, g); }) {
                             xe2::GpuTop64Mass g;

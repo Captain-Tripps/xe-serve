@@ -527,6 +527,7 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
     } else {
         k_attn_dec_ = l0_.get_kernel(mod_xe2_, "attn_gqa_bf16_d256");
         k_attn_pre_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_bf16_d256");
+        k_attn_pre_xmx_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_xmx_d256");
     }
 
     // Detect EXL3 (mul1) vs XeBit4 (hf_int4_g16)
@@ -1156,9 +1157,14 @@ void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_
                            d_q_, kc, vc, ks, vs, d_positions_, d_attn_out_,
                            M, Hq, Hkv, D, 0, 0, attn_scale);
             } else if (k_attn_pre_xmx_ != nullptr) {
-                l0_.launch(k_attn_pre_xmx_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
-                           d_q_, kc, vc, d_positions_, d_attn_out_,
-                           M, Hq, Hkv, attn_scale);
+                if (D == 256) {
+                    l0_.launch(k_attn_pre_xmx_, (uint32_t)((M + 15) / 16), (uint32_t)Hkv, (uint32_t)((gqa + 3) / 4),
+                               512, 1, 1, d_q_, kc, vc, d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale);
+                } else {
+                    l0_.launch(k_attn_pre_xmx_, (uint32_t)((M + 7) / 8), (uint32_t)Hkv, 1, 256, 1, 1,
+                               d_q_, kc, vc, d_positions_, d_attn_out_,
+                               M, Hq, Hkv, attn_scale);
+                }
             } else {
                 l0_.launch(k_attn_pre_, (uint32_t)((M + 7) / 8), (uint32_t)Hq, 1, 128, 1, 1,
                            d_q_, kc, vc, d_positions_, d_attn_out_,

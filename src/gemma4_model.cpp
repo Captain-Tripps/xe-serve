@@ -10,13 +10,17 @@
 #include "json_mini.hpp"
 #include "qwen4_prefix_cache.hpp" // Q4PrefixCache::select_budget_bytes: one host-RAM budget rule for both Tier-2 caches
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 
 namespace xe2 {
 
@@ -218,9 +222,11 @@ PackedMoE load_moe_experts(L0Runtime& l0, const SafetensorsStore& st, StagingBuf
     out.u_pack = l0.alloc_device(u_bytes, 64);
     out.d_row  = l0.alloc_device(d_bytes, 64);
 
-    // Stage in chunks of 16 experts to keep pinned RAM bounded (~32 MiB)
-    const int CHUNK = 16;
+    // Stage in chunks of 32 experts packed in parallel across CPU workers to hide unpack latency.
+    const int CHUNK = 32;
     stage.ensure((size_t)CHUNK * (per_e_q + per_e_u + per_e_d));
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int max_workers = std::max(1, std::min(16, hw ? (int)hw : 4));
 
     for (int e0 = 0; e0 < E; e0 += CHUNK) {
         int ec = std::min(CHUNK, E - e0);
@@ -228,13 +234,41 @@ PackedMoE load_moe_experts(L0Runtime& l0, const SafetensorsStore& st, StagingBuf
         uint8_t* su_base = sq_base + (size_t)ec * per_e_q;
         uint8_t* sd_base = su_base + (size_t)ec * per_e_u;
 
-        for (int j = 0; j < ec; ++j) {
-            int e = e0 + j;
-            int32_t* qd = reinterpret_cast<int32_t*>(sq_base + (size_t)j * per_e_q);
-            int16_t* ud = reinterpret_cast<int16_t*>(su_base + (size_t)j * per_e_u);
-            float*   dd = reinterpret_cast<float*>(sd_base + (size_t)j * per_e_d);
-
-            pack_gemma4_moe_expert(st, layer_pfx, e, K, N_single, fuse_gate_up, qd, ud, dd);
+        const int nt = std::min(max_workers, ec);
+        if (nt <= 1) {
+            for (int j = 0; j < ec; ++j) {
+                int e = e0 + j;
+                int32_t* qd = reinterpret_cast<int32_t*>(sq_base + (size_t)j * per_e_q);
+                int16_t* ud = reinterpret_cast<int16_t*>(su_base + (size_t)j * per_e_u);
+                float*   dd = reinterpret_cast<float*>(sd_base + (size_t)j * per_e_d);
+                pack_gemma4_moe_expert(st, layer_pfx, e, K, N_single, fuse_gate_up, qd, ud, dd);
+            }
+        } else {
+            std::atomic<int> next_j{0};
+            std::mutex err_mu;
+            std::exception_ptr first_err;
+            std::vector<std::thread> workers;
+            workers.reserve((size_t)nt);
+            for (int t = 0; t < nt; ++t) {
+                workers.emplace_back([&]() {
+                    try {
+                        for (;;) {
+                            int j = next_j.fetch_add(1, std::memory_order_relaxed);
+                            if (j >= ec) break;
+                            int e = e0 + j;
+                            int32_t* qd = reinterpret_cast<int32_t*>(sq_base + (size_t)j * per_e_q);
+                            int16_t* ud = reinterpret_cast<int16_t*>(su_base + (size_t)j * per_e_u);
+                            float*   dd = reinterpret_cast<float*>(sd_base + (size_t)j * per_e_d);
+                            pack_gemma4_moe_expert(st, layer_pfx, e, K, N_single, fuse_gate_up, qd, ud, dd);
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!first_err) first_err = std::current_exception();
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+            if (first_err) std::rethrow_exception(first_err);
         }
         l0.h2d(static_cast<uint8_t*>(out.q_pack) + (size_t)e0 * per_e_q, sq_base, (size_t)ec * per_e_q);
         l0.h2d(static_cast<uint8_t*>(out.u_pack) + (size_t)e0 * per_e_u, su_base, (size_t)ec * per_e_u);
@@ -448,14 +482,16 @@ PackedMoE load_exl3_moe_proj_g4(L0Runtime& l0, const SafetensorsStore& st, const
     out.suh    = l0.alloc_device((size_t)E * per_e_su, 64);
     out.svh    = l0.alloc_device((size_t)E * per_e_sv, 64);
 
-    const int CHUNK = 16;
+    const int CHUNK = 32;
     stage.ensure((size_t)CHUNK * (per_e_w + per_e_su + per_e_sv));
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int max_workers = std::max(1, std::min(16, hw ? (int)hw : 4));
     for (int e0 = 0; e0 < E; e0 += CHUNK) {
         const int ec = std::min(CHUNK, E - e0);
         uint8_t* sw_base = stage.ptr;
         uint8_t* su_base = sw_base + (size_t)ec * per_e_w;
         uint8_t* sv_base = su_base + (size_t)ec * per_e_su;
-        for (int j = 0; j < ec; ++j) {
+        auto pack_one = [&](int j) {
             const int e = e0 + j;
             const std::string ep = layer_pfx + ".experts." + std::to_string(e) + "." + proj_name;
             const auto& tv_tr = st.get(ep + ".trellis");
@@ -470,6 +506,32 @@ PackedMoE load_exl3_moe_proj_g4(L0Runtime& l0, const SafetensorsStore& st, const
             auto sv = exl3_read_f16_vec_g4(st, ep + ".svh", (size_t)N, (size_t)logical_N);
             std::memcpy(su_base + (size_t)j * per_e_su, su.data(), per_e_su);
             std::memcpy(sv_base + (size_t)j * per_e_sv, sv.data(), per_e_sv);
+        };
+        const int nt = std::min(max_workers, ec);
+        if (nt <= 1) {
+            for (int j = 0; j < ec; ++j) pack_one(j);
+        } else {
+            std::atomic<int> next_j{0};
+            std::mutex err_mu;
+            std::exception_ptr first_err;
+            std::vector<std::thread> workers;
+            workers.reserve((size_t)nt);
+            for (int t = 0; t < nt; ++t) {
+                workers.emplace_back([&]() {
+                    try {
+                        for (;;) {
+                            int j = next_j.fetch_add(1, std::memory_order_relaxed);
+                            if (j >= ec) break;
+                            pack_one(j);
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!first_err) first_err = std::current_exception();
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+            if (first_err) std::rethrow_exception(first_err);
         }
         l0.h2d(static_cast<uint8_t*>(out.q_pack) + (size_t)e0 * per_e_w,  sw_base, (size_t)ec * per_e_w);
         l0.h2d(static_cast<uint8_t*>(out.suh)    + (size_t)e0 * per_e_su, su_base, (size_t)ec * per_e_su);
@@ -644,6 +706,8 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     k_attn_su_int8_     = l0_.get_kernel(mod_ops_, "attn_gqa_int8_shared_u_d512");
     k_attn_pre_su_bf16_ = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_bf16_shared_u_d512");
     k_attn_pre_su_int8_ = l0_.get_kernel(mod_ops_, "attn_prefill_gqa_int8_shared_u_d512");
+    k_attn_pre_xmx_su_bf16_ = l0_.get_kernel(mod_ops_, "gemma4_attn_prefill_xmx_su_bf16_d512");
+    k_attn_pre_xmx_su_int8_ = l0_.get_kernel(mod_ops_, "gemma4_attn_prefill_xmx_su_int8_d512");
     k_gelu_mul_    = l0_.get_kernel(mod_ops_, "gelu_tanh_mul_bf16");
     k_pre_ffn_triple_ = l0_.get_kernel(mod_ops_, "gemma4_pre_ffn_triple_norm_bf16");
     k_router_gemv_    = l0_.get_kernel(mod_ops_, "gemma4_router_gemv_bf16");
@@ -1682,7 +1746,7 @@ void Gemma4Engine::launch_exl3_moe(const Gemma4LayerWeights& lw, int M, bool for
     const int max_tiles = std::min(P, P / tile_sz + std::min(B, P));
     l0_.launch(k_moe_bzero_, (uint32_t)((B + 15) / 16), 1u, 1u, 16u, 1u, 1u, d_moe_counts_, B);
     l0_.launch(k_moe_bcount_, (uint32_t)((P + 15) / 16), 1u, 1u, 16u, 1u, 1u, d_topk_ids_, d_moe_counts_, E, P);
-    l0_.launch(k_moe_bscan_, 1u, 1u, 1u, 1u, 1u, 1u, d_moe_counts_, d_moe_tiles_, d_moe_ntiles_, B, tile_sz);
+    l0_.launch(k_moe_bscan_, 1u, 1u, 1u, 256u, 1u, 1u, d_moe_counts_, d_moe_tiles_, d_moe_ntiles_, B, tile_sz);
     l0_.launch(k_moe_bscatter_, (uint32_t)((P + 15) / 16), 1u, 1u, 16u, 1u, 1u,
                d_topk_ids_, d_moe_counts_, d_moe_perm_, E, P);
 
@@ -2284,10 +2348,18 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                        d_qkv_, lw.q_norm, d_positions_, d_q_, lw.k_cache,
                        cfg_.num_heads, lw.num_kv_heads, lw.head_dim, lw.rope_angles, d_full_inv_freq_, cfg_.rms_norm_eps);
             if (M > max_decode_batch_) {
-                uint32_t gx = (uint32_t)((M + 7) / 8);
-                l0_.launch(k_attn_pre_su_bf16_, gx, (uint32_t)cfg_.num_heads, 1, 128, 1, 1,
-                           d_q_, lw.k_cache, lw.k_norm, d_full_inv_freq_, d_positions_, d_attn_out_,
-                           M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+                if (attn_pre_xmx_ && lw.head_dim == 512 && k_attn_pre_xmx_su_bf16_) {
+                    const int gqa = cfg_.num_heads / lw.num_kv_heads;
+                    l0_.launch(k_attn_pre_xmx_su_bf16_, (uint32_t)((M + 15) / 16), (uint32_t)lw.num_kv_heads,
+                               (uint32_t)((gqa + 3) / 4), 512, 1, 1,
+                               d_q_, lw.k_cache, lw.k_norm, d_full_inv_freq_, d_positions_, d_attn_out_,
+                               M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+                } else {
+                    uint32_t gx = (uint32_t)((M + 7) / 8);
+                    l0_.launch(k_attn_pre_su_bf16_, gx, (uint32_t)cfg_.num_heads, 1, 128, 1, 1,
+                               d_q_, lw.k_cache, lw.k_norm, d_full_inv_freq_, d_positions_, d_attn_out_,
+                               M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+                }
             } else {
                 uint32_t attn_lx = (uint32_t)((cfg_.num_heads / lw.num_kv_heads) * 16);
                 l0_.launch(k_attn_su_bf16_, (uint32_t)ns_full, (uint32_t)lw.num_kv_heads, (uint32_t)M, attn_lx, 1, 1,
@@ -2303,10 +2375,18 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
                        d_qkv_, lw.q_norm, d_positions_, d_q_, lw.k_cache, lw.u_scales,
                        cfg_.num_heads, lw.num_kv_heads, lw.head_dim, lw.rope_angles, d_full_inv_freq_, cfg_.rms_norm_eps);
             if (M > max_decode_batch_) {
-                uint32_t gx = (uint32_t)((M + 7) / 8);
-                l0_.launch(k_attn_pre_su_int8_, gx, (uint32_t)cfg_.num_heads, 1, 128, 1, 1,
-                           d_q_, lw.k_cache, lw.u_scales, lw.k_norm, d_full_inv_freq_, d_positions_, d_attn_out_,
-                           M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+                if (attn_pre_xmx_ && lw.head_dim == 512 && k_attn_pre_xmx_su_int8_) {
+                    const int gqa = cfg_.num_heads / lw.num_kv_heads;
+                    l0_.launch(k_attn_pre_xmx_su_int8_, (uint32_t)((M + 15) / 16), (uint32_t)lw.num_kv_heads,
+                               (uint32_t)((gqa + 3) / 4), 512, 1, 1,
+                               d_q_, lw.k_cache, lw.u_scales, lw.k_norm, d_full_inv_freq_, d_positions_, d_attn_out_,
+                               M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+                } else {
+                    uint32_t gx = (uint32_t)((M + 7) / 8);
+                    l0_.launch(k_attn_pre_su_int8_, gx, (uint32_t)cfg_.num_heads, 1, 128, 1, 1,
+                               d_q_, lw.k_cache, lw.u_scales, lw.k_norm, d_full_inv_freq_, d_positions_, d_attn_out_,
+                               M, cfg_.num_heads, lw.num_kv_heads, attn_scale);
+                }
             } else {
                 uint32_t attn_lx = (uint32_t)((cfg_.num_heads / lw.num_kv_heads) * 16);
                 l0_.launch(k_attn_su_int8_, (uint32_t)ns_full, (uint32_t)lw.num_kv_heads, (uint32_t)M, attn_lx, 1, 1,
@@ -2496,7 +2576,7 @@ void Gemma4Engine::enqueue_step_body(int M, int ns_sliding, int ns_full,
             int max_tiles = std::min(P, P / 16 + std::min(B, P));
             l0_.launch(k_moe_bzero_, (uint32_t)((B + 15) / 16), 1, 1, 16, 1, 1, d_moe_counts_, B);
             l0_.launch(k_moe_bcount_, (uint32_t)((P + 15) / 16), 1, 1, 16, 1, 1, d_topk_ids_, d_moe_counts_, E, P);
-            l0_.launch(k_moe_bscan_, 1, 1, 1, 1, 1, 1, d_moe_counts_, d_moe_tiles_, d_moe_ntiles_, B, rows32);
+            l0_.launch(k_moe_bscan_, 1, 1, 1, 256, 1, 1, d_moe_counts_, d_moe_tiles_, d_moe_ntiles_, B, rows32);
             l0_.launch(k_moe_bscatter_, (uint32_t)((P + 15) / 16), 1, 1, 16, 1, 1,
                        d_topk_ids_, d_moe_counts_, d_moe_perm_, E, P);
 

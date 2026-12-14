@@ -14,7 +14,13 @@
 
 <p align="center"><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <b>日本語</b></p>
 
-**`xe-serve`** は、Intel の **Level-Zero** に直接実装したスタンドアロン C++20 LLM 推論エンジンです。0-spill の **Xe2** カーネルを事前ビルドで同梱し、**Linux 上の Intel Arc Battlemage 単体 GPU（`B570` / `B580` / `Pro B50` / `Pro B60` / `Pro B65` / `Pro B65 Super` / `Pro B70`）** に絞り込んでいます。Intel oneAPI、SYCL コンパイラ、Python、PyTorch はいずれも不要です。
+**`xe-serve`** は、Intel の **Level-Zero** に直接実装したスタンドアロン C++20 LLM 推論エンジンです。ハードゲート検証済みの **0-spill Xe2** カーネルを事前ビルドで同梱し、**Linux 上の Intel Arc Battlemage 単体 GPU（`B570` / `B580` / `Pro B50` / `Pro B60` / `Pro B65` / `Pro B65 Super` / `Pro B70`）** を一貫してサポートします。
+
+- **標準 Hugging Face 重みをそのまま実行（独自ベイク不要）：** 全 **6 モデルファミリー**で公開 **EXL3 (`mul1`)** チェックポイントを変換ゼロで直接ロード。エンジン専用の再量子化や 100 GB 超の事前準備は不要です（既存の XeBit 階層も完全維持）。
+- **Intel oneAPI / SYCL / Python / PyTorch 不要：** 軽量 C++20 バイナリ（`g++` + `libze1`）と SHA-256 検証済み 87 ファイル AOT カーネルパック（`bmg_g21` + `bmg_g31` + SPIR-V）のみで数秒で導入完了。巨大なコンパイラ SDK は不要です。
+- **32 GB ワークステーション専用ではなく `10–32 GB` 全カード & `16 GB` RAM PC に対応：** 3 階層 `VRAM -> RAM -> O_DIRECT NVMe` MoE ストリーミング、`9.54 GiB` `LM4` PLE テーブル、NVMe プレフィックスキャッシュ退避により `10–16 GB` GPU でも `Qwen4-35B-A3B` を実用稼働。
+- **6 アーキテクチャ + ネイティブ視覚 + 3 大エージェント API：** Qwen4（テキスト + 視覚 + `--loop` + `--lora` + **Glimpse v1** / DFlash-2 / `1207` MTP）、Qwen3.8/3.5（Dense / Hybrid / `180B`）、Gemma-4、NemotronH `30B-A3B`、Llama-3.1/3.3、Inkling-2 を搭載し、**OpenAI Chat / Anthropic Messages (`/v1/messages`) / OpenAI Responses (`/v1/responses`)**・高速構造化 JSON/ツール出力・`ndiff = 0` 投機デコード一致に対応。
+- **検証済みの誠実なベンチマーク：** 主要速度はすべて **実サンプリング** × `4K -> 256K+` 全コンテキスト曲線で計測（`temp=0` greedy の見出し不使用）。`bmg_g21`/`bmg_g31` 両方の 0-spill ゲート、15 種の静的 ABI/DMA チェック、130+ の CI スイートで品質を担保します。
 
 > **Linux + Arc Battlemage 単体 GPU 以外の構成ですか？**
 > - **複数 PC の LAN 分散クラスタ、Windows、Intel AI PC（Panther Lake / Lunar Lake / Arrow Lake の iGPU・NPU）：** **[Cascadia](https://github.com/labscommunity/cascadia)**（Apache-2.0）または **[Cascadia Enterprise](https://cascadia.to)** を使ってください。Intel 分散フリート向けの定番ランタイムで、64 GB の Panther Lake AI PC 2 台による `Qwen4-35B-A3B` プレビューでは合計 **`310.1 tok/s`** を実測しています。詳細は **[`docs/CASCADIA.md`](docs/CASCADIA.md)**。

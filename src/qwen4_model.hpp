@@ -757,9 +757,11 @@ public:
     ze_kernel_handle_t k_mtp_pre_norms_ = nullptr;
     ze_kernel_handle_t k_mtp_add_emb_ = nullptr;
     ze_kernel_handle_t k_bf16_to_f32_ = nullptr;
-    ze_kernel_handle_t k_lora_a_proj_ = nullptr;  // q4_lora_a_proj_bf16_f32 (runtime PEFT LoRA, --lora)
-    ze_kernel_handle_t k_lora_b_add_  = nullptr;  // q4_lora_b_add_f32_bf16
-    ze_kernel_handle_t k_lora_lmh_add_ = nullptr; // q4_lora_lmhead_add_f32 (lm_head LoRA delta in FP32 logits space)
+    ze_kernel_handle_t k_lora_a_proj_ = nullptr;      // q4_lora_a_proj_bf16_f32 (runtime PEFT LoRA, --lora)
+    ze_kernel_handle_t k_lora_a_proj_m8_ = nullptr;   // q4_lora_a_proj_m8_bf16_f32 (8-row, 64-lane coalesced A)
+    ze_kernel_handle_t k_lora_b_add_  = nullptr;      // q4_lora_b_add_f32_bf16
+    ze_kernel_handle_t k_lora_b_add_bt_m8_ = nullptr; // q4_lora_b_add_bt_m8_f32_bf16 (coalesced BT, 8-row reuse)
+    ze_kernel_handle_t k_lora_lmh_add_ = nullptr;     // q4_lora_lmhead_add_f32 (lm_head LoRA delta in FP32 logits space)
 
     // Reused kernels from qwen3_gdn.cl, xe2_ops.cl, hf_int4_kernels.cl, xebit3_kernels.cl, qwen4_moe_kernels.cl
     ze_kernel_handle_t k_gdn_conv_ = nullptr;
@@ -846,6 +848,8 @@ public:
     ze_kernel_handle_t k_loop_mixer_prep_  = nullptr;
     ze_kernel_handle_t k_loop_lr_down_     = nullptr;
     ze_kernel_handle_t k_loop_lr_up_       = nullptr;
+    ze_kernel_handle_t k_loop_lr_down_xmx_ = nullptr;
+    ze_kernel_handle_t k_loop_lr_up_xmx_   = nullptr;
     ze_kernel_handle_t k_loop_entry_fin_   = nullptr;
     ze_kernel_handle_t k_loop_mixer_fin_   = nullptr;
     void* d_loop_anchor_ = nullptr; // [max_batch_, 8192] BF16
