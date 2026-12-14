@@ -2811,6 +2811,7 @@ public:
     int prefill_chunk_;
     int prefill_layer_slice_ = 0;
     int mtp_k_;
+    int mtp_batch_k_;
     bool adaptive_mtp_k_ = false;
     xe2::Qwen4InterleavePolicy interleave_;
     xe2::PrefillSliceState active_slice_;
@@ -2862,6 +2863,7 @@ public:
                         int prefill_layer_slice = 0)
         : engine_(engine), max_slots_(std::min(max_slots, 32)),
           prefill_chunk_(prefill_chunk), prefill_layer_slice_(prefill_layer_slice), mtp_k_(mtp_k),
+          mtp_batch_k_(xe2::q4_mtp_batch_k(std::getenv("XE_MTP_BATCH_K"), mtp_k)),
           interleave_{std::max(1, decode_steps_per_prefill)}, eos_ids_(eos_ids),
           prefix_cache_(prefix_cache), vision_encoder_(vision_encoder),
           drafters_(drafters), dflash_k_(dflash_k), slot_live_((size_t)std::min(max_slots, 32)) {
@@ -3562,7 +3564,8 @@ private:
         std::array<float, max_rows * 64> topk_vals{};
         const int vocab = engine_.cfg_.vocab_size;
         std::vector<float> draft_full_logits;
-        const int cap = xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, primed_slots);
+        const int cap = std::min(slots > 1 ? mtp_batch_k_ : mtp_k_,
+                                 xe2::q4_spec_draft_cap(engine_.max_decode_batch_, slots, primed_slots));
         const auto draft_limit = [&](const Job& j) {
             if (j.thinking_budget.must_force_close() || j.req.sampling.reports_logprobs()) return 0;
             const int remaining = j.req.max_tokens - j.completion_tokens;

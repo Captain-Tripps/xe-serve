@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Performance
+
+- Qwen4 EXL3 MTP can restrict **draft** logits to a vocabulary prefix with
+  `XE_EXL3_MTP_COLS`. For example, `65536` evaluates the first 65,536 tokens
+  of a 248,320-token head. Verification and normal decoding still use the
+  full target vocabulary. A smaller draft can lose acceptance on rare tokens
+  and other languages. Sampling with the same seed can produce different text.
+  The setting defaults to off (`0`). Use a multiple of 128 up to half
+  the vocabulary, on a single device without a shadow head or LM-head LoRA.
+- `XE_MTP_BATCH_K` optionally caps each draft in a multi-request Qwen4
+  HTTP verification step. For example, `--mtp-k 5` with
+  `XE_MTP_BATCH_K=3` fits two requests into eight verification rows and
+  returns to K=5 for one request. This cap never increases the configured
+  depth. Unset both variables to retain the original behavior.
+  Both options work with the existing kernel pack.
+
+---
+
 ## [0.15.0] - 2026-12-13
 
 > **Native EXL3 on all six engines + Glimpse v1 drafter, new kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz` (from `v0.15.0-rc.3`), SHA-256 `376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797`: `87` files (`29` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 30th module `qwen3_verify_shared_kv` is optional). All `30` modules build with `0 B` spill on `bmg_g21` and `bmg_g31` and pass the load-time `spillMemSize == 0` gate. Upgrade steps: [`docs/AGENT-UPGRADE-v0.15.0.md`](docs/AGENT-UPGRADE-v0.15.0.md). XeBit checkpoints keep working. Every figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.

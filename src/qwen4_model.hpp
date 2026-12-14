@@ -835,6 +835,7 @@ public:
     bool use_int8_hc_    = true;
     bool use_int8_lmh_   = true;
     int  draft_vocab_n_  = 32768;
+    int  exl3_draft_cols_ = 0;
     Q4Linear lm_head_draft_;         // [2048 -> V] XeBit4 shadow draft head (lossless MTP!)
     Q4HyperConn final_mixer_;
     void* d_inv_freq_ = nullptr;
@@ -1563,7 +1564,10 @@ public:
         bool compute_lm_head = true;
     };
     bool mtp_batch_draft_enabled() const { return mtp_batch_draft_; }
-    int mtp_draft_vocab() const { return has_shadow_lm_head_ ? lm_head_draft_.N : vocab_local_; }
+    int mtp_draft_vocab() const {
+        if (exl3_draft_cols_) return exl3_draft_cols_;
+        return has_shadow_lm_head_ ? lm_head_draft_.N : vocab_local_;
+    }
     void enqueue_mtp_slots_body(const MtpSlotRequest* reqs, int num_slots, const int* flat_positions,
                                 int M_tot, bool from_target_h, bool compute_topk);
     // Batched multi-slot native MTP forward (XE_MTP_BATCH_DRAFT=1): runs MTP projections, HC, MoE,
@@ -1584,7 +1588,8 @@ public:
     int read_mtp_logits(float* dst, int rows = 1) {
         if (dst == nullptr || rows < 1 || rows > max_decode_batch_)
             throw std::invalid_argument("read_mtp_logits: invalid destination or row count");
-        const int n = q4_mtp_logit_count(has_shadow_lm_head_, lm_head_draft_.N, vocab_local_, cfg_.vocab_size);
+        const int n = q4_mtp_logit_count(has_shadow_lm_head_ || exl3_draft_cols_ > 0,
+                                         mtp_draft_vocab(), vocab_local_, cfg_.vocab_size);
         const float* src = static_cast<const float*>(d_logits_);
         for (int r = 0; r < rows; ++r) {
             l0_.d2h(dst + (size_t)r * (size_t)cfg_.vocab_size,
@@ -1657,7 +1662,7 @@ private:
     void launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false,
                          bool grp_ready = false, int grp_mode = 0, int grp_stride = 0,
                          const void* ids_override = nullptr, const Q4RsFuse* rs = nullptr);
-    void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M);
+    void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M, int draft_cols = 0);
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
     void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
