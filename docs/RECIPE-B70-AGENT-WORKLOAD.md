@@ -11,10 +11,9 @@ fires tool-JSON, thinks for a bit, and streams. Not a synthetic single prompt re
 
 ## Summary
 
-> **Version note (updated 2026-12-14 evening).** There is **no stable `v0.15.0` tag**
-> upstream — only `v0.15.0-rc.1/2/3`, and `main` is `47007b72b91c`. That commit was built here
-> as **`v0.15.0-rc.3`** (kernel pack `v0.15.0-rc.3`, sha256 `376343817cc6…b8797`, 87 files,
-> static audit all-pass) and is the engine promoted with this recipe. The base table below was
+> **Version note.** Measured on **`v0.15.0-rc.3`** (`47007b7`, kernel pack `v0.15.0-rc.3`,
+> sha256 `376343817cc6…b8797`, 87 files, static audit all-pass), the engine promoted with this
+> recipe. Later builds ship a newer pack; the flags below are unchanged. The base table below was
 > measured on rc.2; the same-corpus rc.3 rerun is in the **Update** section, where
 > `--decode-steps-per-prefill 4` (dsp4) is added and promoted. Re-measure before copying flags
 > onto a different build: the direction of each lever should hold, the magnitudes will shift.
@@ -67,7 +66,7 @@ argv, not the intended variant name.
 | Host | NixOS, kernel 6.x, btrfs |
 | Model | `SergiioB/Qwen4-35B-A3B-XeBit4.9`, 1,452 tensors, 4.883 bpw, 18.74 GiB weights, PLE table 9.54 GiB on NVMe |
 | Kernel pack | `v0.15.0-rc.3` AOT, sha256 `376343817cc6…b8797`, 87 files |
-| Engine | `xe-serve` `v0.15.0-rc.3` (`47007b7`, no stable `v0.15.0` exists), clean build |
+| Engine | `xe-serve` `v0.15.0-rc.3` (`47007b7`), clean build |
 | Flags | `--mtp-k 3 --decode-steps-per-prefill 4 --prefill-chunk 4096 --max-seq 262144 --max-concurrent 8 --kv-quant manifold_3b --thinking-token-budget 1024` |
 | Env | `XE_GDN_SSTATE=bf16` |
 | VRAM | 29.1 GiB allocated, KV pool 8.26 GiB, ~0 free (fully allocated by design) |
@@ -81,7 +80,7 @@ argv, not the intended variant name.
    interleaves four decode steps into each prefill chunk. Neutral at C1, **+75% long / +45%
    short per-stream at C6** with lower p99 and watts. Promoted; the first "rejected" receipt was
    a harness no-op, see the Update.
-3. **`v0.15.0-rc.3`** — `main` (no stable tag). rc.2 added batched drafting at C>1 and faster
+3. **`v0.15.0-rc.3`** — rc.2 added batched drafting at C>1 and faster
    long-context prefill; rc.3 is a wash at C6, +0.5% at C1 over rc.2-K3+GDN (and +3.0%
    versus rc.2-K3 without GDN). Ship with K3.
 4. **`XE_GDN_SSTATE=bf16`** — recurrent state in bf16. Consistent in 3/4 cells (+1.7% short C1,
