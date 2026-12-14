@@ -95,10 +95,10 @@ For converting your own EXL3 models and launching Gemma-4, Qwen3.8, NemotronH, L
 
 | Hardware Setup | Recommended Quant | Required NVMe Space *(Model + Engram)* | Recommended Flags (`xe-serve serve ...`) | Expected Behavior (Observed) |
 |---|---|---|---|---|
-| **2× Arc Pro B70 (`64 GB` VRAM) + `64 GB` RAM** | **EXL3 `2.25bpw` `mul1`** (`1017` today; `1214` once released) | **`~350 GB`** *(FP8 Engram)* or **`~245 GB`** *(LM4 Engram)* | `--pp auto --devices 0,1 --moe-host-gb 48 --moe-direct-io --dspark 5 --max-seq 32768` | **Measured live (`T=1.0, P=0.95`):** `96.0` (cold `4K`) → **`252.0` (`8K`) → `263.7` (`16K`) → `271.0 tok/s` (`32K`)** prefill; `8.05–10.88 tok/s` decode; **`15.6–15.7 tok/s`** sustained 6K+ codegen; warm `256`-tok TTFT **`3.95 s`**. |
-| **2× Arc Pro B70 (`64 GB` VRAM) + `128 GB` RAM** | **EXL3 `2.25bpw` / `2.5bpw` / `2.9bpw` `mul1`** (`1017` today; `1214` once `mul1` drops) | **`~350–415 GB`** *(w/ FP8 Engram)* | `--pp auto --devices 0,1 --moe-host-gb 96 --moe-direct-io --dspark 5 --max-seq 32768` | Fits nearly the entire active routed expert working set in `VRAM + L2 RAM`, eliminating most NVMe expert misses. |
-| **2×–4× Arc Pro B70 + `256–512 GB` RAM** | **Official `1214` FP8 + MXFP4** *(ready today!)* or EXL3 `2.9–4.0bpw` `mul1` | **`~520 GB`** (`FP8/MXFP4`) / **`~415–490 GB`** (`EXL3`) | `--pp auto --devices 0,1 --moe-host-gb 350 --dspark 5 --max-seq 65536` *(set `--moe-host-gb` to `RAM - 48 GiB`)* | **100% resident in `VRAM + RAM` with zero NVMe expert misses** (`--moe-direct-io` optional once all experts fit in L1+L2). |
-| **1× Arc Pro B70 / 2× Pro B60 + `64–128 GB` RAM** | **EXL3 `2.25bpw` `mul1`** | **`~245–350 GB`** | `--pp auto --moe-host-gb 48 --moe-direct-io --dspark 5 --max-seq 16384` | Lower L1 VRAM cache share → heavier L2 RAM / L3 NVMe reliance; use fastest Gen4/Gen5 NVMe available. |
+| **2× Arc Pro B70 (`64 GB` VRAM) + `64 GB` RAM** | **EXL3 `2.25bpw` `mul1`** (`1017` today; `1214` once released) | **`~350 GB`** *(FP8 Engram)* or **`~245 GB`** *(LM4 Engram)* | `--pp auto --devices 0,1 --moe-host-gb 48 --dspark 5 --max-seq 32768` | **Measured live (`T=1.0, P=0.95`):** `96.0` (cold `4K`) → **`252.0` (`8K`) → `263.7` (`16K`) → `271.0 tok/s` (`32K`)** prefill; `8.05–10.88 tok/s` decode; **`15.6–15.7 tok/s`** sustained 6K+ codegen; warm `256`-tok TTFT **`3.95 s`**. |
+| **2× Arc Pro B70 (`64 GB` VRAM) + `128 GB` RAM** | **EXL3 `2.25bpw` / `2.5bpw` / `2.9bpw` `mul1`** (`1017` today; `1214` once `mul1` drops) | **`~350–415 GB`** *(w/ FP8 Engram)* | `--pp auto --devices 0,1 --moe-host-gb 96 --dspark 5 --max-seq 32768` | Fits nearly the entire active routed expert working set in `VRAM + L2 RAM`, eliminating most NVMe expert misses. |
+| **2×–4× Arc Pro B70 + `256–512 GB` RAM** | **Official `1214` FP8 + MXFP4** *(ready today!)* or EXL3 `2.9–4.0bpw` `mul1` | **`~520 GB`** (`FP8/MXFP4`) / **`~415–490 GB`** (`EXL3`) | `--pp auto --devices 0,1 --moe-host-gb 350 --dspark 5 --max-seq 65536` *(set `--moe-host-gb` to `RAM - 48 GiB`)* | **100% resident in `VRAM + RAM` with zero NVMe expert misses** (`O_DIRECT` only triggers if any cold miss reaches disk). |
+| **1× Arc Pro B70 / 2× Pro B60 + `64–128 GB` RAM** | **EXL3 `2.25bpw` `mul1`** | **`~245–350 GB`** | `--pp auto --moe-host-gb 48 --dspark 5 --max-seq 16384` | Lower L1 VRAM cache share → heavier L2 RAM / L3 NVMe reliance; use fastest Gen4/Gen5 NVMe available. |
 
 ### Where to Put Engram / PLE Tables & Practical Rules Observed
 1. **Put DeepSeek Engram (`~203 GB` FP8 or `~100 GB` LM4) on fast NVMe — NOT in Host RAM on `64–128 GB` boxes:**
@@ -107,8 +107,8 @@ For converting your own EXL3 models and launching Gemma-4, Qwen3.8, NemotronH, L
    - **Multi-NVMe split supported:** Pass **`--engram-dir /nvme1/engram --engram-dir /nvme2/engram`** (repeatable) to split layer 1 and layer 14 across separate NVMe drives so Engram doesn't crowd your model shard disk!
 2. **AMD X3D / Large-L3 CPU Cache Auto-Detection:**
    - `xe-serve` automatically reads CPU L3 cache topology from Linux `sysfs` (e.g. `96 MiB` L3 on Ryzen 5700X3D / 7800X3D / 9800X3D) and pins hot Engram lookup buckets for L3 residency (**~95.9% L3 hit rate** observed — NVMe Engram overhead drops to near zero with zero extra flags).
-3. **Always pass `--moe-direct-io` when `VRAM + RAM < model weights` (`64–128 GB` RAM):**
-   - Without `O_DIRECT`, the Linux page cache double-buffers streamed cold experts and evicts/starves `--moe-host-gb`. With `--moe-direct-io`, `xe-serve` streams cold experts straight into zero-bounce pinned host buffers (`alloc_imported_host`) while keeping L2 RAM strictly bounded.
+3. **Zero-bounce `O_DIRECT` NVMe streaming is automatic by default (no flag needed):**
+   - `xe-serve` automatically opens checkpoint shards with `O_DIRECT` and streams cold experts straight into pinned host buffers (`alloc_imported_host`) so the Linux page cache does not double-buffer streamed experts or starve `--moe-host-gb` on `64–128 GB` RAM hosts.
 4. **Expect a 1-prompt cold warmup (normal & by design):**
    - The first cold `4K` prompt populates the L1 VRAM + L2 RAM expert caches (`~42 s` / `96 tok/s` on `2× B70 + 64 GB RAM`). Once warm, anti-thrash L2 admission holds a **`93.4%` L1+L2 hit rate** across `8K → 16K → 32K`, jumping prefill to **`252–271 tok/s`** and dropping warm TTFT to **`3.95 s`**.
 5. **Qwen4 PLE table placement reminder (`0` extra VRAM):**
@@ -124,7 +124,6 @@ For converting your own EXL3 models and launching Gemma-4, Qwen3.8, NemotronH, L
 |---|---|
 | `--pp auto` · `--devices 0,1,...` | Automatic multi-GPU pipeline split across Arc cards (DeepSeek-V4.1-Flash & supported multi-GPU models), sizing each GPU's VRAM expert cache automatically. |
 | `--dspark <N>` | Enable native DeepSeek-V4.1-Flash DSpark speculative drafting (recommended `--dspark 5`; `ndiff = 0` greedy parity verified). |
-| `--moe-direct-io` | Zero-bounce `O_DIRECT` NVMe expert streaming — **mandatory** on `64–128 GB` RAM hosts running `748B/763B` DeepSeek so Linux page cache does not starve `--moe-host-gb`. |
 | `--engram-dir <DIR>` · `--engram-format auto\|fp8\|lm4` | Repeatable directory search paths for DeepSeek Engram tables (lets you split L1 & L14 across two NVMe drives). |
 | `--exl3-prefill-dtype auto\|fp16\|int8` (`XE_EXL3_PREFILL_DTYPE`) | Prefill compute mode. `auto` (default) uses fast INT8 on Qwen4 routed experts (`<= 5 bpw`) and Qwen3.8/Llama L2-Strip (`2.0×`/`1.43×`), exact FP16 on Gemma-4 and `>= 6 bpw`. |
 | `--moe-host-gb <GiB\|auto>` | Host RAM expert mirror. **Agents: use `16` (not `14`) for Qwen4 EXL3 4.17 on 16 GB cards (`32 GB+` RAM); use `48` on `64 GB` RAM / `96` on `128 GB` RAM for DeepSeek.** |
