@@ -82,7 +82,8 @@ argv, not the intended variant name.
    short per-stream at C6** with lower p99 and watts. Promoted; the first "rejected" receipt was
    a harness no-op, see the Update.
 3. **`v0.15.0-rc.3`** — `main` (no stable tag). rc.2 added batched drafting at C>1 and faster
-   long-context prefill; rc.3 is a wash at C6 and +3.0% at C1 over rc.2-K3. Ship with K3.
+   long-context prefill; rc.3 is a wash at C6, +0.5% at C1 over rc.2-K3+GDN (and +3.0%
+   versus rc.2-K3 without GDN). Ship with K3.
 4. **`XE_GDN_SSTATE=bf16`** — recurrent state in bf16. Consistent in 3/4 cells (+1.7% short C1,
    +2.0% long C6, +4.4% short C6, p99 −10…−16%) and it frees ~0.2 GiB that the KV pool absorbs.
    The single inconsistent cell is short-C6 r1 (−0.8%), inside the rep spread.
