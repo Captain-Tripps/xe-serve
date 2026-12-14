@@ -208,6 +208,7 @@ SUITES = [
     py("test_quantize_nemotron_h_xebit4", "py-torch"),
     py("test_quantize_gemma4_12b_cpu", "py-torch"),
     py("test_quantize_qwen38_flashnext_cpu", "py-torch"),
+    py("test_quantize_qwen4_xebit_cpu", "py-torch"),  # startup log line, expert chunk flags, chunk-size invariance
     py("test_xedraft_trainer_cpu", "py-torch"),  # tools/xedraft drafter, trainer and exporter
     py("test_quantize_o11y_flash_cpu", "py-torch"),
 ]

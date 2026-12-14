@@ -278,6 +278,8 @@ python3 tools/quantize_qwen4_xebit.py \
 
 *(On dual-GPU systems, you can split the 40 layers across two processes in parallel with `--start-layer 0 --end-layer 20 --skip-tail` and `--start-layer 20 --end-layer 40`, then run `--assemble-only --assemble-out ~/work/Qwen4-35B-A3B-Base-XeBit4`.)*
 
+*(On a 16 GB GPU, the default expert chunks (`64` for `gate_up_proj`, `256` for `down_proj`) run out of memory. Add `--expert-chunk-gate-up 8 --expert-chunk-down 16` and set `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` on CUDA. The chunk size changes peak memory only; the packed output is identical.)*
+
 **Option B — Fast Calibration-Free RTN + Hadamard-128 (No Corpus Required):**
 
 ```bash
