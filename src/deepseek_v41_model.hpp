@@ -19,6 +19,7 @@
 // expert, misses come from a pinned host tier (LRU of whole experts) and then from the checkpoint (pread, O_DIRECT
 // where possible). A layer whose routed experts exceed the pool runs in waves of at most `slots` experts.
 #include "deepseek_v41_engram.hpp"
+#include "exl3_dense_prefill.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_exl3.hpp"
 #include "qwen4_moe_tiers.hpp"
@@ -86,7 +87,7 @@ struct DeepseekV41Options {
     std::vector<std::string> engram_dirs; // extra directories searched for Engram tables (FP8 safetensors, LM4 .bin)
     DsEngramFormat engram_format = DsEngramFormat::Auto;   // Auto: the only format found per layer
     size_t engram_cache_rows = 1u << 20;
-    int io_threads = 8;
+    int io_threads = 12;
     uint64_t vram_reserve_bytes = 2816ull << 20;   // VRAM left free when sizing the expert pool (1 GiB L0 reserve + 1.75 GiB tiled scratch)
     bool capture_taps = false;            // tests: per-layer residual taps + layer 0-2 sub-block taps (adds syncs)
     int layer_begin = 0, layer_end = -1;  // pipeline stage: layers [begin, end); -1 = num_hidden_layers
@@ -285,7 +286,9 @@ private:
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_pre_f16_{};
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates>  k_exl3_dense_pre_i8_{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_lmhead_dec_{};
+    Exl3DpKernels exl3_dp_;
     bool exl3_prefill_i8_ = true;
+    bool exl3_dp_enable_ = true;
     std::unordered_map<std::string, ze_kernel_handle_t> k_;
     std::vector<Layer> L_;
     void* embed_ = nullptr; void* head_ = nullptr; Exl3Lin head_exl3_; void* final_norm_ = nullptr;
@@ -316,6 +319,7 @@ private:
     // Double-buffered 4 KiB-aligned pinned host staging (2 lanes) for overlapped NVMe -> BCS -> GPU repack
     uint8_t* h_exl3_stage_[2] = {nullptr, nullptr};
     size_t h_exl3_stage_cap_[2] = {0, 0};
+    bool h_exl3_stage_imported_[2] = {false, false};
     void ensure_exl3_host_stage(int lane, size_t bytes);
     // Persistent pinned host buffers for router & pair tables (zero per-layer allocs & safe async H2D)
     int32_t* h_moe_tok_ = nullptr;

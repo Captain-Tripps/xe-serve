@@ -557,6 +557,152 @@ int main(int argc, char** argv) {
             std::printf("  rollback post-decode: tok=%d (ref %d), ndiff=%zu / %zu\n", t2, r_res.toks[2], nd, lg_next.size());
             CHECK(nd == 0 && t2 == r_res.toks[2], "G7 verify+rollback diverged from serial greedy (%zu logits)", nd);
         }
+
+        // G8: Direct GPU XMX vs Scalar parity for dsv41_bf16_linear_xmx, dsv41_indexer_score_xmx, dsv41_sparse_attn_xmx
+        std::printf("[G8] Direct GPU XMX vs Scalar parity (bf16_linear, indexer_score, sparse_attn)\n");
+        {
+            L0Runtime rt(dev);
+            ze_module_handle_t mod = rt.load_module(kdir, "deepseek_v41_ops");
+            std::mt19937 xrng(4242);
+            std::normal_distribution<float> nd(0.0f, 0.35f);
+            auto cos_f32 = [](const std::vector<float>& a, const std::vector<float>& b, double& max_abs) {
+                double dot = 0, na = 0, nb = 0;
+                max_abs = 0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    const double va = a[i], vb = b[i];
+                    dot += va * vb; na += va * va; nb += vb * vb;
+                    max_abs = std::max(max_abs, std::fabs(va - vb));
+                }
+                return dot / (std::sqrt(na * nb) + 1e-30);
+            };
+            // G8a: dsv41_bf16_linear_xmx vs dsv41_bf16_linear (BF16 and F32 output, non-multiple M=37)
+            {
+                const int M = 37, N = 80, K = 128;
+                std::vector<uint16_t> hx((size_t)M * K), hw((size_t)N * K);
+                for (auto& v : hx) v = f32_to_bf16(nd(xrng));
+                for (auto& v : hw) v = f32_to_bf16(nd(xrng));
+                void* dx = rt.alloc_device(hx.size() * 2, 64);
+                void* dw = rt.alloc_device(hw.size() * 2, 64);
+                void* dy_ref = rt.alloc_device((size_t)M * N * 4, 64);
+                void* dy_xmx = rt.alloc_device((size_t)M * N * 4, 64);
+                rt.h2d(dx, hx.data(), hx.size() * 2);
+                rt.h2d(dw, hw.data(), hw.size() * 2);
+                auto k_ref = rt.get_kernel(mod, "dsv41_bf16_linear");
+                auto k_xmx = rt.get_kernel(mod, "dsv41_bf16_linear_xmx");
+                for (int out_f32 : {0, 1}) {
+                    rt.launch(k_ref, (uint32_t)N, (uint32_t)((M + 7) / 8), 1u, 16u, 1u, 1u, dx, dw, dy_ref, M, N, K, K, out_f32);
+                    rt.launch(k_xmx, (uint32_t)((N + 31) / 32), (uint32_t)((M + 31) / 32), 1u, 128u, 1u, 1u, dx, dw, dy_xmx, M, N, K, K, out_f32);
+                    std::vector<float> f_ref((size_t)M * N), f_xmx((size_t)M * N);
+                    if (out_f32) {
+                        rt.d2h(f_ref.data(), dy_ref, f_ref.size() * 4);
+                        rt.d2h(f_xmx.data(), dy_xmx, f_xmx.size() * 4);
+                        rt.sync();
+                    } else {
+                        std::vector<uint16_t> b_ref((size_t)M * N), b_xmx((size_t)M * N);
+                        rt.d2h(b_ref.data(), dy_ref, b_ref.size() * 2);
+                        rt.d2h(b_xmx.data(), dy_xmx, b_xmx.size() * 2);
+                        rt.sync();
+                        for (size_t i = 0; i < b_ref.size(); ++i) { f_ref[i] = bf16_to_f32(b_ref[i]); f_xmx[i] = bf16_to_f32(b_xmx[i]); }
+                    }
+                    double max_abs = 0;
+                    const double c = cos_f32(f_ref, f_xmx, max_abs);
+                    std::printf("  bf16_linear_xmx (out_f32=%d): cos=%.7f max_abs=%.6f\n", out_f32, c, max_abs);
+                    CHECK(c > 0.99999 && max_abs < 0.05, "G8a bf16_linear_xmx out_f32=%d cos=%.7f max_abs=%.6f", out_f32, c, max_abs);
+                }
+                rt.free_device(dx, hx.size() * 2); rt.free_device(dw, hw.size() * 2);
+                rt.free_device(dy_ref, (size_t)M * N * 4); rt.free_device(dy_xmx, (size_t)M * N * 4);
+            }
+            // G8b: dsv41_indexer_score_xmx vs dsv41_indexer_score (IH=32, ID=128)
+            {
+                const int S = 19, Tc = 37, IH = 32, ID = 128, causal = 5, ratio = 2;
+                const float wscale = 0.015625f;
+                std::vector<uint16_t> hq((size_t)S * IH * ID), hk((size_t)Tc * ID), hw((size_t)S * IH);
+                for (auto& v : hq) v = f32_to_bf16(nd(xrng));
+                for (auto& v : hk) v = f32_to_bf16(nd(xrng));
+                for (auto& v : hw) v = f32_to_bf16(nd(xrng));
+                void* dq = rt.alloc_device(hq.size() * 2, 64);
+                void* dk = rt.alloc_device(hk.size() * 2, 64);
+                void* dw = rt.alloc_device(hw.size() * 2, 64);
+                void* ds_ref = rt.alloc_device((size_t)S * Tc * 4, 64);
+                void* ds_xmx = rt.alloc_device((size_t)S * Tc * 4, 64);
+                rt.h2d(dq, hq.data(), hq.size() * 2);
+                rt.h2d(dk, hk.data(), hk.size() * 2);
+                rt.h2d(dw, hw.data(), hw.size() * 2);
+                rt.launch(rt.get_kernel(mod, "dsv41_indexer_score"), (uint32_t)((Tc + 15) / 16), (uint32_t)S, 1u, 16u, 1u, 1u,
+                          dq, dk, dw, ds_ref, Tc, Tc, causal, ratio, Tc, wscale);
+                rt.launch(rt.get_kernel(mod, "dsv41_indexer_score_xmx"), (uint32_t)((Tc + 15) / 16), (uint32_t)S, 1u, 16u, 1u, 1u,
+                          dq, dk, dw, ds_xmx, Tc, Tc, causal, ratio, Tc, wscale);
+                std::vector<float> s_ref((size_t)S * Tc), s_xmx((size_t)S * Tc);
+                rt.d2h(s_ref.data(), ds_ref, s_ref.size() * 4);
+                rt.d2h(s_xmx.data(), ds_xmx, s_xmx.size() * 4);
+                rt.sync();
+                bool mask_ok = true;
+                std::vector<float> v_ref, v_xmx;
+                for (size_t i = 0; i < s_ref.size(); ++i) {
+                    const bool ir = std::isinf(s_ref[i]) && s_ref[i] < 0;
+                    const bool ix = std::isinf(s_xmx[i]) && s_xmx[i] < 0;
+                    if (ir != ix) mask_ok = false;
+                    else if (!ir) { v_ref.push_back(s_ref[i]); v_xmx.push_back(s_xmx[i]); }
+                }
+                double max_abs = 0;
+                const double c = cos_f32(v_ref, v_xmx, max_abs);
+                std::printf("  indexer_score_xmx: mask_ok=%d cos=%.7f max_abs=%.6f\n", mask_ok ? 1 : 0, c, max_abs);
+                CHECK(mask_ok && c > 0.99999 && max_abs < 0.05, "G8b indexer_score_xmx mismatch (mask=%d cos=%.7f max_abs=%.6f)",
+                      mask_ok ? 1 : 0, c, max_abs);
+                rt.free_device(dq, hq.size() * 2); rt.free_device(dk, hk.size() * 2); rt.free_device(dw, hw.size() * 2);
+                rt.free_device(ds_ref, s_ref.size() * 4); rt.free_device(ds_xmx, s_xmx.size() * 4);
+            }
+            // G8c: dsv41_sparse_attn_xmx vs dsv41_sparse_attn (nh=64, AD=512, mixed valid + -1 empty tiles + kv_b)
+            {
+                const int S = 17, nh = 64, AD = 512, n_a = 24, n_b = 20, nw = 32, nc = 32;
+                const float scale = 1.0f / std::sqrt((float)AD);
+                std::vector<uint16_t> hq((size_t)S * nh * AD), hka((size_t)n_a * AD), hkb((size_t)n_b * AD);
+                for (auto& v : hq) v = f32_to_bf16(nd(xrng));
+                for (auto& v : hka) v = f32_to_bf16(nd(xrng));
+                for (auto& v : hkb) v = f32_to_bf16(nd(xrng));
+                std::vector<float> hsink((size_t)nh);
+                for (auto& v : hsink) v = nd(xrng);
+                std::vector<int32_t> hiw((size_t)S * nw, -1), hic((size_t)S * nc, -1);
+                for (int s = 0; s < S; ++s) {
+                    const int n_valid_w = std::min(n_a, s + 3);
+                    for (int j = 0; j < n_valid_w; ++j) hiw[(size_t)s * nw + j] = j;
+                    if (s >= 4) {
+                        for (int j = 0; j < 11; ++j) hic[(size_t)s * nc + j] = n_a + (j % n_b);
+                    }
+                }
+                void* dq = rt.alloc_device(hq.size() * 2, 64);
+                void* dka = rt.alloc_device(hka.size() * 2, 64);
+                void* dkb = rt.alloc_device(hkb.size() * 2, 64);
+                void* dsink = rt.alloc_device(hsink.size() * 4, 64);
+                void* diw = rt.alloc_device(hiw.size() * 4, 64);
+                void* dic = rt.alloc_device(hic.size() * 4, 64);
+                void* do_ref = rt.alloc_device(hq.size() * 2, 64);
+                void* do_xmx = rt.alloc_device(hq.size() * 2, 64);
+                rt.h2d(dq, hq.data(), hq.size() * 2);
+                rt.h2d(dka, hka.data(), hka.size() * 2);
+                rt.h2d(dkb, hkb.data(), hkb.size() * 2);
+                rt.h2d(dsink, hsink.data(), hsink.size() * 4);
+                rt.h2d(diw, hiw.data(), hiw.size() * 4);
+                rt.h2d(dic, hic.data(), hic.size() * 4);
+                rt.launch(rt.get_kernel(mod, "dsv41_sparse_attn"), (uint32_t)(nh / 4), (uint32_t)S, 1u, 64u, 1u, 1u,
+                          dq, dka, dkb, dsink, diw, dic, do_ref, nh, n_a, nw, nc, scale);
+                rt.launch(rt.get_kernel(mod, "dsv41_sparse_attn_xmx"), (uint32_t)(nh / 16), (uint32_t)S, 1u, 32u, 1u, 1u,
+                          dq, dka, dkb, dsink, diw, dic, do_xmx, nh, n_a, nw, nc, scale);
+                std::vector<uint16_t> bo_ref(hq.size()), bo_xmx(hq.size());
+                rt.d2h(bo_ref.data(), do_ref, bo_ref.size() * 2);
+                rt.d2h(bo_xmx.data(), do_xmx, bo_xmx.size() * 2);
+                rt.sync();
+                std::vector<float> fo_ref(hq.size()), fo_xmx(hq.size());
+                for (size_t i = 0; i < hq.size(); ++i) { fo_ref[i] = bf16_to_f32(bo_ref[i]); fo_xmx[i] = bf16_to_f32(bo_xmx[i]); }
+                double max_abs = 0;
+                const double c = cos_f32(fo_ref, fo_xmx, max_abs);
+                std::printf("  sparse_attn_xmx: cos=%.7f max_abs=%.6f\n", c, max_abs);
+                CHECK(c > 0.99999 && max_abs < 0.05, "G8c sparse_attn_xmx mismatch (cos=%.7f max_abs=%.6f)", c, max_abs);
+                rt.free_device(dq, hq.size() * 2); rt.free_device(dka, hka.size() * 2); rt.free_device(dkb, hkb.size() * 2);
+                rt.free_device(dsink, hsink.size() * 4); rt.free_device(diw, hiw.size() * 4); rt.free_device(dic, hic.size() * 4);
+                rt.free_device(do_ref, hq.size() * 2); rt.free_device(do_xmx, hq.size() * 2);
+            }
+        }
     } catch (const std::exception& e) {
         std::printf("EXCEPTION: %s\n", e.what());
         ++g_fail;

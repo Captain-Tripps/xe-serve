@@ -235,7 +235,10 @@ DeepseekV41Model::~DeepseekV41Model() {
                 for (uint8_t* h : ep.host_chunks) rt_->free_host(h);
             }
             for (int l = 0; l < 2; ++l) {
-                if (h_exl3_stage_[l]) rt_->free_host(h_exl3_stage_[l]);
+                if (h_exl3_stage_[l]) {
+                    if (h_exl3_stage_imported_[l]) rt_->free_imported_host(h_exl3_stage_[l], h_exl3_stage_cap_[l]);
+                    else rt_->free_host(h_exl3_stage_[l]);
+                }
             }
             if (h_moe_tok_) rt_->free_host(h_moe_tok_);
             if (h_moe_pid_) rt_->free_host(h_moe_pid_);
@@ -254,14 +257,24 @@ void DeepseekV41Model::ensure_exl3_host_stage(int lane, size_t bytes) {
     if (h_exl3_stage_[lane]) {
         if (use_bcs_) rt_->sync_bcs();
         rt_->sync();
-        rt_->free_host(h_exl3_stage_[lane]);
+        if (h_exl3_stage_imported_[lane]) rt_->free_imported_host(h_exl3_stage_[lane], h_exl3_stage_cap_[lane]);
+        else rt_->free_host(h_exl3_stage_[lane]);
         h_exl3_stage_[lane] = nullptr;
         h_exl3_stage_cap_[lane] = 0;
+        h_exl3_stage_imported_[lane] = false;
     }
     const size_t new_cap = moe_align_up(std::max<size_t>(bytes, 16ULL << 20));
-    uint8_t* p = static_cast<uint8_t*>(rt_->alloc_host(new_cap, kMoeIoAlign));
-    h_exl3_stage_[lane] = p;
-    h_exl3_stage_cap_[lane] = new_cap;
+    uint8_t* p = static_cast<uint8_t*>(rt_->alloc_imported_host(new_cap));
+    if (p != nullptr) {
+        h_exl3_stage_[lane] = p;
+        h_exl3_stage_cap_[lane] = new_cap;
+        h_exl3_stage_imported_[lane] = true;
+    } else {
+        p = static_cast<uint8_t*>(rt_->alloc_host(new_cap, kMoeIoAlign));
+        h_exl3_stage_[lane] = p;
+        h_exl3_stage_cap_[lane] = new_cap;
+        h_exl3_stage_imported_[lane] = false;
+    }
 }
 
 void DeepseekV41Model::ensure_moe_host_bufs(size_t P_max) {
@@ -557,6 +570,11 @@ void DeepseekV41Model::load_exl3_kernels() {
     k_exl3_lmhead_dec_[5] = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_mul1_lmhead_dec_b10"), "exl3_mul1_lmhead_dec_b10");
     k_exl3_lmhead_dec_[6] = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_mul1_lmhead_dec_b12"), "exl3_mul1_lmhead_dec_b12");
     k_exl3_lmhead_dec_[8] = assert_zero_spill(rt_->get_kernel(mod_exl3_128_, "exl3_mul1_lmhead_dec_b16"), "exl3_mul1_lmhead_dec_b16");
+
+    exl3_dp_enable_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
+    if (exl3_dp_enable_) {
+        exl3_dp_ = exl3_dp_load_kernels(*rt_, opt_.kernel_dir, exl3_prefill_i8_, k_exl3_in_f16_, k_exl3_in_i8_);
+    }
 }
 
 void DeepseekV41Model::init(const std::string& model_dir) {
@@ -1343,18 +1361,23 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                     ++tc_.host_hit;
                 }
                 if (evicted_key >= 0 && ep.host_idx && ep.host_idx->lookup(evicted_key) < 0) {
-                    // Scan-resistant prefill admission: when host tier is full during prefill, a freq==0 scan victim
-                    // may only take a free slot or displace another freq==0 entry (never evict a hot decode expert!).
+                    // Anti-thrash prefill admission: once the L2 host tier is full during prefill, skip demoting
+                    // one-shot freq==0 scan victims (zero PCIe D2H waste, keeps the stationary L2 set warm for
+                    // chunks 2..N!). When a Pass-1 L2 hit frees a slot, free_count() > 0 -> strict exclusive swap!
                     const uint16_t ev_freq = ep.vram_idx->hit_freq(evicted_key);
-                    const uint16_t max_vf = (is_prefill && ev_freq == 0u) ? 0u : 65535u;
-                    const int hs_dem = ep.host_idx->take_victim_lfu(epoch_, 16, nullptr, &shared_freq, max_vf);
-                    if (hs_dem >= 0) {
-                        ep.host_idx->assign(hs_dem, evicted_key);
-                        ep.host_idx->pin(hs_dem, epoch_);
-                        demotes.push_back({vs, hs_dem});
-                        ++tc_.host_demotes;
-                    } else if (is_prefill && ev_freq == 0u) {
+                    if (is_prefill && ev_freq == 0u && ep.host_idx->free_count() == 0) {
                         ++tc_.prefill_bypass;
+                    } else {
+                        const uint16_t max_vf = (is_prefill && ev_freq == 0u) ? 0u : 65535u;
+                        const int hs_dem = ep.host_idx->take_victim_lfu(epoch_, 32, nullptr, &shared_freq, max_vf);
+                        if (hs_dem >= 0) {
+                            ep.host_idx->assign(hs_dem, evicted_key);
+                            ep.host_idx->pin(hs_dem, epoch_);
+                            demotes.push_back({vs, hs_dem});
+                            ++tc_.host_demotes;
+                        } else if (is_prefill && ev_freq == 0u) {
+                            ++tc_.prefill_bypass;
+                        }
                     }
                 }
                 if (hs_hit >= 0) {
@@ -1401,14 +1424,16 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                 tc_.h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_h2d0).count();
             }
 
-            // Double-buffered 2-lane cold path (<= 6 experts / ~52 MiB per chunk):
-            // Overlaps NVMe O_DIRECT reads of chunk k+1 into lane (k+1)&1 with BCS H2D + fused GPU repack of chunk k on lane k&1!
+            // Double-buffered 2-lane cold path (<= 12 experts / ~105 MiB per chunk):
+            // Overlaps zero-bounce O_DIRECT NVMe reads of chunk k+1 into imported host lane (k+1)&1
+            // with BCS H2D + fused GPU repack of chunk k on lane k&1!
             if (!cold.empty()) {
-                constexpr size_t kChunkExperts = 6;
+                constexpr size_t kChunkExperts = 12;
                 constexpr size_t kNvmeStripe = 2ULL << 20;
                 struct StageEntry {
                     int expert;
                     int vs;
+                    size_t host_aligned_off;
                     size_t host_off;
                     size_t dev_off;
                     size_t raw_bytes;
@@ -1435,9 +1460,13 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                         StageEntry se{};
                         se.expert = ce.expert;
                         se.vs = ce.vs;
+                        size_t skew = 0;
                         if (em.contiguous) {
                             se.raw_bytes = em.ext_bytes;
                             se.part_off = em.raw_off;
+                            if (shard_fd_dir_[em.ext_file_idx] >= 0) {
+                                skew = (size_t)(em.ext_file_off & (uint64_t)(kMoeIoAlign - 1));
+                            }
                         } else {
                             size_t cur = 0;
                             const auto& parts = y.experts[(size_t)ce.expert];
@@ -1447,9 +1476,10 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                             }
                             se.raw_bytes = cur;
                         }
-                        se.host_off = host_pos;
+                        se.host_aligned_off = host_pos;
+                        se.host_off = host_pos + skew;
                         se.dev_off = dev_pos;
-                        host_pos = moe_align_up(host_pos + se.raw_bytes + kMoeIoAlign);
+                        host_pos = moe_align_up(host_pos + skew + se.raw_bytes + kMoeIoAlign);
                         dev_pos = moe_align_up(dev_pos + se.raw_bytes, 256);
                         pl.entries.push_back(se);
                     }
@@ -1470,6 +1500,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                 auto build_jobs = [&](size_t ch, int lane, std::vector<MoePreadPool::Job>& jobs) {
                     jobs.clear();
                     jobs.reserve(plans[ch].entries.size() * 5);
+                    const bool zero_bounce = h_exl3_stage_imported_[lane];
                     for (const auto& se : plans[ch].entries) {
                         const auto& em = y.exl3_meta[(size_t)se.expert];
                         if (em.contiguous) {
@@ -1493,8 +1524,13 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                                     j.off = a + soff;
                                     j.skew = s_skew;
                                     j.len = slen;
-                                    j.dst = nullptr;
-                                    j.copy_to = dst + log_start - s_skew;
+                                    if (zero_bounce) {
+                                        j.dst = h_exl3_stage_[lane] + se.host_aligned_off + soff;
+                                        j.copy_to = nullptr;
+                                    } else {
+                                        j.dst = nullptr;
+                                        j.copy_to = dst + log_start - s_skew;
+                                    }
                                     j.need = sneed;
                                     jobs.push_back(j);
                                 }
@@ -1762,6 +1798,28 @@ void DeepseekV41Model::exl3_linear_raw(const void* x, void* w_pack, void* suh, v
     const bool is_b3 = (bits2 == 3);
     const int slot = is_b3 ? -1 : exl3_bits2_index(bits2);
     if (!is_b3 && slot < 0) throw std::runtime_error("Fail-closed: exl3_linear_raw invalid bits2=" + std::to_string(bits2));
+    if (!is_b3 && !out_f32 && exl3_dp_enable_ && exl3_dp_.ready()) {
+        const Exl3PrefillDtype pol = exl3_prefill_i8_ ? Exl3PrefillDtype::Int8 : Exl3PrefillDtype::Fp16;
+        const Exl3DpPath dp_path = exl3_dp_choose(pol, /*auto_int8=*/true, bits2, M, N, Kd, /*is_lm_head=*/false);
+        if (dp_path != Exl3DpPath::Legacy) {
+            Exl3DpScratch s{};
+            s.strip = buf("exl3_dp_strip", exl3_dp_scratch_bytes());
+            if (dp_path == Exl3DpPath::StripInt8) {
+                const size_t n_blk = (size_t)(Kd / 128);
+                s.a_i8 = buf("exl3_xi8", (size_t)M * (size_t)Kd);
+                s.sx   = buf("exl3_sx", (size_t)M * n_blk * 4);
+                s.xhat = buf("exl3_xhat", (size_t)M * n_blk * 4);
+            } else {
+                s.a_f16 = buf("exl3_a_f16", (size_t)M * (size_t)Kd * 2);
+            }
+            Exl3DpPart p{};
+            p.x = x; p.suh = suh; p.w_pack = w_pack; p.svh = svh; p.out = y;
+            p.M = M; p.N = N; p.K = Kd; p.bits2 = bits2;
+            p.ldc = N; p.col_off = 0; p.apply_h128 = 1;
+            exl3_dp_launch_part(*rt_, exl3_dp_, s, dp_path, p);
+            return;
+        }
+    }
     ze_kernel_handle_t k_dec = is_b3 ? k_exl3_dense_dec_b3_ : k_exl3_dense_dec_[(size_t)slot];
     ze_kernel_handle_t k_pre = is_b3 ? k_exl3_dense_pre_f16_b3_ : k_exl3_dense_pre_f16_[(size_t)slot];
     ze_kernel_handle_t k_lmh = is_b3 ? nullptr : k_exl3_lmhead_dec_[(size_t)slot];
@@ -1825,6 +1883,11 @@ void DeepseekV41Model::ds_linear_bf16in(const void* x, const DsLin& w, void* y, 
     }
 }
 void DeepseekV41Model::bf16_linear(const void* x, const void* w, void* y, int M, int N, int Kd, bool out_f32) {
+    if (M >= 8 && (Kd % 16 == 0)) {
+        rt_->launch(K("dsv41_bf16_linear_xmx"), (uint32_t)((N + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
+                    128u, 1u, 1u, x, w, y, M, N, Kd, Kd, out_f32 ? 1 : 0);
+        return;
+    }
     rt_->launch(K("dsv41_bf16_linear"), (uint32_t)N, (uint32_t)((M + 7) / 8), 1, 16, 1, 1, x, w, y, M, N, Kd, Kd, out_f32 ? 1 : 0);
 }
 void DeepseekV41Model::rmsnorm(const void* x, const void* w, void* y, int rows, int N) {
@@ -2087,8 +2150,13 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
             const int Tc = clen;
             void* score = buf("ix_score", (size_t)qs * (size_t)Tc * 4);
             const int causal = (S == 1 && start_pos > 0) ? 0 : (q_pos + 1);
-            rt_->launch(K("dsv41_indexer_score"), (uint32_t)((Tc + 15) / 16), (uint32_t)qs, 1, 16, 1, 1,
-                       qi, sh_.idx_k, wv, score, Tc, Tc, causal, y.ratio, Tc, wscale);
+            if (qs >= 8 && !dbg_attn_) {
+                rt_->launch(K("dsv41_indexer_score_xmx"), (uint32_t)((Tc + 15) / 16), (uint32_t)qs, 1u, 16u, 1u, 1u,
+                           qi, sh_.idx_k, wv, score, Tc, Tc, causal, y.ratio, Tc, wscale);
+            } else {
+                rt_->launch(K("dsv41_indexer_score"), (uint32_t)((Tc + 15) / 16), (uint32_t)qs, 1, 16, 1, 1,
+                           qi, sh_.idx_k, wv, score, Tc, Tc, causal, y.ratio, Tc, wscale);
+            }
             if (y.cand_src) {
                 void* bsc = buf("ix_bscore", (size_t)qs * (size_t)cand_nb * 4);
                 void* keep_q = (uint8_t*)sh_.keep + (size_t)q0 * (size_t)cand_nb;
@@ -2106,8 +2174,13 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
 
         void* idx_c_q = (nc > 0) ? (void*)((uint8_t*)sh_.topk + (size_t)q0 * (size_t)nc * 4) : iw_q;
         void* o = buf("at_o", (size_t)qs * nh * hd * 2);
-        rt_->launch(K("dsv41_sparse_attn"), (uint32_t)(nh / 4), (uint32_t)qs, 1, 64, 1, 1, q, kv_a, kv_b, y.sink, iw_q, idx_c_q, o,
-                   nh, n_a, nw, nc, scale);
+        if (qs >= 8 && (nh % 16 == 0) && !dbg_attn_) {
+            rt_->launch(K("dsv41_sparse_attn_xmx"), (uint32_t)(nh / 16), (uint32_t)qs, 1u, 32u, 1u, 1u,
+                       q, kv_a, kv_b, y.sink, iw_q, idx_c_q, o, nh, n_a, nw, nc, scale);
+        } else {
+            rt_->launch(K("dsv41_sparse_attn"), (uint32_t)(nh / 4), (uint32_t)qs, 1, 64, 1, 1,
+                       q, kv_a, kv_b, y.sink, iw_q, idx_c_q, o, nh, n_a, nw, nc, scale);
+        }
         rope(o, table, qs * nh, hd, nh, q_pos, 1, true);
 
         void* wa = buf("at_wa", (size_t)qs * c.o_groups * c.o_lora * 2);
