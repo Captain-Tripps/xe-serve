@@ -112,6 +112,35 @@ public:
         }
         return -1;
     }
+    // Exclusive-aware victim selection for an L2 host tier smaller than the L1 VRAM tier:
+    // 1. Free slot (unmapped) first.
+    // 2. If more than `keep_dup` host slots are redundant copies already resident in L1 (`in_l1(key)`),
+    //    evict the NEWEST redundant copy (tail -> head) so older L1 entries survive in L2 until L1 evicts them.
+    // 3. Otherwise fall back to standard LRU (head -> tail) so exclusive L2 entries age naturally.
+    template <class InL1Pred>
+    int take_victim_exclusive(uint64_t epoch, int keep_dup, InL1Pred&& in_l1) {
+        for (int s = head_; s >= 0; s = next_[s]) {
+            if (pin_[s] == epoch || hold_[s] > 0) continue;
+            if (key_of_slot_[s] < 0) return s;
+        }
+        int dup_count = 0;
+        int newest_dup = -1;
+        for (int s = tail_; s >= 0; s = prev_[s]) {
+            const int k = key_of_slot_[s];
+            if (k >= 0 && in_l1(k)) {
+                ++dup_count;
+                if (newest_dup < 0 && pin_[s] != epoch && hold_[s] == 0) newest_dup = s;
+            }
+        }
+        if (dup_count > keep_dup && newest_dup >= 0) {
+            const int k = key_of_slot_[newest_dup];
+            slot_of_key_[k] = -1;
+            key_of_slot_[newest_dup] = -1;
+            --resident_;
+            return newest_dup;
+        }
+        return take_victim(epoch);
+    }
     void assign(int slot, int key) {
         if (key_of_slot_.at(slot) >= 0 || slot_of_key_.at(key) >= 0) throw std::logic_error("MoeHostTier::assign: slot or key already mapped");
         key_of_slot_[slot] = key;

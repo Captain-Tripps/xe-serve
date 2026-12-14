@@ -51,6 +51,7 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `--moe-cache-policy <global\|per-layer\|rrip>` | `global` | Qwen4 only |
 | `--moe-host-gb <GiB\|auto>` | `auto` | Pinned host expert tier; needs `--moe-cache-slots`. EXL3 `4.17` needs `16` for a full mirror |
 | `--moe-hot-profile <file>` | auto-created | Persists your hottest experts across runs |
+| `--expert-vram-slots <N>`, `--engram-dir <dir>`, `--engram-format <auto\|fp8\|lm4>` | auto, none, `auto` | DeepSeek-V4.1-Flash only: per-stage routed-expert VRAM slots, extra Engram directories (`ngram_embedding.safetensors` auto-discovered), and Engram table format |
 | `--ngram-table <file>` | in `--model` | Qwen4 PLE table (`LM4` `9.54 GiB`, `INT8` `19.37 GiB`, `BF16` `38.15 GiB`) |
 | `--ngram-residency <auto\|ram\|nvme\|mmap>`, `--ngram-cache-mb <N>` | `auto`, `256` | `auto` = RAM if table + `4 GiB` margin fits `MemAvailable`, else NVMe (`O_DIRECT`); row cache applies `16..16384` only |
 | `--prefix-cache` / `--no-prefix-cache` | on | Tier-2 RAM prefix cache (Gemma-4 COW cache on when no drafter) |

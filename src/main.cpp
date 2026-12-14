@@ -34,6 +34,7 @@
 #include "qwen4_suffix_cascade.hpp"
 #include "sampler.hpp"
 #include "checkpoint_inspect.hpp"
+#include "deepseek_v41_model.hpp"
 #include "cli_config.hpp"
 #include "env_num.hpp"
 #include "cli_repl.hpp"
@@ -6457,6 +6458,76 @@ static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const st
         [] {});
 }
 
+// DeepSeek-V4.1-Flash: the engine prefills the whole prompt from position 0, then decodes one token per call (batch
+// 1, no prefix reuse), across every pipeline stage.
+static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
+                             const std::vector<int>& prompt,
+                             int max_tokens,
+                             bool stop_on_eos,
+                             const std::set<int>& eos_ids,
+                             const xe2::SamplingParams& sp,
+                             const std::string& dump_logits_path,
+                             const SessionIO& io = {}) {
+    auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
+    const int vocab = pipe.config().vocab;
+    const int max_seq = pipe.max_seq_len();
+    const int n_prompt = (int)prompt.size();
+    if (n_prompt < 1 || n_prompt >= max_seq) throw std::runtime_error("deepseek_v41: prompt must be 1.." + std::to_string(max_seq - 1) + " tokens");
+    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
+    const bool want_logits = do_sample || !dump_logits_path.empty();
+    xe2::Sampler sampler(sp, prompt);
+    std::vector<float> logits;
+    if (prefill_aborted(io, 0, n_prompt, std::chrono::steady_clock::now())) return 0;
+    auto t0 = std::chrono::steady_clock::now();
+    int tok = pipe.forward(std::vector<int32_t>(prompt.begin(), prompt.end()), 0, want_logits ? &logits : nullptr);
+    tok = budgeted_token(io, [&] {
+        return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
+                         : tok;
+    });
+    const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!dump_logits_path.empty()) {
+        std::ofstream ofs(dump_logits_path, std::ios::binary);
+        if (!ofs) throw std::runtime_error("Cannot open --dump-logits file: " + dump_logits_path);
+        ofs.write(reinterpret_cast<const char*>(logits.data()), (size_t)vocab * sizeof(float));
+        if (!io.quiet) std::printf("[dump] Wrote %d FP32 logits to %s\n", vocab, dump_logits_path.c_str());
+    }
+    if (!io.quiet) {
+        std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n", sp.temperature, sp.top_p, sp.top_k,
+                    (unsigned long long)sp.seed, do_sample ? "sampled" : "greedy");
+        std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n", n_prompt, prefill_ms,
+                    n_prompt * 1000.0 / prefill_ms, tok);
+    }
+    std::vector<int> gen{tok};
+    bool hit_eos = false;
+    emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
+    int pos = n_prompt;
+    auto t1 = std::chrono::steady_clock::now();
+    while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
+        if (io.should_abort()) { hit_eos = true; break; }
+        tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
+        tok = budgeted_token(io, [&] {
+            return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
+                             : tok;
+        });
+        ++pos;
+        gen.push_back(tok);
+        emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
+    }
+    const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, 0, 0);
+    if (!io.quiet) {
+        const int n = (int)gen.size() - 1;
+        std::printf("\n[decode] %d tokens in %.2f ms -> %.2f tok/s\n", n, dec_ms, n > 0 && dec_ms > 0 ? n * 1000.0 / dec_ms : 0.0);
+        std::printf("[tiers] %s\n", pipe.tier_stats().c_str());
+        if (io.print_tokens) {
+            std::printf("[tokens]");
+            for (int t : gen) std::printf(" %d", t);
+            std::printf("\n");
+        }
+    }
+    return 0;
+}
+
 static void print_usage() {
     std::fprintf(stderr,
         "xe-serve " XE_SERVE_VERSION " — Native Intel Xe2 Level-Zero Inference Engine\n\n"
@@ -6584,7 +6655,10 @@ static void print_usage() {
         "  - Qwen4-35B-A3B MoE (XeBit4, XeBit3.6m, XeBit3) + host N-gram (--ngram-table) + built-in --mtp-k 0..7\n"
         "    or DFlash-2 block drafting --dflash <RadixArk/Qwen4-35B-A3B-Dflash2 dir> --dflash-k 1..7 (TP=1 and TP=2)\n"
         "  - Gemma-4-E4B-it (XeBit4) + optional --mtp-model <E4B Assistant directory> --mtp-k 1..7\n"
-        "  - Nanbeige4.3-33B / Llama dense (XeBit4) + optional --suffix-draft 1..7\n");
+        "  - Nanbeige4.3-33B / Llama dense (EXL3, XeBit4) + optional --suffix-draft 1..7\n"
+        "  - DeepSeek-V4.1-Flash 1017/1214 (EXL3 mul1, native FP8 + MXFP4, or XeBit3 experts / FP8 or LM4 Engram):\n"
+        "      --pp N|auto --devices all|<csv> --expert-vram-slots N --moe-host-gb GiB|auto\n"
+        "      --engram-dir <dir> (repeatable) --engram-format auto|fp8|lm4 --vram-cap <GiB>\n");
 }
 
 static int run_main(int argc, char** original_argv) {
@@ -6666,6 +6740,9 @@ static int run_main(int argc, char** original_argv) {
     bool pp_set = false;        // --pp was given
     bool pp_auto = false;       // --pp auto (or --devices all without --pp/--tp): the planner picks pp, the split and the expert cache
     std::string pp_split_arg;   // --pp-split a[,b..]: first layer of stages 1..pp-1; empty = balance resident bytes
+    std::vector<std::string> engram_dirs;        // deepseek_v41: --engram-dir (repeatable)
+    std::string engram_format_arg = "auto";      // deepseek_v41: --engram-format auto|fp8|lm4
+    int expert_vram_slots = -1;                  // deepseek_v41: --expert-vram-slots N (per stage)
     std::optional<xe2::TpRatio> tp_ratio;   // --tp-ratio A:B|auto
     std::optional<std::string> tp_collective_dtype_arg; // --tp-collective-dtype bf16|int8
     std::optional<std::string> exl3_prefill_dtype_arg;  // --exl3-prefill-dtype auto|int8|fp16
@@ -6832,6 +6909,9 @@ static int run_main(int argc, char** original_argv) {
             else { pp_size = parse_int(a, v); pp_auto = false; pp_set = true; }
         }
         else if (a == "--pp-split") pp_split_arg = next_val(a, i);
+        else if (a == "--engram-dir") engram_dirs.push_back(next_val(a, i));
+        else if (a == "--engram-format") engram_format_arg = next_val(a, i);
+        else if (a == "--expert-vram-slots") expert_vram_slots = parse_int(a, next_val(a, i));
         else if (a == "--devices") devices_csv = next_val(a, i);
         else if (a == "--max-concurrent") max_concurrent = parse_int(a, next_val(a, i));
         else if (a == "--kv-unified") kv_unified_flag = 1;
@@ -7228,6 +7308,13 @@ static int run_main(int argc, char** original_argv) {
     const bool qwen4_moe_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text" || qwen4_dense_type);
     const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4"); // --tp, --max-concurrent, --dflash
+    const bool dsv41_type = (model_type == "deepseek_v41" || model_type == "deepseek_v41_text");
+    if (!dsv41_type && (!engram_dirs.empty() || engram_format_arg != "auto" || expert_vram_slots != -1)) {
+        throw std::runtime_error("--engram-dir / --engram-format / --expert-vram-slots are DeepSeek-V4.1 only (got model_type=" + model_type + ")");
+    }
+    if (dsv41_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > 1 || dspark_k > 0 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
+        throw std::runtime_error("deepseek_v41 supports --pp N|auto (not --tp / --pp-split), batch 1, no --moe-cache-slots / drafters / --loop");
+    }
     // Vision residency. The flag is a request and fails closed when the checkpoint cannot honour it; the environment
     // alone is a default. Resolved once: the auto-sizers and both serving paths read it.
     std::string vision_weights_path = (qwen4_moe_type && !no_vision)
@@ -7290,8 +7377,8 @@ static int run_main(int argc, char** original_argv) {
         if (!moe_host_arg.empty() && moe_host_arg != "auto") {
             throw std::runtime_error("--moe-host-gb is Qwen4 MoE only; Gemma-4 does not use the Qwen4 host expert tier");
         }
-    } else if (!qwen4_moe_type && moe_cache.host_gb >= 0.0) {
-        throw std::runtime_error("--moe-host-gb is Qwen4 MoE only (got model_type=" + model_type + ")");
+    } else if (!qwen4_moe_type && !dsv41_type && moe_cache.host_gb >= 0.0) {
+        throw std::runtime_error("--moe-host-gb is Qwen4 MoE / DeepSeek-V4.1 only (got model_type=" + model_type + ")");
     }
     if (max_concurrent > 1 && !qwen4_full_type) {
         throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe only (got model_type=" +
@@ -7953,6 +8040,68 @@ static int run_main(int argc, char** original_argv) {
     };
 
     auto split_csv = [](const std::string& csv, const char* what) { return parse_csv_ints_named(csv, what); };
+
+    if (dsv41_type) {
+        xe2::DeepseekV41PipelineOptions po;
+        po.force_spirv = force_spirv;
+        if (pp_auto) po.pp = 0;
+        else po.pp = pp_size;
+        if (devices_csv == "all") {
+            const int nd = (int)xe2::L0Runtime::probe_devices().size();
+            for (int d = 0; d < nd; ++d) po.devices.push_back(d);
+        } else if (!devices_csv.empty()) {
+            po.devices = split_csv(devices_csv, "--devices");
+        } else if (po.pp == 1) {
+            po.devices = {device_idx};
+        }
+        if (moe_cache.host_gb > 0.0) po.host_budget_bytes = (uint64_t)(moe_cache.host_gb * 1073741824.0);
+        po.model.kernel_dir = kernel_dir;
+        po.model.max_seq_len = max_seq;
+        po.model.expert_vram_slots = expert_vram_slots;
+        po.model.engram_dirs = engram_dirs;
+        if (engram_format_arg == "auto") po.model.engram_format = xe2::DsEngramFormat::Auto;
+        else if (engram_format_arg == "fp8") po.model.engram_format = xe2::DsEngramFormat::Fp8;
+        else if (engram_format_arg == "lm4") po.model.engram_format = xe2::DsEngramFormat::Lm4;
+        else throw std::runtime_error("--engram-format must be auto, fp8 or lm4 (got " + engram_format_arg + ")");
+        xe2::DeepseekV41Pipeline pipe(model_dir, po);
+        std::printf("[deepseek_v41] %s\n", pipe.describe().c_str());
+        if (serve_mode) {
+            HttpServerConfig hc;
+            hc.host = host;
+            hc.port = port;
+            hc.cors_origin = cors_origin;
+            hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
+            hc.model_family = model_type;
+            hc.device_name = "pipeline x" + std::to_string(pipe.num_stages());
+            hc.max_seq = pipe.max_seq_len();
+            hc.default_max_tokens = default_max_tokens;
+            hc.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
+            hc.sse_keep_alive_interval = sse_keep_alive_interval;
+            hc.header_timeout_seconds = header_timeout_s;
+            hc.keep_alive_idle_seconds = keep_alive_timeout_s;
+            hc.request_timeout_seconds = request_timeout_s;
+            hc.default_sampling = sp;
+            hc.model_card_top_k = model_card_top_k;
+            hc.default_thinking = enable_thinking;
+            hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+            hc.default_thinking_token_budget = thinking_token_budget;
+            hc.thinking_budget_enforced = true;
+            hc.api_key = api_key;
+            hc.idle_exit_seconds = idle_exit_seconds;
+            hc.version = XE_SERVE_VERSION;
+            return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                GenerateStats st;
+                SessionIO io = make_server_io(req, std::move(cb), st);
+                run_dsv41_session(pipe, req.prompt_ids, req.max_tokens, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                return st;
+            });
+        }
+        Tokenizer::StreamDecoder* dec = nullptr;
+        SessionIO io = make_cli_io(dec);
+        int rc = run_dsv41_session(pipe, prompt, max_tokens, stop_on_eos, eos_ids, sp, dump_logits_path, io);
+        finish_cli_io(dec);
+        return rc;
+    }
     auto join_csv = [](const std::vector<int>& v) {
         std::string out;
         for (size_t i = 0; i < v.size(); ++i) out += (i ? "," : "") + std::to_string(v[i]);

@@ -523,6 +523,136 @@ std::vector<std::string_view> pretokenize_qwen2(std::string_view s) {
     return out;
 }
 
+// DeepSeek-V3/V4 pre-tokenizer: a Sequence of three isolating splits (tokenizer.json "pre_tokenizer"):
+//   1. \p{N}{1,3}
+//   2. [一-龥぀-ゟ゠-ヿ]+
+//   3. [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+ | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ | ?[\p{P}\p{S}]+[\r\n]*
+//      | \s*[\r\n]+ | \s+(?!\S) | \s+
+// "Isolated" keeps the unmatched gaps as pieces. \p{P} and \p{S} are approximated as "visible and not a letter,
+// mark, number or space" (no Unicode tables here); tests/test_dsv41_tokenizer.py checks it against the HF tokenizer.
+namespace {
+inline bool ds_is_ps(uint32_t c) {
+    return c >= 0x20 && !(c >= 0x7F && c <= 0x9F) && !is_unicode_space(c) && !is_unicode_letter(c) &&
+           !is_unicode_mark(c) && !is_unicode_number(c);
+}
+inline bool ds_is_cjk(uint32_t c) {
+    return (c >= 0x4E00 && c <= 0x9FA5) || (c >= 0x3040 && c <= 0x309F) || (c >= 0x30A0 && c <= 0x30FF);
+}
+inline bool ds_is_ascii_punct(uint32_t c) {
+    return c < 0x80 && std::ispunct((int)c);
+}
+inline bool ds_is_ascii_alpha(uint32_t c) { return c < 0x80 && std::isalpha((int)c); }
+
+template <typename M>
+void ds_isolate(std::string_view s, M m, std::vector<std::string_view>& out) {
+    size_t i = 0, gap = 0;
+    while (i < s.size()) {
+        const size_t len = m(s, i);
+        if (len) {
+            if (gap < i) out.push_back(s.substr(gap, i - gap));
+            out.push_back(s.substr(i, len));
+            i += len;
+            gap = i;
+        } else {
+            size_t q = i;
+            utf8_next(s, q);
+            i = q;
+        }
+    }
+    if (gap < s.size()) out.push_back(s.substr(gap));
+}
+
+size_t ds_match_digits(std::string_view s, size_t i) {
+    size_t p = i;
+    int k = 0;
+    while (p < s.size() && k < 3) {
+        size_t q = p;
+        if (!is_unicode_number(utf8_next(s, q))) break;
+        p = q;
+        ++k;
+    }
+    return p - i;
+}
+
+size_t ds_match_cjk(std::string_view s, size_t i) {
+    size_t p = i;
+    while (p < s.size()) {
+        size_t q = p;
+        if (!ds_is_cjk(utf8_next(s, q))) break;
+        p = q;
+    }
+    return p - i;
+}
+
+size_t ds_match_main(std::string_view s, size_t i) {
+    const size_t n = s.size();
+    auto peek = [&](size_t p, size_t& np) { np = p; return utf8_next(s, np); };
+    size_t p1;
+    const uint32_t c0 = peek(i, p1);
+    if (ds_is_ascii_punct(c0) && p1 < n && ds_is_ascii_alpha((unsigned char)s[p1])) {
+        size_t p = p1;
+        while (p < n && ds_is_ascii_alpha((unsigned char)s[p])) ++p;
+        return p - i;
+    }
+    auto letters_from = [&](size_t p) {
+        size_t e = p;
+        while (e < n) {
+            size_t q;
+            const uint32_t c = peek(e, q);
+            if (!is_unicode_letter(c) && !is_unicode_mark(c)) break;
+            e = q;
+        }
+        return e;
+    };
+    if (c0 != '\r' && c0 != '\n' && !is_unicode_letter(c0) && !ds_is_ps(c0)) {
+        const size_t e = letters_from(p1);
+        if (e > p1) return e - i;
+    }
+    {
+        const size_t e = letters_from(i);
+        if (e > i) return e - i;
+    }
+    {
+        size_t p = i;
+        if (c0 == ' ') p = p1;
+        size_t e = p;
+        while (e < n) {
+            size_t q;
+            if (!ds_is_ps(peek(e, q))) break;
+            e = q;
+        }
+        if (e > p) {
+            while (e < n && (s[e] == '\r' || s[e] == '\n')) ++e;
+            return e - i;
+        }
+    }
+    if (!is_unicode_space(c0)) return 0;
+    size_t ws_end = i;
+    size_t last_nl_end = 0;
+    while (ws_end < n) {
+        size_t q;
+        const uint32_t c = peek(ws_end, q);
+        if (!is_unicode_space(c)) break;
+        ws_end = q;
+        if (c == '\r' || c == '\n') last_nl_end = ws_end;
+    }
+    if (last_nl_end) return last_nl_end - i;
+    if (ws_end == n) return ws_end - i;
+    size_t last_start = i, p = i;
+    while (p < ws_end) { last_start = p; utf8_next(s, p); }
+    if (last_start > i) return last_start - i;
+    return ws_end - i;
+}
+}  // namespace
+
+std::vector<std::string_view> pretokenize_deepseek(std::string_view s) {
+    std::vector<std::string_view> a, b, out;
+    ds_isolate(s, ds_match_digits, a);
+    for (const auto& x : a) ds_isolate(x, ds_match_cjk, b);
+    for (const auto& x : b) ds_isolate(x, ds_match_main, out);
+    return out;
+}
+
 // o200k_base regex pre-tokenizer (Inkling-2-Mini):
 // [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
 // | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
@@ -911,6 +1041,8 @@ bool Tokenizer::load(const std::string& model_dir) {
         mode_ = Mode::MetaspaceFirst;
     } else if (normalizer_raw.find("\\u2581") != std::string::npos || normalizer_raw.find("\xE2\x96\x81") != std::string::npos) {
         mode_ = Mode::ReplaceSpace;
+    } else if (pretok_raw.find("][A-Za-z]+") != std::string::npos && pretok_raw.find("\\p{N}{1,3}") != std::string::npos) {
+        mode_ = Mode::ByteLevelDeepseek;
     } else if (pretok_raw.find("\\p{N}{1,3}") != std::string::npos || pretok_raw.find("p{Lu}") != std::string::npos) {
         mode_ = Mode::ByteLevelO200k;
     } else {
@@ -1070,7 +1202,8 @@ void Tokenizer::bpe_encode_bytelevel_piece(std::string_view raw_piece, BpeWorksp
 }
 
 void Tokenizer::encode_segment_bytelevel(std::string_view seg, BpeWorkspace& ws, std::vector<int32_t>& out) const {
-    auto pieces = (mode_ == Mode::ByteLevelO200k) ? pretokenize_o200k(seg) : pretokenize_qwen2(seg);
+    auto pieces = (mode_ == Mode::ByteLevelO200k) ? pretokenize_o200k(seg)
+                : (mode_ == Mode::ByteLevelDeepseek) ? pretokenize_deepseek(seg) : pretokenize_qwen2(seg);
     for (std::string_view pc : pieces) {
         if (pc.empty()) continue;
         if (pc.size() <= 64) {
@@ -1166,7 +1299,7 @@ void Tokenizer::encode_into(std::string_view text, bool add_bos, bool allow_spec
     auto flush_seg = [&](size_t from, size_t to) {
         if (from >= to) return;
         std::string_view seg = text.substr(from, to - from);
-        if (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelO200k) {
+        if (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelO200k || mode_ == Mode::ByteLevelDeepseek) {
             encode_segment_bytelevel(seg, ws, out);
         } else if (mode_ == Mode::MetaspaceFirst) {
             encode_segment_metaspace(seg, /*prepend_space=*/(from == 0), ws, out);
@@ -1229,7 +1362,7 @@ std::string Tokenizer::decode_token_bytes(int32_t id, bool skip_special) const {
     // Special tokens (when skip_special==false) emit verbatim
     if (special_ids_.count(id) > 0) return tok;
 
-    if (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelO200k) {
+    if (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelO200k || mode_ == Mode::ByteLevelDeepseek) {
         std::string out;
         out.reserve(tok.size());
         size_t i = 0;
@@ -1708,6 +1841,42 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                     if (has_tc_tok) sp("<tool_call>\n"); else dt("<tool_call>\n");
                 }
             }
+        }
+        return;
+    }
+
+    if (model_family == "deepseek_v41" || model_family == "deepseek_v41_text") {
+        // DeepSeek-V4.1 (1017 & 1214) chat_template.jinja (text turns; tools are refused above). Thinking mode opens
+        // the reply with <think>; chat mode with </think>. Reasoning of earlier assistant turns is dropped.
+        const char* budget = opt.effort == ThinkEffort::Low ? "50" : "75";
+        int last_user = -1;
+        for (size_t i = 0; i < messages.size(); ++i)
+            if (messages[i].role == "user" || (messages[i].role == "system" && i > 0)) last_user = (int)i;
+        sp("<\xEF\xBD\x9C" "begin\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>");
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            const std::string role = m.role == "developer" ? "system" : m.role;
+            if (i == 0) {
+                if (thinking || role == "system") sp("<\xEF\xBD\x9CSystem\xEF\xBD\x9C>");
+                if (thinking) sp(std::string("Reasoning Effort: ") + budget + " (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
+            }
+            if (role == "system") {
+                if (i > 0) sp("<\xEF\xBD\x9CSystem\xEF\xBD\x9C>");
+                dt(m.content);
+            } else if (role == "user") {
+                sp("<\xEF\xBD\x9CUser\xEF\xBD\x9C>");
+                dt(m.content);
+            } else if (role == "assistant") {
+                if (thinking && (int)i > last_user) { dt(m.reasoning); sp("</think>"); }
+                dt(m.content);
+                sp("<\xEF\xBD\x9C" "end\xE2\x96\x81of\xE2\x96\x81sentence\xEF\xBD\x9C>");
+            } else {
+                throw std::invalid_argument("deepseek_v41 chat template: unsupported role '" + m.role + "'");
+            }
+            const bool last = i + 1 == messages.size();
+            if ((last || messages[i + 1].role == "assistant") && (role == "user" || (role == "system" && i > 0)) &&
+                (add_gen || !last))
+                sp(std::string("<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>") + (thinking && (int)i >= last_user ? "<think>" : "</think>"));
         }
         return;
     }

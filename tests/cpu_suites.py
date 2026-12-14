@@ -185,6 +185,13 @@ SUITES = [
     cpp("test_quickstart_and_mem_summary_cpu"),
     cpp("test_nemotron_h_dflash_cpu"),
     cpp("test_nemotron_h_cli_cpu"),
+    cpp("test_dsv41_pp_plan",
+        srcs=["src/deepseek_v41_model.cpp", "src/deepseek_v41_engram.cpp", "src/l0_runtime.cpp", "src/safetensors.cpp"],
+        flags=GC + ["-lze_loader", "-pthread"]),
+    cpp("test_dsv41_exl3_cpu",
+        srcs=["src/deepseek_v41_model.cpp", "src/deepseek_v41_engram.cpp", "src/l0_runtime.cpp", "src/safetensors.cpp"],
+        flags=GC + ["-lze_loader", "-pthread"]),
+    cpp("test_cpu_cache_info_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
@@ -243,6 +250,9 @@ EXCLUDED = {
     "test_tool_calling": "needs a live server URL (the server needs a model and a GPU)",
     "test_qwen3_verify_kernels_ocl": "needs pyopencl and an Intel OpenCL runtime; prints SKIP and exits 0 without one",
     "test_qwen4_qsa_g12_ocl": "needs pyopencl and an Intel Xe2 GPU (DPAS, 2D block reads); prints SKIP and exits 0 without one",
+    "test_deepseek_v41_gpu": "needs a GPU and DeepSeek-V4.1 fixture (full forward GPU parity vs FP32 reference)",
+    "test_dsv41_exl3_gpu": "needs a GPU (end-to-end synthetic DeepSeek-V4.1 EXL3 mul1 GPU parity + 3-tier + --pp 2)",
+    "test_dsv41_tokenizer": "needs a DeepSeek-V4.1 tokenizer.json and Python transformers (run standalone against 1214/1017 tokenizer)",
 }
 
 GROUPS = ("cpp", "py", "py-torch")
