@@ -2,18 +2,18 @@
 
 Plain-English upgrade guide for humans and coding agents.
 
-> **New kernel pack required:** `87` files (`29` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`; `0 B` spill on `bmg_g21` & `bmg_g31`), SHA-256 `376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797`. A `v0.14.x` (or `v0.15.0-rc.1`/`rc.2`) pack fails closed cleanly.
+> **New kernel pack required:** `93` required files (`31` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`, `96` total with optional `qwen3_verify_shared_kv`; `0 B` spill on `bmg_g21` & `bmg_g31`), SHA-256 `6feb15bfb04517fb58948f4c188fbc2c0a4e6d8fbf443de759d6c186c8e8240c`. A `v0.14.x` (or `v0.15.0-rc.1`/`rc.2`/`rc.3`) pack fails closed cleanly.
 
 ## 1. How to Upgrade (Native or Docker)
 
-**Pre-release soak (`v0.15.0-rc.3` — leaves `main` and `:latest` untouched):**
+**Pre-release soak (`v0.15.0-rc.4` — leaves `Latest` and `:latest` untouched):**
 ```bash
-# Native Linux (downloads the verified 87-file v0.15.0-rc.3 kernel pack & compiles binary)
-git fetch --tags && git checkout v0.15.0-rc.3 && ./install.sh --install-bin
-xe-serve --version   # xe-serve 0.15.0-rc.3
+# Native Linux (downloads the verified 93-file v0.15.0-rc.4 kernel pack & compiles binary)
+git fetch --tags && git checkout v0.15.0-rc.4 && ./install.sh --install-bin
+xe-serve --version   # xe-serve 0.15.0-rc.4
 
 # Docker (GHCR — does not move :latest or :0.14)
-docker pull ghcr.io/sergiiob/xe-serve:v0.15.0-rc.3
+docker pull ghcr.io/sergiiob/xe-serve:v0.15.0-rc.4
 ```
 
 **Stable (`v0.15.0` once promoted to `main`):**
