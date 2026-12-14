@@ -3187,7 +3187,8 @@ private:
             const auto& j = *active[indices[i]];
             if (!j.dflash) continue;
             const int k = j.thinking_budget.must_force_close() ? 0
-                        : std::min({dflash_k_, j.dflash->max_draft(), max_draft_k,
+                        : std::min({engine_.cfg_.qsa_index().cap_verify_draft(j.cur_pos, dflash_k_),
+                                    j.dflash->max_draft(), max_draft_k,
                                     j.req.max_tokens - j.completion_tokens - 1, engine_.max_seq_ - j.cur_pos - 2});
             k_want[i] = (int8_t)std::max(0, k);
         }
@@ -3566,7 +3567,8 @@ private:
         const auto draft_limit = [&](const Job& j) {
             if (j.thinking_budget.must_force_close() || j.req.sampling.reports_logprobs()) return 0;
             const int remaining = j.req.max_tokens - j.completion_tokens;
-            return std::min({cap, mtp_k_, max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
+            return std::min({cap, engine_.cfg_.qsa_index().cap_verify_draft(j.cur_pos, mtp_k_),
+                             max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
         };
         int round_k = mtp_k_;
         if (adaptive_mtp_k_ && slots == 2 && primed_slots == 2) {
@@ -4524,16 +4526,17 @@ private:
                 engine_.select_slot(j->slot_id);
                 const bool do_sample = j->req.sampling.needs_cpu_selection();
                 int remaining = j->req.max_tokens - j->completion_tokens;
-                int k_want = std::min(mtp_k_, std::min(remaining - 1, engine_.max_seq_ - j->cur_pos - 2));
+                const int k_want = std::min({engine_.cfg_.qsa_index().cap_verify_draft(j->cur_pos, mtp_k_),
+                                             remaining - 1, engine_.max_seq_ - j->cur_pos - 2});
                 // Batched verification saves the target rows per slot. The shared
                 // scratch can still belong to the job that just finished.
                 if (restore_mtp_after_batch && j->mtp_primed)
                     engine_.copy_slot_mtp_h(j->slot_id, (int)j->mtp_last_toks.size());
                 restore_mtp_after_batch = false;
                 if (!j->mtp_primed || k_want <= 0) {
-                    // A final target-only step overwrites the hidden rows needed
-                    // to commit the preceding verify span to the live MTP cache.
-                    if (j->mtp_primed && slot_live_[(size_t)j->slot_id].valid)
+                    // A target-only step at the QSA boundary can be followed by more drafts.
+                    // Commit the preceding span before overwriting its hidden rows, even without a live prefix.
+                    if (j->mtp_primed && (remaining > 1 || slot_live_[(size_t)j->slot_id].valid))
                         engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
                                             (int)j->mtp_last_toks.size(), true, nullptr, false, false);
                     int next_tok = 0;
@@ -5167,7 +5170,8 @@ static int run_qwen4_session(EngineT& engine,
                 continue;
             }
         }
-        int k_want = use_mtp ? std::min(mtp_k, std::min(remaining - 1, engine.max_seq_ - pos - 2)) : 0;
+        const int k_want = use_mtp ? std::min({engine.cfg_.qsa_index().cap_verify_draft(pos, mtp_k),
+                                               remaining - 1, engine.max_seq_ - pos - 2}) : 0;
         if (k_want > 0) {
             auto td0 = std::chrono::steady_clock::now();
             std::vector<int> draft_toks(k_want);
@@ -5356,9 +5360,9 @@ static int run_qwen4_session(EngineT& engine,
             pos += 1 + n_acc;
             cur_tok = bonus;
         } else {
-            // With one output left there is no draft round to consume these
-            // rows. Commit them before the target overwrites its hidden state.
-            if (use_mtp && live_state && live_state->valid && !last_accepted_toks.empty())
+            // Commit pending rows before a target-only step. Drafting can resume
+            // immediately after the QSA boundary, even with prefix caching off.
+            if (use_mtp && !last_accepted_toks.empty() && (remaining > 1 || (live_state && live_state->valid)))
                 engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                    (int)last_accepted_toks.size(), true, nullptr, false, false);
             int next_tok = 0;
@@ -5399,12 +5403,11 @@ static int run_qwen4_session(EngineT& engine,
                 }
                 if (io.thinking_budget) io.thinking_budget->on_token(next_tok);
             }
-            if (live_state && live_state->valid) {
-                live_state->tokens.push_back(cur_tok);
-                if (use_mtp) {
-                    last_accepted_toks = {next_tok};
-                    last_accepted_pos = {pos};
-                }
+            if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
+            if (use_mtp) {
+                have_prefill_mtp_h = false;
+                last_accepted_toks = {next_tok};
+                last_accepted_pos = {pos};
             }
             decode_steps += 1;
             pos += 1;

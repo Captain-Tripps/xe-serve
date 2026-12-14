@@ -7,6 +7,8 @@
 Compares each prompt served alone by the target only (C=1, no drafter) with the same prompts sent together
 to a DFlash-2 server (C=2..4, K=7). Fails on the first divergent streamed token and requires that the batched
 run verified at least one batch of 9..16 rows (the range that needs the exact-M=1 kernels).
+With --qsa-boundary, also compare greedy text for 2,048-token inputs across the first sparse QSA row
+with one active request and a concurrent pair. Use a Qwen4 checkpoint with the default QSA geometry.
 Requires a checkpoint and a drafter. One server per mode; stop other servers on the chosen device first.
 """
 import argparse
@@ -39,6 +41,12 @@ def serve(args, slots, dflash, log_path):
            '--ngram-residency', args.ngram_residency]
     cmd += ['--dflash', args.dflash, '--dflash-k', '7'] if dflash else ['--mtp-k', '0']
     env = {**__import__('os').environ, 'XE_Q4_BATCH_STATS': '1'}
+    if args.ngram_table:
+        cmd += ['--ngram-table', args.ngram_table]
+    if args.qsa_boundary:
+        # Keep serial and paired prefill layouts identical.
+        cmd += ['--prefill-chunk', '512']
+        env['XE_NO_LAYER_MAJOR_PREFILL'] = '1'
     with log_path.open('w') as log:
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, env=env)
         try:
@@ -82,11 +90,42 @@ def stream(args, prompt, barrier=None):
     return pieces
 
 
-def concurrent(args, prompts):
+def post(args, route, payload):
+    req = Request(f'http://127.0.0.1:{args.port}/{route}', json.dumps(payload).encode(),
+                  {'Content-Type': 'application/json'})
+    with urlopen(req, timeout=600) as response:
+        return json.load(response)
+
+
+def boundary_prompts(args):
+    prompts = []
+    for name in ('test_qwen4_multislot_exactness_cpu.cpp', 'test_qwen4_live_slot_mtp_cpu.cpp'):
+        text = Path(__file__).with_name(name).read_text()
+        ids = post(args, 'tokenize', {'prompt': text})['tokens'][:2048]
+        assert len(ids) == 2048, name
+        prompts.append(ids)
+    return prompts
+
+
+def boundary_completion(args, ids, barrier=None, *, target_only=False):
+    if barrier:
+        barrier.wait(timeout=30)
+    r = post(args, 'v1/completions', dict(model='qwen4', prompt=ids, temperature=0, seed=42, max_tokens=128))
+    assert r['usage']['completion_tokens'] == 128, r['usage']
+    timings = r['timings']
+    assert timings['cache_n'] == 0, timings
+    if not target_only:
+        assert timings.get('spec_drafted', 0) > 0, timings
+    if barrier:
+        assert timings.get('spec_batched_steps', 0) > 0, timings
+    return r['choices'][0]['text']
+
+
+def concurrent(args, prompts, worker=stream):
     barrier, out = threading.Barrier(len(prompts)), {}
 
     def work(i, prompt):
-        out[i] = stream(args, prompt, barrier)
+        out[i] = worker(args, prompt, barrier)
 
     threads = [threading.Thread(target=work, args=(i, p)) for i, p in enumerate(prompts)]
     [t.start() for t in threads]
@@ -112,6 +151,8 @@ def main():
     parser.add_argument('--slots', type=int, choices=(2, 3, 4), default=2)
     parser.add_argument('--max-tokens', type=int, default=192)
     parser.add_argument('--ngram-residency', default='auto')
+    parser.add_argument('--ngram-table')
+    parser.add_argument('--qsa-boundary', action='store_true')
     parser.add_argument('--out', required=True, type=Path)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -119,8 +160,18 @@ def main():
 
     with serve(args, 1, False, args.out / 'serial.log'):
         serial = [stream(args, p) for p in prompts]
+        if args.qsa_boundary:
+            ids = boundary_prompts(args)
+            expected = [boundary_completion(args, p, target_only=True) for p in ids]
     with serve(args, args.slots, True, args.out / 'batched.log'):
         batched = concurrent(args, prompts)
+        if args.qsa_boundary:
+            single = boundary_completion(args, ids[0])
+            pair = concurrent(args, ids, boundary_completion)
+            mismatches = [i for i in range(2) if pair[i] != expected[i]]
+            assert single == expected[0] and not mismatches, (
+                f'QSA boundary mismatch: single={single != expected[0]}, paired indices={mismatches}')
+            print('QSA boundary: single and both paired completions match serial greedy text')
     log = (args.out / 'batched.log').read_text()
     verify_rows = [int(m) for m in re.findall(r'multi_slot_step M=(\d+)', log)]
     wide = [m for m in verify_rows if 9 <= m <= 16]

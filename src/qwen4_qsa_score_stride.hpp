@@ -20,6 +20,13 @@ struct Q4QsaIndexGeometry {
     constexpr int sel_groups() const { return budget / compress_ratio; }
     // First position with more complete groups than the selection holds; every earlier position attends densely.
     constexpr int first_sparse_pos() const { return (sel_groups() + 1) * compress_ratio - 1; }
+    // MTP and batched DFlash verify [pos, pos + k] using the path of the last row.
+    // Keep dense rows out of sparse attention. At the last dense position
+    // verify just the current token, then allow full drafts again.
+    constexpr int cap_verify_draft(int pos, int k) const {
+        const int first = first_sparse_pos();
+        return pos < first ? std::min(k, first - 1 - pos) : k;
+    }
     // The pooling, score, topk512 and sparse-attention kernels are compiled for these constants
     // (`(pos + 1) >> 2` groups, 512 selected groups); Qwen4Engine::load refuses every other geometry.
     constexpr bool kernels_support() const { return compress_ratio == 4 && budget == 2048; }
