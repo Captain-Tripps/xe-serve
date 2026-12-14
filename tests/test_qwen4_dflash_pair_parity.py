@@ -8,8 +8,8 @@ Compares each prompt served alone by the target only (C=1, no drafter) with the 
 to a DFlash-2 server (C=2..4, K=7). Fails on the first divergent streamed token and requires that the batched
 run verified at least one batch of 9..16 rows (the range that needs the exact-M=1 kernels).
 With --qsa-boundary, also compare greedy text for 2,048-token inputs across the first sparse QSA row
-with one active request and a concurrent pair. Use a Qwen4 checkpoint with the default QSA geometry.
-Requires a checkpoint and a drafter. One server per mode; stop other servers on the chosen device first.
+on a single-slot server, then with one and two active requests on a multi-slot server. Use a Qwen4 checkpoint with the default QSA geometry.
+Requires a checkpoint and a drafter. The boundary test starts a separate single-slot drafter; stop other servers on the chosen device first.
 """
 import argparse
 import json
@@ -39,6 +39,8 @@ def serve(args, slots, dflash, log_path):
            '--max-concurrent', str(slots), '--max-seq', '16384', '--kv-quant', 'int8', '--no-prefix-cache',
            '--no-vision', '--no-think', '--no-update-check', '--host', '127.0.0.1', '--port', str(args.port),
            '--ngram-residency', args.ngram_residency]
+    if args.tp > 1:
+        cmd += ['--tp', str(args.tp)]
     cmd += ['--dflash', args.dflash, '--dflash-k', '7'] if dflash else ['--mtp-k', '0']
     env = {**__import__('os').environ, 'XE_Q4_BATCH_STATS': '1'}
     if args.ngram_table:
@@ -147,6 +149,8 @@ def main():
     parser.add_argument('--model', required=True)
     parser.add_argument('--dflash', required=True)
     parser.add_argument('--device', type=int, default=0)
+    parser.add_argument('--tp', type=int, choices=(1, 2), default=1,
+                        help='TP=2 supports only the single-slot QSA check')
     parser.add_argument('--port', type=int, default=18973)
     parser.add_argument('--slots', type=int, choices=(2, 3, 4), default=2)
     parser.add_argument('--max-tokens', type=int, default=192)
@@ -155,14 +159,24 @@ def main():
     parser.add_argument('--qsa-boundary', action='store_true')
     parser.add_argument('--out', required=True, type=Path)
     args = parser.parse_args()
+    if args.tp == 2 and not args.qsa_boundary:
+        parser.error('--tp 2 requires --qsa-boundary')
     args.out.mkdir(parents=True, exist_ok=True)
     prompts = PROMPTS[:args.slots]
 
     with serve(args, 1, False, args.out / 'serial.log'):
-        serial = [stream(args, p) for p in prompts]
+        serial = [stream(args, p) for p in prompts] if args.tp == 1 else []
         if args.qsa_boundary:
             ids = boundary_prompts(args)
             expected = [boundary_completion(args, p, target_only=True) for p in ids]
+    if args.qsa_boundary:
+        # max_concurrent=1 dispatches to run_qwen4_dflash2_session, even over HTTP.
+        with serve(args, 1, True, args.out / 'single-slot.log'):
+            standalone = [boundary_completion(args, p) for p in ids]
+            assert standalone == expected, 'QSA boundary mismatch on the single-slot DFlash path'
+            print('QSA boundary: both single-slot completions match serial greedy text')
+        if args.tp == 2:
+            return  # Batched DFlash only supports one GPU.
     with serve(args, args.slots, True, args.out / 'batched.log'):
         batched = concurrent(args, prompts)
         if args.qsa_boundary:

@@ -52,6 +52,7 @@ constexpr bool check_verify_boundary(Q4QsaIndexGeometry idx, int first) {
     for (int pos = first - 16; pos <= first + 1; ++pos) {
         for (int k = 0; k <= 15; ++k) {
             const int n = idx.cap_verify_draft(pos, k);
+            if (idx.cap_verify_rows(pos, k + 1) != n + 1) return false;
             if (n < 0 || n > k) return false;
             if ((pos < first) != (pos + n < first)) return false;
             if (n < k && pos + n != first - 1) return false;
