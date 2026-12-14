@@ -35,7 +35,7 @@ inline CliValue cli_value(std::string_view flag) {
         "serve", "repl", "verify-w4a8", "dpas-m1", "bf16-head", "bf16-hc", "bf16-lmh",
         "no-bf16-hc", "no-bf16-lmh", "prefix-cache", "no-prefix-cache", "update-check",
         "no-update-check", "think", "no-think", "greedy", "no-greedy", "no-graph",
-        "force-spirv", "stop-on-eos", "no-mtp", "no-vision", "print-tokens"
+        "force-spirv", "stop-on-eos", "no-mtp", "no-vision", "print-tokens", "log-requests"
     };
     if (flag == "chat") return CliValue::Chat;
     if (std::ranges::find(optional_strings, flag) != std::end(optional_strings)) return CliValue::OptionalString;

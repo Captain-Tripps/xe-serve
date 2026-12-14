@@ -1494,8 +1494,25 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             }
             msgs.push_back(std::move(m));
         }
+        int explicit_bp = -1;
+        if (jbody.has("_xe_cache_breakpoint_msg_idx") && jbody.at("_xe_cache_breakpoint_msg_idx").type == JsonVal::Number) {
+            explicit_bp = (int)jbody.at("_xe_cache_breakpoint_msg_idx").as_int(-1);
+        }
+        size_t n_sys = 0;
+        while (n_sys < msgs.size() && (msgs[n_sys].role == "system" || msgs[n_sys].role == "developer")) ++n_sys;
+        const size_t desired_prefix_msgs =
+            (explicit_bp >= 0 && (size_t)(explicit_bp + 1) < msgs.size())
+                ? (size_t)(explicit_bp + 1)
+                : n_sys;
         try {
-            greq.prompt_ids = tok.encode_chat(cfg.model_family, msgs, p.chat_opt);
+            int prefix_tokens = 0;
+            greq.prompt_ids = tok.encode_chat_with_prefix(cfg.model_family, msgs, p.chat_opt,
+                                                          desired_prefix_msgs, &prefix_tokens);
+            if (prefix_tokens == 0 && explicit_bp >= 0 && (size_t)(explicit_bp + 1) < msgs.size() && n_sys > 0 &&
+                n_sys != (size_t)(explicit_bp + 1)) {
+                prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids, -1);
+            }
+            greq.system_prefix_tokens = prefix_tokens;
         } catch (const std::invalid_argument& ex) {
             e.message = ex.what();
             return false;
@@ -1511,11 +1528,6 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             }
             greq.images = std::move(rendered);
         }
-        int explicit_bp = -1;
-        if (jbody.has("_xe_cache_breakpoint_msg_idx") && jbody.at("_xe_cache_breakpoint_msg_idx").type == JsonVal::Number) {
-            explicit_bp = (int)jbody.at("_xe_cache_breakpoint_msg_idx").as_int(-1);
-        }
-        greq.system_prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids, explicit_bp);
     } else {
         if (!xe2::parse_completion_prompt(tok, jbody, allow_prompt_ids, greq.prompt_ids, e.message)) {
             return false;
@@ -1553,12 +1565,15 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
 
     int avail = context - (int)greq.prompt_ids.size();
     int64_t max_tok64 = (cfg.default_max_tokens > 0) ? (int64_t)cfg.default_max_tokens : (int64_t)avail;
+    greq.max_tokens_defaulted = true;
     if (!check_optional_number(jbody, "max_completion_tokens", e.message) ||
         !check_optional_number(jbody, "max_tokens", e.message)) return false;
     if (jbody.has("max_completion_tokens") && jbody.at("max_completion_tokens").type == JsonVal::Number) {
         max_tok64 = jbody.at("max_completion_tokens").as_int(avail);
+        greq.max_tokens_defaulted = false;
     } else if (jbody.has("max_tokens") && jbody.at("max_tokens").type == JsonVal::Number) {
         max_tok64 = jbody.at("max_tokens").as_int(avail);
+        greq.max_tokens_defaulted = false;
     }
     if (max_tok64 < 1) {
         e.message = "max_tokens must be >= 1";
@@ -1940,7 +1955,7 @@ int run_openai_http_server(
 
     StructuredVocabCache structured_vocab_cache;
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
-                                                              cfg.kv_pool_exhausted);
+                                                              cfg.kv_pool_exhausted, cfg.queue_wait);
     xe2::GpuRequestGate gpu_gate;
     const auto& history_limits = cfg.response_history;
     xe2::responses::ResponseHistory response_history(history_limits);

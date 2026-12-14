@@ -27,17 +27,20 @@ TARGETS = [
     # attn_prefill_gqa_xmx_d128.
     # 64 = 59 (v0.13.1 NemotronH + logit_mass + attn_prefill_gqa_xmx_d128) + 5 (v0.14.0 attn_gqa_xmx_d256,
     # qwen4_ms_attn_gqa_xmx_d256_s1, and 3 Llama INT8 KV kernels).
+    # 67 = 64 + 3 (Gemma-4 shared-U D512 BF16/INT8 XMX prefill + Llama D256 XMX prefill).
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     64, True, None),
+     67, True, None),
+    # 46 = 43 + 3 (ink2_moe_build_tiles32, ink2_gather_f16_rows, ink2_rel_attn_prefill_xmx).
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     43, True, None),
+     46, True, None),
     ("inkling2_ops_decode128", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     43, False, (
+     46, False, (
          "ink2_embed_norm", "ink2_rms_norm", "ink2_pair_rms_norm", "ink2_blend_rms_norm", "ink2_msg_pair_rms",
-         "ink2_attn_res", "ink2_attn_prologue_all", "ink2_rel_attn_", "ink2_sconv_", "ink2_moe_reduce_sconv",
+         "ink2_attn_res", "ink2_attn_prologue_all", "ink2_rel_attn_s", "ink2_rel_attn_decode", "ink2_rel_attn_prefill_s",
+         "ink2_rel_attn_local_1pass", "ink2_rel_attn_combine_gate_sink", "ink2_sconv_", "ink2_moe_reduce_sconv",
          "ink2_bf16_gemv_f32", "ink2_ctrl_down_bf16", "ink2_ctrl_up_f32", "ink2_router_topk",
          "ink2_nvfp4_moe_w13_swiglu", "ink2_nvfp4_moe_w2_expert",
          "ink2_mxfp8_moe_w13_swiglu", "ink2_mxfp8_moe_w2_combine", "ink2_argmax",
@@ -53,21 +56,26 @@ TARGETS = [
     ("qwen3_verify_shared_kv", "qwen3_verify_shared_kv.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      1, True, None),
+    # 8 = 6 + qwen4_loop_lr_down_xmx, qwen4_loop_lr_up_xmx (XMX tiled prefill).
     ("qwen4_loop", "qwen4_loop.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     6, True, None),
+     8, True, None),
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      11, True, None),
-    # 29 = 27 + the block-indexed INT8 draft lm_head q4df_i8_lm_head_inplace_m8 / _m16 (read in place, M <= 16).
+    # 38 = 35 + masked/row-pos multi-slot propose kernels (gconv_masked, post_inj_masked, qkv_norm_rope_pos).
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     29, True, None),
+     38, True, None),
     ("qwen4_dflash2_decode128", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     29, False, (
+     38, False, (
          "q4df_taps_gather_dev_bf16", "q4df_ctx_kv_norm_rope_store_dev_bf16",
          "q4df_ctx_kv_norm_rope_store_dev_i8",
+         "q4df_taps_gather_rows_bf16", "q4df_ctx_kv_norm_rope_store_rows_bf16",
+         "q4df_ctx_kv_norm_rope_store_rows_i8",
+         "q4df_gconv_masked_bf16", "q4df_gconv_post_add_rmsnorm_inj_masked_bf16",
+         "q4df_qkv_norm_rope_pos_bf16",
          "q4df_taps_gather_actq8_dev", "q4df_rmsnorm_actq8",
          "q4df_gconv_pre_actq8", "q4df_silu_mul_actq8",
          "q4df_attn_merge_actq8", "q4df_gconv_post_add_rmsnorm_bf16",
@@ -77,7 +85,7 @@ TARGETS = [
     # Loaded only for the drafter XMX/W4 switches; install.sh still requires it in every pack.
     ("dflash_xmx", "dflash_xmx.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     7, False, ("q4df_",)),
+     9, False, ("q4df_",)),
     ("inkling2_dspark", "inkling2_dspark.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      15, True, None),
@@ -103,12 +111,13 @@ TARGETS = [
          "hf_tq_decode", "hf_tq_dequant", "hf_tq_row_softmax", "hf_tq_lse_merge",
          "mlx_decode",
      )),
+    # 150 = 148 + q4_lora_a_proj_m8_bf16_f32, q4_lora_b_add_bt_m8_f32_bf16.
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     148, True, None),
+     150, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     148, False, (
+     150, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -144,13 +153,13 @@ TARGETS = [
          "qwen4_attn_gqa_m", "qwen4_qsa_sparse_attn_stage1_m", "qwen4_fwht256_bf16_inplace",
          "qwen4_qkv_gate_rope_ki8_vmf4", "qwen4_attn_gqa_ki8_vmf4_d256", "qwen4_qsa_sparse_s1_ki8_vmf4",
      )),
-    # 88 = 84 (v0.14.0 Wave 5B fused XeBit3 I=512/640 + v3 W4A8) + 4 (v0.13.1 NemotronH nh_moe/nh_pf_moe kernels).
+    # 89 = 88 + qwen4_moe_group_m32 (global M=17..32 grouped EXL3 MoE table).
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     88, True, None),
+     89, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable",
-     88, False, (
+     89, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",
@@ -178,7 +187,7 @@ TARGETS = [
     # concurrent slots. Pure 128-GRF decode kernels, so every kernel is on the all-kernel 0-spill gate.
     ("qwen4_multislot", "qwen4_multislot.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     14, True, None),
+     21, True, None),
     # Native EXL3 MUL1 Xe2 kernels (kernels/qwen4_exl3.cl): all 9 bitrates (b4..b16, incl. fractional b5/b7).
     # 118 = 12 prep/glue + 9 dense dec + 4 lm_head FP32 dec + 7 MoE dec (grouped M=1..16 + dual gate/up)
     #     + 6 dense i8 pre + 6 MoE i8 pre + 9 dense f16 pre + 7 MoE 128M f16 pre + 7 MoE 32M 128-GRF f16 pre

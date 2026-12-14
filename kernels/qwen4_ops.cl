@@ -14039,6 +14039,109 @@ kernel void q4_lora_b_add_f32_bf16(
     dst_bf16[di] = f32_to_bf16(bf16_to_f32(dst_bf16[di]) + upd);
 }
 
+// Multi-row A-projection (8 rows per WG, 4 subgroups = 64 lanes coalesced across H):
+// Reads A[r, H] once for up to 8 rows (8x fewer A reads on prefill, 4x wider coalescing on decode).
+// Grid: (R, ceil(M / 8), 1), Local: (64, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void q4_lora_a_proj_m8_bf16_f32(
+    global const ushort* restrict x_bf16,  // [M, H] BF16
+    global const float*  restrict A,       // [R, H] FP32 row-major
+    global float*        restrict h_out,   // [M, R] FP32 row-major
+    const int M,
+    const int H,
+    const int R
+) {
+    local float sg_sums[4 * 8];
+    const int r    = (int)get_group_id(0);
+    const int m0   = (int)get_group_id(1) * 8;
+    const int lid  = (int)get_local_id(0);        // 0..63
+    const int sg   = (int)get_sub_group_id();     // 0..3
+    const int lane = (int)get_sub_group_local_id();
+    if (r >= R || m0 >= M) return;
+    const int rm = min(8, M - m0);
+    global const float* arow = A + (long)r * H;
+    global const ushort* x0 = x_bf16 + (long)m0 * H;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    for (int k = lid; k < H; k += 64) {
+        const float av = arow[k];
+        a0 = fma(bf16_to_f32(x0[k]), av, a0);
+        if (rm > 1) a1 = fma(bf16_to_f32(x0[(long)1 * H + k]), av, a1);
+        if (rm > 2) a2 = fma(bf16_to_f32(x0[(long)2 * H + k]), av, a2);
+        if (rm > 3) a3 = fma(bf16_to_f32(x0[(long)3 * H + k]), av, a3);
+        if (rm > 4) a4 = fma(bf16_to_f32(x0[(long)4 * H + k]), av, a4);
+        if (rm > 5) a5 = fma(bf16_to_f32(x0[(long)5 * H + k]), av, a5);
+        if (rm > 6) a6 = fma(bf16_to_f32(x0[(long)6 * H + k]), av, a6);
+        if (rm > 7) a7 = fma(bf16_to_f32(x0[(long)7 * H + k]), av, a7);
+    }
+    a0 = sub_group_reduce_add(a0);
+    if (rm > 1) a1 = sub_group_reduce_add(a1);
+    if (rm > 2) a2 = sub_group_reduce_add(a2);
+    if (rm > 3) a3 = sub_group_reduce_add(a3);
+    if (rm > 4) a4 = sub_group_reduce_add(a4);
+    if (rm > 5) a5 = sub_group_reduce_add(a5);
+    if (rm > 6) a6 = sub_group_reduce_add(a6);
+    if (rm > 7) a7 = sub_group_reduce_add(a7);
+    if (lane == 0) {
+        sg_sums[sg * 8 + 0] = a0;
+        sg_sums[sg * 8 + 1] = a1;
+        sg_sums[sg * 8 + 2] = a2;
+        sg_sums[sg * 8 + 3] = a3;
+        sg_sums[sg * 8 + 4] = a4;
+        sg_sums[sg * 8 + 5] = a5;
+        sg_sums[sg * 8 + 6] = a6;
+        sg_sums[sg * 8 + 7] = a7;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < rm) {
+        h_out[(long)(m0 + lid) * R + r] =
+            (sg_sums[0 * 8 + lid] + sg_sums[1 * 8 + lid]) + (sg_sums[2 * 8 + lid] + sg_sums[3 * 8 + lid]);
+    }
+}
+
+// Coalesced, 8-row-reused B-projection fused add: BT is [R, N_out] row-major (transposed at load time).
+// Adjacent lanes read consecutive BT[r, n] floats (100% coalesced) and reuse each BT load across up to 8 rows.
+// Exact ascending r = 0..R-1 FP32 FMA order (bit-identical to q4_lora_b_add_f32_bf16).
+// Grid: (ceil(N_out / 256), ceil(M / 8), 1), Local: (256, 1, 1).
+kernel void q4_lora_b_add_bt_m8_f32_bf16(
+    global ushort*       restrict dst_bf16, // [M, dst_stride] BF16
+    global const float*  restrict BT,       // [R, N_out] FP32 row-major
+    global const float*  restrict h_in,     // [M, R] FP32 row-major
+    const int M,
+    const int dst_stride,
+    const int col_offset,
+    const int N_out,
+    const int R,
+    const float scale
+) {
+    const int n  = (int)get_group_id(0) * 256 + (int)get_local_id(0);
+    const int m0 = (int)get_group_id(1) * 8;
+    if (n >= N_out || m0 >= M) return;
+    const int rm = min(8, M - m0);
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+    global const float* hrow = h_in + (long)m0 * R;
+    for (int r = 0; r < R; ++r) {
+        const float b = BT[(long)r * N_out + n];
+        acc0 = fma(b, hrow[r], acc0);
+        if (rm > 1) acc1 = fma(b, hrow[(long)1 * R + r], acc1);
+        if (rm > 2) acc2 = fma(b, hrow[(long)2 * R + r], acc2);
+        if (rm > 3) acc3 = fma(b, hrow[(long)3 * R + r], acc3);
+        if (rm > 4) acc4 = fma(b, hrow[(long)4 * R + r], acc4);
+        if (rm > 5) acc5 = fma(b, hrow[(long)5 * R + r], acc5);
+        if (rm > 6) acc6 = fma(b, hrow[(long)6 * R + r], acc6);
+        if (rm > 7) acc7 = fma(b, hrow[(long)7 * R + r], acc7);
+    }
+    global ushort* drow = dst_bf16 + (long)m0 * dst_stride + col_offset + n;
+    drow[0] = f32_to_bf16(bf16_to_f32(drow[0]) + scale * acc0);
+    if (rm > 1) { const long o = (long)1 * dst_stride; drow[o] = f32_to_bf16(bf16_to_f32(drow[o]) + scale * acc1); }
+    if (rm > 2) { const long o = (long)2 * dst_stride; drow[o] = f32_to_bf16(bf16_to_f32(drow[o]) + scale * acc2); }
+    if (rm > 3) { const long o = (long)3 * dst_stride; drow[o] = f32_to_bf16(bf16_to_f32(drow[o]) + scale * acc3); }
+    if (rm > 4) { const long o = (long)4 * dst_stride; drow[o] = f32_to_bf16(bf16_to_f32(drow[o]) + scale * acc4); }
+    if (rm > 5) { const long o = (long)5 * dst_stride; drow[o] = f32_to_bf16(bf16_to_f32(drow[o]) + scale * acc5); }
+    if (rm > 6) { const long o = (long)6 * dst_stride; drow[o] = f32_to_bf16(bf16_to_f32(drow[o]) + scale * acc6); }
+    if (rm > 7) { const long o = (long)7 * dst_stride; drow[o] = f32_to_bf16(bf16_to_f32(drow[o]) + scale * acc7); }
+}
+
 // Runtime PEFT LoRA on lm_head (--lora with an lm_head pair): logits[m, n] += scale * sum_r BT[r, n] * t[m, r]
 // in exact FP32 with FP32 logits (no BF16 store). t = A @ h comes from q4_lora_a_proj_bf16_f32. BT is the
 // PEFT B [V, R] transposed to [R, V] at load, so the 256 lanes of a work-group read 256 consecutive floats per

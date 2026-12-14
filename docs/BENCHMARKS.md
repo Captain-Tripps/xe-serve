@@ -14,7 +14,7 @@ Native Level-Zero C++20 engine for Intel Arc Xe2. Every `tok/s` here uses **real
 - **Native B70:** `1×` / `2× Arc Pro B70` (`bmg_g31`, `30.30 GiB` usable, `608 GB/s`), one GPU locked per run, `n=3` median over seeds `42, 43, 44` (`256K` and single-shot rows are `n=1`).
 - **Sampling:** `T=1.0, P=0.95, K=20` (Qwen4, Gemma-4, Qwen3.8, Llama, Inkling-2); `K=0` on NemotronH.
 - **`VRAM-cap sim on B70`:** `--vram-cap` simulations, never native B580 / B50 / B60 receipts.
-- **Qwen4 EXL3** = `turboderp/Qwen4-35B-A3B-exl3` rev `4.17bpw_h5_ng8`. Kernel pack SHA-256 `4bc82fc671599a080120666c3a666c7e33b6823911582e33346d240f95f18c27` (`87` files).
+- **Qwen4 EXL3** = `turboderp/Qwen4-35B-A3B-exl3` rev `4.17bpw_h5_ng8`. Kernel pack SHA-256 `376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797` (`87` files).
 
 ## 2. `1× B70`, Qwen4-35B-A3B, `--kv-quant int8`, prefill / decode `tok/s`
 

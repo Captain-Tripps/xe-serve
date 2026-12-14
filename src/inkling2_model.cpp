@@ -448,6 +448,9 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_sconv_static_       = l0_.get_kernel(mod_, "ink2_sconv_static");
     k_attn_splitkv_       = l0_.get_kernel(mod_, "ink2_rel_attn_splitkv");
     k_attn_combine_       = l0_.get_kernel(mod_, "ink2_rel_attn_combine_gate_sink");
+    k_attn_pre_xmx_       = l0_.get_kernel(mod_, "ink2_rel_attn_prefill_xmx");
+    k_moe_build_tiles32_  = l0_.get_kernel(mod_, "ink2_moe_build_tiles32");
+    k_gather_f16_rows_    = l0_.get_kernel(mod_, "ink2_gather_f16_rows");
     k_argmax_             = l0_.get_kernel(mod_, "ink2_argmax");
     if (cfg_.is_exl3) {
         k_exl3_swiglu_sc_ = l0_.get_kernel(mod_, "ink2_exl3_swiglu_softcap_had128_f16");
@@ -540,6 +543,14 @@ void Inkling2Engine::load_exl3_kernels(const std::string& kernel_dir) {
     k_exl3_moe_dec_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b8"),  "exl3_mul1_moe_dec_b8");
     k_exl3_moe_dec_[5] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b10"), "exl3_mul1_moe_dec_b10");
     k_exl3_moe_dec_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b12"), "exl3_mul1_moe_dec_b12");
+
+    k_exl3_moe_pre32_f16_[0] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b4"),  "exl3_mul1_moe_pre32_f16_b4");
+    k_exl3_moe_pre32_f16_[1] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b5"),  "exl3_mul1_moe_pre32_f16_b5");
+    k_exl3_moe_pre32_f16_[2] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b6"),  "exl3_mul1_moe_pre32_f16_b6");
+    k_exl3_moe_pre32_f16_[3] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b7"),  "exl3_mul1_moe_pre32_f16_b7");
+    k_exl3_moe_pre32_f16_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b8"),  "exl3_mul1_moe_pre32_f16_b8");
+    k_exl3_moe_pre32_f16_[5] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b10"), "exl3_mul1_moe_pre32_f16_b10");
+    k_exl3_moe_pre32_f16_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_pre32_f16_b12"), "exl3_mul1_moe_pre32_f16_b12");
 
     k_exl3_dense_pre_i8_[0] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_i8_b4"),  "exl3_mul1_dense_pre_i8_b4");
     k_exl3_dense_pre_i8_[1] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_i8_b5"),  "exl3_mul1_dense_pre_i8_b5");
@@ -1003,8 +1014,10 @@ void Inkling2Engine::alloc_state_and_scratch() {
     moe_unique_exp_    = l0_.alloc_device(128 * sizeof(int));
     moe_exp_start_     = l0_.alloc_device(128 * sizeof(int));
     moe_exp_len_       = l0_.alloc_device(128 * sizeof(int));
-    moe_sorted_routes_ = l0_.alloc_device(128 * sizeof(int));
+    moe_sorted_routes_ = l0_.alloc_device((size_t)max_m_ * 8 * sizeof(int));
     moe_num_unique_    = l0_.alloc_device(sizeof(int));
+    moe_tiles_         = l0_.alloc_device((size_t)(max_m_ * 8 + 128) * 3 * sizeof(int));
+    moe_ntiles_        = l0_.alloc_device(sizeof(int));
     moe_act_           = l0_.alloc_device((size_t)max_m_ * 8 * 1152 * 2);
     moe_w2_part_       = l0_.alloc_device((size_t)max_m_ * 8 * D * 2);
     moe_out_           = l0_.alloc_device((size_t)max_m_ * D * 2);
@@ -1056,7 +1069,10 @@ void Inkling2Engine::pre_record_m1_graph() {
     const int key = (1 << 2);
     if (replay_graphs_.count(key) > 0) return;
     ze_command_list_handle_t cl = l0_.begin_record();
+    l0_.h2d(tok_ids_dev_, h_slot_toks_, sizeof(int));
+    l0_.h2d(pos_dev_, h_slot_pos_, sizeof(int));
     encode_forward(1, false, false, 0);
+    l0_.d2h(h_slot_out_, out_tok_dev_, sizeof(int));
     l0_.end_record(cl);
     replay_graphs_.emplace(key, cl);
 }
@@ -1129,6 +1145,45 @@ void Inkling2Engine::launch_exl3_moe(const Inkling2LayerWeights& lw, int M) {
     const int apply_h128 = 1;
     void* null_ptr = nullptr;
 
+    const int sg = exl3_moe_bits2_index(lw.moe_exl3.bg);
+    const int su = exl3_moe_bits2_index(lw.moe_exl3.bu);
+    const int sd = exl3_moe_bits2_index(lw.moe_exl3.bd);
+    ze_kernel_handle_t k_sc = (use_dec128_ && k_exl3_swiglu_sc_128_ != nullptr) ? k_exl3_swiglu_sc_128_ : k_exl3_swiglu_sc_;
+
+    if (M >= 2 && k_exl3_moe_pre32_f16_[(size_t)sg] && k_exl3_moe_pre32_f16_[(size_t)su] &&
+        k_exl3_moe_pre32_f16_[(size_t)sd]) {
+        // Grouped 32M FP16 XMX EXL3 MoE path (replaces ungrouped M=1 decode kernel on prefill & verify, ~10x-20x).
+        l0_.launch(k_moe_group_routes_, 1u, 1u, 1u, 128u, 1u, 1u,
+                   router_ids_, moe_unique_exp_, moe_exp_start_, moe_exp_len_,
+                   moe_sorted_routes_, moe_num_unique_, P);
+        l0_.launch(k_moe_build_tiles32_, 1u, 1u, 1u, 128u, 1u, 1u,
+                   moe_unique_exp_, moe_exp_start_, moe_exp_len_, moe_num_unique_,
+                   moe_tiles_, moe_ntiles_);
+        const int max_tiles = std::min(P, P / 32 + std::min(E, P));
+
+        l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(D / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                   mlp_in_bf16_, lw.moe_exl3.suh_gate, lw.moe_exl3.suh_up,
+                   router_ids_, moe_sorted_routes_, exl3_moe_ag_, exl3_moe_au_,
+                   P, D, E, in_div);
+        l0_.launch(k_exl3_moe_pre32_f16_[(size_t)sg], (uint32_t)(max_tiles * ((I + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
+                   exl3_moe_ag_, lw.moe_exl3.w_gate, lw.moe_exl3.svh_gate,
+                   moe_sorted_routes_, moe_tiles_, moe_ntiles_, exl3_moe_gate_, P, I, D, E, apply_h128);
+        l0_.launch(k_exl3_moe_pre32_f16_[(size_t)su], (uint32_t)(max_tiles * ((I + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
+                   exl3_moe_au_, lw.moe_exl3.w_up, lw.moe_exl3.svh_up,
+                   moe_sorted_routes_, moe_tiles_, moe_ntiles_, exl3_moe_up_, P, I, D, E, apply_h128);
+
+        l0_.launch(k_sc, (uint32_t)(I / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                   exl3_moe_gate_, exl3_moe_up_, lw.moe_exl3.suh_down, router_ids_, exl3_moe_ad_,
+                   P, I, E, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
+        // Gather exl3_moe_ad_ into permuted order (reusing exl3_moe_ag_ scratch) for grouped XMX down_proj.
+        l0_.launch(k_gather_f16_rows_, (uint32_t)((I + 127) / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                   exl3_moe_ad_, moe_sorted_routes_, exl3_moe_ag_, P, I);
+        l0_.launch(k_exl3_moe_pre32_f16_[(size_t)sd], (uint32_t)(max_tiles * ((D + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
+                   exl3_moe_ag_, lw.moe_exl3.w_down, lw.moe_exl3.svh_down,
+                   moe_sorted_routes_, moe_tiles_, moe_ntiles_, moe_w2_part_, P, D, I, E, apply_h128);
+        return;
+    }
+
     // 1. Fused Gate+Up input H128 (reads mlp_in_bf16_ ONCE for both gate & up!)
     l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(D / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
                mlp_in_bf16_, lw.moe_exl3.suh_gate, lw.moe_exl3.suh_up,
@@ -1136,9 +1191,6 @@ void Inkling2Engine::launch_exl3_moe(const Inkling2LayerWeights& lw, int M) {
                P, D, E, in_div);
 
     // 2. Gate & Up EXL3 projections (fused gy=2 single launch when bg == bu!)
-    const int sg = exl3_moe_bits2_index(lw.moe_exl3.bg);
-    const int su = exl3_moe_bits2_index(lw.moe_exl3.bu);
-    const int sd = exl3_moe_bits2_index(lw.moe_exl3.bd);
     if (sg == su) {
         l0_.launch(k_exl3_moe_dec_[(size_t)sg], (uint32_t)(I / 128), 2u, (uint32_t)P, 512u, 1u, 1u,
                    exl3_moe_ag_, lw.moe_exl3.w_gate, lw.moe_exl3.svh_gate, exl3_moe_gate_,
@@ -1156,7 +1208,6 @@ void Inkling2Engine::launch_exl3_moe(const Inkling2LayerWeights& lw, int M) {
     }
 
     // 3. Fused Inkling-2 Softcapped SwiGLU + Down suh + FWHT128 -> FP16 (128-GRF 0-spill)
-    ze_kernel_handle_t k_sc = (use_dec128_ && k_exl3_swiglu_sc_128_ != nullptr) ? k_exl3_swiglu_sc_128_ : k_exl3_swiglu_sc_;
     l0_.launch(k_sc, (uint32_t)(I / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
                exl3_moe_gate_, exl3_moe_up_, lw.moe_exl3.suh_down, router_ids_, exl3_moe_ad_,
                P, I, E, cfg_.mlp_gate_softcap, cfg_.mlp_up_softcap);
@@ -1298,8 +1349,12 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                    q_clip_buf_, rel_bias_buf_, pos_dev_,
                    M, v.kv_cap, is_local_i);
 
-        // Attention
-        if (lw.is_local) {
+        // Attention: BF16 XMX FlashAttention for prefill (M >= 16); low-latency decode/verify keeps exact 1pass/splitkv.
+        if (M >= 16 && k_attn_pre_xmx_ != nullptr) {
+            l0_.launch(k_attn_pre_xmx_, (uint32_t)((M + 7) / 8), 8u, 1u, 64u, 1u, 1u,
+                       q_clip_buf_, v.k_cache, v.v_cache, rel_bias_buf_,
+                       qside_buf_, attn_gated_buf_, pos_dev_, M, v.kv_cap, is_local_i);
+        } else if (lw.is_local) {
             l0_.launch(kd(k_attn_local_1pass_, k_attn_local_1pass_128_), 24, (uint32_t)M, 1, 128, 1, 1,
                        q_clip_buf_, v.k_cache, v.v_cache, rel_bias_buf_,
                        qside_buf_, attn_gated_buf_, pos_dev_, v.kv_cap);
@@ -1422,7 +1477,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                 }
             }
         } else {
-            bool use_grouped = (M >= 2 && M <= 16);
+            bool use_grouped = (M >= 2);
             uint32_t max_u = (uint32_t)std::min(128, M * 8);
             if (use_grouped) {
                 l0_.launch(k_moe_group_routes_, 1, 1, 1, 128, 1, 1,
@@ -1883,26 +1938,37 @@ void Inkling2Engine::forward_batch(const int* tok_ids, const int* positions, int
         throw std::runtime_error("Inkling2Engine::forward_batch verify/all_logits requires M <= 14 (16-slot sconv ring rollback bound)");
     }
 
-    l0_.h2d(tok_ids_dev_, tok_ids, (size_t)M * sizeof(int));
-    l0_.h2d(pos_dev_, &pos, sizeof(int));
-
+    int lm_M = all_logits ? M : 1;
     int graph_key = (M << 2) | (all_logits ? 2 : 0) | (capture_taps ? 1 : 0);
     if (use_graph_replay_ && M <= 16) {
-        l0_.sync();
+        std::memcpy(h_slot_toks_, tok_ids, (size_t)M * sizeof(int));
+        h_slot_pos_[0] = pos;
         auto it = replay_graphs_.find(graph_key);
         if (it == replay_graphs_.end()) {
             ze_command_list_handle_t cl = l0_.begin_record();
+            l0_.h2d(tok_ids_dev_, h_slot_toks_, (size_t)M * sizeof(int));
+            l0_.h2d(pos_dev_, h_slot_pos_, sizeof(int));
             encode_forward(M, all_logits, capture_taps, 0);
+            l0_.d2h(h_slot_out_, out_tok_dev_, (size_t)lm_M * sizeof(int));
             l0_.end_record(cl);
             it = replay_graphs_.emplace(graph_key, cl).first;
         }
         l0_.execute_recorded(it->second);
-    } else {
-        encode_forward(M, all_logits, capture_taps, 0);
-        l0_.sync();
+        if (next_toks_out) {
+            std::memcpy(next_toks_out, h_slot_out_, (size_t)lm_M * sizeof(int));
+        }
+        if (logits_out) {
+            const float* src = static_cast<const float*>(logits_buf_) +
+                               (size_t)(lm_M - 1) * cfg_.unpadded_vocab_size;
+            l0_.d2h(logits_out, src, (size_t)cfg_.unpadded_vocab_size * sizeof(float));
+            l0_.sync();
+        }
+        return;
     }
 
-    int lm_M = all_logits ? M : 1;
+    l0_.h2d(tok_ids_dev_, tok_ids, (size_t)M * sizeof(int));
+    l0_.h2d(pos_dev_, &pos, sizeof(int));
+    encode_forward(M, all_logits, capture_taps, 0);
     if (next_toks_out) {
         l0_.d2h(next_toks_out, out_tok_dev_, (size_t)lm_M * sizeof(int));
     }

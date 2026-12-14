@@ -7,7 +7,7 @@ Pick your card and RAM, copy one recipe. Every number carries its provenance tag
 ## 1. Prerequisites and upgrade
 
 1. Linux `xe` DRM driver + Intel Level Zero runtime. Your user is in `render` and `video` (`/dev/dri/renderD128` readable).
-2. **Kernel pack `v0.15.0`**: `87` files (`29` modules x `bmg_g21`, `bmg_g31`, `.spv`), SHA-256 `4bc82fc671599a080120666c3a666c7e33b6823911582e33346d240f95f18c27`. A `v0.14.x` pack or older fails closed. Refresh: `./install.sh --install-bin`, or build locally with `bash kernels/build_all.sh` (needs `intel-ocloc`). Steps: [`AGENT-UPGRADE-v0.15.0.md`](AGENT-UPGRADE-v0.15.0.md).
+2. **Kernel pack `v0.15.0`**: `87` files (`29` modules x `bmg_g21`, `bmg_g31`, `.spv`), SHA-256 `376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797`. A `v0.14.x` pack or older fails closed. Refresh: `./install.sh --install-bin`, or build locally with `bash kernels/build_all.sh` (needs `intel-ocloc`). Steps: [`AGENT-UPGRADE-v0.15.0.md`](AGENT-UPGRADE-v0.15.0.md).
 3. `xe-serve quickstart` detects your GPU and RAM and prints the exact download and launch commands.
 4. **Docker:** `docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro ghcr.io/sergiiob/xe-serve:v0.15.0 serve --model /models/Qwen4-35B-A3B-exl3-4.17 --host 0.0.0.0 --port 8000`
 

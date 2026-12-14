@@ -14,7 +14,13 @@
 
 <p align="center"><a href="README.md">English</a> · <b>简体中文</b> · <a href="README.ja.md">日本語</a></p>
 
-**`xe-serve`** 是一款独立的 C++20 大模型推理引擎：直接构建在 Intel **Level-Zero** 之上，自带预编译、0-spill（零寄存器溢出）的 **Xe2** 内核，专为 **Linux 上的 Intel Arc Battlemage 独立显卡**（`B570`、`B580`、`Pro B50`、`Pro B60`、`Pro B65`、`Pro B70`）打造。不需要 Intel oneAPI，不需要 SYCL 编译器，不需要 Python，也不需要 PyTorch。
+**`xe-serve`** 是一款独立的 C++20 大模型推理引擎：直接构建在 Intel **Level-Zero** 之上，自带预编译、硬性 **0-spill** 门禁的 **Xe2** 内核，专为 **Linux 上的 Intel Arc Battlemage 独立显卡**（`B570`、`B580`、`Pro B50`、`Pro B60`、`Pro B65`、`Pro B65 Super`、`Pro B70`）打造。
+
+- **标准 Hugging Face 权重，零私有重烘（zero baking）：** 全部 **6 大模型家族**均直接加载公开 **EXL3 (`mul1`)** 权重，无需引擎绑定的私有格式转换或百 GB 级离线预处理（原有 XeBit 档位继续零回归支持）。
+- **零 Intel oneAPI / SYCL / Python / PyTorch 依赖：** 仅需轻量 C++20 二进制（`g++` + `libze1`）与经 SHA-256 校验的 87 文件 AOT 内核包（`bmg_g21` + `bmg_g31` + SPIR-V），数秒装完，无需数 GB 编译器 SDK。
+- **覆盖全系 Battlemage 显卡与 `16 GB` 内存主机，不止于 32 GB 工作站：** 通过 `VRAM -> RAM -> O_DIRECT NVMe` 三级 MoE 流式卸载、`9.54 GiB` `LM4` PLE 表与 NVMe 前缀缓存溢出，让 `10–16 GB` 显存与普通内存 PC 同样流畅运行 `Qwen4-35B-A3B`。
+- **6 大模型家族 + 原生多模态 + Agent 三大协议：** 完整支持 Qwen4（文本 + 原生视觉 + `--loop` + `--lora` + **Glimpse v1** / DFlash-2 / `1207` MTP）、Qwen3.8/3.5（稠密 / 混合 / `180B`）、Gemma-4、NemotronH `30B-A3B`、Llama-3.1/3.3 与 Inkling-2；原生提供 **OpenAI Chat / Anthropic Messages (`/v1/messages`) / OpenAI Responses (`/v1/responses`)**、高速结构化 JSON/工具输出与 `ndiff = 0` 投机解码一致性。
+- **可验证的基准诚实度：** 所有主推吞吐均基于 **真实模型卡采样** 与 `4K -> 256K+` 全上下文曲线（绝不拿 `temp=0` 贪心刷榜），并由 `bmg_g21`/`bmg_g31` 双架构 0-spill 门禁、15 项静态 ABI/DMA 检查与 130+ CI 套件保障。
 
 > **你的机器不是 Linux + Intel Arc Battlemage 独显？**
 > - **多机局域网集群、Windows，或 Intel AI PC（Panther Lake / Lunar Lake / Arrow Lake 核显与 NPU）：** 请改用 **[Cascadia](https://github.com/labscommunity/cascadia)**（Apache-2.0）或 **[Cascadia Enterprise](https://cascadia.to)** —— Intel 分布式集群的首选运行时（在 2 台 64 GB Panther Lake AI PC 上运行 `Qwen4-35B-A3B` 预览版，实测聚合吞吐最高 **`310.1 tok/s`**）。详见 **[`docs/CASCADIA.md`](docs/CASCADIA.md)**。
@@ -75,7 +81,7 @@ xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram
 xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --max-concurrent 4 --mtp-weights $MTP --mtp-k 3 --prefill-layer-slice 2 --kv-quant int8 --max-seq 131072 --port 8000
 
-# 1x Arc Pro B65 / B70（32 GB 显存）—— 低延迟编程（单卡 1M 上下文改用 --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1）
+# 1x Arc Pro B65 / B65 Super / B70（32 GB 显存）—— 低延迟编程（单卡 1M 上下文改用 --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1）
 xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
   --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
 
@@ -137,7 +143,7 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 
 ## 帮独立开发者多测几款显卡（可选，约 3 分钟）
 
-`xe-serve` 由一名独立开发者维护，手头的测试硬件有限。如果你（或你的编程 Agent）刚在 **B570、B580、Pro B50、Pro B60、Pro B65、多卡主机或 16 GB 内存电脑** 上安装或升级了 `xe-serve`，跑一下下方这份可选的脱敏报告，就能帮我们在每个版本上横向对比各款显卡的真实采样速度：
+`xe-serve` 由一名独立开发者维护，手头的测试硬件有限。如果你（或你的编程 Agent）刚在 **B570、B580、Pro B50、Pro B60、Pro B65、Pro B65 Super、多卡主机或 16 GB 内存电脑** 上安装或升级了 `xe-serve`，跑一下下方这份可选的脱敏报告，就能帮我们在每个版本上横向对比各款显卡的真实采样速度：
 
 ```bash
 # 生成一份隐私脱敏的 Markdown + JSON 报告（不含主机名、IP 或本地路径；绝不自动上传）

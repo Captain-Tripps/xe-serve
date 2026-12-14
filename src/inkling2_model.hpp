@@ -210,6 +210,9 @@ public:
     ze_kernel_handle_t k_sconv_static_ = nullptr;
     ze_kernel_handle_t k_attn_splitkv_ = nullptr;
     ze_kernel_handle_t k_attn_combine_ = nullptr;
+    ze_kernel_handle_t k_attn_pre_xmx_ = nullptr;
+    ze_kernel_handle_t k_moe_build_tiles32_ = nullptr;
+    ze_kernel_handle_t k_gather_f16_rows_ = nullptr;
     ze_kernel_handle_t k_argmax_ = nullptr;
     ze_kernel_handle_t k_exl3_swiglu_sc_ = nullptr;
     ze_kernel_handle_t k_logit_softcap_ = nullptr;
@@ -221,6 +224,7 @@ public:
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_dec_{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_lmhead_dec_{};
     std::array<ze_kernel_handle_t, kExl3NumMoeBitrates> k_exl3_moe_dec_{};
+    std::array<ze_kernel_handle_t, kExl3NumMoeBitrates> k_exl3_moe_pre32_f16_{};
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates>  k_exl3_dense_pre_i8_{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_pre_f16_{};
 
@@ -278,8 +282,10 @@ public:
     void* moe_unique_exp_ = nullptr;     // I32 [128]
     void* moe_exp_start_ = nullptr;      // I32 [128]
     void* moe_exp_len_ = nullptr;        // I32 [128]
-    void* moe_sorted_routes_ = nullptr;  // I32 [128]
+    void* moe_sorted_routes_ = nullptr;  // I32 [max_m * 8]
     void* moe_num_unique_ = nullptr;     // I32 [1]
+    void* moe_tiles_ = nullptr;          // I32 [(max_m * 8 + 128) * 3]
+    void* moe_ntiles_ = nullptr;         // I32 [1]
     void* moe_act_ = nullptr;            // BF16 [max_m * 8, 1152]
     void* moe_w2_part_ = nullptr;        // BF16 [max_m * 8, 2304]
     void* moe_out_ = nullptr;            // BF16 [max_m, 2304]

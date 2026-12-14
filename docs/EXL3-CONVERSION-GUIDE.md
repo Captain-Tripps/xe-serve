@@ -18,7 +18,7 @@
 | Convert GPU | NVIDIA (CUDA `sm_75`+) or AMD (ROCm). exllamav3 does not run on Intel Arc: convert elsewhere, copy the folder to the Arc PC |
 | Disk | BF16 source + a work dir the size of the output + the output |
 | Time | ~0.9–1.3 h per Qwen4-35B-A3B encode on one A100 (projected from encoder throughput) |
-| Arc PC | `xe-serve` `v0.15.0`, kernel pack SHA-256 `4bc82fc671599a080120666c3a666c7e33b6823911582e33346d240f95f18c27` (`87` files) |
+| Arc PC | `xe-serve` `v0.15.0`, kernel pack SHA-256 `376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797` (`87` files) |
 
 ## 2. Install exllamav3 (`v1.7.4`)
 
@@ -72,7 +72,7 @@ xe-serve serve --model "$OUT" --ngram-table ~/models/Qwen4-35B-A3B-PLE/ngram_int
 
 `dense=…(i8_had128)` = INT8 fast spine; `(exl3)` = slower native path. The census counts the host embedding, so its bpw is higher than the repo name. Contributors: `python3 tests/release_smoke_matrix.py --model "$OUT"` (`ndiff = 0` parity) and `docs/QUANTIZING-MODELS.md` for KL.
 
-**Qwen4 vision & embedded MTP.** Upstream EXL3 Qwen4 checkpoints embed `F16` `model.visual.*` tensors and an EXL3-quantized `mtp3.safetensors`. `xe-serve` auto-disables both on startup with clear notices; pass `--vision <bf16-vision-sidecar>` for images, `--mtp-weights <qwen4_mtp_1207_xebit4.safetensors> --mtp-k 2` for MTP, or `--no-vision --no-mtp` to silence.
+**Qwen4 vision & embedded MTP.** Upstream EXL3 Qwen4 checkpoints embed `F16` + EXL3 `mul1` `model.visual.*` tensors and an EXL3-quantized `mtp3.safetensors`. `xe-serve` loads and converts embedded `F16`/EXL3 `mul1` vision weights to BF16 natively on startup (supporting both `--vision-residency vram` and `--vision-residency ram`, zero extra flags; pass `--no-vision` on 10–12 GB cards or for 1M context). Incompatible EXL3 `mtp3.safetensors` auto-disables cleanly; pass `--mtp-weights <qwen4_mtp_1207_xebit4.safetensors> --mtp-k 2` for MTP, or `--no-mtp` to silence.
 
 ## 5. Run it (all cards & 6 families)
 

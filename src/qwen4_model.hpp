@@ -632,6 +632,7 @@ public:
     ze_kernel_handle_t k_moe_x4_dn_sh_    = nullptr;
     ze_kernel_handle_t k_moe_group_m8_    = nullptr;
     ze_kernel_handle_t k_moe_group_m16_   = nullptr;
+    ze_kernel_handle_t k_moe_group_m32_   = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_grp_   = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_grp_   = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_grp_routed_ = nullptr;
@@ -756,9 +757,11 @@ public:
     ze_kernel_handle_t k_mtp_pre_norms_ = nullptr;
     ze_kernel_handle_t k_mtp_add_emb_ = nullptr;
     ze_kernel_handle_t k_bf16_to_f32_ = nullptr;
-    ze_kernel_handle_t k_lora_a_proj_ = nullptr;  // q4_lora_a_proj_bf16_f32 (runtime PEFT LoRA, --lora)
-    ze_kernel_handle_t k_lora_b_add_  = nullptr;  // q4_lora_b_add_f32_bf16
-    ze_kernel_handle_t k_lora_lmh_add_ = nullptr; // q4_lora_lmhead_add_f32 (lm_head LoRA delta in FP32 logits space)
+    ze_kernel_handle_t k_lora_a_proj_ = nullptr;      // q4_lora_a_proj_bf16_f32 (runtime PEFT LoRA, --lora)
+    ze_kernel_handle_t k_lora_a_proj_m8_ = nullptr;   // q4_lora_a_proj_m8_bf16_f32 (8-row, 64-lane coalesced A)
+    ze_kernel_handle_t k_lora_b_add_  = nullptr;      // q4_lora_b_add_f32_bf16
+    ze_kernel_handle_t k_lora_b_add_bt_m8_ = nullptr; // q4_lora_b_add_bt_m8_f32_bf16 (coalesced BT, 8-row reuse)
+    ze_kernel_handle_t k_lora_lmh_add_ = nullptr;     // q4_lora_lmhead_add_f32 (lm_head LoRA delta in FP32 logits space)
 
     // Reused kernels from qwen3_gdn.cl, xe2_ops.cl, hf_int4_kernels.cl, xebit3_kernels.cl, qwen4_moe_kernels.cl
     ze_kernel_handle_t k_gdn_conv_ = nullptr;
@@ -845,6 +848,8 @@ public:
     ze_kernel_handle_t k_loop_mixer_prep_  = nullptr;
     ze_kernel_handle_t k_loop_lr_down_     = nullptr;
     ze_kernel_handle_t k_loop_lr_up_       = nullptr;
+    ze_kernel_handle_t k_loop_lr_down_xmx_ = nullptr;
+    ze_kernel_handle_t k_loop_lr_up_xmx_   = nullptr;
     ze_kernel_handle_t k_loop_entry_fin_   = nullptr;
     ze_kernel_handle_t k_loop_mixer_fin_   = nullptr;
     void* d_loop_anchor_ = nullptr; // [max_batch_, 8192] BF16
@@ -927,6 +932,7 @@ public:
     bool last_commit_recorded_             = false;
     static constexpr int kGraphSlots = 32;   // the init_slot_pool cap: every slot replays recorded graphs
     uint64_t commit_stage_seq_[kGraphSlots] = {}; // per-slot newest deferred submission reading h_commit_pos_stage_ slice
+    uint64_t commit_batch_stage_seq_ = 0;         // newest deferred submission reading h_ms_commit_meta_
     struct CachedGraph {
         ze_command_list_handle_t commands;
         uint64_t last_submission;
@@ -1000,34 +1006,47 @@ public:
     std::unordered_map<MtpMultiSlotGraphKey, CachedGraph, MtpMultiSlotGraphKeyHash> graph_mtp_multi_slot_;
     bool mtp_batch_draft_ = true; // XE_MTP_BATCH_DRAFT=0|1 (default 1)
 
-    // Batched multi-slot pointer-table decode (kernels/qwen4_multislot.cl, 128-GRF): one launch per kernel for
-    // the M slots of a decode step, each row behind a device pointer table. Optional module: a kernel pack that
-    // predates it leaves mod_q4_ms_ null and enqueue_multi_slot_step_body keeps its per-span loop.
-    // d_ms_reg_ [8][L][32] is the slot registry (k_cache, v_cache, k_scale, v_scale, idx_raw_k_ring, idx_k_pool,
-    // conv_ring, S_state per state layer and slot id), uploaded outside graph recording once per slot-pool
-    // generation; one qwen4_ms_build_tables launch per step gathers the step's rows into d_ms_tbl_ [8][L][32]
-    // from the slot ids the host passes as scalars. Neither depends on host memory at replay.
+    // Batched multi-slot pointer-table decode/verify/commit (kernels/qwen4_multislot.cl, 128-GRF): one launch per
+    // kernel for all concurrent slots, each row/span behind a device pointer table.
+    // d_ms_reg_ [10][L][32] is the slot registry (k_cache, v_cache, k_scale, v_scale, idx_raw_k_ring, idx_k_pool,
+    // conv_ring, S_state, raw_qkv_save, ab_save per state layer and slot id), uploaded outside graph recording once
+    // per slot-pool generation; qwen4_ms_build_tables[_meta] gathers the step's rows into d_ms_tbl_ [10][L][32].
     ze_module_handle_t mod_q4_ms_ = nullptr;
-    ze_kernel_handle_t k_ms_build_        = nullptr;   // qwen4_ms_build_tables
-    ze_kernel_handle_t k_ms_gdn_core_     = nullptr;   // qwen4_ms_gdn_decode_core_m1
-    ze_kernel_handle_t k_ms_attn_s1_      = nullptr;   // qwen4_ms_attn_gqa_bf16_d256_s1
-    ze_kernel_handle_t k_ms_attn_s1_xmx_  = nullptr;   // qwen4_ms_attn_gqa_xmx_d256_s1 (256-GRF, xe2_ops)
-    ze_kernel_handle_t k_ms_attn_s1_i8_   = nullptr;   // qwen4_ms_attn_gqa_i8_d256_s1
-    ze_kernel_handle_t k_ms_attn_s2_      = nullptr;   // qwen4_ms_attn_stage2
-    ze_kernel_handle_t k_ms_qkv_rope_     = nullptr;   // qwen4_ms_qkv_gate_rope_store_bf16
-    ze_kernel_handle_t k_ms_qkv_rope_i8_  = nullptr;   // qwen4_ms_qkv_gate_rope_store_i8
-    ze_kernel_handle_t k_ms_idx_qk_prep_  = nullptr;   // qwen4_ms_idx_qk_prep
-    ze_kernel_handle_t k_ms_idx_pool_     = nullptr;   // qwen4_ms_idx_pool
-    ze_kernel_handle_t k_ms_idx_score_    = nullptr;   // qwen4_ms_idx_score_f32
-    ze_kernel_handle_t k_ms_sparse_s1_    = nullptr;   // qwen4_ms_qsa_sparse_s1
-    ze_kernel_handle_t k_ms_sparse_s1_i8_ = nullptr;   // qwen4_ms_qsa_sparse_s1_i8
-    ze_kernel_handle_t k_ms_lmh_row_      = nullptr;   // qwen4_ms_lm_head_row_w8a16 (M = 1..32 rows)
-    static constexpr int kMsRows = 32;                 // slots of one decode step a table holds
-    void* d_ms_reg_              = nullptr;            // [8][L][kMsRows] U64 slot registry
-    void* d_ms_tbl_              = nullptr;            // [8][L][kMsRows] U64 per-step pointer tables
-    uint64_t* h_ms_reg_          = nullptr;            // pinned staging of d_ms_reg_
-    std::vector<uint64_t> ms_reg_shadow_;              // host copy of what d_ms_reg_ holds
-    int ms_reg_layers_           = 0;                  // state layers the registry was built for
+    ze_kernel_handle_t k_ms_build_             = nullptr; // qwen4_ms_build_tables
+    ze_kernel_handle_t k_ms_build_meta_        = nullptr; // qwen4_ms_build_tables_meta
+    ze_kernel_handle_t k_ms_gdn_core_          = nullptr; // qwen4_ms_gdn_decode_core_m1
+    ze_kernel_handle_t k_ms_gdn_verify_        = nullptr; // qwen4_ms_gdn_verify_spans[_bf16s]
+    ze_kernel_handle_t k_ms_idx_qk_pool_spans_ = nullptr; // qwen4_ms_idx_qk_pool_spans
+    ze_kernel_handle_t k_ms_ple_commit_        = nullptr; // qwen4_ms_ple_commit_spans
+    ze_kernel_handle_t k_ms_gdn_commit_        = nullptr; // qwen4_ms_gdn_commit_spans[_bf16s]
+    ze_kernel_handle_t k_ms_attn_s1_           = nullptr; // qwen4_ms_attn_gqa_bf16_d256_s1
+    ze_kernel_handle_t k_ms_attn_s1_xmx_       = nullptr; // qwen4_ms_attn_gqa_xmx_d256_s1 (256-GRF, xe2_ops)
+    ze_kernel_handle_t k_ms_attn_s1_i8_        = nullptr; // qwen4_ms_attn_gqa_i8_d256_s1
+    ze_kernel_handle_t k_ms_attn_s2_           = nullptr; // qwen4_ms_attn_stage2
+    ze_kernel_handle_t k_ms_qkv_rope_          = nullptr; // qwen4_ms_qkv_gate_rope_store_bf16
+    ze_kernel_handle_t k_ms_qkv_rope_i8_       = nullptr; // qwen4_ms_qkv_gate_rope_store_i8
+    ze_kernel_handle_t k_ms_idx_qk_prep_       = nullptr; // qwen4_ms_idx_qk_prep
+    ze_kernel_handle_t k_ms_idx_pool_          = nullptr; // qwen4_ms_idx_pool
+    ze_kernel_handle_t k_ms_idx_score_         = nullptr; // qwen4_ms_idx_score_f32
+    ze_kernel_handle_t k_ms_sparse_s1_         = nullptr; // qwen4_ms_qsa_sparse_s1
+    ze_kernel_handle_t k_ms_sparse_s1_i8_      = nullptr; // qwen4_ms_qsa_sparse_s1_i8
+    ze_kernel_handle_t k_ms_lmh_row_           = nullptr; // qwen4_ms_lm_head_row_w8a16 (M = 1..32 rows)
+    static constexpr int kMsRows = 32;                    // slots of one decode step a table holds
+    static constexpr int kMsCols = 10;                    // columns per slot registry
+    void* d_ms_reg_              = nullptr;               // [kMsCols][L][kMsRows] U64 slot registry
+    void* d_ms_tbl_              = nullptr;               // [kMsCols][L][kMsRows] U64 per-step pointer tables
+    uint64_t* h_ms_reg_          = nullptr;               // pinned staging of d_ms_reg_
+    void* d_ms_ple_rings_        = nullptr;               // [kMsRows] U64 per-slot ple_conv_ring
+    uint64_t* h_ms_ple_rings_    = nullptr;               // pinned staging of d_ms_ple_rings_
+    void* d_ms_spans_            = nullptr;               // [kMsRows * 2] I32 verify spans {r0, n}
+    int*  h_ms_spans_            = nullptr;               // pinned staging of d_ms_spans_
+    void* d_ms_row_spans_        = nullptr;               // [kMsRows * 2] I32 per-row {r0, n}
+    int*  h_ms_row_spans_        = nullptr;               // pinned staging of d_ms_row_spans_
+    void* d_ms_commit_meta_      = nullptr;               // [kMsRows * 4] I32 {slot_id, pos0, n_commit, verify_row}
+    int*  h_ms_commit_meta_      = nullptr;               // pinned staging of d_ms_commit_meta_
+    std::vector<uint64_t> ms_reg_shadow_;                 // host copy of what d_ms_reg_ holds
+    std::vector<uint64_t> ms_ple_shadow_;                 // host copy of what d_ms_ple_rings_ holds
+    int ms_reg_layers_           = 0;                     // state layers the registry was built for
     void* ms_col(int col, int state_l) const;
     bool ms_registry_current();
     bool ms_registry_ready() const;
@@ -1154,6 +1173,12 @@ public:
     int       prefetch_pos0_ = 0;
     int       prefetch_M_ = 0;
     uint64_t  prefetch_hash_ = 0;
+    bool scheduler_ple_hint_ = false;
+    bool mtp_cache_only_enabled_ = false;
+    // Test-only counts, indexed by the scheduler slot. Empty during normal serving.
+    struct PrefillPathCounts { int prepared = 0, reused = 0, mtp_only = 0; };
+    std::vector<PrefillPathCounts> test_prefill_paths_;
+    std::vector<int> prefetch_inputs_;  // preceding two tokens + the chunk for an exact scheduler hit
     struct PrefillPrefetchHint {
         const int* full_prompt = nullptr;
         int full_prompt_len = 0;
@@ -1177,6 +1202,7 @@ public:
     ze_command_list_handle_t graph_m1_[kGraphSlots][6][2]{};
     ze_command_list_handle_t graph_verify_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
+    ze_command_list_handle_t graph_commit_batch_[kMsRows + 1]{}; // batched commit_verify_batch graph per n_slots (1..32)
     ze_command_list_handle_t graph_mtp1_[kGraphSlots][6][2]{};
     ze_command_list_handle_t graph_mtp0_[kGraphSlots][9][6][2]{};
     bool imm_dirty_ = false;
@@ -1506,7 +1532,18 @@ public:
     // Commit n_commit accepted tokens (1 <= n_commit <= M_verify) onto GDN S_state, GDN conv_ring, PLE ring, and token_history_!
     // defer (XE_ASYNC_COMMIT): a commit that replays its graph is left in flight; the next sync of the replay
     // queue completes it, and the next write to the host stage waits for it. Without graph replay it runs eagerly.
+    struct CommitSlot {
+        int slot_id = 0;
+        const int* tok_ids = nullptr;
+        int pos0 = 0;
+        int n_commit = 0;
+        int verify_row = 0;
+    };
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
+    bool can_commit_verify_batch(int n_slots) const;
+    void commit_verify_batch(const CommitSlot* items, int n_slots, bool defer = false);
+    void enqueue_commit_batch_body(int n_slots);
+    ze_command_list_handle_t get_or_record_commit_batch_graph(int n_slots);
     // Waits for every deferred replay-queue submission (session end).
     void drain_deferred() { l0_.drain_deferred(); }
     void sync_replay_queue() { l0_.sync_queue(); }
@@ -1618,7 +1655,7 @@ private:
         bool* fused = nullptr;
     };
     void launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false,
-                         bool grp_ready = false, bool grp_m16 = false, int grp_stride = 0,
+                         bool grp_ready = false, int grp_mode = 0, int grp_stride = 0,
                          const void* ids_override = nullptr, const Q4RsFuse* rs = nullptr);
     void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M);
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
@@ -1828,7 +1865,8 @@ private:
     void launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit_flag);
     void launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk, int Hv, int c_qkv, int in_stride, int z_off, int ab_stride, int commit_flag, void* out_buf, int row0 = 0);
     void launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M, int bucket, void* x_prerot = nullptr,
-                    const Q4QsaChunkShape& chunk = {}, bool exact_m1 = false, int row0 = 0);
+                    const Q4QsaChunkShape& chunk = {}, bool exact_m1 = false, int row0 = 0,
+                    bool cache_only = false);
     // Runtime PEFT LoRA (--lora): y += scale * B @ (A @ x), FP32 exact. x is always the un-rotated
     // BF16 activation of the projection; helpers no-op when their projection rank is 0.
     void launch_lora_apply(const Q4LoraDevProj& proj, const void* x, void* dst, int M,
@@ -2054,6 +2092,7 @@ public:
     // drafter's next queue sync. On the other ranks the next forward may be submitted while it still runs; the
     // barrier that opens enqueue_step_body orders the two, and the commit's host positions have their own stage.
     void commit_verify(const int* tok_ids, int pos0, int n_commit, bool defer = false, int verify_row = 0);
+    void commit_verify_batch(const Qwen4Engine::CommitSlot* items, int n_slots, bool defer = false);
     void drain_deferred() { for (auto& rk : ranks_) rk->drain_deferred(); }
     bool kv_asym() const { return ranks_[0]->kv_asym(); }
     bool mtp_batch_draft_enabled() const { return ranks_[0]->mtp_batch_draft_enabled(); }
@@ -2195,6 +2234,9 @@ public:
     // Speculative decoding (MTP / DFlash) needs the embedding on the first stage and the pre-mixer residual on the last:
     // not available across a pipeline. The stage engines load without the MTP layer, so cfg_.has_mtp is false.
     void commit_verify(const int*, int, int, bool = false, int = 0) {
+        throw std::runtime_error("Fail-closed: speculative verify/commit is not supported with --pp");
+    }
+    void commit_verify_batch(const Qwen4Engine::CommitSlot*, int, bool = false) {
         throw std::runtime_error("Fail-closed: speculative verify/commit is not supported with --pp");
     }
     void drain_deferred() {}
