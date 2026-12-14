@@ -82,7 +82,7 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `--greedy`, `--temp <T>` | model default | Use `--greedy` only for `ndiff = 0` parity, never for a published speed |
 | `--top-p <P>`, `--top-k <K>`, `--min-p <P>`, `--seed <S>` | model, `42` | Sampled Qwen4 DFlash needs `--top-k 1..64` without penalties |
 | `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `0`, `0`, `1` | `[-2,2]`, `[-2,2]`, `(0,10]` |
-| `--penalty-last-n <N>` | `0` | Use the last `N` generated tokens for presence and frequency penalties. `0` uses the full generated response. |
+| `--penalty-last-n <N>` | `64` | Use the last `N` generated tokens for presence and frequency penalties (default `64`, matching `llama.cpp`, preventing long-output penalty drift `#115`). `0` uses the full generated response. |
 | `--print-tokens`, `--stop-on-eos` | off | Raw IDs; EOS stop (on in chat) |
 
 OpenAI-compatible Chat Completions, Completions, and Responses accept
