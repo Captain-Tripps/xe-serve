@@ -4120,9 +4120,13 @@ unsigned Qwen4DFlash2Drafter::recorded_verify_mask(int K, bool topk) const {
     return mask;
 }
 
+void Qwen4DFlash2Drafter::note_propose_finish(int K, const SamplingParams& sp) {
+    verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
+}
+
 void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
                                          int* draft_out, int* q_ids_out, float* q_probs_out,
-                                         float* conf_out) {
+                                         float* conf_out, bool record_finish) {
     const int top_k = cfg_.selector_top_k;
     const RankCtx& root = *ranks_[0];
 
@@ -4180,7 +4184,7 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
                 pending[1 + step] = draft_out[step];
                 if (q_ids_out) std::memcpy(q_ids_out + (size_t)step * (size_t)top_k, local_ids, (size_t)top_k * sizeof(int));
             }
-            verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
+            if (record_finish) verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
             return;
         }
         const bool use_sel = xe_use_selector_ && h_sel_pred_cb_ && h_sel_succ_cb_ && root.h_sel_hproj_;
@@ -4311,12 +4315,12 @@ void Qwen4DFlash2Drafter::propose_finish(int K, const SamplingParams& sp, Sample
         }
 
         for (int step = 1; step < K; ++step) sample_step(step);
-        verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
+        if (record_finish) verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
         return;
     }
 
     // TP ranks always take the top-k list; one GPU takes it only for GPU top-k sampling.
-    verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
+    if (record_finish) verify_cost_->note_finish(recorded_verify_mask(K, target_.tp_size_ > 1 || sp.uses_gpu_topk()));
     // XE_DFLASH_TP=1: merge the GPUs' candidate shards here and score only the active predecessor row of each
     // step on the host (K x top_k edges instead of K x top_k^2, no second GPU round trip).
     const bool sharded = tp_size() > 1;

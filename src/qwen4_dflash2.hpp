@@ -465,8 +465,11 @@ public:
     // Returns true when submitted asynchronously on the replay queue (caller syncs before propose_finish).
     bool propose_batch_slots(const Q4DFlash2BatchSlot* slots, int n_slots);
     void sync_propose(); // waits for the replay queue of every drafter GPU
+    bool can_parallel_finish() const { return !is_xedraft_ || xe_passes_ == 1; }
+    void note_propose_finish(int K, const SamplingParams& sp);
     void propose_finish(int K, const SamplingParams& sp, Sampler& sampler,
-                        int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
+                        int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr,
+                        bool record_finish = true);
     void propose(int anchor_tok, int anchor_pos, int K, const SamplingParams& sp, Sampler& sampler,
                  int* draft_out, int* q_ids_out, float* q_probs_out, float* conf_out = nullptr);
     // 2-Block Chained DFlash-2: stages Block 1's saved self-attention K/V into uncommitted ring slots

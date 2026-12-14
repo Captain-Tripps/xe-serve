@@ -3264,28 +3264,155 @@ private:
             engine_.drain_deferred();
         }
 
-        // Phase 2: finish host selector sampling and pack the unified verify batch.
-        for (int i = 0; i < slots; ++i) {
-            auto& j = *active[indices[i]];
-            auto& draft = drafts[i];
-            draft.row = rows;
-            tokens[rows] = j.cur_tok;
-            if (draft.k_prop > 0) {
+        // Phase 2: finish host selector sampling (parallel across slots when C >= 2) and pack the unified verify batch.
+        const auto t_fin0 = std::chrono::steady_clock::now();
+        static const bool par_finish_enabled = [] {
+            const char* e = std::getenv("XE_DFLASH_PAR_FINISH");
+            return !(e != nullptr && std::string(e) == "0");
+        }();
+        struct ProposeFinishPool {
+            std::vector<std::thread> workers;
+            std::mutex mu;
+            std::condition_variable cv_work;
+            std::condition_variable cv_done;
+            std::function<void(int)> task;
+            int total_items = 0;
+            std::atomic<int> next_item{0};
+            std::atomic<int> done_items{0};
+            uint64_t gen = 0;
+            bool stop = false;
+            ProposeFinishPool() {
+                const unsigned hw = std::thread::hardware_concurrency();
+                const int nw = std::clamp(hw > 1 ? (int)hw - 1 : 1, 1, 7);
+                workers.reserve((size_t)nw);
+                for (int w = 0; w < nw; ++w) {
+                    workers.emplace_back([this] {
+                        uint64_t my_gen = 0;
+                        while (true) {
+                            {
+                                std::unique_lock<std::mutex> lk(mu);
+                                cv_work.wait(lk, [&] { return stop || gen != my_gen; });
+                                if (stop) return;
+                                my_gen = gen;
+                            }
+                            while (true) {
+                                const int idx = next_item.fetch_add(1, std::memory_order_acq_rel);
+                                if (idx >= total_items) break;
+                                task(idx);
+                                if (done_items.fetch_add(1, std::memory_order_acq_rel) + 1 == total_items) {
+                                    std::lock_guard<std::mutex> lk(mu);
+                                    cv_done.notify_one();
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            ~ProposeFinishPool() {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    stop = true;
+                }
+                cv_work.notify_all();
+                for (auto& t : workers) if (t.joinable()) t.join();
+            }
+            void run(int n, std::function<void(int)> fn) {
+                if (n <= 1) { if (n == 1) fn(0); return; }
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    task = std::move(fn);
+                    total_items = n;
+                    next_item.store(0, std::memory_order_relaxed);
+                    done_items.store(0, std::memory_order_relaxed);
+                    ++gen;
+                }
+                cv_work.notify_all();
+                // Calling thread participates immediately to avoid wake overhead on slot 0.
+                while (true) {
+                    const int idx = next_item.fetch_add(1, std::memory_order_acq_rel);
+                    if (idx >= n) break;
+                    task(idx);
+                    if (done_items.fetch_add(1, std::memory_order_acq_rel) + 1 == n) {
+                        std::lock_guard<std::mutex> lk(mu);
+                        cv_done.notify_one();
+                    }
+                }
+                if (done_items.load(std::memory_order_acquire) < n) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv_done.wait(lk, [&] { return done_items.load(std::memory_order_acquire) >= n; });
+                }
+            }
+        };
+
+        std::array<int, max_lanes> par_slots{};
+        int n_par = 0;
+        bool all_can_par = par_finish_enabled && slots >= 2;
+        if (all_can_par) {
+            for (int i = 0; i < slots; ++i) {
+                if (drafts[i].k_prop <= 0) continue;
+                auto* df = active[indices[i]]->dflash;
+                if (!df->can_parallel_finish()) { all_can_par = false; break; }
+                par_slots[(size_t)n_par++] = i;
+            }
+        }
+        if (all_can_par && n_par >= 2) {
+            std::array<std::array<int, max_draft_k>, max_lanes> draft_toks{};
+            std::array<std::array<float, max_draft_k>, max_lanes> confs{};
+            static ProposeFinishPool fin_pool;
+            fin_pool.run(n_par, [&](int pi) {
+                const int i = par_slots[(size_t)pi];
+                auto& j = *active[indices[i]];
+                auto& draft = drafts[i];
                 auto* df = j.dflash;
-                std::array<float, max_draft_k> confidence{};
                 df->propose_finish(draft.k_prop, xe2::structured_draft_sampling(j.req.sampling, j.req.structured.get()),
-                                   j.sampler, tokens.data() + rows + 1,
-                                   draft.ids.data(), draft.probs.data(), df->adaptive_k() ? confidence.data() : nullptr);
-                draft.k = df->adaptive_k() ? j.dflash_policy.choose(confidence.data(), draft.k_prop, df->verify_cost())
-                                           : draft.k_prop;
+                                   j.sampler, draft_toks[(size_t)i].data(),
+                                   draft.ids.data(), draft.probs.data(),
+                                   df->adaptive_k() ? confs[(size_t)i].data() : nullptr,
+                                   /*record_finish=*/false);
+            });
+            for (int i = 0; i < slots; ++i) {
+                auto& j = *active[indices[i]];
+                auto& draft = drafts[i];
+                draft.row = rows;
+                tokens[rows] = j.cur_tok;
+                if (draft.k_prop > 0) {
+                    auto* df = j.dflash;
+                    df->note_propose_finish(draft.k_prop, xe2::structured_draft_sampling(j.req.sampling, j.req.structured.get()));
+                    draft.k = df->adaptive_k() ? j.dflash_policy.choose(confs[(size_t)i].data(), draft.k_prop, df->verify_cost())
+                                               : draft.k_prop;
+                    std::memcpy(tokens.data() + rows + 1, draft_toks[(size_t)i].data(), (size_t)draft.k * sizeof(int));
+                }
+                for (int d = 0; d <= draft.k; ++d) {
+                    slot_ids[rows + d] = j.slot_id;
+                    positions[rows + d] = j.cur_pos + d;
+                }
+                rows += 1 + draft.k;
+                need_topk |= j.req.sampling.needs_cpu_selection() && !j.full_vocab;
+                need_full_vocab |= j.full_vocab;
             }
-            for (int d = 0; d <= draft.k; ++d) {
-                slot_ids[rows + d] = j.slot_id;
-                positions[rows + d] = j.cur_pos + d;
+        } else {
+            for (int i = 0; i < slots; ++i) {
+                auto& j = *active[indices[i]];
+                auto& draft = drafts[i];
+                draft.row = rows;
+                tokens[rows] = j.cur_tok;
+                if (draft.k_prop > 0) {
+                    auto* df = j.dflash;
+                    std::array<float, max_draft_k> confidence{};
+                    df->propose_finish(draft.k_prop, xe2::structured_draft_sampling(j.req.sampling, j.req.structured.get()),
+                                       j.sampler, tokens.data() + rows + 1,
+                                       draft.ids.data(), draft.probs.data(), df->adaptive_k() ? confidence.data() : nullptr);
+                    draft.k = df->adaptive_k() ? j.dflash_policy.choose(confidence.data(), draft.k_prop, df->verify_cost())
+                                               : draft.k_prop;
+                }
+                for (int d = 0; d <= draft.k; ++d) {
+                    slot_ids[rows + d] = j.slot_id;
+                    positions[rows + d] = j.cur_pos + d;
+                }
+                rows += 1 + draft.k;
+                need_topk |= j.req.sampling.needs_cpu_selection() && !j.full_vocab;
+                need_full_vocab |= j.full_vocab;
             }
-            rows += 1 + draft.k;
-            need_topk |= j.req.sampling.needs_cpu_selection() && !j.full_vocab;
-            need_full_vocab |= j.full_vocab;
         }
 
         const auto t_ver0 = std::chrono::steady_clock::now();
@@ -3445,14 +3572,13 @@ private:
         }();
         if (dflash_prof) {
             const double pre_ms = std::chrono::duration<double, std::milli>(t_ver0 - t_round0).count();
+            const double fin_ms = std::chrono::duration<double, std::milli>(t_ver0 - t_fin0).count();
             const double ver_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
             const double post_ms = std::chrono::duration<double, std::milli>(t_round1 - t_ver1).count();
-            int tok_emitted = 0;
-            for (int i = 0; i < slots; ++i) tok_emitted += (int)(active[indices[i]]->spec_accepted);
             std::fprintf(stderr,
-                         "[dflash-prof] C=%d M=%d rec=%llu pre_ms=%.2f ver_ms=%.2f post_ms=%.2f tot_ms=%.2f\n",
+                         "[dflash-prof] C=%d M=%d rec=%llu pre_ms=%.2f fin_ms=%.2f ver_ms=%.2f post_ms=%.2f tot_ms=%.2f\n",
                          slots, rows, (unsigned long long)(engine_.graph_records() - rec0),
-                         pre_ms, ver_ms, post_ms, pre_ms + ver_ms + post_ms);
+                         pre_ms, fin_ms, ver_ms, post_ms, pre_ms + ver_ms + post_ms);
         }
         if (slots == 1 && drafts[0].k > 0 && active[indices[0]]->dflash && !finished[0]) {
             const double verify_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
