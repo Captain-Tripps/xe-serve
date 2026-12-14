@@ -78,20 +78,27 @@ For converting your own EXL3 models and launching Gemma-4, Qwen3.8, NemotronH, L
 
 `v0.15.0-rc.4` ships full native support for **DeepSeek-V4.1-Flash** — both the **latest `1214` (`763B`, 40L, 512 routed experts)** and `1017` (`748B`) — across **EXL3 `mul1`** (`1.5–6.0 bpw`), native **FP8 + MXFP4** (`fp4`), and **XeBit3** (`xebit3_g16_v1`), with automatic multi-GPU pipeline parallelism (`--pp auto`), `0 B`-spill Xe2 XMX DPAS prefill, native **DSpark** speculative decoding (`--dspark 5`, `ndiff = 0`), and automatic **AMD X3D / large-L3** Engram caching.
 
-### Current Checkpoint Availability for the New `1214` (`763B`) — Honest Status
-- **No public calibrated low-bitrate (`2.25bpw` `mul1`) checkpoint exists yet for `1214` on Hugging Face** (as of `v0.15.0-rc.4`).
-  - **Available today for `1214`:** `PixelML/DeepSeek-V4.1-Flash-1214-EXL3-3bpw` (`mul1` 3.0bpw, `~223 GB` weights + `~203 GB` FP8 Engram — works natively in `xe-serve`, best on `128 GB+` RAM hosts) and the official **FP8 + MXFP4** release (`~320 GB` weights + `~203 GB` FP8 Engram — best on `256–512 GB` RAM hosts).
-  - **Fail-closed warning (`mcg` vs `mul1`):** Community EXL3 uploads quantized with the `mcg` codebook (such as `BobClawblaw`'s) are **rejected fail-closed** — `xe-serve` requires `mul1` EXL3 checkpoints only.
-  - **For `2× Pro B70` + `64 GB` RAM today:** `DeepSeek-V4.1-Flash-1017` calibrated **`EXL3 2.25bpw`** (`~145 GB`, `8.5 MiB`/expert) is the current sweet spot until a calibrated `1214` `2.25bpw` (`mul1`) checkpoint is published or converted via `exllamav3` (`docs/EXL3-CONVERSION-GUIDE.md`).
+### Current Checkpoint Availability for the New `1214` (`763B`) vs `1017` (`748B`) — Honest Status
+- **No pure `mul1` EXL3 checkpoint exists yet for `1214` (`763B`) on Hugging Face** (especially no calibrated low-bitrate `2.25bpw` for `2× Pro B70 + 64 GB RAM`):
+  - **Works natively on `v0.15.0-rc.4` for `1214` today:** Official **`deepseek-ai/DeepSeek-V4.1-Flash-1214`** (`FP8 + MXFP4`, `~320 GB` weights + `~203 GB` FP8 Engram — best for `256–512 GB` RAM hosts).
+  - **Watch out for incompatible `1214` uploads (fail-closed by design):**
+    - `BobClawblaw/DeepSeek-V4.1-Flash-1214-EXL3-2.5bpw-dense6bpw-mcg` uses the `mcg` codebook (only `mul1` is supported).
+    - `PixelML/DeepSeek-V4.1-Flash-1214-EXL3-3bpw` uses hybrid FP8-dense + `.mcg/.mul1` tags (fails closed on `rc.4`; hybrid support planned next).
+    - `unigilby/...-1214-SiOQ-2.9bpw-nax` / `2.1bpw` are Apple Silicon TensorFold `SiOQ`, **not** EXL3.
+- **Works natively on `v0.15.0-rc.4` today for `1017` (`748B`, pure EXL3 `mul1`):**
+  - **`2.25bpw` (`~145 GB`):** Sweet spot for **`2× Pro B70 + 64 GB RAM`** (measured live below).
+  - **`2.5bpw` (`~188 GB`):** `BobClawblaw/DeepSeek-V4.1-Flash-1017-Abyss1-EXL3-2.5bpw-dense6bpw-mul1` (great for `128 GB` RAM).
+  - **`2.9–3.07bpw` (`~210–223 GB`):** `LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-2.9bpw`, `Mia-AiLab/DeepSeek-V4.1-Flash-1017-EXL3-EAQ-v1-2.9-bpw`, `cglab-org/DeepSeek-V4.1-Flash-1017-EXL3-3.07bpw` (great for `128–256 GB` RAM).
+  - Once a pure `mul1` EXL3 `1214` checkpoint lands (or you convert via `exllamav3`, see [`docs/EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md)), it runs on the exact same flags.
 
 ### Recommended Quant, Flags & Storage by Hardware (GPU × Host RAM × NVMe)
 
 | Hardware Setup | Recommended Quant | Required NVMe Space *(Model + Engram)* | Recommended Flags (`xe-serve serve ...`) | Expected Behavior (Observed) |
 |---|---|---|---|---|
-| **2× Arc Pro B70 (`64 GB` VRAM) + `64 GB` RAM** | **`EXL3 2.25bpw`** (`1017` today; `1214` once available) | **`~350 GB`** *(FP8 Engram)* or **`~245 GB`** *(LM4 Engram)* | `--pp auto --devices 0,1 --moe-host-gb 48 --moe-direct-io --dspark 5 --max-seq 32768` | **Measured live (`T=1.0, P=0.95`):** `96.0` (cold `4K`) → **`252.0` (`8K`) → `263.7` (`16K`) → `271.0 tok/s` (`32K`)** prefill; `8.05–10.88 tok/s` decode; **`15.6–15.7 tok/s`** sustained 6K+ codegen; warm `256`-tok TTFT **`3.95 s`**. |
-| **2× Arc Pro B70 (`64 GB` VRAM) + `128 GB` RAM** | **`EXL3 2.25bpw`** (max speed) or **`1214 EXL3 3.0bpw`** (`~223 GB`) | **`~350 GB`** (`2.25bpw`) / **`~426 GB`** (`3.0bpw`) | `--pp auto --devices 0,1 --moe-host-gb 96 --moe-direct-io --dspark 5 --max-seq 32768` | Fits nearly the entire active routed expert working set in `VRAM + L2 RAM`, eliminating most NVMe expert misses. |
-| **2×–4× Arc Pro B70 + `256–512 GB` RAM** | **`1214 EXL3 3.0bpw`** or **Native `1214` FP8 + MXFP4** | **`~426 GB`** (`3.0bpw`) / **`~520 GB`** (`FP8/MXFP4`) | `--pp auto --devices 0,1 --moe-host-gb 350 --dspark 5 --max-seq 65536` *(adjust `--moe-host-gb` to `RAM - 48 GiB`)* | **100% resident in `VRAM + RAM` with zero NVMe expert misses** (`--moe-direct-io` optional once all experts fit in L1+L2). |
-| **1× Arc Pro B70 / 2× Pro B60 + `64–128 GB` RAM** | **`EXL3 2.25bpw`** (`mul1`) | **`~245–350 GB`** | `--pp auto --moe-host-gb 48 --moe-direct-io --dspark 5 --max-seq 16384` | Lower L1 VRAM cache share → heavier L2 RAM / L3 NVMe reliance; use fastest Gen4/Gen5 NVMe available. |
+| **2× Arc Pro B70 (`64 GB` VRAM) + `64 GB` RAM** | **EXL3 `2.25bpw` `mul1`** (`1017` today; `1214` once released) | **`~350 GB`** *(FP8 Engram)* or **`~245 GB`** *(LM4 Engram)* | `--pp auto --devices 0,1 --moe-host-gb 48 --moe-direct-io --dspark 5 --max-seq 32768` | **Measured live (`T=1.0, P=0.95`):** `96.0` (cold `4K`) → **`252.0` (`8K`) → `263.7` (`16K`) → `271.0 tok/s` (`32K`)** prefill; `8.05–10.88 tok/s` decode; **`15.6–15.7 tok/s`** sustained 6K+ codegen; warm `256`-tok TTFT **`3.95 s`**. |
+| **2× Arc Pro B70 (`64 GB` VRAM) + `128 GB` RAM** | **EXL3 `2.25bpw` / `2.5bpw` / `2.9bpw` `mul1`** (`1017` today; `1214` once `mul1` drops) | **`~350–415 GB`** *(w/ FP8 Engram)* | `--pp auto --devices 0,1 --moe-host-gb 96 --moe-direct-io --dspark 5 --max-seq 32768` | Fits nearly the entire active routed expert working set in `VRAM + L2 RAM`, eliminating most NVMe expert misses. |
+| **2×–4× Arc Pro B70 + `256–512 GB` RAM** | **Official `1214` FP8 + MXFP4** *(ready today!)* or EXL3 `2.9–4.0bpw` `mul1` | **`~520 GB`** (`FP8/MXFP4`) / **`~415–490 GB`** (`EXL3`) | `--pp auto --devices 0,1 --moe-host-gb 350 --dspark 5 --max-seq 65536` *(set `--moe-host-gb` to `RAM - 48 GiB`)* | **100% resident in `VRAM + RAM` with zero NVMe expert misses** (`--moe-direct-io` optional once all experts fit in L1+L2). |
+| **1× Arc Pro B70 / 2× Pro B60 + `64–128 GB` RAM** | **EXL3 `2.25bpw` `mul1`** | **`~245–350 GB`** | `--pp auto --moe-host-gb 48 --moe-direct-io --dspark 5 --max-seq 16384` | Lower L1 VRAM cache share → heavier L2 RAM / L3 NVMe reliance; use fastest Gen4/Gen5 NVMe available. |
 
 ### Where to Put Engram / PLE Tables & Practical Rules Observed
 1. **Put DeepSeek Engram (`~203 GB` FP8 or `~100 GB` LM4) on fast NVMe — NOT in Host RAM on `64–128 GB` boxes:**
@@ -128,7 +135,7 @@ For converting your own EXL3 models and launching Gemma-4, Qwen3.8, NemotronH, L
 
 **Fail-closed rules (never guess a format):** Rejects non-`mul1` codebooks (including `mcg` DeepSeek EXL3 uploads and turboderp's legacy `Llama-3.1-8B-Instruct-exl3` `4.0bpw`), unsupported expert bitrates, mixed `q/k/v` storage, `--tp 2` with `--moe-cache-slots`, `--tp 2` on non-Qwen4 EXL3 engines, and any kernel with `spillMemSize != 0`.
 
-**Known limits:** No public calibrated `1214` `EXL3 2.25bpw` (`mul1`) checkpoint exists on HF yet (`PixelML` `3.0bpw` works today; `1017` `2.25bpw` works today); NemotronH EXL3 was verified via CLI; Inkling-2 EXL3 on a synthetic checkpoint; native B570/Pro B50/Pro B60 EXL3 runs await community reports (`#151` verified native B580 EXL3 `3.65`, `#155` verified `2× B70` EXL3 `5.13`); a `2×` prompt of exactly `8,191` tokens had `1/32` token drift vs single-chunk.
+**Known limits:** No pure `mul1` EXL3 checkpoint exists on HF for `1214` yet (official `1214` FP8+MXFP4 works natively today for `256–512 GB` RAM; `1017` pure `mul1` EXL3 `2.25 / 2.5 / 2.9 / 3.07bpw` work natively today; `PixelML` hybrid FP8-dense+EXL3 and `mcg` uploads fail closed on `rc.4`); NemotronH EXL3 was verified via CLI; Inkling-2 EXL3 on a synthetic checkpoint; native B570/Pro B50/Pro B60 EXL3 runs await community reports (`#151` verified native B580 EXL3 `3.65`, `#155` verified `2× B70` EXL3 `5.13`); a `2×` prompt of exactly `8,191` tokens had `1/32` token drift vs single-chunk.
 
 ---
 
