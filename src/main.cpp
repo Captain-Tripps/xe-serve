@@ -2881,7 +2881,7 @@ public:
                                      std::to_string(engine_.max_decode_batch_) + ")");
         }
         if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
-            adaptive_mtp_k_ = mtp_k_ == 3 && xe2::env_flag_on("XE_MTP_ADAPTIVE_K");
+            adaptive_mtp_k_ = mtp_batch_k_ == 3 && xe2::env_flag_on("XE_MTP_ADAPTIVE_K");
         }
         engine_.init_slot_pool(max_slots_);
         worker_ = std::thread([this]() { run_loop(); });
@@ -3580,7 +3580,7 @@ private:
                 const auto& j = *active[idx];
                 if (xe2::q4_mtp_dense_draft(j.cur_pos, draft_limit(j), sparse)) ++dense_drafters;
             }
-            round_k = xe2::q4_mtp_round_k(mtp_k_, slots, dense_drafters, adaptive_mtp_k_);
+            round_k = xe2::q4_mtp_round_k(mtp_batch_k_, slots, dense_drafters, adaptive_mtp_k_);
         }
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
@@ -3615,7 +3615,7 @@ private:
             need_full_vocab |= j.full_vocab;
         }
 
-        const bool full_vocab_stride_mismatch = any_full_vocab_sample && (engine_.mtp_draft_vocab() != vocab);
+        const bool full_vocab_stride_mismatch = any_full_vocab_sample && (engine_.mtp_batch_host_stride() != vocab);
         const bool use_batch_mtp = xe2::q4_mtp_batch_eligible(
             primed_slots, engine_.kv_asym(), full_vocab_stride_mismatch, engine_.mtp_batch_draft_enabled());
 
@@ -3660,6 +3660,9 @@ private:
                     const size_t need_floats = (size_t)ch.lmh_slots * (size_t)vocab;
                     if (draft_full_logits.size() < need_floats) draft_full_logits.resize(need_floats);
                     draft_vocab = engine_.read_mtp_logits(draft_full_logits.data(), ch.lmh_slots);
+                    static const bool batch_stats = xe2::env_flag_on("XE_Q4_BATCH_STATS");
+                    if (batch_stats)
+                        std::fprintf(stderr, "[q4-batch] MTP draft readback rows=%d cols=%d\n", ch.lmh_slots, draft_vocab);
                 }
                 for (int s = 0; s < ch.n_slots; ++s) {
                     if (!ch.want_lmh[(size_t)s]) continue;

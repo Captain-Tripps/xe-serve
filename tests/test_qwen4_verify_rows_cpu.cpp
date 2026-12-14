@@ -86,6 +86,9 @@ static void check_mtp_options() {
     check("batch K never raises the configured limit",
           q4_mtp_batch_k(nullptr, 5) == 5 && q4_mtp_batch_k("3", 5) == 3 &&
           q4_mtp_batch_k("7", 3) == 3 && q4_mtp_batch_k("3", 0) == 0);
+    check("adaptive K sees the effective two-slot depth",
+          q4_mtp_round_k(q4_mtp_batch_k("3", 5), 2, 2, true) == 2 &&
+          q4_mtp_round_k(q4_mtp_batch_k("3", 5), 2, 2, false) == 3);
     for (const char* bad : {"", "0", "8", "3x", "-1"}) {
         bool rejected = false;
         try { (void)q4_mtp_batch_k(bad, 5); }

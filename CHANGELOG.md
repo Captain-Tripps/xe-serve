@@ -6,26 +6,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
-
-### Performance
-
-- Qwen4 EXL3 MTP can restrict **draft** logits to a vocabulary prefix with
-  `XE_EXL3_MTP_COLS`. For example, `65536` evaluates the first 65,536 tokens
-  of a 248,320-token head. Verification and normal decoding still use the
-  full target vocabulary. A smaller draft can lose acceptance on rare tokens
-  and other languages. Sampling with the same seed can produce different text.
-  The setting defaults to off (`0`). Use a multiple of 128 up to half
-  the vocabulary, on a single device without a shadow head or LM-head LoRA.
-- `XE_MTP_BATCH_K` optionally caps each draft in a multi-request Qwen4
-  HTTP verification step. For example, `--mtp-k 5` with
-  `XE_MTP_BATCH_K=3` fits two requests into eight verification rows and
-  returns to K=5 for one request. This cap never increases the configured
-  depth. Unset both variables to retain the original behavior.
-  Both options work with the existing kernel pack.
-
----
-
 ## [0.15.0] - 2026-12-13
 
 > **Native EXL3 on all six engines + Glimpse v1 drafter, new kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz` (from `v0.15.0-rc.3`), SHA-256 `376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797`: `87` files (`29` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 30th module `qwen3_verify_shared_kv` is optional). All `30` modules build with `0 B` spill on `bmg_g21` and `bmg_g31` and pass the load-time `spillMemSize == 0` gate. Upgrade steps: [`docs/AGENT-UPGRADE-v0.15.0.md`](docs/AGENT-UPGRADE-v0.15.0.md). XeBit checkpoints keep working. Every figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.
@@ -55,6 +35,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Tests: extended `tests/test_gemma4_exl3_cpu.cpp` and `tests/test_llama_inkling2_exl3_cpu.cpp` with L2-strip policy, strip-plan geometry, and source-contract checks.
 
 ### Changed
+- Qwen4 EXL3 MTP can restrict **draft** logits to a vocabulary prefix with
+  `XE_EXL3_MTP_COLS`. For example, `65536` evaluates the first 65,536 tokens
+  of a 248,320-token head. Verification and normal decoding still use the
+  full target vocabulary. A smaller draft can lose acceptance on rare tokens
+  and other languages. Sampling with the same seed can produce different text.
+  The setting defaults to off (`0`). Use a multiple of 128 up to half
+  the vocabulary, on a single device without a shadow head or LM-head LoRA.
+- `XE_MTP_BATCH_K` optionally caps each draft in a multi-request Qwen4
+  HTTP verification step. For example, `--mtp-k 5` with
+  `XE_MTP_BATCH_K=3` fits two requests into eight verification rows and
+  returns to K=5 for one request. This cap never increases the configured
+  depth. Unset both variables to retain the original behavior.
+  Both options work with the existing kernel pack.
 - **Cross-subsystem runtime & multi-engine speedups (`5×–36×` across host serving and non-Qwen4/adapter GPU paths, `0 B` spill across all 30 modules):**
   - *Serving hot paths:* `StructuredOutput` sparse/free-string mask cache, `status == 2` trimmed-suffix dedup, and `thinking_topk_unblocked` GPU top-64 fast path; `Q4PageSlabPool` 8 MiB `mmap`/`MADV_DONTNEED` slab pool + 32 MiB staged pinned bulk DMA in Tier-2 prefix snapshots (avoiding `vm.max_map_count` exhaustion); Tokenizer pre-resolved `merged_id`, direct byte LUTs, `BpeWorkspace` piece memoization, `can_split_before_metaspace_`, and single-pass `encode_chat_with_prefix` (**`22.53M tok/s` / `67.4 MB/s`** live on Qwen4 248K vocab, `418.6K` tokens in `18.58 ms`); exact monotonicity top-k heap in `Sampler::build_dist` (**`36.7×`** on `V = 248,320`, `0.55 ms` vs `20.19 ms`, `4,320/4,320` exact draws), zero-copy `suppressed_token_id`, and `Qwen4BatchScheduler` GPU `read_top64_and_mass` / bulk `read_all_logits`.
   - *Multi-engine & adapter XMX kernels (live `1× B70` verified):* Gemma-4 shared-U `D=512` BF16/INT8 XMX prefill across all variants (`4.9K` prompt `bf16-shared` **`1,604.8 -> 2,460.4 tok/s`, `1.53×`**; `int8-shared` **`1,521.8 -> 2,446.5 tok/s`, `1.61×`, zero diff**) + parallel 16-thread MoE expert loaders + 256-lane parallel `hf_moe_bucket_scan`; Llama `D=256` BF16 XMX prefill (`attn_prefill_gqa_xmx_d256`); Inkling-2 XMX relative attention prefill + grouped 32-row EXL3/NVFP4 MoE + single-sync `M <= 16` graph + DSpark XMX block attention & coalesced Markov GEMV; NemotronH DFlash XMX block attention (**`1.92×` faster draft** `8.80 -> 4.59 ms/round`, **`+18.4%` E2E** `120.61 -> 142.81 tok/s` sampled, `ndiff = 0`); Qwen4 `--loop` 32-row XMX tiled prefill (`5K` prompt `T=2` **`6,287.3 -> 7,573.3 tok/s`, `+20.5%`**, `XE_LOOP_SCALAR_PREFILL=1` rollback) and `--lora` load-time transposed `BT` coalesced 8-row-reused kernels.
