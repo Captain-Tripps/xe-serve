@@ -2730,6 +2730,9 @@ void Qwen3HybridEngine::forward_batch_tp(const int* tok_ids, const int* position
     for (size_t r = 0; r < ranks.size(); ++r) {
         Qwen3HybridEngine& e = *ranks[r];
         if (e.l0_.dma_fault_poisoned_) throw std::runtime_error("Qwen3 TP device submission failed; restart the server");
+        // Sequence-parallel prefill leaves each rank with its own rows, so MTP and DFlash taps (which read every prompt
+        // row) prefill with all-reduce instead. The two schedules are not bit-identical: --mtp-k 0 (XE_NO_MTP) and
+        // --mtp-k > 0 prefill differently under --tp 2 unless XE_Q3_TP_SP=0 (#159).
         e.tp_.active_sp = tp_.sp && M > max_decode_batch_ && aux_tap_layers_.empty() && !cfg_.has_mtp;
         e.tp_.copies.clear();
         e.verify_w4a8_ = verify_w4a8_;
@@ -3271,9 +3274,13 @@ Qwen3HybridTPGroup::Qwen3HybridTPGroup(const std::vector<int>& device_indices, b
         e->tp_.sp = sp;
         e->tp_.overlap = overlap;
     }
+    // Report the schedule forward_batch_tp runs: a loaded MTP head forces all-reduce prefill (DFlash taps, enabled
+    // later, do the same).
+    const bool mtp_ar = sp && ranks_[0]->cfg_.has_mtp;
     std::fprintf(stderr, "[Qwen3-TP%d] head=%s vocab rows/rank=%d..%d; prefill=%s\n", size,
                  ranks_[0]->lm_scales_ ? "W8A16" : "BF16", ranks_[0]->vocab_.count, ranks_.back()->vocab_.count,
-                 !sp ? "all-reduce" : overlap ? "RS/AG + aligned BCS AG/RS overlap" : "RS/AG");
+                 !sp ? "all-reduce" : mtp_ar ? "all-reduce (MTP reads every prompt row)"
+                 : overlap ? "RS/AG + aligned BCS AG/RS overlap" : "RS/AG");
     if (peer_p2p_) {
         std::vector<uint64_t> recv_ptrs, flag_ptrs, norms;
         std::vector<void*> recv;

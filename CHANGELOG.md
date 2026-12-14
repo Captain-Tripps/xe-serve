@@ -18,6 +18,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - `tools/quantize_qwen4_xebit.py` no longer stops with `NameError: name 'GPTQ' is not defined` on its first log line, in both GPTQ and `--rtn-only` modes. New `--expert-chunk-gate-up` (default `64`) and `--expert-chunk-down` (default `256`) set the GPTQ expert solve chunks, so 16 GB cards can run it (`8` / `16`); the packed output does not depend on the chunk size (`tests/test_quantize_qwen4_xebit_cpu.py`). Reported in #161 (@RedCloudSolutions).
+- Qwen3 hybrid `--tp 2`: the startup line now reports `prefill=all-reduce (MTP reads every prompt row)` when an MTP head is loaded, instead of the sequence-parallel schedule that never runs then. `--mtp-k 0` drops the MTP head (`XE_NO_MTP`) and prefills with RS/AG, `--mtp-k > 0` with all-reduce, so a greedy parity check between them compares two prefill schedules; run the `--mtp-k 0` reference with `XE_Q3_TP_SP=0` (#159). `tests/test_qwen3_tp_gpu.cpp` sets `XE_NO_MTP=1` and checks that its RS/AG arms really run RS/AG: on an MTP checkpoint they had been running all-reduce since the MTP guard landed.
 
 ---
 
