@@ -10,6 +10,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 > `XE_I8_DEC_M4=1` or `XE_MOE_ROUTER_M4=1` to enable four-row projection
 > or routing during verification. Both switches default to off. The projection
 > switch is incompatible with pipelined INT8 decode (`XE_I8_DEC_KS`).
+> To roll back the entire change, unset both switches and restart with
+> `--kernels` pointing to the original pack. The hyper-connection, INT8
+> reduction and grouped expert changes are compiled into the new pack.
 
 ---
 

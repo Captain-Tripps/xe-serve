@@ -66,10 +66,14 @@ static bool check(L0Runtime& rt, ze_kernel_handle_t ref, ze_kernel_handle_t cand
     rt.free_device(ds, signs.size());
     rt.free_device(dw, w.size() * 2);
     rt.free_device(dx, x.size() * 2);
-    if (!ok || a != b) {
+    if (!ok) {
+        std::fprintf(stderr, "guard or counter error M=%d K=%d seed=%d rotate=%d\n", M, K, seed, rotate);
+        return false;
+    }
+    if (a != b) {
         const auto diff = std::mismatch(a.begin(), a.end(), b.begin());
         std::fprintf(stderr, "%s M=%d K=%d seed=%d rotate=%d byte=%td\n",
-                     ok ? "router mismatch" : "guard or counter error", M, K, seed, rotate, diff.first - a.begin());
+                     "router mismatch", M, K, seed, rotate, diff.first - a.begin());
         return false;
     }
     return true;
