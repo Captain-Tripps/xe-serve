@@ -7,6 +7,8 @@
 One-variable tier progression (all dense GDN/QSA + shared expert in `int8_had128`,
 Hyper-Connections + `lm_head` stored BF16 and repacked to lossless W8A16 VNNI at runtime):
 
+  - `4.2` (`fast`)     : XeBit4 MoE + XeBit4 dense GDN/QSA/shared gate_up copied from the base, only
+                         `mlp.shared_expert.down_proj` in `int8_had128`
   - `4.3` (`compact`)  : XeBit3 MoE `gate_up_proj` + XeBit4 MoE `down_proj` + `int8_had128` dense/shared
   - `4.9` (`standard`) : XeBit4 MoE `gate_up_proj` + XeBit4 MoE `down_proj` + `int8_had128` dense/shared
   - `6.1` (`ultra`)    : XeBit4 MoE `gate_up_proj` + `int8_g128` MoE `down_proj` (all 40L) + `int8_had128` dense/shared
@@ -486,7 +488,11 @@ def main() -> None:
         qc["quantized_modules"] = qmods
     else:
         qc.pop("quantized_modules", None)
-    qc["dense_bits"] = {"gdn": 8, "qsa": 8, "shared": 8, "hc": 16}
+    # dense_bits declares the width of q_pack (XeBit) dense modules; tools/xe_census.py fails closed when it
+    # disagrees with the q/u shape. `fast` keeps the base XeBit4 dense modules, so they are 4-bit; its one
+    # INT8 module (shared_expert.down_proj) carries .i8_weight under the checkpoint-wide `int8` default.
+    dense_q = 4 if tier_key == "fast" else 8
+    qc["dense_bits"] = {"gdn": dense_q, "qsa": dense_q, "shared": dense_q, "hc": 16}
     qc["moe_bits"] = {
         "gate_up": 8 if moe_gu_i8 else (3 if moe_gu_x3 else 4),
         "down": 8 if moe_dn_i8 else 4,
