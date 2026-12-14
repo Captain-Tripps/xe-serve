@@ -274,7 +274,7 @@ static void build_synthetic_exl3_dir(const fs::path& dir) {
         add_exl3_tensor(main_entries, p + "ffn.shared_experts.w3", inter, H, 8, 0.03f, rng);
         add_exl3_tensor(main_entries, p + "ffn.shared_experts.w2", H, inter, 8, 0.03f, rng);
 
-        const int exp_b2 = (l % 2 == 0) ? 4 : 5; // 2.0 bpw on L0/L2, 2.5 bpw on L1/L3
+        const int exp_b2 = (l == 0) ? 3 : ((l % 2 == 0) ? 4 : 5); // 1.5 bpw on L0, 2.0 bpw on L2, 2.5 bpw on L1/L3
         for (int e = 0; e < E; ++e) {
             const std::string ep = p + "ffn.experts." + std::to_string(e) + ".";
             add_exl3_tensor(main_entries, ep + "w1", inter, H, exp_b2, 0.03f, rng);
@@ -328,7 +328,7 @@ static void part1_exl3_kernel_parity(L0Runtime& rt, const std::string& kdir) {
 
     std::mt19937 rng(1337u);
     const int K = 256, N = 256;
-    for (int bits2 : {4, 5, 8, 12}) {
+    for (int bits2 : {3, 4, 5, 8, 12}) {
         const int tk = K / 16, tn = N / 16, nw16 = 8 * bits2;
         std::vector<uint16_t> raw((size_t)tk * tn * nw16);
         for (auto& w : raw) w = (uint16_t)(rng() & 0xFFFFu);
@@ -476,6 +476,87 @@ int main(int argc, char** argv) {
         std::printf("[G5] EXL3 --pp 2 pipeline (across compressed KV + indexer hand-off)\n");
         check_exact(run_case(2, -1, 0), "--pp 2 resident");
         check_exact(run_case(2, 4, 1ull << 20), "--pp 2 + 3-tier offload");
+
+        // G6: Direct GPU dsv41_exl3_repack (with fused suh/svh copy) vs CPU exl3_pack_supertile across b3..b12
+        std::printf("[G6] Direct GPU dsv41_exl3_repack vs CPU exl3_pack_supertile (b3..b12 + fused suh/svh)\n");
+        {
+            L0Runtime rt(dev);
+            ze_module_handle_t mod = rt.load_module(kdir, "deepseek_v41_ops");
+            ze_kernel_handle_t k_rep = rt.get_kernel(mod, "dsv41_exl3_repack");
+            std::mt19937 rrng(1337);
+            const int rk = 256, rn = 256;
+            for (int bits2 : {3, 4, 5, 6, 7, 8, 10, 12}) {
+                const int tk = rk / 16, tn = rn / 16, nw16 = 8 * bits2;
+                std::vector<uint16_t> raw((size_t)tk * (size_t)tn * (size_t)nw16);
+                for (auto& v : raw) v = (uint16_t)(rrng() & 0xFFFFu);
+                std::vector<uint16_t> suh((size_t)rk), svh((size_t)rn);
+                for (auto& v : suh) v = (uint16_t)(rrng() & 0xFFFFu);
+                for (auto& v : svh) v = (uint16_t)(rrng() & 0xFFFFu);
+                std::vector<uint32_t> cpu_pack;
+                exl3_pack_supertile(raw.data(), rk, rn, bits2, cpu_pack, 1);
+
+                void* d_raw = rt.alloc_device(raw.size() * 2, 256);
+                void* d_out = rt.alloc_device(cpu_pack.size() * 4, 256);
+                void* d_suh_s = rt.alloc_device(suh.size() * 2, 256);
+                void* d_suh_d = rt.alloc_device(suh.size() * 2, 256);
+                void* d_svh_s = rt.alloc_device(svh.size() * 2, 256);
+                void* d_svh_d = rt.alloc_device(svh.size() * 2, 256);
+                rt.h2d(d_raw, raw.data(), raw.size() * 2);
+                rt.h2d(d_suh_s, suh.data(), suh.size() * 2);
+                rt.h2d(d_svh_s, svh.data(), svh.size() * 2);
+                const uint64_t total_wi = (uint64_t)(rk >> 7) * (uint64_t)(rn >> 4) * 8ULL;
+                const uint32_t gx = (uint32_t)((total_wi + 255ULL) / 256ULL);
+                rt.launch(k_rep, gx, 1u, 1u, 256u, 1u, 1u,
+                          d_raw, d_out, rk, rn, bits2,
+                          d_suh_s, d_suh_d, rk, d_svh_s, d_svh_d, rn);
+                std::vector<uint32_t> gpu_pack(cpu_pack.size(), 0);
+                std::vector<uint16_t> gpu_suh(suh.size(), 0), gpu_svh(svh.size(), 0);
+                rt.d2h(gpu_pack.data(), d_out, gpu_pack.size() * 4);
+                rt.d2h(gpu_suh.data(), d_suh_d, gpu_suh.size() * 2);
+                rt.d2h(gpu_svh.data(), d_svh_d, gpu_svh.size() * 2);
+                rt.sync();
+                rt.free_device(d_raw, raw.size() * 2);
+                rt.free_device(d_out, cpu_pack.size() * 4);
+                rt.free_device(d_suh_s, suh.size() * 2);
+                rt.free_device(d_suh_d, suh.size() * 2);
+                rt.free_device(d_svh_s, svh.size() * 2);
+                rt.free_device(d_svh_d, svh.size() * 2);
+                const bool ok_pack = (gpu_pack == cpu_pack);
+                const bool ok_meta = (gpu_suh == suh && gpu_svh == svh);
+                CHECK(ok_pack && ok_meta, "G6 dsv41_exl3_repack bits2=%d mismatch (pack=%d meta=%d)",
+                      bits2, ok_pack ? 1 : 0, ok_meta ? 1 : 0);
+            }
+        }
+
+        // G7: Verify + rollback parity against serial greedy (ndiff == 0)
+        std::printf("[G7] Multi-token verify + rollback parity vs serial greedy\n");
+        {
+            DeepseekV41PipelineOptions po;
+            po.devices = {dev};
+            po.pp = 1;
+            po.model.kernel_dir = kdir;
+            po.model.max_seq_len = 128;
+            po.model.expert_vram_slots = 4;
+            po.host_budget_bytes = 1ull << 20;
+            DeepseekV41Pipeline p(work.string(), po);
+            std::vector<float> lg_pref;
+            int t0 = p.forward(prompt, 0, &lg_pref);
+            CHECK(t0 == r_res.toks[0], "G7 prefill token mismatch");
+            // Speculatively verify [t0, wrong1, wrong2, wrong3] -> accept only t0 (keep_pos = 38), rollback!
+            std::vector<float> lg_ver;
+            (void)p.forward({t0, (t0 + 1) % 256, (t0 + 2) % 256, (t0 + 3) % 256}, (int)prompt.size(), &lg_ver, true);
+            p.rollback((int)prompt.size() + 1);
+            // Next serial decode at pos = 38 must match r_res.logits[2] bit-for-bit!
+            std::vector<float> lg_next;
+            int t1 = r_res.toks[1];
+            int t2 = p.forward({t1}, (int)prompt.size() + 1, &lg_next);
+            size_t nd = 0;
+            for (size_t i = 0; i < lg_next.size(); ++i) {
+                nd += (std::memcmp(&lg_next[i], &r_res.logits[2][i], 4) != 0);
+            }
+            std::printf("  rollback post-decode: tok=%d (ref %d), ndiff=%zu / %zu\n", t2, r_res.toks[2], nd, lg_next.size());
+            CHECK(nd == 0 && t2 == r_res.toks[2], "G7 verify+rollback diverged from serial greedy (%zu logits)", nd);
+        }
     } catch (const std::exception& e) {
         std::printf("EXCEPTION: %s\n", e.what());
         ++g_fail;

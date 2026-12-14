@@ -6458,11 +6458,13 @@ static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const st
         [] {});
 }
 
-// DeepSeek-V4.1-Flash: the engine prefills the whole prompt from position 0, then decodes one token per call (batch
-// 1, no prefix reuse), across every pipeline stage.
+// DeepSeek-V4.1-Flash: prefills the prompt from position 0, then decodes across pipeline stages
+// (with native DSpark mtp.0..2 speculative decoding when dspark_k > 0 and weights are loaded).
 static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
                              const std::vector<int>& prompt,
                              int max_tokens,
+                             int dspark_k,
+                             int prefill_chunk,
                              bool stop_on_eos,
                              const std::set<int>& eos_ids,
                              const xe2::SamplingParams& sp,
@@ -6475,11 +6477,15 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
     if (n_prompt < 1 || n_prompt >= max_seq) throw std::runtime_error("deepseek_v41: prompt must be 1.." + std::to_string(max_seq - 1) + " tokens");
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool want_logits = do_sample || !dump_logits_path.empty();
+    const bool use_dspark = dspark_k > 0 && pipe.has_dspark() && io.structured == nullptr && !sp.reports_logprobs() && !io.thinking_budget;
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits;
     if (prefill_aborted(io, 0, n_prompt, std::chrono::steady_clock::now())) return 0;
     auto t0 = std::chrono::steady_clock::now();
-    int tok = pipe.forward(std::vector<int32_t>(prompt.begin(), prompt.end()), 0, want_logits ? &logits : nullptr);
+    int tok = pipe.prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), prefill_chunk,
+                           want_logits ? &logits : nullptr, use_dspark,
+                           [&]() { return io.should_abort(); });
+    if (tok < 0 && io.should_abort()) return 0;
     tok = budgeted_token(io, [&] {
         return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
                          : tok;
@@ -6492,8 +6498,9 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         if (!io.quiet) std::printf("[dump] Wrote %d FP32 logits to %s\n", vocab, dump_logits_path.c_str());
     }
     if (!io.quiet) {
-        std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n", sp.temperature, sp.top_p, sp.top_k,
-                    (unsigned long long)sp.seed, do_sample ? "sampled" : "greedy");
+        std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s%s)\n", sp.temperature, sp.top_p, sp.top_k,
+                    (unsigned long long)sp.seed, do_sample ? "sampled" : "greedy",
+                    use_dspark ? ", dspark" : "");
         std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n", n_prompt, prefill_ms,
                     n_prompt * 1000.0 / prefill_ms, tok);
     }
@@ -6501,24 +6508,133 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
     bool hit_eos = false;
     emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
     int pos = n_prompt;
+    int total_drafted = 0, total_accepted = 0, dspark_steps = 0;
+    double draft_ms = 0.0, verify_ms = 0.0;
+    int acc_start_prev = n_prompt, n_acc_prev = 0;
+    auto argmax_row = [&](const float* row) {
+        int best = 0;
+        float best_v = -std::numeric_limits<float>::infinity();
+        for (int v = 0; v < vocab; ++v) {
+            if (std::isfinite(row[v]) && row[v] > best_v) { best_v = row[v]; best = v; }
+        }
+        return best;
+    };
     auto t1 = std::chrono::steady_clock::now();
-    while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
-        if (io.should_abort()) { hit_eos = true; break; }
-        tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
-        tok = budgeted_token(io, [&] {
-            return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
-                             : tok;
-        });
-        ++pos;
-        gen.push_back(tok);
-        emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
+    if (use_dspark) {
+        std::vector<int> draft_toks;
+        std::vector<std::vector<int>> q_ids;
+        std::vector<std::vector<float>> q_probs;
+        std::vector<float> logits_all;
+        const int block_sz = pipe.config().dspark_block_size;
+        while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
+            if (io.should_abort()) { hit_eos = true; break; }
+            const int rem = std::min(max_tokens - (int)gen.size(), max_seq - pos);
+            const int k_cur = std::min(dspark_k, std::min(block_sz, rem - 1));
+            if (k_cur < 1 || pos + block_sz > max_seq || pos + 1 + k_cur > max_seq) {
+                tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
+                if (do_sample) tok = sampler.sample_one(logits.data(), vocab, sp);
+                ++pos;
+                gen.push_back(tok);
+                emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
+                continue;
+            }
+            auto td0 = std::chrono::steady_clock::now();
+            pipe.dspark_propose(tok, n_acc_prev, acc_start_prev, k_cur, sp, sampler, !do_sample, draft_toks, q_ids, q_probs);
+            draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+            const int k_got = (int)draft_toks.size();
+            if (k_got < 1) {
+                tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
+                if (do_sample) tok = sampler.sample_one(logits.data(), vocab, sp);
+                ++pos;
+                gen.push_back(tok);
+                emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
+                continue;
+            }
+            std::vector<int32_t> verify_ids;
+            verify_ids.reserve((size_t)(1 + k_got));
+            verify_ids.push_back((int32_t)tok);
+            for (int d : draft_toks) verify_ids.push_back((int32_t)d);
+            auto tv0 = std::chrono::steady_clock::now();
+            pipe.forward(verify_ids, pos, &logits_all, /*all_logits=*/true);
+            verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+            total_drafted += k_got;
+            ++dspark_steps;
+            int n_draft_acc = 0;
+            int next_tok = 0;
+            bool rejected = false;
+            for (int j = 0; j < k_got; ++j) {
+                const float* row = logits_all.data() + (size_t)j * vocab;
+                if (!do_sample) {
+                    const int target_tok = argmax_row(row);
+                    if (target_tok == draft_toks[(size_t)j]) {
+                        ++n_draft_acc;
+                    } else {
+                        next_tok = target_tok;
+                        rejected = true;
+                        break;
+                    }
+                } else {
+                    int repl = 0;
+                    const bool acc = sampler.verify_draft_token_dist(
+                        row, vocab, draft_toks[(size_t)j],
+                        q_ids[(size_t)j].data(), q_probs[(size_t)j].data(), (int)q_ids[(size_t)j].size(),
+                        sp, repl);
+                    if (acc) {
+                        ++n_draft_acc;
+                    } else {
+                        next_tok = repl;
+                        rejected = true;
+                        break;
+                    }
+                }
+            }
+            if (!rejected) {
+                const float* bonus_row = logits_all.data() + (size_t)k_got * vocab;
+                next_tok = do_sample ? sampler.sample_one(bonus_row, vocab, sp) : argmax_row(bonus_row);
+            }
+            total_accepted += n_draft_acc;
+            const int n_acc_step = n_draft_acc + 1;
+            pipe.rollback(pos + n_acc_step);
+            acc_start_prev = pos;
+            n_acc_prev = n_acc_step;
+            pos += n_acc_step;
+            for (int j = 0; j < n_draft_acc && !hit_eos && (int)gen.size() < max_tokens; ++j) {
+                const int em = draft_toks[(size_t)j];
+                gen.push_back(em);
+                emit_token_if_cb(io, em, hit_eos, is_eos(em), stop_on_eos, nullptr);
+            }
+            if (!hit_eos && (int)gen.size() < max_tokens) {
+                gen.push_back(next_tok);
+                emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, nullptr);
+            }
+            tok = next_tok;
+        }
+    } else {
+        while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
+            if (io.should_abort()) { hit_eos = true; break; }
+            tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
+            tok = budgeted_token(io, [&] {
+                return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
+                                 : tok;
+            });
+            ++pos;
+            gen.push_back(tok);
+            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
+        }
     }
     const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, 0, 0);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
     if (!io.quiet) {
         const int n = (int)gen.size() - 1;
-        std::printf("\n[decode] %d tokens in %.2f ms -> %.2f tok/s\n", n, dec_ms, n > 0 && dec_ms > 0 ? n * 1000.0 / dec_ms : 0.0);
-        std::printf("[tiers] %s\n", pipe.tier_stats().c_str());
+        std::printf("\n[decode] %d tokens in %.2f ms -> %.2f tok/s", n, dec_ms, n > 0 && dec_ms > 0 ? n * 1000.0 / dec_ms : 0.0);
+        if (use_dspark && dspark_steps > 0) {
+            std::printf(" [dspark-K%d: drafted=%d accepted=%d accept_rate=%.1f%% avg_tok_per_step=%.2f | draft=%.1fms verify=%.1fms]",
+                        dspark_k, total_drafted, total_accepted,
+                        total_drafted > 0 ? 100.0 * total_accepted / total_drafted : 0.0,
+                        (double)(total_accepted + dspark_steps) / (double)dspark_steps,
+                        draft_ms, verify_ms);
+        }
+        std::printf("\n[tiers] %s\n", pipe.tier_stats().c_str());
         if (io.print_tokens) {
             std::printf("[tokens]");
             for (int t : gen) std::printf(" %d", t);
@@ -6735,6 +6851,7 @@ static int run_main(int argc, char** original_argv) {
     bool explicit_kernels = false;
     int port = 8000;
     int device_idx = 0;
+    bool device_set = false;
     int tp_size = 1;
     int pp_size = 1;            // --pp N: pipeline stages, one per GPU
     bool pp_set = false;        // --pp was given
@@ -6743,6 +6860,8 @@ static int run_main(int argc, char** original_argv) {
     std::vector<std::string> engram_dirs;        // deepseek_v41: --engram-dir (repeatable)
     std::string engram_format_arg = "auto";      // deepseek_v41: --engram-format auto|fp8|lm4
     int expert_vram_slots = -1;                  // deepseek_v41: --expert-vram-slots N (per stage)
+    float moe_cache_bias = 0.0f;                 // deepseek_v41: --moe-cache-bias <0..1> (opt-in near-tie cache routing)
+    bool moe_host_off = false;                   // deepseek_v41: --moe-host-gb off (disables persistent host tier)
     std::optional<xe2::TpRatio> tp_ratio;   // --tp-ratio A:B|auto
     std::optional<std::string> tp_collective_dtype_arg; // --tp-collective-dtype bf16|int8
     std::optional<std::string> exl3_prefill_dtype_arg;  // --exl3-prefill-dtype auto|int8|fp16
@@ -6784,6 +6903,7 @@ static int run_main(int argc, char** original_argv) {
     bool log_requests = false;
     int suffix_k = 0;
     int dspark_k = 0;
+    bool dspark_set = false;
     int draft_k = 7;
     bool set_draft_k = false;
     int bench_depth = 0;
@@ -6898,7 +7018,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--served-model-name") served_model_name = next_val(a, i);
         else if (a == "--model") model_dir = next_val(a, i);
         else if (a == "--kernels") { kernel_dir = next_val(a, i); explicit_kernels = true; }
-        else if (a == "--device") device_idx = parse_int(a, next_val(a, i));
+        else if (a == "--device") { device_idx = parse_int(a, next_val(a, i)); device_set = true; }
         else if (a == "--tp") tp_size = parse_int(a, next_val(a, i));
         else if (a == "--tp-ratio") tp_ratio = xe2::q4_parse_tp_ratio(next_val(a, i));
         else if (a == "--tp-collective-dtype") tp_collective_dtype_arg = next_val(a, i);
@@ -6912,6 +7032,12 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--engram-dir") engram_dirs.push_back(next_val(a, i));
         else if (a == "--engram-format") engram_format_arg = next_val(a, i);
         else if (a == "--expert-vram-slots") expert_vram_slots = parse_int(a, next_val(a, i));
+        else if (a == "--moe-cache-bias") {
+            moe_cache_bias = parse_f32(a, next_val(a, i));
+            if (!std::isfinite(moe_cache_bias) || moe_cache_bias < 0.0f || moe_cache_bias >= 1.0f) {
+                throw std::runtime_error("--moe-cache-bias must be in [0.0, 1.0) (0.0 = off / exact ndiff=0)");
+            }
+        }
         else if (a == "--devices") devices_csv = next_val(a, i);
         else if (a == "--max-concurrent") max_concurrent = parse_int(a, next_val(a, i));
         else if (a == "--kv-unified") kv_unified_flag = 1;
@@ -6952,7 +7078,7 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--log-requests") log_requests = true;
         else if (a == "--suffix-draft") suffix_k = parse_int(a, next_val(a, i));
-        else if (a == "--dspark") dspark_k = parse_int(a, next_val(a, i));
+        else if (a == "--dspark") { dspark_k = parse_int(a, next_val(a, i)); dspark_set = true; }
         else if (a == "--dflash2") dflash2_dir = next_val(a, i);
         else if (a == "--dflash2-lmhead") dflash2_lmhead_path = next_val(a, i);
         else if (a == "--dflash" || a == "--dflash-model") {
@@ -7226,12 +7352,14 @@ static int run_main(int argc, char** original_argv) {
             if (moe_hot_profile_arg->empty()) throw std::runtime_error("--moe-hot-profile (XE_MOE_HOT_PROFILE) needs a file path");
             moe_cache.hot_profile = *moe_hot_profile_arg;
         }
-        if (!moe_host_arg.empty() && moe_host_arg != "auto") {
+        if (moe_host_arg == "off") {
+            moe_host_off = true;
+        } else if (!moe_host_arg.empty() && moe_host_arg != "auto") {
             size_t idx = 0;
             double gb = 0.0;
             try { gb = std::stod(moe_host_arg, &idx); } catch (...) { idx = 0; }
             if (idx != moe_host_arg.size() || !std::isfinite(gb) || gb <= 0.0) {
-                throw std::runtime_error("--moe-host-gb must be auto or a positive number of GiB (got '" + moe_host_arg + "')");
+                throw std::runtime_error("--moe-host-gb must be auto, off, or a positive number of GiB (got '" + moe_host_arg + "')");
             }
             moe_cache.host_gb = gb;
         }
@@ -7309,11 +7437,11 @@ static int run_main(int argc, char** original_argv) {
                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text" || qwen4_dense_type);
     const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4"); // --tp, --max-concurrent, --dflash
     const bool dsv41_type = (model_type == "deepseek_v41" || model_type == "deepseek_v41_text");
-    if (!dsv41_type && (!engram_dirs.empty() || engram_format_arg != "auto" || expert_vram_slots != -1)) {
-        throw std::runtime_error("--engram-dir / --engram-format / --expert-vram-slots are DeepSeek-V4.1 only (got model_type=" + model_type + ")");
+    if (!dsv41_type && (!engram_dirs.empty() || engram_format_arg != "auto" || expert_vram_slots != -1 || moe_cache_bias > 0.0f || moe_host_off)) {
+        throw std::runtime_error("--engram-dir / --engram-format / --expert-vram-slots / --moe-cache-bias / --moe-host-gb off are DeepSeek-V4.1 only (got model_type=" + model_type + ")");
     }
-    if (dsv41_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > 1 || dspark_k > 0 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
-        throw std::runtime_error("deepseek_v41 supports --pp N|auto (not --tp / --pp-split), batch 1, no --moe-cache-slots / drafters / --loop");
+    if (dsv41_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
+        throw std::runtime_error("deepseek_v41 supports --pp N|auto (not --tp / --pp-split) and --dspark 0..5, batch 1, no --moe-cache-slots / --dflash / --loop");
     }
     // Vision residency. The flag is a request and fails closed when the checkpoint cannot honour it; the environment
     // alone is a default. Resolved once: the auto-sizers and both serving paths read it.
@@ -7555,8 +7683,8 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
     }
-    if (model_type != "inkling2_loop" && dspark_k > 0) {
-        std::fprintf(stderr, "Error: --dspark is only supported on Inkling-2-Mini (got model_type=%s)\n", model_type.c_str());
+    if (model_type != "inkling2_loop" && !dsv41_type && dspark_k > 0) {
+        std::fprintf(stderr, "Error: --dspark is only supported on Inkling-2-Mini and DeepSeek-V4.1-Flash (got model_type=%s)\n", model_type.c_str());
         return 1;
     }
     const char* lora_cli = std::getenv("XE_LORA");
@@ -8044,7 +8172,7 @@ static int run_main(int argc, char** original_argv) {
     if (dsv41_type) {
         xe2::DeepseekV41PipelineOptions po;
         po.force_spirv = force_spirv;
-        if (pp_auto) po.pp = 0;
+        if (pp_auto || (!pp_set && !device_set && devices_csv.empty())) po.pp = 0;
         else po.pp = pp_size;
         if (devices_csv == "all") {
             const int nd = (int)xe2::L0Runtime::probe_devices().size();
@@ -8054,17 +8182,38 @@ static int run_main(int argc, char** original_argv) {
         } else if (po.pp == 1) {
             po.devices = {device_idx};
         }
-        if (moe_cache.host_gb > 0.0) po.host_budget_bytes = (uint64_t)(moe_cache.host_gb * 1073741824.0);
+        po.host_tier_disabled = moe_host_off;
+        if (!moe_host_off && moe_cache.host_gb > 0.0) po.host_budget_bytes = (uint64_t)(moe_cache.host_gb * 1073741824.0);
         po.model.kernel_dir = kernel_dir;
         po.model.max_seq_len = max_seq;
         po.model.expert_vram_slots = expert_vram_slots;
+        po.model.moe_cache_bias = moe_cache_bias;
+        po.model.host_tier_disabled = moe_host_off;
+        if (!vram_reserve_arg.empty() || std::getenv("XE_VRAM_RESERVE_MB") != nullptr) {
+            po.model.vram_reserve_bytes = xe2::vram_reserve_bytes();
+        }
         po.model.engram_dirs = engram_dirs;
+        po.model.load_dspark = !dspark_set || dspark_k > 0;
         if (engram_format_arg == "auto") po.model.engram_format = xe2::DsEngramFormat::Auto;
         else if (engram_format_arg == "fp8") po.model.engram_format = xe2::DsEngramFormat::Fp8;
         else if (engram_format_arg == "lm4") po.model.engram_format = xe2::DsEngramFormat::Lm4;
         else throw std::runtime_error("--engram-format must be auto, fp8 or lm4 (got " + engram_format_arg + ")");
         xe2::DeepseekV41Pipeline pipe(model_dir, po);
-        std::printf("[deepseek_v41] %s\n", pipe.describe().c_str());
+        int eff_dspark_k = 0;
+        if (dspark_set) {
+            if (dspark_k > 0) {
+                if (!pipe.has_dspark()) throw std::runtime_error("deepseek_v41: --dspark requested but checkpoint has no mtp.* DSpark weights");
+                if (dspark_k > pipe.config().dspark_block_size) {
+                    throw std::runtime_error("deepseek_v41: --dspark " + std::to_string(dspark_k) +
+                                             " exceeds dspark_block_size=" + std::to_string(pipe.config().dspark_block_size));
+                }
+                eff_dspark_k = dspark_k;
+            }
+        } else if (pipe.has_dspark()) {
+            eff_dspark_k = pipe.config().dspark_block_size;
+        }
+        std::printf("[deepseek_v41] %s%s\n", pipe.describe().c_str(),
+                    eff_dspark_k > 0 ? (" | --dspark " + std::to_string(eff_dspark_k)).c_str() : "");
         if (serve_mode) {
             HttpServerConfig hc;
             hc.host = host;
@@ -8092,13 +8241,13 @@ static int run_main(int argc, char** original_argv) {
             return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
-                run_dsv41_session(pipe, req.prompt_ids, req.max_tokens, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                run_dsv41_session(pipe, req.prompt_ids, req.max_tokens, eff_dspark_k, prefill_chunk, req.stop_on_eos, eos_ids, req.sampling, "", io);
                 return st;
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
-        int rc = run_dsv41_session(pipe, prompt, max_tokens, stop_on_eos, eos_ids, sp, dump_logits_path, io);
+        int rc = run_dsv41_session(pipe, prompt, max_tokens, eff_dspark_k, prefill_chunk, stop_on_eos, eos_ids, sp, dump_logits_path, io);
         finish_cli_io(dec);
         return rc;
     }

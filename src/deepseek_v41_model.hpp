@@ -23,15 +23,20 @@
 #include "qwen4_exl3.hpp"
 #include "qwen4_moe_tiers.hpp"
 #include "safetensors.hpp"
+#include "sampler.hpp"
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace xe2 {
+
+enum class DsExecPhase { Prefill, Decode, Verify, Draft };
+enum class DsOutputMode { None, Last, All };
 
 struct DeepseekV41Config {
     int vocab = 0, H = 0, inter = 0, n_layers = 0, n_heads = 0, head_dim = 0, rope_dim = 0;
@@ -51,6 +56,14 @@ struct DeepseekV41Config {
     std::vector<int64_t> engram_rows;
     int engram_max_ngram = 0, engram_heads = 0, engram_dim = 0;
     int eos = 1, bos = 0;
+    // DSpark speculative head (mtp.0..dspark_n_layers-1)
+    int dspark_n_layers = 0;
+    int dspark_block_size = 0;
+    int dspark_noise_token_id = -1;
+    int dspark_markov_rank = 0;
+    int dspark_E = 0;
+    int dspark_top_k = 0;
+    std::vector<int> dspark_target_layers;
     // routed experts: "fp4" (native MXFP4), "xebit3_g16_v1", or "exl3_mul1" (native zero-conversion EXL3 mul1)
     std::string expert_dtype = "fp4";
     bool is_exl3 = false;
@@ -61,6 +74,7 @@ struct DeepseekV41Config {
     bool is_kv_src(int l) const;
     bool is_idx_src(int l) const;
     int engram_index(int l) const;
+    bool has_dspark_config() const { return dspark_n_layers > 0 && dspark_block_size > 0 && !dspark_target_layers.empty(); }
 };
 
 struct DeepseekV41Options {
@@ -73,10 +87,13 @@ struct DeepseekV41Options {
     DsEngramFormat engram_format = DsEngramFormat::Auto;   // Auto: the only format found per layer
     size_t engram_cache_rows = 1u << 20;
     int io_threads = 8;
-    uint64_t vram_reserve_bytes = 2ull << 30;   // VRAM left free when sizing the expert pool automatically
+    uint64_t vram_reserve_bytes = 2816ull << 20;   // VRAM left free when sizing the expert pool (1 GiB L0 reserve + 1.75 GiB tiled scratch)
     bool capture_taps = false;            // tests: per-layer residual taps + layer 0-2 sub-block taps (adds syncs)
     int layer_begin = 0, layer_end = -1;  // pipeline stage: layers [begin, end); -1 = num_hidden_layers
-    uint64_t expert_host_bytes = 0;       // host tier budget when expert_host_slots == -1 (0 = 2x VRAM slots, >= 64)
+    uint64_t expert_host_bytes = 0;       // host tier budget when expert_host_slots == -1 (0 = auto unless host_tier_disabled)
+    bool host_tier_disabled = false;      // explicit --moe-host-gb 0 disables persistent host expert tier
+    bool load_dspark = true;              // load mtp.* DSpark drafter weights on the last stage when present
+    float moe_cache_bias = 0.0f;          // opt-in near-tie cache-conditional routing (0 = OFF / exact ndiff=0)
 };
 
 // What crosses a pipeline stage boundary (host copies): the residual stream and pre-mix of the last finished layer,
@@ -92,11 +109,16 @@ struct DsStageState {
     int nc = 0;
     std::vector<int32_t> topk;    // [S, nc]
     int keep_tc = 0;
-    std::vector<uint8_t> keep;    // [S, keep_tc]
+    int keep_nb = 0;
+    std::vector<uint8_t> keep;    // [S, keep_nb] block-level mask
+    // Optional DSpark target-layer taps [target_idx] -> [S_tail, H] bf16 if a target layer sits on an earlier stage
+    int dspark_tail = 0;
+    std::vector<std::vector<uint16_t>> dspark_taps;
 };
 
 class DeepseekV41Model {
 public:
+    static constexpr int kMaxVerify = 16;
     DeepseekV41Model(const std::string& model_dir, const DeepseekV41Options& opt);    // owns a runtime on opt.device
     DeepseekV41Model(L0Runtime& rt, const std::string& model_dir, const DeepseekV41Options& opt);
     // Every fail-closed check of the loader (config, tensor names / dtypes / shapes, expert format, Hadamard sign
@@ -107,12 +129,25 @@ public:
     DeepseekV41Model(const DeepseekV41Model&) = delete;
     DeepseekV41Model& operator=(const DeepseekV41Model&) = delete;
 
-    // start_pos == 0: prefill the whole prompt. start_pos > 0: exactly one token. logits: fp32 [vocab] of the last
-    // position (optional). Returns the greedy token.
-    int forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits);
+    // start_pos == 0: prefill the whole prompt. start_pos > 0: 1 token (decode) or S tokens (speculative verify).
+    // logits: fp32 [vocab] of the last position (or [S * vocab] when all_logits == true). Returns greedy last token.
+    int forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits, bool all_logits = false);
     // One pipeline stage of the same call. The first stage embeds the tokens; a later stage reads io (written by the
     // previous stage). A stage that is not the last writes io and returns -1; the last one returns the greedy token.
-    int forward_stage(const std::vector<int32_t>& tokens, int start_pos, DsStageState* io, std::vector<float>* logits);
+    int forward_stage(const std::vector<int32_t>& tokens, int start_pos, DsStageState* io, std::vector<float>* logits,
+                      bool all_logits = false);
+    int forward_stage_ex(const std::vector<int32_t>& tokens, int start_pos, DsStageState* io, std::vector<float>* logits,
+                         DsExecPhase phase, DsOutputMode out_mode);
+    // Lossless rollback after a multi-token verify call at last_verify_start_pos_ to keep_pos.
+    void rollback(int keep_pos);
+    // DSpark speculative drafter (available on the last stage when mtp.* weights are loaded).
+    bool has_dspark() const { return dspark_.loaded; }
+    void dspark_seed_prefill(int prompt_len);
+    void dspark_propose(int next_tok, int n_acc, int acc_start_pos, int draft_k,
+                        const SamplingParams& sp, Sampler& sampler, bool greedy,
+                        std::vector<int>& out_drafts,
+                        std::vector<std::vector<int>>& out_q_ids,
+                        std::vector<std::vector<float>>& out_q_probs);
     int layer_begin() const { return lb_; }
     int layer_end() const { return le_; }
     void reset();
@@ -145,10 +180,18 @@ private:
     };
     struct Exl3ExpertMeta {
         std::array<int, 3> bits2{};     // w1, w3, w2
-        std::array<size_t, 9> off{};    // (w_pack, suh, svh) x (w1, w3, w2)
+        std::array<size_t, 9> off{};    // packed slab offsets: (w_pack, suh, svh) x (w1, w3, w2)
         size_t total_bytes = 0;
+        // Contiguous on-disk extent (all 9 tensors in one shard within <= 64 KiB gap -> 1 O_DIRECT pread)
+        bool contiguous = false;
+        uint32_t ext_file_idx = 0;
+        uint64_t ext_file_off = 0;
+        size_t ext_bytes = 0;
+        std::array<size_t, 9> raw_off{}; // byte offset of each of the 9 parts inside [0, ext_bytes)
     };
     struct Layer {
+        enum class ExpertFmt { Fp4, XeBit3, Exl3 };
+        ExpertFmt expert_fmt = ExpertFmt::Fp4;
         int ratio = 0;
         bool kv_src = false, idx_src = false, owns_k = false, cand_src = false, uses_cand = false;
         int engram = -1;
@@ -169,20 +212,49 @@ private:
         DsLin e_wkv; void* e_wqk = nullptr;
         // caches
         void* win_kv = nullptr;          // [window, 512] bf16 ring
+        void* win_kv_bak = nullptr;      // [kMaxVerify, 512] bf16 rollback backup
         void* cmp_kv = nullptr;          // kv source: [max_seq / ratio, 512] bf16
         void* idx_k = nullptr;           // index-key owner: [max_seq / ratio, 128] bf16
         void* c_state_kv = nullptr;      // ratio > 1: [ratio, 512] fp32
         void* c_state_sc = nullptr;
+        void* c_state_kv_bak = nullptr;  // ratio > 1: [ratio, 512] fp32 rollback backup
+        void* c_state_sc_bak = nullptr;
+        void* c_verify_kv = nullptr;     // ratio > 1: [kMaxVerify, 512] fp32 rollback tail
+        void* c_verify_sc = nullptr;
         // expert checkpoint tensors, part order of ExpertLayout (nullptr = optional part absent)
+        int n_experts = 0;
+        int top_k = 0;
+        int pool_id = 0;
+        int pool_key_base = 0;
         std::vector<std::vector<const TensorView*>> experts;
         std::vector<Exl3ExpertMeta> exl3_meta;
     };
+
+    struct DSparkState {
+        bool loaded = false;
+        std::vector<Layer> layers;
+        DsLin main_proj;
+        void* main_norm = nullptr;
+        void* out_norm = nullptr;
+        const TensorView* markov_w1_tv = nullptr;  // host mmap BF16 [vocab, markov_rank]
+        void* markov_w2 = nullptr;                 // GPU BF16 [vocab, markov_rank]
+        std::vector<float> conf_w;                 // host F32 [H + markov_rank]
+        const TensorView* embed_tv = nullptr;      // host mmap BF16 [vocab, H]
+        std::vector<uint16_t> noise_row_bf16;      // cached BF16 [H] for dspark_noise_token_id
+        void* d_main_hidden = nullptr;             // GPU BF16 [tail, n_targets * H]
+        size_t main_hidden_cap = 0;
+        int main_hidden_rows = 0;
+        int main_hidden_pos0 = 0;
+    };
+    DSparkState dspark_;
+    int last_verify_start_pos_ = -1;
+    int last_verify_len_ = 0;
 
     struct SharedAttn {   // newest source of each shared attention input (layers run in order)
         void* cmp_kv = nullptr; int cmp_owner = -1, cmp_ratio = 0;
         void* idx_k = nullptr;  int idx_owner = -1, idx_ratio = 0;
         void* topk = nullptr;   int nc = 0;
-        void* keep = nullptr;   int keep_tc = 0;
+        void* keep = nullptr;   int keep_tc = 0, keep_nb = 0;
     };
     SharedAttn sh_;
     // keys are owner layer * 2 + kind (0 = compressed KV, 1 = index keys)
@@ -206,9 +278,14 @@ private:
     ze_module_handle_t mod_exl3_ = nullptr;
     ze_module_handle_t mod_exl3_128_ = nullptr;
     ze_kernel_handle_t k_exl3_in_f16_ = nullptr;
+    ze_kernel_handle_t k_exl3_in_i8_ = nullptr;
+    ze_kernel_handle_t k_exl3_dense_dec_b3_ = nullptr;
+    ze_kernel_handle_t k_exl3_dense_pre_f16_b3_ = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_dec_{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_dense_pre_f16_{};
+    std::array<ze_kernel_handle_t, kExl3NumI8Bitrates>  k_exl3_dense_pre_i8_{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> k_exl3_lmhead_dec_{};
+    bool exl3_prefill_i8_ = true;
     std::unordered_map<std::string, ze_kernel_handle_t> k_;
     std::vector<Layer> L_;
     void* embed_ = nullptr; void* head_ = nullptr; Exl3Lin head_exl3_; void* final_norm_ = nullptr;
@@ -221,18 +298,41 @@ private:
     bool x3_ = false, x3_bc_ = false, exl3_ = false;
     std::vector<std::string> part_names_;
     std::vector<size_t> part_off_;
-    size_t slot_bytes_ = 0;
+    struct ExpertPool {
+        Layer::ExpertFmt fmt = Layer::ExpertFmt::Fp4;
+        std::vector<size_t> part_off;
+        size_t slot_bytes = 0;
+        int total_experts = 0;
+        int vram_slots = 0;
+        int host_slots = 0;
+        void* slab = nullptr;
+        std::unique_ptr<MoeHostTier> vram_idx, host_idx;
+        std::vector<uint8_t*> host_chunks;
+    };
+    std::vector<ExpertPool> expert_pools_;
     void* signs_H_ = nullptr; void* signs_I_ = nullptr;   // XeBit3 Hadamard signs (int8) for K = H and K = inter
-    int vram_slots_ = 0;
-    void* slab_ = nullptr;
-    std::unique_ptr<MoeHostTier> vram_idx_, host_idx_;
-    std::vector<uint8_t*> host_chunks_;
-    int host_slots_ = 0;
     std::unique_ptr<MoePreadPool> pool_;
     std::vector<int> shard_fd_buf_, shard_fd_dir_;
+    // Double-buffered 4 KiB-aligned pinned host staging (2 lanes) for overlapped NVMe -> BCS -> GPU repack
+    uint8_t* h_exl3_stage_[2] = {nullptr, nullptr};
+    size_t h_exl3_stage_cap_[2] = {0, 0};
+    void ensure_exl3_host_stage(int lane, size_t bytes);
+    // Persistent pinned host buffers for router & pair tables (zero per-layer allocs & safe async H2D)
+    int32_t* h_moe_tok_ = nullptr;
+    int32_t* h_moe_pid_ = nullptr;
+    float* h_moe_pw_ = nullptr;
+    int32_t* h_moe_ord_ = nullptr;
+    int32_t* h_router_idx_ = nullptr;
+    float* h_router_w_ = nullptr;
+    size_t h_moe_cap_ = 0;
+    void ensure_moe_host_bufs(size_t P_max);
+    // Persistent CPU scratch arrays for zero-alloc MoE grouping (ascending expert order)
+    std::vector<int> moe_cnt_, moe_off_, moe_cur_, moe_flat_, moe_ord_pos_;
+    bool use_bcs_ = false;
     uint64_t epoch_ = 0;
     struct TierCounters {
         uint64_t vram_hit = 0, host_hit = 0, ckpt_read = 0, ckpt_bytes = 0, waves = 0;
+        uint64_t host_demotes = 0, prefill_bypass = 0;
         double nvme_ms = 0.0, repack_ms = 0.0, h2d_ms = 0.0;
     } tc_;
 
@@ -254,7 +354,8 @@ private:
     std::string model_dir_;
     std::vector<void*> e_cent_;   // per engram layer: 16 fp32 LM4 centroids on the device (nullptr for FP8)
     void load_weights();
-    void load_expert(Layer& y, int l, int e);
+    void load_expert(Layer& y, const std::string& expert_prefix, int e);
+    void load_dspark_weights();
     std::vector<std::pair<void*, size_t>> dev_owned_;
     void* dev_alloc(size_t bytes, size_t align);
     void* dalloc(size_t bytes);                       // device allocation helpers that are no-ops in validate()
@@ -285,10 +386,11 @@ private:
     void rmsnorm(const void* x, const void* w, void* y, int rows, int N);
     void rope(void* x, const void* table, int n_rows, int row_stride, int rows_per_tok, int pos0, int pos_step, bool inverse);
 
-    void attention(int l, const void* x, void* out, int S, int start_pos, void* idx_win, int nw);
-    void moe(int l, const void* x, void* out, int S);
+    void attention(int l, const void* x, void* out, int S, int start_pos, void* idx_win, int nw, bool for_verify = false);
+    void dspark_attention(Layer& y, const void* x, void* out, int B, int pos_next, void* idx_win, int nw);
+    void moe(Layer& y, int l_dbg, const void* x, void* out, int S, DsExecPhase phase);
     void engram(int li, void* h, int S, const std::vector<int64_t>& rows);
-    void ensure_resident(int l, const std::vector<int>& experts, std::vector<int>& slots);
+    void ensure_resident(Layer& y, const std::vector<int>& experts, std::vector<int>& slots, DsExecPhase phase, bool sync_wave);
 };
 
 
@@ -321,13 +423,29 @@ struct DeepseekV41PipelineOptions {
     int pp = 1;                          // stages; 0 = auto
     bool force_spirv = false;
     uint64_t host_budget_bytes = 0;      // pinned host RAM for all expert host tiers; 0 = auto from MemAvailable
+    bool host_tier_disabled = false;     // explicit --moe-host-gb 0 disables persistent host expert tier
     DeepseekV41Options model;            // per-stage options (layer range and host bytes are set per stage)
 };
 
 class DeepseekV41Pipeline {
 public:
     DeepseekV41Pipeline(const std::string& model_dir, const DeepseekV41PipelineOptions& opt);
-    int forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits);
+    int forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits, bool all_logits = false);
+    int forward_ex(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits,
+                   DsExecPhase phase, DsOutputMode out_mode);
+    int prefill(const std::vector<int32_t>& prompt, int chunk_size, std::vector<float>* logits,
+                bool seed_dspark = false, std::function<bool()> should_abort = nullptr);
+    void rollback(int keep_pos);
+    bool has_dspark() const { return !stages_.empty() && stages_.back()->has_dspark(); }
+    void dspark_seed_prefill(int prompt_len) { stages_.back()->dspark_seed_prefill(prompt_len); }
+    void dspark_propose(int next_tok, int n_acc, int acc_start_pos, int draft_k,
+                        const SamplingParams& sp, Sampler& sampler, bool greedy,
+                        std::vector<int>& out_drafts,
+                        std::vector<std::vector<int>>& out_q_ids,
+                        std::vector<std::vector<float>>& out_q_probs) {
+        stages_.back()->dspark_propose(next_tok, n_acc, acc_start_pos, draft_k, sp, sampler, greedy,
+                                       out_drafts, out_q_ids, out_q_probs);
+    }
     void reset();
     const DeepseekV41Config& config() const { return stages_.front()->config(); }
     int max_seq_len() const { return stages_.front()->max_seq_len(); }

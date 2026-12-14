@@ -134,9 +134,9 @@ int main() {
         fs::remove(p);
     }
 
-    // 6. All bitrates present in turboderp 2.25bpw (2.0, 2.5, 4.0, 6.0) repack cleanly via exl3_pack_supertile
-    for (int bits2 : {4, 5, 8, 12}) {
-        assert(xe2::exl3_valid_bits2(bits2));
+    // 6. All bitrates (1.5 bpw b3 through 6.0 bpw b12) repack cleanly via exl3_pack_supertile
+    for (int bits2 : {3, 4, 5, 8, 12}) {
+        assert(xe2::exl3_valid_bits2_with_b3(bits2));
         const int K = 256, N = 256;
         const size_t n_u16 = (size_t)(K / 16) * (size_t)(N / 16) * (size_t)(8 * bits2);
         std::vector<uint16_t> raw(n_u16);
@@ -145,6 +145,32 @@ int main() {
         xe2::exl3_pack_supertile(raw.data(), K, N, bits2, w_pack, 1);
         assert(w_pack.size() == xe2::exl3_supertile_words(K, N, bits2));
         assert(w_pack.size() * sizeof(uint32_t) == raw.size() * sizeof(uint16_t));
+    }
+
+    // 7. Fail-closed active shared-attention ratio mismatch (P0.5) & non-positive o_groups
+    {
+        std::string bad = make_dsv41_config(R"({"quant_method":"exl3","codebook":"mul1"})");
+        auto pos = bad.find(R"("o_groups": 8)");
+        bad.replace(pos, 13, R"("o_groups": 0)");
+        const std::string p = write_tmp("test_dsv41_bad_ogroups.json", bad);
+        bool threw = false;
+        try { (void)xe2::DeepseekV41Config::from_file(p); } catch (const std::exception&) { threw = true; }
+        assert(threw);
+        fs::remove(p);
+    }
+    {
+        std::string bad = make_dsv41_config(R"({"quant_method":"exl3","codebook":"mul1"})");
+        auto pos = bad.find(R"("compress_ratios": [0, 0, 2, 2])");
+        bad.replace(pos, 31, R"("compress_ratios": [0, 2, 1, 2])");
+        auto pos2 = bad.find(R"("kv_source_layer_ids": [2])");
+        bad.replace(pos2, 26, R"("kv_source_layer_ids": [1, 2])");
+        auto pos3 = bad.find(R"("index_source_layer_ids": [2])");
+        bad.replace(pos3, 29, R"("index_source_layer_ids": [1, 2])");
+        const std::string p = write_tmp("test_dsv41_bad_ratio_chain.json", bad);
+        bool threw = false;
+        try { (void)xe2::DeepseekV41Config::from_file(p); } catch (const std::exception&) { threw = true; }
+        assert(threw);
+        fs::remove(p);
     }
 
     std::printf("test_dsv41_exl3_cpu: ALL PASSED\n");

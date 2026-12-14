@@ -584,10 +584,11 @@ kernel void dsv41_router(const global ushort* x, const global ushort* w, const g
                 const int oi = sub_group_shuffle_xor(bi, off);
                 if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
             }
+            if (bi < 0 || bi >= E) bi = 0;
             isel[k] = bi;
             wsel[k] = score[bi];
             if (lane == 0) sel[bi] = -INFINITY;
-            barrier(CLK_LOCAL_MEM_FENCE);
+            sub_group_barrier(CLK_LOCAL_MEM_FENCE);
         }
         for (int k = 0; k < top_k; ++k) wsum += wsel[k];
         if (lane == 0) {
@@ -686,7 +687,8 @@ kernel void dsv41_indexer_score(const global ushort* q, const global ushort* k, 
     for (int i = lane; i < IH * ID; i += SG) qs[i] = bf2f(q[(size_t)s * IH * ID + i]);
     barrier(CLK_LOCAL_MEM_FENCE);
     if (t >= Tc) return;
-    const int vis = causal ? (s + 1) / ratio : n_vis;
+    // causal == 0: non-causal (n_vis); causal > 0: causal starting at pos0 = causal - 1
+    const int vis = causal ? (causal + s) / ratio : n_vis;
     if (t >= vis) { score[(size_t)s * score_stride + t] = -INFINITY; return; }
     float dot[IH];
     for (int h = 0; h < IH; ++h) dot[h] = 0.0f;
@@ -719,7 +721,8 @@ kernel void dsv41_candidate_blocks(const global float* score, global uchar* keep
     const int s = get_group_id(0);
     const int lid = get_local_id(0);
     const int nb = (Tc + block - 1) / block;
-    const int vis = causal ? (s + 1) / ratio : n_vis;
+    // causal == 0: non-causal (n_vis); causal > 0: causal starting at pos0 = causal - 1
+    const int vis = causal ? (causal + s) / ratio : n_vis;
     const int last = (vis - 1) / block;    // floor division as in torch for vis >= 1; vis == 0 -> -1 / block == 0 in C
     const int last_blk = vis >= 1 ? last : -1;
     global float* bs = bscore + (size_t)s * nb;
@@ -778,34 +781,32 @@ kernel void dsv41_candidate_blocks(const global float* score, global uchar* keep
             int kp = key > thr;
             if (!kp && key == thr && ties_left > 0) { kp = 1; --ties_left; }
             kp = kp && (v > -INFINITY);
-            for (int i = 0; i < block; ++i) {
-                const int t = b * block + i;
-                if (t < Tc) keep[(size_t)s * score_stride + t] = (uchar)kp;
-            }
+            keep[(size_t)s * (size_t)nb + (size_t)b] = (uchar)kp;
         }
     }
 }
 
-// Sorted top-k (Indexer.forward tail): pick the k largest finite scores (masked by keep[] when use_keep), ties ->
-// lower position, write them in ascending position order + offset, then -1 up to out_k. One work-group per row.
+// Sorted top-k (Indexer.forward tail): pick the k largest finite scores (masked by block-level keep[] when use_keep),
+// ties -> lower position, write them in ascending position order + offset, then -1 up to out_k. One work-group per row.
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 kernel void dsv41_topk_sorted(const global float* score, const global uchar* keep, global int* out,
                               const int Tc, const int score_stride, const int k_req, const int out_k,
-                              const int use_keep, const int offset) {
+                              const int use_keep, const int offset, const int keep_stride, const int keep_block) {
     const int s = get_group_id(0);
     const int lid = get_local_id(0);
     local uint lo_k, hi_k;
     local int cnt;
     const global float* sr = score + (size_t)s * score_stride;
-    const global uchar* kr = keep + (size_t)s * score_stride;
+    const global uchar* kr = keep + (size_t)s * keep_stride;
+    const int kb = keep_block > 0 ? keep_block : 1;
     // finite candidate count
     if (lid == 0) { cnt = 0; lo_k = 0u; hi_k = 0xFFFFFFFFu; }
     barrier(CLK_LOCAL_MEM_FENCE);
     int c0 = 0;
     for (int t = lid; t < Tc; t += 256) {
         const float v = sr[t];
-        c0 += (v > -INFINITY) && (!use_keep || kr[t]);
+        c0 += (v > -INFINITY) && (!use_keep || kr[t / kb]);
     }
     atomic_add(&cnt, c0);
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -821,7 +822,7 @@ kernel void dsv41_topk_sorted(const global float* score, const global uchar* kee
         int c = 0;
         for (int t = lid; t < Tc; t += 256) {
             const float v = sr[t];
-            if ((v > -INFINITY) && (!use_keep || kr[t])) {
+            if ((v > -INFINITY) && (!use_keep || kr[t / kb])) {
                 const uint u = as_uint(v);
                 c += ((u & 0x80000000u) ? ~u : (u | 0x80000000u)) >= mid;
             }
@@ -837,7 +838,7 @@ kernel void dsv41_topk_sorted(const global float* score, const global uchar* kee
     int gt = 0;
     for (int t = lid; t < Tc && k > 0; t += 256) {
         const float v = sr[t];
-        if ((v > -INFINITY) && (!use_keep || kr[t])) {
+        if ((v > -INFINITY) && (!use_keep || kr[t / kb])) {
             const uint u = as_uint(v);
             gt += ((u & 0x80000000u) ? ~u : (u | 0x80000000u)) > thr;
         }
@@ -853,7 +854,7 @@ kernel void dsv41_topk_sorted(const global float* score, const global uchar* kee
         int is_gt = 0, is_tie = 0;
         if (t < Tc) {
             const float v = sr[t];
-            if ((v > -INFINITY) && (!use_keep || kr[t])) {
+            if ((v > -INFINITY) && (!use_keep || kr[t / kb])) {
                 const uint u = as_uint(v);
                 const uint key = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
                 is_gt = key > thr;
@@ -1064,4 +1065,77 @@ kernel void dsv41_slice_copy_bf16(const global ushort* src, global ushort* dst,
     if (r >= rows || col >= width) return;
     dst[(size_t)r * (size_t)dst_stride + (size_t)(dst_col0 + col)] =
         src[(size_t)r * (size_t)src_stride + (size_t)(src_col0 + col)];
+}
+
+// GPU-side EXL3 128-K super-tile repacker (byte-for-byte identical to exl3_pack_supertile_slice_block),
+// with optional fused suh/svh metadata copy (cuts cold expert submission from 9 commands -> 3 commands).
+// Input:  raw_u16 [K/16, N/16, 8*bits2] ushort
+// Output: w_pack  [(K/128) * (2*bits2), N] uint
+// Zero private arrays -> guaranteed 0 B register spill on both bmg_g21 and bmg_g31 across all bitrates.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+kernel void dsv41_exl3_repack(const global ushort* raw_u16, global uint* w_pack,
+                              const int K, const int N, const int bits2,
+                              const global ushort* suh_src, global ushort* suh_dst, const int suh_n,
+                              const global ushort* svh_src, global ushort* svh_dst, const int svh_n) {
+    const ulong n_blk = (ulong)(K >> 7);
+    const ulong tn = (ulong)(N >> 4);
+    const ulong total = n_blk * tn * 8ul;
+    const ulong tid = (ulong)get_global_id(0);
+    if (tid >= total) return;
+    if (suh_n > 0) {
+        for (ulong i = tid; i < (ulong)suh_n; i += total) suh_dst[i] = suh_src[i];
+    }
+    if (svh_n > 0) {
+        for (ulong i = tid; i < (ulong)svh_n; i += total) svh_dst[i] = svh_src[i];
+    }
+    const int c0 = (int)(tid & 7ul);
+    const ulong tmp = tid >> 3;
+    const ulong c = tmp % tn;
+    const ulong blk = tmp / tn;
+    const int nw16 = 8 * bits2;
+    const int rpb = 2 * bits2;
+    const int h_off = bits2 * c0;
+    const size_t blk_row0 = (size_t)blk * (size_t)rpb;
+    const size_t col_base = (size_t)c * 16u;
+    for (int r = 0; r < rpb; ++r) {
+        const int p0 = 4 * r;
+        const int p1 = p0 + 1;
+        const int p2 = p0 + 2;
+        const int p3 = p0 + 3;
+        const int kt0 = p0 / bits2, j0 = p0 - kt0 * bits2;
+        const int kt1 = p1 / bits2, j1 = p1 - kt1 * bits2;
+        const int kt2 = p2 / bits2, j2 = p2 - kt2 * bits2;
+        const int kt3 = p3 / bits2, j3 = p3 - kt3 * bits2;
+        const ushort h0 = raw_u16[(((size_t)(blk * 8ul + (ulong)kt0) * (size_t)tn + (size_t)c) * (size_t)nw16) + (size_t)((h_off + j0) ^ 1)];
+        const ushort h1 = raw_u16[(((size_t)(blk * 8ul + (ulong)kt1) * (size_t)tn + (size_t)c) * (size_t)nw16) + (size_t)((h_off + j1) ^ 1)];
+        const ushort h2 = raw_u16[(((size_t)(blk * 8ul + (ulong)kt2) * (size_t)tn + (size_t)c) * (size_t)nw16) + (size_t)((h_off + j2) ^ 1)];
+        const ushort h3 = raw_u16[(((size_t)(blk * 8ul + (ulong)kt3) * (size_t)tn + (size_t)c) * (size_t)nw16) + (size_t)((h_off + j3) ^ 1)];
+        const uint s0 = ((uint)h0 << 16) | (uint)h1;
+        const uint s1 = ((uint)h2 << 16) | (uint)h3;
+        global uint* dst = w_pack + (blk_row0 + (size_t)r) * (size_t)N + col_base;
+        dst[c0]     = s0;
+        dst[c0 + 8] = s1;
+    }
+}
+
+// In-order FP32 MoE accumulator (called per expert in ascending expert ID order; distinct tokens per expert -> zero races).
+// Bit-for-bit identical summation order to dsv41_moe_combine while cutting EXL3 MoE scratch by ~8x on long prefills.
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_moe_accum_bf16(const global ushort* y_e, const global int* tok_idx, global float* acc,
+                                 const int n_rows, const int H, const int single_tok) {
+    const int r = get_global_id(1);
+    const int d = get_global_id(0);
+    if (r >= n_rows || d >= H) return;
+    const int t = single_tok ? 0 : tok_idx[r];
+    acc[(size_t)t * (size_t)H + (size_t)d] += bf2f(y_e[(size_t)r * (size_t)H + (size_t)d]);
+}
+
+// Finalize in-order FP32 MoE accumulator: out = bf16(acc + bf2f(shared)).
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_moe_finish_bf16(const global float* acc, const global ushort* shared, global ushort* out,
+                                  const int S, const int H) {
+    const int t = get_global_id(1);
+    const int d = get_global_id(0);
+    if (t >= S || d >= H) return;
+    out[(size_t)t * (size_t)H + (size_t)d] = f2bf(acc[(size_t)t * (size_t)H + (size_t)d] + bf2f(shared[(size_t)t * (size_t)H + (size_t)d]));
 }

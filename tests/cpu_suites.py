@@ -191,6 +191,7 @@ SUITES = [
     cpp("test_dsv41_exl3_cpu",
         srcs=["src/deepseek_v41_model.cpp", "src/deepseek_v41_engram.cpp", "src/l0_runtime.cpp", "src/safetensors.cpp"],
         flags=GC + ["-lze_loader", "-pthread"]),
+    cpp("test_dsv41_cache_cpu"),
     cpp("test_cpu_cache_info_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
