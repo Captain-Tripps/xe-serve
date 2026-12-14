@@ -52,7 +52,7 @@ Previously, `xe-serve` relied on our own `XeBit` format. Before `v0.15.0`, we te
 1. **Download ONE EXL3 revision** (pass `--exclude ngram_embedding.safetensors` to skip the duplicate `19.37 GiB` shard and reuse your PLE table):
    - `24–32 GB` / `2×` / `Pro B50`: `hf download turboderp/Qwen4-35B-A3B-exl3 --revision 4.17bpw_h5_ng8 --exclude ngram_embedding.safetensors --local-dir ~/models/Qwen4-35B-A3B-exl3-4.17`
    - `10–16 GB` quality (`-40%` coding error vs XeBit4.3): `--revision 3.65bpw_h5_ng8`
-   - `10–12 GB` max speed (beats XeBit4.3 on B580): `--revision 3.17bpw_h4_ng8`
+   - `10–12 GB` smallest (`13.40 GiB`; ties XeBit4.3 serial on a native B580, `#148`): `--revision 3.17bpw_h4_ng8`
 2. **Reuse your existing PLE table and drafter** (`ngram_int8_row128.bin`, `ngram_lm4_row128.bin`, `qwen4_mtp_1207_xebit4.safetensors`, or `DFlash-2`).
    - *Optional lossless PLE (`0` extra VRAM):* `ngram_bf16.bin` (`38.15 GiB`, 64+ GB RAM or `--ngram-residency nvme`), exported via `python3 tools/export_qwen4_ngrams.py --bf16-dir <BF16 dir> --out-dir <dir> --formats bf16`.
 3. **Launch with the right flags for your card** (embedded `F16`/EXL3 `mul1` Qwen4 vision loads natively out of the box — pass `--no-vision` on 10–12 GB cards or for `1M` context, and `--mtp-weights` for `1207` MTP since EXL3 `mtp3.safetensors` auto-disables cleanly):
@@ -134,19 +134,19 @@ For converting your own EXL3 models and launching Gemma-4, Qwen3.8, NemotronH, L
 
 **Fail-closed rules (never guess a format):** Rejects non-`mul1` codebooks (including `mcg` DeepSeek EXL3 uploads and turboderp's legacy `Llama-3.1-8B-Instruct-exl3` `4.0bpw`), unsupported expert bitrates, mixed `q/k/v` storage, `--tp 2` with `--moe-cache-slots`, `--tp 2` on non-Qwen4 EXL3 engines, and any kernel with `spillMemSize != 0`.
 
-**Known limits:** No pure `mul1` EXL3 checkpoint exists on HF for `1214` yet (official `1214` FP8+MXFP4 works natively today for `256–512 GB` RAM; `1017` pure `mul1` EXL3 `2.25 / 2.5 / 2.9 / 3.07bpw` work natively today; `PixelML` hybrid FP8-dense+EXL3 and `mcg` uploads fail closed on `rc.4`); NemotronH EXL3 was verified via CLI; Inkling-2 EXL3 on a synthetic checkpoint; native B570/Pro B50/Pro B60 EXL3 runs await community reports (`#151` verified native B580 EXL3 `3.65`, `#155` verified `2× B70` EXL3 `5.13`); a `2×` prompt of exactly `8,191` tokens had `1/32` token drift vs single-chunk.
+**Known limits:** No pure `mul1` EXL3 checkpoint exists on HF for `1214` yet (official `1214` FP8+MXFP4 works natively today for `256–512 GB` RAM; `1017` pure `mul1` EXL3 `2.25 / 2.5 / 2.9 / 3.07bpw` work natively today; `PixelML` hybrid FP8-dense+EXL3 and `mcg` uploads fail closed on `rc.4`); NemotronH EXL3 was verified via CLI; Inkling-2 EXL3 on a synthetic checkpoint; native B570/Pro B50 EXL3 runs await community reports (`#151` / `#148` verified native B580 EXL3 `3.65` / `3.17`, `#157` native Pro B60 EXL3 `3.65`, `#155` `2× B70` EXL3 `5.13`); on `bmg_g21` (B580) the default INT8 group-32 HC weights cost `~5%` MTP-K2 decode (`#148`, use `XE_HC_G32=0`); a `2×` prompt of exactly `8,191` tokens had `1/32` token drift vs single-chunk.
 
 ---
 
 ## 6. Community PRs & Fixes Shipped in `v0.15.0`
 
 Thank you to everyone who shipped PRs, bug reports, and native Intel Arc receipts:
-- **`@sneakyjoe-agent`** — opt-in compact `65,536`-token EXL3 MTP draft vocab & batch depth limits (`#154`), Qwen4 MTP/Glimpse QSA transition boundary fix (`#152`), and native `2× Pro B70` EXL3 `5.13` receipt (`#155`).
-- **`@popisec22`** — `xe_release_bench.py --tp`, Qwen3 MTP & context-depth sweep (`#149`), opt-in penalty history window (`#150`), scheduler queue metrics & `--log-requests` (`#142`).
-- **`@Danmoreng`** — MTP lookahead check across Tier-1/2/3 prefix cache (`#120`), bounded CPU MTP sampling (`#129`), HTTP `top_p=0` (`#116`), GCC 12 / `CXX` CPU tests (`#118`), DFlash block-16 chaining (`#123`), `xe_release_bench.py` hardening (`#122`).
-- **`@popisec`** — Tier-1 live-slot reuse above `C > 8` (`#113`, `0% → 89–100%`) and preserved tool-call argument key order across OpenAI/Anthropic/Responses (`#141`).
-- **`@RileyCurrin`** — batched DFlash stop-token commit fix (`#114`). **`@OMSKremer`** — Qwen3 hybrid TP MTP top-k & `inspect` KV sizing (`#112`).
-- **Issues & native receipts:** native Arc B580 EXL3 `3.65` (`#151`, `@Pipshag`), batched multi-slot speculation (`#111`), Unicode number tokenization (`#130`, `@florianhoffmann305`, `@vogeligor-oss`), packed MTP census (`#131`, `@maxious`), clearer Level-Zero virtual-memory refusal errors (`#139`, `@thebaronofsd`, `@vogeligor-oss`), ZFS `recordsize=4K` PLE note & native B70 receipt (`#138`, `#93`, `#143`, `@dtarkent2-sys`).
+- **`@Danmoreng`** — opt-in compact `65,536`-token EXL3 MTP draft vocab & batch depth limits (`#154`), Qwen4 MTP/Glimpse QSA transition boundary fix (`#152`), opt-in Qwen4 prefill shortcuts & two-request MTP depth (`#125`, `#127`), MTP lookahead check across Tier-1/2/3 prefix cache (`#120`), bounded CPU MTP sampling (`#129`), HTTP `top_p=0` (`#116`), GCC 12 / `CXX` CPU tests (`#118`), DFlash block-16 chaining (`#123`), `xe_release_bench.py` hardening (`#122`).
+- **`@popisec22`** — Tier-1 live-slot reuse above `C > 8` (`#113`, `0% → 89–100%`), preserved tool-call argument key order across OpenAI/Anthropic/Responses (`#141`), scheduler queue metrics & `--log-requests` (`#142`).
+- **`@timnevits`** — opt-in penalty history window (`#150`).
+- **`@sneakyjoe-agent`** — native `2× Pro B70` EXL3 `5.13` receipt (`#155`).
+- **`@RileyCurrin`** — batched DFlash stop-token commit fix (`#114`). **`@OMSKremer`** — `xe_release_bench.py --tp`, Qwen3 MTP & context-depth sweep (`#149`), Qwen3 hybrid TP MTP top-k & `inspect` KV sizing (`#112`).
+- **Issues & native receipts:** first native Arc Pro B60 EXL3 `3.65` (`#157`), native Arc B580 EXL3 `3.65` (`#151`, `@Pipshag`), native B580 XeBit4.3 vs EXL3 `3.17` and the `XE_HC_G32` finding (`#148`, `@vogeligor-oss`), native B70 XeBit4.9 (`#147`), `2× B70` field notes (`#153`), batched multi-slot speculation (`#111`), Unicode number tokenization (`#130`, `@florianhoffmann305`, `@vogeligor-oss`), packed MTP census (`#131`, `@maxious`), clearer Level-Zero virtual-memory refusal errors (`#139`, `@thebaronofsd`, `@vogeligor-oss`), ZFS `recordsize=4K` PLE note & native B70 receipt (`#138`, `#93`, `#143`, `@dtarkent2-sys`).
 
 ---
 
