@@ -609,11 +609,19 @@ Qwen4DFlash2Drafter::Qwen4DFlash2Drafter(Qwen4Engine& target, Qwen4TPGroup* tp_g
     use_w4_ = env_switch_default("XE_DFLASH_W4", xedraft_auto_w4);
     head_w4_ = env_switch("XE_DFLASH_HEAD_W4");
     fused_head_ = env_switch_default("XE_DFLASH_FUSED_HEAD", head_w4_);
-    const bool exl3_compact = target_.lm_head_exl3_.is_exl3 &&
-                              (target_.vocab_start_ != 0 || target_.vocab_local_ != cfg_.vocab_size ||
-                               env_switch("XE_DFLASH_EXL3_COMPACT_HEAD"));
+    const bool sharded_exl3_head = target_.vocab_start_ != 0 || target_.vocab_local_ != cfg_.vocab_size;
+    const uint64_t used_vram = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
+    const uint64_t free_vram = (l0_.total_vram_bytes_ > used_vram) ? (l0_.total_vram_bytes_ - used_vram) : 0ULL;
+    const bool auto_compact_exl3 = is_xedraft_ && !target_.moe_opt_.enabled &&
+                                   target_.max_seq_ <= 262144 &&
+                                   l0_.total_vram_bytes_ >= (22ULL << 30) &&
+                                   (shared_weights ? (shared_weights->head_ == Head::CompactInt8)
+                                                   : (free_vram >= (1536ULL << 20)));
+    exl3_compact_head_ = target_.lm_head_exl3_.is_exl3 &&
+                         (sharded_exl3_head ||
+                          env_switch_default("XE_DFLASH_EXL3_COMPACT_HEAD", auto_compact_exl3));
     const bool xe_auto_inplace = is_xedraft_ && xedraft_cfg_.in_place_lm_head &&
-                                 ((target_.use_int8_lmh_ && target_.vocab_start_ == 0) || exl3_compact);
+                                 ((target_.use_int8_lmh_ && target_.vocab_start_ == 0) || exl3_compact_head_);
     head_inplace_ = env_switch_default("XE_DFLASH_HEAD_INPLACE", xe_auto_inplace);
     if (is_xedraft_) {
         xe_hash_hist_.init(static_cast<uint32_t>(xedraft_cfg_.suffix_ring_cap));
@@ -1190,9 +1198,7 @@ void Qwen4DFlash2Drafter::init_xedraft_head(const std::string& draft_dir, const 
         if (tp_size() > 1) {
             df_fail("XeDraft EXL3 head does not support XE_DFLASH_TP=1 (run with default rank-0 drafter under --tp 2)");
         }
-        const bool sharded_target = (target_.vocab_start_ != 0 || target_.vocab_local_ != V);
-        const bool want_compact_exl3 = sharded_target || env_switch("XE_DFLASH_EXL3_COMPACT_HEAD");
-        if (!want_compact_exl3) {
+        if (!exl3_compact_head_) {
             head_ = Head::TargetExl3;
             head_inplace_ = false;
             static_n_ = 0;

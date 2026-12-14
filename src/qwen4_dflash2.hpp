@@ -558,6 +558,7 @@ private:
     // XE_DFLASH_HEAD_INPLACE=1: the compact head's fixed rows are whole 16-row blocks of the target's INT8 lm_head,
     // read in place by q4df_i8_lm_head_inplace_m8 / _m16 (0 copied weight bytes); only the ring is copied.
     bool head_inplace_ = false;
+    bool exl3_compact_head_ = false;
     double inplace_read_amp_ = 1.0; // rows read per requested fixed id (1.0 for the first N ids)
     static constexpr double kInPlaceMaxReadAmp = 2.0;
     bool use_ingest_i8_ = true; // XE_DFLASH_INGEST_BF16=1: BF16 fc_w_ + kv_proj in ingest_context (n <= 8)
