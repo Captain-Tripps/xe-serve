@@ -20,10 +20,10 @@ struct Q4QsaIndexGeometry {
     constexpr int sel_groups() const { return budget / compress_ratio; }
     // First position with more complete groups than the selection holds; every earlier position attends densely.
     constexpr int first_sparse_pos() const { return (sel_groups() + 1) * compress_ratio - 1; }
-    // MTP verifies [pos, pos + k] using the attention path of the last row.
+    // MTP and batched DFlash verify [pos, pos + k] using the path of the last row.
     // Keep dense rows out of sparse attention. At the last dense position
     // verify just the current token, then allow full drafts again.
-    constexpr int cap_mtp_draft(int pos, int k) const {
+    constexpr int cap_verify_draft(int pos, int k) const {
         const int first = first_sparse_pos();
         return pos < first ? std::min(k, first - 1 - pos) : k;
     }

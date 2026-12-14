@@ -3187,7 +3187,8 @@ private:
             const auto& j = *active[indices[i]];
             if (!j.dflash) continue;
             const int k = j.thinking_budget.must_force_close() ? 0
-                        : std::min({dflash_k_, j.dflash->max_draft(), max_draft_k,
+                        : std::min({engine_.cfg_.qsa_index().cap_verify_draft(j.cur_pos, dflash_k_),
+                                    j.dflash->max_draft(), max_draft_k,
                                     j.req.max_tokens - j.completion_tokens - 1, engine_.max_seq_ - j.cur_pos - 2});
             k_want[i] = (int8_t)std::max(0, k);
         }
@@ -3566,7 +3567,7 @@ private:
         const auto draft_limit = [&](const Job& j) {
             if (j.thinking_budget.must_force_close() || j.req.sampling.reports_logprobs()) return 0;
             const int remaining = j.req.max_tokens - j.completion_tokens;
-            return std::min({cap, engine_.cfg_.qsa_index().cap_mtp_draft(j.cur_pos, mtp_k_),
+            return std::min({cap, engine_.cfg_.qsa_index().cap_verify_draft(j.cur_pos, mtp_k_),
                              max_draft_k, remaining - 1, engine_.max_seq_ - j.cur_pos - 2});
         };
         int round_k = mtp_k_;
@@ -4525,7 +4526,7 @@ private:
                 engine_.select_slot(j->slot_id);
                 const bool do_sample = j->req.sampling.needs_cpu_selection();
                 int remaining = j->req.max_tokens - j->completion_tokens;
-                const int k_want = std::min({engine_.cfg_.qsa_index().cap_mtp_draft(j->cur_pos, mtp_k_),
+                const int k_want = std::min({engine_.cfg_.qsa_index().cap_verify_draft(j->cur_pos, mtp_k_),
                                              remaining - 1, engine_.max_seq_ - j->cur_pos - 2});
                 // Batched verification saves the target rows per slot. The shared
                 // scratch can still belong to the job that just finished.
@@ -5169,7 +5170,7 @@ static int run_qwen4_session(EngineT& engine,
                 continue;
             }
         }
-        const int k_want = use_mtp ? std::min({engine.cfg_.qsa_index().cap_mtp_draft(pos, mtp_k),
+        const int k_want = use_mtp ? std::min({engine.cfg_.qsa_index().cap_verify_draft(pos, mtp_k),
                                                remaining - 1, engine.max_seq_ - pos - 2}) : 0;
         if (k_want > 0) {
             auto td0 = std::chrono::steady_clock::now();
