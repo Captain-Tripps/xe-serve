@@ -6,31 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
-## [Unreleased]
-
-### Performance
-
-- Qwen4 EXL3 MTP can restrict **draft** logits to a vocabulary prefix with
-  `XE_EXL3_MTP_COLS`. For example, `65536` evaluates the first 65,536 tokens
-  of a 248,320-token head. Verification and normal decoding still use the
-  full target vocabulary. A smaller draft can lose acceptance on rare tokens
-  and other languages. Sampling with the same seed can produce different text.
-  The setting defaults to off (`0`). Use a multiple of 128 up to half
-  the vocabulary, on a single device without a shadow head or LM-head LoRA.
-- `XE_MTP_BATCH_K` optionally caps each draft in a multi-request Qwen4
-  HTTP verification step. For example, `--mtp-k 5` with
-  `XE_MTP_BATCH_K=3` fits two requests into eight verification rows and
-  returns to K=5 for one request. This cap never increases the configured
-  depth. Unset both variables to retain the original behavior.
-  Both options work with the existing kernel pack.
-
----
-
-## [0.15.0] - 2026-12-13
+## [0.15.0] - 2026-12-14
 
 > **Native EXL3 on all six engines + Glimpse v1 drafter, new kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz` (from `v0.15.0-rc.3`), SHA-256 `376343817cc64f464aaf87c8ddb76200634bf5a8de93fb1bf34ebeded27b8797`: `87` files (`29` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 30th module `qwen3_verify_shared_kv` is optional). All `30` modules build with `0 B` spill on `bmg_g21` and `bmg_g31` and pass the load-time `spillMemSize == 0` gate. Upgrade steps: [`docs/AGENT-UPGRADE-v0.15.0.md`](docs/AGENT-UPGRADE-v0.15.0.md). XeBit checkpoints keep working. Every figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.
 
 ### Added
+- **PR `#154` (`@Danmoreng`), opt-in EXL3 MTP draft vocabulary & batch depth limits (`XE_EXL3_MTP_COLS`, `XE_MTP_BATCH_K`):** Qwen4 EXL3 MTP can restrict **draft** logits to a vocabulary prefix (`XE_EXL3_MTP_COLS=65536`, multiple of 128 up to `vocab/2`, single-device EXL3 head without shadow head or LM-head LoRA; target verification still uses the full vocabulary), and `XE_MTP_BATCH_K` (`1..7`) caps multi-request HTTP MTP draft depth (e.g. `--mtp-k 5` with `XE_MTP_BATCH_K=3` fits two concurrent requests in 8 verify rows while keeping `K=5` solo). Zero kernel-pack changes; both default to off.
+- **PR `#150` (`@timnevits`), opt-in penalty history window (`--penalty-last-n N` / `penalty_last_n`):** limits frequency and presence penalties to the last `N` generated tokens across CLI, OpenAI Chat/Completions, Anthropic Messages, and Responses APIs (`0` keeps existing full-response behavior; repetition penalty retains prompt + generated history).
+- **PR `#149` (`@OMSKremer`), `tools/xe_release_bench.py` `--tp`, Qwen3.5/3.8 hybrid MTP, and `--ctx-sweep`:** adds `--tp N --devices CSV` validation and topology reporting, `--mtp-weights` forwarding for `S2` and MTP sweeps, `S2_mtp_sampled` support for `qwen3_5`/`qwen3_5_text` checkpoints with acceptance-rate reporting, and opt-in `S8_ctx_sweep` (`--ctx-sweep 4096,16384,...`) measuring prefill, decode, and acceptance across context depths over one HTTP server per mode (`tests/test_xe_release_bench.py`).
+- **Native community receipts (`#151`, `#155`):** `#151` (`@Pipshag`, first native `1× Arc B580 12 GB` EXL3 `3.65 bpw` receipt: `83.00 tok/s` serial, `108–120 tok/s` daily HTTP serve with `1207` MTP `K=2/3` + Vision + `192K` INT4 KV, `94–114 tok/s` at `66K` prompt) and `#155` (`@sneakyjoe-agent`, native `2× Arc Pro B70` `v0.15.0-rc.3` EXL3 `5.13 bpw`: `124.37` `1×` -> `159.28 tok/s` `--tp 2` serial, `16,648 tok/s` 4K prefill, `327.8` cold / `305.6 tok/s` warm across 2 cards in live `356K`-token production serve).
 - **Glimpse v1 speculative drafter runtime (`SergiioB/Glimpse-Qwen4-35B-A3B`, open training guide [`docs/GLIMPSE-TRAINING-GUIDE.md`](docs/GLIMPSE-TRAINING-GUIDE.md)):** W4A16/AR32/causal-open drafter + Waves 1–4B (`M=16` W4 SwiGLU XMX, `M=17..32` grouped EXL3 MoE decode, span-aware pointer-table multi-slot verify, fused multi-slot `propose_batch`, parallel `propose_finish`, auto-selected `compact-int8-inplace` on `>=22 GiB` resident EXL3 `<=256K` & `--tp 2` and `target-exl3` on `10–16 GB` & `>256K`, zero env vars). Verified live on `Qwen4-35B-A3B EXL3 4.17bpw` (`T=1.0, P=0.95, K=20`, `ndiff = 0` greedy parity at `C=1`, `C=4`, `2× B70 --tp 2`, and `XeBit4.9`): `1× B70` EN 7-domain avg **`275.95 tok/s`** (`+8.7%` vs Stock DFlash-2 `253.75`, `2.18×` Plain `126.32`, `7/7` wins), ML 7-lang avg **`196.98 tok/s`** (`+3.3%`), `C=2 / C=4 / C=8` **`280.1 / 323.1 / 417.5 tok/s`** (`+6.6%` vs Stock `391.7`, beating `2× B70` Plain `401.3` on 1 card), `4.9K -> 156.9K` `159.23 / 145.24 / 146.90 / 165.45 / 153.53 tok/s`; native `2× B70 --tp 2` **`374.9 tok/s`** (`+9.9%` vs Stock `341.2`, `2.44×` Plain); `VRAM-cap sim on B70`: `B570 (9.2G)` `108.0` (`+22.2%`), `B580 (11.2G)` `151.6` (`+19.9%`), `Pro B50 (15.0G)` `C=1 197.9` / `C=2 206.3` (`+14.2%`), `Pro B60 (22.8G)` `306.6` (`+4.7%`).
 - Native Qwen4 Vision loading for `F16`/`F32` and EXL3 `mul1` `model.visual.*` checkpoints (including 128-padded MLP dims and split `q/k/v_proj` fallback), working out of the box with both `--vision-residency vram` and `--vision-residency ram` with zero kernel-pack changes.
 - Qwen4 batch queue metrics and opt-in `--log-requests` without prompt text (#142, @popisec).
@@ -63,7 +47,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Provenance: only `bmg_g31` (B70) has run these kernels on silicon. `bmg_g21` cards (B50, B60, B580) pass the `0 B` spill gate but are untested, and the `12 MiB` strip size is tuned for the `24 MiB` L2 of a B70.
 
 ### Fixed
-- Qwen4 MTP and the Glimpse/DFlash HTTP scheduler now shorten drafts at the first sparse QSA position. This keeps dense rows on the same attention path as serial decode and prevents divergent greedy output near 2K tokens.
+- **PR `#152` (`@Danmoreng`) + CLI/single-slot DFlash/Glimpse follow-up:** Qwen4 MTP and Glimpse/DFlash (both multi-slot HTTP and CLI/single-slot/`--tp 2` paths) now shorten speculative drafts at the first sparse QSA position (`2051`) so dense rows stay on the same attention path as serial decode and never diverge under greedy verification near `2K` tokens.
 - **EXL3 Qwen4 starts cleanly without `--no-vision` or `--no-mtp`.** Upstream `turboderp/Qwen4-35B-A3B-exl3` checkpoints embed `F16` / trellis `model.visual.*` tensors and an EXL3-quantized `mtp3.safetensors` that failed BF16/XeBit4 validation at startup. When auto-discovered (no explicit `--vision`/`--image` or `--mtp-weights`), `xe-serve` now auto-disables each with a clear stderr notice and continues cleanly; explicit `--vision`, `--image`, or `--mtp-weights` still fail closed.
 - **`tests/release_smoke_matrix.py` on EXL3:** `--mtp-weights` no longer reaches the `--dflash` stage (the two cannot combine), `--no-vision` is added for EXL3 checkpoints, and `quant_format` is detected next to `quant_method`. `14/14` stages pass on EXL3 4.17.
 - **Packaging:** `tools/package_release_bundle.sh` expects `87` kernel files (`29` modules x `3`), and `install.sh`, `src/version.hpp` and `CMakeLists.txt` pin `v0.15.0` with the SHA-256 above.
@@ -83,11 +67,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Issue `#139` diagnostic (`@thebaronofsd`, `@vogeligor-oss`; issue stays open):** unified KV virtual-memory growth now preserves the failing Level-Zero operation and hexadecimal `ze_result_t`; when the pool still has free chunks, `Q4KvPoolExhausted` reports whether `zePhysicalMemCreate` or `zeVirtualMemMap` refused the allocation.
 
 ---
-
-## [Unreleased]
-
-### Added
-- `--penalty-last-n N` and the OpenAI-compatible request field `penalty_last_n` let clients limit frequency and presence penalties to the last N generated tokens. The default `0` keeps the existing full-response behavior. Repetition penalties retain their existing prompt and generated history.
 
 ## [0.14.1] - 2026-12-11
 
