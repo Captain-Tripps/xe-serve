@@ -223,11 +223,72 @@ void test_ar32_validation_and_step() {
     }
 }
 
+void test_committed_history_lifecycle() {
+    // Verify the exact runtime contract enforced by main.cpp:
+    // 1. Prompt reset populates history up to pos = n_prompt; uncommitted anchor is pending[0].
+    // 2. Partial rejection commits ONLY [anchor, accepted_0..accepted_{n-1}], NEVER rejected drafts or bonus.
+    // 3. Prefix restore / slot reuse resets stale tokens cleanly.
+    xe2::XeDraftHashSuffixRing ring(128);
+    int hist_pos = 0;
+    auto reset_to = [&](const std::vector<int32_t>& p) {
+        ring.assign(p.data(), p.size());
+        hist_pos = static_cast<int>(p.size());
+    };
+    auto commit_span = [&](int pos0, const int32_t* ids, int n) {
+        const int skip = std::max(0, hist_pos - pos0);
+        if (skip >= n) return;
+        if (pos0 > hist_pos) {
+            ring.reset();
+            hist_pos = pos0;
+        }
+        ring.append(ids + skip, n - skip);
+        hist_pos = pos0 + n;
+    };
+
+    // Empty ring fails warm-start & suffix match (the pre-fix regression).
+    int mlen = 0;
+    const int32_t probe0[1] = {42};
+    check(ring.recent(0) == -1 && ring.recent(1) == -1, "empty history returns -1 for recent tokens");
+    check(ring.match_next(probe0, 1, 3, mlen) == -1, "empty history cannot match suffix");
+
+    // 1. Prompt resolution with repeated motif [10, 20, 30, 40, 50] and ending [10, 20]
+    const std::vector<int32_t> prompt = {10, 20, 30, 40, 50, 99, 10, 20};
+    reset_to(prompt);
+    check(hist_pos == 8, "prompt reset sets hist_pos == n_prompt");
+    check(ring.recent(0) == 20 && ring.recent(1) == 10, "AR32 warm-start sees prompt[-1], prompt[-2]");
+
+    // Anchor (first_tok) is 30 -> pending=[30], combined tail is [10, 20, 30] -> must predict 40!
+    const int32_t pend1[1] = {30};
+    check(ring.match_next(pend1, 1, 3, mlen) == 40 && mlen == 3, "prompt history predicts repeated suffix token 40");
+    // Chained pending=[30, 40] -> must predict 50 with match len 4!
+    const int32_t pend2[2] = {30, 40};
+    check(ring.match_next(pend2, 2, 3, mlen) == 50 && mlen == 4, "chained pending extends suffix match to 50");
+
+    // 2. Partial rejection: drafted [40, 50, 777], accepted=1 (only 40 accepted, 50/777 rejected), bonus=888.
+    // Committed input span at pos=8 is ONLY [30, 40] (n_commit = 1 + 1 = 2); bonus 888 is NOT committed yet!
+    const int32_t committed_r1[2] = {30, 40};
+    commit_span(8, committed_r1, 2);
+    check(hist_pos == 10, "partial rejection advances hist_pos by 1 + accepted only");
+    check(ring.recent(0) == 40 && ring.recent(1) == 30, "uncommitted bonus 888 and rejected 777 are NOT in ring");
+    // Idempotent duplicate commit at pos=8 must be a no-op.
+    commit_span(8, committed_r1, 2);
+    check(hist_pos == 10 && ring.recent(0) == 40, "idempotent commit ignores already-committed span");
+
+    // 3. Slot reuse / prefix-cache restore with shorter/different prompt must wipe old tail completely.
+    const std::vector<int32_t> prompt2 = {101, 102, 103, 104, 105, 101, 102};
+    reset_to(prompt2);
+    check(hist_pos == 7 && ring.recent(0) == 102 && ring.recent(1) == 101, "slot reuse wipes previous request history");
+    check(ring.match_next(pend1, 1, 3, mlen) == -1, "old request motif [10,20,30] does not leak into reused slot");
+    const int32_t pend_p2[1] = {103};
+    check(ring.match_next(pend_p2, 1, 3, mlen) == 104 && mlen == 3, "reused slot matches new prompt motif");
+}
+
 } // namespace
 
 int main() {
     test_hash_suffix_ring();
     test_ar32_validation_and_step();
+    test_committed_history_lifecycle();
     if (g_fail == 0) {
         std::printf("test_xedraft_ar32_cpu: ALL PASS\n");
         return 0;

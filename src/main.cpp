@@ -30,6 +30,7 @@
 #include "qwen4_vision.hpp"
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_dflash2.hpp"
+#include "propose_finish_pool.hpp"
 #include "qwen4_suffix_cascade.hpp"
 #include "sampler.hpp"
 #include "checkpoint_inspect.hpp"
@@ -3270,79 +3271,6 @@ private:
             const char* e = std::getenv("XE_DFLASH_PAR_FINISH");
             return !(e != nullptr && std::string(e) == "0");
         }();
-        struct ProposeFinishPool {
-            std::vector<std::thread> workers;
-            std::mutex mu;
-            std::condition_variable cv_work;
-            std::condition_variable cv_done;
-            std::function<void(int)> task;
-            int total_items = 0;
-            std::atomic<int> next_item{0};
-            std::atomic<int> done_items{0};
-            uint64_t gen = 0;
-            bool stop = false;
-            ProposeFinishPool() {
-                const unsigned hw = std::thread::hardware_concurrency();
-                const int nw = std::clamp(hw > 1 ? (int)hw - 1 : 1, 1, 7);
-                workers.reserve((size_t)nw);
-                for (int w = 0; w < nw; ++w) {
-                    workers.emplace_back([this] {
-                        uint64_t my_gen = 0;
-                        while (true) {
-                            {
-                                std::unique_lock<std::mutex> lk(mu);
-                                cv_work.wait(lk, [&] { return stop || gen != my_gen; });
-                                if (stop) return;
-                                my_gen = gen;
-                            }
-                            while (true) {
-                                const int idx = next_item.fetch_add(1, std::memory_order_acq_rel);
-                                if (idx >= total_items) break;
-                                task(idx);
-                                if (done_items.fetch_add(1, std::memory_order_acq_rel) + 1 == total_items) {
-                                    std::lock_guard<std::mutex> lk(mu);
-                                    cv_done.notify_one();
-                                }
-                            }
-                        }
-                    });
-                }
-            }
-            ~ProposeFinishPool() {
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    stop = true;
-                }
-                cv_work.notify_all();
-                for (auto& t : workers) if (t.joinable()) t.join();
-            }
-            void run(int n, std::function<void(int)> fn) {
-                if (n <= 1) { if (n == 1) fn(0); return; }
-                {
-                    std::lock_guard<std::mutex> lk(mu);
-                    task = std::move(fn);
-                    total_items = n;
-                    next_item.store(0, std::memory_order_relaxed);
-                    done_items.store(0, std::memory_order_relaxed);
-                    ++gen;
-                }
-                cv_work.notify_all();
-                // Calling thread participates immediately to avoid wake overhead on slot 0.
-                while (true) {
-                    const int idx = next_item.fetch_add(1, std::memory_order_acq_rel);
-                    if (idx >= n) break;
-                    task(idx);
-                    if (done_items.fetch_add(1, std::memory_order_acq_rel) + 1 == n) {
-                        std::lock_guard<std::mutex> lk(mu);
-                        cv_done.notify_one();
-                    }
-                }
-                if (done_items.load(std::memory_order_acquire) < n) {
-                    std::unique_lock<std::mutex> lk(mu);
-                    cv_done.wait(lk, [&] { return done_items.load(std::memory_order_acquire) >= n; });
-                }
-            }
-        };
 
         std::array<int, max_lanes> par_slots{};
         int n_par = 0;
@@ -3358,7 +3286,7 @@ private:
         if (all_can_par && n_par >= 2) {
             std::array<std::array<int, max_draft_k>, max_lanes> draft_toks{};
             std::array<std::array<float, max_draft_k>, max_lanes> confs{};
-            static ProposeFinishPool fin_pool;
+            static xe2::ProposeFinishPool fin_pool;
             fin_pool.run(n_par, [&](int pi) {
                 const int i = par_slots[(size_t)pi];
                 auto& j = *active[indices[i]];
@@ -3516,6 +3444,7 @@ private:
                 pending_ingests[(size_t)n_pending_ingests++] = xe2::Q4DFlash2IngestSlot{
                     j.dflash, j.cur_pos, n_commit, draft.row, j.slot_id};
                 ingest_defer = ingest_defer && defer;
+                j.dflash->commit_xedraft_history(j.cur_pos, tokens.data() + draft.row, n_commit);
                 j.dflash_policy.observe(draft.k, accepted);
             }
             if (live.valid) live.tokens.insert(live.tokens.end(), tokens.data() + draft.row,
@@ -4164,6 +4093,7 @@ private:
                                 if (snap && snap_len > 0) df->restore_kv_snapshot(snap->df_k_cache, snap->df_v_cache);
                                 else df->reset_state();
                             }
+                            df->reset_history_to(job->req.prompt_ids.data(), (int)job->req.prompt_ids.size());
                             job->df_ingest = xe2::Q4DFlashIngestTracker::from_cached(
                                 job->cached_tokens, df->cfg().sliding_window);
                             const int observed = use_live ? job->cached_tokens : 0;
@@ -4531,7 +4461,10 @@ private:
                                         engine_.commit_verify(f_toks, f_pos[0], fm, /*defer=*/false);
                                     }
                                     if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
-                                        if (j->dflash) j->dflash->ingest_context(f_pos[0], fm, 0, /*defer=*/false);
+                                        if (j->dflash) {
+                                            j->dflash->ingest_context(f_pos[0], fm, 0, /*defer=*/false);
+                                            j->dflash->commit_xedraft_history(f_pos[0], f_toks, fm);
+                                        }
                                     }
                                 }
                             },
@@ -5555,6 +5488,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         df.reset_state();
         df.observe_tokens(prompt.data(), (int)prompt.size()); // compact draft head: prompt ids join the ring
     }
+    df.reset_history_to(prompt.data(), (int)prompt.size());
     if (vision && vision->context.active()) {
         vision->encode_suffix(cached_tokens);
         engine.set_vision_context(vision->context);
@@ -5816,10 +5750,12 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                     if (fm == 1) {
                         engine.forward_batch(f_toks, f_pos, 1, nullptr, true, out_last_logits, /*is_verify=*/false);
                         df.ingest_context(f_pos[0], 1, 0, /*defer=*/false);
+                        df.commit_xedraft_history(f_pos[0], f_toks, 1);
                     } else {
                         engine.forward_batch(f_toks, f_pos, fm, nullptr, true, out_last_logits, /*is_verify=*/true);
                         engine.commit_verify(f_toks, f_pos[0], fm, defer);
                         df.ingest_context(f_pos[0], fm, 0, defer);
+                        df.commit_xedraft_history(f_pos[0], f_toks, fm);
                     }
                 },
                 std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_));
@@ -5868,6 +5804,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             }
             if (io.thinking_budget && !io.structured) next_tok = io.thinking_budget->apply_step(next_tok);
             df.ingest_context(pos, 1, 0);
+            df.commit_xedraft_history(pos, &cur_tok, 1);
             if (use_suffix) suffix.ingest(&next_tok, 1);
             if (live_state && live_state->valid) live_state->tokens.push_back(cur_tok);
             decode_steps += 1;
@@ -6075,6 +6012,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
         engine.commit_verify(v_toks.data(), pos, 1 + n_acc, defer);
         df.ingest_context(pos, 1 + n_acc, 0, defer); // taps of the committed verify rows 0..n_acc (recorded for 1..16!)
+        df.commit_xedraft_history(pos, v_toks.data(), 1 + n_acc);
 
         // Update suffix index (~1 us) and IMMEDIATELY submit the next step's propose_submit() onto the
         // replay queue BEFORE CPU token emission / SSE streaming / live_state bookkeeping so GPU

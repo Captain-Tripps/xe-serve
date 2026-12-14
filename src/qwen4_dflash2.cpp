@@ -1508,6 +1508,7 @@ void Qwen4DFlash2Drafter::commit_xedraft_history(int pos0, const int* ids, int n
     xe_hist_.push(ids + skip, n - skip);
     xe_hash_hist_.append(ids + skip, n - skip);
     xe_hist_pos_ = pos0 + n;
+    ar32_warmed_ = false;
 }
 
 void Qwen4DFlash2Drafter::reset_history_to(const int* ids, int n) {
@@ -1515,6 +1516,7 @@ void Qwen4DFlash2Drafter::reset_history_to(const int* ids, int n) {
     xe_hist_.clear();
     xe_hash_hist_.reset();
     xe_hist_pos_ = 0;
+    ar32_warmed_ = false;
     if (ids && n > 0) {
         xe_hist_.push(ids, n);
         xe_hash_hist_.assign(ids, static_cast<size_t>(n));
