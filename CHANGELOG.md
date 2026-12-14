@@ -4,6 +4,13 @@ All notable changes to `xe-serve` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+> **Unreleased Qwen4 kernel pack**
+> Rebuild the pack for parallel EXL3 expert indexing (up to 16 rows) and
+> faster INT8 hyper-connection reductions. With the new pack, set
+> `XE_I8_DEC_M4=1` or `XE_MOE_ROUTER_M4=1` to enable four-row projection
+> or routing during verification. Both switches default to off. The projection
+> switch is incompatible with pipelined INT8 decode (`XE_I8_DEC_KS`).
+
 ---
 
 ## [0.15.0] - 2026-12-13
