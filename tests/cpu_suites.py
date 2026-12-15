@@ -71,6 +71,7 @@ SUITES = [
     cpp("test_gdn_bf16_sstate_cpu"),
     cpp("test_gdn_wy_recur_slm_cpu"),
     cpp("test_gemma4_exl3_cpu", flags=PTHREAD),
+    cpp("test_glm53_cpu", srcs=["src/glm5_next_model.cpp"]),
     cpp("test_host_pipeline_cpu", flags=PTHREAD),
     cpp("test_i8_decode_pf_cpu", flags=["-ffp-contract=off", "-pthread"]),
     cpp("test_i8_tiers_and_prefix", flags=PTHREAD),
@@ -152,6 +153,7 @@ SUITES = [
     cpp("test_tool_call_arg_order_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_dsv41_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_glm53_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_vision_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_inspect_and_templates", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
         flags=CPU_ONLY + GC + PTHREAD),
@@ -275,6 +277,7 @@ EXCLUDED = {
     "test_dsv41_repack_gpu": "needs a GPU (real-shape DeepSeek-V4.1 cold-expert GPU repack byte parity vs exl3_pack_supertile + microbenchmark)",
     "test_dsv41_grouped_prefill_moe_gpu": "needs a GPU (real-shape DeepSeek-V4.1 grouped prefill vs per-expert EXL3 MoE exactness + microbenchmark)",
     "test_dsv41_tokenizer": "needs a DeepSeek-V4.1 tokenizer.json and Python transformers (run standalone against 1214/1017 tokenizer)",
+    "test_glm53_tokenizer": "needs a GLM-5.3 tokenizer.json and Python transformers (run standalone against the zai-org tokenizer)",
 }
 
 GROUPS = ("cpp", "py", "py-torch")
