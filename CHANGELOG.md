@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Changed
+- **`XE_EXL3_MTP_COLS` now works together with an LM-head `--lora` (Qwen4 EXL3, single GPU):** the combination used to fail closed at startup. Draft proposals over the vocabulary prefix come from the base head without the LoRA delta, as with the XeBit shadow draft head. Target verification still uses the full vocabulary with the full adapter, so greedy output equals serial (`ndiff = 0`). No kernel change. `tests/test_qwen4_mtp_handoff.py --exl3-prefix` takes `--lora <dir>`.
+
 ## [0.16.1] - 2026-12-17
 
 > **Bit-exact (`ndiff = 0`) prefix caching ON by default for DeepSeek-V4.1-Flash, GLM-5.3-Flash & Llama/Qwen3 dense + HTTP anti-`408` / SSE keep-alive / mid-prefill cancel hardening — reuses `v0.16.0` kernel pack.** `v0.16.1` has zero `.cl` changes and reuses `xe-serve-kernels-v0.16.0.tar.gz` (SHA-256 `426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899`). Upgrade steps: [`docs/AGENT-UPGRADE-v0.16.1.md`](docs/AGENT-UPGRADE-v0.16.1.md).

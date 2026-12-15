@@ -3497,8 +3497,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
 
     exl3_draft_cols_ = no_mtp ? 0 : q4_exl3_mtp_cols(std::getenv("XE_EXL3_MTP_COLS"), vocab_local_);
     if (exl3_draft_cols_) {
-        if (!lm_head_exl3_.is_exl3 || has_shadow_lm_head_ || lm_lora_rank_ > 0 || tp_size_ != 1 || pp_stage())
-            throw std::invalid_argument("XE_EXL3_MTP_COLS requires a single-device EXL3 head without a shadow head or lm_head LoRA");
+        if (!lm_head_exl3_.is_exl3 || has_shadow_lm_head_ || tp_size_ != 1 || pp_stage())
+            throw std::invalid_argument("XE_EXL3_MTP_COLS requires a single-device EXL3 head without a shadow head");
         std::fprintf(stderr, "[Qwen4-MTP] EXL3 draft vocabulary %d of %d, target unchanged\n",
                      exl3_draft_cols_, vocab_local_);
     }
@@ -10577,7 +10577,9 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
     }
-    if (lm_lora_rank_ > 0 && !shadow_draft_ok) {
+    // Short draft heads (shadow head, EXL3 prefix) propose from the base head. Verification always adds the LoRA delta.
+    const bool exl3_prefix_draft = use_shadow_draft && exl3_draft_cols_ > 0;
+    if (lm_lora_rank_ > 0 && !shadow_draft_ok && !exl3_prefix_draft) {
         launch_lora_lm_head_delta(h_final, M, eff_V);
     }
     if (compute_topk) {
