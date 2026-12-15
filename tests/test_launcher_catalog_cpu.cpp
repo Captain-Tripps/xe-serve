@@ -239,10 +239,14 @@ static void test_profiles() {
         const auto a = argv_of(q);
         check(q.provenance == "Native 2x B70" && arg_of(a, "--tp") == "2" && arg_of(a, "--dflash-k") == "7",
               p + ": tp 2 + Glimpse");
+        check(arg_of(a, "--prefill-layer-slice").empty() && arg_of(a, "--max-concurrent").empty(),
+              p + ": tp 2 + DFlash avoids unsupported layer-slice and batched flags");
+        check(arg_of(argv_of(need(rs, "llama31-8b-exl3", p)), "--max-concurrent").empty(),
+              p + ": llama never passes --max-concurrent > 1");
         const auto& ds = need(rs, "dsv41-1214-exl3-225", p);
         const auto da = argv_of(ds);
         check(ds.recommended && arg_of(da, "--pp") == "auto" && arg_of(da, "--devices") == "all", p + ": --pp auto all");
-        check(arg_of(da, "--moe-host-gb") == "38" && arg_of(da, "--max-seq") == "65536", p + ": host 38, 64K");
+        check(arg_of(da, "--moe-host-gb") == "38" && arg_of(da, "--max-seq") == "131072", p + ": host 38, 128K");
         check(ds.provenance == "Native 2x B70", p + ": DS provenance");
         const auto& ds29 = need(rs, "dsv41-1214-exl3-29", p);
         check(!ds29.recommended && arg_of(argv_of(ds29), "--dspark") == "5", p + ": 2.9 has DSpark, not recommended");

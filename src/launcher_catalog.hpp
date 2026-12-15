@@ -322,7 +322,7 @@ inline Recipe make_qwen4_recipe(const HardwareState& hw, const quickstart::Singl
     } else if (plan.spec_mode == "dflash") {
         r.spec_path = "Glimpse-Qwen4-35B-A3B";
         r.downloads.push_back({"drafter", "Glimpse v1 drafter", "SergiioB/Glimpse-Qwen4-35B-A3B", "", {}, {},
-                               "Glimpse-Qwen4-35B-A3B", 0.0, false});
+                               "Glimpse-Qwen4-35B-A3B", 0.75, false});
     }
 
     r.defaults.max_seq = plan.max_seq;
@@ -358,9 +358,9 @@ inline Recipe make_qwen4_recipe(const HardwareState& hw, const quickstart::Singl
         r.fit_note = "Weights (" + fmt_gib(per_gpu_model) + " GiB/GPU) do not fit " + fmt_gib(hw.per_gpu_vram_gb) +
                      " GiB VRAM fully resident.";
     } else if (plan.host_gb >= 0) {
-        r.fit_note = "Experts stream VRAM -> " + std::to_string(plan.host_gb) + " GiB pinned RAM -> NVMe (--moe-cache-slots auto).";
+        r.fit_note = "Streams VRAM -> " + std::to_string(plan.host_gb) + " GiB RAM -> NVMe (--moe-cache-slots auto).";
     } else {
-        r.fit_note = "Fully resident in VRAM (" + fmt_gib(per_gpu_model) + " GiB/GPU weights).";
+        r.fit_note = "Fully resident in VRAM (" + fmt_gib(per_gpu_model) + " GiB/GPU).";
     }
     if (hw.storage.disk_free_gb > 0.0 && hw.storage.disk_free_gb < r.disk_gb + 2.0) {
         r.fits = false;
@@ -384,8 +384,7 @@ inline std::vector<Recipe> build_qwen4_recipes(const HardwareState& hw, const qu
             out.push_back(make_qwen4_recipe(hw, card, {"3.65", -1, "mtp", 3, 131072, true, {},
                 "139.41 serial · 183.02 MTP-K3 · 8,489 19K prefill (EXL3 3.65, --tp 2)", "Native 2x B580 #164"}, true));
         } else if (card.id == "b70_32g") {
-            out.push_back(make_qwen4_recipe(hw, card, {"4.17", -1, "dflash", 7, 262144, false,
-                {"--max-concurrent", "4", "--prefill-layer-slice", "2"},
+            out.push_back(make_qwen4_recipe(hw, card, {"4.17", -1, "dflash", 7, 262144, false, {},
                 "148.97 serial · 241.31 MTP-K2 · 374.9 Glimpse v1 · 15,502 32K prefill", "Native 2x B70"}, true));
         } else if (card.id == "b60_24g") {
             out.push_back(make_qwen4_recipe(hw, card, {"4.17", -1, "mtp", 2, 262144, true, {},
@@ -479,8 +478,7 @@ inline Recipe make_deepseek_recipe(const HardwareState& hw, bool bpw29) {
     }
     r.defaults.moe_host_gb = host_gb;
     r.defaults.kv_quant.clear();
-    if (hw.gpus >= 4 || (hw.gpus >= 2 && hw.host_ram_gb >= 96.0)) r.defaults.max_seq = 131072;
-    else if (hw.gpus >= 2) r.defaults.max_seq = 65536;
+    if (hw.gpus >= 2) r.defaults.max_seq = 131072;
     else r.defaults.max_seq = 32768;
     r.vram_gb = total_vram;
     r.ram_gb = host_gb;
@@ -492,16 +490,16 @@ inline Recipe make_deepseek_recipe(const HardwareState& hw, bool bpw29) {
     r.fits = true;
     if (total_vram < 30.0) {
         r.fits = false;
-        r.fit_note = "Needs at least 32 GB of GPU VRAM in total (1x B65/B70 or 2x B60).";
+        r.fit_note = "Needs >= 32 GB total VRAM (1x B65/B70 or 2x B60).";
     } else {
-        r.fit_note = "VRAM holds the dense backbone + hot experts, " + std::to_string(host_gb) +
-                     " GiB pinned RAM holds warm experts, NVMe holds cold experts + Engram (~" + fmt_gib(kDsEngramGib) + " GiB).";
+        r.fit_note = "VRAM: backbone + hot experts · " + std::to_string(host_gb) +
+                     " GiB RAM: warm · NVMe: cold + Engram (~" + fmt_gib(kDsEngramGib) + " GiB).";
     }
-    if (hw.host_ram_gb < 48.0) r.fit_note += " Host RAM below 48 GB: most expert reads hit the disk.";
+    if (hw.host_ram_gb < 48.0) r.fit_note += " Host RAM below 48 GB: heavier disk streaming.";
     const double need = bpw29 ? kDs29DiskNeed : kDs225DiskNeed;
     if (hw.storage.disk_free_gb > 0.0 && hw.storage.disk_free_gb < need) {
         r.fits = false;
-        r.fit_note += " Not enough free disk: needs ~" + fmt_gib(need) + " GiB (weights + Engram), " +
+        r.fit_note += " Not enough free disk: needs ~" + fmt_gib(need) + " GiB, " +
                       fmt_gib(hw.storage.disk_free_gb) + " GiB free.";
     }
     r.storage_warning = storage_warning_for(hw.storage, true);
@@ -509,7 +507,7 @@ inline Recipe make_deepseek_recipe(const HardwareState& hw, bool bpw29) {
         const bool big = total_vram + hw.host_ram_gb >= 192.0;
         r.recommended = r.fits && big;
         r.badge = r.recommended ? "Best quality" : "Needs more memory";
-        if (!big) r.fit_note += " Recommended only when VRAM + RAM >= 192 GB; use 2.25 bpw on this machine.";
+        if (!big) r.fit_note += " Best when VRAM + RAM >= 192 GB; prefer 2.25 bpw here.";
     } else {
         r.recommended = r.fits && hw.host_ram_gb >= 48.0 && hw.storage.storage_kind != "hdd";
         r.badge = r.recommended ? "Fastest 763B" : "Not recommended";
@@ -574,7 +572,6 @@ inline Recipe make_llama_recipe(const HardwareState& hw) {
     r.defaults.kv_quant = "int8";
     r.kv_quant_options = {"bf16", "int8"};
     r.defaults.max_seq = 32768;
-    r.fixed_args = {"--max-concurrent", "16"};
     r.vram_gb = 4.8;
     r.disk_gb = 4.8;
     r.speed_hint = "94.66 decode · 4,734 prefill at 4K (INT8 L2-Strip)";
@@ -621,6 +618,20 @@ inline void scan_installed(Recipe& recipe, const std::string& models_dir) {
         (ok ? recipe.installed_parts : recipe.missing_parts).push_back("model");
     }
     recipe.installed = recipe.missing_parts.empty();
+    // Auto-detect transplanted mtp.* DSpark weights in installed DeepSeek-V4.1 checkpoints.
+    if (recipe.family == "deepseek_v41" && recipe.defaults.spec_mode == "none" && recipe.installed) {
+        const fs::path idx = root / recipe.model_subdir / "model.safetensors.index.json";
+        std::ifstream f(idx);
+        if (f) {
+            std::string buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            if (buf.find("\"mtp.") != std::string::npos) {
+                recipe.defaults.spec_mode = "dspark";
+                recipe.defaults.spec_k = 5;
+                recipe.notes.clear();
+                recipe.notes.push_back("Detected mtp.* drafter weights on disk: --dspark 5 enabled.");
+            }
+        }
+    }
 }
 
 inline std::vector<Recipe> build_catalog(const HardwareState& hw, const std::string& models_dir, int serve_port,
@@ -761,7 +772,10 @@ inline std::string join_cmd(const std::string& bin, const std::vector<std::strin
 inline std::string download_cmd(const DownloadPart& d, const std::string& models_dir) {
     std::vector<std::string> a = {"download", d.repo};
     if (!d.revision.empty()) a.insert(a.end(), {"--revision", d.revision});
-    for (const auto& f : d.include) a.push_back(f);
+    if (!d.include.empty()) {
+        a.push_back("--include");
+        a.insert(a.end(), d.include.begin(), d.include.end());
+    }
     for (const auto& x : d.exclude) a.insert(a.end(), {"--exclude", x});
     a.insert(a.end(), {"--local-dir", (fs::path(models_dir) / d.target_subdir).string()});
     return join_cmd("hf", a);
@@ -857,6 +871,7 @@ inline std::string catalog_state_to_json(const HardwareState& hw, const std::vec
         d.obj["pp"] = jv_str(r.defaults.pp);
         d.obj["tp"] = jv_int(r.defaults.tp);
         j.obj["defaults"] = d;
+        j.obj["kv_quant_options"] = jstrs(r.kv_quant_options);
         JsonVal dls = proto::jv_arr();
         for (const auto& p : r.downloads) {
             JsonVal pj = proto::jv_obj();
