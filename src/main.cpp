@@ -3440,12 +3440,9 @@ private:
                     return !(e && std::string(e) == "0");
                 }();
                 if (commit_to_stop) {
-                    for (int d = 0; d < accepted; ++d) {
-                        const int token = tokens[draft.row + d + 1];
-                        const bool eos = j.req.stop_on_eos && eos_ids_.count(token) > 0;
-                        const bool length = j.completion_tokens + d + 1 >= j.req.max_tokens;
-                        if (eos || length) { n_commit = d + 1; break; }
-                    }
+                    n_commit = xe2::q4_dflash_commit_count(
+                        tokens.data() + draft.row + 1, accepted, j.completion_tokens, j.req.max_tokens,
+                        [&](int token) { return j.req.stop_on_eos && eos_ids_.count(token) > 0; });
                 }
             }
             const bool defer = j.dflash && j.dflash->async_commit();
