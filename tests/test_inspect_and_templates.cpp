@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
 
     std::unordered_map<std::string, ToolParamSchema> tools{{"weather", {}}};
     const std::string call = R"(<|tool_call>call:weather{city:<|"|>Madrid, {Spain}<|"|>,options:[true,null,{x:-1.5}]}<tool_call|>)";
-    ToolCallStreamParser streaming(tools, true);
+    ToolCallStreamParser streaming(tools, ToolFormat::Gemma);
     std::vector<ParsedToolCall> calls;
     for (char c : call) {
         auto parts = streaming.push(std::string(1, c));
@@ -143,11 +143,11 @@ int main(int argc, char** argv) {
     assert(streaming.finish().content.empty());
     assert(calls.size() == 1 && calls[0].name == "weather");
     assert(JsonParser::parse(calls[0].arguments_json).at("city").str == "Madrid, {Spain}");
-    ToolCallStreamParser whole(tools, true);
+    ToolCallStreamParser whole(tools, ToolFormat::Gemma);
     auto result = whole.push("Before " + call + " after");
     assert(result.calls.size() == 1 && result.calls[0].arguments_json == calls[0].arguments_json);
     assert(result.content == "Before  after");
-    ToolCallStreamParser legacy(tools, true, true);
+    ToolCallStreamParser legacy(tools, ToolFormat::GemmaLegacy);
     assert(legacy.push("<|call>call:weather{}<call|>").calls.size() == 1);
     assert(legacy.push("<|call>call:unknown{}<call|>").calls.empty());
 

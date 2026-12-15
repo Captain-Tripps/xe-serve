@@ -293,6 +293,12 @@ private:
     void bpe_encode_bytelevel_piece(std::string_view raw_piece, BpeWorkspace& ws, std::vector<int32_t>& out) const;
     void encode_segment_bytelevel(std::string_view seg, BpeWorkspace& ws, std::vector<int32_t>& out) const;
     void encode_segment_metaspace(std::string_view seg, bool prepend_space, BpeWorkspace& ws, std::vector<int32_t>& out) const;
-    void encode_into(std::string_view text, bool add_bos, bool allow_special, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    // `scaffold_mask` (allow_special only): one byte per byte of `text`; an added token is matched only where every
+    // byte it covers is non-zero, so request text inside a joined chat prompt never becomes a control token.
+    void encode_into(std::string_view text, bool add_bos, bool allow_special, BpeWorkspace& ws, std::vector<int32_t>& out,
+                     const std::vector<uint8_t>* scaffold_mask = nullptr) const;
+    // Encodes the spans as one text (the way Hugging Face tokenizes a rendered template), added tokens matched only
+    // inside scaffold spans. Used by templates whose span edges are not pre-tokenizer boundaries (deepseek_v41).
+    void encode_spans_joined(const std::vector<ChatSpan>& spans, BpeWorkspace& ws, std::vector<int32_t>& out) const;
     std::string decode_token_bytes(int32_t id, bool skip_special) const;
 };

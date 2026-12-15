@@ -8,6 +8,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **DeepSeek-V4.1-Flash (`1017` and `1214`) native tool calling on OpenAI Chat, Anthropic Messages and OpenAI Responses, streaming and non-streaming.** The prompt follows the checkpoint `chat_template.jinja` (tools block, `<｜DSML｜ calls>` assistant calls, merged `<tool_result>` user turns reordered by call id, earlier reasoning kept while tools are present, `tool_choice` `required` / named function prefill with thinking off): `45/45` records match Hugging Face `apply_chat_template` token for token on the real `1214` tokenizer and template, `12` of them tool-calling conversations (`1017` uses the same renderer; its template was not re-checked here). The model's DSML calls (one or several per block, `string="true"` kept as text, `string="false"` parsed as JSON, argument order kept) become `tool_calls`, `tool_use` blocks and `function_call` items. `/v1/capabilities` reports `"tools": true` for `deepseek_v41`. No kernel change.
+
+### Fixed
+- Python-style JSON in chat templates (`json_stringify_py`) writes floats as Python `repr()` does (`0.1`, `1.0`, `1e-05`) instead of `%.17g` (`0.10000000000000001`, `1`), so tool schemas with float values render as the templates' `tojson` / `json.dumps` do.
+- DeepSeek-V4.1 chat: consecutive user messages merge into one turn joined by a blank line, as the template does.
+
 ---
 
 ## [0.15.0] - 2026-12-15

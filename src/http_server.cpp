@@ -503,10 +503,34 @@ bool is_reasoning_tag_token(const std::string& raw) {
         || raw == "<|content_thinking|>" || raw == "<|content_text|>";
 }
 
-bool is_tool_tag_token(const std::string& raw, bool gemma) {
-    if (!gemma) return raw == "<tool_call>" || raw == "</tool_call>";
-    return raw == "<|tool_call>" || raw == "<tool_call|>" || raw == "<|call>" ||
-           raw == "<call|>" || raw == xe2::gemma_quote;
+// How a family's chat template writes tool calls, and so how the model's output is parsed back.
+enum class ToolFormat {
+    Qwen,         // <tool_call>...</tool_call> (Qwen4 XML or Hermes JSON body)
+    Gemma,        // <|tool_call>call:name{...}<tool_call|>
+    GemmaLegacy,  // <|call>call:name{...}<call|>
+    DeepSeekDsml, // <｜DSML｜ calls><｜DSML｜ invoke name="..."><｜DSML｜ parameter ...>...</｜DSML｜ calls>
+};
+
+constexpr std::string_view kDsml = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+
+ToolFormat tool_format_for(const std::string& model_family, const Tokenizer& tok) {
+    if (model_family == "gemma4")
+        return tok.token_to_id("<|tool_call>") < 0 && tok.token_to_id("<|call>") >= 0 ? ToolFormat::GemmaLegacy
+                                                                                       : ToolFormat::Gemma;
+    if (model_family == "deepseek_v41" || model_family == "deepseek_v41_text") return ToolFormat::DeepSeekDsml;
+    return ToolFormat::Qwen;
+}
+
+bool is_tool_tag_token(const std::string& raw, ToolFormat fmt) {
+    switch (fmt) {
+        case ToolFormat::Qwen: return raw == "<tool_call>" || raw == "</tool_call>";
+        case ToolFormat::DeepSeekDsml: return raw == kDsml;
+        case ToolFormat::Gemma:
+        case ToolFormat::GemmaLegacy:
+            return raw == "<|tool_call>" || raw == "<tool_call|>" || raw == "<|call>" || raw == "<call|>" ||
+                   raw == xe2::gemma_quote;
+    }
+    return false;
 }
 
 std::string make_tool_call_id() {
@@ -699,18 +723,136 @@ bool parse_tool_call_body(const std::string& body,
     return false;
 }
 
+// DeepSeek DSML tags: "<｜DSML｜" (or "</｜DSML｜"), optional spaces, a tag name, then '>' or, with `attrs`,
+// space-separated attributes up to '>'. Partial: `s` ends before the tag at `at` is decided.
+enum class TagMatch { None, Partial, Full };
+
+TagMatch dsml_tag_at(std::string_view s, size_t at, bool closing, std::initializer_list<std::string_view> names,
+                     bool attrs, size_t& end) {
+    const std::string head = std::string(closing ? "</" : "<") + std::string(kDsml);
+    const size_t n = std::min(head.size(), s.size() - at);
+    if (s.substr(at, n) != std::string_view(head).substr(0, n)) return TagMatch::None;
+    if (n < head.size()) return TagMatch::Partial;
+    size_t p = at + head.size();
+    while (p < s.size() && s[p] == ' ') ++p;
+    if (p == s.size()) return TagMatch::Partial;
+    for (const std::string_view name : names) {
+        const size_t m = std::min(name.size(), s.size() - p);
+        if (s.substr(p, m) != name.substr(0, m)) continue;
+        if (m < name.size()) return TagMatch::Partial;
+        size_t q = p + name.size();
+        if (q == s.size()) return TagMatch::Partial;
+        if (s[q] == '>') {
+            end = q + 1;
+            return TagMatch::Full;
+        }
+        if (!attrs || s[q] != ' ') continue;
+        for (bool quoted = false; q < s.size(); ++q) {
+            if (s[q] == '"') quoted = !quoted;
+            else if (s[q] == '>' && !quoted) {
+                end = q + 1;
+                return TagMatch::Full;
+            }
+        }
+        return TagMatch::Partial;
+    }
+    return TagMatch::None;
+}
+
+// First tag in `s` from `from` (Partial ones included). npos when there is none.
+size_t find_dsml_tag(std::string_view s, size_t from, bool closing, std::initializer_list<std::string_view> names,
+                     bool attrs, size_t& end, TagMatch& kind) {
+    for (size_t at = s.find('<', from); at != std::string_view::npos; at = s.find('<', at + 1)) {
+        kind = dsml_tag_at(s, at, closing, names, attrs, end);
+        if (kind != TagMatch::None) return at;
+    }
+    kind = TagMatch::None;
+    return std::string_view::npos;
+}
+
+// `key="value"` in a DSML tag. `present` reports whether the attribute is there at all.
+std::string dsml_attr(std::string_view tag, std::string_view key, bool* present = nullptr) {
+    for (size_t i = tag.find(key); i != std::string_view::npos; i = tag.find(key, i + 1)) {
+        if (i == 0 || tag[i - 1] != ' ' || tag.substr(i + key.size(), 2) != "=\"") continue;
+        const size_t v = i + key.size() + 2, q = tag.find('"', v);
+        if (q == std::string_view::npos) break;
+        if (present) *present = true;
+        return std::string(tag.substr(v, q - v));
+    }
+    if (present) *present = false;
+    return "";
+}
+
+// One `<｜DSML｜ invoke name="...">` ... (up to, not including, its closing tag). Parameters keep the order the model
+// wrote them in. string="true": the text as is; string="false": JSON; no string attribute: typed by the schema.
+bool parse_dsml_invoke(std::string_view body, const std::unordered_map<std::string, ToolParamSchema>& schemas,
+                       ParsedToolCall& out) {
+    size_t end = 0;
+    TagMatch kind;
+    const size_t at = find_dsml_tag(body, 0, false, {"invoke"}, true, end, kind);
+    if (at == std::string_view::npos || kind != TagMatch::Full || !is_all_ascii_ws(std::string(body.substr(0, at)))) return false;
+    const std::string name = dsml_attr(body.substr(at, end - at), "name");
+    if (name.empty()) return false;
+    const auto sit = schemas.find(name);
+    JsonVal args;
+    args.type = JsonVal::Object;
+    for (size_t cur = end;;) {
+        size_t pend = 0;
+        const size_t p = find_dsml_tag(body, cur, false, {"parameter"}, true, pend, kind);
+        if (p == std::string_view::npos) {
+            if (!is_all_ascii_ws(std::string(body.substr(cur)))) return false;
+            break;
+        }
+        if (kind != TagMatch::Full || !is_all_ascii_ws(std::string(body.substr(cur, p - cur)))) return false;
+        size_t cend = 0;
+        const size_t c = find_dsml_tag(body, pend, true, {"parameter"}, false, cend, kind);
+        if (c == std::string_view::npos || kind != TagMatch::Full) return false;
+        const std::string_view tag = body.substr(p, pend - p);
+        const std::string pname = dsml_attr(tag, "name");
+        bool has_string = false;
+        const std::string string_attr = dsml_attr(tag, "string", &has_string);
+        const std::string raw(body.substr(pend, c - pend));
+        std::string declared;
+        if (sit != schemas.end()) {
+            const auto pit = sit->second.param_types.find(pname);
+            if (pit != sit->second.param_types.end()) declared = pit->second;
+        }
+        JsonVal v;
+        if (has_string && string_attr == "true") {
+            v.type = JsonVal::String;
+            v.str = raw;
+        } else if (!(has_string && string_attr == "false" &&
+                     JsonParser::try_parse_strict(raw, v, false, JsonParser::Order::All))) {
+            v = coerce_tool_param_value(raw, declared);
+        }
+        if (!pname.empty()) {
+            if (!args.obj.count(pname)) args.key_order.push_back(pname);
+            args.obj[pname] = std::move(v);
+        }
+        cur = cend;
+    }
+    out.name = name;
+    out.arguments_json = json_stringify_ordered(args);
+    return true;
+}
+
 class ToolCallStreamParser {
 public:
     explicit ToolCallStreamParser(const std::unordered_map<std::string, ToolParamSchema>& schemas,
-                                  bool gemma = false, bool legacy_gemma = false)
-        : schemas_(schemas), gemma_(gemma),
-          open_(gemma ? (legacy_gemma ? "<|call>" : "<|tool_call>") : "<tool_call>"),
-          close_(gemma ? (legacy_gemma ? "<call|>" : "<tool_call|>") : "</tool_call>") {}
+                                  ToolFormat format = ToolFormat::Qwen)
+        : schemas_(schemas), format_(format),
+          open_(format == ToolFormat::Gemma ? "<|tool_call>" : format == ToolFormat::GemmaLegacy ? "<|call>" : "<tool_call>"),
+          close_(format == ToolFormat::Gemma ? "<tool_call|>" : format == ToolFormat::GemmaLegacy ? "<call|>" : "</tool_call>") {}
 
     ToolParseOut push(const std::string& text) {
         ToolParseOut out;
         if (text.empty()) return out;
         hold_ += text;
+        if (format_ == ToolFormat::DeepSeekDsml) {
+            push_dsml(out);
+            return out;
+        }
+        const bool gemma = format_ != ToolFormat::Qwen;
 
         while (true) {
             if (!in_call_) {
@@ -739,13 +881,13 @@ public:
                 }
                 break;
             } else {
-                size_t pos = gemma_ ? xe2::find_gemma_call_end(hold_, close_) : hold_.find(close_);
+                size_t pos = gemma ? xe2::find_gemma_call_end(hold_, close_) : hold_.find(close_);
                 if (pos != std::string::npos) {
                     std::string body = hold_.substr(0, pos);
                     hold_.erase(0, pos + close_.size());
                     in_call_ = false;
                     ParsedToolCall tc;
-                    const bool valid = gemma_
+                    const bool valid = gemma
                         ? xe2::parse_gemma_tool_call(body, tc.name, tc.arguments_json) && schemas_.contains(tc.name)
                         : parse_tool_call_body(body, schemas_, tc);
                     if (valid) {
@@ -765,9 +907,13 @@ public:
 
     ToolParseOut finish() {
         ToolParseOut out;
+        if (format_ == ToolFormat::DeepSeekDsml) {
+            finish_dsml(out);
+            return out;
+        }
         if (in_call_) {
             ParsedToolCall tc;
-            if (!gemma_ && hold_.find("</function>") != std::string::npos && parse_tool_call_body(hold_, schemas_, tc)) {
+            if (format_ == ToolFormat::Qwen && hold_.find("</function>") != std::string::npos && parse_tool_call_body(hold_, schemas_, tc)) {
                 tc.index = next_index_++;
                 tc.id = make_tool_call_id();
                 out.calls.push_back(std::move(tc));
@@ -786,12 +932,89 @@ public:
     }
 
 private:
+    // DSML: text before a calls block is content, without the whitespace the template writes before the block
+    // ("\n\n<｜DSML｜ calls>"), so a client that sends the reply back re-renders the same prompt. Each invoke becomes a
+    // tool call as soon as its closing tag arrives.
+    void push_dsml(ToolParseOut& out) {
+        while (true) {
+            if (!in_call_) {
+                size_t end = 0;
+                TagMatch kind;
+                const size_t at = find_dsml_tag(hold_, 0, false, {"calls", "function_calls"}, false, end, kind);
+                if (at != std::string::npos && kind == TagMatch::Full) {
+                    std::string pre = hold_.substr(0, at);
+                    size_t text_end = pre.size();
+                    while (text_end > 0 && is_all_ascii_ws(std::string(1, pre[text_end - 1]))) --text_end;
+                    emit_dsml_text(out, pre.substr(0, text_end));
+                    open_ = pre.substr(text_end) + hold_.substr(at, end - at);
+                    hold_.erase(0, end);
+                    in_call_ = true;
+                    block_out_ = 0;
+                    continue;
+                }
+                // Hold a partial open tag and the whitespace before it (or trailing whitespace that may precede one).
+                size_t keep = at == std::string::npos ? hold_.size() : at;
+                while (keep > 0 && is_all_ascii_ws(std::string(1, hold_[keep - 1]))) --keep;
+                emit_dsml_text(out, hold_.substr(0, keep));
+                hold_.erase(0, keep);
+                return;
+            }
+            size_t iend = 0, cend = 0;
+            TagMatch ikind, ckind;
+            const size_t ic = find_dsml_tag(hold_, 0, true, {"invoke"}, false, iend, ikind);
+            const size_t cc = find_dsml_tag(hold_, 0, true, {"calls", "function_calls"}, false, cend, ckind);
+            if (ic != std::string::npos && ikind == TagMatch::Full && (cc == std::string::npos || ic < cc)) {
+                ParsedToolCall tc;
+                if (parse_dsml_invoke(std::string_view(hold_).substr(0, ic), schemas_, tc)) {
+                    tc.index = next_index_++;
+                    tc.id = make_tool_call_id();
+                    out.calls.push_back(std::move(tc));
+                } else {
+                    out.content += (block_out_ == 0 ? open_ : "") + hold_.substr(0, iend);
+                }
+                ++block_out_;
+                hold_.erase(0, iend);
+                continue;
+            }
+            if (cc != std::string::npos && ckind == TagMatch::Full && (ic == std::string::npos || cc < ic)) {
+                const std::string rest = hold_.substr(0, cc);
+                if (!is_all_ascii_ws(rest)) out.content += (block_out_ == 0 ? open_ : "") + rest + hold_.substr(cc, cend - cc);
+                hold_.erase(0, cend);
+                in_call_ = false;
+                continue;
+            }
+            return;
+        }
+    }
+
+    void emit_dsml_text(ToolParseOut& out, const std::string& text) {
+        if (text.empty() || (next_index_ > 0 && is_all_ascii_ws(text))) return;
+        out.content += text;
+    }
+
+    // End of output: a calls block cut short keeps the invokes that closed; anything else left is content.
+    void finish_dsml(ToolParseOut& out) {
+        if (in_call_) {
+            const size_t start = hold_.find_first_not_of(" \t\r\n");
+            size_t end = 0;
+            const bool cut_close = start != std::string::npos &&
+                                   dsml_tag_at(hold_, start, true, {"calls", "function_calls"}, false, end) == TagMatch::Partial;
+            if (start != std::string::npos && !cut_close) out.content += (block_out_ == 0 ? open_ : "") + hold_;
+            else if (block_out_ == 0) out.content += open_;
+        } else {
+            emit_dsml_text(out, hold_);
+        }
+        hold_.clear();
+        in_call_ = false;
+    }
+
     const std::unordered_map<std::string, ToolParamSchema>& schemas_;
-    bool gemma_;
-    std::string open_, close_;
+    ToolFormat format_;
+    std::string open_, close_; // DSML: open_ is the calls tag as the model wrote it, with the whitespace before it
     bool in_call_ = false;
     std::string hold_;
     int next_index_ = 0;
+    int block_out_ = 0; // DSML: invokes of the open calls block already returned (as calls, or as text)
 };
 
 // Families whose chat template renders OpenAI tools and whose output the tool-call parser understands.
@@ -1750,7 +1973,8 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     greq.thinking_close_id = rsplit.end_tag().empty() ? -1 : tok.token_to_id(rsplit.end_tag());
     // Tool requests: a tool call that starts before </think> also ends the reasoning block (#48).
     greq.thinking_tool_call_id =
-        (p.tools_enabled && rsplit.start_tag() == "<think>") ? tok.token_to_id("<tool_call>") : -1;
+        (p.tools_enabled && rsplit.start_tag() == "<think>" && tool_format_for(cfg.model_family, tok) == ToolFormat::Qwen)
+            ? tok.token_to_id("<tool_call>") : -1;
     if (!request_thinking_budget(tok, cfg.model_family, prompt_reasoning, req_think_budget, cfg.thinking_budget_enforced,
                                  greq.thinking_budget, e.message, greq.thinking_tool_call_id)) return false;
     if (vocab_cache) {
@@ -1813,9 +2037,8 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     Tokenizer::ReasoningSplitter rsplit(cfg.model_family, p.prompt_reasoning);
     rsplit.set_tool_call_token(p.greq.thinking_tool_call_id);
     StopStringFilter stop_filter(p.greq.stop_strings);
-    const bool gemma = (cfg.model_family == "gemma4");
-    ToolCallStreamParser tool_parser(p.tool_schemas, gemma,
-        gemma && tok.token_to_id("<|tool_call>") < 0 && tok.token_to_id("<|call>") >= 0);
+    const ToolFormat tool_format = tool_format_for(cfg.model_family, tok);
+    ToolCallStreamParser tool_parser(p.tool_schemas, tool_format);
     if (tools_enabled) {
         const std::string tc_prefill = tok.chat_tool_choice_prefill(cfg.model_family, p.chat_opt);
         if (!tc_prefill.empty()) tool_parser.push(tc_prefill);
@@ -1904,7 +2127,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             }
             std::string raw_tok = tok.decode_token_raw(tid, /*skip_special=*/false);
             const bool keep_reason = is_reasoning_tag_token(raw_tok);
-            const bool keep_tool = tools_enabled && is_tool_tag_token(raw_tok, gemma);
+            const bool keep_tool = tools_enabled && is_tool_tag_token(raw_tok, tool_format);
             if (tok.is_special_token(tid) && !keep_reason && !keep_tool) {
                 return true;
             }
