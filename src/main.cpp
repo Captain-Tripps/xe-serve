@@ -5476,12 +5476,8 @@ static int run_qwen4_session(EngineT& engine,
 }
 
 // Command lists recorded so far on every device the engine drives (the drafter shares rank 0's runtime).
-static uint64_t graph_records(const xe2::Qwen4Engine& e) { return e.l0_.records_; }
-static uint64_t graph_records(const xe2::Qwen4TPGroup& g) {
-    uint64_t n = 0;
-    for (const auto& l : g.l0s_) n += l->records_;
-    return n;
-}
+static uint64_t graph_records(const xe2::Qwen4Engine& e) { return e.graph_records(); }
+static uint64_t graph_records(const xe2::Qwen4TPGroup& g) { return g.graph_records(); }
 static uint64_t graph_records(const xe2::Qwen4PPGroup& g) {
     uint64_t n = 0;
     for (const auto& l : g.l0s_) n += l->records_;
