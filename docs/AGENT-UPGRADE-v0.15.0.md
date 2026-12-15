@@ -114,7 +114,7 @@ For converting your own EXL3 models and launching Gemma-4, Qwen3.8, NemotronH, L
 ### Every DeepSeek Flag in One Line
 - `--pp auto` + `--devices 0,1` (or `all`) — automatically splits layers across your GPUs and sizes VRAM expert caches.
 - `--moe-host-gb <GiB>` — host RAM cache for warm experts (`RAM − 24 GB` on desktop).
-- `--engram-dir <DIR>` — path to external FP8/LM4 Engram shards (repeatable across 2 drives).
+- `--engram-dir <DIR>` — path to external **FP8** Engram shards (`model-00047/00048-of-00048.safetensors` from the matching official `1214` or `1017` repo, repeatable across 2 NVMe drives). **No public LM4 Engram download exists** (the `9.54 GiB` `LM4` table is for Qwen4-35B-A3B PLE only — DeepSeek reads official FP8 Engram shards straight from NVMe with zero conversion).
 - `--dspark 5` — lossless speculative drafting (`ndiff = 0`; requires `mtp.*` weights in the checkpoint).
 - `--max-seq <N>` — context window (`131072` fits easily on `2× B70` thanks to compressed MLA KV).
 - `--moe-hot-profile <PATH>` — persists hot experts to disk so restarts start warm immediately.
