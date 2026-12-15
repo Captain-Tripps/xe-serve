@@ -1261,6 +1261,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
     const int64_t stack_stride_elems = (int64_t)M * D;
     const size_t slot_bytes = (size_t)M * D * 2;
     const uint32_t m_xmx   = (uint32_t)((M + 15) / 16);
+    const uint32_t m_tiles = (uint32_t)((M + 7) / 8);   // EXL3 attention-side BF16 GEMVs
     const auto& slot_visits = visits_by_slot_[(size_t)slot];
     const uint32_t m64     = (uint32_t)((M + 63) / 64);   // ink2_xmx_gemm_nt row tiles (M > 16)
     const auto gemm_gx = [](uint32_t n32) { return (n32 + 3) / 4; };   // 4 SGs x 32 columns per WG
