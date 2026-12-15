@@ -11,6 +11,7 @@ add_executable(xe-serve
     src/checkpoint_inspect.cpp
     src/tokenizer.cpp
     src/http_server.cpp
+    src/launcher_server.cpp
     src/structured_output.cpp
     src/gemma4_model.cpp
     src/gemma4_dflash.cpp
@@ -26,6 +27,8 @@ add_executable(xe-serve
     src/qwen4_dflash2.cpp
     src/inkling2_model.cpp
     src/inkling2_dspark.cpp
+    src/deepseek_v41_model.cpp
+    src/deepseek_v41_engram.cpp
     src/main.cpp
 )
 target_include_directories(xe-serve PRIVATE src)

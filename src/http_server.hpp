@@ -118,6 +118,8 @@ struct HttpServerConfig {
     int model_card_top_k = 0;
     bool default_thinking = true;
     ThinkEffort default_reasoning_effort = ThinkEffort::High;
+    bool default_effort_explicit = false;
+    bool default_effort_medium = false;
     int default_thinking_token_budget = -1;
     // Set by a serve path whose sessions apply GenerateRequest::thinking_budget. Off, a positive budget is
     // refused with HTTP 400 (xe2::thinking_budget_supported) instead of being ignored.
@@ -139,8 +141,14 @@ struct HttpServerConfig {
     // function = no limit beyond max_seq. A prompt that cannot fit is the client's input, so it is refused
     // with HTTP 400 before any response header is sent, and max_tokens is clamped to what remains.
     std::function<int()> kv_pool_capacity_tokens;
+    // Live free KV-pool capacity (tokens available right now for a new sequence across unmapped pages);
+    // null or negative = not reported. Used by /health for live context headroom visibility.
+    std::function<int()> kv_pool_free_tokens;
     // Chunk-level reason for that refusal: what `tokens` positions need against the pool (optional).
     std::function<std::string(int tokens)> kv_pool_explain;
+    // Fraction of effective_max_seq at which the server advises clients to compact/summarize context
+    // via X-Xe-Compact-Recommended and preflight endpoints (0.0 = disabled, default 0.85, range [0, 1]).
+    double compact_threshold = 0.85;
     bool vision = false;
     int vision_vram_mib = 0;
     int loop_depth = 1;
@@ -187,6 +195,8 @@ inline void check_default_thinking_budget(const HttpServerConfig& cfg, const Tok
     ChatTemplateOptions opt;
     opt.enable_thinking = cfg.default_thinking;
     opt.effort = cfg.default_reasoning_effort;
+    opt.effort_explicit = cfg.default_effort_explicit;
+    opt.is_medium_effort = cfg.default_effort_medium;
     xe2::ThinkingBudget probe;
     std::string err;
     if (!request_thinking_budget(tok, cfg.model_family, default_prompt_reasoning(tok, cfg.model_family, opt),

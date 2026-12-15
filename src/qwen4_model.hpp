@@ -14,6 +14,7 @@
 #include "mem_summary.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_idx_rows.hpp"
+#include "exl3_dense_dec_sk.hpp"
 #include "qwen4_exl3.hpp"
 #include "qwen4_kv_layout.hpp"
 #include "qwen4_mlp_geometry.hpp"
@@ -557,6 +558,7 @@ public:
     ze_kernel_handle_t k_exl3_moe_silu_i8_   = nullptr;
     ze_kernel_handle_t k_exl3_moe_red_       = nullptr;
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_dec_{};     // b4..b16 (128-GRF)
+    Exl3DecSk exl3_sk_;   // Split-K dense decode for narrow-N projections (src/exl3_dense_dec_sk.hpp)
     std::array<ze_kernel_handle_t, 9> k_exl3_lmhead_dec_{};    // b8,b10,b12,b16 (128-GRF)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_dec_{};       // b4..b12 (128-GRF, grouped M=1..16 + dual gate/up)
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_i8_{};  // b4..b10 (256-GRF)
@@ -838,6 +840,7 @@ public:
     bool use_int8_hc_    = true;
     bool use_int8_lmh_   = true;
     int  draft_vocab_n_  = 32768;
+    int  exl3_draft_cols_ = 0;
     Q4Linear lm_head_draft_;         // [2048 -> V] XeBit4 shadow draft head (lossless MTP!)
     Q4HyperConn final_mixer_;
     void* d_inv_freq_ = nullptr;
@@ -1474,6 +1477,8 @@ public:
     }
     // Largest prompt + generation (tokens) one request can hold with the pool to itself, chunk-exact.
     int kv_pool_capacity_tokens() const;
+    // Live free tokens available right now in the unified KV pool for a new sequence; -1 when the pool is off.
+    int kv_pool_free_tokens() const;
     // Chunks slot `slot_id` holds once it covers `tokens` positions; `fresh` = after a reset (no pages kept).
     uint64_t kv_slot_commit_chunks(int slot_id, int tokens, bool fresh) const;
     // Whether `incoming` fits next to `active` for their whole lives (see kv_pool_admission.hpp).
@@ -1566,7 +1571,13 @@ public:
         bool compute_lm_head = true;
     };
     bool mtp_batch_draft_enabled() const { return mtp_batch_draft_; }
-    int mtp_draft_vocab() const { return has_shadow_lm_head_ ? lm_head_draft_.N : vocab_local_; }
+    // read_mtp_logits expands compact EXL3 rows back to the target host stride.
+    // Other short heads keep the conservative serial-draft fallback.
+    int mtp_batch_host_stride() const { return exl3_draft_cols_ ? cfg_.vocab_size : mtp_draft_vocab(); }
+    int mtp_draft_vocab() const {
+        if (exl3_draft_cols_) return exl3_draft_cols_;
+        return has_shadow_lm_head_ ? lm_head_draft_.N : vocab_local_;
+    }
     void enqueue_mtp_slots_body(const MtpSlotRequest* reqs, int num_slots, const int* flat_positions,
                                 int M_tot, bool from_target_h, bool compute_topk);
     // Batched multi-slot native MTP forward (XE_MTP_BATCH_DRAFT=1): runs MTP projections, HC, MoE,
@@ -1587,7 +1598,8 @@ public:
     int read_mtp_logits(float* dst, int rows = 1) {
         if (dst == nullptr || rows < 1 || rows > max_decode_batch_)
             throw std::invalid_argument("read_mtp_logits: invalid destination or row count");
-        const int n = q4_mtp_logit_count(has_shadow_lm_head_, lm_head_draft_.N, vocab_local_, cfg_.vocab_size);
+        const int n = q4_mtp_logit_count(has_shadow_lm_head_ || exl3_draft_cols_ > 0,
+                                         mtp_draft_vocab(), vocab_local_, cfg_.vocab_size);
         const float* src = static_cast<const float*>(d_logits_);
         for (int r = 0; r < rows; ++r) {
             l0_.d2h(dst + (size_t)r * (size_t)cfg_.vocab_size,
@@ -1660,7 +1672,7 @@ private:
     void launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false,
                          bool grp_ready = false, int grp_mode = 0, int grp_stride = 0,
                          const void* ids_override = nullptr, const Q4RsFuse* rs = nullptr);
-    void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M);
+    void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M, int draft_cols = 0);
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
     void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
@@ -2047,6 +2059,16 @@ public:
         for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
         return m;
     }
+    int kv_pool_free_tokens() const {
+        if (!kv_unified()) return -1;
+        int m = max_seq_;
+        for (const auto& rk : ranks_) {
+            const int f = rk->kv_pool_free_tokens();
+            if (f < 0) return -1;
+            m = std::min(m, f);
+        }
+        return m;
+    }
     // Every rank maps its own copy of a slot's ranges, so a job must fit on each rank.
     KvAdmitVerdict kv_pool_admit(std::span<const KvSlotTarget> active, const KvSlotTarget& incoming) const {
         KvAdmitVerdict v;
@@ -2099,7 +2121,7 @@ public:
     void drain_deferred() { for (auto& rk : ranks_) rk->drain_deferred(); }
     bool kv_asym() const { return ranks_[0]->kv_asym(); }
     bool mtp_batch_draft_enabled() const { return ranks_[0]->mtp_batch_draft_enabled(); }
-    int mtp_draft_vocab() const { return ranks_[0]->mtp_draft_vocab(); }
+    int mtp_batch_host_stride() const { return ranks_[0]->mtp_batch_host_stride(); }
     void mtp_forward(const int* tok_ids, const int* positions, int M,
                      bool from_target_h, int* out_next_token,
                      bool compute_lm_head = true, bool compute_topk = true);
@@ -2195,6 +2217,16 @@ public:
     int kv_pool_capacity_tokens() const {
         int m = max_seq_;
         for (const auto& rk : ranks_) m = std::min(m, rk->kv_pool_capacity_tokens());
+        return m;
+    }
+    int kv_pool_free_tokens() const {
+        if (!kv_unified()) return -1;
+        int m = max_seq_;
+        for (const auto& rk : ranks_) {
+            const int f = rk->kv_pool_free_tokens();
+            if (f < 0) return -1;
+            m = std::min(m, f);
+        }
         return m;
     }
     // Every rank maps its own copy of a slot's ranges, so a job must fit on each rank.
