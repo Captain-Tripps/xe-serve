@@ -8,6 +8,7 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 |---|---|
 | `xe-serve --help` / `--version` / `--list-devices` | Usage, version, visible Level-Zero GPUs |
 | `xe-serve quickstart` | Detect GPU + RAM, print exact download and launch commands |
+| `xe-serve launcher` / `ui` | Embedded zero-dep Web UI & process manager (`--host 127.0.0.1 --port 8080 --serve-port 8000 --models-dir ~/models --api-key <key> --open`) |
 | `xe-serve inspect <dir> [--verify-sha256] [--json]` | Audit a checkpoint (counts EXL3 `.trellis` groups; fails closed on legacy or non-`mul1` files) |
 | `xe-serve [serve] --model <dir>` | One generation, or the HTTP server (`serve` = `--serve`) |
 | `xe-serve repl --model <dir>` | Interactive terminal chat |

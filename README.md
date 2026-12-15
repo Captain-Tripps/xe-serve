@@ -39,8 +39,9 @@ git clone https://github.com/SergiioB/xe-serve.git && cd xe-serve
 ./install.sh --install-bin
 xe-serve --list-devices
 
-# Auto-detect your Arc GPU + host RAM and print your exact download + launch commands:
+# Auto-detect your Arc GPU + host RAM and print your exact download + launch commands (or launch the embedded Web UI):
 xe-serve quickstart
+xe-serve launcher --open          # zero-dep Web UI on http://127.0.0.1:8080 (downloads, recipes, live KV & agent tabs)
 ```
 Prefer zero-build Docker? Pull `ghcr.io/sergiiob/xe-serve:latest` (see [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) for the `docker run` flags; local prebuilt tarballs also work with `./install.sh --prebuilt --bundle <tar.gz>`).
 

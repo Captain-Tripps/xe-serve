@@ -187,6 +187,8 @@ SUITES = [
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_xe_core_cpu"),
     cpp("test_quickstart_and_mem_summary_cpu"),
+    cpp("test_launcher_catalog_cpu"),
+    cpp("test_launcher_server_cpu", srcs=["src/launcher_server.cpp"], flags=PTHREAD),
     cpp("test_nemotron_h_dflash_cpu"),
     cpp("test_nemotron_h_cli_cpu"),
     cpp("test_dsv41_pp_plan",

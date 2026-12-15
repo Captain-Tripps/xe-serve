@@ -21,6 +21,9 @@
 #include "llama_model.hpp"
 #include "mem_summary.hpp"
 #include "quickstart_advisor.hpp"
+#include "launcher_catalog.hpp"
+#include "launcher_server.hpp"
+#include "launcher_ui_asset.hpp"
 #include "nemotron_h_cli.hpp"
 #include "nemotron_h_dflash.hpp"
 #include "nemotron_h_model.hpp"
@@ -58,6 +61,7 @@
 #include <charconv>
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <filesystem>
 #include <condition_variable>
@@ -6695,6 +6699,7 @@ static void print_usage() {
         "Usage:\n"
         "  xe-serve --list-devices\n"
         "  xe-serve quickstart [--json] [--ram-gb N] [--vram-gb N] [--gpus N]\n"
+        "  xe-serve launcher|ui [--host 127.0.0.1] [--port 8080] [--serve-port 8000] [--models-dir DIR] [--api-key KEY] [--open]\n"
         "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve repl --model <dir> [--system <text>] [--no-think] [--config <file.json>]\n"
         "  xe-serve agent|launch <harness> [--model <dir>] [--port 8000] [--max-seq N] [--idle-exit 15m | --keep] [--sync] [-- <args...>]\n"
@@ -6826,10 +6831,163 @@ static void print_usage() {
         "      --engram-dir <dir> (repeatable) --engram-format auto|fp8|lm4 --vram-cap <GiB>\n");
 }
 
+static std::atomic<xe2::launcher::LauncherServer*> g_active_launcher{nullptr};
+static void launcher_signal_handler(int) {
+    if (auto* srv = g_active_launcher.load(std::memory_order_acquire)) {
+        srv->request_stop();
+    }
+}
+
+static int run_launcher_subcommand(int argc, char** original_argv) {
+    using namespace xe2::launcher;
+    LauncherConfig lcfg;
+    std::string err;
+    const ArgsResult ar = parse_launcher_args(argc - 1, original_argv + 1, lcfg, &err);
+    if (ar == ArgsResult::Help) {
+        std::fputs(launcher_usage().c_str(), stdout);
+        return 0;
+    }
+    if (ar == ArgsResult::Error) {
+        std::fprintf(stderr, "Error: %s\n\n%s", err.c_str(), launcher_usage().c_str());
+        return 2;
+    }
+    if (lcfg.models_dir.empty()) {
+        const char* home = std::getenv("HOME");
+        lcfg.models_dir = (home && *home) ? (std::string(home) + "/models") : "/tmp/xe-serve-models";
+    } else if (lcfg.models_dir.rfind("~/", 0) == 0) {
+        const char* home = std::getenv("HOME");
+        if (home && *home) lcfg.models_dir = std::string(home) + lcfg.models_dir.substr(1);
+    }
+    try {
+        lcfg.models_dir = std::filesystem::weakly_canonical(std::filesystem::absolute(lcfg.models_dir)).string();
+    } catch (...) {}
+
+    std::vector<xe2::quickstart::DetectedGpu> detected;
+    try {
+        for (const auto& d : xe2::L0Runtime::probe_devices()) {
+            detected.push_back(xe2::quickstart::DetectedGpu{d.name, d.vram_bytes, d.device_id, d.arch_tag});
+        }
+    } catch (...) {}
+
+    auto make_hw = [&]() -> HardwareState {
+        HardwareState hw;
+        hw.devices = detected;
+        hw.gpus = detected.empty() ? 1 : (int)detected.size();
+        if (!detected.empty()) {
+            uint64_t min_vram = detected.front().vram_bytes;
+            for (const auto& d : detected) min_vram = std::min(min_vram, d.vram_bytes);
+            hw.per_gpu_vram_gb = (double)min_vram / 1073741824.0;
+        }
+        const HostRam ram = probe_host_ram_gb();
+        hw.host_ram_gb = ram.total_gb;
+        hw.host_ram_avail_gb = ram.avail_gb;
+        hw.storage = probe_storage(lcfg.models_dir);
+        return hw;
+    };
+
+    const std::string default_serve_host = lcfg.host == "0.0.0.0" ? "0.0.0.0" : "127.0.0.1";
+
+    LauncherCallbacks cb;
+    cb.ui_html = []() -> std::string { return std::string(kLauncherUiHtml); };
+    cb.build_state_json = [&](const ServerRuntimeState& s, const DownloadRuntimeState& d) -> std::string {
+        const HardwareState hw = make_hw();
+        const auto recipes = build_catalog(hw, lcfg.models_dir, lcfg.serve_port, default_serve_host);
+        std::string base = catalog_state_to_json(hw, recipes, lcfg.models_dir, default_serve_host, lcfg.serve_port);
+        if (!base.empty() && base.back() == '}') base.pop_back();
+        base += ",\"version\":" + json_stringify(xe2::proto::jv_str(XE_SERVE_VERSION));
+        base += ",\"models_dir\":" + json_stringify(xe2::proto::jv_str(lcfg.models_dir));
+        base += ",\"serve_port\":" + std::to_string(lcfg.serve_port);
+        base += ",\"serve_host\":" + json_stringify(xe2::proto::jv_str(default_serve_host));
+        base += ",\"server\":" + server_state_json(s);
+        base += ",\"download\":" + download_state_json(d);
+        base += "}";
+        return base;
+    };
+    cb.resolve_start = [&](const std::string& recipe_id, const std::string& overrides_json) -> LauncherCallbacks::StartSpec {
+        const HardwareState hw = make_hw();
+        const auto recipes = build_catalog(hw, lcfg.models_dir, lcfg.serve_port, default_serve_host);
+        const Recipe* rec = nullptr;
+        for (const auto& r : recipes) {
+            if (r.id == recipe_id) { rec = &r; break; }
+        }
+        if (!rec) throw std::invalid_argument("Unknown recipe_id: " + recipe_id);
+
+        LaunchOverrides ov;
+        if (!overrides_json.empty()) {
+            const JsonVal j = JsonParser::parse(overrides_json);
+            if (j.type == JsonVal::Object) {
+                if (j.has("max_seq") && j.at("max_seq").type == JsonVal::Number)
+                    ov.max_seq = (int)j.at("max_seq").as_int();
+                if (j.has("moe_host_gb") && j.at("moe_host_gb").type == JsonVal::Number)
+                    ov.moe_host_gb = (int)j.at("moe_host_gb").as_int();
+                if (j.has("kv_quant") && j.at("kv_quant").type == JsonVal::String)
+                    ov.kv_quant = j.at("kv_quant").str;
+                if (j.has("spec_k") && j.at("spec_k").type == JsonVal::Number)
+                    ov.spec_k = (int)j.at("spec_k").as_int();
+                if (j.has("compact_threshold") && j.at("compact_threshold").type == JsonVal::Number)
+                    ov.compact_threshold = j.at("compact_threshold").num;
+                if (j.has("port") && j.at("port").type == JsonVal::Number)
+                    ov.port = (int)j.at("port").as_int();
+                if (j.has("expose_lan") && j.at("expose_lan").type == JsonVal::Bool)
+                    ov.expose_lan = j.at("expose_lan").b;
+            }
+        }
+        LauncherCallbacks::StartSpec spec;
+        spec.recipe_id = rec->id;
+        spec.port = ov.port > 0 ? ov.port : lcfg.serve_port;
+        spec.host = ov.expose_lan ? "0.0.0.0" : default_serve_host;
+        spec.serve_argv = build_serve_argv(*rec, ov, lcfg.models_dir, default_serve_host, lcfg.serve_port);
+        spec.display_cmd = join_cmd("xe-serve", spec.serve_argv);
+        return spec;
+    };
+    cb.resolve_downloads = [&](const std::string& recipe_id, const std::string& part_id) -> std::vector<LauncherCallbacks::DownloadSpec> {
+        const HardwareState hw = make_hw();
+        const auto recipes = build_catalog(hw, lcfg.models_dir, lcfg.serve_port, default_serve_host);
+        const Recipe* rec = nullptr;
+        for (const auto& r : recipes) {
+            if (r.id == recipe_id) { rec = &r; break; }
+        }
+        if (!rec) throw std::invalid_argument("Unknown recipe_id: " + recipe_id);
+        std::vector<LauncherCallbacks::DownloadSpec> out;
+        const bool want_all = part_id.empty() || part_id == "all";
+        for (const auto& p : rec->downloads) {
+            if (!want_all && p.id != part_id) continue;
+            if (want_all && p.installed) continue;
+            LauncherCallbacks::DownloadSpec ds;
+            ds.recipe_id = rec->id;
+            ds.part_id = p.id;
+            ds.repo = p.repo;
+            ds.revision = p.revision;
+            ds.include = p.include;
+            ds.exclude = p.exclude;
+            ds.target_dir = p.target_subdir;
+            out.push_back(std::move(ds));
+        }
+        if (out.empty()) {
+            if (want_all) throw std::invalid_argument("All downloadable parts for " + recipe_id + " are already installed");
+            throw std::invalid_argument("Unknown download part_id: " + part_id);
+        }
+        return out;
+    };
+
+    LauncherServer server(lcfg, std::move(cb));
+    if (!server.listen(&err)) {
+        std::fprintf(stderr, "Error: %s\n", err.c_str());
+        return 1;
+    }
+    g_active_launcher.store(&server, std::memory_order_release);
+    std::signal(SIGINT, launcher_signal_handler);
+    std::signal(SIGTERM, launcher_signal_handler);
+    server.serve();
+    g_active_launcher.store(nullptr, std::memory_order_release);
+    return 0;
+}
+
 static int run_main(int argc, char** original_argv) {
     if (argc >= 2) {
         const std::string cmd = original_argv[1];
         if (cmd == "inspect") return xe2::run_checkpoint_inspect(argc, original_argv);
+        if (cmd == "launcher" || cmd == "ui") return run_launcher_subcommand(argc, original_argv);
         if (cmd == "quickstart") {
             auto probe_quickstart = []() -> std::vector<xe2::quickstart::DetectedGpu> {
                 std::vector<xe2::quickstart::DetectedGpu> out;
