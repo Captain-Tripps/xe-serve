@@ -123,7 +123,11 @@ std::string build_cors_headers(const std::string& cors_origin, const std::string
     return "Access-Control-Allow-Origin: " + cors_origin + "\r\n"
            "Access-Control-Allow-Headers: " + allow_headers + "\r\n"
            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
-           (preflight ? "Access-Control-Max-Age: 600\r\nVary: Access-Control-Request-Headers\r\n" : "");
+           (preflight
+                ? "Access-Control-Max-Age: 600\r\nVary: Access-Control-Request-Headers\r\n"
+                : "Access-Control-Expose-Headers: X-Xe-Exact, X-Xe-Exact-Reason, X-Xe-Cache-Status, "
+                  "X-Xe-Cache-Matched, X-Xe-Cache-Miss-Pos, X-Xe-Cache-Miss-Reason, X-Xe-Context-Limit, "
+                  "X-Xe-Context-Used, X-Xe-Context-Remaining, X-Xe-Context-Pressure, X-Xe-Compact-Recommended\r\n");
 }
 
 bool send_http_body(int fd, int status, const char* status_text, const std::string& body,
@@ -165,10 +169,64 @@ const char* response_inexact_reason(const GenerateStats& st, const xe2::Sampling
     return nullptr;
 }
 
+struct ContextBudget {
+    int max_seq = 0;
+    int kv_pool_capacity = 0;    // 0 when not reported or no unified KV pool
+    int effective_max_seq = 0;   // min(max_seq, kv_pool_capacity) when kv_pool_capacity > 0
+    int kv_pool_free = -1;       // live free tokens in the pool (-1 when not reported)
+    int kv_pool_used = -1;       // live used tokens in the pool (-1 when not reported)
+    double compact_threshold = 0.0;
+    int compact_at_tokens = 0;   // 0 when disabled
+};
+
+ContextBudget compute_context_budget(const HttpServerConfig& cfg) {
+    ContextBudget b;
+    b.max_seq = cfg.max_seq > 0 ? cfg.max_seq : 0;
+    b.effective_max_seq = b.max_seq;
+    if (cfg.kv_pool_capacity_tokens) {
+        const int pool = cfg.kv_pool_capacity_tokens();
+        if (pool > 0) {
+            b.kv_pool_capacity = pool;
+            if (b.effective_max_seq == 0 || pool < b.effective_max_seq) b.effective_max_seq = pool;
+        }
+    }
+    if (cfg.kv_pool_free_tokens) {
+        const int free_tok = cfg.kv_pool_free_tokens();
+        if (free_tok >= 0) {
+            const int cap = (b.kv_pool_capacity > 0) ? b.kv_pool_capacity : b.effective_max_seq;
+            b.kv_pool_free = (cap > 0 && free_tok > cap) ? cap : free_tok;
+            b.kv_pool_used = (cap > b.kv_pool_free) ? (cap - b.kv_pool_free) : 0;
+        }
+    }
+    if (cfg.compact_threshold > 0.0 && cfg.compact_threshold <= 1.0 && b.effective_max_seq > 0) {
+        b.compact_threshold = cfg.compact_threshold;
+        const int at = (int)std::floor((double)b.effective_max_seq * b.compact_threshold);
+        b.compact_at_tokens = std::clamp(at, 1, b.effective_max_seq);
+    }
+    return b;
+}
+
+std::string build_context_headers(const ContextBudget& b, int used_tokens) {
+    if (b.effective_max_seq <= 0) return "";
+    const int used = used_tokens > 0 ? used_tokens : 0;
+    const int remaining = (b.effective_max_seq > used) ? (b.effective_max_seq - used) : 0;
+    const double ratio = std::clamp((double)used / (double)b.effective_max_seq, 0.0, 1.0);
+    char pbuf[24];
+    std::snprintf(pbuf, sizeof(pbuf), "%.3f", ratio);
+    std::string h = "X-Xe-Context-Limit: " + std::to_string(b.effective_max_seq) + "\r\n" +
+                    "X-Xe-Context-Used: " + std::to_string(used) + "\r\n" +
+                    "X-Xe-Context-Remaining: " + std::to_string(remaining) + "\r\n" +
+                    "X-Xe-Context-Pressure: " + std::string(pbuf) + "\r\n";
+    if ((b.compact_at_tokens > 0 && used >= b.compact_at_tokens) || used >= b.effective_max_seq) {
+        h += "X-Xe-Compact-Recommended: true\r\n";
+    }
+    return h;
+}
+
 // Headers of a completed non-streaming generation: X-Xe-Exact always, X-Xe-Cache-* when the
-// prefix cache is enabled. Streaming responses send their headers before decode starts, so they
-// carry neither.
-std::string build_generation_headers(const GenerateStats& st, const xe2::SamplingParams& sp) {
+// prefix cache is enabled, and X-Xe-Context-* budget/compaction signals. Streaming responses send
+// X-Xe-Context-* on the initial SSE header using prompt_tokens (before decode starts).
+std::string build_generation_headers(const HttpServerConfig& cfg, const GenerateStats& st, const xe2::SamplingParams& sp) {
     std::string h;
     if (const char* reason = response_inexact_reason(st, sp)) {
         h += "X-Xe-Exact: false\r\nX-Xe-Exact-Reason: ";
@@ -177,16 +235,18 @@ std::string build_generation_headers(const GenerateStats& st, const xe2::Samplin
     } else {
         h += "X-Xe-Exact: true\r\n";
     }
-    if (st.prefix_result == PrefixCacheResult::Disabled) return h;
-    h += "X-Xe-Cache-Status: ";
-    h += prefix_cache_status_str(st.prefix_result);
-    h += "\r\nX-Xe-Cache-Matched: " + std::to_string(st.cached_tokens) + "\r\n";
-    if (st.prefix_result == PrefixCacheResult::Miss && st.cache_miss_pos >= 0) {
-        h += "X-Xe-Cache-Miss-Pos: " + std::to_string(st.cache_miss_pos) + "\r\n";
-        if (!st.cache_miss_reason.empty()) {
-            h += "X-Xe-Cache-Miss-Reason: " + st.cache_miss_reason + "\r\n";
+    if (st.prefix_result != PrefixCacheResult::Disabled) {
+        h += "X-Xe-Cache-Status: ";
+        h += prefix_cache_status_str(st.prefix_result);
+        h += "\r\nX-Xe-Cache-Matched: " + std::to_string(st.cached_tokens) + "\r\n";
+        if (st.prefix_result == PrefixCacheResult::Miss && st.cache_miss_pos >= 0) {
+            h += "X-Xe-Cache-Miss-Pos: " + std::to_string(st.cache_miss_pos) + "\r\n";
+            if (!st.cache_miss_reason.empty()) {
+                h += "X-Xe-Cache-Miss-Reason: " + st.cache_miss_reason + "\r\n";
+            }
         }
     }
+    h += build_context_headers(compute_context_budget(cfg), st.prompt_tokens + st.completion_tokens);
     return h;
 }
 
@@ -214,7 +274,7 @@ void send_http_unauthorized(int fd, const std::string& cors_origin) {
     send_str(fd, oss.str());
 }
 
-bool send_sse_headers(int fd, const std::string& cors_origin) {
+bool send_sse_headers(int fd, const std::string& cors_origin, const std::string& extra_headers = "") {
     std::string hdr =
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: text/event-stream; charset=utf-8\r\n"
@@ -222,6 +282,7 @@ bool send_sse_headers(int fd, const std::string& cors_origin) {
         "Connection: close\r\n"
         "X-Accel-Buffering: no\r\n" +
         build_cors_headers(cors_origin) +
+        extra_headers +
         "\r\n";
     return send_str(fd, hdr);
 }
@@ -1086,12 +1147,24 @@ bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
     bool eff_on = false;
     bool is_explicit = default_effort_explicit;
     bool is_medium = default_effort_medium;
+    int numeric_effort = 0;
     ThinkEffort level = (default_effort == ThinkEffort::Off) ? ThinkEffort::High : default_effort;
     if (eff) {
         if (eff->type == JsonVal::Bool) {
             if (eff->b) eff_on = true; else eff_off = true;
         } else if (eff->type == JsonVal::Number) {
-            if (eff->num == 0.0) eff_off = true; else eff_on = true;
+            if (eff->num == 0.0) {
+                eff_off = true;
+            } else if (std::isfinite(eff->num) && eff->num >= 1.0 && eff->num <= 100.0 && std::floor(eff->num) == eff->num) {
+                eff_on = true;
+                numeric_effort = static_cast<int>(eff->num);
+                level = (numeric_effort <= 50) ? ThinkEffort::Low
+                      : (numeric_effort >= 90) ? ThinkEffort::XHigh
+                                               : ThinkEffort::High;
+            } else {
+                err = "reasoning_effort numeric value must be 0 or an integer in [1, 100]";
+                return false;
+            }
         } else if (eff->type == JsonVal::String) {
             std::string k = to_lower_ascii(eff->str);
             size_t a = k.find_first_not_of(" \t\r\n"), b = k.find_last_not_of(" \t\r\n");
@@ -1101,6 +1174,25 @@ bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
             else if (k == "medium") { eff_on = true; level = ThinkEffort::High; is_explicit = true; is_medium = true; }
             else if (k == "high") { eff_on = true; level = ThinkEffort::High; is_explicit = true; is_medium = false; }
             else if (k == "xhigh" || k == "max" || k == "ultra") { eff_on = true; level = ThinkEffort::XHigh; is_explicit = true; is_medium = false; }
+            else if (!k.empty() && std::all_of(k.begin(), k.end(), [](unsigned char ch) { return ch >= '0' && ch <= '9'; })) {
+                int v = 0;
+                bool overflow = false;
+                for (char ch : k) {
+                    v = v * 10 + (ch - '0');
+                    if (v > 100) { overflow = true; break; }
+                }
+                if (overflow || v < 1 || v > 100) {
+                    err = "reasoning_effort numeric value must be 0 or an integer in [1, 100]";
+                    return false;
+                }
+                eff_on = true;
+                is_explicit = true;
+                is_medium = false;
+                numeric_effort = v;
+                level = (numeric_effort <= 50) ? ThinkEffort::Low
+                      : (numeric_effort >= 90) ? ThinkEffort::XHigh
+                                               : ThinkEffort::High;
+            }
             // anything else ("auto", "default", unknown) carries no signal: the switch decides
         }
     }
@@ -1121,6 +1213,7 @@ bool parse_thinking_options(const JsonVal& body, bool default_thinking, ThinkEff
     opt.effort = thinking ? level : ThinkEffort::Off;
     opt.effort_explicit = thinking && is_explicit;
     opt.is_medium_effort = thinking && is_medium;
+    opt.effort_numeric = thinking ? numeric_effort : 0;
     if (ctk) {
         bool preserve = false, have_preserve = false;
         if (!read_optional_bool(*ctk, "preserve_thinking", preserve, have_preserve, err)) return false;
@@ -1356,14 +1449,18 @@ const char* http_status_text(int status) {
     }
 }
 
-void send_anthropic_error(int fd, int status, const std::string& message, const std::string& cors_origin) {
+void send_anthropic_error(int fd, int status, const std::string& message, const std::string& cors_origin,
+                          const std::string& extra_headers = "") {
     send_http_json(fd, status, http_status_text(status),
-                   xe2::anthropic::error_body(xe2::anthropic::error_type_for_status(status), message), cors_origin);
+                   xe2::anthropic::error_body(xe2::anthropic::error_type_for_status(status), message),
+                   cors_origin, /*keep_alive=*/false, extra_headers);
 }
 
 void send_openai_error(int fd, int status, const std::string& message, const std::string& type,
-                       const std::string& code, const std::string& cors_origin) {
-    send_http_json(fd, status, http_status_text(status), xe2::responses::error_body(message, type, code), cors_origin);
+                       const std::string& code, const std::string& cors_origin,
+                       const std::string& extra_headers = "") {
+    send_http_json(fd, status, http_status_text(status), xe2::responses::error_body(message, type, code),
+                   cors_origin, /*keep_alive=*/false, extra_headers);
 }
 
 // A response ID grants access to its continuation. Use unguessable IDs, including on loopback.
@@ -1491,6 +1588,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     if (req_think_budget == 0) {
         p.chat_opt.enable_thinking = false;
         p.chat_opt.effort = ThinkEffort::Off;
+        p.chat_opt.effort_numeric = 0;
     }
     if (is_chat && jbody.has("functions") && jbody.at("functions").type == JsonVal::Array && !jbody.at("functions").arr.empty()) {
         e.message = "Legacy 'functions' / 'function_call' are not supported by xe-serve; use OpenAI 'tools' / 'tool_choice' instead.";
@@ -1904,19 +2002,27 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     const bool tools = family_supports_tools(cfg.model_family, tok);
     char idle[32];
     std::snprintf(idle, sizeof(idle), "%.0f", cfg.idle_exit_seconds > 0 ? cfg.idle_exit_seconds : 0.0);
-    const bool is_qwen4 = (cfg.model_family == "qwen4_moe" || cfg.model_family == "qwen4_moe_text" || cfg.model_family == "qwen4_exp" || cfg.model_family == "qwen4_exp_text" || cfg.model_family == "qwen4");
+    const bool multi_effort =
+        (cfg.model_family == "qwen4_moe" || cfg.model_family == "qwen4_moe_text" ||
+         cfg.model_family == "qwen4_exp" || cfg.model_family == "qwen4_exp_text" ||
+         cfg.model_family == "qwen4" ||
+         cfg.model_family == "deepseek_v41" || cfg.model_family == "deepseek_v41_text" ||
+         cfg.model_family == "inkling2" || cfg.model_family == "inkling2_loop");
     // O11y-1 Flash: the template knows low, medium (its default) and xhigh; "high" renders as xhigh.
     const bool is_o11y = tok.is_o11y_flash_template() &&
                          (cfg.model_family == "qwen3_5" || cfg.model_family == "qwen3_5_text" || cfg.model_family == "qwen3_next");
     const std::string efforts_json = !reasoning ? "[]"
-        : is_qwen4 ? "[\"off\",\"low\",\"high\",\"xhigh\"]"
-        : is_o11y  ? "[\"off\",\"low\",\"medium\",\"high\",\"xhigh\"]"
-                   : "[\"off\",\"high\"]";
+        : multi_effort ? "[\"off\",\"low\",\"high\",\"xhigh\"]"
+        : is_o11y      ? "[\"off\",\"low\",\"medium\",\"high\",\"xhigh\"]"
+                       : "[\"off\",\"high\"]";
     const ThinkEffort eff_def = (!reasoning || !cfg.default_thinking) ? ThinkEffort::Off : cfg.default_reasoning_effort;
     // Without an explicit --reasoning-effort the O11y template renders its medium default.
     const std::string eff_def_name = (is_o11y && eff_def != ThinkEffort::Off &&
                                       (!cfg.default_effort_explicit || cfg.default_effort_medium))
                                          ? std::string("medium") : think_effort_name(eff_def);
+    const ContextBudget cb = compute_context_budget(cfg);
+    char ctbuf[24];
+    std::snprintf(ctbuf, sizeof(ctbuf), "%.2f", cb.compact_threshold);
     return std::string("{\"object\":\"capabilities\"") +
            ",\"schema_version\":" + std::to_string(XE_SERVE_CAPABILITIES_SCHEMA) +
            ",\"protocols\":[\"chat\",\"completions\",\"messages\",\"responses\"]" +
@@ -1925,6 +2031,10 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
            ",\"model\":" + json_escape(cfg.model_id) +
            ",\"family\":" + json_escape(cfg.model_family) +
            ",\"max_seq\":" + std::to_string(cfg.max_seq) +
+           ",\"effective_max_seq\":" + std::to_string(cb.effective_max_seq) +
+           ",\"kv_pool_capacity_tokens\":" + (cb.kv_pool_capacity > 0 ? std::to_string(cb.kv_pool_capacity) : std::string("null")) +
+           ",\"compact_threshold\":" + std::string(ctbuf) +
+           ",\"compact_at_tokens\":" + (cb.compact_at_tokens > 0 ? std::to_string(cb.compact_at_tokens) : std::string("null")) +
            ",\"default_max_tokens\":" + (cfg.default_max_tokens > 0 ? std::to_string(cfg.default_max_tokens) : std::string("null")) +
            ",\"max_concurrent\":" + std::to_string(cfg.max_concurrent) +
            ",\"tools\":" + (tools ? "true" : "false") +
@@ -2098,6 +2208,7 @@ int run_openai_http_server(
             if (req.method == "GET" && is_health) {
                 const double live_vram_gib = cfg.vram_bytes ? (double)cfg.vram_bytes() / 1073741824.0 : cfg.vram_gib;
                 const double kv_pool_gib = cfg.kv_pool_vram_bytes ? (double)cfg.kv_pool_vram_bytes() / 1073741824.0 : 0.0;
+                const ContextBudget cb = compute_context_budget(cfg);
                 char vbuf[32], kvbuf[32];
                 std::snprintf(vbuf, sizeof(vbuf), "%.2f", live_vram_gib);
                 std::snprintf(kvbuf, sizeof(kvbuf), "%.2f", kv_pool_gib);
@@ -2107,6 +2218,11 @@ int run_openai_http_server(
                                    ",\"vram_gib\":" + std::string(vbuf) +
                                    ",\"vram_kv_pool_gib\":" + std::string(kvbuf) +
                                    ",\"max_seq\":" + std::to_string(cfg.max_seq) +
+                                   ",\"effective_max_seq\":" + std::to_string(cb.effective_max_seq) +
+                                   ",\"kv_pool_capacity_tokens\":" + (cb.kv_pool_capacity > 0 ? std::to_string(cb.kv_pool_capacity) : std::string("null")) +
+                                   ",\"kv_pool_used_tokens\":" + (cb.kv_pool_used >= 0 ? std::to_string(cb.kv_pool_used) : std::string("null")) +
+                                   ",\"kv_pool_free_tokens\":" + (cb.kv_pool_free >= 0 ? std::to_string(cb.kv_pool_free) : std::string("null")) +
+                                   ",\"compact_at_tokens\":" + (cb.compact_at_tokens > 0 ? std::to_string(cb.compact_at_tokens) : std::string("null")) +
                                    ",\"loop_depth\":" + std::to_string(cfg.loop_depth > 1 ? cfg.loop_depth : 1) +
                                    ",\"version\":" + json_escape(cfg.version) + "}";
                 reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
@@ -2127,10 +2243,11 @@ int run_openai_http_server(
 
             if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/v1/models/" + cfg.model_id)) {
                 long long created = (long long)std::time(nullptr);
+                const ContextBudget cb = compute_context_budget(cfg);
                 std::string item = "{\"id\":" + json_escape(cfg.model_id) +
                                    ",\"object\":\"model\",\"created\":" + std::to_string(created) +
                                    ",\"owned_by\":\"xe-serve\",\"type\":\"model\",\"display_name\":" + json_escape(cfg.model_id) +
-                                   ",\"max_model_len\":" + std::to_string(cfg.max_seq) + "}";
+                                   ",\"max_model_len\":" + std::to_string(cb.effective_max_seq) + "}";
                 std::string body = (req.path == "/v1/models")
                     ? ("{\"object\":\"list\",\"data\":[" + item + "],\"has_more\":false}")
                     : item;
@@ -2182,14 +2299,18 @@ int run_openai_http_server(
                                             /*allow_prompt_ids=*/!tokenize, /*allow_empty_prompt=*/tokenize)) {
                     if (perr.context_overflow) {
                         send_openai_error(cfd, 400, perr.message, "invalid_request_error", "context_length_exceeded",
-                                          cfg.cors_origin);
+                                          cfg.cors_origin,
+                                          build_context_headers(compute_context_budget(cfg), perr.prompt_tokens));
                     } else {
                         send_http_error(cfd, 400, "Bad Request", perr.message, cfg.cors_origin);
                     }
                     return;
                 }
                 if (tokenize) {
-                    reused = send_http_json(cfd, 200, "OK", xe2::tokenize_result(prep.greq.prompt_ids, cfg.max_seq), cfg.cors_origin, keep_alive) && keep_alive;
+                    const ContextBudget cb = compute_context_budget(cfg);
+                    reused = send_http_json(cfd, 200, "OK",
+                                            xe2::tokenize_result(prep.greq.prompt_ids, cb.effective_max_seq, cb.compact_at_tokens),
+                                            cfg.cors_origin, keep_alive) && keep_alive;
                     return;
                 }
                 const bool stream = prep.stream;
@@ -2208,7 +2329,9 @@ int run_openai_http_server(
                 }
 
                 if (stream) {
-                    if (!send_sse_headers(cfd, cfg.cors_origin)) return;
+                    if (!send_sse_headers(cfd, cfg.cors_origin,
+                                          build_context_headers(compute_context_budget(cfg), (int)prep.greq.prompt_ids.size())))
+                        return;
                     sse_started = true;
                 }
 
@@ -2370,7 +2493,7 @@ int run_openai_http_server(
                                "\"timings\":" + build_timings_json(stats) + "}";
                     }
                     reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive,
-                                            build_generation_headers(stats, prep.greq.sampling)) && keep_alive;
+                                            build_generation_headers(cfg, stats, prep.greq.sampling)) && keep_alive;
                 }
                 return;
             }
@@ -2396,16 +2519,32 @@ int run_openai_http_server(
                 PreparedChat prep;
                 PrepError perr;
                 if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, count_only, prep, perr)) {
-                    send_anthropic_error(cfd, 400,
-                        perr.context_overflow && !perr.pool_limited
-                            ? xe2::anthropic::prompt_too_long_message(perr.prompt_tokens, perr.context_limit)
-                            : perr.message,
-                        cfg.cors_origin);
+                    const std::string ctx_hdrs = perr.context_overflow
+                        ? build_context_headers(compute_context_budget(cfg), perr.prompt_tokens)
+                        : std::string();
+                    const std::string msg = perr.context_overflow
+                        ? (perr.pool_limited
+                               ? xe2::anthropic::prompt_too_long_message(perr.prompt_tokens, perr.context_limit) +
+                                     " (" + perr.message + ")"
+                               : xe2::anthropic::prompt_too_long_message(perr.prompt_tokens, perr.context_limit))
+                        : perr.message;
+                    send_anthropic_error(cfd, 400, msg, cfg.cors_origin, ctx_hdrs);
                     return;
                 }
                 if (count_only) {
-                    reused = send_http_json(cfd, 200, "OK", "{\"input_tokens\":" + std::to_string(prep.greq.prompt_ids.size()) + "}",
-                                            cfg.cors_origin, keep_alive) && keep_alive;
+                    const ContextBudget cb = compute_context_budget(cfg);
+                    const int n_in = (int)prep.greq.prompt_ids.size();
+                    const int rem = (cb.effective_max_seq > n_in) ? (cb.effective_max_seq - n_in) : 0;
+                    const bool fits = (cb.effective_max_seq <= 0) || (n_in < cb.effective_max_seq);
+                    const bool compact_rec = (cb.compact_at_tokens > 0 && n_in >= cb.compact_at_tokens);
+                    std::string body = "{\"input_tokens\":" + std::to_string(n_in) +
+                                       ",\"effective_max_seq\":" + std::to_string(cb.effective_max_seq) +
+                                       ",\"remaining_tokens\":" + std::to_string(rem) +
+                                       ",\"fits\":" + (fits ? "true" : "false") +
+                                       ",\"compact_at_tokens\":" +
+                                       (cb.compact_at_tokens > 0 ? std::to_string(cb.compact_at_tokens) : std::string("null")) +
+                                       ",\"compact_recommended\":" + (compact_rec ? "true" : "false") + "}";
+                    reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
                     return;
                 }
                 const bool stream = prep.stream;
@@ -2422,7 +2561,9 @@ int run_openai_http_server(
                 }
 
                 if (stream) {
-                    if (!send_sse_headers(cfd, cfg.cors_origin)) return;
+                    if (!send_sse_headers(cfd, cfg.cors_origin,
+                                          build_context_headers(compute_context_budget(cfg), (int)prep.greq.prompt_ids.size())))
+                        return;
                     sse_started = true;
                     if (!send_str(cfd, asm_msg.start((int)prep.greq.prompt_ids.size()))) return;
                 }
@@ -2464,7 +2605,7 @@ int run_openai_http_server(
                     send_str(cfd, asm_msg.finish(stop_reason, stop_seq, usage));
                 } else {
                     reused = send_http_json(cfd, 200, "OK", asm_msg.message_json(stop_reason, stop_seq, usage),
-                                            cfg.cors_origin, keep_alive, build_generation_headers(gen.stats, prep.greq.sampling)) && keep_alive;
+                                            cfg.cors_origin, keep_alive, build_generation_headers(cfg, gen.stats, prep.greq.sampling)) && keep_alive;
                 }
                 return;
             }
@@ -2531,7 +2672,8 @@ int run_openai_http_server(
                         send_openai_error(cfd, 400,
                                           perr.pool_limited ? perr.message
                                                             : xe2::responses::context_exceeded_message(perr.prompt_tokens, perr.context_limit),
-                                          "invalid_request_error", "context_length_exceeded", cfg.cors_origin);
+                                          "invalid_request_error", "context_length_exceeded", cfg.cors_origin,
+                                          build_context_headers(compute_context_budget(cfg), perr.prompt_tokens));
                     } else {
                         send_openai_error(cfd, 400, perr.message, "invalid_request_error", "", cfg.cors_origin);
                     }
@@ -2554,7 +2696,9 @@ int run_openai_http_server(
                 }
 
                 if (stream) {
-                    if (!send_sse_headers(cfd, cfg.cors_origin)) return;
+                    if (!send_sse_headers(cfd, cfg.cors_origin,
+                                          build_context_headers(compute_context_budget(cfg), (int)prep.greq.prompt_ids.size())))
+                        return;
                     sse_started = true;
                     if (!send_str(cfd, asm_resp.begin())) return;
                 }
@@ -2603,7 +2747,7 @@ int run_openai_http_server(
                         truncated ? "incomplete" : "completed", &usage, truncated, timings);
                     reused = send_http_json(cfd, 200, "OK", json,
                                             cfg.cors_origin, keep_alive,
-                                            build_generation_headers(gen.stats, prep.greq.sampling)) && keep_alive;
+                                            build_generation_headers(cfg, gen.stats, prep.greq.sampling)) && keep_alive;
                 }
                 return;
             }

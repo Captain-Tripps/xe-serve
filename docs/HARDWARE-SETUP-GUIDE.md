@@ -105,7 +105,37 @@ Notes: `--moe-hot-profile` is created on first run and keeps your hottest expert
 
 Capped-B70 reference (not native B580, `11.2 GiB`): `98.72 → 101.38 tok/s` serial after the `v0.14.0` fast-MoE fix (`+2.69%`, `ndiff = 0`).
 
-## 6. Other models
+## 6. DeepSeek-V4.1-Flash (`748B`/`763B`, `1017` & `1214`) — Simple VRAM × RAM × NVMe Guide
+
+DeepSeek-V4.1-Flash splits memory automatically into three clean tiers:
+1. **GPU VRAM** — always-resident dense backbone + KV cache + as many hot MoE experts as fit across your cards (`--pp auto --devices all`).
+2. **Host RAM (`--moe-host-gb <N>`)** — pinned RAM buffer for warm MoE experts (set to roughly `Total RAM - 24 GiB` for OS/runtime headroom).
+3. **Fast NVMe SSD (`--engram-dir <dir>` + model weights)** — holds the remaining cold experts and the Engram lookup table (`~170 GiB` on disk, streamed via `O_DIRECT` at `0` VRAM and `0` pinned RAM).
+
+**Which quant size to pick:**
+- **`2.25 bpw` EXL3 (`~155 GiB` disk, recommended for `<= 64 GB` VRAM + `64–128 GB` RAM)** — fastest decode, fits the most experts in VRAM and RAM.
+- **`2.9 bpw` EXL3 (`~195 GiB` disk, recommended for `64–96+ GB` VRAM + `128–256 GB` RAM)** — higher coding precision while still streaming smoothly.
+- **`3.5–4.0 bpw` EXL3 (`~240–280 GiB` disk)** — best when total VRAM + `--moe-host-gb` exceeds `256 GiB`.
+
+| GPU VRAM | Host RAM | Quant | Recommended Flags |
+|---|---|---|---|
+| **1× 32 GB** (`B65` / `B70`) | `64 GB` | `2.25 bpw` | `--moe-host-gb 36 --max-seq 32768 --dspark 5` |
+| **2× 32 GB** (`64 GB` VRAM) | `64 GB` | `2.25 bpw` | `--pp auto --devices all --moe-host-gb 36 --max-seq 65536 --dspark 5` |
+| **2× 32 GB** (`64 GB` VRAM) | `96–128 GB` | `2.25` or `2.9 bpw` | `--pp auto --devices all --moe-host-gb 64 --max-seq 131072 --dspark 5` |
+| **4× 32 GB** (`128 GB` VRAM) | `128–256 GB` | `2.9` or `3.5 bpw` | `--pp auto --devices all --moe-host-gb 128 --max-seq 131072 --dspark 5` |
+
+```bash
+# Copy-paste example: 2x Arc Pro B70 (64 GB VRAM) + 64 GB RAM + NVMe SSD
+xe-serve serve \
+  --model ~/models/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw \
+  --engram-dir ~/models/DeepSeek-V4.1-Flash-1214-engram \
+  --pp auto --devices all --moe-host-gb 36 --max-seq 65536 \
+  --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 \
+  --compact-threshold 0.85 --host 0.0.0.0 --port 8000
+```
+*(Add `--dspark 5` when the checkpoint includes MTP weights; `--moe-hot-profile` learns your hot experts on the first run and speeds up every future restart `2×–2.8×`; `--compact-threshold 0.85` signals coding agents via `X-Xe-Compact-Recommended: true` before the KV pool fills. Measured `2× B70`, `--moe-host-gb 40`, `--dspark 5`, real sampling: `223 → 381 → 566 → 730 tok/s` prefill `4K → 32K`, `20.54–21.08 tok/s` sustained decode, `ndiff = 0`.)*
+
+## 7. Other models
 
 | Model | Command | Evidence |
 |---|---|---|
@@ -115,7 +145,7 @@ Capped-B70 reference (not native B580, `11.2 GiB`): `98.72 → 101.38 tok/s` ser
 | **Qwen3.8-Flash-Next 180B** XeBit3 | `xe-serve serve --model <dir> --pp auto --devices all --max-seq 262144 --no-vision` | `2× B70`: `70.89` (`0K`) → `44.00` (`256K`) (`v0.7.0`); `1× B70` `--moe-cache-slots auto --moe-host-gb 28`: `30.15` at `2K` |
 | **Gemma-4-26B-A4B** | `xe-serve serve --model <dir> --moe-cache-slots auto --max-seq 32768` | `VRAM-cap sim on B70` (`9.2 GiB`): `80.0 tok/s` (`v0.6.0`) |
 
-## 7. Agent quick flags
+## 8. Agent quick flags
 
 | Goal | Flags / env |
 |---|---|
@@ -125,10 +155,11 @@ Capped-B70 reference (not native B580, `11.2 GiB`): `98.72 → 101.38 tok/s` ser
 | Faster `--tp 2` prefill | `--tp-collective-dtype int8` (`M > 32` only) |
 | Cap host RAM (16 GB PCs) | `--moe-host-gb 4` |
 | Cap thinking tokens | `--thinking-token-budget <N>` |
+| Pre-overflow context compaction signal | `--compact-threshold 0.85` (adds `X-Xe-Context-*` headers & `/health` KV stats) |
 | EXL3 prefill precision | `--exl3-prefill-dtype auto\|fp16\|int8` |
 
 Full flag list: [`CLI-REFERENCE.md`](CLI-REFERENCE.md).
 
-## 8. Submit native results (B570 / B580 / Pro B50 / Pro B60 / B65)
+## 9. Submit native results (B570 / B580 / Pro B50 / Pro B60 / B65)
 
 We own Arc Pro B70s only, so every other card's rows above are `VRAM-cap sim on B70` or community receipts. Run `python3 tools/xe_release_bench.py report` (sanitized, never auto-uploads) and use the [Native Hardware Benchmark](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml) form, or open a PR on this guide. Submissions are credited by GitHub handle.

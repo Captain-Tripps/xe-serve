@@ -41,6 +41,9 @@ TEXTS = [
 ]
 CHATS = [
     ("T", [("user", "What is 2+2?")]),
+    ("L", [("user", "What is 2+2?")]),
+    ("X", [("user", "What is 2+2?")]),
+    ("N", [("user", "What is 2+2?")]),
     ("C", [("user", "What is 2+2?")]),
     ("T", [("system", "You are terse."), ("user", "Name a prime number.")]),
     ("C", [("system", "You are terse."), ("user", "Name a prime number.")]),
@@ -65,9 +68,12 @@ def main():
         want.append(tok.encode(t, add_special_tokens=False))
     for mode, msgs in CHATS:
         recs.append("\x1d" + mode + "\x1f".join(f"{r}={c}" for r, c in msgs))
+        kw = {"thinking_mode": "chat"} if mode == "C" else {
+            "thinking_mode": "thinking",
+            "reasoning_effort": {"L": "low", "X": "max", "N": 25}.get(mode, "high"),
+        }
         text = tok.apply_chat_template([{"role": r, "content": c} for r, c in msgs], chat_template=tmpl,
-                                       tokenize=False, add_generation_prompt=True,
-                                       thinking_mode="thinking" if mode == "T" else "chat")
+                                       tokenize=False, add_generation_prompt=True, **kw)
         want.append(tok.encode(text, add_special_tokens=False))
     with tempfile.NamedTemporaryFile("wb", delete=False) as f:
         f.write("\x1e".join(recs).encode())

@@ -46,8 +46,16 @@ int main(int argc, char** argv) {
             }
             ChatTemplateOptions o;
             o.add_generation_prompt = true;
-            o.enable_thinking = rec[1] == 'T';
-            o.effort = o.enable_thinking ? ThinkEffort::High : ThinkEffort::Off;
+            if (rec[1] == 'C') {
+                o.enable_thinking = false;
+                o.effort = ThinkEffort::Off;
+            } else {
+                o.enable_thinking = true;
+                if (rec[1] == 'L') o.effort = ThinkEffort::Low;
+                else if (rec[1] == 'X') o.effort = ThinkEffort::XHigh;
+                else if (rec[1] == 'N') { o.effort = ThinkEffort::Low; o.effort_numeric = 25; }
+                else o.effort = ThinkEffort::High;
+            }
             ids = tok.encode_chat("deepseek_v41", msgs, o);
         } else {
             ids = tok.encode(rec, false);

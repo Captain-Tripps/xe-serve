@@ -97,6 +97,7 @@ struct ChatTemplateOptions {
     ThinkEffort effort = ThinkEffort::High; // only meaningful while enable_thinking is true
     bool effort_explicit = false;           // true when request/CLI explicitly set reasoning_effort
     bool is_medium_effort = false;          // true when explicit reasoning_effort was "medium"
+    int effort_numeric = 0;                 // deepseek_v41: optional integer effort in [1, 100]; 0 uses named effort
     bool preserve_thinking = true;          // Qwen4 / O11y-1 Flash: keep reasoning of every assistant turn
     std::vector<std::string> tools_json;    // canonical compact JSON strings for each OpenAI tool spec
     std::string tool_choice_mode;           // "", "auto", "none", "required", "function"

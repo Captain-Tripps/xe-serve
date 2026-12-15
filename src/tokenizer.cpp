@@ -2290,7 +2290,11 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
     if (model_family == "deepseek_v41" || model_family == "deepseek_v41_text") {
         // DeepSeek-V4.1 (1017 & 1214) chat_template.jinja (text turns; tools are refused above). Thinking mode opens
         // the reply with <think>; chat mode with </think>. Reasoning of earlier assistant turns is dropped.
-        const char* budget = opt.effort == ThinkEffort::Low ? "50" : "75";
+        const std::string budget =
+            (opt.effort_numeric >= 1 && opt.effort_numeric <= 100) ? std::to_string(opt.effort_numeric)
+            : (opt.effort == ThinkEffort::Low)                     ? std::string("50")
+            : (opt.effort == ThinkEffort::XHigh)                   ? std::string("100")
+                                                                   : std::string("75");
         int last_user = -1;
         for (size_t i = 0; i < messages.size(); ++i)
             if (messages[i].role == "user" || (messages[i].role == "system" && i > 0)) last_user = (int)i;

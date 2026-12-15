@@ -67,6 +67,7 @@ SUITES = [
     cpp("test_dflash_w4_cpu"),
     cpp("test_eos_ids_cpu"),
     cpp("test_exl3_dense_prefill_cpu"),
+    cpp("test_exl3_dec_sk_cpu"),
     cpp("test_gdn_bf16_sstate_cpu"),
     cpp("test_gdn_wy_recur_slm_cpu"),
     cpp("test_gemma4_exl3_cpu", flags=PTHREAD),
@@ -83,6 +84,7 @@ SUITES = [
     cpp("test_moe_kv_lend_hot_profile_cpu", flags=PTHREAD),
     cpp("test_moe_residency_cpu"),
     cpp("test_moe_tiers_cpu", flags=["-pthread"]),
+    cpp("test_moe_link_policy_cpu"),
     cpp("test_moe_tile256_epilogue_cpu", flags=["-ffp-contract=off"]),
     cpp("test_moe_w3a8_fused_gu_cpu", flags=["-ffp-contract=off"]),
     cpp("test_ngram_nvme_cpu", flags=PTHREAD),
@@ -194,6 +196,9 @@ SUITES = [
         srcs=["src/deepseek_v41_model.cpp", "src/deepseek_v41_engram.cpp", "src/l0_runtime.cpp", "src/safetensors.cpp"],
         flags=GC + ["-lze_loader", "-pthread"]),
     cpp("test_dsv41_cache_cpu"),
+    cpp("test_dsv41_moe_prefill_plan_cpu"),
+    cpp("test_dsv41_engram_prefetch_cpu", srcs=["src/deepseek_v41_engram.cpp", "src/safetensors.cpp"],
+        flags=CPU_ONLY + PTHREAD),
     cpp("test_cpu_cache_info_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
@@ -224,6 +229,7 @@ EXCLUDED = {
     "test_qwen4_vision_residency_gpu": "needs a GPU (vision weight residency A/B)",
     "test_qwen38_kernels_gpu": "needs a GPU (Level Zero device, compares kernels with CPU references)",
     "test_exl3_dense_prefill_gpu": "needs a GPU and the kernel pack (L2-strip EXL3 prefill kernels vs the per-tile EXL3 prefill kernels)",
+    "test_exl3_dec_sk_gpu": "needs a GPU and the kernel pack (Split-K EXL3 dense decode: M invariance, parity with the single-pass kernels, timing)",
     "test_qwen3_tp_gpu": "needs a GPU pair and a Qwen3 model directory",
     "test_non_p2p_tp_host": "needs a GPU (Host-USM TP collectives)",
     "test_qwen4_qsa_top512": "needs a GPU (QSA top-512 radix selector)",
@@ -258,6 +264,13 @@ EXCLUDED = {
     "test_qwen4_qsa_g12_ocl": "needs pyopencl and an Intel Xe2 GPU (DPAS, 2D block reads); prints SKIP and exits 0 without one",
     "test_deepseek_v41_gpu": "needs a GPU and DeepSeek-V4.1 fixture (full forward GPU parity vs FP32 reference)",
     "test_dsv41_exl3_gpu": "needs a GPU (end-to-end synthetic DeepSeek-V4.1 EXL3 mul1 GPU parity + 3-tier + --pp 2)",
+    "test_dsv41_gemm_gpu": "needs a GPU (bitwise parity of the blocked Engram BF16 XMX linear)",
+    "test_dsv41_router_mt_gpu": "needs a GPU (DeepSeek-V4.1 multi-token router parity and microbenchmark)",
+    "test_dsv41_dspark_gpu": "needs a GPU (real-shape DeepSeek-V4.1 DSpark drafter sub-op parity, cross-pack digests and microbenchmark)",
+    "test_dsv41_attn_kernels_gpu": "needs a GPU (DeepSeek-V4.1 indexer score, candidate blocks, top-k and sparse attention exactness + microbenchmark)",
+    "test_dsv41_grouped_moe_gpu": "needs a GPU (real-shape DeepSeek-V4.1 grouped vs per-expert EXL3 MoE exactness + microbenchmark)",
+    "test_dsv41_repack_gpu": "needs a GPU (real-shape DeepSeek-V4.1 cold-expert GPU repack byte parity vs exl3_pack_supertile + microbenchmark)",
+    "test_dsv41_grouped_prefill_moe_gpu": "needs a GPU (real-shape DeepSeek-V4.1 grouped prefill vs per-expert EXL3 MoE exactness + microbenchmark)",
     "test_dsv41_tokenizer": "needs a DeepSeek-V4.1 tokenizer.json and Python transformers (run standalone against 1214/1017 tokenizer)",
 }
 
