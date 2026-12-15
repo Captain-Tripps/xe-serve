@@ -636,8 +636,25 @@ inline std::vector<Recipe> build_catalog(const HardwareState& hw, const std::str
     out.push_back(make_qwen38_recipe(hw));
     out.push_back(make_llama_recipe(hw));
     for (auto& r : out) {
-        if (!r.fits) r.recommended = false;
         scan_installed(r, models_dir);
+        if (r.family == "deepseek_v41" && r.installed && !r.fits) {
+            const double total_vram = hw.per_gpu_vram_gb * hw.gpus;
+            if (total_vram >= 30.0) {
+                r.fits = true;
+                const size_t pos = r.fit_note.find(" Not enough free disk:");
+                if (pos != std::string::npos) r.fit_note.erase(pos);
+                const bool bpw29 = r.id.find("29") != std::string::npos;
+                if (bpw29) {
+                    const bool big = total_vram + hw.host_ram_gb >= 192.0;
+                    r.recommended = big;
+                    r.badge = r.recommended ? "Best quality" : "Needs more memory";
+                } else {
+                    r.recommended = hw.host_ram_gb >= 48.0 && hw.storage.storage_kind != "hdd";
+                    r.badge = r.recommended ? "Fastest 763B" : "Installed";
+                }
+            }
+        }
+        if (!r.fits) r.recommended = false;
     }
     return out;
 }
