@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- **Qwen4 speculative commit-to-stop on mid-span accepted EOS (`#174`, `src/qwen4_spec_commit.hpp`, `src/main.cpp`, `tests/test_qwen4_spec_commit_cpu.cpp`):** single-slot DFlash-2/Glimpse (`run_qwen4_dflash2_session`), single-slot MTP (`run_qwen4_session`), and multi-slot MTP (`Qwen4BatchScheduler::run_mtp_round` and single-job `run_loop` fast path) now stop `commit_verify`, drafter context/history, MTP accepted-tail state, and `live_state->tokens` before the first accepted EOS draft instead of committing all `1 + n_acc` verified rows, preventing `+k` `cached_tokens` overshoot / lookahead mismatches on warm turns while preserving Tier-1 live-slot reuse. Also adds fail-closed `live_state->invalidate()` on callback/stop-string/guard stops (matching `run_dflash_round`, including the bonus slot) and preserves `XE_DFLASH_COMMIT_TO_STOP=0` fail-closed rollback on mid-span EOS (DFlash only). Zero kernel changes.
+
 ## [0.15.0] - 2026-12-15
 
 > **Native EXL3 on all seven engines (incl. DeepSeek-V4.1-Flash 748B/763B) + native DeepSeek DSML tool calling + Glimpse v1 drafter + `xe-serve launcher` Web UI + O11y-1 Flash + context compaction signals, new kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz`, SHA-256 `3a5bae0fa52f925b40afb34d8e6af26b38f257ddabcde42064ac0357b42819ee`: `93` required files (`31` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 32nd module `qwen3_verify_shared_kv` is optional, `96` files total in the pack). All `32` modules build with `0 B` spill on `bmg_g21` and `bmg_g31` and pass the load-time `spillMemSize == 0` gate. Upgrade steps: [`docs/AGENT-UPGRADE-v0.15.0.md`](docs/AGENT-UPGRADE-v0.15.0.md). XeBit checkpoints keep working. Every figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.

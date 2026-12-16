@@ -140,6 +140,7 @@ foreach(q4_cpu_test
     test_qwen4_swarm_scheduler_cpu
     test_gdn_bf16_sstate_cpu
     test_qwen4_layer_slice_cpu
+    test_qwen4_spec_commit_cpu
     test_qwen4_pd_protocol_cpu
     test_qwen4_tp_int8_ratio_cpu
     test_xedraft_contract_cpu)

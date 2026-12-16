@@ -50,6 +50,7 @@
 #include "qwen4_tp_int8.hpp"
 #include "qwen4_tp_ratio.hpp"
 #include "qwen4_verify_rows.hpp"
+#include "qwen4_spec_commit.hpp"
 #include "qwen4_live_slot_mtp.hpp"
 #include "queue_wait_stats.hpp"
 #include <cmath>
@@ -3823,20 +3824,16 @@ private:
 
             if (!j.req.structured) j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
             auto& live = slot_live_[j.slot_id];
-            const int n_commit = 1 + accepted;
+            const int n_commit = xe2::q4_spec_commit_count(
+                tokens.data() + draft.row + 1, accepted, j.completion_tokens, j.req.max_tokens,
+                [&](int t) { return j.req.stop_on_eos && eos_ids_.count(t) > 0; });
             engine_.select_slot(j.slot_id);
             // Queue every slot's commit and wait once, at the drain before the next GPU step (or in finish_job).
             engine_.commit_verify(tokens.data() + draft.row, j.cur_pos, n_commit, /*defer=*/true, draft.row);
             if (live.valid) live.tokens.insert(live.tokens.end(), tokens.data() + draft.row,
                                                tokens.data() + draft.row + n_commit);
-            j.mtp_last_toks.clear();
-            j.mtp_last_pos.clear();
-            for (int d = 0; d < accepted; ++d) {
-                j.mtp_last_toks.push_back(tokens[draft.row + 1 + d]);
-                j.mtp_last_pos.push_back(j.cur_pos + d);
-            }
-            j.mtp_last_toks.push_back(bonus);
-            j.mtp_last_pos.push_back(j.cur_pos + accepted);
+            xe2::q4_mtp_fill_accepted_tail(tokens.data() + draft.row + 1, accepted, bonus,
+                                           j.cur_pos, n_commit, j.mtp_last_toks, j.mtp_last_pos);
             if (j.mtp_ready) j.mtp_primed = true;
 
             j.cur_pos += n_commit;
@@ -3853,7 +3850,7 @@ private:
                 const bool length = j.completion_tokens >= j.req.max_tokens ||
                                     (d == accepted && j.cur_pos >= engine_.max_seq_);
                 if (eos || !keep || length) {
-                    if (d < accepted || (!keep && !eos)) live.invalidate();
+                    if (xe2::q4_spec_live_slot_invalidate(n_commit, d, eos, !keep && !eos)) live.invalidate();
                     j.finish_reason = !eos && length ? "length" : "stop";
                     finished[i] = true;
                     break;
@@ -4675,40 +4672,46 @@ private:
                 }
                 if (!j->req.structured) j->thinking_budget.apply_verify(draft_toks.data(), n_acc, bonus);
                 accept_phase.reset();
-                engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc, /*defer=*/true);
+                const int n_commit = xe2::q4_spec_commit_count(
+                    draft_toks.data(), n_acc, j->completion_tokens, j->req.max_tokens,
+                    [&](int t) { return j->req.stop_on_eos && eos_ids_.count(t) > 0; });
+                engine_.commit_verify(v_toks.data(), j->cur_pos, n_commit, /*defer=*/true);
                 j->spec_drafted += k_want;
                 j->spec_accepted += n_acc;
                 if (k_want > 0) j->spec_rounds += 1;
                 if (slot_live_[(size_t)j->slot_id].valid) {
                     auto& stoks = slot_live_[(size_t)j->slot_id].tokens;
-                    for (int cc = 0; cc < 1 + n_acc; ++cc) stoks.push_back(v_toks[cc]);
+                    for (int cc = 0; cc < n_commit; ++cc) stoks.push_back(v_toks[cc]);
                 }
-                j->mtp_last_toks.clear(); j->mtp_last_pos.clear();
+                xe2::q4_mtp_fill_accepted_tail(draft_toks.data(), n_acc, bonus,
+                                               j->cur_pos, n_commit, j->mtp_last_toks, j->mtp_last_pos);
                 bool done_job = false;
                 for (int d = 0; d < n_acc; ++d) {
                     int tk = draft_toks[d];
-                    j->mtp_last_toks.push_back(tk); j->mtp_last_pos.push_back(j->cur_pos + d);
                     j->record_generated_token();
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(tk) > 0);
                     bool keep = !eos && j->enqueue_token(tk);
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens) {
+                        if (xe2::q4_spec_live_slot_invalidate(n_commit, d, eos, !keep && !eos))
+                            slot_live_[(size_t)j->slot_id].invalidate();
                         j->finish_reason = (j->completion_tokens >= j->req.max_tokens) ? "length" : "stop";
                         done_job = true; break;
                     }
                 }
                 if (!done_job) {
-                    j->mtp_last_toks.push_back(bonus); j->mtp_last_pos.push_back(j->cur_pos + n_acc);
                     j->record_generated_token();
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(bonus) > 0);
                     bool keep = !eos && j->enqueue_token(bonus);
-                    if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos + 1 + n_acc >= engine_.max_seq_) {
-                        j->finish_reason = (j->completion_tokens >= j->req.max_tokens || j->cur_pos + 1 + n_acc >= engine_.max_seq_)
+                    if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos + n_commit >= engine_.max_seq_) {
+                        if (xe2::q4_spec_live_slot_invalidate(n_commit, n_acc, eos, !keep && !eos))
+                            slot_live_[(size_t)j->slot_id].invalidate();
+                        j->finish_reason = (j->completion_tokens >= j->req.max_tokens || j->cur_pos + n_commit >= engine_.max_seq_)
                                                ? "length" : "stop";
                         done_job = true;
                     }
                 }
                 j->cur_tok = bonus;
-                j->cur_pos += 1 + n_acc;
+                j->cur_pos += n_commit;
                 if (done_job) {
                     finish_job(j, free_slots);
                     active.erase(active.begin());
@@ -5332,12 +5335,15 @@ static int run_qwen4_session(EngineT& engine,
             auto tv1 = std::chrono::steady_clock::now();
             verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
 
-            // Commit the (1 + n_acc) accepted input tokens to PLE conv ring, GDN S_state & token_history_!
+            // Commit accepted input tokens up to any stop token to PLE conv ring, GDN S_state & token_history_!
             auto tc0 = std::chrono::steady_clock::now();
             if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
-            engine.commit_verify(v_toks.data(), pos, 1 + n_acc, /*defer=*/true);
+            const int n_commit = xe2::q4_spec_commit_count(
+                draft_toks.data(), n_acc, (int)gen.size(), max_tokens,
+                [&](int t) { return stop_on_eos && is_eos(t); });
+            engine.commit_verify(v_toks.data(), pos, n_commit, /*defer=*/true);
             if (live_state && live_state->valid) {
-                for (int cc = 0; cc < 1 + n_acc; ++cc) live_state->tokens.push_back(v_toks[cc]);
+                for (int cc = 0; cc < n_commit; ++cc) live_state->tokens.push_back(v_toks[cc]);
             }
             auto tc1 = std::chrono::steady_clock::now();
             commit_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
@@ -5351,25 +5357,32 @@ static int run_qwen4_session(EngineT& engine,
                 if (d < n_acc)  mtp_acc_d[d] += 1;
             }
 
-            last_accepted_toks.clear();
-            last_accepted_pos.clear();
-            for (int d = 0; d < n_acc; ++d) {
-                last_accepted_toks.push_back(draft_toks[d]);
-                last_accepted_pos.push_back(pos + d);
-            }
-            last_accepted_toks.push_back(bonus);
-            last_accepted_pos.push_back(pos + n_acc);
+            xe2::q4_mtp_fill_accepted_tail(draft_toks.data(), n_acc, bonus,
+                                           pos, n_commit, last_accepted_toks, last_accepted_pos);
 
             for (int d = 0; d < n_acc && (int)gen.size() < max_tokens; ++d) {
-                gen.push_back(draft_toks[d]);
-                emit_token_if_cb(io, draft_toks[d], hit_eos, is_eos(draft_toks[d]), stop_on_eos);
-                if (hit_eos) break;
+                const int tok = draft_toks[d];
+                gen.push_back(tok);
+                const bool eos_tok = stop_on_eos && is_eos(tok);
+                emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos);
+                const bool hit_len = (int)gen.size() >= max_tokens;
+                if (hit_eos || hit_len) {
+                    if (live_state && live_state->valid &&
+                        xe2::q4_spec_live_slot_invalidate(n_commit, d, eos_tok, hit_eos && !eos_tok)) {
+                        live_state->invalidate();
+                    }
+                    break;
+                }
             }
             if (!hit_eos && (int)gen.size() < max_tokens) {
                 gen.push_back(bonus);
+                const bool eos_tok = stop_on_eos && is_eos(bonus);
                 emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
+                if (hit_eos && !eos_tok && live_state && live_state->valid) {
+                    live_state->invalidate();
+                }
             }
-            pos += 1 + n_acc;
+            pos += n_commit;
             cur_tok = bonus;
         } else {
             // Commit pending rows before a target-only step. Drafting can resume
@@ -6081,9 +6094,13 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         }
 
         if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
-        engine.commit_verify(v_toks.data(), pos, 1 + n_acc, defer);
-        df.ingest_context(pos, 1 + n_acc, 0, defer); // taps of the committed verify rows 0..n_acc (recorded for 1..16!)
-        df.commit_xedraft_history(pos, v_toks.data(), 1 + n_acc);
+        const int n_commit = xe2::q4_dflash_commit_to_stop_enabled()
+            ? xe2::q4_spec_commit_count(draft_toks.data(), n_acc, (int)gen.size(), max_tokens,
+                                        [&](int t) { return stop_on_eos && is_eos(t); })
+            : (1 + n_acc);
+        engine.commit_verify(v_toks.data(), pos, n_commit, defer);
+        df.ingest_context(pos, n_commit, 0, defer); // taps of the committed verify rows 0..n_commit-1
+        df.commit_xedraft_history(pos, v_toks.data(), n_commit);
 
         // Update suffix index (~1 us) and IMMEDIATELY submit the next step's propose_submit() onto the
         // replay queue BEFORE CPU token emission / SSE streaming / live_state bookkeeping so GPU
@@ -6102,7 +6119,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             ++next_gen_n;
             if (stop_on_eos && is_eos(bonus)) will_stop = true;
         }
-        const int next_pos = pos + 1 + n_acc;
+        const int next_pos = pos + n_commit;
         const int next_rem = max_tokens - next_gen_n;
         const int next_k_cap = std::min({engine.cfg_.qsa_index().cap_verify_draft(next_pos, k_max),
                                          next_rem - 1, engine.max_seq_ - next_pos - 2});
@@ -6122,7 +6139,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         commit_ms += std::chrono::duration<double, std::milli>(tc1 - tv1).count();
 
         if (live_state && live_state->valid) {
-            for (int cc = 0; cc < 1 + n_acc; ++cc) live_state->tokens.push_back(v_toks[cc]);
+            for (int cc = 0; cc < n_commit; ++cc) live_state->tokens.push_back(v_toks[cc]);
         }
         if (adaptive) {
             const double ms_d = std::chrono::duration<double, std::milli>(td1 - td0).count();
@@ -6145,13 +6162,26 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             if (d < n_acc)  acc_d[d] += 1;
         }
         for (int d = 0; d < n_acc && (int)gen.size() < max_tokens; ++d) {
-            gen.push_back(draft_toks[d]);
-            emit_token_if_cb(io, draft_toks[d], hit_eos, is_eos(draft_toks[d]), stop_on_eos);
-            if (hit_eos) break;
+            const int tok = draft_toks[d];
+            gen.push_back(tok);
+            const bool eos_tok = stop_on_eos && is_eos(tok);
+            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos);
+            const bool hit_len = (int)gen.size() >= max_tokens;
+            if (hit_eos || hit_len) {
+                if (live_state && live_state->valid &&
+                    xe2::q4_spec_live_slot_invalidate(n_commit, d, eos_tok, hit_eos && !eos_tok)) {
+                    live_state->invalidate();
+                }
+                break;
+            }
         }
         if (!hit_eos && (int)gen.size() < max_tokens) {
             gen.push_back(bonus);
+            const bool eos_tok = stop_on_eos && is_eos(bonus);
             emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
+            if (hit_eos && !eos_tok && live_state && live_state->valid) {
+                live_state->invalidate();
+            }
         }
         pos = next_pos;
         cur_tok = bonus;
