@@ -413,8 +413,12 @@ struct Glm5NextModel::Impl {
     struct KdaState {
         void* state = nullptr;      // [heads,128,128] F32
         void* conv_ring = nullptr;  // [16,3*qkv] BF16
-        std::vector<float> state_snap;
-        std::vector<uint16_t> conv_snap;
+        void* state_bak = nullptr;  // verify rollback snapshot of state
+        void* conv_bak = nullptr;   // verify rollback snapshot of conv_ring
+        void* raw_bak = nullptr;    // verify raw qkv rows for conv_ring reconstruction
+        void* qkv_conv_bak = nullptr; // verify convolved qkv rows for state replay
+        void* a_in_bak = nullptr;   // verify forget-projection rows for state replay
+        void* b_in_bak = nullptr;   // verify b-projection rows for state replay
     };
     struct SparseState {
         void* kv = nullptr;          // [max_seq,512] BF16 latent rows
@@ -425,12 +429,18 @@ struct Glm5NextModel::Impl {
         void* stage_k = nullptr;     // [4+kMaxPrefill,128] BF16 staged keys (tail rows then chunk rows)
         void* stage_g = nullptr;     // [4+kMaxPrefill,128] F32 staged gates
         int tail_len = 0;
-        int snap_compressed_rows = 0;
-        int snap_tail_len = 0;
+        void* ver_k_bak = nullptr;   // verify keys [M,128] BF16 for tail reconstruction
+        void* ver_g_bak = nullptr;   // verify gates [M,128] F32
+        void* tail_k_bak = nullptr;  // pending tail keys [3,128] BF16 before verify
+        void* tail_g_bak = nullptr;  // pending tail gates [3,128] F32
     };
     std::vector<KdaState> kda_state;
     std::vector<SparseState> sparse_state;
-    int snapshot_pos = -1;
+    bool rollback_enabled_ = false;
+    bool rollback_snapshot_this_call_ = false;
+    bool snap_valid_ = false;
+    int snap_start_ = 0;
+    int snap_M_ = 0;
 
     // Scratch arena: small decode/verify footprint at init; grown on the first wide prefill so the
     // expert slab is sized without it (the runtime reserve covers the one-time growth).
@@ -644,6 +654,14 @@ struct Glm5NextModel::Impl {
         : rt(r), cfg(c), opt(o), lb(layer_begin), le(layer_end) {
         const char* env_s = std::getenv("XE_GLM5_STATS");
         log_stats = env_s && env_s[0] == '1';
+        if (const char* rb = std::getenv("XE_GLM5_SOLOSPEC")) {
+            if (rb[0] != '\0') {
+                const std::string v(rb);
+                if (v == "1") rollback_enabled_ = true;
+                else if (v == "0") rollback_enabled_ = false;
+                else throw std::runtime_error("Fail-closed: XE_GLM5_SOLOSPEC must be 0 or 1 (got '" + v + "')");
+            }
+        }
     }
 
     ~Impl() {
@@ -1397,7 +1415,7 @@ struct Glm5NextModel::Impl {
 
     size_t prefill_tab_cap(int max_rows) const {
         const size_t P = (size_t)max_rows * (size_t)cfg.experts_per_token;
-        return 16 * P + (size_t)max_rows * ((P + 127) / 128 + 4) + 65536;
+        return 16 * P + (size_t)max_rows * ((P + 127) / 128 + 4 + (size_t)cfg.routed_experts) + 65536;
     }
 
     void alloc_host_scratch() {
@@ -1675,6 +1693,15 @@ struct Glm5NextModel::Impl {
                 s.conv_ring = rt.alloc_device((size_t)16 * 3 * qd * 2, 64);
                 rt.memset_zero(s.state, (size_t)cfg.linear_num_heads * 128 * 128 * 4);
                 rt.memset_zero(s.conv_ring, (size_t)16 * 3 * qd * 2);
+                if (rollback_enabled_) {
+                    const size_t C = (size_t)3 * qd;
+                    s.state_bak = rt.alloc_device((size_t)cfg.linear_num_heads * 128 * 128 * 4, 64);
+                    s.conv_bak = rt.alloc_device((size_t)16 * C * 2, 64);
+                    s.raw_bak = rt.alloc_device((size_t)kMaxVerify * C * 2, 64);
+                    s.qkv_conv_bak = rt.alloc_device((size_t)kMaxVerify * C * 2, 64);
+                    s.a_in_bak = rt.alloc_device((size_t)kMaxVerify * (size_t)qd * 2, 64);
+                    s.b_in_bak = rt.alloc_device((size_t)kMaxVerify * (size_t)cfg.hidden * 2, 64);
+                }
             } else {
                 auto& s = sparse_state[(size_t)l];
                 s.kv = rt.alloc_device((size_t)opt.max_seq_len * cfg.kv_lora_rank * 2, 64);
@@ -1683,6 +1710,14 @@ struct Glm5NextModel::Impl {
                 s.stage_g = rt.alloc_device((size_t)(cfg.index_kpool + kMaxPrefill) * cfg.index_head_dim * 4, 64);
                 rt.memset_zero(s.kv, (size_t)opt.max_seq_len * cfg.kv_lora_rank * 2);
                 rt.memset_zero(s.ix_keys, ((size_t)opt.max_seq_len / cfg.index_kpool + 2) * cfg.index_head_dim * 2);
+                if (rollback_enabled_) {
+                    const size_t D = (size_t)cfg.index_head_dim;
+                    const size_t tail_rows = (size_t)std::max(1, cfg.index_kpool - 1);
+                    s.ver_k_bak = rt.alloc_device((size_t)kMaxVerify * D * 2, 64);
+                    s.ver_g_bak = rt.alloc_device((size_t)kMaxVerify * D * 4, 64);
+                    s.tail_k_bak = rt.alloc_device(tail_rows * D * 2, 64);
+                    s.tail_g_bak = rt.alloc_device(tail_rows * D * 4, 64);
+                }
             }
         }
     }
@@ -2401,7 +2436,14 @@ struct Glm5NextModel::Impl {
         const int qd = cfg.linear_qkv_dim();
         const int C = 3 * qd;
         auto& stt = kda_state[(size_t)layer];
+        if (rollback_snapshot_this_call_) {
+            rt.d2d(stt.state_bak, stt.state, (size_t)cfg.linear_num_heads * 128 * 128 * 4);
+            rt.d2d(stt.conv_bak, stt.conv_ring, (size_t)16 * C * 2);
+        }
         launch_linear(lw.kda.qkv, x, big1, M);   // raw fused q|k|v [M,C]
+        if (rollback_snapshot_this_call_) {
+            rt.d2d(stt.raw_bak, big1, (size_t)M * C * 2);
+        }
         // positions for this pass were uploaded once in forward_impl (identical across layers).
         // big2 holds the convolved stream (used directly by the recurrence), big3 the raw save rows.
         rt.launch(M <= 16 ? KG128("glm5_kda_conv_silu_bf16") : KG("glm5_kda_conv_silu_bf16"),
@@ -2410,11 +2452,14 @@ struct Glm5NextModel::Impl {
         rt.launch(M <= 16 ? KG128("glm5_kda_conv_commit_bf16") : KG("glm5_kda_conv_commit_bf16"),
                   (uint32_t)((C + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                   big3, stt.conv_ring, C, M, pos);
+        if (rollback_snapshot_this_call_) rt.d2d(stt.qkv_conv_bak, big2, (size_t)M * C * 2);
 
         launch_linear(lw.kda.f_a, x, big1, M);     // low-rank forget projection input
         launch_linear(lw.kda.f_b, big1, big3, M);  // a_in [M,qd]
+        if (rollback_snapshot_this_call_) rt.d2d(stt.a_in_bak, big3, (size_t)M * (size_t)qd * 2);
         // x2/x3 are [M,H]; b is tiny but the linear output stride is exact and independent.
         launch_linear(lw.kda.b, x, x2, M);
+        if (rollback_snapshot_this_call_) rt.d2d(stt.b_in_bak, x2, (size_t)M * (size_t)cfg.hidden * 2);
         rt.launch(M <= 16 ? KG128("glm5_kda_step_f32") : KG("glm5_kda_step_f32"),
                   (uint32_t)cfg.linear_num_heads, 16u, 1u, 128u, 1u, 1u,
                   big2, big3, x2, lw.kda.a_log, lw.kda.dt_bias, stt.state, big1,
@@ -2489,6 +2534,14 @@ struct Glm5NextModel::Impl {
         rt.launch(KG("glm5_layernorm_bf16"), (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
                   x2, lw.sparse.ix_knorm_w, lw.sparse.ix_knorm_b, x4, cfg.index_head_dim, 1e-6f);
         launch_linear(lw.sparse.ix_gate, x, gate_f32, M, true);
+        if (rollback_snapshot_this_call_) {
+            const size_t D = (size_t)cfg.index_head_dim;
+            const size_t tail_rows = (size_t)std::max(1, cfg.index_kpool - 1);
+            rt.d2d(stt.ver_k_bak, x4, (size_t)M * D * 2);
+            rt.d2d(stt.ver_g_bak, gate_f32, (size_t)M * D * 4);
+            rt.d2d(stt.tail_k_bak, stt.stage_k, tail_rows * D * 2);
+            rt.d2d(stt.tail_g_bak, stt.stage_g, tail_rows * D * 4);
+        }
         update_indexer_keys_impl(layer, lw, x4, gate_f32, M);
 
         launch_linear(lw.sparse.ix_weights, x, x2, M);
@@ -2608,6 +2661,12 @@ struct Glm5NextModel::Impl {
         need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
         need(start_pos >= 0 && start_pos + M <= opt.max_seq_len, "forward outside max_seq");
         ensure_scratch_for(M);
+        rollback_snapshot_this_call_ = rollback_enabled_ && start_pos > 0 && M >= 2 && M <= kMaxVerify;
+        if (rollback_snapshot_this_call_) {
+            snap_start_ = start_pos;
+            snap_M_ = M;
+            snap_valid_ = false;
+        }
         const size_t hidden_elems = (size_t)M * kHc * (size_t)cfg.hidden;
         if (lb == 0) {
             auto* ih = static_cast<int32_t*>(ids_host);
@@ -2638,9 +2697,81 @@ struct Glm5NextModel::Impl {
                 rt.d2h(io->h.data(), x_hc, hidden_elems * 2);
             }
             rt.sync();
+            if (rollback_snapshot_this_call_) {
+                snap_valid_ = true;
+                rollback_snapshot_this_call_ = false;
+            }
             return -1;
         }
-        return finish_logits(M, logits, all_logits);
+        const int tok = finish_logits(M, logits, all_logits);
+        if (rollback_snapshot_this_call_) {
+            snap_valid_ = true;
+            rollback_snapshot_this_call_ = false;
+        }
+        return tok;
+    }
+
+    void rollback_impl(int keep_pos) {
+        if (!rollback_enabled_) {
+            throw std::runtime_error("Fail-closed glm5_next: rollback requires XE_GLM5_SOLOSPEC=1");
+        }
+        if (!snap_valid_) {
+            throw std::runtime_error("Fail-closed glm5_next: rollback without a verify snapshot");
+        }
+        if (keep_pos < snap_start_ || keep_pos > snap_start_ + snap_M_) {
+            throw std::runtime_error("Fail-closed glm5_next: rollback keep_pos outside the verified span");
+        }
+        const int r = keep_pos - snap_start_;
+        snap_valid_ = false;
+        if (r == snap_M_) return;
+        const int qd = cfg.linear_qkv_dim();
+        const int C = 3 * qd;
+        const int kp = cfg.index_kpool;
+        const int D = cfg.index_head_dim;
+        const int old_tail = snap_start_ % kp;
+        const int old_start = snap_start_ - old_tail;
+        const int new_tail = keep_pos % kp;
+        const int new_comp = keep_pos / kp;
+        for (int l = lb; l < le; ++l) {
+            if (cfg.is_linear_attention(l)) {
+                auto& s = kda_state[(size_t)l];
+                rt.d2d(s.state, s.state_bak, (size_t)cfg.linear_num_heads * 128 * 128 * 4);
+                rt.d2d(s.conv_ring, s.conv_bak, (size_t)16 * C * 2);
+                const int j0 = std::max(0, r - 3);
+                for (int j = j0; j < r; ++j) {
+                    const int pos = snap_start_ + j;
+                    rt.d2d((uint8_t*)s.conv_ring + (size_t)(pos & 15) * C * 2,
+                           (const uint8_t*)s.raw_bak + (size_t)j * C * 2, (size_t)C * 2);
+                }
+                if (r > 0) {
+                    rt.launch(KG128("glm5_kda_step_f32"),
+                              (uint32_t)cfg.linear_num_heads, 16u, 1u, 128u, 1u, 1u,
+                              s.qkv_conv_bak, s.a_in_bak, s.b_in_bak,
+                              layers[(size_t)l].kda.a_log, layers[(size_t)l].kda.dt_bias,
+                              s.state, big1, r, cfg.linear_num_heads, cfg.linear_lower_bound, 1, 0);
+                }
+            } else {
+                auto& s = sparse_state[(size_t)l];
+                for (int j = 0; j < new_tail; ++j) {
+                    const int p = keep_pos - new_tail + j;
+                    const void* src_k = nullptr;
+                    const void* src_g = nullptr;
+                    if (p < snap_start_) {
+                        const int idx = p - old_start;
+                        src_k = (const uint8_t*)s.tail_k_bak + (size_t)idx * D * 2;
+                        src_g = (const uint8_t*)s.tail_g_bak + (size_t)idx * D * 4;
+                    } else {
+                        const int idx = p - snap_start_;
+                        src_k = (const uint8_t*)s.ver_k_bak + (size_t)idx * D * 2;
+                        src_g = (const uint8_t*)s.ver_g_bak + (size_t)idx * D * 4;
+                    }
+                    rt.d2d((uint8_t*)s.stage_k + (size_t)j * D * 2, src_k, (size_t)D * 2);
+                    rt.d2d((uint8_t*)s.stage_g + (size_t)j * D * 4, src_g, (size_t)D * 4);
+                }
+                s.compressed_rows = new_comp;
+                s.tail_len = new_tail;
+            }
+        }
     }
 
     void reset_state() {
@@ -2654,8 +2785,6 @@ struct Glm5NextModel::Impl {
                 auto& s = sparse_state[(size_t)l];
                 s.compressed_rows = 0;
                 s.tail_len = 0;
-                s.snap_compressed_rows = 0;
-                s.snap_tail_len = 0;
             }
         }
         rt.sync();
@@ -2732,11 +2861,7 @@ int Glm5NextModel::forward_stage(const std::vector<int32_t>& tokens, int start_p
     return impl_->forward_impl(tokens, start_pos, io, logits, all_logits);
 }
 
-void Glm5NextModel::rollback(int keep_pos) {
-    (void)keep_pos;
-    throw std::runtime_error(
-        "Fail-closed glm5_next: speculative rollback is not enabled in this correctness slice; run serial decode");
-}
+void Glm5NextModel::rollback(int keep_pos) { impl_->rollback_impl(keep_pos); }
 
 void Glm5NextModel::reset() { impl_->reset_state(); }
 

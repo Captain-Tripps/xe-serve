@@ -6464,8 +6464,48 @@ static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const st
         [] {});
 }
 
+// Echo/suffix drafter used by the opt-in GLM-5.3 SoloSpec verify loop: finds the most recent matching
+// suffix of the history (windowed) and copies the tokens that followed it.
+static int glm5_solospec_propose(const std::vector<int>& hist, int max_k, std::vector<int>& out) {
+    out.clear();
+    const int n = (int)hist.size();
+    if (max_k <= 0 || n < 2) return 0;
+    const int window = 4096;
+    const int start = std::max(0, n - window);
+    const int max_order = std::min(8, n - 1);
+    int match_order = 0, match_pos = -1;
+    for (int order = max_order; order >= 1 && match_order == 0; --order) {
+        const int base = n - order;
+        for (int p = base - order; p >= start; --p) {
+            if (hist[(size_t)p] != hist[(size_t)base]) continue;
+            bool ok = true;
+            for (int j = 1; j < order; ++j) {
+                if (hist[(size_t)(p + j)] != hist[(size_t)(base + j)]) { ok = false; break; }
+            }
+            if (ok) { match_order = order; match_pos = p; break; }
+        }
+        if (match_order == 0) {
+            for (int p = base - 1; p >= start; --p) {
+                if (hist[(size_t)p] != hist[(size_t)base]) continue;
+                bool ok = true;
+                for (int j = 1; j < order; ++j) {
+                    if (hist[(size_t)(p + j)] != hist[(size_t)(base + j)]) { ok = false; break; }
+                }
+                if (ok) { match_order = order; match_pos = p; break; }
+            }
+        }
+    }
+    if (match_order == 0) return 0;
+    const int src = match_pos + match_order;
+    const int avail = n - src;
+    const int take = std::min({max_k, avail, 15});
+    for (int i = 0; i < take; ++i) out.push_back(hist[(size_t)(src + i)]);
+    return take;
+}
+
 // GLM-5.3-Flash serial pipeline session. The engine is batch-1 like DeepSeek-V4.1; self-speculative
 // MTP is fail-closed off in this correctness slice, so every decode row is a serial target-model step.
+// XE_GLM5_SOLOSPEC=1 enables the opt-in echo-memory suffix verifier (M = 1..16 exact rows).
 static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
                             const std::vector<int>& prompt,
                             int max_tokens,
@@ -6484,6 +6524,28 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
     }
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool want_logits = do_sample || !dump_logits_path.empty();
+    bool solo_on = false;
+    int solo_max_k = 4;
+    if (const char* e = std::getenv("XE_GLM5_SOLOSPEC")) {
+        if (e[0] != '\0') {
+            const std::string v(e);
+            if (v == "1") solo_on = true;
+            else if (v != "0") throw std::runtime_error("XE_GLM5_SOLOSPEC must be 0 or 1 (got '" + v + "')");
+        }
+    }
+    if (solo_on) {
+        if (const char* k = std::getenv("XE_GLM5_SOLOSPEC_K")) {
+            if (k[0] != '\0') {
+                char* end = nullptr;
+                const long val = std::strtol(k, &end, 10);
+                if (end == k || *end != '\0' || val < 1 || val > 15) {
+                    throw std::runtime_error("XE_GLM5_SOLOSPEC_K must be an integer in 1..15");
+                }
+                solo_max_k = (int)val;
+            }
+        }
+        if (io.structured || io.thinking_budget || sp.reports_logprobs()) solo_on = false;
+    }
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits;
     auto t0 = std::chrono::steady_clock::now();
@@ -6512,10 +6574,96 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
     bool hit_eos = false;
     emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
     int pos = n_prompt;
+    std::vector<int> hist;
+    if (solo_on) { hist = prompt; hist.push_back(tok); }
+    int solo_k_cur = solo_max_k;
+    int solo_serial_since = 0;
+    long long solo_rounds = 0, solo_drafted = 0, solo_accepted = 0;
     auto t1 = std::chrono::steady_clock::now();
     int steps = 0;
     while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
         if (io.should_abort()) { hit_eos = true; break; }
+        if (solo_on && solo_k_cur > 0 && (int)gen.size() < max_tokens) {
+            const int remaining = max_tokens - (int)gen.size();
+            const int cap = std::min({solo_k_cur, remaining - 1, max_seq - pos - 1, 15});
+            std::vector<int> drafts;
+            const int k = cap > 0 ? glm5_solospec_propose(hist, cap, drafts) : 0;
+            if (k > 0) {
+                std::vector<int32_t> vtoks((size_t)k + 1);
+                vtoks[0] = (int32_t)tok;
+                for (int d = 0; d < k; ++d) vtoks[(size_t)d + 1] = (int32_t)drafts[(size_t)d];
+                std::vector<float> vlogits;
+                pipe.forward(vtoks, pos, &vlogits, /*all_logits=*/true);
+                int n_acc = 0;
+                int bonus = -1;
+                bool accepted_eos = false;
+                for (int i = 0; i <= k; ++i) {
+                    const float* row = vlogits.data() + (size_t)i * (size_t)vocab;
+                    int sel = 0;
+                    if (do_sample) {
+                        sel = sampler.sample_one(row, vocab, sp);
+                    } else {
+                        float bv = -std::numeric_limits<float>::infinity();
+                        for (int v = 0; v < vocab; ++v) {
+                            if (row[v] > bv) { bv = row[v]; sel = v; }
+                        }
+                    }
+                    if (i < k && sel == drafts[(size_t)i]) {
+                        ++n_acc;
+                        if (is_eos(sel)) { accepted_eos = true; break; }
+                        continue;
+                    }
+                    bonus = sel;
+                    break;
+                }
+                int next_pos = pos;
+                int next_tok = tok;
+                bool emitted_any = false;
+                int last_draft_emitted = -1;
+                for (int d = 0; d < n_acc && (int)gen.size() < max_tokens; ++d) {
+                    const int t = drafts[(size_t)d];
+                    gen.push_back(t);
+                    hist.push_back(t);
+                    last_draft_emitted = d;
+                    next_pos = pos + 1 + d;
+                    next_tok = t;
+                    emitted_any = true;
+                    emit_token_if_cb(io, t, hit_eos, is_eos(t), stop_on_eos, nullptr);
+                    if (hit_eos) break;
+                }
+                if (!hit_eos && !accepted_eos && bonus >= 0 && (int)gen.size() < max_tokens) {
+                    gen.push_back(bonus);
+                    hist.push_back(bonus);
+                    next_pos = pos + n_acc + 1;
+                    next_tok = bonus;
+                    emitted_any = true;
+                    emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos, nullptr);
+                } else if (!emitted_any) {
+                    next_pos = pos;
+                    next_tok = tok;
+                }
+                (void)last_draft_emitted;
+                if (next_pos < pos + k + 1) pipe.rollback(next_pos);
+                pos = next_pos;
+                tok = next_tok;
+                ++steps;
+                ++solo_rounds;
+                solo_drafted += k;
+                solo_accepted += n_acc;
+                if (hit_eos) break;
+                if (n_acc == 0) {
+                    if (solo_k_cur > 1) --solo_k_cur;
+                    else { solo_k_cur = 0; solo_serial_since = 0; }
+                } else if (n_acc == k && solo_k_cur < solo_max_k) {
+                    ++solo_k_cur;
+                }
+                continue;
+            }
+        }
+        if (solo_on && solo_k_cur == 0 && ++solo_serial_since >= 8) {
+            solo_k_cur = std::min(2, solo_max_k);
+            solo_serial_since = 0;
+        }
         tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
         tok = budgeted_token(io, [&] {
             return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
@@ -6524,6 +6672,7 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
         ++pos;
         ++steps;
         gen.push_back(tok);
+        if (solo_on) hist.push_back(tok);
         emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
     }
     const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
@@ -6532,6 +6681,11 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
     fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, 0, 0, 0, 0);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s\n", gen_after_first, steps, dec_ms, tok_s);
+        if (solo_on && solo_rounds > 0) {
+            std::printf("[solospec] rounds=%lld drafted=%lld accepted=%lld accept_rate=%.1f%%\n",
+                        solo_rounds, solo_drafted, solo_accepted,
+                        solo_drafted > 0 ? 100.0 * (double)solo_accepted / (double)solo_drafted : 0.0);
+        }
         if (io.print_tokens) {
             std::printf("[tokens]");
             for (int t : gen) std::printf(" %d", t);
