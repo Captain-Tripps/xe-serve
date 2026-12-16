@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -138,6 +139,7 @@ DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores,
                              DsEngramFormat fmt, size_t cache_rows, int threads, size_t direct_align)
     : cap_(std::max<size_t>(cache_rows, 1024)) {
     coalesce_ = engram_env_flag("XE_DSV41_ENGRAM_COALESCE", true);
+    io_stats_ = engram_env_flag("XE_DSV41_ENGRAM_STATS", false);
     if (layers.size() != rows_per_layer.size()) throw std::invalid_argument("Engram: layer / row count mismatch");
     if (direct_align != 0 && direct_align != 512 && direct_align != kMoeIoAlign)
         throw std::invalid_argument("Engram: direct_align must be 0 (probe), 512 or 4096");
@@ -216,6 +218,7 @@ DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores,
         }
         tables_.push_back(t);
     }
+    io_totals_.assign(tables_.size(), DsEngramIoTotals{});
     cache_.resize(cap_ * kSlot);
     key_of_.assign(cap_, std::numeric_limits<uint64_t>::max());
     stamp_.assign(cap_, 0);
@@ -354,16 +357,28 @@ void DsEngramStore::fetch(int li, const int64_t* rows, size_t n, uint8_t* codes,
         std::vector<uint8_t> tmp_codes(coal_rows.size() * pb);
         std::vector<uint8_t> tmp_scales(coal_rows.size() * kScaleBytes);
         Dsv41EngramCoalescer& co = *coalescers_.at((size_t)li);
+        Dsv41EngramIoStats st;
         if (t.fmt == DsEngramFormat::Lm4) {
             const bool direct = t.fd_dir >= 0;
-            co.fetch_combined(coal_rows.data(), coal_rows.size(), direct ? t.fd_dir : t.fd_buf,
-                              direct ? t.fd_buf : -1, direct, tmp_codes.data(), tmp_scales.data());
+            st = co.fetch_combined(coal_rows.data(), coal_rows.size(), direct ? t.fd_dir : t.fd_buf,
+                                   direct ? t.fd_buf : -1, direct, tmp_codes.data(), tmp_scales.data());
         } else {
             const bool p_direct = t.fd_dir >= 0, s_direct = t.sfd_dir >= 0;
-            co.fetch(coal_rows.data(), coal_rows.size(), p_direct ? t.fd_dir : t.fd_buf, p_direct ? t.fd_buf : -1,
-                     p_direct, s_direct ? t.sfd_dir : t.sfd_buf, s_direct ? t.sfd_buf : -1, s_direct,
-                     tmp_codes.data(), tmp_scales.data());
+            st = co.fetch(coal_rows.data(), coal_rows.size(), p_direct ? t.fd_dir : t.fd_buf, p_direct ? t.fd_buf : -1,
+                          p_direct, s_direct ? t.sfd_dir : t.sfd_buf, s_direct ? t.sfd_buf : -1, s_direct,
+                          tmp_codes.data(), tmp_scales.data());
         }
+        DsEngramIoTotals& io = io_totals_.at((size_t)li);
+        ++io.fetches;
+        io.raw_rows += st.raw_rows;
+        io.unique_rows += st.unique_rows;
+        io.merged_reads += st.merged_reads;
+        io.useful_bytes += st.useful_bytes;
+        io.submitted_bytes += st.actual_bytes_read;
+        io.read_ms += st.read_ms;
+        io.scatter_ms += st.scatter_ms;
+        io.fetch_ms += st.fetch_ms;
+        io.io_uring = st.io_uring;
         for (size_t j = 0; j < coal_rows.size(); ++j) {
             uint8_t* dst = cache_.data() + (size_t)coal_slots[j] * kSlot;
             std::memcpy(dst, tmp_codes.data() + j * pb, pb);
@@ -382,6 +397,13 @@ void DsEngramStore::fetch(int li, const int64_t* rows, size_t n, uint8_t* codes,
             std::memcpy(hs.data, src, pb + kScaleBytes);
         }
     }
+}
+
+DsEngramIoTotals DsEngramStore::take_io_totals(int li) {
+    DsEngramIoTotals& io = io_totals_.at((size_t)li);
+    const DsEngramIoTotals out = io;
+    io = DsEngramIoTotals{};
+    return out;
 }
 
 std::string DsEngramStore::describe() const {
@@ -437,6 +459,20 @@ struct DsEngramPrefetch::Impl {
                         done[sl] = row0 + nrows;
                     }
                     cv.notify_all();
+                }
+                if (store->io_stats()) {
+                    const DsEngramIoTotals io = store->take_io_totals(L.li);
+                    if (io.fetches > 0)
+                        std::fprintf(stderr,
+                                     "[deepseek_v41] engram L%d I/O: backend=%s, %llu fetches, rows %llu -> %llu unique -> "
+                                     "%llu reads, useful %.2f MiB, submitted %.2f MiB (%.2fx), read %.1f ms, scatter "
+                                     "%.1f ms, total %.1f ms\n",
+                                     store->table(L.li).layer, io.io_uring ? "io_uring" : "pread",
+                                     (unsigned long long)io.fetches, (unsigned long long)io.raw_rows,
+                                     (unsigned long long)io.unique_rows, (unsigned long long)io.merged_reads,
+                                     (double)io.useful_bytes / 1048576.0, (double)io.submitted_bytes / 1048576.0,
+                                     io.useful_bytes ? (double)io.submitted_bytes / (double)io.useful_bytes : 0.0,
+                                     io.read_ms, io.scatter_ms, io.fetch_ms);
                 }
             }
         } catch (...) {

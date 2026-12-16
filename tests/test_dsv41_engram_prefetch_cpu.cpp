@@ -254,6 +254,31 @@ static void test_direct_alignment_and_bytes(const Tables& tb) {
             bad += std::memcmp(sc1.data() + (size_t)i * 8, tb.lm4_s.data() + (size_t)r1[(size_t)i] * 8, 8) != 0;
         }
         CHECK(bad == 0, "forced %zu B O_DIRECT: %zu fetched rows differ from the table", align, bad);
+        // Coalesced I/O totals (XE_DSV41_ENGRAM_STATS): each layer fetched its misses in one coalesced call.
+        const DsEngramIoTotals t0 = s->take_io_totals(0), t1 = s->take_io_totals(1);
+        CHECK(t0.fetches == 1 && t1.fetches == 1, "one coalesced fetch per layer (%llu / %llu)",
+              (unsigned long long)t0.fetches, (unsigned long long)t1.fetches);
+        CHECK(t0.raw_rows + t1.raw_rows == s->misses() && t0.unique_rows == t0.raw_rows && t1.unique_rows == t1.raw_rows,
+              "the coalesced rows are the distinct misses");
+        CHECK(t0.useful_bytes == t0.unique_rows * (256 + 8) && t1.useful_bytes == t1.unique_rows * (128 + 8), "useful bytes");
+        CHECK(t0.submitted_bytes >= t0.useful_bytes && t0.submitted_bytes % align == 0 &&
+                  t1.submitted_bytes >= t1.useful_bytes && t1.submitted_bytes % align == 0,
+              "submitted bytes are whole %zu B units covering the rows", align);
+        CHECK(t0.merged_reads >= 2 && t1.merged_reads >= 1, "FP8 reads payload and scale extents, LM4 one stream");
+        CHECK(t0.fetch_ms >= t0.read_ms && t0.read_ms > 0.0, "elapsed times");
+        CHECK(s->take_io_totals(0).fetches == 0 && s->take_io_totals(1).raw_rows == 0, "take_io_totals resets");
+        CHECK(!s->io_stats(), "XE_DSV41_ENGRAM_STATS is off by default");
+    }
+    {
+        ::setenv("XE_DSV41_ENGRAM_STATS", "1", 1);
+        SafetensorsStore so;
+        CHECK(make_store(so, tb)->io_stats(), "XE_DSV41_ENGRAM_STATS=1 turns the I/O line on");
+        ::setenv("XE_DSV41_ENGRAM_STATS", "yes", 1);
+        SafetensorsStore sy;
+        bool bad_flag = false;
+        try { auto s = make_store(sy, tb); } catch (const std::runtime_error&) { bad_flag = true; }
+        CHECK(bad_flag, "XE_DSV41_ENGRAM_STATS outside {0, 1} must fail closed");
+        ::unsetenv("XE_DSV41_ENGRAM_STATS");
     }
     // Unsupported forced units fail closed at construction.
     SafetensorsStore sb;

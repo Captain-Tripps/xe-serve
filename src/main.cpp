@@ -6907,7 +6907,7 @@ static void print_usage() {
         "  - DeepSeek-V4.1-Flash 1017/1214 (EXL3 mul1, native FP8 + MXFP4, or XeBit3 experts / FP8 or LM4 Engram):\n"
         "      --pp N|auto --devices all|<csv> --expert-vram-slots N --moe-host-gb GiB|auto\n"
         "      --engram-dir <dir> (repeatable) --engram-format auto|fp8|lm4 --vram-cap <GiB>\n"
-        "      --yoco-prefill-keep N (0 = every layer runs every prompt token) --yoco-prefill-mode exact|compact\n"
+        "      --yoco-prefill-keep N|auto (0 = every layer runs every prompt token) --yoco-prefill-mode exact|compact\n"
         "      --dspark 0..15 (default dspark_block_size; above it the DSpark blocks chain, XE_DSPARK_CHAIN)\n");
 }
 
@@ -7148,7 +7148,7 @@ static int run_main(int argc, char** original_argv) {
     std::string engram_format_arg = "auto";      // deepseek_v41: --engram-format auto|fp8|lm4
     int expert_vram_slots = -1;                  // deepseek_v41: --expert-vram-slots N (per stage)
     float moe_cache_bias = 0.0f;                 // deepseek_v41: --moe-cache-bias <0..1> (opt-in near-tie cache routing)
-    std::optional<int> yoco_keep_arg;            // deepseek_v41: --yoco-prefill-keep N (0 = off); env XE_DSV41_YOCO_KEEP
+    std::string yoco_keep_arg;                   // deepseek_v41: --yoco-prefill-keep N|auto (0 = off); env XE_DSV41_YOCO_KEEP
     std::string yoco_mode_arg;                   // deepseek_v41: --yoco-prefill-mode exact|compact; env XE_DSV41_YOCO_MODE
     bool moe_host_off = false;                   // deepseek_v41: --moe-host-gb off (disables persistent host tier)
     std::optional<xe2::TpRatio> tp_ratio;   // --tp-ratio A:B|auto
@@ -7325,7 +7325,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--engram-dir") engram_dirs.push_back(next_val(a, i));
         else if (a == "--engram-format") engram_format_arg = next_val(a, i);
         else if (a == "--expert-vram-slots") expert_vram_slots = parse_int(a, next_val(a, i));
-        else if (a == "--yoco-prefill-keep") yoco_keep_arg = parse_int(a, next_val(a, i));
+        else if (a == "--yoco-prefill-keep") yoco_keep_arg = next_val(a, i);
         else if (a == "--yoco-prefill-mode") yoco_mode_arg = next_val(a, i);
         else if (a == "--moe-cache-bias") {
             moe_cache_bias = parse_f32(a, next_val(a, i));
@@ -7761,7 +7761,7 @@ static int run_main(int argc, char** original_argv) {
     if (!dsv41_type && (!engram_dirs.empty() || engram_format_arg != "auto" || expert_vram_slots != -1 || moe_cache_bias > 0.0f || moe_host_off)) {
         throw std::runtime_error("--engram-dir / --engram-format / --expert-vram-slots / --moe-cache-bias / --moe-host-gb off are DeepSeek-V4.1 only (got model_type=" + model_type + ")");
     }
-    if (!dsv41_type && (yoco_keep_arg || !yoco_mode_arg.empty())) {
+    if (!dsv41_type && (!yoco_keep_arg.empty() || !yoco_mode_arg.empty())) {
         throw std::runtime_error("--yoco-prefill-keep / --yoco-prefill-mode are DeepSeek-V4.1 only (got model_type=" + model_type + ")");
     }
     if (!dsv41_type && prefill_chunk > 8192) {

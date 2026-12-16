@@ -277,6 +277,7 @@ DeepseekV41Model::~DeepseekV41Model() {
                     else rt_->free_host(h_exl3_stage_[l]);
                 }
             }
+            free_prefetch_arena();
             if (h_moe_tok_) rt_->free_host(h_moe_tok_);
             if (h_moe_pid_) rt_->free_host(h_moe_pid_);
             if (h_moe_pw_) rt_->free_host(h_moe_pw_);
@@ -1267,7 +1268,7 @@ void DeepseekV41Model::load_exl3_kernels() {
 
 void DeepseekV41Model::init(const std::string& model_dir) {
     cfg_ = DeepseekV41Config::from_file(model_dir + "/config.json");
-    async_prefetch_ = ds_parse_env_flag("XE_DSV41_ASYNC_PREFETCH", true);
+    async_prefetch_ = ds_parse_env_flag("XE_DSV41_ASYNC_PREFETCH", false);
     dec_promote_ = dsv41_parse_dec_promote(std::getenv("XE_DSV41_DEC_PROMOTE"));
     dec_cold_promote_ = dsv41_parse_dec_cold_promote(std::getenv("XE_DSV41_DEC_COLD_PROMOTE"));
     dec_host_tie_ = ds_parse_env_flag("XE_DSV41_DEC_HOST_TIE", true);
@@ -2300,10 +2301,27 @@ void DeepseekV41Model::ensure_prefetcher() {
     pf_cfg_ = Dsv41PrefetchConfig{};
     pf_cfg_.io_threads = std::max(1, opt_.io_threads);
     pf_cfg_.max_staging_bytes = 1536ull << 20;
-    pf_cfg_.use_io_uring = true;
+    pf_cfg_.wave_experts = 2 * kChunkExperts;   // the cold path claims experts two upload chunks ahead
+    if (!pf_arena_) {
+        // The cold path uploads straight from this arena, and the workers read into it with O_DIRECT: both need
+        // ordinary host memory the driver has imported. Without the import extension the cold path keeps its own reads.
+        pf_arena_ = static_cast<uint8_t*>(rt_->alloc_imported_host(pf_cfg_.max_staging_bytes));
+        if (!pf_arena_) {
+            async_prefetch_ = false;
+            std::fprintf(stderr, "[deepseek_v41] async expert prefetch off: the driver cannot import host memory\n");
+            return;
+        }
+    } else {
+        // A prefetcher was aborted over this arena: let any upload that still reads it finish before new reads land.
+        if (use_bcs_) rt_->sync_bcs();
+        rt_->sync();
+    }
+    pf_cfg_.arena = pf_arena_;
     prefetcher_ = std::make_unique<Dsv41AsyncExpertPrefetcher>(shard_fd_dir_, shard_fd_buf_, pf_cfg_);
 }
 
+// Queues every expert of `layer` that is in neither tier, in ascending expert order (the order its waves load them).
+// The prefetcher reads as staging credits allow; the cold path claims what has been admitted chunk by chunk.
 void DeepseekV41Model::prefetch_layer_for_prefill(int layer) {
     if (!prefetcher_ || layer < lb_ || layer >= le_) return;
     Layer& y = L_[(size_t)layer];
@@ -2337,57 +2355,48 @@ void DeepseekV41Model::prefetch_layer_for_prefill(int layer) {
         cold.push_back(std::move(ce));
     }
     if (cold.empty()) return;
-    auto first_ext = [](const Dsv41ColdExpert& ce) {
-        uint32_t fi = UINT32_MAX;
-        uint64_t off = UINT64_MAX;
-        for (const auto& x : ce.extents) {
-            if (x.file_idx < fi || (x.file_idx == fi && x.file_off < off)) { fi = x.file_idx; off = x.file_off; }
-        }
-        return std::pair<uint32_t, uint64_t>{fi, off};
-    };
-    std::sort(cold.begin(), cold.end(), [&](const Dsv41ColdExpert& a, const Dsv41ColdExpert& b) {
-        const auto ka = first_ext(a), kb = first_ext(b);
-        if (ka != kb) return ka < kb;
-        return a.expert_id < b.expert_id;
-    });
-    auto total_for = [&](size_t cnt) -> uint64_t {
-        if (cnt == 0) return 0;
-        std::vector<Dsv41ColdExpert> sub(cold.begin(), cold.begin() + (long)cnt);
-        return dsv41_plan_expert_prefetch(pf_cfg_, shard_fd_dir_, shard_fd_buf_, sub).total_buffer_bytes;
-    };
-    const uint64_t cap = pf_cfg_.max_staging_bytes;
-    size_t take = cold.size();
-    if (total_for(take) > cap) {
-        size_t lo = 0, hi = take;
-        while (lo < hi) {
-            const size_t mid = lo + (hi - lo + 1) / 2;
-            if (total_for(mid) <= cap) lo = mid;
-            else hi = mid - 1;
-        }
-        take = lo;
-        while (take > 0 && total_for(take) > cap) --take;
-    }
-    if (take == 0) return;
-    std::vector<Dsv41ColdExpert> sub(cold.begin(), cold.begin() + (long)take);
-    prefetcher_->prefetch_layer(layer, sub);
+    prefetcher_->prefetch_layer(layer, cold);
     ++tc_.prefetch_layers;
-    tc_.prefetch_experts += take;
+    tc_.prefetch_experts += cold.size();
+}
+
+// Gives back every prefetch lease whose upload is known to be complete. A lane that still holds leases has its
+// upload event queued; the wait returns at once unless that upload is what the copy engine is running now.
+void DeepseekV41Model::retire_prefetch_leases() {
+    for (int lane = 0; lane < Dsv41PrefillLeases::kLanes; ++lane) {
+        if (!pf_leases_.pending(lane)) continue;
+        if (use_bcs_) rt_->event_host_sync(rt_->copy_event((size_t)(1 + lane)));
+        else rt_->sync();
+        pf_leases_.retire(prefetcher_.get(), lane);
+    }
 }
 
 void DeepseekV41Model::release_prefetch_layer(int layer) {
-    if (prefetcher_ && prefetcher_->has_layer(layer)) prefetcher_->release_layer(layer);
+    if (!prefetcher_ || !prefetcher_->has_layer(layer)) return;
+    retire_prefetch_leases();   // release_layer frees the layer's blocks: no upload may still read them
+    prefetcher_->release_layer(layer);
 }
 
 void DeepseekV41Model::release_all_prefetches() {
     if (!prefetcher_) return;
+    retire_prefetch_leases();
     for (int l = lb_; l < le_; ++l) prefetcher_->release_layer(l);
     prefetcher_->drain();
 }
 
+// Error path. The arena outlives the prefetcher, so an upload still in flight keeps reading valid memory; the next
+// ensure_prefetcher() drains both engines before it reuses the arena.
 void DeepseekV41Model::abort_prefetches() {
     if (!prefetcher_) return;
     prefetcher_->cancel();
     prefetcher_.reset();
+    pf_leases_.forget();
+}
+
+void DeepseekV41Model::free_prefetch_arena() {
+    if (!pf_arena_) return;
+    rt_->free_imported_host(pf_arena_, pf_cfg_.max_staging_bytes);   // syncs both engines first
+    pf_arena_ = nullptr;
 }
 
 void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts, std::vector<int>& slots,
@@ -2482,6 +2491,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
             // The split resident-only wave submits no transfers. Host slots and demote
             // staging are reused only by the in-order copy engine, so D2H can keep running.
             if (sync_wave || !use_bcs_) rt_->sync();
+            if (pf_layer >= 0) retire_prefetch_leases();   // leases of earlier waves: their uploads are done by now
 
             if (!is_prefill) {
                 // Decode, verify and draft: the planner of src/dsv41_decode_residency.hpp places every miss. A miss
@@ -2534,7 +2544,6 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                         }
                     }
                 }
-
                 // PASS 2: Allocate L1 victims, promote L2 hits, and demote displaced L1 residents using ONE shared LFU table.
                 // Long prompts traverse the pool in layer order. On a frequency tie, recycle
                 // already-scanned layers before evicting the next layer's working set. Use
@@ -2739,6 +2748,9 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                 bool sample_read = false;
                 auto build_jobs = [&](size_t ch, int lane, std::vector<MoePreadPool::Job>& jobs) {
                     jobs.clear();
+                    // Prefetched experts are claimed per chunk: one the prefetcher has not started is read here.
+                    if (pf_layer >= 0)
+                        for (auto& se : plans[ch].entries) se.pf = prefetcher_->claim(pf_layer, se.expert);
                     const bool zero_bounce = h_exl3_stage_imported_[lane];
                     const auto& entries = plans[ch].entries;
                     sample_read = is_prefill && zero_bounce && opt_.io_threads >= 8 && entries.size() == kChunkExperts &&
@@ -2816,6 +2828,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                         if (lane_h2d_live[next_lane]) {
                             rt_->event_host_sync(rt_->copy_event((size_t)(1 + next_lane)));
                             lane_h2d_live[next_lane] = false;
+                            pf_leases_.retire(prefetcher_.get(), next_lane);
                         }
                         build_jobs(ch + 1, next_lane, jobs_active);
                         t_io0 = std::chrono::steady_clock::now();
@@ -2828,34 +2841,41 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                             rt_->event_host_sync(rt_->copy_event((size_t)(3 + lane)));
                             lane_pack_live[lane] = false;
                             lane_h2d_live[lane] = false;
+                            pf_leases_.retire(prefetcher_.get(), lane);
                         }
                     } else if (ch > 0) {
                         rt_->sync();
+                        pf_leases_.retire(prefetcher_.get(), lane);
                     }
 
                     const auto& entries = plans[ch].entries;
-                    const auto t_h2d0 = std::chrono::steady_clock::now();
-                    for (const auto& se : entries) {
-                        if (!se.pf) continue;
-                        const uint8_t* p = prefetcher_->take_ready(pf_layer, se.expert);
-                        std::memcpy(h_exl3_stage_[lane] + se.host_off, p, se.raw_bytes);
-                        prefetcher_->release(pf_layer, se.expert);
-                        ++tc_.prefetch_hits;
+                    // A prefetched expert uploads straight from the prefetcher's pinned arena (no host copy). Its
+                    // lease is held under this lane until the lane's upload event has been waited for.
+                    const auto t_pf0 = std::chrono::steady_clock::now();
+                    std::vector<const uint8_t*> h2d_src(entries.size());
+                    for (size_t ei = 0; ei < entries.size(); ++ei) {
+                        const auto& se = entries[ei];
+                        h2d_src[ei] = se.pf ? pf_leases_.acquire(*prefetcher_, pf_layer, se.expert, lane)
+                                            : h_exl3_stage_[lane] + se.host_off;
+                        if (se.pf) ++tc_.prefetch_hits;
                     }
+                    const auto t_h2d0 = std::chrono::steady_clock::now();
+                    tc_.nvme_ms += std::chrono::duration<double, std::milli>(t_h2d0 - t_pf0).count();   // reads still in flight
                     if (use_bcs_) {
                         // BCS is in-order: prior demotes/promotes complete before ev_h2d is signalled.
                         ze_event_handle_t ev_h2d = rt_->copy_event((size_t)(1 + lane));
                         rt_->event_host_reset(ev_h2d);
                         for (size_t ei = 0; ei < entries.size(); ++ei) {
                             const auto& se = entries[ei];
-                            rt_->h2d_bcs((uint8_t*)d_stage[lane] + se.dev_off, h_exl3_stage_[lane] + se.host_off, se.raw_bytes,
+                            rt_->h2d_bcs((uint8_t*)d_stage[lane] + se.dev_off, h2d_src[ei], se.raw_bytes,
                                          (ei + 1 == entries.size()) ? ev_h2d : nullptr);
                         }
                         lane_h2d_live[lane] = true;
                         rt_->ccs_wait(ev_h2d);
                     } else {
-                        for (const auto& se : entries) {
-                            rt_->h2d((uint8_t*)d_stage[lane] + se.dev_off, h_exl3_stage_[lane] + se.host_off, se.raw_bytes);
+                        for (size_t ei = 0; ei < entries.size(); ++ei) {
+                            const auto& se = entries[ei];
+                            rt_->h2d((uint8_t*)d_stage[lane] + se.dev_off, h2d_src[ei], se.raw_bytes);
                         }
                     }
                     tc_.h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_h2d0).count();
@@ -4541,7 +4561,9 @@ void DeepseekV41Model::alloc_import_mirrors() {
         import_mirror(idx_owner, 1, cfg_.compress_ratios[(size_t)idx_owner], cfg_.idx_dim);
 }
 
-void DeepseekV41Model::import_shared(const DsStageState& io) {
+// Host hand-off of a stage: uploads the stream rows h / pm (none when Sin == 0: only cache rows arrive) and the shared
+// attention caches, then syncs once. The stage-state vectors may be freed after the call.
+void DeepseekV41Model::import_shared(const DsStageState& io, void* h, void* pm, int Sin) {
     const auto& c = cfg_;
     sh_ = SharedAttn{};
     void* cmp_m = nullptr;
@@ -4570,11 +4592,13 @@ void DeepseekV41Model::import_shared(const DsStageState& io) {
     const bool do_idx = idx_m && io.idx_to > io.idx_from;
     const bool do_topk = !io.topk.empty();   // no row of this call for the stage: nothing to upload
     const bool do_keep = !io.keep.empty();
+    if (Sin > 0) rt_->h2d(h, io.h.data(), io.h.size() * 2);
+    if (Sin > 0) rt_->h2d(pm, io.pm.data(), io.pm.size() * 4);
     if (do_cmp)  rt_->h2d((uint8_t*)cmp_m + (size_t)io.cmp_from * c.head_dim * 2, io.cmp_kv.data(), io.cmp_kv.size() * 2);
     if (do_idx)  rt_->h2d((uint8_t*)idx_m + (size_t)io.idx_from * c.idx_dim * 2, io.idx_k.data(), io.idx_k.size() * 2);
     if (do_topk) rt_->h2d(sh_.topk, io.topk.data(), io.topk.size() * 4);
     if (do_keep) rt_->h2d(sh_.keep, io.keep.data(), io.keep.size());
-    rt_->sync();   // the uploads also cover h / pm queued just before this call; stage-state vectors may be freed after
+    rt_->sync();
 }
 
 DeepseekV41Model::CallStage DeepseekV41Model::call_stage_layout(size_t ids_b, size_t pm0_b, size_t iw_b, size_t qpm_b) {
@@ -4921,11 +4945,7 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
             (int)io->pm.size() != Sin * c.hc)
             throw std::runtime_error("deepseek_v41: stage state does not match this call");
         const auto tx0 = pclock::now();
-        // Sin == 0: no row of this call for the stage, only the cache rows arrive.
-        if (Sin > 0) rt_->h2d(h, io->h.data(), io->h.size() * 2);
-        if (Sin > 0) rt_->h2d(pm, io->pm.data(), io->pm.size() * 4);
-        import_shared(*io);
-        rt_->sync();
+        import_shared(*io, h, pm, Sin);
         prof_acc_.xfer += pms(tx0);
     }
     // Start the Engram row fetch for the whole call as early as possible (the row ids depend only on the token ids):
@@ -5954,24 +5974,35 @@ DsConfGate ds_conf_gate(bool offloading, const char* step_env, const char* cum_e
     return g;
 }
 
-DsYocoOptions ds_yoco_resolve(const std::optional<int>& keep_flag, const char* keep_env, const std::string& mode_flag,
+DsYocoOptions ds_yoco_resolve(const std::string& keep_flag, const char* keep_env, const std::string& mode_flag,
                               const char* mode_env) {
     DsYocoOptions o;
     o.keep = kDsYocoKeepDefault;
-    if (keep_flag) {
-        o.keep = *keep_flag;
-    } else if (keep_env && *keep_env) {
+    const bool from_flag = !keep_flag.empty();
+    const std::string keep = from_flag ? keep_flag : std::string(keep_env ? keep_env : "");
+    if (keep == "auto") {
+        o.auto_keep = true;
+    } else if (!keep.empty()) {
         char* end = nullptr;
-        const long v = std::strtol(keep_env, &end, 10);
-        if (*keep_env < '0' || *keep_env > '9' || *end != '\0' || v > INT32_MAX)   // digits only
-            throw std::runtime_error(std::string("Fail-closed: XE_DSV41_YOCO_KEEP must be a whole number >= 0, got '") + keep_env + "'");
+        const long v = std::strtol(keep.c_str(), &end, 10);
+        if (keep[0] < '0' || keep[0] > '9' || *end != '\0' || v > INT32_MAX)   // digits only
+            throw std::runtime_error(std::string("Fail-closed: ") + (from_flag ? "--yoco-prefill-keep" : "XE_DSV41_YOCO_KEEP") +
+                                     " must be a whole number >= 0 or auto, got '" + keep + "'");
         o.keep = (int)v;
     }
-    if (o.keep < 0) throw std::runtime_error("Fail-closed: --yoco-prefill-keep must be >= 0, got " + std::to_string(o.keep));
     const std::string mode = !mode_flag.empty() ? mode_flag : std::string(mode_env ? mode_env : "");
     if (mode == "compact") o.mode = DsYocoMode::Compact;
     else if (!mode.empty() && mode != "exact")
         throw std::runtime_error("Fail-closed: --yoco-prefill-mode / XE_DSV41_YOCO_MODE must be exact or compact, got '" + mode + "'");
+    return o;
+}
+
+DsYocoOptions ds_yoco_bind(const DeepseekV41Config& c, DsYocoOptions o) {
+    if (o.auto_keep) {
+        o.keep = c.window;
+        o.auto_keep = false;
+    }
+    ds_yoco_check(c, o);
     return o;
 }
 
@@ -5984,6 +6015,7 @@ int ds_yoco_boundary(const DeepseekV41Config& c) {
 }
 
 void ds_yoco_check(const DeepseekV41Config& c, const DsYocoOptions& o) {
+    if (o.auto_keep) throw std::runtime_error("Fail-closed: --yoco-prefill-keep auto was not bound to a model (ds_yoco_bind)");
     if (o.keep < 0 || (o.keep > 0 && o.keep < c.window))
         throw std::runtime_error("Fail-closed: --yoco-prefill-keep must be 0 (every layer runs every prompt token) or >= "
                                  "sliding_window (" + std::to_string(c.window) + "), got " + std::to_string(o.keep));
@@ -6055,8 +6087,7 @@ void DeepseekV41Pipeline::release() noexcept {
 DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const DeepseekV41PipelineOptions& opt) {
     try {
     const DeepseekV41Config cfg = DeepseekV41Config::from_file(model_dir + "/config.json");
-    ds_yoco_check(cfg, opt.yoco);
-    yoco_ = opt.yoco;
+    yoco_ = ds_yoco_bind(cfg, opt.yoco);
     dec_stats_ = dsv41_parse_env_int("XE_DSV41_DEC_STATS", std::getenv("XE_DSV41_DEC_STATS"), 0, 0, 2);
     std::vector<int> devs = opt.devices;
     if (devs.empty()) {

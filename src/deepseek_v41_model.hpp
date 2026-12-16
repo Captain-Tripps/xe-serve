@@ -21,6 +21,7 @@
 #include "deepseek_v41_engram.hpp"
 #include "dsv41_async_expert_prefetch.hpp"
 #include "dsv41_decode_residency.hpp"
+#include "dsv41_prefill_lease.hpp"
 #include "dsv41_moe_prefill_plan.hpp"
 #include "dsv41_exl3_group.hpp"
 #include "dsv41_residency_ext.hpp"
@@ -120,19 +121,27 @@ inline constexpr uint64_t kDsLoanKeepFreeBytes = 256ull << 20;
 //   Compact: every decoder layer runs the last keep tokens (DeepInfer compact mode). The window of a kept row stops
 //            at the first kept row, so layers after the first decoder layer read approximate keys.
 // keep == 0: every layer runs every prompt token.
+// keep "auto": the smallest valid keep, the model's sliding window (128 on the released checkpoints). In Exact mode
+// the result differs from a full prefill only by the rounding a different prefill chunk size already causes (a layer
+// that runs fewer rows can pick another kernel family for a row), never by which rows a token reads.
 enum class DsYocoMode { Exact, Compact };
 struct DsYocoOptions {
     int keep = 0;
     DsYocoMode mode = DsYocoMode::Exact;
+    bool auto_keep = false;   // keep is unset until ds_yoco_bind() reads the model's sliding window
 };
-// keep when neither the flag nor the variable is set: 0, every layer runs every prompt token. DeepInfer's V4.1 setting
+// keep when neither the flag nor the variable is set: 0, every layer runs every prompt token. Truncation stays
+// opt-in: it changes the logits by rounding, and "auto" is the one-word way to turn it on. DeepInfer's V4.1 setting
 // is 140 (sliding window 128 + 12).
 inline constexpr int kDsYocoKeepDefault = 0;
 // --yoco-prefill-keep / XE_DSV41_YOCO_KEEP and --yoco-prefill-mode / XE_DSV41_YOCO_MODE: a flag wins over its
-// variable, and kDsYocoKeepDefault / Exact apply when neither is set. Fails closed on a keep that is not a whole
-// number >= 0 and on an unknown mode. ds_yoco_check() then checks keep against the model's sliding window.
-DsYocoOptions ds_yoco_resolve(const std::optional<int>& keep_flag, const char* keep_env, const std::string& mode_flag,
+// variable (an empty string is unset), and kDsYocoKeepDefault / Exact apply when neither is set. keep is a whole
+// number >= 0 or "auto". Fails closed on anything else and on an unknown mode. ds_yoco_bind() then turns "auto" into
+// the model's sliding window and checks keep against it.
+DsYocoOptions ds_yoco_resolve(const std::string& keep_flag, const char* keep_env, const std::string& mode_flag,
                               const char* mode_env);
+// The options a model runs: auto_keep becomes keep = sliding_window, then ds_yoco_check().
+DsYocoOptions ds_yoco_bind(const DeepseekV41Config& c, DsYocoOptions o);
 // First decoder layer: the last kv-source layer (0 when no layer is one). n_layers, i.e. no decoder layer, when an
 // Engram layer sits at or after it.
 int ds_yoco_boundary(const DeepseekV41Config& c);
@@ -458,7 +467,7 @@ private:
     void alloc_import_mirrors();                // the mirrors this stage will import, before the expert pool is sized
     int lb_ = 0, le_ = 0;
     void export_shared(DsStageState& io, int S);   // per-call rows [io.row0, S); cache rows of the whole call
-    void import_shared(const DsStageState& io);
+    void import_shared(const DsStageState& io, void* h, void* pm, int Sin);
     // Linked hand-off. A stage after the first owns an inbox: one device allocation (peer-written, so uncompressed) with
     // fixed regions for kMaxVerify rows of h, pm, top-k and candidate mask, the DSpark taps, and new compressed-KV / index-
     // key rows; host is a pinned buffer of the same layout. The stage before writes it (push): straight into dev (and the
@@ -751,11 +760,16 @@ private:
     int hot_layers_ = 0;          // backbone layers of this stage + DSpark layers (when loaded)
     int hot_backbone_layers_ = 0;
     int hot_experts_ = 0;         // profile row width: max(backbone E, DSpark E)
-    // Cross-layer async NVMe expert prefetcher during prefill (src/dsv41_async_expert_prefetch.hpp).
-    bool async_prefetch_ = true;
+    // Cross-layer async NVMe expert prefetcher during prefill (src/dsv41_async_expert_prefetch.hpp). It reads into
+    // pf_arena_ (imported pinned host memory), and the cold path uploads from that arena through pf_leases_.
+    bool async_prefetch_ = false;
     Dsv41PrefetchConfig pf_cfg_;
     std::unique_ptr<Dsv41AsyncExpertPrefetcher> prefetcher_;
+    Dsv41PrefillLeases pf_leases_;
+    uint8_t* pf_arena_ = nullptr;
     void ensure_prefetcher();
+    void retire_prefetch_leases();
+    void free_prefetch_arena();
     void prefetch_layer_for_prefill(int layer);
     void release_prefetch_layer(int layer);
     void release_all_prefetches();
@@ -902,9 +916,9 @@ public:
     int max_seq_len() const { return stages_.front()->max_seq_len(); }
     // Rows the decoder layers run in the next prefill() (fails closed like the option at construction).
     void set_yoco(const DsYocoOptions& o) {
-        ds_yoco_check(config(), o);
-        if (pp_split_ > 0) ds_yoco_check_stages(config(), o, plan_.begin, plan_.end, max_seq_len());
-        yoco_ = o;
+        const DsYocoOptions bound = ds_yoco_bind(config(), o);
+        if (pp_split_ > 0) ds_yoco_check_stages(config(), bound, plan_.begin, plan_.end, max_seq_len());
+        yoco_ = bound;
     }
     int num_stages() const { return (int)stages_.size(); }
     DeepseekV41Model& stage(int i) { return *stages_.at((size_t)i); }

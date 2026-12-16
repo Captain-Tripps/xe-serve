@@ -8,7 +8,9 @@
 // each 264 B FP8 row (+ its 8 B scale) with its own O_DIRECT pread turns that into millions of 4 KiB I/Os. The
 // coalescer here deduplicates row ids, sorts them by file offset, merges nearby rows into contiguous extents (gap <=
 // max_merge_gap, aligned span <= max_span_bytes), reads each extent with one parallel pread (or io_uring when the
-// kernel exposes it) and scatters the bytes back into the caller's exact row order (bit-exact, ndiff = 0).
+// kernel exposes it) and scatters the bytes back into the caller's exact row order (bit-exact, ndiff = 0). The
+// payload and scale extents of a split table go out in the same read batches, so the scale file is read while the
+// payload file is, not after it.
 //
 // Layouts:
 //   split_scale = true   FP8: payload rows at file_offset + r * row_bytes (fd 0) and scale rows at
@@ -622,13 +624,16 @@ struct Dsv41EngramIoStats {
     uint64_t merged_reads = 0;         // extents actually issued across both streams
     uint64_t raw_io_ops = 0;           // naive per-row read count: raw_rows * streams (1 or 2)
     uint64_t raw_bytes_at_4k = 0;      // naive per-row 4 KiB-aligned read bytes (duplicates included)
-    uint64_t actual_bytes_read = 0;    // aligned bytes of the merged extents
+    uint64_t actual_bytes_read = 0;    // aligned bytes of the merged extents (the bytes submitted to the device)
+    uint64_t useful_bytes = 0;         // bytes the caller needs: unique_rows * (row_bytes + scale_bytes)
+    uint64_t read_batches = 0;         // executor submissions (payload and scale extents share a batch)
     double iops_reduction_x = 1.0;     // raw_io_ops / merged_reads
     double byte_reduction_x = 1.0;     // raw_bytes_at_4k / actual_bytes_read
+    double amplification_x = 1.0;      // actual_bytes_read / useful_bytes
     double read_ms = 0.0;
     double scatter_ms = 0.0;
     double fetch_ms = 0.0;
-    bool io_uring = false;
+    bool io_uring = false;             // backend that ran the reads: io_uring, else the parallel pread pool
 };
 
 struct Dsv41EngramPlan {
@@ -851,11 +856,14 @@ public:
         st.raw_io_ops = p.raw_io_ops;
         st.raw_bytes_at_4k = p.raw_bytes_at_4k;
         st.actual_bytes_read = p.actual_bytes;
+        st.useful_bytes = (uint64_t)p.unique_rows.size() * ((uint64_t)geom_.row_bytes + geom_.scale_bytes);
         st.io_uring = executor_.io_uring_active();
         if (p.merged_reads > 0)
             st.iops_reduction_x = (double)p.raw_io_ops / (double)p.merged_reads;
         if (p.actual_bytes > 0)
             st.byte_reduction_x = (double)p.raw_bytes_at_4k / (double)p.actual_bytes;
+        if (st.useful_bytes > 0)
+            st.amplification_x = (double)p.actual_bytes / (double)st.useful_bytes;
         if (n == 0) {
             st.fetch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
             return st;
@@ -866,87 +874,84 @@ public:
         const uint64_t scale_bytes = geom_.scale_bytes;
         const uint64_t align = geom_.align_bytes;
 
-        auto run_stream = [&](const Dsv41EngramPlan::Stream& stream, bool is_scale) {
-            if (stream.extents.empty()) return;
-            const int fd = is_scale ? scale_fd : payload_fd;
-            const int fd_buf = is_scale ? scale_fd_buf : payload_fd_buf;
-            const bool direct = is_scale ? scale_direct : payload_direct;
-            const uint64_t base_off = is_scale ? geom_.scale_file_offset : geom_.file_offset;
-            const uint64_t stride = is_scale ? (uint64_t)scale_bytes
-                                             : (geom_.split_scale ? (uint64_t)row_bytes : combined_stride);
-            const uint64_t field_len = is_scale ? scale_bytes
-                                                : (geom_.split_scale ? row_bytes : row_bytes + scale_bytes);
-            const uint64_t field_off = 0;
-            constexpr size_t kMaxBatchTasks = 64;
-            constexpr size_t kMaxBatchBytes = 16ull << 20;
-            size_t i = 0;
-            while (i < stream.extents.size()) {
-                std::vector<size_t> batch;
-                size_t batch_bytes = 0;
-                while (i < stream.extents.size()) {
-                    const size_t io_len = (size_t)stream.extents[i].io_len;
-                    if (!batch.empty() &&
-                        (batch.size() >= kMaxBatchTasks || batch_bytes + io_len > kMaxBatchBytes))
-                        break;
-                    batch.push_back(i);
-                    batch_bytes += io_len;
-                    ++i;
-                }
-                std::vector<Dsv41AlignedBuffer> bufs(batch.size());
-                std::vector<Dsv41ReadTask> tasks(batch.size());
-                for (size_t j = 0; j < batch.size(); ++j) {
-                    const auto& e = stream.extents[batch[j]];
-                    bufs[j].reset((size_t)e.io_len, align);
-                    Dsv41ReadTask& t = tasks[j];
-                    t.fd = fd;
-                    t.fd_buf = fd_buf;
-                    t.direct = direct;
-                    t.align = (uint32_t)align;
-                    t.off = e.io_start;
-                    t.len = (size_t)e.io_len;
-                    t.need = (size_t)(e.end - e.io_start);
-                    t.dst = bufs[j].data();
-                    t.drop_cache = geom_.drop_cache;
-                }
-                const auto t_r0 = std::chrono::steady_clock::now();
-                executor_.run(tasks);
-                st.read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r0).count();
-                const auto t_s0 = std::chrono::steady_clock::now();
-                executor_.parallel_for(batch.size(), [&](size_t j) {
-                    const auto& e = stream.extents[batch[j]];
-                    const uint8_t* buf = bufs[j].data();
-                    for (uint32_t u = e.first_unique; u < e.first_unique + e.count; ++u) {
-                        const uint64_t row_start =
-                            base_off + (uint64_t)p.unique_rows[u] * stride + field_off;
-                        const uint8_t* src = buf + (row_start - e.io_start);
-                        const uint32_t ob = p.occurrence_begin[u];
-                        const uint32_t oe = p.occurrence_begin[u + 1];
-                        for (uint32_t k = ob; k < oe; ++k) {
-                            const uint32_t pos = p.occurrence_pos[k];
-                            if (is_scale) {
-                                if (scale_bytes > 0)
-                                    std::memcpy(scales + (size_t)pos * scale_bytes, src, (size_t)scale_bytes);
-                            } else if (geom_.split_scale) {
-                                std::memcpy(codes + (size_t)pos * row_bytes, src, (size_t)row_bytes);
-                            } else {
-                                std::memcpy(codes + (size_t)pos * row_bytes, src, (size_t)row_bytes);
-                                if (scale_bytes > 0)
-                                    std::memcpy(scales + (size_t)pos * scale_bytes, src + row_bytes,
-                                                (size_t)scale_bytes);
-                            }
+        // One job list for both streams, ordered by first row: the payload and scale extents of the same rows land in
+        // the same batch, so both files are read at once.
+        struct Job {
+            const Dsv41EngramPlan::Extent* e = nullptr;
+            bool is_scale = false;
+        };
+        std::vector<Job> jobs;
+        jobs.reserve(p.payload.extents.size() + p.scale.extents.size());
+        {
+            size_t ip = 0, is = 0;
+            const auto& pe = p.payload.extents;
+            const auto& se = p.scale.extents;
+            while (ip < pe.size() || is < se.size()) {
+                const bool take_scale = ip == pe.size() || (is < se.size() && se[is].first_unique < pe[ip].first_unique);
+                if (take_scale) jobs.push_back({&se[is++], true});
+                else jobs.push_back({&pe[ip++], false});
+            }
+        }
+        constexpr size_t kMaxBatchTasks = 64;
+        constexpr size_t kMaxBatchBytes = 16ull << 20;
+        std::vector<Dsv41AlignedBuffer> bufs;
+        std::vector<Dsv41ReadTask> tasks;
+        for (size_t j0 = 0; j0 < jobs.size();) {
+            size_t j1 = j0, batch_bytes = 0;
+            while (j1 < jobs.size()) {
+                const size_t io_len = (size_t)jobs[j1].e->io_len;
+                if (j1 > j0 && (j1 - j0 >= kMaxBatchTasks || batch_bytes + io_len > kMaxBatchBytes)) break;
+                batch_bytes += io_len;
+                ++j1;
+            }
+            const size_t nb = j1 - j0;
+            bufs.clear();
+            bufs.resize(nb);
+            tasks.assign(nb, Dsv41ReadTask{});
+            for (size_t j = 0; j < nb; ++j) {
+                const Job& job = jobs[j0 + j];
+                bufs[j].reset((size_t)job.e->io_len, align);
+                Dsv41ReadTask& t = tasks[j];
+                t.fd = job.is_scale ? scale_fd : payload_fd;
+                t.fd_buf = job.is_scale ? scale_fd_buf : payload_fd_buf;
+                t.direct = job.is_scale ? scale_direct : payload_direct;
+                t.align = (uint32_t)align;
+                t.off = job.e->io_start;
+                t.len = (size_t)job.e->io_len;
+                t.need = (size_t)(job.e->end - job.e->io_start);
+                t.dst = bufs[j].data();
+                t.drop_cache = geom_.drop_cache;
+            }
+            const auto t_r0 = std::chrono::steady_clock::now();
+            executor_.run(tasks);
+            ++st.read_batches;
+            st.read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r0).count();
+            const auto t_s0 = std::chrono::steady_clock::now();
+            executor_.parallel_for(nb, [&](size_t j) {
+                const Job& job = jobs[j0 + j];
+                const Dsv41EngramPlan::Extent& e = *job.e;
+                const uint64_t base_off = job.is_scale ? geom_.scale_file_offset : geom_.file_offset;
+                const uint64_t stride = job.is_scale ? scale_bytes : (geom_.split_scale ? row_bytes : combined_stride);
+                const uint8_t* buf = bufs[j].data();
+                for (uint32_t u = e.first_unique; u < e.first_unique + e.count; ++u) {
+                    const uint64_t row_start = base_off + (uint64_t)p.unique_rows[u] * stride;
+                    const uint8_t* src = buf + (row_start - e.io_start);
+                    const uint32_t ob = p.occurrence_begin[u];
+                    const uint32_t oe = p.occurrence_begin[u + 1];
+                    for (uint32_t k = ob; k < oe; ++k) {
+                        const uint32_t pos = p.occurrence_pos[k];
+                        if (job.is_scale) {
+                            std::memcpy(scales + (size_t)pos * scale_bytes, src, (size_t)scale_bytes);
+                        } else {
+                            std::memcpy(codes + (size_t)pos * row_bytes, src, (size_t)row_bytes);
+                            if (!geom_.split_scale && scale_bytes > 0)
+                                std::memcpy(scales + (size_t)pos * scale_bytes, src + row_bytes, (size_t)scale_bytes);
                         }
                     }
-                    (void)field_len;
-                });
-                st.scatter_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_s0).count();
-            }
-        };
-
-        if (geom_.split_scale) {
-            run_stream(p.payload, false);
-            run_stream(p.scale, true);
-        } else {
-            run_stream(p.payload, false);
+                }
+            });
+            st.scatter_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_s0).count();
+            j0 = j1;
         }
         st.io_uring = executor_.io_uring_active();
         st.fetch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
