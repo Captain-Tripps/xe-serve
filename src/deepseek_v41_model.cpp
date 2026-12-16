@@ -2661,13 +2661,15 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                         // (true frequency > 0) may still use a free or cold host slot. The sweep bonus in shared_freq
                         // only guides victim selection, so it is not the frequency this admission reads.
                         const uint16_t ev_freq = ep.vram_idx->freq_table()[(size_t)evicted_key];
-                        // Never demote a cold prefill victim (ev_freq == 0) even when a host slot is free: prefill
-                        // streams each layer's experts once, so a cold D2H is pure wasted bandwidth (and would evict
-                        // a warm decode host resident). Only warm decode residents go to a free/cold host slot.
-                        if (!dsv41_prefill_demote_allowed(ev_freq)) {
+                        const bool host_has_free = ep.host_idx->free_count() > 0;
+                        if (!dsv41_prefill_demote_allowed(ev_freq, host_has_free)) {
                             ++tc_.prefill_bypass;
                         } else {
-                            const int hs_dem = ep.host_idx->take_victim_lfu(epoch_, 2 * scan, nullptr, &shared_freq, 0u);
+                            // Cold prefill victims (ev_freq == 0) may only fill genuinely empty host slots (never evict
+                            // mapped RAM residents); warm decode victims may also replace cold mapped host slots.
+                            const int hs_dem = ev_freq > 0u
+                                ? ep.host_idx->take_victim_lfu(epoch_, 2 * scan, nullptr, &shared_freq, 0u)
+                                : ep.host_idx->take_free_unpinned(epoch_);
                             if (hs_dem >= 0) {
                                 ep.host_idx->assign(hs_dem, evicted_key);
                                 ep.host_idx->pin(hs_dem, epoch_);

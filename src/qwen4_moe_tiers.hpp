@@ -219,6 +219,14 @@ public:
         }
         return -1;
     }
+    int take_free_unpinned(uint64_t epoch) const {
+        if (resident_ >= slots()) return -1;
+        for (int s = head_; s >= 0; s = next_[s]) {
+            if (pin_[s] == epoch || hold_[s] > 0) continue;
+            if (key_of_slot_[s] < 0) return s;
+        }
+        return -1;
+    }
     // bijection + list covers every slot exactly once
     void check_invariants() const {
         int n = 0, last = -1;

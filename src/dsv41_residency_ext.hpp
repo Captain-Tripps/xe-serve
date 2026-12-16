@@ -29,10 +29,12 @@
 
 namespace xe2 {
 
-// Prefill expert admission: only a warm decode resident (true frequency > 0) may be demoted to RAM when a VRAM slot
-// is recycled. A cold victim (freq == 0) is streamed by the current prefill sweep and is never worth a D2H copy, even
-// when the host tier has a free slot.
-inline constexpr bool dsv41_prefill_demote_allowed(uint16_t ev_freq) noexcept { return ev_freq > 0u; }
+// Prefill expert admission: warm decode residents (true frequency > 0) may demote into free or cold host slots;
+// cold prefill victims (freq == 0) may ONLY populate genuinely free (empty) host slots so the RAM tier warms up
+// on the first prefill instead of staying empty, and are dropped (0 D2H, 0 evictions) once the host tier is full.
+inline constexpr bool dsv41_prefill_demote_allowed(uint16_t ev_freq, bool host_has_free = false) noexcept {
+    return ev_freq > 0u || host_has_free;
+}
 
 
 inline constexpr size_t kDsDecStripeMin = 512u << 10;

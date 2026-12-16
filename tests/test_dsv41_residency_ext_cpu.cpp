@@ -222,14 +222,22 @@ int main() {
 
     std::printf("T6 prefill cold-demotion guard\n");
     {
-        // Cold victims (freq == 0) are never demoted to RAM, even when the host tier has free slots; only warm
-        // decode residents (freq > 0) may take a free/cold host slot.
-        CHECK(!dsv41_prefill_demote_allowed(0), "freq 0 cold prefill victim must not be demoted");
-        CHECK(dsv41_prefill_demote_allowed(1) && dsv41_prefill_demote_allowed(65000),
+        // Cold victims (freq == 0) never evict mapped host RAM residents when full, but may populate
+        // genuinely free (empty) host slots so the RAM tier warms up on the first prefill.
+        CHECK(!dsv41_prefill_demote_allowed(0, false), "freq 0 cold prefill victim must not demote when host tier is full");
+        CHECK(dsv41_prefill_demote_allowed(0, true), "freq 0 cold victim may fill a genuinely free host slot");
+        CHECK(dsv41_prefill_demote_allowed(1, false) && dsv41_prefill_demote_allowed(65000, false),
               "warm decode residents may be demoted to free/cold host slots");
-        MoeHostTier host(64, 64);   // 64 free host slots: cold demotion must still stay off
-        CHECK(host.free_count() == 64 && !dsv41_prefill_demote_allowed(0),
-              "free host slots do not override the cold prefill guard");
+        MoeHostTier host(64, 64);
+        CHECK(host.free_count() == 64 && host.take_free_unpinned(1) >= 0,
+              "free host tier returns an unpinned empty slot");
+        for (int k = 0; k < 64; ++k) {
+            int s = host.take_free_unpinned(1);
+            CHECK(s >= 0, "fill free host slot");
+            host.assign(s, k);
+        }
+        CHECK(host.free_count() == 0 && host.take_free_unpinned(2) < 0,
+              "full host tier returns -1 for take_free_unpinned (0 evictions)");
     }
 
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
