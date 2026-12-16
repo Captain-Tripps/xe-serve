@@ -5043,6 +5043,17 @@ void DeepseekV41Model::moe_exl3_grouped_prefill(Layer& y, const void* x, int S, 
     kp.strip = k_exl3_dp_strip_i8_slab_;
     kp.gemm = k_exl3_dp_gemm_i8_grp_;
     kp.swiglu = K("dsv41_swiglu");
+    {
+        static const bool fused_down = []() {
+            const char* e = std::getenv("XE_DS_MOE_FUSED_DOWN");
+            if (!e || !*e) return false;
+            const std::string s(e);
+            if (s == "0" || s == "off" || s == "false") return false;
+            if (s == "1" || s == "on" || s == "true") return true;
+            throw std::runtime_error("Fail-closed: XE_DS_MOE_FUSED_DOWN must be 0 or 1 (got '" + s + "')");
+        }();
+        if (fused_down) kp.swiglu_rot_actq = rt_->try_get_kernel(mod_, "dsv41_moe_swiglu_rot_actq_slab");
+    }
     kp.accum = K("dsv41_moe_accum_block_bf16");
     Dsv41MoePrefillBufs b;
     b.sz = dsv41_moe_scratch_sizes(plan, H, I);
