@@ -12,6 +12,8 @@
 //  E6  O_DIRECT row geometry: the 512 B / 4 KiB aligned span of every row shape, the 4x-8x read-volume cut, the
 //      per-file alignment probe (512 B when accepted, 4096 fallback), byte-exact rows with 512 B and 4 KiB units,
 //      and fail-closed rejection of an unsupported direct_align
+//  E7  full-prompt prefill coalescing (one fetch per Engram layer) and the 16-row decoder threshold (24-row S=1 fetch
+//      goes through the coalescer/io_uring instead of blocking per-row pread)
 
 #include "../src/deepseek_v41_engram.hpp"
 
@@ -413,6 +415,54 @@ static void test_early_destroy_joins(const Tables& tb) {
     CHECK(ms < 10000.0, "early destroy must stop the worker promptly (%.1f ms for 20 prefetches)", ms);
 }
 
+static void test_full_prompt_and_decode_coalesce(const Tables& tb) {
+    SafetensorsStore st;
+    auto store = make_store(st, tb);
+    const int nrows = tb.n_tokens * tb.cols;
+    std::vector<uint8_t> c0((size_t)nrows * 256), s0((size_t)nrows * 8);
+    std::vector<uint8_t> c1((size_t)nrows * 128), s1((size_t)nrows * 8);
+    std::vector<uint8_t> xc0, xs0, xc1, xs1;
+    tb.expected(0, xc0, xs0);
+    tb.expected(1, xc1, xs1);
+    {
+        // Prefill full-prompt coalescing: tile == n_tokens means one fetch/plan per layer, not one per token tile.
+        std::vector<DsEngramPrefetch::Layer> layers = {{0, c0.data(), s0.data()}, {1, c1.data(), s1.data()}};
+        DsEngramPrefetch pf(*store, layers, tb.erows.data(), tb.n_tokens, tb.n_layers, tb.cols, /*tile=*/tb.n_tokens);
+        pf.wait_rows(0, (size_t)nrows);
+        const DsEngramIoTotals io0 = store->take_io_totals(0);
+        CHECK(io0.fetches == 1, "full-prompt layer 0 must coalesce into one fetch (got %llu)",
+              (unsigned long long)io0.fetches);
+        CHECK(io0.raw_rows > 0 && io0.raw_rows <= (uint64_t)nrows && io0.unique_rows == io0.raw_rows,
+              "full-prompt layer 0 raw rows %llu unique %llu", (unsigned long long)io0.raw_rows,
+              (unsigned long long)io0.unique_rows);
+        pf.wait_rows(1, (size_t)nrows);
+        const DsEngramIoTotals io1 = store->take_io_totals(1);
+        CHECK(io1.fetches == 1, "full-prompt layer 1 must coalesce into one fetch (got %llu)",
+              (unsigned long long)io1.fetches);
+        CHECK(c0 == xc0 && s0 == xs0 && c1 == xc1 && s1 == xs1, "full-prompt coalesced staging bit-exact");
+    }
+    {
+        // S=1 decode has cols=6 here; a 24-row fetch is the released model's one-token Engram shape and must take the
+        // coalescer (io_uring when available) rather than blocking per-row pread.
+        SafetensorsStore st2;
+        auto store2 = make_store(st2, tb);
+        std::vector<int64_t> rows24;
+        for (int t = 0; t < 2; ++t)
+            for (int l = 0; l < tb.n_layers; ++l)
+                for (int c = 0; c < tb.cols; ++c)
+                    rows24.push_back(tb.erows[((size_t)t * tb.n_layers + l) * tb.cols + c]);
+        std::vector<uint8_t> cc((size_t)rows24.size() * 256), sc((size_t)rows24.size() * 8);
+        store2->fetch(0, rows24.data(), rows24.size(), cc.data(), sc.data(), /*n_tokens_hint=*/1);
+        const DsEngramIoTotals io = store2->take_io_totals(0);
+        CHECK(io.fetches == 1, "24-row decode fetch must use the coalescer (fetches %llu)",
+              (unsigned long long)io.fetches);
+        CHECK(io.raw_rows > 0 && io.raw_rows <= 24 && io.unique_rows == io.raw_rows,
+              "24-row decode coalescer rows %llu unique %llu", (unsigned long long)io.raw_rows,
+              (unsigned long long)io.unique_rows);
+        CHECK(!io.io_uring || io.fetches == 1, "io_uring flag is reported when active");
+    }
+}
+
 int main() {
     std::printf("=== DeepSeek-V4.1 Engram Prefetch CPU Tests ===\n");
     const fs::path root = fs::temp_directory_path() / "xe_test_dsv41_engram_prefetch";
@@ -426,6 +476,7 @@ int main() {
         test_ctor_validation(tb);
         test_early_destroy_joins(tb);
         test_direct_alignment_and_bytes(tb);
+        test_full_prompt_and_decode_coalesce(tb);
     } catch (const std::exception& e) {
         std::printf("  FAIL exception: %s\n", e.what());
         ++g_fail;

@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <fcntl.h>
 #include <filesystem>
 #include <limits>
@@ -134,6 +136,59 @@ static size_t probe_direct_align(int fd) {
     return n == 512 ? 512 : kMoeIoAlign;
 }
 
+// Persistent worker for DsEngramPrefetch: one thread per store, reused by every forward step instead of spawning and
+// joining a std::thread per call. Jobs run one at a time (the store row cache is single-writer); a prefetch
+// destructor cancels its job and waits for finished before the Impl is destroyed.
+class DsEngramWorker {
+public:
+    DsEngramWorker() : thread_([this] { loop(); }) {}
+    ~DsEngramWorker() {
+        {
+            std::lock_guard<std::mutex> g(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+    DsEngramWorker(const DsEngramWorker&) = delete;
+    DsEngramWorker& operator=(const DsEngramWorker&) = delete;
+    void submit(std::function<void()> job) {
+        {
+            std::lock_guard<std::mutex> g(m_);
+            if (stop_) throw std::runtime_error("Engram: background worker is stopped");
+            queue_.push_back(std::move(job));
+        }
+        cv_.notify_one();
+    }
+
+private:
+    void loop() {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    if (stop_) return;
+                    continue;
+                }
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            try {
+                job();
+            } catch (...) {
+                // Jobs report their own errors through the prefetch Impl; a throw here must not kill the worker.
+            }
+        }
+    }
+    std::thread thread_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    bool stop_ = false;
+};
+
 DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores, const std::vector<std::string>& dirs,
                              const std::vector<int>& layers, const std::vector<int64_t>& rows_per_layer,
                              DsEngramFormat fmt, size_t cache_rows, int threads, size_t direct_align)
@@ -239,9 +294,11 @@ DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores,
         for (const auto& t : tables_)
             coalescers_.push_back(std::make_unique<Dsv41EngramCoalescer>(engram_geometry_for(t), std::max(1, threads), true));
     }
+    pworker_ = std::make_unique<DsEngramWorker>();
 }
 
 DsEngramStore::~DsEngramStore() {
+    pworker_.reset();
     pool_.reset();
     for (int fd : owned_fds_) ::close(fd);
 }
@@ -293,11 +350,23 @@ static inline size_t l3_hot_index(uint64_t key, size_t mask) noexcept {
     return (size_t)((key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
 }
 
+void DsEngramStore::submit_worker_job(std::function<void()> job) { pworker_->submit(std::move(job)); }
+
 void DsEngramStore::fetch(int li, const int64_t* rows, size_t n, uint8_t* codes, uint8_t* scales, int n_tokens_hint) {
     const Table& t = tables_.at((size_t)li);
     const size_t pb = (size_t)t.payload;
     const bool use_l3 = !l3_hot_.empty();
-    const bool use_coalesce = coalesce_ && (n >= 32 || n_tokens_hint >= 32);
+    const bool use_coalesce = coalesce_ && (n >= dsv41_engram_coalesce_min_rows || n_tokens_hint >= (int)dsv41_engram_coalesce_min_rows);
+    // Full-prompt prefill coalesces every token's rows into one plan: n can exceed the default cache capacity (45K
+    // tokens x 24 hashes = 1.08M > 1M). Grow the row cache (slot indices stay valid) so one coalesced call can hold
+    // all of its distinct rows; the default cache still bounds memory for all normal calls.
+    if (use_coalesce && n > cap_) {
+        cache_.resize(n * kSlot);
+        key_of_.resize(n, std::numeric_limits<uint64_t>::max());
+        stamp_.resize(n, 0);
+        where_.reserve(n * 2);
+        cap_ = n;
+    }
     std::vector<MoePreadPool::Job> jobs;
     std::vector<std::pair<size_t, uint32_t>> fill;   // (output index, slot)
     std::unordered_map<uint64_t, uint32_t> pending;  // misses already queued in this call
@@ -429,7 +498,6 @@ struct DsEngramPrefetch::Impl {
     std::vector<size_t> done;   // per layers[] entry
     bool stop = false, finished = false;
     std::exception_ptr err;
-    std::thread worker;
 
     bool stopped() {
         std::lock_guard<std::mutex> g(m);
@@ -439,11 +507,12 @@ struct DsEngramPrefetch::Impl {
     void run() {
         try {
             std::vector<int64_t> r;
-            for (size_t sl = 0; sl < layers.size(); ++sl) {
+            bool aborted = false;
+            for (size_t sl = 0; sl < layers.size() && !aborted; ++sl) {
                 const Layer& L = layers[sl];
                 const size_t pb = (size_t)store->table(L.li).payload;
                 for (int t0 = 0; t0 < n_tokens; t0 += tile) {
-                    if (stopped()) return;
+                    if (stopped()) { aborted = true; break; }
                     const int nt = std::min(tile, n_tokens - t0);
                     const size_t nrows = (size_t)nt * (size_t)cols;
                     r.resize(nrows);
@@ -511,17 +580,17 @@ DsEngramPrefetch::DsEngramPrefetch(DsEngramStore& store, std::vector<Layer> laye
     s.tile = tile_tokens;
     s.done.assign(s.layers.size(), 0);
     Impl* raw = impl_.get();
-    s.worker = std::thread([raw] { raw->run(); });
+    store.submit_worker_job([raw] { raw->run(); });
 }
 
 DsEngramPrefetch::~DsEngramPrefetch() {
     if (!impl_) return;
     {
-        std::lock_guard<std::mutex> g(impl_->m);
+        std::unique_lock<std::mutex> lk(impl_->m);
         impl_->stop = true;
+        impl_->cv.notify_all();
+        impl_->cv.wait(lk, [&] { return impl_->finished; });
     }
-    impl_->cv.notify_all();
-    if (impl_->worker.joinable()) impl_->worker.join();
 }
 
 void DsEngramPrefetch::wait_rows(int li, size_t row_end) {

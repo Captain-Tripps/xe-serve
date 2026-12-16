@@ -215,6 +215,7 @@ SUITES = [
     cpp("test_dsv41_cache_cpu"),
     cpp("test_dsv41_decode_residency_cpu"),
     cpp("test_dsv41_moe_prefill_plan_cpu"),
+    cpp("test_dsv41_woa_group_cpu"),
     cpp("test_dsv41_io_coalesce_prefetch_cpu",
         opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=PTHREAD),
     cpp("test_dsv41_sa_split_cpu", flags=["-ffp-contract=off"]),

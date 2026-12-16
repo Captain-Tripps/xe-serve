@@ -6592,7 +6592,7 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
                 const int n = xe2::ds_hybrid_long_match(suf, echo.get(), tok, k_cap, block_sz, hyb, src);
                 if (n > 0) {
                     auto td0 = std::chrono::steady_clock::now();
-                    pipe.dspark_ingest_hidden(n_acc_prev, acc_start_prev);
+                    if (n_acc_prev > 0) pipe.dspark_ingest_hidden(n_acc_prev, acc_start_prev);
                     draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
                     draft_toks.assign(hyb, hyb + n);
                     if (do_sample) {

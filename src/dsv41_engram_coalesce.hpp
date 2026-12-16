@@ -53,6 +53,8 @@
 
 namespace xe2 {
 
+// Coalescer is used from 16 rows up so a one-token decode (24 hashes on DeepSeek-V4.1) goes through io_uring rather than blocking per-row pread.
+inline constexpr size_t dsv41_engram_coalesce_min_rows = 16;
 inline bool dsv41_is_pow2(uint64_t v) noexcept { return v != 0 && (v & (v - 1)) == 0; }
 inline uint64_t dsv41_align_down_u64(uint64_t v, uint64_t a) noexcept { return v & ~(a - 1); }
 inline uint64_t dsv41_align_up_u64(uint64_t v, uint64_t a) noexcept { return (v + a - 1) & ~(a - 1); }
@@ -300,6 +302,7 @@ public:
         if (fd_ < 0) return;
         params_ = p;
         entries_ = p.sq_entries;
+        cq_entries_ = p.cq_entries;
         sq_ring_sz_ = p.sq_off.array + p.sq_entries * sizeof(unsigned);
         cq_ring_sz_ = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
         if (p.features & IORING_FEAT_SINGLE_MMAP) {
@@ -349,136 +352,164 @@ public:
     unsigned entries() const noexcept { return entries_; }
 
     // Returns false only when the ring is unusable before any task ran (caller can fall back to pread). On a real
-    // I/O error, drains the submitted wave and returns true with `err` set.
+    // I/O error, drains every submitted request and returns true with `err` set. Submissions roll: as soon as one
+    // completion is reaped the next SQE is filled while the rest of the queue stays in flight (QD = entries).
     bool run(const std::vector<Dsv41ReadTask>& tasks, const std::function<void(size_t)>& on_done,
              const std::atomic<bool>* cancel, std::string& err) {
         if (!valid_) return false;
         if (tasks.empty()) return true;
         const size_t n = tasks.size();
-        const unsigned depth = std::max<unsigned>(1u, std::min<unsigned>(entries_, 64u));
-        bool any_done = false;
-        for (size_t base = 0; base < n; base += depth) {
-            if (cancel != nullptr && cancel->load(std::memory_order_relaxed)) return true;
-            const unsigned m = (unsigned)std::min<size_t>(depth, n - base);
-            const unsigned tail0 = __atomic_load_n(sq_tail_, __ATOMIC_RELAXED);
-            const unsigned head0 = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
-            if ((tail0 - head0) + m > entries_) {
-                if (base == 0 && !any_done) return false;
-                err = "Dsv41 io_uring: SQ ring full";
-                return true;
-            }
-            for (unsigned i = 0; i < m; ++i) {
-                const Dsv41ReadTask& t = tasks[base + i];
-                const unsigned idx = tail0 + i;
-                const unsigned slot = idx & *sq_mask_;
-                struct io_uring_sqe* sqe = &reinterpret_cast<struct io_uring_sqe*>(sqes_)[slot];
-                std::memset(sqe, 0, sizeof(*sqe));
-                sqe->opcode = IORING_OP_READ;
-                sqe->fd = t.fd;
-                sqe->off = t.off;
-                sqe->addr = (uint64_t)(uintptr_t)t.dst;
-                sqe->len = (uint32_t)t.len;
-                sqe->user_data = (uint64_t)(base + i);
-                sq_array_[slot] = slot;
-            }
-            __atomic_store_n(sq_tail_, tail0 + m, __ATOMIC_RELEASE);
-            unsigned submitted = 0;
-            while (submitted < m) {
-                const long ret = ::syscall(__NR_io_uring_enter, fd_, (unsigned)(m - submitted), 0, 0, nullptr, 0);
+        const unsigned cq_cap = cq_entries_ ? cq_entries_ : entries_;
+        const unsigned max_inflight =
+            std::max<unsigned>(1u, std::min<unsigned>(entries_, std::min<unsigned>(cq_cap, 128u)));
+        size_t next = 0, done = 0, outstanding = 0;
+        size_t peak_outstanding = 0;
+        bool any_done = false, any_submitted = false;
+        auto submit_batch = [&](unsigned m, unsigned& accepted) -> int {
+            accepted = 0;
+            while (accepted < m) {
+                const long ret = ::syscall(__NR_io_uring_enter, fd_, (unsigned)(m - accepted), 0, 0, nullptr, 0);
                 if (ret < 0) {
                     if (errno == EINTR) continue;
-                    if (base == 0 && !any_done && submitted == 0 &&
+                    if (!any_submitted && !any_done && accepted == 0 &&
                         (errno == ENOSYS || errno == EOPNOTSUPP || errno == EPERM))
-                        return false;
+                        return 1;
                     err = std::string("Dsv41 io_uring submit failed: ") + std::strerror(errno);
-                    return true;
+                    return -1;
                 }
                 if (ret == 0) {
-                    if (base == 0 && !any_done && submitted == 0) return false;
+                    if (!any_submitted && !any_done && accepted == 0) return 1;
                     err = "Dsv41 io_uring submit returned 0";
-                    return true;
+                    return -1;
                 }
-                submitted += (unsigned)ret;
+                accepted += (unsigned)ret;
             }
-            unsigned reaped = 0;
-            while (reaped < m) {
-                const unsigned ch = __atomic_load_n(cq_head_, __ATOMIC_RELAXED);
-                const unsigned ct = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
-                if (ch == ct) {
-                    const long ret = ::syscall(__NR_io_uring_enter, fd_, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0);
-                    if (ret < 0 && errno != EINTR) {
-                        err = std::string("Dsv41 io_uring wait failed: ") + std::strerror(errno);
-                        return true;
+            any_submitted = true;
+            return 0;
+        };
+        auto stopped = [&] {
+            return !err.empty() || (cancel != nullptr && cancel->load(std::memory_order_relaxed));
+        };
+        while (done < n) {
+            if (!stopped()) {
+                const unsigned tail = __atomic_load_n(sq_tail_, __ATOMIC_RELAXED);
+                const unsigned head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+                const unsigned sq_free = entries_ > (tail - head) ? entries_ - (tail - head) : 0u;
+                const unsigned room = max_inflight > outstanding ? (unsigned)(max_inflight - outstanding) : 0u;
+                const unsigned m = (unsigned)std::min<size_t>({n - next, (size_t)sq_free, (size_t)room});
+                if (m > 0) {
+                    for (unsigned i = 0; i < m; ++i) {
+                        const size_t ti = next + i;
+                        const Dsv41ReadTask& t = tasks[ti];
+                        const unsigned idx = tail + i;
+                        const unsigned slot = idx & *sq_mask_;
+                        struct io_uring_sqe* sqe = &reinterpret_cast<struct io_uring_sqe*>(sqes_)[slot];
+                        std::memset(sqe, 0, sizeof(*sqe));
+                        sqe->opcode = IORING_OP_READ;
+                        sqe->fd = t.fd;
+                        sqe->off = t.off;
+                        sqe->addr = (uint64_t)(uintptr_t)t.dst;
+                        sqe->len = (uint32_t)t.len;
+                        sqe->user_data = (uint64_t)ti;
+                        sq_array_[slot] = slot;
                     }
+                    __atomic_store_n(sq_tail_, tail + m, __ATOMIC_RELEASE);
+                    unsigned accepted = 0;
+                    const int sr = submit_batch(m, accepted);
+                    if (sr == 1) return false;
+                    next += accepted;
+                    outstanding += accepted;
+                    if (outstanding > peak_outstanding) peak_outstanding = outstanding;
+                    if (sr < 0) {
+                        // Fall through: drain any requests already accepted by the kernel before returning.
+                    }
+                }
+            }
+            unsigned ch = __atomic_load_n(cq_head_, __ATOMIC_RELAXED);
+            unsigned ct = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+            if (ch == ct) {
+                if (outstanding == 0) {
+                    if (stopped() || next >= n) break;
                     continue;
                 }
-                unsigned cur = ch;
-                while (cur != ct) {
-                    const struct io_uring_cqe* cqe = &cqes_[cur & *cq_mask_];
-                    const size_t ti = (size_t)cqe->user_data;
-                    const int res = cqe->res;
-                    ++cur;
-                    ++reaped;
-                    const Dsv41ReadTask& t = tasks[ti];
-                    bool ok = true;
-                    if (res < 0) {
-                        const int e = -res;
-                        if ((e == EINVAL || e == EFAULT) && t.fd_buf >= 0) {
-                            try {
-                                Dsv41ReadTask b = t;
-                                b.fd = t.fd_buf;
-                                b.direct = false;
-                                b.len = t.need;
-                                dsv41_read_task(b);
-                            } catch (const std::exception& ex) {
-                                err = ex.what();
-                                ok = false;
-                            }
-                        } else {
-                            err = std::string("Dsv41 io_uring read failed: ") + std::strerror(e) + " (fd=" +
-                                  std::to_string(t.fd) + ", off=" + std::to_string(t.off) + ")";
+                const long ret = ::syscall(__NR_io_uring_enter, fd_, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0);
+                if (ret < 0 && errno != EINTR) {
+                    err = std::string("Dsv41 io_uring wait failed: ") + std::strerror(errno);
+                    return true;
+                }
+                continue;
+            }
+            unsigned cur = ch;
+            while (cur != ct) {
+                const struct io_uring_cqe* cqe = &cqes_[cur & *cq_mask_];
+                const size_t ti = (size_t)cqe->user_data;
+                const int res = cqe->res;
+                ++cur;
+                if (outstanding > 0) --outstanding;
+                ++done;
+                if (ti >= n) continue;
+                const Dsv41ReadTask& t = tasks[ti];
+                bool ok = true;
+                if (res < 0) {
+                    const int e = -res;
+                    if ((e == EINVAL || e == EFAULT) && t.fd_buf >= 0) {
+                        try {
+                            Dsv41ReadTask b = t;
+                            b.fd = t.fd_buf;
+                            b.direct = false;
+                            b.len = t.need;
+                            dsv41_read_task(b);
+                        } catch (const std::exception& ex) {
+                            if (err.empty()) err = ex.what();
                             ok = false;
                         }
-                    } else if ((size_t)res < t.need) {
+                    } else {
+                        if (err.empty())
+                            err = std::string("Dsv41 io_uring read failed: ") + std::strerror(e) + " (fd=" +
+                                  std::to_string(t.fd) + ", off=" + std::to_string(t.off) + ")";
                         ok = false;
-                        if (t.fd_buf >= 0) {
-                            try {
-                                size_t got = (size_t)res;
-                                while (got < t.need) {
-                                    const ssize_t nb = ::pread(t.fd_buf, t.dst + got, t.need - got,
-                                                               (off_t)(t.off + got));
-                                    if (nb < 0) {
-                                        if (errno == EINTR) continue;
-                                        throw std::runtime_error(std::string("Dsv41 io_uring fallback pread: ") +
-                                                                 std::strerror(errno));
-                                    }
-                                    if (nb == 0) break;
-                                    got += (size_t)nb;
-                                }
-                                ok = (got >= t.need);
-                            } catch (const std::exception& ex) {
-                                err = ex.what();
-                            }
-                        }
-                        if (!ok && err.empty())
-                            err = "Dsv41 io_uring short read: got " + std::to_string(res) + " of " +
-                                  std::to_string(t.need);
                     }
-                    if (ok && on_done) {
+                } else if ((size_t)res < t.need) {
+                    ok = false;
+                    if (t.fd_buf >= 0) {
                         try {
-                            on_done(ti);
+                            size_t got = (size_t)res;
+                            while (got < t.need) {
+                                const ssize_t nb = ::pread(t.fd_buf, t.dst + got, t.need - got,
+                                                           (off_t)(t.off + got));
+                                if (nb < 0) {
+                                    if (errno == EINTR) continue;
+                                    throw std::runtime_error(std::string("Dsv41 io_uring fallback pread: ") +
+                                                             std::strerror(errno));
+                                }
+                                if (nb == 0) break;
+                                got += (size_t)nb;
+                            }
+                            ok = (got >= t.need);
                         } catch (const std::exception& ex) {
                             if (err.empty()) err = ex.what();
                         }
                     }
+                    if (!ok && err.empty())
+                        err = "Dsv41 io_uring short read: got " + std::to_string(res) + " of " +
+                              std::to_string(t.need);
                 }
-                __atomic_store_n(cq_head_, cur, __ATOMIC_RELEASE);
+                if (ok && on_done) {
+                    try {
+                        on_done(ti);
+                    } catch (const std::exception& ex) {
+                        if (err.empty()) err = ex.what();
+                    }
+                }
             }
+            __atomic_store_n(cq_head_, cur, __ATOMIC_RELEASE);
             any_done = true;
-            if (!err.empty()) return true;
         }
+        peak_inflight_ = std::max(peak_inflight_, peak_outstanding);
         return true;
     }
+
+    size_t peak_inflight() const noexcept { return peak_inflight_; }
 
 private:
     void cleanup() noexcept {
@@ -496,6 +527,8 @@ private:
     int fd_ = -1;
     bool valid_ = false;
     unsigned entries_ = 0;
+    size_t peak_inflight_ = 0;
+    unsigned cq_entries_ = 0;
     struct io_uring_params params_ {};
     void* sq_ring_ = nullptr;
     void* cq_ring_ = nullptr;
@@ -518,7 +551,7 @@ public:
     explicit Dsv41IoExecutor(int threads = 8, bool use_io_uring = true) : pool_(threads) {
 #ifdef DSV41_HAVE_LINUX_IO_URING
         if (use_io_uring) {
-            uring_ = std::make_unique<Dsv41IoUring>(64);
+            uring_ = std::make_unique<Dsv41IoUring>(128);
             if (!uring_->valid()) uring_.reset();
         }
 #else
@@ -537,6 +570,7 @@ public:
 #endif
     }
     int threads() const noexcept { return pool_.threads(); }
+    size_t last_peak_inflight() const noexcept { return last_peak_inflight_; }
 
     void run(const std::vector<Dsv41ReadTask>& tasks, const std::function<void(size_t)>& on_task_done = {},
              const std::atomic<bool>* cancel = nullptr) {
@@ -559,6 +593,7 @@ public:
         if (uring_ != nullptr && uring_->valid()) {
             std::string uerr;
             const bool ok = uring_->run(local, on_task_done, cancel, uerr);
+            last_peak_inflight_ = uring_->peak_inflight();
             if (ok) {
                 if (!uerr.empty()) {
                     uring_.reset();
@@ -584,6 +619,7 @@ public:
 
 private:
     Dsv41WorkerPool pool_;
+    size_t last_peak_inflight_ = 0;
 #ifdef DSV41_HAVE_LINUX_IO_URING
     std::unique_ptr<Dsv41IoUring> uring_;
 #endif
@@ -831,6 +867,9 @@ public:
 
     const Dsv41EngramGeometry& geometry() const noexcept { return geom_; }
     bool io_uring_active() const noexcept { return executor_.io_uring_active(); }
+    size_t slab_bytes() const noexcept { return slab_.size(); }
+    const uint8_t* slab_data() const noexcept { return slab_.data(); }
+    size_t last_peak_inflight() const noexcept { return executor_.last_peak_inflight(); }
 
     Dsv41EngramPlan plan(const int64_t* rows, size_t n) const { return dsv41_plan_engram_fetch(geom_, rows, n); }
     Dsv41EngramPlan plan(const uint64_t* rows, size_t n) const { return dsv41_plan_engram_fetch(geom_, rows, n); }
@@ -892,9 +931,19 @@ public:
                 else jobs.push_back({&pe[ip++], false});
             }
         }
-        constexpr size_t kMaxBatchTasks = 64;
+        constexpr size_t kMaxBatchTasks = 1024;
         constexpr size_t kMaxBatchBytes = 16ull << 20;
-        std::vector<Dsv41AlignedBuffer> bufs;
+        // One reusable aligned slab per coalescer/fetch: the extents of every batch are sliced out of it at
+        // alignment multiples instead of posix_memalign/free per extent on every batch.
+        uint64_t total_io = 0, max_io = 0;
+        for (const Job& job : jobs) {
+            const uint64_t io_len = job.e->io_len;
+            total_io += io_len;
+            if (io_len > max_io) max_io = io_len;
+        }
+        const uint64_t slab_cap64 = std::min<uint64_t>(total_io, std::max<uint64_t>(kMaxBatchBytes, max_io));
+        if (slab_cap64 > 0 && slab_.size() < (size_t)slab_cap64) slab_.reset((size_t)slab_cap64, align);
+        std::vector<const uint8_t*> buf_ptrs;
         std::vector<Dsv41ReadTask> tasks;
         for (size_t j0 = 0; j0 < jobs.size();) {
             size_t j1 = j0, batch_bytes = 0;
@@ -905,12 +954,14 @@ public:
                 ++j1;
             }
             const size_t nb = j1 - j0;
-            bufs.clear();
-            bufs.resize(nb);
+            buf_ptrs.resize(nb);
             tasks.assign(nb, Dsv41ReadTask{});
+            size_t slab_off = 0;
             for (size_t j = 0; j < nb; ++j) {
                 const Job& job = jobs[j0 + j];
-                bufs[j].reset((size_t)job.e->io_len, align);
+                uint8_t* dst = slab_.data() + slab_off;
+                buf_ptrs[j] = dst;
+                slab_off += (size_t)job.e->io_len;
                 Dsv41ReadTask& t = tasks[j];
                 t.fd = job.is_scale ? scale_fd : payload_fd;
                 t.fd_buf = job.is_scale ? scale_fd_buf : payload_fd_buf;
@@ -919,7 +970,7 @@ public:
                 t.off = job.e->io_start;
                 t.len = (size_t)job.e->io_len;
                 t.need = (size_t)(job.e->end - job.e->io_start);
-                t.dst = bufs[j].data();
+                t.dst = dst;
                 t.drop_cache = geom_.drop_cache;
             }
             const auto t_r0 = std::chrono::steady_clock::now();
@@ -932,7 +983,7 @@ public:
                 const Dsv41EngramPlan::Extent& e = *job.e;
                 const uint64_t base_off = job.is_scale ? geom_.scale_file_offset : geom_.file_offset;
                 const uint64_t stride = job.is_scale ? scale_bytes : (geom_.split_scale ? row_bytes : combined_stride);
-                const uint8_t* buf = bufs[j].data();
+                const uint8_t* buf = buf_ptrs[j];
                 for (uint32_t u = e.first_unique; u < e.first_unique + e.count; ++u) {
                     const uint64_t row_start = base_off + (uint64_t)p.unique_rows[u] * stride;
                     const uint8_t* src = buf + (row_start - e.io_start);
@@ -993,6 +1044,7 @@ public:
 private:
     Dsv41EngramGeometry geom_;
     Dsv41IoExecutor executor_;
+    Dsv41AlignedBuffer slab_;
 };
 
 }  // namespace xe2

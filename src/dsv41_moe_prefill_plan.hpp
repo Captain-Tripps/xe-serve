@@ -51,6 +51,9 @@ inline constexpr int kDsv41MoeRowTile = 512;
 // Rows per work-group of the INT8 prefill kernels (EXL3_DEFINE_DENSE_PRE_I8) and of the strip GEMM (exl3_dp_gemm_i8).
 inline constexpr int kDsv41MoeI8RowTile = 128;
 inline constexpr int kDsv41MoeStripRowTile = kExl3DpWgTileM;
+// DeepSeek-V4.1 Strip experts dequantize into an L2-resident INT8 scratch: cap a batch's distinct Strip items by
+// bytes (<= 12 MiB) so 11.25 MiB experts run one per batch inside B70's 24 MiB L2 instead of spilling ~90 MiB.
+inline constexpr size_t kDsv41MoeStripMaxBytes = 12u << 20;
 
 struct Dsv41MoeTile {
     int expert = 0;   // index into the layer's touched-expert list (ascending expert id)
@@ -121,9 +124,10 @@ inline bool dsv41_moe_plan(const std::vector<int>& first, int wave_max, int H, i
             plan.tiles.push_back(t);
         }
     }
-    // Blocks: consecutive tiles of one wave within the pair, Dec-row and strip-item limits.
+    // Blocks: consecutive tiles of one wave within the pair, Dec-row, strip-item and strip-byte limits.
     Dsv41MoeBlock b;
     int last_strip_expert = -1;
+    const size_t strip_item_bytes = (size_t)H * (size_t)I;
     auto close = [&](int t_end) {
         if (t_end > b.t0) {
             b.t1 = t_end;
@@ -134,9 +138,12 @@ inline bool dsv41_moe_plan(const std::vector<int>& first, int wave_max, int H, i
         const Dsv41MoeTile& t = plan.tiles[(size_t)ti];
         const int wave = t.expert / wave_max;
         const bool new_item = t.fam == Dsv41MoeFam::Strip && t.expert != last_strip_expert;
+        const int items_after = b.n_strip_items + (new_item ? 1 : 0);
+        const bool strip_bytes_ok = !new_item || items_after <= 1 ||
+                                    (size_t)items_after * strip_item_bytes <= kDsv41MoeStripMaxBytes;
         const bool fits = ti > b.t0 && wave == b.wave && b.np + t.rows <= lim.max_pairs &&
                           (t.fam != Dsv41MoeFam::Dec || b.n_dec + t.rows <= lim.max_dec_rows) &&
-                          (!new_item || b.n_strip_items < lim.max_strip_items);
+                          (!new_item || (b.n_strip_items < lim.max_strip_items && strip_bytes_ok));
         if (!fits && ti > 0) {
             close(ti);
             b = Dsv41MoeBlock{};

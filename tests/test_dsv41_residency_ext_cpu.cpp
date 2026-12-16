@@ -220,6 +220,18 @@ int main() {
             CHECK(throws([&] { ds_parse_switch("XE_DSPARK_PIN_VRAM", bad, false); }), "'%s' must fail closed", bad);
     }
 
+    std::printf("T6 prefill cold-demotion guard\n");
+    {
+        // Cold victims (freq == 0) are never demoted to RAM, even when the host tier has free slots; only warm
+        // decode residents (freq > 0) may take a free/cold host slot.
+        CHECK(!dsv41_prefill_demote_allowed(0), "freq 0 cold prefill victim must not be demoted");
+        CHECK(dsv41_prefill_demote_allowed(1) && dsv41_prefill_demote_allowed(65000),
+              "warm decode residents may be demoted to free/cold host slots");
+        MoeHostTier host(64, 64);   // 64 free host slots: cold demotion must still stay off
+        CHECK(host.free_count() == 64 && !dsv41_prefill_demote_allowed(0),
+              "free host slots do not override the cold prefill guard");
+    }
+
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

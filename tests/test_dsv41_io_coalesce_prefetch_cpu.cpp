@@ -463,6 +463,69 @@ static void test_coalesce_zipf_trace(const fs::path& root) {
     CHECK(bytes > 1.0, "Zipf byte reduction %.2fx", bytes);
 }
 
+// Rolling io_uring submission keeps the queue depth near its 128-entry ring instead of draining in lockstep.
+// Also checks one reusable aligned slab: repeated fetches reuse the same slab without reallocating.
+static void test_rolling_submission_and_slab(const fs::path& root) {
+    const fs::path src = root / "rolling_src.bin";
+    {
+        std::vector<uint8_t> data(512 * 4);
+        for (size_t i = 0; i < data.size(); ++i) data[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+        write_bytes(src, data);
+    }
+    const int fd = ::open(src.c_str(), O_RDONLY);
+    if (fd < 0) throw std::runtime_error("test: cannot open rolling source");
+    Dsv41IoExecutor ex(2, /*use_io_uring=*/true);
+    if (ex.io_uring_active()) {
+        std::vector<Dsv41ReadTask> tasks(512);
+        std::vector<uint8_t> out(512 * 4, 0);
+        for (int i = 0; i < 512; ++i) {
+            Dsv41ReadTask& t = tasks[(size_t)i];
+            t.fd = fd;
+            t.direct = false;
+            t.off = (uint64_t)i * 4;
+            t.len = 4;
+            t.need = 4;
+            t.dst = out.data() + (size_t)i * 4;
+        }
+        ex.run(tasks);
+        CHECK(out[0] == 19 && out[511 * 4 + 3] == (uint8_t)(((511 * 4 + 3) * 73u + 19u) & 0xFFu),
+              "rolling io_uring scatter bytes");
+        CHECK(ex.last_peak_inflight() >= 128, "rolling io_uring kept the 128-entry queue full (peak %zu)",
+              ex.last_peak_inflight());
+        CHECK(ex.io_uring_active(), "io_uring must stay active after a clean rolling run");
+    }
+    ::close(fd);
+
+    // Coalescer slab reuse: two identical fetches must use one persisted aligned slab (same pointer/size).
+    const uint64_t rows = 4096;
+    const uint32_t rb = 256, sb = 8;
+    auto w = pattern((size_t)rows * rb, 7);
+    auto s = pattern((size_t)rows * sb, 9);
+    const fs::path wp = root / "slab_w.bin", sp = root / "slab_s.bin";
+    write_bytes(wp, w);
+    write_bytes(sp, s);
+    FdPair wf = open_pair(wp), sf = open_pair(sp);
+    std::mt19937 rng(77u);
+    const size_t n = 3000;
+    std::vector<int64_t> ids(n);
+    for (size_t i = 0; i < n; ++i) ids[i] = (int64_t)(rng() % rows);
+    std::vector<uint8_t> c(n * rb), sc(n * sb);
+    Dsv41EngramGeometry g;
+    g.file_offset = 0; g.row_bytes = rb; g.scale_bytes = sb; g.split_scale = true;
+    g.scale_file_offset = 0; g.align_bytes = 4096; g.max_merge_gap = 32u << 10;
+    g.max_span_bytes = 1u << 20; g.num_rows = rows;
+    Dsv41EngramCoalescer co(g, 4, true);
+    const bool direct = wf.direct >= 0 && sf.direct >= 0;
+    co.fetch(ids.data(), n, direct ? wf.direct : wf.buffered, wf.buffered, direct,
+             direct ? sf.direct : sf.buffered, sf.buffered, direct, c.data(), sc.data());
+    const uint8_t* slab0 = co.slab_data();
+    const size_t cap0 = co.slab_bytes();
+    CHECK(slab0 != nullptr && cap0 > 0 && cap0 <= (16u << 20) + (1u << 20), "slab capacity bounded (%zu)", cap0);
+    co.fetch(ids.data(), n, direct ? wf.direct : wf.buffered, wf.buffered, direct,
+             direct ? sf.direct : sf.buffered, sf.buffered, direct, c.data(), sc.data());
+    CHECK(co.slab_data() == slab0 && co.slab_bytes() == cap0, "second fetch reused the same aligned slab");
+}
+
 // ------------------------------------------------------------------------------------------------------------------
 // P1: async prefetcher
 // ------------------------------------------------------------------------------------------------------------------
@@ -1126,6 +1189,7 @@ int main() {
         test_coalesce_combined_lm4(root);
         test_coalesce_boundaries();
         test_coalesce_zipf_trace(root);
+        test_rolling_submission_and_slab(root);
         PrefetchFixture fx = make_prefetch_fixture(root);
         test_prefetch_plan_and_basic(fx);
         test_staging_credits();

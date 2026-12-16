@@ -250,6 +250,13 @@ struct DsStageState {
     int keep_tc = 0;
     int keep_nb = 0;
     std::vector<uint8_t> keep;    // [S - row0, keep_nb] block-level mask
+    // Pinned prefill hand-off storage (export_shared/import_shared for S > kMaxVerify): when pinned is true the six
+    // buffers above live at these offsets inside pin_base instead of pageable std::vectors. pin_base is owned by the
+    // source model's double-buffered pinned arena and stays valid until that model exports two calls later.
+    bool pinned = false;
+    const uint8_t* pin_base = nullptr;
+    size_t pin_h_off = 0, pin_pm_off = 0, pin_cmp_off = 0, pin_idx_off = 0, pin_topk_off = 0, pin_keep_off = 0;
+    size_t h_elems = 0, pm_elems = 0, cmp_elems = 0, idx_elems = 0, topk_elems = 0, keep_elems = 0;
     // Optional DSpark target-layer taps [target_idx] -> [S_tail, H] bf16 if a target layer sits on an earlier stage
     int dspark_tail = 0;
     std::vector<std::vector<uint16_t>> dspark_taps;
@@ -466,7 +473,7 @@ private:
     void* import_mirror(int owner, int kind, int ratio, int width);   // mirror_ entry, allocated on first use
     void alloc_import_mirrors();                // the mirrors this stage will import, before the expert pool is sized
     int lb_ = 0, le_ = 0;
-    void export_shared(DsStageState& io, int S);   // per-call rows [io.row0, S); cache rows of the whole call
+    void export_shared(DsStageState& io, int S, const void* h, const void* pm, int row_in);   // per-call rows [io.row0, S); cache rows of the whole call
     void import_shared(const DsStageState& io, void* h, void* pm, int Sin);
     // Linked hand-off. A stage after the first owns an inbox: one device allocation (peer-written, so uncompressed) with
     // fixed regions for kMaxVerify rows of h, pm, top-k and candidate mask, the DSpark taps, and new compressed-KV / index-
@@ -557,6 +564,21 @@ private:
     ze_kernel_handle_t k_exl3_dp_gemm_i8_grp_ = nullptr;
     Dsv41Exl3GroupKernels k_exl3_grp_;
     void* wo_grp_tab_ = nullptr;   // dsv41_exl3_group_grp_table(o_groups) on the device (grouped wo_a decode)
+    // Grouped wo_a prefill (INT8/strip): one shared slot-layout copy of the current layer's G wo_a slices (rebuilt
+    // by d2d when the layer changes), a constant device table buffer, and 16 pinned host table lanes guarded by
+    // host-visible events so an async H2D never reads a rewired lane.
+    void* wo_a_slot_scratch_ = nullptr;
+    size_t wo_a_slot_scratch_bytes_ = 0;
+    int wo_a_slot_layer_ = -1;
+    int wo_a_slot_bits2_ = 0;
+    void* wo_a_tab_dev_ = nullptr;
+    size_t wo_a_tab_cap_ = 0;
+    static constexpr int kWoaTabLanes = 16;
+    int32_t* h_woa_tab_[kWoaTabLanes] = {};
+    ze_event_pool_handle_t woa_pool_ = nullptr;
+    ze_event_handle_t woa_ev_[kWoaTabLanes] = {};
+    bool woa_ev_live_[kWoaTabLanes] = {};
+    int woa_lane_ = 0;
     Exl3DpKernels exl3_dp_;
     bool exl3_prefill_i8_ = true;
     bool exl3_dp_enable_ = true;
@@ -620,6 +642,12 @@ private:
     struct CallStage { size_t o_pm0 = 0, o_iw = 0, o_qpm = 0, bytes = 0; };   // offsets of pm0, window ids, mean pre-mix
     static CallStage call_stage_layout(size_t ids_b, size_t pm0_b, size_t iw_b, size_t qpm_b);
     uint8_t* h_call_ = nullptr;
+    // Double-buffered pinned host arena for prefill stage hand-offs (S > kMaxVerify): lane i is the payload of a
+    // chunk that the next stage reads while the current chunk is exported into the other lane.
+    static constexpr int kExportPinLanes = 2;
+    void* h_export_pin_[kExportPinLanes] = {};
+    size_t h_export_cap_[kExportPinLanes] = {};
+    int h_export_lane_ = 0;
     size_t h_call_cap_ = 0;
     uint8_t* call_stage(size_t bytes);
     // moe(): the router result is waited for on this event, so the shared expert queued after it overlaps the host's

@@ -4,6 +4,7 @@
 #include "deepseek_v41_model.hpp"
 #include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
+#include "dsv41_woa_group.hpp"
 #include "cpu_cache_info.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
@@ -290,10 +291,17 @@ DeepseekV41Model::~DeepseekV41Model() {
             for (uint8_t* p : e_stage_codes_) if (p) rt_->free_host(p);
             for (uint8_t* p : e_stage_scales_) if (p) rt_->free_host(p);
             if (h_call_) rt_->free_host(h_call_);
+            for (int l = 0; l < kWoaTabLanes; ++l)
+                if (h_woa_tab_[l]) rt_->free_host(h_woa_tab_[l]);
+            for (int l = 0; l < kExportPinLanes; ++l)
+                if (h_export_pin_[l]) rt_->free_host(h_export_pin_[l]);
             if (inbox_.host) rt_->free_host(inbox_.host);
             if (router_ev_) zeEventDestroy(router_ev_);
             if (router_ev_spare_) zeEventDestroy(router_ev_spare_);
             if (router_pool_) zeEventPoolDestroy(router_pool_);
+            for (int l = 0; l < kWoaTabLanes; ++l)
+                if (woa_ev_[l]) zeEventDestroy(woa_ev_[l]);
+            if (woa_pool_) zeEventPoolDestroy(woa_pool_);
             if (link_ev_) zeEventDestroy(link_ev_);
             if (link_pool_) zeEventPoolDestroy(link_pool_);
         } catch (...) {}
@@ -563,6 +571,11 @@ uint64_t ds_scratch_bound_bytes(const DsScratchParams& p) {
     // wo_grp_a/wo_grp_ids/wo_grp_perm/tiles (+ wo_grp_tables: at most 4 tiles of 128 rows per group)
     b += q * (ql * 2 * 2 + D * 2 * 2 + ql + ql / 32 + ih * id * 2 + ih * 2 + cand_nb * 4 + ol * 2 + D / og * 2 +
               (uint64_t)c.o_lora * 2 + D + D / 32 + D * 2 + og * 4 * 2) + og * 4 * 3 * 4 + 4;
+    // Grouped wo_a prefill (INT8/strip): per-pair INT8 activations [P, K], Sx/Xhat and the BF16 pair output [P, N].
+    {
+        const uint64_t woa_P = q * og, woa_K = D / og;
+        if (woa_K > 0) b += woa_P * (woa_K + (woa_K / 128) * 4 + 4) + q * ol * 2;
+    }
     b += (q + 7) / 8 * 8 * ih * id * 2;                     // ix_qt: indexer queries in DPAS A-tile order
     {
         const Dsv41SaSplitPlan sp = ds_sa_split_max_plan(c);   // at_sa_o / at_sa_ml, allocated at this size for any rows
@@ -1353,6 +1366,29 @@ void DeepseekV41Model::init(const std::string& model_dir) {
         router_pool_ = nullptr;
         router_ev_ = router_ev_spare_ = nullptr;
     }
+    // Host-visible events for the grouped wo_a table lanes (a lane's pinned host buffer is only rewritten after
+    // the H2D that read it has completed).
+    {
+        ze_event_pool_desc_t epd{};
+        epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+        epd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+        epd.count = kWoaTabLanes;
+        if (zeEventPoolCreate(rt_->context_, &epd, 1, &rt_->device_, &woa_pool_) == ZE_RESULT_SUCCESS) {
+            for (int l = 0; l < kWoaTabLanes; ++l) {
+                ze_event_desc_t ed{};
+                ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+                ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+                ed.wait = ZE_EVENT_SCOPE_FLAG_DEVICE | ZE_EVENT_SCOPE_FLAG_HOST;
+                ed.index = (uint32_t)l;
+                if (zeEventCreate(woa_pool_, &ed, &woa_ev_[l]) != ZE_RESULT_SUCCESS) {
+                    for (int j = 0; j < l; ++j) { zeEventDestroy(woa_ev_[j]); woa_ev_[j] = nullptr; }
+                    zeEventPoolDestroy(woa_pool_);
+                    woa_pool_ = nullptr;
+                    break;
+                }
+            }
+        }
+    }
     if (const char* t = std::getenv("XE_DSV41_TRACE"); t && *t) {
         trace_fd_ = ::open(t, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (trace_fd_ < 0) throw std::runtime_error(std::string("deepseek_v41: cannot open XE_DSV41_TRACE file ") + t);
@@ -1740,6 +1776,34 @@ void DeepseekV41Model::load_weights() {
     }
     if (last_stage && opt_.load_dspark && c.has_dspark_config() && st_.has("mtp.0.attn_norm.weight")) {
         load_dspark_weights();
+    }
+    if (exl3_ && !dry_) {
+        const int G = c.o_groups, N = c.o_lora, Kd = c.n_heads * c.head_dim / G;
+        size_t max_slot = 0;
+        if (G >= 1 && G <= 16 && N > 0 && Kd > 0) {
+            for (const Layer& ly : L_) {
+                if (!ly.wo_a_grp.w_pack) continue;
+                const size_t wbytes = exl3_supertile_words(Kd, N, ly.wo_a_grp.bits2) * 4;
+                const size_t suh_off = moe_align_up(wbytes, 256);
+                const size_t svh_off = suh_off + moe_align_up((size_t)Kd * 2, 256);
+                const size_t slot_bytes = svh_off + moe_align_up((size_t)N * 2, 256);
+                max_slot = std::max(max_slot, (size_t)G * slot_bytes);
+            }
+        }
+        if (max_slot > 0) {
+            wo_a_slot_scratch_ = dev_alloc(max_slot, 256);
+            wo_a_slot_scratch_bytes_ = max_slot;
+        }
+        if (G >= 1 && G <= 16) {
+            const size_t tcap = dsv41_woa_table_capacity(G);
+            if (tcap > 0) {
+                wo_a_tab_dev_ = dev_alloc(tcap, 256);
+                wo_a_tab_cap_ = tcap;
+                for (int l = 0; l < kWoaTabLanes; ++l) {
+                    h_woa_tab_[l] = static_cast<int32_t*>(rt_->alloc_host(tcap, 64));
+                }
+            }
+        }
     }
     dsync();
 }
@@ -2580,7 +2644,10 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                         // (true frequency > 0) may still use a free or cold host slot. The sweep bonus in shared_freq
                         // only guides victim selection, so it is not the frequency this admission reads.
                         const uint16_t ev_freq = ep.vram_idx->freq_table()[(size_t)evicted_key];
-                        if (ev_freq == 0u && ep.host_idx->free_count() == 0) {
+                        // Never demote a cold prefill victim (ev_freq == 0) even when a host slot is free: prefill
+                        // streams each layer's experts once, so a cold D2H is pure wasted bandwidth (and would evict
+                        // a warm decode host resident). Only warm decode residents go to a free/cold host slot.
+                        if (!dsv41_prefill_demote_allowed(ev_freq)) {
                             ++tc_.prefill_bypass;
                         } else {
                             const int hs_dem = ep.host_idx->take_victim_lfu(epoch_, 2 * scan, nullptr, &shared_freq, 0u);
@@ -2598,8 +2665,8 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                         const size_t copy_bytes = std::min(ep.slot_bytes, moe_align_up(y.exl3_meta[(size_t)experts[i]].total_bytes));
                         promotes.push_back({vs, hs_hit, copy_bytes});
                     } else {
-                        const bool pf = pf_layer >= 0 && prefetcher_->has_expert(pf_layer, experts[i]);
-                        cold.push_back({experts[i], vs, i, pf});
+                        // Claimed per chunk in build_jobs (the staged prefetcher API has no per-expert has_expert probe).
+                        cold.push_back({experts[i], vs, i, false});
                         for (const TensorView* tv : y.experts[(size_t)experts[i]]) if (tv) tc_.ckpt_bytes += tv->nbytes;
                         ++tc_.ckpt_read;
                     }
@@ -3244,6 +3311,108 @@ void DeepseekV41Model::sparse_attn(const void* q, const void* kv_a, const void* 
 void DeepseekV41Model::wo_a_proj(const Layer& y, void* o, void* wa, int rows) {
     const auto& c = cfg_;
     const int G = c.o_groups, D = c.n_heads * c.head_dim, g_in = D / G;
+    // Grouped INT8 / INT8-strip prefill: treat the G wo_a slices as G resident slab experts and route each
+    // (row, group) pair 1:1 (no per-group input slice copies, one actq + one pre/i8 or strip+gemm launch per block,
+    // then one scatter per group). Falls back to the per-slice path outside this row range or other families.
+    const auto wo_path = dsv41_exl3_path(exl3_path_cfg(), rows, c.o_lora, g_in, y.wo_a_grp.bits2, false);
+    const int w_i8_slot = exl3_i8_bits2_index(y.wo_a_grp.bits2);
+    Dsv41WoaPlan wplan;
+    const bool woa_grouped_prefill =
+        grouped_prefill_ && exl3_dp_enable_ && y.wo_a_grp.w_pack && wo_a_slot_scratch_ && wo_a_tab_dev_ &&
+        rows > kGroupedMoeMaxRows && w_i8_slot >= 0 &&
+        (wo_path == Dsv41Exl3Path::PreI8 || wo_path == Dsv41Exl3Path::StripI8) &&
+        k_exl3_moe_actq_slab_ != nullptr &&
+        (wo_path == Dsv41Exl3Path::PreI8 ? k_exl3_moe_pre_i8_slab_[(size_t)w_i8_slot] != nullptr
+                                         : (k_exl3_dp_gemm_i8_grp_ != nullptr && k_exl3_dp_strip_i8_slab_[(size_t)w_i8_slot] != nullptr)) &&
+        dsv41_woa_group_plan(rows, G, c.o_lora, g_in, y.wo_a_grp.bits2, exl3_path_cfg(), kGroupedPrefillLimits, wplan);
+    if (woa_grouped_prefill) {
+        const int bits2 = y.wo_a_grp.bits2;
+        const size_t wbytes = exl3_supertile_words(g_in, c.o_lora, bits2) * 4;
+        const size_t suh_off = moe_align_up(wbytes, 256);
+        const size_t svh_off = suh_off + moe_align_up((size_t)g_in * 2, 256);
+        const size_t slot_bytes = svh_off + moe_align_up((size_t)c.o_lora * 2, 256);
+        const size_t need_slot = (size_t)G * slot_bytes;
+        if (need_slot > wo_a_slot_scratch_bytes_)
+            throw std::runtime_error("Fail-closed: grouped wo_a slot scratch is smaller than the layer's slice layout");
+        // One shared slot-layout copy per layer (rebuilt only when the layer's wo_a changes): the strip/pre_i8/actq
+        // kernels index Slab + slot * slot_bytes + {w, suh, svh}_off.
+        if (wo_a_slot_layer_ != y.layer_id || wo_a_slot_bits2_ != bits2) {
+            for (int g = 0; g < G; ++g) {
+                const Exl3Lin& sl = y.wo_a_slices[(size_t)g];
+                uint8_t* dst = static_cast<uint8_t*>(wo_a_slot_scratch_) + (size_t)g * slot_bytes;
+                rt_->d2d(dst, sl.w_pack, wbytes);
+                rt_->d2d(dst + suh_off, sl.suh, (size_t)g_in * 2);
+                rt_->d2d(dst + svh_off, sl.svh, (size_t)c.o_lora * 2);
+            }
+            wo_a_slot_layer_ = y.layer_id;
+            wo_a_slot_bits2_ = bits2;
+        }
+        // Build the actq gather tables and the per-block tile tables, then upload them to the constant table buffer
+        // through a pinned host lane guarded by a reuse event.
+        std::vector<int32_t> rows_map, pair_slot, tab;
+        dsv41_woa_actq_tables(wplan, rows_map, pair_slot);
+        tab.reserve(rows_map.size() + pair_slot.size() + 512);
+        tab.insert(tab.end(), rows_map.begin(), rows_map.end());
+        const int pair_slot_off = (int)tab.size();
+        tab.insert(tab.end(), pair_slot.begin(), pair_slot.end());
+        std::vector<Dsv41WoaBlockTables> tbs(wplan.blocks.size());
+        for (size_t bi = 0; bi < wplan.blocks.size(); ++bi) tbs[bi] = dsv41_woa_block_tables(wplan, (int)bi, tab);
+        const size_t tab_bytes = tab.size() * sizeof(int32_t);
+        if (tab_bytes > wo_a_tab_cap_ || h_woa_tab_[0] == nullptr)
+            throw std::runtime_error("Fail-closed: grouped wo_a device table buffer is too small");
+        const int lane = woa_lane_ % kWoaTabLanes;
+        ++woa_lane_;
+        if (woa_ev_live_[lane]) {
+            rt_->event_host_sync(woa_ev_[lane]);
+            rt_->event_host_reset(woa_ev_[lane]);
+            woa_ev_live_[lane] = false;
+        }
+        std::memcpy(h_woa_tab_[lane], tab.data(), tab_bytes);
+        rt_->h2d(wo_a_tab_dev_, h_woa_tab_[lane], tab_bytes);
+        if (woa_ev_[lane] != nullptr) {
+            rt_->ccs_barrier_signal(woa_ev_[lane]);
+            woa_ev_live_[lane] = true;
+        } else {
+            rt_->sync();   // no event ring: make sure the host lane copy finished before it can be reused
+        }
+        void* a8 = buf("woa_a8", (size_t)wplan.max_np * (size_t)g_in);
+        void* sx = buf("woa_sx", (size_t)wplan.max_np * (size_t)(g_in / 128) * 4);
+        void* xh = buf("woa_xh", (size_t)wplan.max_np * 4);
+        void* yp = buf("woa_yp", (size_t)wplan.P * (size_t)c.o_lora * 2);
+        void* wq = wplan.fam == Dsv41MoeFam::Strip ? buf("exl3_dp_strip", exl3_dp_scratch_bytes()) : nullptr;
+        auto T = [&](int off) { return (void*)((const uint8_t*)wo_a_tab_dev_ + (size_t)off * 4); };
+        for (size_t bi = 0; bi < wplan.blocks.size(); ++bi) {
+            const Dsv41WoaBlock& blk = wplan.blocks[bi];
+            const Dsv41WoaBlockTables& tb = tbs[bi];
+            const int np = blk.np;
+            uint8_t* yp_blk = static_cast<uint8_t*>(yp) + (size_t)blk.p0 * (size_t)c.o_lora * 2;
+            rt_->launch(k_exl3_moe_actq_slab_, (uint32_t)np, 1u, 1u, 128u, 1u, 1u,
+                        o, T(blk.p0), T(pair_slot_off + blk.p0), wo_a_slot_scratch_,
+                        a8, sx, xh, nullptr, nullptr, nullptr, (uint64_t)slot_bytes, (uint64_t)suh_off, (uint64_t)0,
+                        np, g_in);
+            if (wplan.fam == Dsv41MoeFam::I8) {
+                rt_->launch(k_exl3_moe_pre_i8_slab_[(size_t)w_i8_slot], (uint32_t)((c.o_lora + 127) / 128),
+                            (uint32_t)tb.n_i8t, 1u, 128u, 1u, 1u, a8, sx, xh, nullptr, nullptr, nullptr,
+                            wo_a_slot_scratch_, T(tb.i8t), yp_blk, nullptr, (uint64_t)slot_bytes, (uint64_t)0,
+                            (uint64_t)svh_off, (uint64_t)0, (uint64_t)0, np, c.o_lora, g_in, 1);
+            } else {
+                rt_->launch(k_exl3_dp_strip_i8_slab_[(size_t)w_i8_slot], (uint32_t)((c.o_lora + 127) / 128),
+                            (uint32_t)((g_in / 128 + kExl3DpBlocksPerItem - 1) / kExl3DpBlocksPerItem),
+                            (uint32_t)tb.n_sitem, 128u, 1u, 1u, wo_a_slot_scratch_, T(tb.sitem), wq,
+                            (uint64_t)slot_bytes, (uint64_t)0, c.o_lora, g_in, kExl3DpBlocksPerItem);
+                rt_->launch(k_exl3_dp_gemm_i8_grp_, (uint32_t)(c.o_lora / kExl3DpWgTileN), (uint32_t)tb.n_srt, 1u,
+                            (uint32_t)kExl3DpWgThreads, 1u, 1u, a8, sx, xh, wq, wo_a_slot_scratch_, T(tb.srt),
+                            yp_blk, (uint64_t)slot_bytes, (uint64_t)svh_off, np, c.o_lora, g_in, 1);
+            }
+        }
+        const int wa_stride = G * c.o_lora;
+        for (int g = 0; g < G; ++g) {
+            const uint8_t* src = static_cast<const uint8_t*>(yp) + (size_t)g * (size_t)rows * (size_t)c.o_lora * 2;
+            rt_->launch(K("dsv41_slice_copy_bf16"), (uint32_t)((c.o_lora + 255) / 256), (uint32_t)rows, 1u, 256u, 1u, 1u,
+                        src, wa, rows, c.o_lora, 0, wa_stride, g * c.o_lora, c.o_lora);
+        }
+        return;
+    }
     // Grouping must not replace INT8 or strip arithmetic with FP16.
     const auto can_group = [&] {
         if (!y.wo_a_grp.w_pack || !wo_grp_tab_) return false;
@@ -3488,7 +3657,9 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
     // Phase 2: Query-tiled Q projection, indexer scoring/top-k, sparse attention, and grouped output projection.
     // Bounds at_q + at_o <= 64 MiB and ix_score <= 32 MiB at ANY context length (4K..1M)!
     int kAttnQTile = 512;
-    if (clen > 0) {
+    if (clen > 0 && y.idx_src) {
+        // Only indexer-source layers allocate the ix_score [q_tile, clen] FP32 matrix; non-indexer layers read the
+        // shared top-k from their source layer and can keep full 512-row tiles (staying on L2-strip INT8).
         const int score_cap_rows = (int)((32ULL << 20) / ((size_t)clen * 4ULL));
         kAttnQTile = std::max(16, std::min(512, score_cap_rows));
     }
@@ -4396,8 +4567,11 @@ std::unique_ptr<DsEngramPrefetch> DeepseekV41Model::start_engram_prefetch(const 
         L.codes = e_stage_codes_[(size_t)L.li];
         L.scales = e_stage_scales_[(size_t)L.li];
     }
+    // Prefill (S >= 512): fetch every prompt token of a layer in ONE coalesced plan instead of kEngramTile batches;
+    // collapsing ~59 512-token tiles into one 30K plan merges the random FP8 scale reads ~10x. Decode keeps the tile.
+    const int tile_tokens = (S >= 512) ? S : kEngramTile;
     return std::make_unique<DsEngramPrefetch>(*estore_, std::move(layers), erows.data(), S,
-                                             (int)cfg_.engram_layers.size(), ehash_.cols(), kEngramTile);
+                                             (int)cfg_.engram_layers.size(), ehash_.cols(), tile_tokens);
 }
 
 void DeepseekV41Model::engram(int li, void* h, int S, const std::vector<int64_t>& rows, DsEngramPrefetch* pref) {
@@ -4474,43 +4648,40 @@ int DeepseekV41Model::forward(const std::vector<int32_t>& tokens, int start_pos,
 
 // Shared attention state for the next stage. Persistent caches (compressed KV, index keys) go incrementally: only the
 // rows not sent before for that owner layer. Per-call state (top-k indices, candidate mask) goes whole.
-void DeepseekV41Model::export_shared(DsStageState& io, int S) {
+void DeepseekV41Model::export_shared(DsStageState& io, int S, const void* h, const void* pm, int row_in) {
     const int end = io.start_pos + S;
-    // key = owner * 2 + kind: one layer can own both a compressed-KV cache (kind 0) and an index-key cache (kind 1)
-    auto rows = [&](int owner, int kind, int ratio, void* dev, int width, int& from, int& to, std::vector<uint16_t>& out) {
-        from = to = 0;
-        out.clear();
-        if (owner < 0) return;
-        to = end / ratio;
-        auto it = exported_.find(owner * 2 + kind);
-        from = it == exported_.end() ? 0 : std::min(it->second, to);
-        if (to > from) {
-            out.resize((size_t)(to - from) * width);
-            rt_->d2h(out.data(), (uint8_t*)dev + (size_t)from * width * 2, out.size() * 2);
-        }
-        exported_[owner * 2 + kind] = to;
-    };
     const bool next_owns_cmp = ds_stage_starts_kv_src(cfg_, le_);
     const bool next_owns_idx = ds_stage_starts_owns_idx(cfg_, le_);
+    int cmp_from = 0, cmp_to = 0, idx_from = 0, idx_to = 0;
     if (next_owns_cmp) {
         io.cmp_owner = -1;
         io.cmp_ratio = 0;
         io.cmp_from = io.cmp_to = 0;
-        io.cmp_kv.clear();
     } else {
         io.cmp_owner = sh_.cmp_owner;
         io.cmp_ratio = sh_.cmp_ratio;
-        rows(sh_.cmp_owner, 0, sh_.cmp_ratio, sh_.cmp_kv, cfg_.head_dim, io.cmp_from, io.cmp_to, io.cmp_kv);
+        if (sh_.cmp_owner >= 0) {
+            cmp_to = end / sh_.cmp_ratio;
+            auto it = exported_.find(sh_.cmp_owner * 2 + 0);
+            cmp_from = it == exported_.end() ? 0 : std::min(it->second, cmp_to);
+        }
+        io.cmp_from = cmp_from;
+        io.cmp_to = cmp_to;
     }
     if (next_owns_idx) {
         io.idx_owner = -1;
         io.idx_ratio = 0;
         io.idx_from = io.idx_to = 0;
-        io.idx_k.clear();
     } else {
         io.idx_owner = sh_.idx_owner;
         io.idx_ratio = sh_.idx_ratio;
-        rows(sh_.idx_owner, 1, sh_.idx_ratio, sh_.idx_k, cfg_.idx_dim, io.idx_from, io.idx_to, io.idx_k);
+        if (sh_.idx_owner >= 0) {
+            idx_to = end / sh_.idx_ratio;
+            auto it = exported_.find(sh_.idx_owner * 2 + 1);
+            idx_from = it == exported_.end() ? 0 : std::min(it->second, idx_to);
+        }
+        io.idx_from = idx_from;
+        io.idx_to = idx_to;
     }
     // Per-call state of the rows the next stage runs. Its source layer may have run more rows than that. A stage that
     // starts at an index source recomputes its own top-k before any layer reads it, and one that starts at or before
@@ -4519,27 +4690,105 @@ void DeepseekV41Model::export_shared(DsStageState& io, int S) {
     const bool next_recomputes_keep = ds_stage_recomputes_keep(cfg_, le_);
     const int n = S - io.row0, pos0 = io.start_pos + io.row0;
     io.nc = next_recomputes_topk ? 0 : sh_.nc;
-    io.topk.resize((size_t)n * (size_t)io.nc);
     io.keep_tc = (!next_recomputes_keep && sh_.keep) ? sh_.keep_tc : 0;
     io.keep_nb = (!next_recomputes_keep && sh_.keep) ? sh_.keep_nb : 0;
-    io.keep.resize((size_t)n * (size_t)io.keep_nb);
-    if ((!io.topk.empty() && pos0 < sh_.topk_pos0) || (!io.keep.empty() && pos0 < sh_.keep_pos0))
+    if ((n * io.nc > 0 && pos0 < sh_.topk_pos0) ||
+        (io.keep_tc > 0 && io.keep_nb > 0 && n > 0 && pos0 < sh_.keep_pos0))
         throw std::runtime_error("Fail-closed: deepseek_v41 shared top-k / candidate mask starts after the rows handed on");
-    if (!io.topk.empty())
-        rt_->d2h(io.topk.data(), (uint8_t*)sh_.topk + (size_t)(pos0 - sh_.topk_pos0) * sh_.nc * 4, io.topk.size() * 4);
-    if (!io.keep.empty())
-        rt_->d2h(io.keep.data(), (uint8_t*)sh_.keep + (size_t)(pos0 - sh_.keep_pos0) * (size_t)io.keep_nb, io.keep.size());
+    if (io.row0 < row_in)
+        throw std::runtime_error("Fail-closed: deepseek_v41 stage hand-off rows start before the stream buffer");
+    const size_t H = (size_t)cfg_.H;
+    const size_t h_elems = (size_t)n * (size_t)cfg_.hc * H;
+    const size_t pm_elems = (size_t)n * (size_t)cfg_.hc;
+    const size_t cmp_elems = (size_t)(cmp_to - cmp_from) * (size_t)cfg_.head_dim;
+    const size_t idx_elems = (size_t)(idx_to - idx_from) * (size_t)cfg_.idx_dim;
+    // Direct P2P cache-row transfer when the stages share an accessible peer mirror: the receiver's rows are
+    // disjoint from the rows its current chunk reads, and the export sync below completes the copy before the next
+    // stage runs. Otherwise the cache rows go through the pinned host hand-off like h / pm.
+    bool p2p_cmp = false, p2p_idx = false;
+    // Read the next stage's already-allocated mirror directly (const lookup): the next stage may be reading the same
+    // map from its own thread on the previous chunk, and import_mirror() is a non-const accessor.
+    if (link_p2p_ && next_ != nullptr && cmp_elems > 0 && !next_owns_cmp) {
+        const auto& nm = next_->mirror_;
+        auto it = nm.find(sh_.cmp_owner * 2 + 0);
+        if (it != nm.end() && it->second != nullptr) {
+            void* mir = it->second;
+            make_peer_resident(mir, (size_t)(opt_.max_seq_len / sh_.cmp_ratio) * cfg_.head_dim * 2);
+            rt_->d2d((uint8_t*)mir + (size_t)cmp_from * cfg_.head_dim * 2,
+                     (const uint8_t*)sh_.cmp_kv + (size_t)cmp_from * cfg_.head_dim * 2, cmp_elems * 2);
+            p2p_cmp = true;
+        }
+    }
+    if (link_p2p_ && next_ != nullptr && idx_elems > 0 && !next_owns_idx) {
+        const auto& nm = next_->mirror_;
+        auto it = nm.find(sh_.idx_owner * 2 + 1);
+        if (it != nm.end() && it->second != nullptr) {
+            void* mir = it->second;
+            make_peer_resident(mir, (size_t)(opt_.max_seq_len / sh_.idx_ratio) * cfg_.idx_dim * 2);
+            rt_->d2d((uint8_t*)mir + (size_t)idx_from * cfg_.idx_dim * 2,
+                     (const uint8_t*)sh_.idx_k + (size_t)idx_from * cfg_.idx_dim * 2, idx_elems * 2);
+            p2p_idx = true;
+        }
+    }
+    const size_t cmp_elems_pin = p2p_cmp ? 0 : cmp_elems;
+    const size_t idx_elems_pin = p2p_idx ? 0 : idx_elems;
+    const size_t topk_elems = (size_t)n * (size_t)io.nc;
+    const size_t keep_elems = (size_t)n * (size_t)io.keep_nb;
+    auto al = [](size_t x) { return (x + 63) & ~(size_t)63; };
+    size_t off = 0;
+    io.pin_h_off = off;    off += al(h_elems * 2);
+    io.pin_pm_off = off;   off += al(pm_elems * 4);
+    io.pin_cmp_off = off;  off += al(cmp_elems_pin * 2);
+    io.pin_idx_off = off;  off += al(idx_elems_pin * 2);
+    io.pin_topk_off = off; off += al(topk_elems * 4);
+    io.pin_keep_off = off; off += al(keep_elems);
+    const size_t total = off;
+    // Double-buffered pinned hand-off arena: the next stage reads the lane of the previous chunk while this chunk
+    // exports into the other lane (both calls end with a device sync, so a lane's consumer is done before reuse).
+    const int lane = h_export_lane_ & 1;
+    h_export_lane_ = lane ^ 1;
+    if (total > h_export_cap_[lane] || h_export_pin_[lane] == nullptr) {
+        if (h_export_pin_[lane]) rt_->free_host(h_export_pin_[lane]);
+        h_export_pin_[lane] = rt_->alloc_host(std::max<size_t>(total, 64), 64);
+        h_export_cap_[lane] = std::max<size_t>(total, 64);
+    }
+    uint8_t* pb = static_cast<uint8_t*>(h_export_pin_[lane]);
+    io.pinned = true;
+    io.pin_base = pb;
+    io.h_elems = h_elems;
+    io.pm_elems = pm_elems;
+    io.cmp_elems = cmp_elems_pin;
+    io.idx_elems = idx_elems_pin;
+    io.topk_elems = topk_elems;
+    io.keep_elems = keep_elems;
+    const size_t hcH = (size_t)cfg_.hc * H;
+    if (h_elems)
+        rt_->d2h(pb + io.pin_h_off, (const uint8_t*)h + (size_t)(io.row0 - row_in) * hcH * 2, h_elems * 2);
+    if (pm_elems)
+        rt_->d2h(pb + io.pin_pm_off, (const uint8_t*)pm + (size_t)(io.row0 - row_in) * cfg_.hc * 4, pm_elems * 4);
+    if (cmp_elems_pin)
+        rt_->d2h(pb + io.pin_cmp_off, (const uint8_t*)sh_.cmp_kv + (size_t)cmp_from * cfg_.head_dim * 2, cmp_elems_pin * 2);
+    if (idx_elems_pin)
+        rt_->d2h(pb + io.pin_idx_off, (const uint8_t*)sh_.idx_k + (size_t)idx_from * cfg_.idx_dim * 2, idx_elems_pin * 2);
+    if (topk_elems)
+        rt_->d2h(pb + io.pin_topk_off, (const uint8_t*)sh_.topk + (size_t)(pos0 - sh_.topk_pos0) * sh_.nc * 4, topk_elems * 4);
+    if (keep_elems)
+        rt_->d2h(pb + io.pin_keep_off, (const uint8_t*)sh_.keep + (size_t)(pos0 - sh_.keep_pos0) * (size_t)io.keep_nb, keep_elems);
+    if (!next_owns_cmp && sh_.cmp_owner >= 0) exported_[sh_.cmp_owner * 2 + 0] = cmp_to;
+    if (!next_owns_idx && sh_.idx_owner >= 0) exported_[sh_.idx_owner * 2 + 1] = idx_to;
     rt_->sync();
 }
 
 void* DeepseekV41Model::import_mirror(int owner, int kind, int ratio, int width) {
-    auto& m = mirror_[owner * 2 + kind];
-    if (!m) {   // written by the previous stage's device over a link: a peer-written (uncompressed) buffer
-        const size_t bytes = (size_t)(opt_.max_seq_len / ratio) * width * 2;
-        m = rt_->alloc_device_peer(bytes, 256);
-        dev_owned_.push_back({m, bytes});
-        vram_hwm_ = std::max<uint64_t>(vram_hwm_, rt_->alloc_device_bytes_);
-    }
+    const int key = owner * 2 + kind;
+    auto it = mirror_.find(key);
+    if (it != mirror_.end() && it->second != nullptr) return it->second;
+    // written by the previous stage's device over a link: a peer-written (uncompressed) buffer
+    const size_t bytes = (size_t)(opt_.max_seq_len / ratio) * width * 2;
+    void* m = rt_->alloc_device_peer(bytes, 256);
+    dev_owned_.push_back({m, bytes});
+    vram_hwm_ = std::max<uint64_t>(vram_hwm_, rt_->alloc_device_bytes_);
+    mirror_[key] = m;
     return m;
 }
 
@@ -4582,22 +4831,31 @@ void DeepseekV41Model::import_shared(const DsStageState& io, void* h, void* pm, 
     }
     sh_.nc = io.nc;
     sh_.topk_pos0 = sh_.keep_pos0 = io.start_pos + io.row0;
-    if (io.nc > 0) sh_.topk = buf("ix_topk", io.topk.size() * 4);
+    if (io.nc > 0) sh_.topk = buf("ix_topk", (size_t)(io.pinned ? io.topk_elems : io.topk.size()) * 4);
     if (io.keep_nb > 0) {
-        sh_.keep = buf("ix_keep", io.keep.size());
+        sh_.keep = buf("ix_keep", io.pinned ? io.keep_elems : io.keep.size());
         sh_.keep_tc = io.keep_tc;
         sh_.keep_nb = io.keep_nb;
     }
-    const bool do_cmp = cmp_m && io.cmp_to > io.cmp_from;
-    const bool do_idx = idx_m && io.idx_to > io.idx_from;
-    const bool do_topk = !io.topk.empty();   // no row of this call for the stage: nothing to upload
-    const bool do_keep = !io.keep.empty();
-    if (Sin > 0) rt_->h2d(h, io.h.data(), io.h.size() * 2);
-    if (Sin > 0) rt_->h2d(pm, io.pm.data(), io.pm.size() * 4);
-    if (do_cmp)  rt_->h2d((uint8_t*)cmp_m + (size_t)io.cmp_from * c.head_dim * 2, io.cmp_kv.data(), io.cmp_kv.size() * 2);
-    if (do_idx)  rt_->h2d((uint8_t*)idx_m + (size_t)io.idx_from * c.idx_dim * 2, io.idx_k.data(), io.idx_k.size() * 2);
-    if (do_topk) rt_->h2d(sh_.topk, io.topk.data(), io.topk.size() * 4);
-    if (do_keep) rt_->h2d(sh_.keep, io.keep.data(), io.keep.size());
+    const size_t h_bytes = io.pinned ? io.h_elems * 2 : io.h.size() * 2;
+    const size_t pm_bytes = io.pinned ? io.pm_elems * 4 : io.pm.size() * 4;
+    const size_t cmp_bytes = io.pinned ? io.cmp_elems * 2 : io.cmp_kv.size() * 2;
+    const size_t idx_bytes = io.pinned ? io.idx_elems * 2 : io.idx_k.size() * 2;
+    const bool do_cmp = cmp_m && io.cmp_to > io.cmp_from && cmp_bytes > 0;
+    const bool do_idx = idx_m && io.idx_to > io.idx_from && idx_bytes > 0;
+    const bool do_topk = io.pinned ? (io.topk_elems > 0) : !io.topk.empty();
+    const bool do_keep = io.pinned ? (io.keep_elems > 0) : !io.keep.empty();
+    const size_t topk_bytes = io.pinned ? io.topk_elems * 4 : io.topk.size() * 4;
+    const size_t keep_bytes = io.pinned ? io.keep_elems : io.keep.size();
+    const uint8_t* pin = io.pinned ? io.pin_base : nullptr;
+    if (Sin > 0 && h_bytes > 0) rt_->h2d(h, io.pinned ? pin + io.pin_h_off : (const void*)io.h.data(), h_bytes);
+    if (Sin > 0 && pm_bytes > 0) rt_->h2d(pm, io.pinned ? pin + io.pin_pm_off : (const void*)io.pm.data(), pm_bytes);
+    if (do_cmp)  rt_->h2d((uint8_t*)cmp_m + (size_t)io.cmp_from * c.head_dim * 2,
+                          io.pinned ? pin + io.pin_cmp_off : (const void*)io.cmp_kv.data(), cmp_bytes);
+    if (do_idx)  rt_->h2d((uint8_t*)idx_m + (size_t)io.idx_from * c.idx_dim * 2,
+                          io.pinned ? pin + io.pin_idx_off : (const void*)io.idx_k.data(), idx_bytes);
+    if (do_topk) rt_->h2d(sh_.topk, io.pinned ? pin + io.pin_topk_off : (const void*)io.topk.data(), topk_bytes);
+    if (do_keep) rt_->h2d(sh_.keep, io.pinned ? pin + io.pin_keep_off : (const void*)io.keep.data(), keep_bytes);
     rt_->sync();
 }
 
@@ -4941,8 +5199,11 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
         import_link(*io, S);
         prof_acc_.xfer += pms(tx0);
     } else {
-        if (io->start_pos != start_pos || io->row0 != row_in || (int)io->h.size() != Sin * hcH ||
-            (int)io->pm.size() != Sin * c.hc)
+        const bool size_ok = io->pinned
+            ? (io->h_elems == (size_t)Sin * (size_t)hcH && io->pm_elems == (size_t)Sin * (size_t)c.hc &&
+               io->pin_base != nullptr)
+            : ((int)io->h.size() == Sin * hcH && (int)io->pm.size() == Sin * c.hc);
+        if (io->start_pos != start_pos || io->row0 != row_in || !size_ok)
             throw std::runtime_error("deepseek_v41: stage state does not match this call");
         const auto tx0 = pclock::now();
         import_shared(*io, h, pm, Sin);
@@ -5233,13 +5494,7 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
                 throw std::runtime_error("Fail-closed: deepseek_v41 stage ending at layer " + std::to_string(le_) +
                                          " does not hold the rows the next stage reads");
             io->row0 = row_out;
-            io->h.resize((size_t)(S - row_out) * hcH);
-            io->pm.resize((size_t)(S - row_out) * c.hc);
-            if (row_out < S) {
-                rt_->d2h(io->h.data(), (uint8_t*)h + (size_t)(row_out - row_in) * hcH * 2, io->h.size() * 2);
-                rt_->d2h(io->pm.data(), (uint8_t*)pm + (size_t)(row_out - row_in) * c.hc * 4, io->pm.size() * 4);
-            }
-            export_shared(*io, S);
+            export_shared(*io, S, h, pm, row_in);
         }
         prof_acc_.xfer += pms(tx0);
         ts_finish();
@@ -5459,9 +5714,13 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
     auto pms = [](pclock::time_point a) { return std::chrono::duration<double, std::milli>(pclock::now() - a).count(); };
     const auto tp0 = pclock::now();
     double t_kv = 0, t_blocks = 0, t_head = 0, t_markov = 0;
-    // 1. Update each MTP layer's win_kv with all n_acc newly accepted backbone hidden states (n_acc == 0 right after prefill)
-    dspark_ingest_hidden(n_acc, acc_start_pos);
-    if (prof_) { rt_->sync(); t_kv = pms(tp0); }
+    // 1. Update each MTP layer's win_kv with all n_acc newly accepted backbone hidden states. Right after prefill
+    // n_acc == 0: there is nothing to ingest, and a profiling sync here would only wait on any still-pending
+    // prefill/verify queue work, reporting it as a 350+ ms "kv" spike on the first draft.
+    if (n_acc > 0) {
+        dspark_ingest_hidden(n_acc, acc_start_pos);
+        if (prof_) { rt_->sync(); t_kv = pms(tp0); }
+    }
 
     const bool markov_gpu = !(std::getenv("XE_DSV41_MARKOV_CPU") && std::string(std::getenv("XE_DSV41_MARKOV_CPU")) == "1");
     std::vector<float> base_logits;

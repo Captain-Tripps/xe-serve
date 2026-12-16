@@ -29,6 +29,12 @@
 
 namespace xe2 {
 
+// Prefill expert admission: only a warm decode resident (true frequency > 0) may be demoted to RAM when a VRAM slot
+// is recycled. A cold victim (freq == 0) is streamed by the current prefill sweep and is never worth a D2H copy, even
+// when the host tier has a free slot.
+inline constexpr bool dsv41_prefill_demote_allowed(uint16_t ev_freq) noexcept { return ev_freq > 0u; }
+
+
 inline constexpr size_t kDsDecStripeMin = 512u << 10;
 inline constexpr size_t kDsDecStripeMax = 2u << 20;
 inline constexpr size_t kDsDecStripeStep = 256u << 10;

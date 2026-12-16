@@ -146,6 +146,14 @@ void check_plan(const Routing& r, int wave_max, const Dsv41MoePlan& plan) {
         prev_wave = bl.wave;
     }
     check(blocks_ok, "blocks are contiguous whole tiles of one wave within the limits");
+    // Strip byte cap: a block's distinct Strip items must fit <= 12 MiB (or be the single item when one item is larger).
+    for (const Dsv41MoeBlock& bl : plan.blocks) {
+        if (bl.n_strip_items <= 0) continue;
+        const size_t bytes = (size_t)bl.n_strip_items * (size_t)H * (size_t)I;
+        check(bl.n_strip_items == 1 || bytes <= kDsv41MoeStripMaxBytes,
+              "Strip items per block fit <= 12 MiB");
+        check(bl.n_strip_items <= kLim.max_strip_items, "Strip items within the per-block count limit");
+    }
     // renumbering: a permutation inside each block, Dec pairs first, tile order kept inside each family
     bool perm_ok = (int)plan.perm.size() == r.P;
     for (const Dsv41MoeBlock& bl : plan.blocks) {
@@ -292,6 +300,24 @@ void test_scratch_bound() {
           "w3 halves start 256-byte aligned");
 }
 
+void test_strip_byte_cap() {
+    std::mt19937 rng(4242u);
+    const Routing r = route(384, 4096, 0.8, rng);
+    Dsv41MoePlan plan;
+    check(dsv41_moe_plan(r.first, 384, H, I, kBits4, kOn, kLim, plan), "real-shape Strip plan");
+    // DeepSeek-V4.1 real experts are 11.25 MiB each: two would spill 22.5 MiB, so each Strip block has exactly 1 item.
+    check(plan.max_items == 1, "11.25 MiB experts run one Strip item per block inside the 12 MiB cap");
+    // Smaller experts still fill up to the 12 MiB byte cap instead of always serializing to one item.
+    const int sh = 1024, si = 1024;   // 1 MiB per item -> up to 8 items (also capped by the item-count limit)
+    Dsv41MoePlan small;
+    check(dsv41_moe_plan(r.first, 384, sh, si, kBits4, kOn, kLim, small), "small-expert Strip plan");
+    check(small.max_items > 1 && (size_t)small.max_items * (size_t)sh * (size_t)si <= kDsv41MoeStripMaxBytes,
+          "small Strip items pack under the 12 MiB cap");
+    for (const Dsv41MoeBlock& bl : small.blocks)
+        check(bl.n_strip_items <= 1 || (size_t)bl.n_strip_items * (size_t)sh * (size_t)si <= kDsv41MoeStripMaxBytes,
+              "small Strip block respects the byte cap");
+}
+
 }  // namespace
 
 int main() {
@@ -300,6 +326,7 @@ int main() {
     test_plans();
     test_plan_reuse();
     test_scratch_bound();
+    test_strip_byte_cap();
     std::printf("test_dsv41_moe_prefill_plan_cpu: %d checks passed\n", g_pass);
     return 0;
 }

@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -33,6 +34,7 @@
 namespace xe2 {
 
 class Dsv41EngramCoalescer;
+class DsEngramWorker;
 
 struct DsEngramHash {
     int n_layers = 0;            // engram layers
@@ -105,7 +107,7 @@ DsEngramLm4Header ds_engram_lm4_check_header(const uint8_t* bytes, uint64_t file
                                              int layer_id, const std::string& path);
 std::string ds_engram_lm4_filename(int layer_id);   // "engram_layer_<L>_lm4.bin"
 
-// Coalesced row I/O of one Engram layer since the last take_io_totals() (misses of batches of >= 32 rows; smaller
+// Coalesced row I/O of one Engram layer since the last take_io_totals() (misses of batches of >= 16 rows; smaller
 // fetches read row by row and are not counted).
 struct DsEngramIoTotals {
     uint64_t fetches = 0;           // coalesced fetch calls
@@ -159,6 +161,7 @@ public:
     uint64_t l3_hits() const { return l3_hits_; }
     uint64_t misses() const { return misses_; }
     bool io_stats() const { return io_stats_; }   // XE_DSV41_ENGRAM_STATS=1
+    void submit_worker_job(std::function<void()> job);   // persistent prefetch worker (internal)
     // Coalesced I/O totals of engram layer li since the last call; resets them. Same thread as fetch().
     DsEngramIoTotals take_io_totals(int li);
 
@@ -185,6 +188,7 @@ private:
     std::vector<DsEngramIoTotals> io_totals_;    // per table
     std::unique_ptr<MoePreadPool> pool_;
     std::vector<std::unique_ptr<Dsv41EngramCoalescer>> coalescers_;
+    std::unique_ptr<DsEngramWorker> pworker_;   // persistent background worker for DsEngramPrefetch jobs
     uint32_t take_slot();
 };
 
