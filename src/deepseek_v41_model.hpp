@@ -23,7 +23,9 @@
 #include "dsv41_decode_residency.hpp"
 #include "dsv41_moe_prefill_plan.hpp"
 #include "dsv41_exl3_group.hpp"
+#include "dsv41_residency_ext.hpp"
 #include "dsv41_sa_split.hpp"
+#include "dsv41_spec_hybrid.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "l0_runtime.hpp"
@@ -188,8 +190,10 @@ struct DsConfGate {
     bool admit(int i, double logit);
 };
 // XE_DSPARK_CONF (step_min; default 0.35 when routed experts are offloaded, else 0), XE_DSPARK_CONF_CUM (cum_min,
-// default 0) and XE_DSPARK_CONF_TEMP (one temperature, or a comma list per draft position). The two new variables
-// fail closed on anything that is not a finite number in range.
+// default kDsConfCumOffloadDefault when routed experts are offloaded, else 0; "0" turns it off) and
+// XE_DSPARK_CONF_TEMP (one temperature, or a comma list per draft position). The two new variables fail closed on
+// anything that is not a finite number in range.
+inline constexpr float kDsConfCumOffloadDefault = 0.35f;
 DsConfGate ds_conf_gate(bool offloading, const char* step_env, const char* cum_env, const char* temp_env);
 
 // Tight expert-slot packing over the byte capacity left after dense weights, mirrors, KV and reserves.
@@ -285,6 +289,9 @@ public:
                         std::vector<int>& out_drafts,
                         std::vector<std::vector<int>>& out_q_ids,
                         std::vector<std::vector<float>>& out_q_probs);
+    // The last dspark_propose(): blocks run (chained DSpark, src/dsv41_spec_hybrid.hpp), whether the gate stopped it,
+    // and the running acceptance product of its drafts.
+    const DsDsparkProposeInfo& dspark_last_info() const { return dspark_info_; }
     void save_hot_profile();
     // Pipeline link to the stage after this one (DeepseekV41Pipeline): the hand-off of a linked call goes into next's
     // inbox, by peer copy when p2p (both runtimes share one context and this device can reach next's memory), else through
@@ -320,8 +327,13 @@ public:
     uint64_t prefill_loan_need_bytes(int rows, bool chunked, int ctx_end) const;   // 0: no loan needed
     uint64_t prefill_loan_cap_bytes() const;                                         // 0: no pool can lend
     void begin_prefill_loan(int rows, bool chunked, int ctx_end);   // drops all scratch, then lends if needed
-    void end_prefill_loan();                                         // drops lent scratch and returns the slots
+    // Drops lent scratch and returns the slots. rehydrate (the end of a prefill, XE_DSV41_LOAN_REHYDRATE=1): the
+    // hottest RAM-tier experts are copied back into the free persistent slots (src/dsv41_residency_ext.hpp).
+    void end_prefill_loan(bool rehydrate = false);
     int lent_slots() const { return loan_.n_slots; }
+    uint64_t rehydrated_experts() const { return tc_.rehydrated; }
+    // XE_DSPARK_PIN_VRAM=1 and the DSpark expert pool fit fully resident.
+    bool dspark_pinned() const { return dspark_pinned_; }
     // Device bytes this stage allocated after setup, at their peak: scratch outside a loan, plus anything allocated late.
     uint64_t vram_growth_peak_bytes() const { return vram_hwm_ - vram_setup_bytes_; }
     uint64_t scratch_bytes() const { uint64_t n = 0; for (const auto& kv : scratch_) n += kv.second.bytes; return n; }
@@ -559,6 +571,7 @@ private:
         int vram_slots = 0;   // persistent slots [0, vram_slots) of the slab, mapped by vram_idx
         int prob_slots = 0;   // decode probation slots [vram_slots, vram_slots + prob_slots) of the slab, mapped by nothing
         int host_slots = 0;
+        bool dspark_pin = false;   // XE_DSPARK_PIN_VRAM=1: the DSpark MTP experts' own pool
         void* slab = nullptr;
         Dsv41DecodeResidency dec;
         std::unique_ptr<MoeHostTier> vram_idx, host_idx;
@@ -620,6 +633,7 @@ private:
         uint64_t prefetch_layers = 0, prefetch_experts = 0, prefetch_hits = 0;
         double nvme_ms = 0.0, repack_ms = 0.0, h2d_ms = 0.0;
         uint64_t prep_reuse = 0;   // EXL3 input rotations skipped (DsLin::suh_as_pair)
+        uint64_t rehydrated = 0;   // experts copied RAM -> VRAM when a prefill loan ended (XE_DSV41_LOAN_REHYDRATE)
     } tc_;
 
     // Opt-in diagnostics, read once at construction. XE_DSV41_PROF=1 prints one phase breakdown per stage call
@@ -646,8 +660,16 @@ private:
     // Copy-engine events of the probation -> RAM copies of streamed cold experts (ensure_resident): the copy engine
     // waits on kEvColdRepack, which the compute list signals after the repacks; the last copy signals kEvColdSaved.
     // cold_save_live_: such a batch is queued and its events may not be reset before kEvColdSaved is signalled.
-    static constexpr uint32_t kEvColdRepack = 7, kEvColdSaved = 8, kCopyEvents = 9;
+    // kEvRehydrate: the last RAM -> VRAM copy of a loan rehydration (end_prefill_loan); the compute list waits on it.
+    static constexpr uint32_t kEvColdRepack = 7, kEvColdSaved = 8, kEvRehydrate = 9, kCopyEvents = 10;
     bool cold_save_live_ = false;
+    // XE_DSV41_DEC_STRIPE_KB (0 = auto), XE_DSPARK_PIN_VRAM and XE_DSV41_LOAN_REHYDRATE (src/dsv41_residency_ext.hpp),
+    // read once at construction.
+    size_t dec_stripe_fixed_ = 0;
+    bool dspark_pin_vram_ = false;
+    bool dspark_pinned_ = false;
+    bool loan_rehydrate_ = true;
+    DsDsparkProposeInfo dspark_info_;
     DsDecodeStageStats dec_;
     std::vector<int> dec_keys_;               // ensure_resident: keys of the wave's misses (reused)
     std::vector<Dsv41MissPlan> dec_plan_;     // ensure_resident: their placement (reused)
@@ -784,7 +806,9 @@ private:
     // call uses the same value.
     struct AttnQuery { int first = 0; bool fresh = false; void* idx_win = nullptr; int nw = 0; int n_a = 0; };
     void attention(int l, const void* x, void* out, int S, int start_pos, const AttnQuery& q, bool for_verify = false);
-    void dspark_attention(Layer& y, const void* x, void* out, int B, int pos_next, void* idx_win, int nw);
+    // kv_out (optional): a copy of the block's B rows of window KV (chained DSpark blocks patch them into the ring).
+    void dspark_attention(Layer& y, const void* x, void* out, int B, int pos_next, void* idx_win, int nw,
+                          void* kv_out = nullptr);
     void moe(Layer& y, int l_dbg, const void* x, void* out, int S, DsExecPhase phase);
     void moe_exl3_grouped_prefill(Layer& y, const void* x, int S, int k, DsExecPhase phase, const std::vector<int>& experts,
                                   const Dsv41MoePlan& plan, int wave_max, void* d_tok, void* d_pw, void* d_ord, void* moe_acc);
@@ -871,6 +895,7 @@ public:
         stages_.back()->dspark_propose(next_tok, n_acc, acc_start_pos, draft_k, sp, sampler, greedy,
                                        out_drafts, out_q_ids, out_q_probs);
     }
+    const DsDsparkProposeInfo& dspark_last_info() const { return stages_.back()->dspark_last_info(); }
     void save_hot_profile() { for (auto& s : stages_) s->save_hot_profile(); }
     void reset();
     const DeepseekV41Config& config() const { return stages_.front()->config(); }

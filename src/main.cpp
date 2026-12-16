@@ -6531,66 +6531,121 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         std::vector<std::vector<float>> q_probs;
         std::vector<float> logits_all;
         const int block_sz = pipe.config().dspark_block_size;
-        const bool use_suffix_hybrid = !(std::getenv("XE_DSV41_SUFFIX_HYBRID") &&
-                                         std::string(std::getenv("XE_DSV41_SUFFIX_HYBRID")) == "0");
+        // Hybrid drafters (src/dsv41_spec_hybrid.hpp). Every drafted token is verified by the one target pass below.
+        //   XE_DSV41_SUFFIX_HYBRID (default 1): suffix index over the prompt and the committed stream.
+        //   XE_DSV41_SOLOSPEC_EXT (default 1): echo memory learned from every verify row + the Jacobi carry, used for a
+        //   long exact match, tail extension after a fully confident DSpark proposal and recycling after an early stop.
+        const bool use_suffix_hybrid = xe2::ds_env_switch("XE_DSV41_SUFFIX_HYBRID", std::getenv("XE_DSV41_SUFFIX_HYBRID"), true);
+        const bool use_solo_ext = xe2::ds_env_switch("XE_DSV41_SOLOSPEC_EXT", std::getenv("XE_DSV41_SOLOSPEC_EXT"), true);
         xe2::SuffixDrafter suffix_drafter(3, 6);
+        std::unique_ptr<xe2::DsEchoMemory> echo;
         if (use_suffix_hybrid) {
             std::vector<int> p_int(prompt.begin(), prompt.end());
             suffix_drafter.ingest(p_int.data(), p_int.size());
         }
+        if (use_solo_ext) {
+            echo = std::make_unique<xe2::DsEchoMemory>();
+            echo->ingest_prompt(prompt.data(), (int)prompt.size());
+        }
+        const xe2::SuffixDrafter* suf = use_suffix_hybrid ? &suffix_drafter : nullptr;
         int suffix_steps = 0, suffix_accepted = 0;
+        int echo_steps = 0, ext_steps = 0, ext_tokens = 0, recycle_steps = 0, chain_steps = 0;
+        std::vector<int> row_tgt;
+        int hyb[xe2::kDsDsparkMaxK];
+        // One serial target step (no drafts): the token after `tok`, fed to both history drafters.
+        auto serial_step = [&]() {
+            const int am = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
+            const int prev = tok;
+            tok = do_sample ? sampler.sample_one(logits.data(), vocab, sp) : am;
+            if (use_suffix_hybrid) suffix_drafter.ingest(&prev, 1);
+            if (echo) {
+                echo->learn_serial(prev, am);
+                echo->commit(prev);
+                echo->set_carry(-1);
+            }
+            ++pos;
+            gen.push_back(tok);
+            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
+        };
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
             const int rem = std::min(max_tokens - (int)gen.size(), max_seq - pos);
-            const int k_cur = std::min(dspark_k, std::min(block_sz, rem - 1));
+            // Up to 15 drafts: one verify pass holds kMaxVerify rows. --dspark above dspark_block_size chains blocks
+            // inside dspark_propose (XE_DSPARK_CHAIN).
+            const int k_cur = std::min(dspark_k, std::min(xe2::DeepseekV41Model::kMaxVerify - 1, rem - 1));
             if (k_cur < 1 || pos + block_sz > max_seq || pos + 1 + k_cur > max_seq) {
-                tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
-                if (do_sample) tok = sampler.sample_one(logits.data(), vocab, sp);
-                if (use_suffix_hybrid) suffix_drafter.ingest(&tok, 1);
-                ++pos;
-                gen.push_back(tok);
-                emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
+                serial_step();
                 continue;
             }
-            bool used_suffix = false;
+            // Most drafts any source may verify in this step (the hybrid drafters may exceed --dspark).
+            const int k_cap = std::min({xe2::DeepseekV41Model::kMaxVerify - 1, rem - 1, max_seq - pos - 1});
+            bool used_hist = false;   // the drafts came from history alone (no DSpark proposal this step)
             draft_toks.clear();
             q_ids.clear();
             q_probs.clear();
-            if (use_suffix_hybrid) {
-                const int max_suf = std::min({xe2::DeepseekV41Model::kMaxVerify - 1, rem - 1, max_seq - pos - 1});
-                if (max_suf > block_sz) {
-                    const auto sm = suffix_drafter.match_tail(&tok, 1, max_suf, /*min_match_n=*/4);
-                    if (sm.match_len >= 4 && sm.num_draft > block_sz) {
-                        auto td0 = std::chrono::steady_clock::now();
-                        pipe.dspark_ingest_hidden(n_acc_prev, acc_start_prev);
-                        draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
-                        draft_toks.reserve((size_t)sm.num_draft);
-                        for (int j = 0; j < sm.num_draft; ++j) {
-                            const int dt = sm.tokens[(size_t)j];
-                            draft_toks.push_back(dt);
-                            if (do_sample) {
-                                q_ids.push_back({dt});
-                                q_probs.push_back({1.0f});
-                            }
+            // Priority 1: a long exact continuation (suffix match >= 4, else echo contexts of order >= 4) longer than
+            // one DSpark block: no draft pass.
+            if (use_suffix_hybrid || echo) {
+                xe2::DsDraftSrc src = xe2::DsDraftSrc::Suffix;
+                const int n = xe2::ds_hybrid_long_match(suf, echo.get(), tok, k_cap, block_sz, hyb, src);
+                if (n > 0) {
+                    auto td0 = std::chrono::steady_clock::now();
+                    pipe.dspark_ingest_hidden(n_acc_prev, acc_start_prev);
+                    draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                    draft_toks.assign(hyb, hyb + n);
+                    if (do_sample) {
+                        for (int j = 0; j < n; ++j) {
+                            q_ids.push_back({hyb[j]});
+                            q_probs.push_back({1.0f});
                         }
-                        used_suffix = true;
-                        ++suffix_steps;
                     }
+                    used_hist = true;
+                    if (src == xe2::DsDraftSrc::Suffix) ++suffix_steps;
+                    else ++echo_steps;
                 }
             }
-            if (!used_suffix) {
+            if (!used_hist) {
                 auto td0 = std::chrono::steady_clock::now();
                 pipe.dspark_propose(tok, n_acc_prev, acc_start_prev, k_cur, sp, sampler, !do_sample, draft_toks, q_ids, q_probs);
                 draft_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                const xe2::DsDsparkProposeInfo& info = pipe.dspark_last_info();
+                if (info.blocks > 1) ++chain_steps;
+                int k_dsp = (int)draft_toks.size();
+                if (!info.gate_stopped && k_dsp > 0 && k_dsp < k_cap && (use_suffix_hybrid || echo)) {
+                    // Priority 2: every DSpark draft passed the gate; append the exact continuation of
+                    // [tok, d_0 .. d_{k-1}] (suffix match >= 3, else echo contexts of order >= 3) with q = 1.
+                    xe2::DsDraftSrc src = xe2::DsDraftSrc::Suffix;
+                    const int n = xe2::ds_hybrid_tail_extend(suf, echo.get(), tok, draft_toks.data(), k_dsp, k_cap - k_dsp, hyb, src);
+                    for (int j = 0; j < n; ++j) {
+                        draft_toks.push_back(hyb[j]);
+                        if (do_sample) {
+                            q_ids.push_back({hyb[j]});
+                            q_probs.push_back({1.0f});
+                        }
+                    }
+                    if (n > 0) { ++ext_steps; ext_tokens += n; }
+                } else if (info.gate_stopped && k_dsp < 2 && echo) {
+                    // Priority 3: the gate stopped DSpark early; recycle a >= 3-token chain from earlier verify rows
+                    // (the carry may lead it). A chain that starts with the DSpark draft keeps that draft's q.
+                    const int n = xe2::ds_hybrid_recycle(echo.get(), tok, k_cap, hyb);
+                    if (n > 0) {
+                        const int keep = (k_dsp == 1 && hyb[0] == draft_toks[0]) ? 1 : 0;
+                        draft_toks.resize((size_t)keep);
+                        if (do_sample) { q_ids.resize((size_t)keep); q_probs.resize((size_t)keep); }
+                        for (int j = keep; j < n; ++j) {
+                            draft_toks.push_back(hyb[j]);
+                            if (do_sample) {
+                                q_ids.push_back({hyb[j]});
+                                q_probs.push_back({1.0f});
+                            }
+                        }
+                        ++recycle_steps;
+                    }
+                }
             }
             const int k_got = (int)draft_toks.size();
             if (k_got < 1) {
-                tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
-                if (do_sample) tok = sampler.sample_one(logits.data(), vocab, sp);
-                if (use_suffix_hybrid) suffix_drafter.ingest(&tok, 1);
-                ++pos;
-                gen.push_back(tok);
-                emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
+                serial_step();
                 continue;
             }
             std::vector<int32_t> verify_ids;
@@ -6602,13 +6657,23 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             total_drafted += k_got;
             ++dspark_steps;
+            // The target's argmax on every row: the greedy selection, and what the echo memory learns (accepted and
+            // rejected rows alike). Without the echo memory greedy reads only the rows it walks.
+            row_tgt.assign((size_t)(k_got + 1), -1);
+            if (echo)
+                for (int j = 0; j <= k_got; ++j) row_tgt[(size_t)j] = argmax_row(logits_all.data() + (size_t)j * vocab);
+            auto tgt_of = [&](int j) {
+                int& t = row_tgt[(size_t)j];
+                if (t < 0) t = argmax_row(logits_all.data() + (size_t)j * vocab);
+                return t;
+            };
             int n_draft_acc = 0;
             int next_tok = 0;
             bool rejected = false;
             for (int j = 0; j < k_got; ++j) {
                 const float* row = logits_all.data() + (size_t)j * vocab;
                 if (!do_sample) {
-                    const int target_tok = argmax_row(row);
+                    const int target_tok = tgt_of(j);
                     if (target_tok == draft_toks[(size_t)j]) {
                         ++n_draft_acc;
                     } else {
@@ -6633,10 +6698,10 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             }
             if (!rejected) {
                 const float* bonus_row = logits_all.data() + (size_t)k_got * vocab;
-                next_tok = do_sample ? sampler.sample_one(bonus_row, vocab, sp) : argmax_row(bonus_row);
+                next_tok = do_sample ? sampler.sample_one(bonus_row, vocab, sp) : tgt_of(k_got);
             }
             total_accepted += n_draft_acc;
-            if (used_suffix) suffix_accepted += n_draft_acc;
+            if (used_hist) suffix_accepted += n_draft_acc;
             const int n_acc_step = n_draft_acc + 1;
             pipe.rollback(pos + n_acc_step);
             acc_start_prev = pos;
@@ -6645,6 +6710,13 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             if (use_suffix_hybrid) {
                 suffix_drafter.ingest(&tok, 1);
                 if (n_draft_acc > 0) suffix_drafter.ingest(draft_toks.data(), (size_t)n_draft_acc);
+            }
+            if (echo) {
+                echo->learn_pass(verify_ids.data(), k_got + 1, row_tgt.data());
+                echo->commit(tok);
+                for (int j = 0; j < n_draft_acc; ++j) echo->commit(draft_toks[(size_t)j]);
+                // Jacobi carry: the target's token on the row after the rejected draft (that row saw the rejected token).
+                echo->set_carry(rejected && n_draft_acc + 1 <= k_got ? row_tgt[(size_t)(n_draft_acc + 1)] : -1);
             }
             for (int j = 0; j < n_draft_acc && !hit_eos && (int)gen.size() < max_tokens; ++j) {
                 const int em = draft_toks[(size_t)j];
@@ -6657,7 +6729,11 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             }
             tok = next_tok;
         }
-        (void)suffix_steps; (void)suffix_accepted;
+        if (!io.quiet && dspark_steps > 0) {
+            std::printf("\n[dsv41-hybrid] steps=%d chain=%d suffix=%d echo=%d (accepted %d) ext=%d (+%d tok) recycle=%d",
+                        dspark_steps, chain_steps, suffix_steps, echo_steps, suffix_accepted, ext_steps, ext_tokens,
+                        recycle_steps);
+        }
     } else {
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
@@ -6720,7 +6796,7 @@ static void print_usage() {
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
-        "           [--dspark 1..7] [--suffix-draft 1..15] [--prefill-chunk N (DeepSeek-V4.1 up to 49152; Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark N (Inkling-2 1..7; DeepSeek-V4.1 0..15)] [--suffix-draft 1..15] [--prefill-chunk N (DeepSeek-V4.1 up to 49152; Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -6829,7 +6905,8 @@ static void print_usage() {
         "  - DeepSeek-V4.1-Flash 1017/1214 (EXL3 mul1, native FP8 + MXFP4, or XeBit3 experts / FP8 or LM4 Engram):\n"
         "      --pp N|auto --devices all|<csv> --expert-vram-slots N --moe-host-gb GiB|auto\n"
         "      --engram-dir <dir> (repeatable) --engram-format auto|fp8|lm4 --vram-cap <GiB>\n"
-        "      --yoco-prefill-keep N (0 = every layer runs every prompt token) --yoco-prefill-mode exact|compact\n");
+        "      --yoco-prefill-keep N (0 = every layer runs every prompt token) --yoco-prefill-mode exact|compact\n"
+        "      --dspark 0..15 (default dspark_block_size; above it the DSpark blocks chain, XE_DSPARK_CHAIN)\n");
 }
 
 static std::atomic<xe2::launcher::LauncherServer*> g_active_launcher{nullptr};
@@ -7690,8 +7767,9 @@ static int run_main(int argc, char** original_argv) {
                                  std::to_string(xe2::kDsPrefillMaxChunk));
     }
     if (dsv41_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
-        throw std::runtime_error("deepseek_v41 supports --pp N|auto (not --tp / --pp-split) and --dspark 0..5, batch 1, no --moe-cache-slots / --dflash / --loop");
+        throw std::runtime_error("deepseek_v41 supports --pp N|auto (not --tp / --pp-split) and --dspark 0..15, batch 1, no --moe-cache-slots / --dflash / --loop");
     }
+    if (dsv41_type && dspark_set) xe2::ds_dspark_check_k(dspark_k);
     // Vision residency. The flag is a request and fails closed when the checkpoint cannot honour it; the environment
     // alone is a default. Resolved once: the auto-sizers and both serving paths read it.
     std::string vision_weights_path = (qwen4_moe_type && !no_vision)
@@ -8475,10 +8553,11 @@ static int run_main(int argc, char** original_argv) {
         if (dspark_set) {
             if (dspark_k > 0) {
                 if (!pipe.has_dspark()) throw std::runtime_error("deepseek_v41: --dspark requested but checkpoint has no mtp.* DSpark weights");
-                if (dspark_k > pipe.config().dspark_block_size) {
-                    throw std::runtime_error("deepseek_v41: --dspark " + std::to_string(dspark_k) +
-                                             " exceeds dspark_block_size=" + std::to_string(pipe.config().dspark_block_size));
-                }
+                // Up to 15 drafts (16 exact verify rows): above dspark_block_size the DSpark blocks chain
+                // (XE_DSPARK_CHAIN, src/dsv41_spec_hybrid.hpp). Fail closed on bad chain variables before serving.
+                xe2::ds_dspark_check_k(dspark_k);
+                (void)xe2::ds_dspark_chain_resolve(std::getenv("XE_DSPARK_CHAIN"), std::getenv("XE_DSPARK_CHAIN_CUM"),
+                                                   dspark_k, pipe.config().dspark_block_size);
                 eff_dspark_k = dspark_k;
             }
         } else if (pipe.has_dspark()) {

@@ -609,6 +609,8 @@ uint64_t ds_scratch_bound_bytes(const DsScratchParams& p) {
             b += B * H * 2 * 3;                             // ds_xcol/ds_xnrm + the second hcH copy of ds_h_a/b
             b += B * (uint64_t)c.vocab * 2;                 // out_f32 bf16 staging for M <= 16
             b += (uint64_t)c.dspark_markov_rank * 2;
+            // chained DSpark blocks: ds_chain_kv (draft KV of every block) + ds_chain_bak (ring rows they replace)
+            b += 2ull * (uint64_t)c.dspark_n_layers * (uint64_t)ds_dspark_chain_rows((int)B) * hd * 2;
         }
     }
     b += 1ull << 20;   // alignment slack across buf() names
@@ -852,7 +854,7 @@ void DeepseekV41Model::begin_prefill_loan(int rows, bool chunked, int ctx_end) {
     tc_.loan_slots_max = std::max<uint64_t>(tc_.loan_slots_max, (uint64_t)n);
 }
 
-void DeepseekV41Model::end_prefill_loan() {
+void DeepseekV41Model::end_prefill_loan(bool rehydrate) {
     if (loan_.n_slots == 0) return;
     if (use_bcs_) rt_->sync_bcs();
     rt_->sync();
@@ -874,6 +876,43 @@ void DeepseekV41Model::end_prefill_loan() {
         if (ep.vram_idx->hold_count(s) > 0) ep.vram_idx->release_hold(s);
     }
     loan_ = SlabLoan{};
+    if (!rehydrate || !loan_rehydrate_ || ep.fmt != Layer::ExpertFmt::Exl3 || !ep.host_idx) return;
+    // XE_DSV41_LOAN_REHYDRATE: the loan left its slots empty. Refill the free persistent slots with the hottest RAM-tier
+    // experts now (RAM -> VRAM on the copy engine, no checkpoint read) instead of one NVMe miss at a time in decode.
+    // Both queues are drained above, so nothing queued still reads a slot or host slot the plan reuses. The compute
+    // list waits for the last copy before any later kernel can read a rehydrated slot.
+    ++epoch_;
+    const std::vector<DsRehydrateItem> plan = ds_plan_loan_rehydrate(*ep.vram_idx, *ep.host_idx, epoch_, ep.vram_slots);
+    if (plan.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    try {
+        if (use_bcs_) {
+            ze_event_handle_t ev = rt_->copy_event(kEvRehydrate);
+            rt_->event_host_reset(ev);
+            for (size_t i = 0; i < plan.size(); ++i) {
+                const auto& it = plan[i];
+                const uint8_t* hsrc = ep.host_chunks[(size_t)it.hs / 256] + (size_t)(it.hs % 256) * ep.slot_bytes;
+                rt_->h2d_bcs((uint8_t*)ep.slab + (size_t)it.vs * ep.slot_bytes, hsrc, ep.slot_bytes,
+                             i + 1 == plan.size() ? ev : nullptr);
+            }
+            rt_->ccs_wait(ev);
+        } else {
+            for (const auto& it : plan) {
+                const uint8_t* hsrc = ep.host_chunks[(size_t)it.hs / 256] + (size_t)(it.hs % 256) * ep.slot_bytes;
+                rt_->h2d((uint8_t*)ep.slab + (size_t)it.vs * ep.slot_bytes, hsrc, ep.slot_bytes);
+            }
+        }
+    } catch (...) {
+        // A failed copy leaves the indexes pointing at slots without their bytes: drop both, as any failed load does.
+        try { if (use_bcs_) rt_->sync_bcs(); rt_->sync(); } catch (...) {}
+        ep.vram_idx->reset();
+        ep.host_idx->reset();
+        ep.dec.prob.reset();
+        cold_save_live_ = false;
+        throw;
+    }
+    tc_.rehydrated += plan.size();
+    tc_.h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 static void h2d_chunked(L0Runtime& rt, void* dst_dev, const void* src_host, size_t nbytes) {
@@ -1232,6 +1271,9 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     dec_promote_ = dsv41_parse_dec_promote(std::getenv("XE_DSV41_DEC_PROMOTE"));
     dec_cold_promote_ = dsv41_parse_dec_cold_promote(std::getenv("XE_DSV41_DEC_COLD_PROMOTE"));
     dec_host_tie_ = ds_parse_env_flag("XE_DSV41_DEC_HOST_TIE", true);
+    dec_stripe_fixed_ = ds_parse_dec_stripe(std::getenv("XE_DSV41_DEC_STRIPE_KB"));
+    dspark_pin_vram_ = ds_parse_switch("XE_DSPARK_PIN_VRAM", std::getenv("XE_DSPARK_PIN_VRAM"), false);
+    loan_rehydrate_ = ds_parse_switch("XE_DSV41_LOAN_REHYDRATE", std::getenv("XE_DSV41_LOAN_REHYDRATE"), true);
     if (opt_.max_seq_len < 16) throw std::runtime_error("deepseek_v41: max_seq_len too small");
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const int r = cfg_.compress_ratios[(size_t)l];
@@ -1891,7 +1933,12 @@ void DeepseekV41Model::setup_experts() {
             sb = moe_align_up(off);
             if (part_off_.empty()) part_off_ = po;
         }
-        const uint64_t pkey = ((uint64_t)static_cast<int>(yp->expert_fmt) << 56) | (uint64_t)sb;
+        const bool is_mtp = !dspark_.layers.empty() && yp >= dspark_.layers.data() &&
+                            yp < dspark_.layers.data() + dspark_.layers.size();
+        const uint64_t pkey = ((uint64_t)static_cast<int>(yp->expert_fmt) << 56) | (uint64_t)sb |
+                              // XE_DSPARK_PIN_VRAM=1: the DSpark MTP experts form their own pool, sized fully resident
+                              // below when the budget allows (bit 55 is far above any slot size).
+                              ((dspark_pin_vram_ && is_mtp) ? (1ull << 55) : 0ull);
         auto it = key_to_pool.find(pkey);
         int pid = -1;
         if (it == key_to_pool.end()) {
@@ -1901,6 +1948,7 @@ void DeepseekV41Model::setup_experts() {
             ep.fmt = yp->expert_fmt;
             ep.part_off = std::move(po);
             ep.slot_bytes = sb;
+            ep.dspark_pin = dspark_pin_vram_ && is_mtp;
             expert_pools_.push_back(std::move(ep));
         } else {
             pid = it->second;
@@ -1953,8 +2001,17 @@ void DeepseekV41Model::setup_experts() {
     } else {
         std::vector<DsPoolDemand> demand;
         demand.reserve(expert_pools_.size());
-        for (const auto& ep : expert_pools_) demand.push_back({ep.slot_bytes, ep.total_experts});
-        packed_slots = ds_pack_expert_slots(demand, cap);
+        std::vector<bool> pinned;
+        for (const auto& ep : expert_pools_) {
+            demand.push_back({ep.slot_bytes, ep.total_experts});
+            pinned.push_back(ep.dspark_pin);
+        }
+        bool pin_fit = false;
+        packed_slots = ds_pack_expert_slots_pinned(demand, pinned, cap,
+            [](const std::vector<DsPoolDemand>& d, uint64_t b) { return ds_pack_expert_slots(d, b); }, &pin_fit);
+        dspark_pinned_ = pin_fit;
+        if (dspark_pin_vram_ && !pin_fit && dspark_.loaded)
+            std::fprintf(stderr, "[dsv41] XE_DSPARK_PIN_VRAM=1: the DSpark experts do not fit resident; packed proportionally\n");
     }
     // Host-tier slots of an offloading pool that keeps `vram_slots` persistent slots. The budget is split by the
     // missing expert bytes of each pool; a strict exclusive EXL3 pool never gets more host slots than missing experts.
@@ -2665,9 +2722,18 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                 // Allocate 1 lane when n_chunks == 1, 2 lanes when n_chunks > 1 (zero extra VRAM for single-chunk decode!)
                 const int n_lanes = (n_chunks > 1 && use_bcs_) ? 2 : 1;
                 void* d_stage[2] = {nullptr, nullptr};
+                // Decode: size the lane for the largest chunk this wave could need (min(12, wave experts) slots) on
+                // first use, so a later wave with one more cold expert does not regrow it (a regrow drains both
+                // queues and re-imports the host lane in the middle of a decode step).
+                size_t host_lane = max_host_lane, dev_lane = max_dev_lane;
+                if (!is_prefill) {
+                    const size_t n_max = std::min<size_t>(kChunkExperts, experts.size());
+                    host_lane = std::max(host_lane, kMoeIoAlign + n_max * moe_align_up(ep.slot_bytes + 2 * kMoeIoAlign));
+                    dev_lane = std::max(dev_lane, n_max * moe_align_up(ep.slot_bytes, 256));
+                }
                 for (int l = 0; l < n_lanes; ++l) {
-                    ensure_exl3_host_stage(l, max_host_lane);
-                    d_stage[l] = buf(l == 0 ? "exl3_gpu_stage_0" : "exl3_gpu_stage_1", max_dev_lane);
+                    ensure_exl3_host_stage(l, host_lane);
+                    d_stage[l] = buf(l == 0 ? "exl3_gpu_stage_0" : "exl3_gpu_stage_1", dev_lane);
                 }
 
                 bool sample_read = false;
@@ -2681,51 +2747,20 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                             return !se.pf && em.contiguous && em.ext_bytes >= MoeReadPolicy::default_stripe &&
                                    shard_fd_dir_[em.ext_file_idx] >= 0;
                         });
-                    const size_t stripe = sample_read ? ep.read_policy.stripe() : MoeReadPolicy::default_stripe;
+                    // Decode reads 1..12 experts per wave: split the chunk into about one read per I/O thread so even a
+                    // single cold expert keeps several reads in flight (XE_DSV41_DEC_STRIPE_KB, src/dsv41_residency_ext.hpp).
+                    const size_t stripe = sample_read ? ep.read_policy.stripe()
+                        : is_prefill ? MoeReadPolicy::default_stripe
+                                     : ds_decode_cold_stripe(plans[ch].dev_bytes, opt_.io_threads, dec_stripe_fixed_);
                     jobs.reserve(plans[ch].dev_bytes / stripe + 2 * entries.size());
                     for (const auto& se : plans[ch].entries) {
                         if (se.pf) continue;
                         const auto& em = y.exl3_meta[(size_t)se.expert];
                         if (em.contiguous) {
                             const int fdd = shard_fd_dir_[em.ext_file_idx];
-                            const uint64_t a = em.ext_file_off & ~(uint64_t)(kMoeIoAlign - 1);
-                            const size_t skew = (fdd >= 0) ? (size_t)(em.ext_file_off - a) : 0;
-                            uint8_t* dst = h_exl3_stage_[lane] + se.host_off;
-                            if (fdd >= 0) {
-                                const size_t tot_len = moe_align_up(skew + em.ext_bytes);
-                                for (size_t soff = 0; soff < tot_len; soff += stripe) {
-                                    const size_t slen = std::min(stripe, tot_len - soff);
-                                    const size_t s_skew = (soff == 0) ? skew : 0;
-                                    const size_t log_start = (soff > skew) ? (soff - skew) : 0;
-                                    if (log_start >= em.ext_bytes) break;
-                                    const size_t sneed = std::min(slen - s_skew, em.ext_bytes - log_start);
-                                    if (sneed == 0) continue;
-                                    MoePreadPool::Job j;
-                                    j.fd = fdd;
-                                    j.fd_buf = shard_fd_buf_[em.ext_file_idx];
-                                    j.direct = true;
-                                    j.off = a + soff;
-                                    j.skew = s_skew;
-                                    j.len = slen;
-                                    if (zero_bounce) {
-                                        j.dst = h_exl3_stage_[lane] + se.host_aligned_off + soff;
-                                        j.copy_to = nullptr;
-                                    } else {
-                                        j.dst = nullptr;
-                                        j.copy_to = dst + log_start - s_skew;
-                                    }
-                                    j.need = sneed;
-                                    jobs.push_back(j);
-                                }
-                            } else {
-                                MoePreadPool::Job j;
-                                j.fd = shard_fd_buf_[em.ext_file_idx];
-                                j.off = em.ext_file_off;
-                                j.len = em.ext_bytes;
-                                j.dst = dst;
-                                j.need = em.ext_bytes;
-                                jobs.push_back(j);
-                            }
+                            ds_stripe_extent_jobs(fdd, shard_fd_buf_[em.ext_file_idx], em.ext_file_off, em.ext_bytes, stripe,
+                                                  zero_bounce, h_exl3_stage_[lane] + se.host_aligned_off,
+                                                  h_exl3_stage_[lane] + se.host_off, jobs);
                         } else {
                             const auto& parts = y.experts[(size_t)se.expert];
                             for (int q = 0; q < 9; ++q) {
@@ -3532,7 +3567,8 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
 }
 
 // DSparkAttention (model.py): draft block of B tokens at pos_next attending over [win_kv (win), kv_block (B)].
-void DeepseekV41Model::dspark_attention(Layer& y, const void* x, void* out, int B, int pos_next, void* idx_win, int nw) {
+void DeepseekV41Model::dspark_attention(Layer& y, const void* x, void* out, int B, int pos_next, void* idx_win, int nw,
+                                        void* kv_out) {
     const auto& c = cfg_;
     const int nh = c.n_heads, hd = c.head_dim, win = c.window;
     void* qa = buf("at_qa", (size_t)B * c.q_lora * 2);
@@ -3549,6 +3585,7 @@ void DeepseekV41Model::dspark_attention(Layer& y, const void* x, void* out, int 
     rmsnorm(kvr, y.kv_norm, kv, B, hd);
     rope(kv, rope_main_, B, hd, 1, pos_next, 1, false);
     act_qdq(kv, B, hd);
+    if (kv_out) rt_->d2d(kv_out, kv, (size_t)B * hd * 2);
 
     void* kv_cat = buf("at_kv_cat", (size_t)(win + B) * hd * 2);
     rt_->d2d(kv_cat, y.win_kv, (size_t)win * hd * 2);
@@ -5384,9 +5421,13 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
     if (!dspark_.loaded) throw std::runtime_error("deepseek_v41: dspark_propose called without loaded DSpark weights");
     const auto& c = cfg_;
     const int B = c.dspark_block_size;
-    const int K_out = std::max(1, std::min(draft_k, B));
-    const int H = c.H, hcH = c.hc * H, win = c.window, V = c.vocab, mr = c.dspark_markov_rank;
+    const int K_out = std::max(1, std::min(draft_k, B));   // block 0; chained blocks add up to kDsDsparkMaxK in all
+    const int H = c.H, hcH = c.hc * H, win = c.window, V = c.vocab, mr = c.dspark_markov_rank, hd = c.head_dim;
     const int pos_next = acc_start_pos + n_acc;
+    dspark_info_ = DsDsparkProposeInfo{};
+    // Read per call like the gate below. Parsed (and failing closed) even when the request fits one block.
+    const DsDsparkChain chain = ds_dspark_chain_resolve(std::getenv("XE_DSPARK_CHAIN"), std::getenv("XE_DSPARK_CHAIN_CUM"),
+                                                        draft_k, B);
     if (pos_next + B > opt_.max_seq_len) {
         out_drafts.clear();
         out_q_ids.clear();
@@ -5397,73 +5438,11 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
     using pclock = std::chrono::steady_clock;
     auto pms = [](pclock::time_point a) { return std::chrono::duration<double, std::milli>(pclock::now() - a).count(); };
     const auto tp0 = pclock::now();
-    double t_kv = 0, t_blocks = 0, t_head = 0;
+    double t_kv = 0, t_blocks = 0, t_head = 0, t_markov = 0;
     // 1. Update each MTP layer's win_kv with all n_acc newly accepted backbone hidden states (n_acc == 0 right after prefill)
     dspark_ingest_hidden(n_acc, acc_start_pos);
-
     if (prof_) { rt_->sync(); t_kv = pms(tp0); }
-    const auto tb0 = pclock::now();
-    // 2. Draft block on the device: h = [next_tok, noise, .., noise] x hc copies, pm = (1, 0, .., 0) per token and the
-    //    non-causal window index list [0 .. min(win, pos_next) - 1, win .. win + B - 1]. No host staging, no sync: the
-    //    next token's row comes from the device embedding (first stage) or one H-row copy from the mmap.
-    void* h = buf("ds_h_a", (size_t)B * hcH * 2);
-    void* h2 = buf("ds_h_b", (size_t)B * hcH * 2);
-    void* pm = buf("ds_pm_a", (size_t)B * c.hc * 4);
-    void* pm_next = buf("ds_pm_b", (size_t)B * c.hc * 4);
-    const int n_win = std::min(win, pos_next);
-    const int nw = n_win + B;
-    void* d_iw = buf("ds_idx_win", (size_t)B * (win + B) * 4);   // sized for the largest nw: never regrows
-    const void* tok_row = nullptr;
-    if (embed_) {
-        tok_row = (const uint8_t*)embed_ + (size_t)next_tok * H * 2;
-    } else {
-        void* d_tok_row = buf("ds_tok_row", (size_t)H * 2);
-        read_tensor_row_bf16(dspark_.embed_tv, next_tok, H, dspark_.h_stage);
-        rt_->h2d(d_tok_row, dspark_.h_stage, (size_t)H * 2);   // h_stage is model-owned USM; the MoE router sync follows
-        tok_row = d_tok_row;
-    }
-    rt_->launch(K("dsv41_dspark_block_init"), (uint32_t)((std::max(H, nw) + 255) / 256), (uint32_t)B, 1u, 256u, 1u, 1u,
-                tok_row, dspark_.d_noise_row, h, pm, d_iw, H, n_win, win, nw);
 
-    // 3. Run the 3 DSpark MTP transformer blocks
-    void* pre_a = buf("pre_a", (size_t)B * 16), *post_a = buf("post_a", (size_t)B * 16), *comb_a = buf("comb_a", (size_t)B * 64);
-    void* post_f = buf("post_f", (size_t)B * 16), *comb_f = buf("comb_f", (size_t)B * 64);
-    void* xa = buf("x_a", (size_t)B * H * 2);
-    void* xn = buf("x_n", (size_t)B * H * 2);
-    void* sub = buf("x_sub", (size_t)B * H * 2);
-    for (int m = 0; m < c.dspark_n_layers; ++m) {
-        Layer& y = dspark_.layers[(size_t)m];
-        rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)B, 1, 1, 256, 1, 1, h, y.hc_attn_fn, y.hc_attn_scale, y.hc_attn_base,
-                   pre_a, post_a, comb_a, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);
-        rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, h, pm, xa, H);
-        rmsnorm(xa, y.attn_norm, xn, B, H);
-        dspark_attention(y, xn, sub, B, pos_next, d_iw, nw);
-        rt_->launch(K("dsv41_hc_post"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, sub, h, post_a, comb_a, h2, H);
-        std::swap(h, h2);
-
-        rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)B, 1, 1, 256, 1, 1, h, y.hc_ffn_fn, y.hc_ffn_scale, y.hc_ffn_base,
-                   pm_next, post_f, comb_f, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);
-        rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, h, pre_a, xa, H);
-        rmsnorm(xa, y.ffn_norm, xn, B, H);
-        moe(y, -1, xn, sub, B, DsExecPhase::Draft);
-        rt_->launch(K("dsv41_hc_post"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, sub, h, post_f, comb_f, h2, H);
-        std::swap(h, h2);
-        std::swap(pm, pm_next);
-    }
-
-    if (prof_) { rt_->sync(); t_blocks = pms(tb0); }
-    const auto th0 = pclock::now();
-    // 4. Collapse + out_norm + shared LM head for all B positions
-    void* x_col = buf("ds_xcol", (size_t)B * H * 2);
-    void* x_nrm = buf("ds_xnrm", (size_t)B * H * 2);
-    rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, h, pm, x_col, H);
-    rmsnorm(x_col, dspark_.out_norm, x_nrm, B, H);
-    void* lg = buf("ds_logits", (size_t)B * V * 4);
-    if (head_exl3_.w_pack != nullptr) {
-        exl3_linear_raw(x_nrm, head_exl3_.w_pack, head_exl3_.suh, head_exl3_.svh, lg, B, V, H, head_exl3_.bits2, true);
-    } else {
-        bf16_linear(x_nrm, head_, lg, B, V, H, true);
-    }
     const bool markov_gpu = !(std::getenv("XE_DSV41_MARKOV_CPU") && std::string(std::getenv("XE_DSV41_MARKOV_CPU")) == "1");
     std::vector<float> base_logits;
     bool offloading = false;
@@ -5471,18 +5450,103 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
     // Read per call: a test or a tuning run changes the variables between prompts.
     DsConfGate gate = ds_conf_gate(offloading, std::getenv("XE_DSPARK_CONF"), std::getenv("XE_DSPARK_CONF_CUM"),
                                    std::getenv("XE_DSPARK_CONF_TEMP"));
-    const bool use_conf = gate.active() && (int)dspark_.conf_w.size() == H + mr;
-    if (!markov_gpu) {
-        base_logits.resize((size_t)B * V);
-        rt_->d2h(base_logits.data(), lg, base_logits.size() * 4);
-    }
-    if (use_conf) {
-        dspark_.x_col_h.resize((size_t)B * H);
-        rt_->d2h(dspark_.x_col_h.data(), x_col, dspark_.x_col_h.size() * 2);
-    }
-    if (!markov_gpu || use_conf) rt_->sync();
-    t_head = pms(th0);
-    const auto tk0 = pclock::now();
+    const bool has_conf = (int)dspark_.conf_w.size() == H + mr;
+    const bool use_conf = gate.active() && has_conf;
+    // A chained proposal reads the confidence of every draft so gate.cum is the acceptance product of all of them.
+    const bool chain_conf = chain.on && has_conf;
+    const bool read_conf = use_conf || chain_conf;
+
+    // Chained blocks: per MTP layer, the draft KV of every block (ds_chain_kv) and the ring rows they replace while a
+    // later block runs (ds_chain_bak), both [chain_rows, head_dim] bf16 per layer.
+    const int chain_rows = chain.on ? ds_dspark_chain_rows(B) : 0;
+    void* d_chain_kv = chain.on ? buf("ds_chain_kv", (size_t)c.dspark_n_layers * chain_rows * hd * 2) : nullptr;
+    void* d_chain_bak = chain.on ? buf("ds_chain_bak", (size_t)c.dspark_n_layers * chain_rows * hd * 2) : nullptr;
+    auto ring_rows = [&](void* ring, int p0, int n, uint8_t* lin, bool to_ring) {
+        for (int j = 0; j < n;) {
+            const int p = p0 + j, slot = p % win, run = std::min(n - j, win - slot);
+            uint8_t* r = (uint8_t*)ring + (size_t)slot * hd * 2;
+            uint8_t* l = lin + (size_t)j * hd * 2;
+            if (to_ring) rt_->d2d(r, l, (size_t)run * hd * 2);
+            else rt_->d2d(l, r, (size_t)run * hd * 2);
+            j += run;
+        }
+    };
+    auto chain_lin = [&](void* base, int m, int row) {
+        return (uint8_t*)base + ((size_t)m * chain_rows + (size_t)row) * hd * 2;
+    };
+
+    // 2-4. One draft block: h = [anchor, noise, .., noise] x hc copies at positions pos_blk .. pos_blk + B - 1, the
+    //      3 DSpark MTP transformer blocks, then collapse + out_norm + the shared LM head for all B rows. The window
+    //      index list is [0 .. min(win, pos_blk) - 1, win .. win + B - 1] (non-causal). No host staging, no sync: the
+    //      anchor's row comes from the device embedding (first stage) or one H-row copy from the mmap.
+    void* h = buf("ds_h_a", (size_t)B * hcH * 2);
+    void* h2 = buf("ds_h_b", (size_t)B * hcH * 2);
+    void* pm = buf("ds_pm_a", (size_t)B * c.hc * 4);
+    void* pm_next = buf("ds_pm_b", (size_t)B * c.hc * 4);
+    void* d_iw = buf("ds_idx_win", (size_t)B * (win + B) * 4);   // sized for the largest nw: never regrows
+    void* pre_a = buf("pre_a", (size_t)B * 16), *post_a = buf("post_a", (size_t)B * 16), *comb_a = buf("comb_a", (size_t)B * 64);
+    void* post_f = buf("post_f", (size_t)B * 16), *comb_f = buf("comb_f", (size_t)B * 64);
+    void* xa = buf("x_a", (size_t)B * H * 2);
+    void* xn = buf("x_n", (size_t)B * H * 2);
+    void* sub = buf("x_sub", (size_t)B * H * 2);
+    void* x_col = buf("ds_xcol", (size_t)B * H * 2);
+    void* x_nrm = buf("ds_xnrm", (size_t)B * H * 2);
+    void* lg = buf("ds_logits", (size_t)B * V * 4);
+    auto run_block = [&](int anchor_tok, int blk) {
+        const int pos_blk = pos_next + blk * B;
+        const int n_win = std::min(win, pos_blk);
+        const int nw = n_win + B;
+        const auto tb0 = pclock::now();
+        const void* tok_row = nullptr;
+        if (embed_) {
+            tok_row = (const uint8_t*)embed_ + (size_t)anchor_tok * H * 2;
+        } else {
+            void* d_tok_row = buf("ds_tok_row", (size_t)H * 2);
+            read_tensor_row_bf16(dspark_.embed_tv, anchor_tok, H, dspark_.h_stage);
+            rt_->h2d(d_tok_row, dspark_.h_stage, (size_t)H * 2);   // h_stage is model-owned USM; the MoE router sync follows
+            tok_row = d_tok_row;
+        }
+        rt_->launch(K("dsv41_dspark_block_init"), (uint32_t)((std::max(H, nw) + 255) / 256), (uint32_t)B, 1u, 256u, 1u, 1u,
+                    tok_row, dspark_.d_noise_row, h, pm, d_iw, H, n_win, win, nw);
+        for (int m = 0; m < c.dspark_n_layers; ++m) {
+            Layer& y = dspark_.layers[(size_t)m];
+            rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)B, 1, 1, 256, 1, 1, h, y.hc_attn_fn, y.hc_attn_scale, y.hc_attn_base,
+                       pre_a, post_a, comb_a, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);
+            rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, h, pm, xa, H);
+            rmsnorm(xa, y.attn_norm, xn, B, H);
+            dspark_attention(y, xn, sub, B, pos_blk, d_iw, nw, chain.on ? chain_lin(d_chain_kv, m, blk * B) : nullptr);
+            rt_->launch(K("dsv41_hc_post"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, sub, h, post_a, comb_a, h2, H);
+            std::swap(h, h2);
+
+            rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)B, 1, 1, 256, 1, 1, h, y.hc_ffn_fn, y.hc_ffn_scale, y.hc_ffn_base,
+                       pm_next, post_f, comb_f, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);
+            rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, h, pre_a, xa, H);
+            rmsnorm(xa, y.ffn_norm, xn, B, H);
+            moe(y, -1, xn, sub, B, DsExecPhase::Draft);
+            rt_->launch(K("dsv41_hc_post"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, sub, h, post_f, comb_f, h2, H);
+            std::swap(h, h2);
+            std::swap(pm, pm_next);
+        }
+        if (prof_) { rt_->sync(); t_blocks += pms(tb0); }
+        const auto th0 = pclock::now();
+        rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, h, pm, x_col, H);
+        rmsnorm(x_col, dspark_.out_norm, x_nrm, B, H);
+        if (head_exl3_.w_pack != nullptr) {
+            exl3_linear_raw(x_nrm, head_exl3_.w_pack, head_exl3_.suh, head_exl3_.svh, lg, B, V, H, head_exl3_.bits2, true);
+        } else {
+            bf16_linear(x_nrm, head_, lg, B, V, H, true);
+        }
+        if (!markov_gpu) {
+            base_logits.resize((size_t)B * V);
+            rt_->d2h(base_logits.data(), lg, base_logits.size() * 4);
+        }
+        if (read_conf) {
+            dspark_.x_col_h.resize((size_t)B * H);
+            rt_->d2h(dspark_.x_col_h.data(), x_col, dspark_.x_col_h.size() * 2);
+        }
+        if (!markov_gpu || read_conf) rt_->sync();
+        t_head += pms(th0);
+    };
 
     // 5. Sequential Markov head bias + confidence-gated adaptive draft length + lossless sampling.
     //    One fused launch computes the markov_w2 GEMV, adds the lm_head logits and reduces each 2048-row chunk to its
@@ -5498,107 +5562,148 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
     void* d_tk_oi = markov_gpu ? buf("ds_tk_oi", (size_t)kTop * 4) : nullptr;
     std::vector<float> mk_bias_h(markov_gpu ? 0u : (size_t)V);
     out_drafts.clear();
-    out_drafts.reserve((size_t)K_out);
+    out_drafts.reserve((size_t)std::max(K_out, std::min(draft_k, kDsDsparkMaxK)));
     out_q_ids.clear();
     out_q_probs.clear();
     int prev_tok = next_tok;
-    for (int i = 0; i < K_out; ++i) {
-        read_tensor_row_bf16(dspark_.markov_w1_tv, prev_tok, mr, mk_emb_h);
-        if (use_conf && gate.reads(i)) {
-            // Exact DSparkConfidenceHead: sigmoid(dot(conf_w, [x_col[i], markov_embed[i]]))
-            double dot = 0.0;
-            const uint16_t* xr = dspark_.x_col_h.data() + (size_t)i * H;
-            for (int j = 0; j < H; ++j) {
-                const uint32_t u = (uint32_t)xr[j] << 16;
-                float fv;
-                std::memcpy(&fv, &u, 4);
-                dot += (double)fv * (double)dspark_.conf_w[(size_t)j];
-            }
-            for (int j = 0; j < mr; ++j) {
-                const uint32_t u = (uint32_t)mk_emb_h[(size_t)j] << 16;
-                float fv;
-                std::memcpy(&fv, &u, 4);
-                dot += (double)fv * (double)dspark_.conf_w[(size_t)(H + j)];
-            }
-            if (!gate.admit(i, dot)) break;
-        }
-        int dtok = 0;
-        rt_->h2d(d_mk_emb, mk_emb_h, (size_t)mr * 2);
-        if (markov_gpu) {
-            const float* base_row = (const float*)lg + (size_t)i * V;
-            float vals[kTop];
-            int idxs[kTop];
-            rt_->launch(K("dsv41_markov_bias_topk64_s1"), (uint32_t)n_chunks, 1u, 1u, 256u, 1u, 1u,
-                        base_row, d_mk_emb, dspark_.markov_w2, d_tk_pv, d_tk_pi, V, mr);
-            rt_->launch(K("dsv41_markov_topk64_s2"), 1u, 1u, 1u, 512u, 1u, 1u,
-                        d_tk_pv, d_tk_pi, d_tk_ov, d_tk_oi, n_chunks, kTop);
-            rt_->d2h(vals, d_tk_ov, sizeof(vals));
-            rt_->d2h(idxs, d_tk_oi, sizeof(idxs));
-            rt_->sync();
-            if (greedy) {
-                dtok = std::isfinite(vals[0]) ? idxs[0] : 0;
-            } else {
-                int hsz = 0;
-                while (hsz < kTop && std::isfinite(vals[hsz])) ++hsz;
-                std::vector<int> qi;
-                std::vector<float> qp;
-                dtok = sampler.sample_topk_with_probs(vals, idxs, hsz, sp, qi, qp);
-                out_q_ids.push_back(std::move(qi));
-                out_q_probs.push_back(std::move(qp));
-            }
-        } else {
-            // Reference path (XE_DSV41_MARKOV_CPU=1): full-vocab bias to the host, exact top-64 on the CPU.
-            bf16_linear(d_mk_emb, dspark_.markov_w2, d_mk_bias, 1, V, mr, true);
-            rt_->d2h(mk_bias_h.data(), d_mk_bias, (size_t)V * 4);
-            rt_->sync();
-            float* row = base_logits.data() + (size_t)i * V;
-            for (int v = 0; v < V; ++v) row[v] += mk_bias_h[(size_t)v];
-
-            if (greedy) {
-                float best_v = -std::numeric_limits<float>::infinity();
-                for (int v = 0; v < V; ++v) {
-                    if (std::isfinite(row[v]) && row[v] > best_v) { best_v = row[v]; dtok = v; }
+    // Drafts rows [0, n_rows) of the block just run; gi0 is the proposal index of row 0 (gate position). Returns false
+    // when the gate refused a row.
+    auto draft_rows = [&](int gi0, int n_rows) {
+        const auto tk0 = pclock::now();
+        bool ok = true;
+        for (int i = 0; i < n_rows; ++i) {
+            const int gi = gi0 + i;
+            read_tensor_row_bf16(dspark_.markov_w1_tv, prev_tok, mr, mk_emb_h);
+            if (read_conf && (gate.reads(gi) || chain_conf)) {
+                // Exact DSparkConfidenceHead: sigmoid(dot(conf_w, [x_col[i], markov_embed[i]]))
+                double dot = 0.0;
+                const uint16_t* xr = dspark_.x_col_h.data() + (size_t)i * H;
+                for (int j = 0; j < H; ++j) {
+                    const uint32_t u = (uint32_t)xr[j] << 16;
+                    float fv;
+                    std::memcpy(&fv, &u, 4);
+                    dot += (double)fv * (double)dspark_.conf_w[(size_t)j];
                 }
-            } else {
-                // Extract exact top-64 logits for lossless Leviathan/Chen proposal distribution
-                struct Pair { float v; int id; };
-                Pair heap[kTop];
-                int hsz = 0;
-                bool heapified = false;
-                auto worse = [](const Pair& a, const Pair& b) { return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id); };
-                for (int v = 0; v < V; ++v) {
-                    const float val = row[v];
-                    if (!std::isfinite(val)) continue;
-                    if (hsz < kTop) {
-                        heap[hsz++] = {val, v};
-                    } else {
-                        if (!heapified) { std::make_heap(heap, heap + hsz, worse); heapified = true; }
-                        if (val > heap[0].v) {
-                            std::pop_heap(heap, heap + hsz, worse);
-                            heap[hsz - 1] = {val, v};
-                            std::push_heap(heap, heap + hsz, worse);
-                        }
-                    }
+                for (int j = 0; j < mr; ++j) {
+                    const uint32_t u = (uint32_t)mk_emb_h[(size_t)j] << 16;
+                    float fv;
+                    std::memcpy(&fv, &u, 4);
+                    dot += (double)fv * (double)dspark_.conf_w[(size_t)(H + j)];
                 }
-                std::sort(heap, heap + hsz, [](const Pair& a, const Pair& b) {
-                    return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id);
-                });
+                if (!gate.admit(gi, dot)) { ok = false; break; }
+            }
+            int dtok = 0;
+            rt_->h2d(d_mk_emb, mk_emb_h, (size_t)mr * 2);
+            if (markov_gpu) {
+                const float* base_row = (const float*)lg + (size_t)i * V;
                 float vals[kTop];
                 int idxs[kTop];
-                for (int j = 0; j < hsz; ++j) { vals[j] = heap[j].v; idxs[j] = heap[j].id; }
-                std::vector<int> qi;
-                std::vector<float> qp;
-                dtok = sampler.sample_topk_with_probs(vals, idxs, hsz, sp, qi, qp);
-                out_q_ids.push_back(std::move(qi));
-                out_q_probs.push_back(std::move(qp));
+                rt_->launch(K("dsv41_markov_bias_topk64_s1"), (uint32_t)n_chunks, 1u, 1u, 256u, 1u, 1u,
+                            base_row, d_mk_emb, dspark_.markov_w2, d_tk_pv, d_tk_pi, V, mr);
+                rt_->launch(K("dsv41_markov_topk64_s2"), 1u, 1u, 1u, 512u, 1u, 1u,
+                            d_tk_pv, d_tk_pi, d_tk_ov, d_tk_oi, n_chunks, kTop);
+                rt_->d2h(vals, d_tk_ov, sizeof(vals));
+                rt_->d2h(idxs, d_tk_oi, sizeof(idxs));
+                rt_->sync();
+                if (greedy) {
+                    dtok = std::isfinite(vals[0]) ? idxs[0] : 0;
+                } else {
+                    int hsz = 0;
+                    while (hsz < kTop && std::isfinite(vals[hsz])) ++hsz;
+                    std::vector<int> qi;
+                    std::vector<float> qp;
+                    dtok = sampler.sample_topk_with_probs(vals, idxs, hsz, sp, qi, qp);
+                    out_q_ids.push_back(std::move(qi));
+                    out_q_probs.push_back(std::move(qp));
+                }
+            } else {
+                // Reference path (XE_DSV41_MARKOV_CPU=1): full-vocab bias to the host, exact top-64 on the CPU.
+                bf16_linear(d_mk_emb, dspark_.markov_w2, d_mk_bias, 1, V, mr, true);
+                rt_->d2h(mk_bias_h.data(), d_mk_bias, (size_t)V * 4);
+                rt_->sync();
+                float* row = base_logits.data() + (size_t)i * V;
+                for (int v = 0; v < V; ++v) row[v] += mk_bias_h[(size_t)v];
+
+                if (greedy) {
+                    float best_v = -std::numeric_limits<float>::infinity();
+                    for (int v = 0; v < V; ++v) {
+                        if (std::isfinite(row[v]) && row[v] > best_v) { best_v = row[v]; dtok = v; }
+                    }
+                } else {
+                    // Extract exact top-64 logits for lossless Leviathan/Chen proposal distribution
+                    struct Pair { float v; int id; };
+                    Pair heap[kTop];
+                    int hsz = 0;
+                    bool heapified = false;
+                    auto worse = [](const Pair& a, const Pair& b) { return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id); };
+                    for (int v = 0; v < V; ++v) {
+                        const float val = row[v];
+                        if (!std::isfinite(val)) continue;
+                        if (hsz < kTop) {
+                            heap[hsz++] = {val, v};
+                        } else {
+                            if (!heapified) { std::make_heap(heap, heap + hsz, worse); heapified = true; }
+                            if (val > heap[0].v) {
+                                std::pop_heap(heap, heap + hsz, worse);
+                                heap[hsz - 1] = {val, v};
+                                std::push_heap(heap, heap + hsz, worse);
+                            }
+                        }
+                    }
+                    std::sort(heap, heap + hsz, [](const Pair& a, const Pair& b) {
+                        return (a.v != b.v) ? (a.v > b.v) : (a.id < b.id);
+                    });
+                    float vals[kTop];
+                    int idxs[kTop];
+                    for (int j = 0; j < hsz; ++j) { vals[j] = heap[j].v; idxs[j] = heap[j].id; }
+                    std::vector<int> qi;
+                    std::vector<float> qp;
+                    dtok = sampler.sample_topk_with_probs(vals, idxs, hsz, sp, qi, qp);
+                    out_q_ids.push_back(std::move(qi));
+                    out_q_probs.push_back(std::move(qp));
+                }
             }
+            out_drafts.push_back(dtok);
+            prev_tok = dtok;
         }
-        out_drafts.push_back(dtok);
-        prev_tok = dtok;
+        t_markov += pms(tk0);
+        return ok;
+    };
+
+    run_block(next_tok, 0);
+    bool ok = draft_rows(0, K_out);
+    int blocks = 1;
+    // Chained blocks (XE_DSPARK_CHAIN): while the previous block was drafted whole and the running acceptance product
+    // holds, draft another block anchored on the last draft. The ring of each MTP layer holds the previous blocks'
+    // draft KV at their positions meanwhile; the rows it replaces are restored below.
+    int patched = 0;
+    while (ok) {
+        const int n_next = ds_dspark_chain_next(chain, draft_k, B, blocks, (int)out_drafts.size(), chain_conf, gate.cum,
+                                                pos_next, opt_.max_seq_len, win);
+        if (n_next <= 0) break;
+        const int p0 = pos_next + patched;   // positions of the previous block: [p0, p0 + B)
+        for (int m = 0; m < c.dspark_n_layers; ++m) {
+            Layer& y = dspark_.layers[(size_t)m];
+            ring_rows(y.win_kv, p0, B, chain_lin(d_chain_bak, m, patched), /*to_ring=*/false);
+            ring_rows(y.win_kv, p0, B, chain_lin(d_chain_kv, m, patched), /*to_ring=*/true);
+        }
+        patched += B;
+        run_block(out_drafts.back(), blocks);
+        ok = draft_rows(blocks * B, n_next);
+        ++blocks;
     }
+    if (patched > 0) {
+        for (int m = 0; m < c.dspark_n_layers; ++m)
+            ring_rows(dspark_.layers[(size_t)m].win_kv, pos_next, patched, chain_lin(d_chain_bak, m, 0), /*to_ring=*/true);
+    }
+    dspark_info_.blocks = blocks;
+    dspark_info_.drafted = (int)out_drafts.size();
+    dspark_info_.gate_stopped = !ok;
+    dspark_info_.conf_known = read_conf;
+    dspark_info_.cum = gate.cum;
     if (prof_) {
-        std::fprintf(stderr, "[dsv41-prof] draft pos=%d n_acc=%d k=%d got=%zu total=%.2f | kv=%.2f blocks=%.2f head=%.2f markov=%.2f\n",
-                     pos_next, n_acc, K_out, out_drafts.size(), pms(tp0), t_kv, t_blocks, t_head, pms(tk0));
+        std::fprintf(stderr, "[dsv41-prof] draft pos=%d n_acc=%d k=%d got=%zu blocks=%d total=%.2f | kv=%.2f blocks=%.2f head=%.2f markov=%.2f\n",
+                     pos_next, n_acc, draft_k, out_drafts.size(), blocks, pms(tp0), t_kv, t_blocks, t_head, t_markov);
     }
 }
 
@@ -5687,7 +5792,7 @@ std::string DeepseekV41Model::tier_stats() const {
     std::snprintf(b, sizeof(b), "vram_hit=%llu host_hit=%llu ckpt_read=%llu (%.1f MiB, nvme=%.1fms repack=%.1fms h2d=%.1fms) demotes=%llu prefill_bypass=%llu waves=%llu "
                   "prefill_loans=%llu (max %llu slots, scratch peak %.0f / est %.0f MiB) vram after setup +%.0f MiB peak (min free %.0f MiB) "
                   "prefetch=%llu layers/%llu experts/%llu hits "
-                  "engram_rows hit=%llu (l3_hit=%llu) miss=%llu prep_reuse=%llu",
+                  "engram_rows hit=%llu (l3_hit=%llu) miss=%llu prep_reuse=%llu loan_rehydrated=%llu%s",
                   (unsigned long long)tc_.vram_hit, (unsigned long long)tc_.host_hit, (unsigned long long)tc_.ckpt_read,
                   tc_.ckpt_bytes / 1048576.0, tc_.nvme_ms, tc_.repack_ms, tc_.h2d_ms,
                   (unsigned long long)tc_.host_demotes, (unsigned long long)tc_.prefill_bypass,
@@ -5698,7 +5803,8 @@ std::string DeepseekV41Model::tier_stats() const {
                   (unsigned long long)tc_.prefetch_hits,
                   (unsigned long long)(estore_ ? estore_->hits() : 0),
                   (unsigned long long)(estore_ ? estore_->l3_hits() : 0),
-                  (unsigned long long)(estore_ ? estore_->misses() : 0), (unsigned long long)tc_.prep_reuse);
+                  (unsigned long long)(estore_ ? estore_->misses() : 0), (unsigned long long)tc_.prep_reuse,
+                  (unsigned long long)tc_.rehydrated, dspark_pinned_ ? " dspark_pinned=1" : "");
     return std::string(b) + " | decode: calls=" + std::to_string(dec_.calls) + " " + dsv41_format_stage_stats(dec_);
 }
 
@@ -5824,6 +5930,10 @@ bool DsConfGate::admit(int i, double logit) {
 DsConfGate ds_conf_gate(bool offloading, const char* step_env, const char* cum_env, const char* temp_env) {
     DsConfGate g;
     g.step_min = offloading ? 0.35f : 0.0f;
+    // Offloaded experts: every drafted token the verifier rejects still pulls its routed experts through RAM / NVMe, so
+    // the cumulative cutoff defaults on (2x B70, 1214, --dspark 5, real sampling: cutoffs 0.25-0.40 cut checkpoint
+    // reads by 28-32% and raised decode 11.4 -> 14.1-15.7 tok/s). XE_DSPARK_CONF_CUM=0 turns it off.
+    g.cum_min = offloading ? kDsConfCumOffloadDefault : 0.0f;
     if (step_env) g.step_min = std::strtof(step_env, nullptr);
     auto number = [](const char* name, const std::string& text, float lo, bool lo_open, float hi) {
         char* end = nullptr;
@@ -6270,7 +6380,7 @@ int DeepseekV41Pipeline::prefill(const std::vector<int32_t>& prompt, int chunk_s
             if (end > n_prompt - win) dspark_seed_prefill(end);
         }
     }
-    for (auto& s : stages_) s->end_prefill_loan();
+    for (auto& s : stages_) s->end_prefill_loan(/*rehydrate=*/true);
     return tok;
 }
 
