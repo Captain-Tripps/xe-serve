@@ -6548,6 +6548,12 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             echo->ingest_prompt(prompt.data(), (int)prompt.size());
         }
         const xe2::SuffixDrafter* suf = use_suffix_hybrid ? &suffix_drafter : nullptr;
+        // Hybrid suffix / echo verify-row cap: with offloaded routed experts, extra rows beyond one DSpark block pull
+        // hundreds of cold NVMe experts in one dependent step (S=12: 350 experts, 2.35 s). XE_DSV41_SOLOSPEC_MAX_VERIFY
+        // explicitly raises the cap.
+        const int solo_max_drafts = xe2::ds_solo_max_verify(
+            pipe.expert_offloading(), dspark_k, xe2::DeepseekV41Model::kMaxVerify,
+            std::getenv("XE_DSV41_SOLOSPEC_MAX_VERIFY"));
         int suffix_steps = 0, suffix_accepted = 0;
         int echo_steps = 0, ext_steps = 0, ext_tokens = 0, recycle_steps = 0, chain_steps = 0;
         std::vector<int> row_tgt;
@@ -6579,8 +6585,9 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
                 serial_step();
                 continue;
             }
-            // Most drafts any source may verify in this step (the hybrid drafters may exceed --dspark).
-            const int k_cap = std::min({xe2::DeepseekV41Model::kMaxVerify - 1, rem - 1, max_seq - pos - 1});
+            // Most drafts any source may verify in this step (the hybrid drafters may exceed --dspark, capped when
+            // routed experts offload so one step cannot pull a huge cold NVMe working set).
+            const int k_cap = std::min({solo_max_drafts, rem - 1, max_seq - pos - 1});
             bool used_hist = false;   // the drafts came from history alone (no DSpark proposal this step)
             draft_toks.clear();
             q_ids.clear();
@@ -6659,11 +6666,15 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
             total_drafted += k_got;
             ++dspark_steps;
-            // The target's argmax on every row: the greedy selection, and what the echo memory learns (accepted and
-            // rejected rows alike). Without the echo memory greedy reads only the rows it walks.
+            // The target's argmax on every row: computed on the GPU in forward (dsv41_argmax_rows, 4 B per row) so
+            // sampled steps never scan S x vocab floats on the CPU. Fallback scans only a row the GPU did not return.
             row_tgt.assign((size_t)(k_got + 1), -1);
-            if (echo)
+            const std::vector<int32_t>& gpu_am = pipe.last_row_argmax();
+            if ((int)gpu_am.size() == k_got + 1) {
+                for (int j = 0; j <= k_got; ++j) row_tgt[(size_t)j] = gpu_am[(size_t)j];
+            } else if (echo) {
                 for (int j = 0; j <= k_got; ++j) row_tgt[(size_t)j] = argmax_row(logits_all.data() + (size_t)j * vocab);
+            }
             auto tgt_of = [&](int j) {
                 int& t = row_tgt[(size_t)j];
                 if (t < 0) t = argmax_row(logits_all.data() + (size_t)j * vocab);

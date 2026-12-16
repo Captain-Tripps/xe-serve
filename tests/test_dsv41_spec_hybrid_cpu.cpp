@@ -245,6 +245,34 @@ int main() {
         CHECK(tps[1] > tps[0], "the hybrid drafters raise tokens per step");
     }
 
+    std::printf("T7 offloaded hybrid verify-row cap\n");
+    {
+        // Offloaded routed experts: one DSpark block worth of drafts (S <= 1 + dspark_k) unless explicitly raised.
+        const int cap = 16;
+        CHECK(ds_solo_max_verify(true, 5, cap, nullptr) == 5, "offload caps S_verify at 1 + dspark_k = 6");
+        CHECK(ds_solo_max_verify(true, 5, cap, "") == 5, "empty env keeps the offload cap");
+        CHECK(ds_solo_max_verify(true, 3, cap, nullptr) == 3, "offload cap tracks dspark_k");
+        CHECK(ds_solo_max_verify(true, 5, cap, "12") == 11, "XE_DSV41_SOLOSPEC_MAX_VERIFY=12 raises the cap");
+        CHECK(ds_solo_max_verify(true, 5, cap, "1") == 0, "an explicit 1 allows no drafts");
+        CHECK(ds_solo_max_verify(false, 5, cap, nullptr) == 15, "resident experts keep the full verify budget");
+        CHECK(ds_solo_max_verify(true, 15, cap, nullptr) == 15, "offload cap never exceeds the budget");
+        for (const char* bad : {"0", "17", "-1", "abc", " 6", "6x"})
+            CHECK(throws([&] { ds_solo_max_verify(true, 5, cap, bad); }), "'%s' must fail closed", bad);
+        // End-to-end: an offloaded step's drafters are capped at dspark_k even when history allows more.
+        SuffixDrafter suf(3, 6);
+        DsEchoMemory mem;
+        std::vector<int> stream;
+        for (int i = 0; i < 12; ++i) stream.push_back((i * 7 + 3) % 101);
+        suf.ingest(stream.data(), stream.size());
+        mem.ingest_prompt(stream.data(), stream.size());
+        int out[kDsDsparkMaxK];
+        DsDraftSrc src = DsDraftSrc::DSpark;
+        const int tok = stream[5];
+        const int k_cap = ds_solo_max_verify(true, 5, cap, nullptr);   // 5 drafts -> S <= 6
+        const int n = ds_hybrid_long_match(&suf, &mem, tok, k_cap, /*block=*/3, out, src);
+        CHECK(n <= k_cap, "long match respects the offload cap (%d <= %d)", n, k_cap);
+    }
+
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

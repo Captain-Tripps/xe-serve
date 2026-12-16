@@ -334,6 +334,13 @@ public:
     uint64_t rehydrated_experts() const { return tc_.rehydrated; }
     // XE_DSPARK_PIN_VRAM=1 and the DSpark expert pool fit fully resident.
     bool dspark_pinned() const { return dspark_pinned_; }
+    // True when any routed-expert pool has a VRAM index (not every expert is resident).
+    bool expert_offloading() const {
+        for (const auto& ep : expert_pools_) if (ep.vram_idx) return true;
+        return false;
+    }
+    // Per-row argmax of the last All-logits call (one entry per output row; empty for other calls).
+    const std::vector<int32_t>& last_row_argmax() const { return last_row_argmax_; }
     // Device bytes this stage allocated after setup, at their peak: scratch outside a loan, plus anything allocated late.
     uint64_t vram_growth_peak_bytes() const { return vram_hwm_ - vram_setup_bytes_; }
     uint64_t scratch_bytes() const { uint64_t n = 0; for (const auto& kv : scratch_) n += kv.second.bytes; return n; }
@@ -427,12 +434,13 @@ private:
         const TensorView* markov_w1_tv = nullptr;  // host mmap BF16 [vocab, markov_rank]
         void* markov_w2 = nullptr;                 // GPU BF16 [vocab, markov_rank]
         std::vector<float> conf_w;                 // host F32 [H + markov_rank]
+        void* d_conf_w = nullptr;                  // GPU F32 [H + markov_rank] (confidence head dot)
         const TensorView* embed_tv = nullptr;      // host mmap BF16 [vocab, H]
         std::vector<uint16_t> noise_row_bf16;      // cached BF16 [H] for dspark_noise_token_id
         void* d_noise_row = nullptr;               // GPU BF16 [H]: the noise row, uploaded once at load
         uint16_t* h_stage = nullptr;               // USM host [H + markov_rank] BF16: next-token row (no device
                                                    // embedding on this stage) and the Markov embedding row
-        std::vector<uint16_t> x_col_h;             // collapsed hidden rows for the confidence head (kept, no realloc)
+        std::vector<float> x_part_h;               // per-row dot(x_col, conf_w[0..H)) from the GPU (kept, no realloc)
         void* d_main_hidden = nullptr;             // GPU BF16 [tail, n_targets * H]
         size_t main_hidden_cap = 0;
         int main_hidden_rows = 0;
@@ -441,6 +449,10 @@ private:
     DSparkState dspark_;
     int last_verify_start_pos_ = -1;
     int last_verify_len_ = 0;
+    // Accepted-row-only durable LFU accounting for verify calls (src/dsv41_decode_residency.hpp).
+    Dsv41RouteJournal route_journal_;
+    bool route_journal_live_ = false;
+    void commit_route_journal(uint32_t accepted_rows);
 
     struct SharedAttn {   // newest source of each shared attention input (layers run in order)
         void* cmp_kv = nullptr; int cmp_owner = -1, cmp_ratio = 0;
@@ -502,10 +514,14 @@ private:
     bool sa_split_ = true;
     ze_kernel_handle_t k_sa_split_ = nullptr;      // dsv41_sparse_attn_split (128-GRF build)
     ze_kernel_handle_t k_sa_split_s2_ = nullptr;   // dsv41_sparse_attn_split_s2
-    // Split-D mHC mixes for calls of <= 3 rows (dsv41_hc_mix_split_p1 / _p2; XE_DSV41_HC_SPLIT=0 keeps
+    // Split-D mHC mixes for calls of 1..16 rows (dsv41_hc_mix_split_p1 / _p2 with G = 32; XE_DSV41_HC_SPLIT=0 keeps
     // dsv41_hc_mix_sinkhorn). The split keeps the reference lane and sub-group reduction order, so pre, post and comb
     // are bit-identical.
     bool hc_split_ = true;
+    // XE_DSV41_XMX_SMALL (0|1, default 1): Xe2 XMX for M = 1..7 in bf16_linear (e_wkv, lm_head) and indexer_score;
+    // 0 restores the scalar path below 8 rows.
+    bool xmx_small_ = true;
+    std::vector<int32_t> last_row_argmax_;   // dsv41_argmax_rows output of the last All-logits call
     ze_module_handle_t mod_exl3_ = nullptr;
     ze_module_handle_t mod_exl3_128_ = nullptr;
     ze_kernel_handle_t k_exl3_in_f16_ = nullptr;
@@ -885,6 +901,11 @@ public:
                 bool seed_dspark = false, std::function<bool()> should_abort = nullptr);
     void rollback(int keep_pos);
     bool has_dspark() const { return !stages_.empty() && stages_.back()->has_dspark(); }
+    bool expert_offloading() const {
+        for (const auto& s : stages_) if (s->expert_offloading()) return true;
+        return false;
+    }
+    const std::vector<int32_t>& last_row_argmax() const { return stages_.back()->last_row_argmax(); }
     void dspark_seed_prefill(int prompt_len) { stages_.back()->dspark_seed_prefill(prompt_len); }
     void dspark_ingest_hidden(int n_acc, int acc_start_pos) { stages_.back()->dspark_ingest_hidden(n_acc, acc_start_pos); }
     void dspark_propose(int next_tok, int n_acc, int acc_start_pos, int draft_k,

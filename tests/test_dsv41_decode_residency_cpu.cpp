@@ -591,6 +591,77 @@ static void test_steps() {
     CHECK(pend.steps() == 0 && pend.emitted() == 0, "reset");
 }
 
+static void test_route_journal() {
+    std::printf("[D15] accepted-row-only route journal and verify LFU accounting\n");
+    Dsv41RouteJournal j;
+    j.begin();
+    j.record(0, 5, 0b000111);   // rows 0, 1, 2
+    j.record(0, 6, 0b001000);   // row 3 only (rejected draft row)
+    j.record(0, 5, 0b001000);   // same (pool, key): masks merge to rows 0..3
+    j.record(1, 2, 0b000001);
+    j.record(0, 7, 0u);         // zero mask is ignored
+    CHECK(j.size() == 3, "dedup by (pool, key) + zero mask ignored (size=%zu)", j.size());
+    std::vector<std::pair<int, int>> noted;
+    const size_t n1 = j.commit(0b000011, [&](int pool, int key) { noted.push_back({pool, key}); });
+    CHECK(n1 == 2 && noted.size() == 2, "accepted rows 0..1 commit 2 experts (got %zu)", n1);
+    bool saw5 = false, saw6 = false, saw12 = false;
+    for (const auto& pk : noted) {
+        saw5 |= pk.first == 0 && pk.second == 5;
+        saw6 |= pk.first == 0 && pk.second == 6;
+        saw12 |= pk.first == 1 && pk.second == 2;
+    }
+    CHECK(saw5 && saw12 && !saw6, "rejected-only row 3 never commits key 6");
+    CHECK(j.empty(), "commit clears the journal");
+    CHECK(j.commit(0b1111, [&](int, int) {}) == 0, "a second commit is a no-op");
+
+    // Durable frequency hookup: only entries touched by an accepted row bump MoeHostTier::note_hit.
+    Pool p(8, 4, 4, 2, 2);
+    p.seed_vram(1);
+    p.seed_vram(2);
+    const uint16_t f1 = p.vram.hit_freq(1), f7 = p.vram.hit_freq(7);
+    j.begin();
+    j.record(0, 1, 0b101);   // hit rows 0 and 2
+    j.record(0, 7, 0b100);   // rejected-only draft row 2
+    j.commit(0b001, [&](int, int key) { p.vram.note_hit(key); });   // only row 0 accepted
+    CHECK(p.vram.hit_freq(1) == f1 + 1, "accepted row bumps its expert once (%u -> %u)", f1, p.vram.hit_freq(1));
+    CHECK(p.vram.hit_freq(7) == f7, "rejected-only draft row never bumps durable freq (%u -> %u)", f7, p.vram.hit_freq(7));
+    j.begin();
+    j.record(0, 1, 0b101);
+    j.record(0, 7, 0b100);
+    j.commit(0b111, [&](int, int key) { p.vram.note_hit(key); });   // row 2 accepted too
+    CHECK(p.vram.hit_freq(7) == f7 + 1, "a row that becomes accepted commits its expert");
+}
+
+static void test_verify_planner_no_durable_hits() {
+    std::printf("[D16] verify/draft planner never promotes from speculative hits\n");
+    {
+        // Key 3 has 1 committed hit; a resident with <= 0 committed hits can be displaced at pmin = 2 only if this
+        // wave's hit counts. With count_hits=false the miss streams into a probation slot and leaves freq untouched.
+        Pool p(4, 2, 4, 2, 2);
+        p.seed_vram(1);
+        p.seed_vram(2);
+        p.vram.seed_freq(3, 1);
+        const int key = 3;
+        std::vector<Dsv41MissPlan> out;
+        dsv41_plan_decode_misses(p.vram, &p.host, p.dec, &key, 1, /*epoch=*/1, out, /*count_hits=*/false);
+        CHECK(out.size() == 1 && out[0].src == Src::ColdStream, "speculative verify miss streams, never promotes");
+        CHECK(out[0].evicted_key < 0 && out[0].demote_to < 0, "no resident evicted or demoted for a speculative miss");
+        CHECK(p.vram.hit_freq(3) == 1, "count_hits=false leaves durable freq at 1 (got %u)", p.vram.hit_freq(3));
+    }
+    {
+        // Same state on a decode call (count_hits=true): freq + this hit reaches promote_min = 2 -> persistent slot.
+        Pool p(4, 2, 4, 2, 2);
+        p.seed_vram(1);
+        p.seed_vram(2);
+        p.vram.seed_freq(3, 1);
+        const int key = 3;
+        std::vector<Dsv41MissPlan> out;
+        dsv41_plan_decode_misses(p.vram, &p.host, p.dec, &key, 1, /*epoch=*/1, out, /*count_hits=*/true);
+        CHECK(out.size() == 1 && out[0].src == Src::ColdPromote, "durable decode hit promotes at the threshold");
+        CHECK(p.vram.hit_freq(3) == 2, "durable decode hit increments freq to 2 (got %u)", p.vram.hit_freq(3));
+    }
+}
+
 static void test_format() {
     std::printf("[D14] stats line fields\n");
     Dsv41DecodeSteps s;
@@ -627,6 +698,8 @@ int main() {
     test_host_slot_safety();
     test_stress();
     test_steps();
+    test_route_journal();
+    test_verify_planner_no_durable_hits();
     test_format();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

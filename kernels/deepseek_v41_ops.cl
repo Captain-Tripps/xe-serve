@@ -468,13 +468,14 @@ kernel void dsv41_hc_mix_sinkhorn(const global ushort* x, const global float* fn
     if (get_sub_group_id() == 0) dsv41_sinkhorn_sg(mixes, hc_scale, hc_base, pre, post, comb, t, D, norm_eps, hc_eps, iters);
 }
 
-// Split-D mHC mixes for calls of <= 3 rows: G = 16 work-groups of 256 work-items (16 sub-groups each) per token
-// replace the single work-group of dsv41_hc_mix_sinkhorn, so 256 sub-groups run on 16 Xe2 cores instead of 16 on one.
-// Work-group g owns the 16 residue classes i % 256 in [16 g, 16 g + 15]: lane r of sub-group sg accumulates the 1 / 16
-// slice of the 25 dot products (j = sg and, when sg <= 8, j = sg + 16) in the same increasing-i order as lane
-// 16 g + r of dsv41_hc_mix_sinkhorn and reduces its 16 lanes with the same sub_group_reduce_add. Stage 2 adds the 16
-// partials of each value in ascending g order, then runs the same Sinkhorn, so pre, post and comb are unchanged bit
-// for bit while the FP32 matrix is read by 16 cores in parallel. G must be 16 (the 16 sub-groups cover 256 lanes).
+// Split-D mHC mixes for decode / verify / DSpark rows: G = 32 work-groups of 256 work-items (16 sub-groups each)
+// per token replace the single work-group of dsv41_hc_mix_sinkhorn, so all 32 Xe2 cores run even at 1 row.
+// Work-group g owns half of the 16 residue classes i % 256 of reference subgroup s = g >> 1: lanes r = 0..7
+// accumulate base = 16 s + 8 * (g & 1) + r (lanes 8..15 stay 0 and the sub_group_reduce_add tree adds them as +0,
+// which is the reference's low-8 + high-8 split) for values j = sg and, when sg <= 8, j = sg + 16, in the same
+// increasing-i order as lane 16 s + r of dsv41_hc_mix_sinkhorn. Stage 2 adds each pair (2 s, 2 s + 1) and sums the
+// 16 pairs in ascending s order, then runs the same Sinkhorn, so pre, post and comb are unchanged bit for bit.
+// G = 16 keeps the original whole-subgroup partition (for kernel ABI / rollback tests).
 __attribute__((reqd_work_group_size(256, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(SG)))
 kernel void dsv41_hc_mix_split_p1(const global ushort* x, const global float* fn, global float* partials,
@@ -485,40 +486,43 @@ kernel void dsv41_hc_mix_split_p1(const global ushort* x, const global float* fn
     const int r = get_sub_group_local_id();
     const int j0 = sg;
     const int j1 = sg + 16;
-    const int base = g * 16 + r;
+    const int sref = (G == 32) ? (g >> 1) : g;
+    const int half = (G == 32) ? (g & 1) : 0;
+    const int base = sref * 16 + half * 8 + r;
+    const bool active = (G != 32) || (r < 8);
     const global ushort* xr = x + (size_t)t * D;
     float acc0 = 0.0f, acc1 = 0.0f;
-    if (j1 <= MIX) {
-        if (j1 == MIX) {
-            #pragma unroll 4
-            for (int i = base; i < D; i += 256) {
-                const float v = bf2f(xr[i]);
-                acc0 += v * fn[(size_t)j0 * D + i];
-                acc1 += v * v;
+    if (active) {
+        if (j1 <= MIX) {
+            if (j1 == MIX) {
+                #pragma unroll 4
+                for (int i = base; i < D; i += 256) {
+                    const float v = bf2f(xr[i]);
+                    acc0 += v * fn[(size_t)j0 * D + i];
+                    acc1 += v * v;
+                }
+            } else {
+                #pragma unroll 4
+                for (int i = base; i < D; i += 256) {
+                    const float v = bf2f(xr[i]);
+                    acc0 += v * fn[(size_t)j0 * D + i];
+                    acc1 += v * fn[(size_t)j1 * D + i];
+                }
             }
         } else {
             #pragma unroll 4
             for (int i = base; i < D; i += 256) {
                 const float v = bf2f(xr[i]);
                 acc0 += v * fn[(size_t)j0 * D + i];
-                acc1 += v * fn[(size_t)j1 * D + i];
             }
         }
-        const float s0 = sub_group_reduce_add(acc0);
-        const float s1 = sub_group_reduce_add(acc1);
-        if (r == 0) {
-            global float* out = partials + ((size_t)t * G + g) * (MIX + 1);
-            out[j0] = s0;
-            out[j1] = s1;
-        }
-    } else {
-        #pragma unroll 4
-        for (int i = base; i < D; i += 256) {
-            const float v = bf2f(xr[i]);
-            acc0 += v * fn[(size_t)j0 * D + i];
-        }
-        const float s0 = sub_group_reduce_add(acc0);
-        if (r == 0) partials[((size_t)t * G + g) * (MIX + 1) + j0] = s0;
+    }
+    const float s0 = sub_group_reduce_add(acc0);
+    const float s1 = sub_group_reduce_add(acc1);
+    if (r == 0) {
+        global float* out = partials + ((size_t)t * G + g) * (MIX + 1);
+        out[j0] = s0;
+        if (j1 <= MIX) out[j1] = s1;
     }
 }
 
@@ -533,7 +537,16 @@ kernel void dsv41_hc_mix_split_p2(const global float* partials, const global flo
     local float mixes[MIX + 1];
     if (lid <= MIX) {
         float s = 0.0f;
-        for (int g = 0; g < G; ++g) s += partials[((size_t)t * G + g) * (MIX + 1) + lid];
+        if (G == 32) {
+            // Pair the two half-subgroup partials of each reference sub-group, then sum s = 0..15 in order.
+            for (int sref = 0; sref < 16; ++sref) {
+                const size_t a = ((size_t)t * 32 + (size_t)(2 * sref)) * (MIX + 1) + lid;
+                const size_t b = ((size_t)t * 32 + (size_t)(2 * sref + 1)) * (MIX + 1) + lid;
+                s += partials[a] + partials[b];
+            }
+        } else {
+            for (int g = 0; g < G; ++g) s += partials[((size_t)t * G + g) * (MIX + 1) + lid];
+        }
         mixes[lid] = s;
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -1353,6 +1366,49 @@ kernel void dsv41_argmax(const global float* logits, global int* out, const int 
         for (int g = 1; g < 16; ++g) if (bv[g] > best || (bv[g] == best && bi[g] < besti)) { best = bv[g]; besti = bi[g]; }
         out[0] = besti;
     }
+}
+
+// Per-row argmax over `rows` contiguous FP32 rows of V logits (same semantics as the host argmax_row: non-finite
+// values are skipped, ties keep the lower index, all non-finite -> 0). Grid: (rows, 1, 1), Local: (256, 1, 1).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_argmax_rows(const global float* logits, global int* out, const int V) {
+    const int row = get_group_id(0);
+    const int lid = get_local_id(0);
+    const global float* lr = logits + (size_t)row * V;
+    local float bv[16];
+    local int bi[16];
+    float best = -INFINITY;
+    int besti = 0;
+    for (int i = lid; i < V; i += 256) {
+        const float v = lr[i];
+        if (isfinite(v) && v > best) { best = v; besti = i; }
+    }
+    for (int off = 1; off < SG; off <<= 1) {
+        const float ov = sub_group_shuffle_xor(best, off);
+        const int oi = sub_group_shuffle_xor(besti, off);
+        if (ov > best || (ov == best && oi < besti)) { best = ov; besti = oi; }
+    }
+    if (get_sub_group_local_id() == 0) { bv[get_sub_group_id()] = best; bi[get_sub_group_id()] = besti; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid == 0) {
+        float bvv = bv[0];
+        int b = bi[0];
+        for (int g = 1; g < 16; ++g) if (bv[g] > bvv || (bv[g] == bvv && bi[g] < b)) { bvv = bv[g]; b = bi[g]; }
+        out[row] = b;
+    }
+}
+
+// Confidence head H slice: out[r] = sum_j f32(x_col[r, j]) * conf_w[j] for the B draft rows.
+// Grid: (B, 1, 1), Local: (1, 1, 1). One work-item per row keeps a deterministic summation order.
+kernel void dsv41_conf_dot_rows(const global ushort* x_col, const global float* conf_w, global float* out,
+                                const int B, const int H) {
+    const int r = get_global_id(0);
+    if (r >= B) return;
+    const global ushort* xr = x_col + (size_t)r * H;
+    float s = 0.0f;
+    for (int j = 0; j < H; ++j) s += bf2f(xr[j]) * conf_w[j];
+    out[r] = s;
 }
 
 // Convert n BF16 elements to FP32 (used for EXL3 compressor FP32 accumulation inputs).
