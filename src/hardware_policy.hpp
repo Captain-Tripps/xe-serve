@@ -256,6 +256,11 @@ inline int pcie_gen_from_gt_s(double gt_s) noexcept {
     return gt_s > 0.0 ? 1 : 0;
 }
 
+// A link that reads 2.5 GT/s x1 is the internal virtual bridge inside a Battlemage card, not a slot.
+inline bool is_virtual_bridge_link(double gt_s, int width) noexcept {
+    return gt_s > 0.0 && gt_s <= 2.6 && width == 1;
+}
+
 // Raw one-direction link bandwidth in GB/s after line coding (8b/10b below Gen3, 128b/130b above).
 inline double pcie_link_raw_gbps(double gt_s, int width) noexcept {
     if (gt_s <= 0.0 || width <= 0) return 0.0;
@@ -299,7 +304,8 @@ inline int cpu_cold_workers(const CpuInfo& cpu) noexcept {
 }
 
 inline double pcie_bcs_gbps(const GpuTopology& gpu) noexcept {
-    const double raw = pcie_link_raw_gbps(gpu.pcie_gt_s, gpu.pcie_width);
+    // A virtual-bridge reading means the slot link was not found: treat it as unknown, never as 0.2 GB/s.
+    const double raw = is_virtual_bridge_link(gpu.pcie_gt_s, gpu.pcie_width) ? 0.0 : pcie_link_raw_gbps(gpu.pcie_gt_s, gpu.pcie_width);
     return raw > 0.0 ? std::min(raw * kBcsLinkEfficiency, kMeasuredBcsCeilingGbps) : kMeasuredBcsCeilingGbps;
 }
 

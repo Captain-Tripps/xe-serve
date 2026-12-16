@@ -493,6 +493,139 @@ static void test_doctor_json_and_storage() {
     check(!rd.policy.model_known && rd.policy.recommendation.profile == "qwen4-32gb", "no --model assumes Qwen4-35B-A3B and picks the 32 GB row");
 }
 
+// ---- real-Linux layouts caught on live dual-B70 hardware -------------------------------------------
+
+// Battlemage endpoint 0b:00.0 and its internal port 0a:01.0 both read 2.5 GT/s x1; the slot link is on 09:00.0.
+static void make_bridged_gpu(Fixture& f, uint32_t device_id, bool with_vram_file) {
+    const fs::path top = f.sys / "devices" / "pci0000:00" / "0000:00:03.1";
+    const fs::path up = top / "0000:09:00.0";
+    const fs::path mid = up / "0000:0a:01.0";
+    const fs::path ep = mid / "0000:0b:00.0";
+    auto link = [&](const fs::path& d, const std::string& cur, int cw, const std::string& mx, int mw) {
+        write_file(d / "current_link_speed", cur + "\n");
+        write_file(d / "current_link_width", "x" + std::to_string(cw) + "\n");
+        write_file(d / "max_link_speed", mx + "\n");
+        write_file(d / "max_link_width", "x" + std::to_string(mw) + "\n");
+    };
+    link(up, "16.0 GT/s PCIe", 8, "32.0 GT/s PCIe", 16);
+    link(mid, "2.5 GT/s PCIe", 1, "2.5 GT/s PCIe", 1);
+    link(ep, "2.5 GT/s PCIe", 1, "2.5 GT/s PCIe", 1);
+    char id[16];
+    std::snprintf(id, sizeof(id), "0x%04x", device_id);
+    write_file(ep / "vendor", "0x8086\n");
+    write_file(ep / "device", std::string(id) + "\n");
+    if (with_vram_file) write_file(ep / "mem_info_vram_total", std::to_string(32ULL << 30) + "\n");
+    const fs::path card = ep / "drm" / "card0";
+    fs::create_directories(card);
+    fs::create_directory_symlink(ep, card / "device");
+    fs::create_directory_symlink(card, f.sys / "class" / "drm" / "card0");
+}
+
+static void test_battlemage_internal_bridge_link() {
+    check(is_virtual_bridge_link(2.5, 1) && !is_virtual_bridge_link(8.0, 1) && !is_virtual_bridge_link(2.5, 4) && !is_virtual_bridge_link(0.0, 0),
+          "only 2.5 GT/s x1 counts as the virtual bridge");
+    GpuTopology fake;
+    fake.pcie_gt_s = 2.5;
+    fake.pcie_width = 1;
+    check(std::abs(pcie_bcs_gbps(fake) - kMeasuredBcsCeilingGbps) < 1e-9, "a bridge-only reading is treated as unknown, never 0.2 GB/s");
+
+    Fixture f("bridge");
+    make_cpu(f, kAvx2, 8, 2, "96M");
+    make_meminfo(f, 64, 56);
+    make_bridged_gpu(f, 0xE223, false);
+    const auto gpus = xe2::doctor::scan_intel_gpus(f.sys.string());
+    check(gpus.size() == 1, "bridged fixture exposes one Battlemage card");
+    const xe2::doctor::PcieLink l = xe2::doctor::read_pcie_link(gpus[0].device_path);
+    check(l.via_bridge && l.cur_speed_s == "16.0 GT/s PCIe" && l.cur_width == 8 && l.max_width == 16 && l.max_speed_s == "32.0 GT/s PCIe",
+          "walks two parents up to the real switch port (Gen4 x8 of Gen5 x16)");
+    const GpuTopology t = xe2::doctor::gpu_topology(gpus);
+    check(pcie_gen_from_gt_s(t.pcie_gt_s) == 4 && t.pcie_width == 8, "topology reports the slot link, not gen1 x1");
+    check(std::abs(pcie_bcs_gbps(t) - 12.6) < 0.1, "BCS estimate follows the Gen4 x8 slot (about 12.6 GB/s)");
+    check(t.vram_bytes == (32ULL << 30), "xe driver without mem_info_vram_total: PCI ID table gives 32 GiB");
+
+    xe2::doctor::Options o = doctor_opts(f);
+    const xe2::doctor::Report r = xe2::doctor::collect_report(o);
+    const auto* pc = find_check(r, "gpu.card0.pcie");
+    check(pc && pc->status == xe2::doctor::Status::Warn && pc->detail.find("16.0 GT/s PCIe x8") != std::string::npos,
+          "doctor PCIe check judges the slot link and warns about the x8 / Gen4 downgrade");
+    const std::string json = xe2::doctor::report_json(r);
+    JsonVal j;
+    check(JsonParser::try_parse_strict(json, j), "bridged doctor JSON is valid");
+    const JsonVal& gpu = j.at("hardware").at("gpu");
+    check(gpu.at("pcie_gen").as_int() == 4 && gpu.at("pcie_width").as_int() == 8 && gpu.at("pcie_bcs_gbps").as_double() > 12.0 &&
+              std::abs(gpu.at("vram_gib").as_double() - 32.0) < 0.01, "json gpu: gen4 x8, 12.6 GB/s BCS, 32 GiB");
+    check(find_check(r, "recommend.command") && find_check(r, "recommend.command")->summary.find("1x bmg_g31 32 GiB") != std::string::npos,
+          "recommendation line names the 32 GiB card");
+}
+
+static void test_vram_fallback_order() {
+    Fixture f("vram");
+    make_gpu(f, "card0", 0xE20B, 120, "16.0 GT/s PCIe", 8);   // B580: mem_info_vram_total says 12.0 GiB
+    fs::remove(f.sys / "class" / "drm" / "card0" / "device" / "mem_info_vram_total");
+    write_file(f.sys / "class" / "drm" / "card0" / "device" / "resource",
+               "0x0000000000001000 0x0000000000fffff 0x0\n0x0 0x0 0x0\n0x0000004000000000 0x00000040ffffffff 0x0\n");   // 4 GiB aperture
+    check(xe2::doctor::known_vram_bytes(0xE20B) == (12ULL << 30) && xe2::doctor::known_vram_bytes(0xE211) == (24ULL << 30) &&
+              xe2::doctor::known_vram_bytes(0xE20C) == (10ULL << 30) && xe2::doctor::known_vram_bytes(0xE212) == (16ULL << 30) &&
+              xe2::doctor::known_vram_bytes(0xE220) == (32ULL << 30), "known PCI IDs map to their VRAM size");
+    const auto b580 = xe2::doctor::gpu_topology(xe2::doctor::scan_intel_gpus(f.sys.string()));
+    check(b580.vram_bytes == (12ULL << 30), "B580 uses the ID table, not a larger BAR2 aperture");
+    // Unknown ID falls back to BAR2 when it is at least 4 GiB.
+    make_gpu(f, "card1", 0xE224, 0, "16.0 GT/s PCIe", 8);
+    fs::remove(f.sys / "class" / "drm" / "card1" / "device" / "mem_info_vram_total");
+    write_file(f.sys / "class" / "drm" / "card1" / "device" / "resource",
+               "0x0000000000001000 0x0000000000fffff 0x0\n0x0 0x0 0x0\n0x0000004000000000 0x00000041ffffffff 0x0\n");   // 8 GiB aperture
+    const auto both = xe2::doctor::gpu_topology(xe2::doctor::scan_intel_gpus(f.sys.string()));
+    check(both.count == 2 && both.vram_bytes == (8ULL << 30), "unknown PCI ID falls back to its 8 GiB BAR2 aperture; the smaller card sets per-card VRAM");
+}
+
+static void test_nvme_real_layout_and_model_dir_default() {
+    Fixture f("nvme");
+    make_cpu(f, kAvx2, 8, 2, "96M");
+    make_meminfo(f, 64, 56);
+    make_gpu(f, "card0", 0xE223, 320, "32.0 GT/s PCIe", 16);
+    // /sys/block/nvme1n1/device -> controller (no link files); controller/device -> PCI function (link files).
+    const fs::path pci = f.sys / "devices" / "pci0000:00" / "0000:04:00.0";
+    write_file(pci / "current_link_speed", "8.0 GT/s PCIe\n");
+    write_file(pci / "current_link_width", "x4\n");
+    const fs::path ctl = f.sys / "devices" / "virtual" / "nvme" / "nvme1";
+    fs::create_directories(ctl);
+    fs::create_directory_symlink(pci, ctl / "device");
+    fs::create_directories(f.sys / "block" / "nvme1n1");
+    fs::create_directory_symlink(ctl, f.sys / "block" / "nvme1n1" / "device");
+    int gen = 0, width = 0;
+    xe2::doctor::read_nvme_link("/dev/nvme1n1p1", f.sys.string(), gen, width);
+    check(gen == 3 && width == 4, "controller -> PCI function link files give Gen3 x4");
+    check(xe2::doctor::classify_block_device("/dev/nvme1n1p1", f.sys.string()) == "nvme", "p1 partition resolves to nvme1n1");
+
+    // The mount point is an ancestor of the models directory; two 100 GiB shards live in a subdirectory.
+    write_file(f.proc / "mounts", "/dev/nvme1n1p1 " + f.root.string() + " ext4 rw 0 0\n");
+    write_file(f.model_dir / "config.json", "{\"model_type\": \"deepseek_v41\"}");
+    write_file(f.model_dir / "quantization_config.json", "{\"quant_method\": \"exl3\"}");
+    for (int i = 0; i < 2; ++i) {
+        const fs::path sh = f.model_dir / ("model-0000" + std::to_string(i) + ".safetensors");
+        write_file(sh, "x");
+        std::error_code ec;
+        fs::resize_file(sh, 100ULL << 30, ec);
+        if (ec) { std::fprintf(stderr, "SKIP: no sparse files for the NVMe layout test\n"); return; }
+    }
+    xe2::doctor::Options o = doctor_opts(f);
+    o.models_dir.clear();                     // only --model: its directory decides the storage tier
+    o.model_dir = f.model_dir.string();
+    const xe2::doctor::Report r = xe2::doctor::collect_report(o);
+    const auto* link = find_check(r, "storage.nvme_link");
+    check(link && link->status == xe2::doctor::Status::Warn && link->summary.find("Gen3 x4") != std::string::npos,
+          "Gen3 NVMe + 200 GiB checkpoint warns when only --model is given");
+    const auto* full = find_check(r, "storage.fullness");
+    check(full && full->status == xe2::doctor::Status::Warn && full->summary.find("96%") != std::string::npos, "96%-full drive warns");
+    const std::string json = xe2::doctor::report_json(r);
+    JsonVal j;
+    check(JsonParser::try_parse_strict(json, j), "nvme doctor JSON is valid");
+    const JsonVal& st = j.at("hardware").at("storage");
+    check(st.at("kind").as_str() == "nvme" && st.at("nvme_gen").as_int() == 3 && st.at("used_percent").as_double() > 95.0,
+          "json storage: nvme, Gen3, 96% used");
+    check(j.at("model").at("cold_expert_gib").as_double() > 100.0, "cold_expert_gib uses the detected 32 GiB card (weights minus 85% of VRAM)");
+}
+
 static void test_doctor_cli_validation() {
     std::string out, err;
     char a0[] = "xe-serve", a1[] = "doctor", a2[] = "--moe-cpu-cold", a3[] = "maybe";
@@ -530,6 +663,9 @@ int main() {
     test_policy_matrix();
     test_recommendations();
     test_doctor_json_and_storage();
+    test_battlemage_internal_bridge_link();
+    test_vram_fallback_order();
+    test_nvme_real_layout_and_model_dir_default();
     test_doctor_cli_validation();
     test_no_hardcoded_cpu_sku();
     if (g_fail != 0) {

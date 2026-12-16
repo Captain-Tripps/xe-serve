@@ -29,11 +29,13 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `--json` | off | Emit strict machine-readable `xe-serve.doctor.v1` JSON |
 | `--kernels <dir>` | auto | Kernel-pack directory to audit |
 | `--models-dir <dir>` | off | Also classify model storage (`NVMe`/SATA/HDD), free space, and non-destructive `O_DIRECT` capability |
-| `--model <dir>` | off | Read `model_type`, quant format and checkpoint size so the policy and command fit that model (default assumed: Qwen4-35B-A3B EXL3) |
+| `--model <dir>` | off | Read `model_type`, quant format and checkpoint size so the policy and command fit that model (default assumed: Qwen4-35B-A3B EXL3). Without `--models-dir`, this directory also decides the storage tier, NVMe link and fullness |
 | `--moe-cpu-cold <auto\|on\|off>` | `auto` | Which CPU-cold decision to report; invalid values exit `1`. `on` on an unsupported format is a `FAIL` |
 | `--no-color` | off | Disable ANSI badges; `NO_COLOR` is respected too |
 
 Exit code is `1` when any check is `FAIL`, otherwise `0` (`PASS`-only or warnings). Human output uses TTY-aware color badges.
+
+Link and size detection follows real Linux layouts: Battlemage cards sit behind an internal PCIe switch whose endpoint reads `2.5 GT/s x1`, so the doctor reports the upstream slot link instead; when the `xe` driver has no `mem_info_vram_total`, VRAM comes from the PCI ID (then the BAR2 aperture); the NVMe link is read from the controller's PCI function.
 
 `--json` adds four objects next to the `checks` array (schema stays `xe-serve.doctor.v1`): `hardware` (`cpu`, `memory`, `gpu`, `storage`), `model`, `cpu_cold` (`requested`, `enabled`, `policy`, `reason`, `format_support`, `cpu_gbps`, `pcie_bcs_gbps`, `rejected[]`) and `recommendation` (`profile`, `model`, `quant`, `command`, `notes[]`). An agent reads `recommendation.command` and runs it.
 

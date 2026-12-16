@@ -405,6 +405,61 @@ inline int parse_link_width(const std::string& s) {
     }
 }
 
+// PCIe link of a GPU. Battlemage cards sit behind an internal Intel PCIe switch: the endpoint and its
+// internal downstream port both report 2.5 GT/s x1, and the real slot link is on the upstream switch
+// port two directories up. When the endpoint looks like that virtual bridge, walk up to three parents
+// and report the first ancestor with a real link (wider than x1 or faster than 2.5 GT/s).
+struct PcieLink {
+    std::string cur_speed_s, max_speed_s;
+    int cur_width = 0, max_width = 0;
+    bool via_bridge = false;   // the values come from an upstream port, not the endpoint
+};
+
+inline PcieLink read_pcie_link_at(const fs::path& dir) {
+    PcieLink l;
+    l.cur_speed_s = read_trimmed(dir / "current_link_speed");
+    l.max_speed_s = read_trimmed(dir / "max_link_speed");
+    l.cur_width = parse_link_width(read_trimmed(dir / "current_link_width"));
+    l.max_width = parse_link_width(read_trimmed(dir / "max_link_width"));
+    return l;
+}
+
+inline PcieLink read_pcie_link(const fs::path& device_path) {
+    PcieLink l = read_pcie_link_at(device_path);
+    const double max_speed = parse_link_speed(l.max_speed_s);
+    if (!hwpolicy::is_virtual_bridge_link(max_speed, l.max_width)) return l;
+    std::error_code ec;
+    fs::path p = fs::canonical(device_path, ec);
+    if (ec) return l;
+    for (int level = 0; level < 3; ++level) {
+        const fs::path parent = p.parent_path();
+        if (parent.empty() || parent == p) break;
+        p = parent;
+        PcieLink up = read_pcie_link_at(p);
+        const double up_speed = parse_link_speed(up.max_speed_s);
+        if (up.max_width == 0 && up_speed <= 0.0) break;   // left the PCI tree
+        if (!hwpolicy::is_virtual_bridge_link(up_speed, up.max_width)) {
+            up.via_bridge = true;
+            return up;
+        }
+    }
+    return l;
+}
+
+// VRAM per card for PCI IDs the repo already classifies (src/quickstart_advisor.hpp). Used when the xe
+// driver does not expose mem_info_vram_total. Preferred over the BAR2 aperture, which is a power of two
+// and overstates 10, 12 and 24 GB cards (a 12 GB card reports a 16 GiB BAR with Resizable BAR on).
+inline uint64_t known_vram_bytes(uint32_t device) {
+    switch (device) {
+        case 0xE20Cu: return 10ULL << 30;                 // Arc B570
+        case 0xE20Bu: return 12ULL << 30;                 // Arc B580
+        case 0xE212u: return 16ULL << 30;                 // Arc Pro B50
+        case 0xE211u: return 24ULL << 30;                 // Arc Pro B60
+        case 0xE220u: case 0xE221u: case 0xE222u: case 0xE223u: return 32ULL << 30;   // Pro B65 / B65 Super / B70
+        default: return 0;
+    }
+}
+
 inline uint64_t parse_hex_u64(const std::string& s, bool* ok = nullptr) {
     try {
         size_t idx = 0;
@@ -518,8 +573,9 @@ inline std::string base_block_name(std::string name) {
 // Follows device-mapper/md slaves down to the first physical disk name (e.g. "nvme0n1"); empty when unknown.
 inline std::string resolve_base_disk(const std::string& source, const std::string& sys_root, int depth = 0) {
     if (source.empty() || depth > 8) return {};
-    const std::string disk = base_block_name(fs::path(source).filename().string());
     std::error_code ec;
+    const fs::path real = fs::is_symlink(source, ec) ? fs::canonical(source, ec) : fs::path();   // /dev/disk/by-uuid/..., /dev/mapper/...
+    const std::string disk = base_block_name((real.empty() || ec ? fs::path(source) : real).filename().string());
     const fs::path slaves = fs::path(sys_root) / "block" / disk / "slaves";
     if (fs::is_directory(slaves, ec)) {
         for (const auto& e : fs::directory_iterator(slaves, ec)) {
@@ -545,9 +601,14 @@ inline void read_nvme_link(const std::string& source, const std::string& sys_roo
     width = 0;
     const std::string disk = resolve_base_disk(source, sys_root);
     if (disk.rfind("nvme", 0) != 0) return;
-    const fs::path pci = fs::path(sys_root) / "block" / disk / "device" / "device";
-    gen = hwpolicy::pcie_gen_from_gt_s(parse_link_speed(read_trimmed(pci / "current_link_speed")));
-    width = parse_link_width(read_trimmed(pci / "current_link_width"));
+    // /sys/block/<disk>/device is the NVMe controller (no link files); its `device` is the PCI function.
+    for (const fs::path& pci : {fs::path(sys_root) / "block" / disk / "device" / "device", fs::path(sys_root) / "block" / disk / "device"}) {
+        const double speed = parse_link_speed(read_trimmed(pci / "current_link_speed"));
+        if (speed <= 0.0) continue;
+        gen = hwpolicy::pcie_gen_from_gt_s(speed);
+        width = parse_link_width(read_trimmed(pci / "current_link_width"));
+        return;
+    }
 }
 
 struct Meminfo {
@@ -648,10 +709,16 @@ inline hwpolicy::GpuTopology gpu_topology(const std::vector<GpuSysInfo>& gpus) {
         if (!g.battlemage) continue;
         uint64_t vram = read_u64_file(g.device_path / "mem_info_vram_total");
         if (vram == 0) vram = read_u64_file(g.card_path / "mem_info_vram_total");
+        if (vram == 0) vram = known_vram_bytes(g.device);   // the xe driver does not expose mem_info_vram_total
+        if (vram == 0) {                                    // unknown PCI ID: BAR2 aperture is an upper bound
+            uint64_t bar2 = 0;
+            if (read_bar_size(g.device_path / "resource", 2, bar2) && bar2 >= (4ULL << 30)) vram = bar2;
+        }
         if (t.count == 0) {
             t.arch = g.arch;
-            t.pcie_gt_s = parse_link_speed(read_trimmed(g.device_path / "current_link_speed"));
-            t.pcie_width = parse_link_width(read_trimmed(g.device_path / "current_link_width"));
+            const PcieLink link = read_pcie_link(g.device_path);
+            t.pcie_gt_s = parse_link_speed(link.cur_speed_s);
+            t.pcie_width = link.cur_width;
         }
         ++t.count;
         if (vram > 0 && (t.vram_bytes == 0 || vram < t.vram_bytes)) t.vram_bytes = vram;
@@ -734,6 +801,9 @@ inline Report collect_report(const Options& input_opts) {
         opt.access_probe = [](const std::string& path) { return ::access(path.c_str(), R_OK | W_OK) == 0; };
     }
 
+    // Without --models-dir the checkpoint's own directory decides the storage tier, link and fullness.
+    if (opt.models_dir.empty() && !opt.model_dir.empty()) opt.models_dir = opt.model_dir;
+
     Report r;
     const std::string& sys = opt.roots.sys_root;
     const std::string& proc = opt.roots.proc_root;
@@ -805,10 +875,11 @@ inline Report collect_report(const Options& input_opts) {
                       "The inference GPU is not driving a monitor.");
         }
 
-        const std::string cur_speed_s = read_trimmed(g.device_path / "current_link_speed");
-        const std::string max_speed_s = read_trimmed(g.device_path / "max_link_speed");
-        const int cur_width = parse_link_width(read_trimmed(g.device_path / "current_link_width"));
-        const int max_width = parse_link_width(read_trimmed(g.device_path / "max_link_width"));
+        const PcieLink link = read_pcie_link(g.device_path);
+        const std::string& cur_speed_s = link.cur_speed_s;
+        const std::string& max_speed_s = link.max_speed_s;
+        const int cur_width = link.cur_width;
+        const int max_width = link.max_width;
         const double cur_speed = parse_link_speed(cur_speed_s);
         const double max_speed = parse_link_speed(max_speed_s);
         if (cur_speed <= 0.0 || max_speed <= 0.0 || cur_width <= 0 || max_width <= 0) {
@@ -1279,7 +1350,10 @@ inline Report collect_report(const Options& input_opts) {
             }
         }
 
-        const double offload_gib = static_cast<double>(profile.cold_expert_bytes) / 1073741824.0;
+        const double weights_gib = static_cast<double>(profile.weights_bytes) / 1073741824.0;
+        const double cold_gib = static_cast<double>(profile.cold_expert_bytes) / 1073741824.0;
+        // The storage advisories matter once the checkpoint or its offloaded experts exceed 100 GiB.
+        const double offload_gib = (cold_gib > 100.0 || weights_gib <= 100.0) ? cold_gib : weights_gib;
         if (storage_info.kind == hwpolicy::StorageKind::Nvme && storage_info.nvme_gen > 0) {
             const double roof = hwpolicy::nvme_read_roof_gbps(storage_info.nvme_gen, storage_info.nvme_width);
             const std::string link = "PCIe Gen" + std::to_string(storage_info.nvme_gen) + " x" + std::to_string(storage_info.nvme_width);
