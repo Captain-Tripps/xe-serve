@@ -151,7 +151,10 @@ struct Dsv41EpPeer {
     void publish_rank(int rank, void* recv, void* flags, void* host, size_t bytes, int rows, size_t elems, int ep_size) {
         std::lock_guard<std::mutex> lk(mu);
         if (rank < 0 || rank >= 2) throw std::runtime_error("Fail-closed: bad Dsv41EpPeer rank");
-        if (size == 0) {
+        if (recv_bytes == 0) {
+            if (size != 0 && size != ep_size) {
+                throw std::runtime_error("Fail-closed: Dsv41EpPeer rank configurations disagree");
+            }
             size = ep_size;
             recv_bytes = bytes;
             slot_rows = rows;
