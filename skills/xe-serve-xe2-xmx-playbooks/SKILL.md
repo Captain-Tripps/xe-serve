@@ -76,6 +76,13 @@ Practical tiling loop:
 3. Check the boundary rows (`M=1`, `M=chunk-1`, exact window boundaries, sparse/dense transition) before accepting speed.
 4. If a larger tile is slower, inspect L2 residency and scratch duplication before increasing register pressure.
 
+### 2.1 Large-MoE prefill traps (verified live on 2× B70)
+
+- **Auto-chunk trap (`chunk == 0`):** `std::max(1, std::min(chunk, kMaxPrefill))` silently clamps `chunk = 0` (`auto`) to `step = 1`, running prefill at pure decode speed (`14.8 tok/s` on a `318B` MoE). Always map `chunk <= 0` to `kMaxPrefill` before clamping.
+- **Activation scratch `max_exl3_k` overflow (`DEVICE_LOST`):** `max_exl3_k` must include `attention_heads * v_head_dim` (`64 * 256 = 16,384`), not only `dense_intermediate` (`12,288`). The overflow only trips once `M >= 32` (`M * 16384 > alloc`). Always assert `(size_t)M * l.K <= scratch_elems` fail-closed before launching `exl3_input_had128*`.
+- **Zero-D2H double-buffered `2×8` prefill streaming tail:** for `M >= 32`, stream clean RAM-resident experts through dedicated tail slots in `expert_slab` over BCS so prefill needs no D2H demotion and does not thrash the decode expert cache (`H2D + D2H` becomes H2D-only, overlapped with CCS).
+- **Last-row-only `lm_head` + `64`-row tiled `ix_score`:** only the final row needs vocab logits. Shrinking `logits_dev` to one row and tiling the indexer score buffer in `64`-row blocks cut `logits_dev` from `317 MiB` to `9.9 MiB` at `M = 512` and avoids `M - 1` wasted vocab GEMMs.
+
 ## 3. Decode bandwidth and launch-overhead elimination
 
 Single-token decode is dominated by weight/KV bytes and host launch overhead. Optimize both sides.
@@ -110,6 +117,8 @@ These are valid directions, but a symbol or implementation may not exist in ever
 
 Long-context optimization is an occupancy and cache problem, not merely a bigger-context allocation problem. Split KV across enough work-groups, keep indexer candidate selection on GPU, and make sure depth-dependent shapes are represented in graph keys.
 
+**Split-KV sparse attention receipt (`dsv41_sparse_attn_split` + `_s2`, 2× B70):** microbench with `64` heads, `640` indices, `4K–128K` pools: **`4.4–4.7×` faster at `M = 1`** (`62.8–87.5 µs -> 14.1–20.0 µs`, both hot and cold key rows), **`2.8–3.1×` at `M = 6`**, `0 B` spills. Two control results matter: `256`-byte block loads helped `1.4×`, while explicit key-row prefetch **hurt `~10%` at `M = 6/16`** and was removed. End-to-end on `DeepSeek-V4.1-Flash 1214 2.5bpw` (`172 GiB` + `190 GiB` Engram + `3 bpw` DSpark `--dspark 5`, cold sweep without `--moe-hot-profile`, real sampling `T = 1.0, P = 0.95`): `Warm-Dec-128` `8.30 -> 9.25 tok/s` (`+11.4%`), `23.7K` decode `11.56 -> 14.12 tok/s` (`+22.1%`), `47.3K` decode `14.18 -> 15.85 tok/s` (`+11.8%`).
+
 ## 5. Multi-GPU and tiered memory
 
 ### Multi-GPU
@@ -130,6 +139,12 @@ The memory ladder is `VRAM → pinned host RAM → O_DIRECT NVMe`:
 4. Treat Elastic KV↔MoE VRAM pool lending as a budgeted transaction: prefill may borrow memory only when decode scratch invariants remain intact.
 5. PLE/Engram residency is a quality contract as well as a memory tier. Use exact tables (`LM4`, `exl3_ngram_trellis`, `INT8`, `BF16`, or NVMe residency); never substitute a lossy count-pruned table.
 
+### 5.1 Large-MoE offload rules verified on Xe2
+
+- **Never import a single pinned slab `> 4 GiB` via `alloc_imported_host()`:** a single `18.35 GiB` imported-host slab crashes `rt.sync()` with `DEVICE_LOST (0x70000001)` on Battlemage `xe`. Split the pinned host MoE slab into `256`-slot (`<= 2 GiB`) chunks via `rt.alloc_host(..., 4096)` (the `deepseek_v41_model.cpp` pattern), and reserve `alloc_imported_host()` for small (`<= 128 MiB`) raw cold-staging buffers.
+- **Exclusive 3-tier slab, not an inclusive cache:** fixed-stride VRAM slab + zero-copy pinned host tier + `O_DIRECT` NVMe, with BCS victim demotion through a small VRAM `d_demote_stage`, GPU-side EXL3 repack on cold misses, a `5`-launch batched slab-indexed EXL3 MoE decode, and hit-first Wave 0 / miss-second Wave 1 split. On `2× Arc Pro B70` (`GLM-5.3-Flash-EXL3-2.5bpw` `97 GiB`, `318B`, real sampling `T = 1.0, P = 0.95`): naive `384`-slot `alloc/free` `0.88 tok/s` -> fixed VRAM slab `1.20` -> exclusive VRAM+RAM `4.45` (`h2d_sync = 51.8 s`) -> full DeepSeek-parity stack **`9.09 -> 11.99 tok/s`** (`13.6×`, `h2d_sync = 13.2 s`, `97.1%` resident in `49.05 GiB` VRAM + `37.35 GiB` pinned RAM).
+- See `skills/xe-serve-model-playbooks/large-moe-shared.md` for the full pillar list, receipts, and the next-step architectural checklist (diagonal wavefront PP prefill, grouped INT8 DPAS + L2-Strip MoE prefill at `M >= 32`, zero-copy ping-pong HC buffer swap instead of per-layer `rt.d2d` (`90` copies/tok), and no per-layer `unordered_map`/`vector` heap churn).
+
 ## 6. Measured dead ends — do not repeat
 
 These were measured on Xe2/B70-class hardware and are preserved so future work does not rediscover them:
@@ -142,6 +157,9 @@ These were measured on Xe2/B70-class hardware and are preserved so future work d
 | `XE_L0_SPIN_SYNC=1` when already bandwidth-bound | Noise-level effect on LFM3 measurements | Spin only when launch/sync latency is the proven bottleneck; it cannot create memory bandwidth. |
 | Direct Host-USM PCIe reads for cold MoE experts | `-31%` vs BCS copy + VRAM | PCIe latency stalls Xe2 warps; stage through copy engines and VRAM. |
 | Larger prefill tiles that spill L2 or duplicate scratch | Examples in the EXL3/INT8 prefill dead-end list | Roofline arithmetic beats intuition; measure L2 residency. |
+| Explicit key-row prefetch in Split-KV sparse attention | `~-10%` at `M = 6/16` (`256`-byte block loads helped `1.4×`) | Let the split-KV load path stream key rows; do not prefetch them explicitly. |
+| Single `> 4 GiB` `alloc_imported_host()` pinned slab | `DEVICE_LOST (0x70000001)` on `xe` (`18.35 GiB` slab) | Split into `<= 2 GiB` `alloc_host(..., 4096)` chunks; keep imported host for small staging only. |
+| Clamping `chunk == 0` (`auto`) with `std::max(1, std::min(chunk, kMaxPrefill))` | `step = 1`, prefill ran at decode speed (`14.8 tok/s`) | Map `chunk <= 0` to `kMaxPrefill` before clamping. |
 
 ## 7. Minimum proof packet for an optimization PR
 

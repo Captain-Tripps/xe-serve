@@ -85,12 +85,34 @@ Use `--moe-host-gb 96` on `128 GB` RAM. Omit `--dspark 5` when the checkpoint ha
 ## Optimization levers
 
 - **YOCO prefill truncation:** after encoder-side shared KV extraction, encoder state outside the decoder-relevant window is dead. The verified architecture-specific experiment uses `KEEP_TOKENS=140`; validate the current schema and parity before enabling or widening it.
-- **Split-KV sparse attention:** `dsv41_sparse_attn` must maintain enough occupancy at long context without changing reduction order. 128-GRF variants exist for decode-width work.
-- **Indexer scoring:** keep indexer score/candidate selection on GPU and use XMX shapes where possible; do not round-trip candidate ids through the host.
-- **Grouped EXL3 MoE prefill:** group expert work to reuse activation tiles and reduce launch count while preserving exact per-expert arithmetic.
+- **Split-KV sparse attention:** `dsv41_sparse_attn` must maintain enough occupancy at long context without changing reduction order. 128-GRF variants exist for decode-width work. The verified Split-KV pair (`dsv41_sparse_attn_split` + `_s2`) is `4.4–4.7×` faster at `M = 1` and `2.8–3.1×` at `M = 6` on `64` heads / `640` indices / `4K–128K` pools, `0 B` spills, both hot and cold key rows; `256`-byte block loads helped `1.4×`, while explicit key-row prefetch **hurt `~10%` at `M = 6/16`** and was removed. End-to-end `2× B70` (`1214 2.5bpw`, cold sweep without `--moe-hot-profile`, real sampling `T = 1.0, P = 0.95`):
+
+  | Context / shape | Before (prefill / decode `tok/s`) | After | Delta |
+  |---|---|---|---|
+  | `Warm-Dec-128` | `8.30` | `9.25` | **`+11.4%`** |
+  | `5.9K` | `244.2 / 10.61` | `249.9 / 10.93` (`YOCO compact + CumGate`: `250.9 / 11.61`) | `+3.0%` dec (`+9.4%`) |
+  | `23.7K` | `644.5 / 11.56` | `643.4 / 14.12` | **`+22.1%`** dec |
+  | `47.3K` | `775.4 / 14.18` | `775.3 / 15.85` | **`+11.8%`** dec |
+
+- **Indexer scoring:** keep indexer score/candidate selection on GPU and use XMX shapes where possible; do not round-trip candidate ids through the host. Tile `ix_score` in `64`-row blocks.
+- **Grouped EXL3 MoE prefill:** group expert work to reuse activation tiles and reduce launch count while preserving exact per-expert arithmetic. For `M >= 32`, use `dsv41_moe_prefill_block` (grouped INT8 DPAS + L2-Strip), never `16`-row decode sub-groups.
 - **DSpark varlen confidence head:** use the confidence path to choose draft length dynamically. It is valid only when bundled `mtp.*` and confidence tensors match the checkpoint contract.
-- **Pipeline wavefronts:** `--pp auto` overlaps stage work; device-linked hand-off is for decode/verify widths while host hand-off remains for large prefill wavefronts.
+- **Pipeline wavefronts:** `--pp auto` overlaps stage work; device-linked hand-off is for decode/verify widths while host hand-off remains for large prefill wavefronts. Use diagonal wavefront scheduling so no GPU idles during multi-chunk prefill.
 - **Hot profile:** `--moe-hot-profile` is a restart/warm-start optimization. Measure it; documented runs show `2.0–2.8×` faster restart TTFT.
+
+## Prefill traps verified on `2× B70`
+
+- **Auto-chunk trap (`chunk == 0`):** `std::max(1, std::min(chunk, kMaxPrefill))` silently clamps `chunk = 0` (`auto`) to `step = 1`, running prefill at pure decode speed (`14.8 tok/s` on a `318B` sibling). Always map `chunk <= 0` to `kMaxPrefill` before clamping.
+- **Activation scratch `max_exl3_k` overflow (`DEVICE_LOST`):** `max_exl3_k` must include `attention_heads * v_head_dim` (`64 * 256 = 16,384` > `dense_intermediate = 12,288`). The overflow only triggers once `M >= 32` (`M * 16384 > alloc`). Always assert `(size_t)M * l.K <= scratch_elems` fail-closed before launching `exl3_input_had128*`.
+- **Zero-D2H double-buffered `2×8` prefill streaming tail:** during prefill (`M >= 32`), stream clean RAM-resident experts through dedicated tail slots in `expert_slab` over BCS; this removes D2H demotions and decode-cache thrashing (`H2D + D2H` becomes H2D-only, overlapped with CCS).
+- **Last-row-only `lm_head` + `64`-row tiled `ix_score`:** only the final prefill row needs vocab logits. This shrinks `logits_dev` from `317 MiB` to `9.9 MiB` at `M = 512` and avoids `M - 1` wasted vocab GEMMs.
+
+## Next-step architectural checklist (not yet benchmarked)
+
+- **Diagonal wavefront PP prefill:** never leave one GPU idle during multi-chunk pipeline-parallel prefill.
+- **`dsv41_moe_prefill_block` (INT8 DPAS + L2-Strip)** for `M >= 32` instead of `16`-row decode sub-groups.
+- **Zero-copy ping-pong buffer swap** instead of per-layer `rt.d2d(x_hc, x_hc2)` (`90` copies/tok).
+- **No per-layer `std::unordered_map` / `std::vector` heap churn** in hot MoE routing loops.
 
 ## Native tool calling and protocol notes
 

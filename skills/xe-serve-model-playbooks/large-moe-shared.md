@@ -11,7 +11,7 @@ Every optimization below is **already implemented and 0-spill verified** in the 
 ### Pillar 1 — Exclusive 3-Tier Expert Slab (`VRAM → Zero-Copy Host RAM → NVMe`)
 - **Never build an inclusive cache** (storing copies of VRAM-resident experts in Host RAM). On a `318B` model (`91 GiB` routed experts) with `49 GiB` VRAM + `38 GiB` RAM, inclusive caching covers only `55%` (`host_hits ~ 0%`), whereas **exclusive caching** covers **`~96%`** of all experts in VRAM + RAM!
 - **Pre-allocate ONE fixed-stride VRAM slab** (`256`-byte aligned per tensor part, `4096`-byte aligned slab base). Never call `zeMemAllocDevice` / `zeMemFree` on the hot path.
-- **Pre-allocate the Host RAM tier in `256`-slot (`<= 2 GiB`) `rt.alloc_host(..., 4096)` chunks** (exact DeepSeek-V4.1 pattern — **NEVER** pass a single `> 4 GiB` allocation to `alloc_imported_host()`, which hits `ZE_RESULT_ERROR_DEVICE_LOST` on Intel `xe`!). Reserve `alloc_imported_host()` strictly for small (`<= 128 MiB`) raw cold-staging buffers (`h_raw_stage`). Avoid `std::vector<uint8_t>` per expert so host hits and victim demotions incur **zero CPU `memcpy`**.
+- **Pre-allocate the Host RAM tier in `256`-slot (`<= 2 GiB`) `rt.alloc_host(..., 4096)` chunks** (exact DeepSeek-V4.1 pattern — **NEVER** pass a single `> 4 GiB` allocation to `alloc_imported_host()`, which hits `DEVICE_LOST (0x70000001)` on Intel `xe`! A single `18.35 GiB` imported-host slab crashed `rt.sync()` on Battlemage). Reserve `alloc_imported_host()` strictly for small (`<= 128 MiB`) raw cold-staging buffers (`h_raw_stage`). Avoid `std::vector<uint8_t>` per expert so host hits and victim demotions incur **zero CPU `memcpy`**.
 - **Exact slot budgeting order:** allocate fixed scratch + KV/state + `d_raw_stage` + `d_demote_stage` *first*, then auto-size `slab_cap_slots = avail_vram / slab_slot_stride`, and cap `host_cap_slots = min(total_stage_experts - slab_cap_slots, host_budget / slab_slot_stride)`.
 
 ### Pillar 2 — Async BCS Copy Engine (`init_copy_engine`) + `d_demote_stage` + Hit-First Wave Split
@@ -39,11 +39,16 @@ Every optimization below is **already implemented and 0-spill verified** in the 
 - **Never run every unique expert over all `M` prefill rows.** At `M = 64` with `288` experts (`top_k = 8`), `~200` unique experts activate; running each over all `64` rows wastes **`~25×` FLOPs** (`12,800` vs `512` token-expert pairs).
 - Minimum Day-0 rule: gather only the `k_e` active rows for each expert `e` (average `1–3` rows).
 - Ceiling rule (DeepSeek-V4.1): reuse `src/dsv41_moe_prefill.hpp` + `exl3_moe_input_had128_actq_slab_g128` + `exl3_mul1_moe_pre_i8_slab_*` + `exl3_dp_strip_i8_slab_*` for grouped INT8 DPAS XMX prefill across waves.
+- **Prefill traps caught live (all silent or late-failing):**
+  - **Auto-chunk trap (`chunk == 0`):** `std::max(1, std::min(chunk, kMaxPrefill))` clamps `chunk = 0` (`auto`) to `step = 1`, so prefill runs at decode speed (`14.8 tok/s` observed). Map `chunk <= 0` to `kMaxPrefill` before clamping.
+  - **Activation scratch `max_exl3_k` overflow (`DEVICE_LOST`):** `max_exl3_k` must cover `attention_heads * v_head_dim` (`64 * 256 = 16,384` > `dense_intermediate = 12,288`). The bug only triggers once `M >= 32` (`M * 16384 > alloc`). Always assert `(size_t)M * l.K <= scratch_elems` fail-closed before launching `exl3_input_had128*`.
+  - **Zero-D2H double-buffered `2×8` prefill streaming tail:** during prefill (`M >= 32`), stream clean RAM-resident experts through dedicated tail slots in `expert_slab` over BCS, eliminating D2H demotions and decode-cache thrashing (`H2D + D2H` becomes H2D-only, overlapped with CCS).
+  - **Last-row-only `lm_head` + `64`-row tiled `ix_score`:** only the final row needs vocab logits. This shrank `logits_dev` from `317 MiB` to `9.9 MiB` at `M = 512` and avoids `M - 1` wasted vocab GEMMs.
 
 ### Pillar 6 — 128-GRF Decode Modules, Small-`M` BF16 GEMV & Split-KV Sparse Attention
 - **128-GRF decode modules:** Always load `exl3_mul1_dense_dec_b*`, `exl3_mul1_lmhead_dec_b*`, `exl3_mul1_moe_dec_slab_b*`, and all `M <= 16` decode kernels from `*_decode128` (double Xe2 thread occupancy vs 256-GRF). Loading `exl3_mul1_dense_dec_b*` from the 256-GRF module silently halves decode occupancy!
 - **Small-`M` BF16 projections (`M < 8`):** Dispatch `dsv41_bf16_linear_r4` (128-GRF) instead of `dsv41_bf16_linear_xmx` (`32×32` tiles) for routers, KDA low-rank gates, and indexer weights at decode (`M = 1`).
-- **Sparse attention (`M <= 16`):** Any engine using absorbed-MLA sparse attention (`dsv41_sparse_attn`) should dispatch the Split-KV pair (`dsv41_sparse_attn_split` + `_s2`, `4.4–4.7×` faster at `M = 1` on both warm and cold caches).
+- **Sparse attention (`M <= 16`):** Any engine using absorbed-MLA sparse attention (`dsv41_sparse_attn`) should dispatch the Split-KV pair (`dsv41_sparse_attn_split` + `_s2`): `4.4–4.7×` faster at `M = 1` (`62.8–87.5 µs -> 14.1–20.0 µs` on `64` heads, `640` indices, `4K–128K` pools, hot and cold key rows), `2.8–3.1×` at `M = 6`, `0 B` spills. `256`-byte block loads helped `1.4×`; explicit key-row prefetch hurt `~10%` at `M = 6/16` and was removed.
 - **LM head output dtype contract:** Always verify `lm_head` dispatches FP32-output `exl3_mul1_lmhead_dec_b*` (from `mod128`), NEVER BF16-output `exl3_mul1_dense_dec_b*` — reinterpreting BF16 pairs as FP32 produces silent gibberish!
 
 ### Pillar 7 — Pipeline Parallelism (`--pp auto`) Hygiene
@@ -68,15 +73,47 @@ Use this matrix when bringing up a new large MoE to see **what is 100% shared** 
 | **Multi-GPU** | `--pp auto` (`2×–4×` GPUs) | `--pp auto` (`2×` B70 = `96%` VRAM+RAM!) | `--tp 2`, `--pp 2`, `--ep 2` | `1×` (future `--pp`/`--ep`) | Stage-aware `embed`/`lm_head` + exclusive slabs |
 | **Tool calling** | Native DSML across all 3 HTTP APIs | Native GLM XML/JSON across all 3 HTTP APIs | Native Qwen XML/JSON across all 3 HTTP APIs | Native Harmony across all 3 HTTP APIs | `proto_common.hpp`, `anthropic_api.hpp`, `responses_api.hpp` |
 
-## 3. Quick Diagnostic Checklist When a Large MoE Feels Slow
+## 3. Verified 2× B70 Receipts (Real Sampling `T = 1.0, P = 0.95`)
+
+### 3.1 Exclusive 3-tier stack progression (`GLM-5.3-Flash-EXL3-2.5bpw`, `97 GiB`, `318B`, `2× Arc Pro B70`)
+
+| Configuration | Pure warm serial decode | Notes |
+|---|---:|---|
+| Naive `384`-slot `alloc/free` | `0.88 tok/s` | Per-layer allocation churn |
+| Fixed VRAM slab (inclusive) | `1.20 tok/s` | Host copies duplicate VRAM residents; coverage `~55%` |
+| Exclusive VRAM+RAM (`std::vector` + `memcpy`) | `4.45 tok/s` | `h2d_sync = 51.8 s` |
+| Full DeepSeek-parity stack (fixed slab + zero-copy pinned host + BCS + `d_demote_stage` + GPU repack + 5-launch batched decode + hit-first wave split) | **`9.09 -> 11.99 tok/s`** | **`13.6×`** over naive; `h2d_sync` `4×` lower at `13.2 s`; `97.1%` resident in `49.05 GiB` VRAM + `37.35 GiB` pinned RAM |
+
+### 3.2 Split-KV sparse attention (`DeepSeek-V4.1-Flash 1214 2.5bpw`, `172 GiB` + `190 GiB` Engram + `3 bpw` DSpark `--dspark 5`, cold sweep without `--moe-hot-profile`)
+
+| Context / shape | Before (prefill / decode `tok/s`) | After (`dsv41_sparse_attn_split` + `_s2`) | Delta |
+|---|---|---|---|
+| `Warm-Dec-128` | `8.30` | `9.25` | **`+11.4%`** |
+| `5.9K` | `244.2 / 10.61` | `249.9 / 10.93` (`YOCO compact + CumGate`: `250.9 / 11.61`) | `+3.0%` dec (`+9.4%`) |
+| `23.7K` | `644.5 / 11.56` | `643.4 / 14.12` | **`+22.1%`** dec |
+| `47.3K` | `775.4 / 14.18` | `775.3 / 15.85` | **`+11.8%`** dec |
+
+### 3.3 `GLM-5.3-Flash` `1M` native context math
+
+`11.97 KiB/tok` total MLA latent + compressed indexer KV across `11` sparse layers -> a full `1M` context fits in **`11.97 GiB` BF16** on `2× B70`.
+
+## 4. Next-Step Architectural Checklist (Not Yet Benchmarked)
+
+These are the next verified-architecture levers. Treat them as a **checklist to implement and benchmark**, not as shipped receipts:
+- **Diagonal wavefront PP prefill:** never leave one GPU idle during multi-chunk pipeline-parallel prefill.
+- **Grouped INT8 DPAS + L2-Strip MoE prefill (`dsv41_moe_prefill_block`)** for `M >= 32` instead of `16`-row decode sub-groups.
+- **Zero-copy ping-pong buffer swap** instead of per-layer `rt.d2d(x_hc, x_hc2)` (`90` copies/tok!).
+- **No per-layer `std::unordered_map` / `std::vector` heap churn** in hot MoE routing loops.
+
+## 5. Quick Diagnostic Checklist When a Large MoE Feels Slow
 
 Always run with tier telemetry enabled (e.g. `XE_GLM5_STATS=1`, `XE_DSV41_PROF=1`) before touching kernels:
 1. **`cold_reads` > 10% after Turn 1?** Check that Host RAM caching is **exclusive** (not inclusive!) and `--moe-host-gb` leaves `>= 8 GiB` OS headroom while covering `total_experts - vram_slots`.
 2. **`cold_io` > 5 ms/expert?** Verify GPU repack (`dsv41_exl3_repack_expert`) is active (not CPU `exl3_pack_supertile`) and reads run across `4–8` parallel `pread` threads.
-3. **`h2d` > 0.5 ms/expert?** Verify `host_slab` uses `alloc_imported_host()` (zero CPU `memcpy`), `use_bcs = on`, and Wave 0 (VRAM hits) overlaps Wave 1 (misses).
+3. **`h2d` > 0.5 ms/expert?** Verify `host_slab` is split into `256`-slot (`<= 2 GiB`) `alloc_host(..., 4096)` chunks (zero CPU `memcpy`, no `> 4 GiB` imported-host `DEVICE_LOST`), `use_bcs = on`, and Wave 0 (VRAM hits) overlaps Wave 1 (misses).
 4. **Pure GPU compute > 40 ms/tok?** Verify:
    - `exl3_mul1_dense_dec_b*` is loaded from **`mod128`** (not `mod`!),
    - routed MoE decode uses **5-launch batched `exl3_mul1_moe_dec_slab`** (not a serial per-expert loop!),
    - BF16 projections at `M < 8` use **`dsv41_bf16_linear_r4`**,
    - sparse attention uses **Split-KV `dsv41_sparse_attn_split`**.
-5. **Prefill slow?** Verify `M > 16` runs active rows only (or `dsv41_moe_prefill.hpp` grouped INT8 XMX) and `exl3_mul1_dense_pre_f16` / L2-Strip triggers at `M >= 16`.
+5. **Prefill slow?** Verify `M > 16` runs active rows only (or `dsv41_moe_prefill.hpp` grouped INT8 XMX), `chunk <= 0` maps to `kMaxPrefill` (never clamped to `1`), `(size_t)M * l.K <= scratch_elems` holds fail-closed, `lm_head` runs last-row-only, and `exl3_mul1_dense_pre_f16` / L2-Strip triggers at `M >= 16`.

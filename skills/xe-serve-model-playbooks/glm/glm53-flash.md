@@ -18,6 +18,38 @@ Scope: `318B` GLM-5.3-Flash / `Glm5Next` bring-up and optimization. This is a fo
 4. Bring up exact serial decode before speculative drafting or batching.
 5. Add prefill only after recurrence rollback and sparse-attention boundary rows are correct.
 
+## Verified `2× B70` bring-up receipts
+
+Real sampling `T = 1.0, P = 0.95`, `GLM-5.3-Flash-EXL3-2.5bpw` (`97 GiB`, `318B`).
+
+### Exclusive 3-tier stack progression
+
+| Configuration | Pure warm serial decode | Notes |
+|---|---:|---|
+| Naive `384`-slot `alloc/free` | `0.88 tok/s` | Per-layer allocation churn |
+| Fixed VRAM slab (inclusive) | `1.20 tok/s` | Host copies duplicate VRAM residents; coverage `~55%` |
+| Exclusive VRAM+RAM (`std::vector` + `memcpy`) | `4.45 tok/s` | `h2d_sync = 51.8 s` |
+| Full DeepSeek-parity stack (fixed slab + zero-copy pinned host + BCS + `d_demote_stage` + GPU repack + 5-launch batched decode + hit-first wave split) | **`9.09 -> 11.99 tok/s`** | **`13.6×`** over naive; `h2d_sync` `4×` lower at `13.2 s`; `97.1%` resident in `49.05 GiB` VRAM + `37.35 GiB` pinned RAM |
+
+### Pinned host slab cliff (`DEVICE_LOST`)
+
+- **Never pass a single `> 4 GiB` slab to `alloc_imported_host()`:** a single `18.35 GiB` imported-host slab crashes `rt.sync()` with `DEVICE_LOST (0x70000001)` on Battlemage `xe`. Split the pinned host MoE slab into `256`-slot (`<= 2 GiB`) chunks via `rt.alloc_host(..., 4096)` (the `deepseek_v41_model.cpp` pattern), and reserve `alloc_imported_host()` for small (`<= 128 MiB`) raw cold-staging buffers.
+
+### `1M` native context math
+
+`11.97 KiB/tok` total MLA latent + compressed indexer KV across `11` sparse layers -> a full `1M` context fits in **`11.97 GiB` BF16** on `2× B70`.
+
+## Prefill traps verified on `2× B70`
+
+- **Auto-chunk trap (`chunk == 0`):** `std::max(1, std::min(chunk, kMaxPrefill))` silently clamps `chunk = 0` (`auto`) to `step = 1`, running prefill at pure decode speed (`14.8 tok/s`). Always map `chunk <= 0` to `kMaxPrefill` before clamping.
+- **Activation scratch `max_exl3_k` overflow (`DEVICE_LOST`):** `max_exl3_k` must include `attention_heads * v_head_dim` (`64 * 256 = 16,384` > `dense_intermediate = 12,288`). The overflow only triggers once `M >= 32` (`M * 16384 > alloc`). Always assert `(size_t)M * l.K <= scratch_elems` fail-closed before launching `exl3_input_had128*`.
+- **Zero-D2H double-buffered `2×8` prefill streaming tail:** during prefill (`M >= 32`), stream clean RAM-resident experts through dedicated tail slots in `expert_slab` over BCS; this removes D2H demotions and decode-cache thrashing (`H2D + D2H` becomes H2D-only, overlapped with CCS).
+- **Last-row-only `lm_head` + `64`-row tiled `ix_score`:** only the final prefill row needs vocab logits. This shrinks `logits_dev` from `317 MiB` to `9.9 MiB` at `M = 512` and avoids `M - 1` wasted vocab GEMMs.
+
+## Split-KV absorbed-MLA sparse attention
+
+The `11` sparse layers use the same Split-KV pair as DeepSeek (`dsv41_sparse_attn_split` + `_s2`): `4.4–4.7×` faster at `M = 1` (`62.8–87.5 µs -> 14.1–20.0 µs` on `64` heads / `640` indices / `4K–128K` pools, hot and cold key rows), `2.8–3.1×` at `M = 6`, `0 B` spills. `256`-byte block loads helped `1.4×`; explicit key-row prefetch hurt `~10%` at `M = 6/16` and was removed.
+
 ## Wide-batch prefill
 
 The high-value prefill lever is **64-row wide-batch XMX execution**:
@@ -59,6 +91,13 @@ GLM tool calling is a protocol contract, not prompt decoration. The bring-up tar
 | Device-side MoE planner | Avoids per-layer host synchronization | Expert ids/order bit-stable. |
 | Graph replay | Removes hundreds of eager launches | Key must include layer-cadence state, dtype, depth, slot, and speculative width. |
 | INT8/EXL3 XMX strips | Cuts weight bandwidth | Quality gate per architecture; do not copy Qwen defaults. |
+
+## Next-step architectural checklist (not yet benchmarked)
+
+- **Diagonal wavefront PP prefill:** never leave one GPU idle during multi-chunk pipeline-parallel prefill.
+- **`dsv41_moe_prefill_block` (INT8 DPAS + L2-Strip)** for `M >= 32` instead of `16`-row decode sub-groups.
+- **Zero-copy ping-pong buffer swap** instead of per-layer `rt.d2d(x_hc, x_hc2)` (`90` copies/tok).
+- **No per-layer `std::unordered_map` / `std::vector` heap churn** in hot MoE routing loops.
 
 ## Verification ladder
 
