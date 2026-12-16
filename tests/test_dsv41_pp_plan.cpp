@@ -183,6 +183,17 @@ int main() {
         CHECK(b_ds > b16, "DSpark draft/propose scratch not counted");
         const uint64_t h16 = ds_scratch_headroom_bytes(q, 16);
         CHECK(h16 > b16 && (h16 % (1ull << 20)) == 0, "headroom must include the keep-free margin and align up");
+        // Split-KV attention partials (src/dsv41_sa_split.hpp): one more 128-index segment costs one more fp32 partial
+        // per (row, head) of 16 rows, at any row count (they are allocated once at the 16-row size).
+        for (const int rows : {1, 16, 32768}) {
+            q.rows = rows; const uint64_t b640 = ds_scratch_bound_bytes(q);
+            c.idx_topk = 512 + 128; const uint64_t b768 = ds_scratch_bound_bytes(q);
+            c.idx_topk = 512;
+            const uint64_t seg = 16ull * 64 * (512 * 4 + 8), per_row_ids = (uint64_t)rows * 128 * 4;
+            CHECK(b768 - b640 >= seg && b768 - b640 < 2 * seg + 2 * per_row_ids,
+                  "rows=%d: one more segment adds %llu bytes of scratch, expected about %llu", rows,
+                  (unsigned long long)(b768 - b640), (unsigned long long)seg);
+        }
     }
     // Prefill chunk size: one chunk while the scratch can be lent, then the largest chunk that fits
     {

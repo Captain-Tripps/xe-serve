@@ -21,6 +21,7 @@
 #include "deepseek_v41_engram.hpp"
 #include "dsv41_moe_prefill_plan.hpp"
 #include "dsv41_exl3_group.hpp"
+#include "dsv41_sa_split.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "l0_runtime.hpp"
@@ -160,6 +161,8 @@ struct DsStageState {
 class DeepseekV41Model {
 public:
     static constexpr int kMaxVerify = 16;
+    // Decode, verify and DSpark blocks must share one sparse attention arithmetic (speculative ndiff = 0).
+    static_assert(kDsv41SaSplitMaxRows == kMaxVerify);
     DeepseekV41Model(const std::string& model_dir, const DeepseekV41Options& opt);    // owns a runtime on opt.device
     DeepseekV41Model(L0Runtime& rt, const std::string& model_dir, const DeepseekV41Options& opt);
     // Every fail-closed check of the loader (config, tensor names / dtypes / shapes, expert format, Hadamard sign
@@ -385,6 +388,11 @@ private:
     ze_module_handle_t mod_ = nullptr;
     ze_module_handle_t mod_128_ = nullptr;           // deepseek_v41_ops_decode128 (128-GRF build)
     ze_kernel_handle_t k_sparse_attn16_ = nullptr;   // its dsv41_sparse_attn: 16 heads per work-group
+    // Split-KV sparse attention for calls of <= kMaxVerify rows (src/dsv41_sa_split.hpp; XE_DSV41_SA_SPLIT=0 keeps
+    // dsv41_sparse_attn for every row count).
+    bool sa_split_ = true;
+    ze_kernel_handle_t k_sa_split_ = nullptr;      // dsv41_sparse_attn_split (128-GRF build)
+    ze_kernel_handle_t k_sa_split_s2_ = nullptr;   // dsv41_sparse_attn_split_s2
     ze_module_handle_t mod_exl3_ = nullptr;
     ze_module_handle_t mod_exl3_128_ = nullptr;
     ze_kernel_handle_t k_exl3_in_f16_ = nullptr;
@@ -468,6 +476,10 @@ private:
     // Pinned host staging for the small per-call uploads of forward_stage_ex (token ids, identity pre-mix, window
     // indices, DSpark mean pre-mix): queued without a sync. Rewritten only at the top of the next call, after the router
     // sync of the first layer of this one has drained every copy out of it.
+    // init() sizes it for kMaxVerify rows, so decode, verify and draft calls never grow it. A prefill call larger
+    // than any before grows it at its start (one sync, before the call queues anything).
+    struct CallStage { size_t o_pm0 = 0, o_iw = 0, o_qpm = 0, bytes = 0; };   // offsets of pm0, window ids, mean pre-mix
+    static CallStage call_stage_layout(size_t ids_b, size_t pm0_b, size_t iw_b, size_t qpm_b);
     uint8_t* h_call_ = nullptr;
     size_t h_call_cap_ = 0;
     uint8_t* call_stage(size_t bytes);
@@ -519,6 +531,7 @@ private:
 
     // engram
     DsEngramHash ehash_;
+    std::vector<int64_t> erows_;   // Engram rows of the current call (ehash_.hash output); read by its prefetch
     std::unique_ptr<DsEngramStore> estore_;
     // Pinned host staging for the Engram rows of one forward call (per engram layer), filled by the background
     // prefetch started at the top of forward_stage_ex. e_stage_h2d_live_ records that a copy from the staging was
@@ -610,8 +623,9 @@ private:
     void bf16_linear(const void* x, const void* w, void* y, int M, int N, int K, bool out_f32);
     void rmsnorm(const void* x, const void* w, void* y, int rows, int N);
     void rope(void* x, const void* table, int n_rows, int row_stride, int rows_per_tok, int pos0, int pos_step, bool inverse);
+    // call_rows: rows of the whole forward call (a query tile of a longer prefill keeps the prefill kernel).
     void sparse_attn(const void* q, const void* kv_a, const void* kv_b, const void* sink, const void* idx_w,
-                     const void* idx_c, void* o, int rows, int n_a, int nw, int nc);
+                     const void* idx_c, void* o, int rows, int n_a, int nw, int nc, int call_rows);
     void wo_a_proj(const Layer& y, void* o, void* wa, int rows);
 
     void attention(int l, const void* x, void* out, int S, int start_pos, void* idx_win, int nw, bool for_verify = false);

@@ -492,6 +492,13 @@ namespace {
 
 uint64_t align_up_ll(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 
+// Split-KV attention partials (src/dsv41_sa_split.hpp) at their largest: kMaxVerify rows and the longest index list of
+// a call of that class, the window plus the indexer top-k (decode, verify) or plus the draft block (DSpark).
+Dsv41SaSplitPlan ds_sa_split_max_plan(const DeepseekV41Config& c) {
+    const int keys = c.window + std::max(c.idx_topk, std::max(c.dspark_block_size, 1));
+    return dsv41_sa_split_plan(kDsv41SaSplitMaxRows, c.n_heads, c.head_dim, keys);
+}
+
 }  // namespace
 
 uint64_t ds_scratch_bound_bytes(const DsScratchParams& p) {
@@ -535,6 +542,10 @@ uint64_t ds_scratch_bound_bytes(const DsScratchParams& p) {
     b += q * (ql * 2 * 2 + D * 2 * 2 + ql + ql / 32 + ih * id * 2 + ih * 2 + cand_nb * 4 + ol * 2 + D / og * 2 +
               (uint64_t)c.o_lora * 2 + D + D / 32 + D * 2 + og * 4 * 2) + og * 4 * 3 * 4 + 4;
     b += (q + 7) / 8 * 8 * ih * id * 2;                     // ix_qt: indexer queries in DPAS A-tile order
+    {
+        const Dsv41SaSplitPlan sp = ds_sa_split_max_plan(c);   // at_sa_o / at_sa_ml, allocated at this size for any rows
+        b += sp.o_bytes + sp.ml_bytes;
+    }
     b += std::max<uint64_t>(32ull << 20, 16 * ctx * 4);   // ix_score: 32 MiB per tile, 16 rows at least
     // tile linears (q-tile, shared expert, engram, DSpark seed): INT8 + FP16 activations and the L2-strip scratch
     b += lin_rows * kmax * 3 + exl3_dp_scratch_bytes();
@@ -1193,8 +1204,22 @@ void DeepseekV41Model::init(const std::string& model_dir) {
         mod_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops");
         mod_128_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops_decode128");
         k_sparse_attn16_ = rt_->get_kernel(mod_128_, "dsv41_sparse_attn");
+        if (const char* e = std::getenv("XE_DSV41_SA_SPLIT"); e && e[0] != '\0') {
+            const std::string es(e);
+            if (es != "0" && es != "1") throw std::runtime_error("Fail-closed: XE_DSV41_SA_SPLIT must be 0 or 1 (got '" + es + "')");
+            sa_split_ = es == "1";
+        }
+        if (sa_split_) {
+            k_sa_split_ = rt_->get_kernel(mod_128_, "dsv41_sparse_attn_split");
+            k_sa_split_s2_ = rt_->get_kernel(mod_128_, "dsv41_sparse_attn_split_s2");
+        }
         if (cfg_.is_exl3) load_exl3_kernels();
         use_bcs_ = rt_->init_copy_engine(5);
+        {
+            const size_t R = (size_t)kMaxVerify, hc4 = (size_t)cfg_.hc * 4;
+            h_call_cap_ = std::max<size_t>(call_stage_layout(R * 4, R * hc4, R * (size_t)cfg_.window * 4, R * hc4).bytes, 64u << 10);
+            h_call_ = (uint8_t*)rt_->alloc_host(h_call_cap_, 64);
+        }
     }
     load_weights();
     if (dry_) { finish_report(); return; }
@@ -2787,16 +2812,34 @@ void DeepseekV41Model::rope(void* x, const void* table, int n_rows, int row_stri
 // attention (Attention.forward + Compressor + Indexer)
 // ------------------------------------------------------------------------------------------------------------
 
-// Sparse MQA attention of `rows` query rows (q, o: [rows, n_heads, head_dim]). One work-group per (row, 16 heads), so
-// every call shape (prefill tile, decode, verify, DSpark block) computes a row the same way. Row 0 of kv_a must hold a
-// written KV row: the kernel reads it, with probability 0, in place of an empty (-1) index.
-// The 128-GRF build (16 heads per work-group) matches the 256-GRF build (32 heads) bit for bit. On B70, pools 4K-128K
-// (tests/test_dsv41_attn_kernels_gpu.cpp, sparse_attn crossover) it is 1.3x faster at 1-6 rows, 1.1x at 16 rows,
-// 0.97-1.19x at 64 rows and 1.03x at 512 rows, so it serves every row count.
+// Sparse MQA attention of `rows` query rows (q, o: [rows, n_heads, head_dim]). Every kernel computes a row from that
+// row alone, so a row gets the same bits at any row count of its class. Row 0 of kv_a must hold a written KV row: the
+// kernels read it, with probability 0, in place of an empty (-1) index.
+// Two classes, chosen by the row count of the whole forward call:
+//   <= kMaxVerify rows (decode, verify, DSpark blocks): split-KV (src/dsv41_sa_split.hpp). Every 128-index segment of
+//     a row has its own work-groups and a second kernel merges the segment partials, so a 1-row call of 640 indices
+//     runs on 320 sub-groups instead of 64. On B70, pools 4K-128K, key rows in cache (tests/test_dsv41_attn_kernels_gpu.cpp,
+//     split-KV table) the two launches are 4.3-4.6x faster than dsv41_sparse_attn at 1 row, 2.5-2.6x at 6 rows and
+//     1.15-1.25x at 16 rows. XE_DSV41_SA_SPLIT=0 moves this class to dsv41_sparse_attn.
+//   more rows (prefill): dsv41_sparse_attn, one work-group per (row, 16 heads). Its 128-GRF build matches the 256-GRF
+//     build (32 heads) bit for bit. On B70, pools 4K-128K (tests/test_dsv41_attn_kernels_gpu.cpp, sparse_attn
+//     crossover) it is 0.97-1.19x at 64 rows and 1.03x at 512 rows.
 void DeepseekV41Model::sparse_attn(const void* q, const void* kv_a, const void* kv_b, const void* sink, const void* idx_w,
-                                   const void* idx_c, void* o, int rows, int n_a, int nw, int nc) {
+                                   const void* idx_c, void* o, int rows, int n_a, int nw, int nc, int call_rows) {
     const int nh = cfg_.n_heads;
     const float scale = (float)std::pow((double)cfg_.head_dim, -0.5);
+    if (sa_split_ && call_rows <= kDsv41SaSplitMaxRows) {
+        const Dsv41SaSplitPlan sp = dsv41_sa_split_plan(rows, nh, cfg_.head_dim, nw + nc);
+        // Allocated once for the largest call of this class: a longer verify batch or index list never regrows them
+        // (a regrow drains the queue in the middle of a step).
+        const Dsv41SaSplitPlan mx = ds_sa_split_max_plan(cfg_);
+        void* mid_o = buf("at_sa_o", std::max(sp.o_bytes, mx.o_bytes));
+        void* mid_ml = buf("at_sa_ml", std::max(sp.ml_bytes, mx.ml_bytes));
+        rt_->launch(k_sa_split_, sp.s1_gx, sp.s1_gy, sp.s1_gz, 256u, 1u, 1u,
+                    q, kv_a, kv_b, idx_w, idx_c, mid_o, mid_ml, nh, n_a, nw, nc, sp.n_seg, scale);
+        rt_->launch(k_sa_split_s2_, sp.s2_gx, sp.s2_gy, 1u, 128u, 1u, 1u, mid_o, mid_ml, sink, o, nh, sp.n_seg);
+        return;
+    }
     rt_->launch(k_sparse_attn16_, (uint32_t)((nh + 15) / 16), (uint32_t)rows, 1u, 256u, 1u, 1u,
                 q, kv_a, kv_b, sink, idx_w, idx_c, o, nh, n_a, nw, nc, scale);
 }
@@ -3137,7 +3180,7 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
 
         void* idx_c_q = (nc > 0) ? (void*)((uint8_t*)sh_.topk + (size_t)q0 * (size_t)nc * 4) : iw_q;
         void* o = buf("at_o", (size_t)qs * nh * hd * 2);
-        sparse_attn(q, kv_a, kv_b, y.sink, iw_q, idx_c_q, o, qs, n_a, nw, nc);
+        sparse_attn(q, kv_a, kv_b, y.sink, iw_q, idx_c_q, o, qs, n_a, nw, nc, S);
         rope(o, table, qs * nh, hd, nh, q_pos, 1, true);
         lap(prof_acc_.a_sa);
 
@@ -3173,7 +3216,7 @@ void DeepseekV41Model::dspark_attention(Layer& y, const void* x, void* out, int 
     rt_->d2d((uint8_t*)kv_cat + (size_t)win * hd * 2, kv, (size_t)B * hd * 2);
 
     void* o = buf("at_o", (size_t)B * nh * hd * 2);
-    sparse_attn(q, kv_cat, kv_cat, y.sink, idx_win, idx_win, o, B, win + B, nw, 0);
+    sparse_attn(q, kv_cat, kv_cat, y.sink, idx_win, idx_win, o, B, win + B, nw, 0, B);
     rope(o, rope_main_, B * nh, hd, nh, pos_next, 1, true);
 
     void* wa = buf("at_wa", (size_t)B * c.o_groups * c.o_lora * 2);
@@ -4075,15 +4118,24 @@ void DeepseekV41Model::import_shared(const DsStageState& io, int S) {
     (void)S;
 }
 
+DeepseekV41Model::CallStage DeepseekV41Model::call_stage_layout(size_t ids_b, size_t pm0_b, size_t iw_b, size_t qpm_b) {
+    auto al = [](size_t x) { return (x + 63) & ~(size_t)63; };
+    CallStage l;
+    l.o_pm0 = al(ids_b);
+    l.o_iw = l.o_pm0 + al(pm0_b);
+    l.o_qpm = l.o_iw + al(iw_b);
+    l.bytes = l.o_qpm + qpm_b;
+    return l;
+}
+
 uint8_t* DeepseekV41Model::call_stage(size_t bytes) {
-    if (bytes > h_call_cap_) {
+    if (bytes > h_call_cap_) {   // a prefill call larger than any before (init() covers kMaxVerify rows)
         rt_->sync();   // no queued copy may still read the old buffer
-        if (h_call_) rt_->free_host(h_call_);
+        rt_->free_host(h_call_);
         h_call_ = nullptr;
         h_call_cap_ = 0;
-        const size_t cap = std::max<size_t>(bytes, 64u << 10);
-        h_call_ = (uint8_t*)rt_->alloc_host(cap, 64);
-        h_call_cap_ = cap;
+        h_call_ = (uint8_t*)rt_->alloc_host(bytes, 64);
+        h_call_cap_ = bytes;
     }
     return h_call_;
 }
@@ -4333,11 +4385,11 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     // Canonical chronological window indices (oldest valid -> newest valid -> -1 padding) for ALL paths
     // (prefill, serial decode, multi-token verify -> guarantees identical online-softmax reduction grouping!).
     const int nw = start_pos == 0 ? std::min(S, win) : win;
-    auto al = [](size_t x) { return (x + 63) & ~(size_t)63; };
     const size_t ids_b = first ? (size_t)S * 4 : 0, pm0_b = first ? (size_t)S * c.hc * 4 : 0;
     const size_t iw_b = (size_t)S * nw * 4, qpm_b = stage_has_target ? (size_t)tap_tail * c.hc * 4 : 0;
-    const size_t o_pm0 = al(ids_b), o_iw = o_pm0 + al(pm0_b), o_qpm = o_iw + al(iw_b);
-    uint8_t* hs = call_stage(o_qpm + qpm_b);
+    const CallStage cs = call_stage_layout(ids_b, pm0_b, iw_b, qpm_b);
+    const size_t o_pm0 = cs.o_pm0, o_iw = cs.o_iw, o_qpm = cs.o_qpm;
+    uint8_t* hs = call_stage(cs.bytes);
     if (first) {
         std::memcpy(hs, tokens.data(), ids_b);
         float* pm0 = (float*)(hs + o_pm0);   // identity pre-mix (one-hot on copy 0)
@@ -4387,7 +4439,7 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     void* d_iw = buf("idx_win", iw_b);
     rt_->h2d(d_iw, iw, iw_b);
 
-    std::vector<int64_t> erows;
+    std::vector<int64_t>& erows = erows_;   // reused: no heap allocation per step once it has held a call this size
     if (estore_) ehash_.hash(tokens.data(), S, start_pos, erows);
     // Start the Engram row fetch for the whole call now: layers 1 and 14 wait only for their own rows, so the reads
     // overlap the GPU work of layer 0 (layer 1) and layers 0-13 (layer 14).

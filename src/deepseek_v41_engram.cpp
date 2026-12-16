@@ -31,7 +31,7 @@ void DsEngramHash::hash(const int32_t* ids, int n, int start, std::vector<int64_
     }
     const int C = cols();
     out.assign((size_t)n * n_layers * C, 0);
-    std::vector<int64_t> tok((size_t)max_ngram);
+    tok.resize((size_t)max_ngram);
     for (int t = 0; t < n; ++t) {
         const int pos = start + t;
         bool blocked = false;

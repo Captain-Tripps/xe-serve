@@ -39,6 +39,7 @@ struct DsEngramHash {
     std::vector<int64_t> primes;             // [n_layers, max_ngram - 1, n_heads]
     std::vector<int64_t> offsets;            // [n_layers, (max_ngram - 1) * n_heads]
     std::vector<int64_t> history;            // compressed ids per position (the NgramHashState cache)
+    std::vector<int64_t> tok;                // hash() scratch: the max_ngram newest compressed ids of one position
 
     int cols() const { return (max_ngram - 1) * n_heads; }
     // Rows for positions [start, start + n): out[(t * n_layers + l) * cols + c].
