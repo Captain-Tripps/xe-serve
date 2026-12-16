@@ -117,28 +117,32 @@ Or skip manual flags completely: run **`xe-serve launcher --open`** (`http://127
 3. **Storage (`--engram-dir <dir>` + cold experts, automatic `O_DIRECT`):** Holds cold experts + the external FP8 Engram shards (`~189 GiB`). Keep Engram on NVMe (never host RAM). Repeat `--engram-dir /nvme1 --engram-dir /nvme2` to split across two drives.
 
 > **Storage & `500 GB` disk guide (NVMe vs SATA SSD):**
-> - **Total disk needed:** `2.25 bpw` + Engram = **`~340 GiB`** (fits `500 GB` with `~160 GiB` spare) · `2.9 bpw` + Engram = **`~390 GiB`** (fits `500 GB` tightly — pass `--local-dir` and keep `HF_HOME` on the same drive or clear cache so HF doesn't double-store shards).
-> - **SATA SSD (`~0.5 GB/s`) vs NVMe (`3–7 GB/s`):** Cold expert/Engram `O_DIRECT` misses are **`6–14×` slower** on SATA SSD. If you only have a SATA SSD: **(a)** always choose **`2.25 bpw`** + **`--moe-hot-profile`** (and `--dspark 0` on short cold prompts to avoid extra disk reads on rejected drafts) so warm experts stay in VRAM + RAM, or **(b)** run **`Qwen4-35B-A3B EXL3 4.17`** (`17 GiB`, 100% VRAM resident, zero disk streaming, `149–375 tok/s` on `2× B70`).
+> - **Total disk needed:** `2.25 bpw` + Engram = **`~340 GiB`** (fits `500 GB` with `~160 GiB` spare) · `2.5 bpw` + Engram = **`~365 GiB`** · `2.9 bpw` + Engram = **`~390 GiB`** (fits `500 GB` tightly — pass `--local-dir` and keep `HF_HOME` on the same drive or clear cache so HF doesn't double-store shards).
+> - **SATA SSD (`~0.5 GB/s`) vs NVMe (`3–7 GB/s`):** Cold expert/Engram `O_DIRECT` misses are **`6–14×` slower** on SATA SSD. If you only have a SATA SSD: **(a)** always choose **`2.25` or `2.5 bpw`** + **`--moe-hot-profile`** (and `--dspark 0` on short cold prompts to avoid extra disk reads on rejected drafts) so warm experts stay in VRAM + RAM, or **(b)** run **`Qwen4-35B-A3B EXL3 4.17`** (`17 GiB`, 100% VRAM resident, zero disk streaming, `149–375 tok/s` on `2× B70`).
 
 ### Step 1: Pick ONE Checkpoint & Its Matching Engram (Never Mix `1214` and `1017`!)
 
-**Option A — Latest `1214` (`763B`) — Best Quality (`2.9 bpw`, bundles DSpark `mtp.*`) or Smallest (`2.25 bpw`, no `mtp.*`):**
+**Option A — Latest `1214` (`763B`) — Sweet Spot (`2.5 bpw`, bundles `3 bpw` DSpark `mtp.*`), Best Quality (`2.9 bpw`), or Smallest (`2.25 bpw`, no `mtp.*`):**
 ```bash
 # Pick ONE 1214 model:
-#   Best quality (199 GiB, ~390 GiB total with Engram, bundles DSpark --dspark 5; best on 128+ GB RAM or 4x B70):
+#   Sweet spot (171.4 GiB, ~365 GiB total with Engram, mul1, bundles 3 bpw DSpark --dspark 5; best all-around on 1x/2x/4x 32 GB Arc Pro + 64-128 GB RAM):
+hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000 --local-dir ~/models/dsv41-1214-2.5
+#   OR best quality (199 GiB, ~390 GiB total with Engram, bundles DSpark --dspark 5; best on 128+ GB RAM or 4x B70):
 hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw --local-dir ~/models/dsv41-1214-2.9
-#   OR smallest 1214 (148 GiB, ~340 GiB total with Engram; omits mtp.* so run WITHOUT --dspark):
+#   OR smallest 1214 (150 GiB, ~340 GiB total with Engram; omits mtp.* so run WITHOUT --dspark):
 hf download joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw --local-dir ~/models/dsv41-1214-2.25
 
-# Matching 1214 external FP8 Engram shards + inference/engram.py (~189 GiB, required for both 1214 uploads above):
+# Matching 1214 external FP8 Engram shards + inference/engram.py (~189 GiB, required for every 1214 upload above):
 hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --include "model-00047-of-00048.safetensors" "model-00048-of-00048.safetensors" "config.json" "inference/*" \
   --local-dir ~/models/dsv41-1214-engram
 
-# One-time metadata helper (required if the EXL3 folder has no inline engram_meta.safetensors):
+# One-time metadata helper (required if the EXL3 folder has no inline engram_meta.safetensors).
+# Set EXL3_DIR to the one checkpoint directory you downloaded above:
+EXL3_DIR=~/models/dsv41-1214-2.5
 python3 tools/dsv41_engram_meta.py --inference-dir ~/models/dsv41-1214-engram/inference \
-  --config ~/models/dsv41-1214-engram/config.json --tokenizer ~/models/dsv41-1214-2.9 \
-  --out ~/models/dsv41-1214-2.9/engram_meta.safetensors
+  --config ~/models/dsv41-1214-engram/config.json --tokenizer "$EXL3_DIR" \
+  --out "$EXL3_DIR/engram_meta.safetensors"
 ```
 
 **Option B — `1017` (`748B`) `2.25 bpw` — Fastest Out-of-the-Box with DSpark on `64 GB` RAM (`145 GiB`, bundles `mtp.*`):**
@@ -152,15 +156,21 @@ hf download deepseek-ai/DeepSeek-V4.1-Flash-1017 \
 ```
 *(Incompatible uploads rejected fail-closed: `mcg` codebooks, hybrid FP8-dense+`.mcg`, and Apple `SiOQ`.)*
 
+### Inspect Before Downloading (Optional, No Model Shards)
+
+```bash
+python3 tools/xe_check_hf_quant.py Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000 --vram-gb 32 --gpus 2 --ram-gb 64 --disk-gb 500
+```
+
 ### Step 2: Pick Your Exact VRAM × RAM Launch Row
 
 | GPU VRAM | Host RAM | Best Quant | Exact Flags (`xe-serve serve --model <dir> --engram-dir <engram> ...`) |
 |---|---|---|---|
-| **1× 32 GB** (`B65`/`B70`) | `64 GB` | `2.25 bpw` (`~340 GiB` disk) | `--moe-host-gb 36 --max-seq 65536 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
-| **1× 32 GB** (`B65`/`B70`) | `128 GB` | `2.25 bpw` (`~340 GiB` disk) | `--moe-host-gb 96 --max-seq 65536 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
-| **2× 32 GB** (`64 GB` VRAM) | `64 GB` (DDR4/DDR5) | `2.25 bpw` (`~340 GiB` disk) | `--pp auto --devices all --moe-host-gb 36 --max-seq 131072 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` *(up to `40` headless)* |
-| **2× 32 GB** (`64 GB` VRAM) | `128 GB` | `2.9 bpw` (quality) or `2.25 bpw` (100% VRAM+RAM) | `--pp auto --devices all --moe-host-gb 96 --max-seq 131072 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
-| **4× 32 GB** (`128 GB` VRAM) | `64 GB` | `2.25 bpw` (~100% VRAM+RAM!) or `2.9 bpw` (~80% VRAM+RAM) | `--pp auto --devices all --moe-host-gb 36 --max-seq 131072 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` *(NEVER `> 36` on `64 GB` RAM!)* |
+| **1× 32 GB** (`B65`/`B70`) | `64 GB` | **`2.5 bpw` sweet spot** (`~365 GiB` disk) or `2.25 bpw` (`~340 GiB`) | `--moe-host-gb 36 --max-seq 65536 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
+| **1× 32 GB** (`B65`/`B70`) | `128 GB` | **`2.5 bpw` sweet spot** or `2.9 bpw` quality | `--moe-host-gb 96 --max-seq 65536 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
+| **2× 32 GB** (`64 GB` VRAM) | `64 GB` (DDR4/DDR5) | **`2.5 bpw` sweet spot** (`~365 GiB` disk) or `2.25 bpw` | `--pp auto --devices all --moe-host-gb 36 --max-seq 131072 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` *(up to `40` headless)* |
+| **2× 32 GB** (`64 GB` VRAM) | `128 GB` | `2.9 bpw` (quality) or **`2.5 bpw` sweet spot** (high residency) | `--pp auto --devices all --moe-host-gb 96 --max-seq 131072 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
+| **4× 32 GB** (`128 GB` VRAM) | `64 GB` | `2.25`/`2.5 bpw` (high VRAM+RAM residency) or `2.9 bpw` (~80% VRAM+RAM) | `--pp auto --devices all --moe-host-gb 36 --max-seq 131072 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` *(NEVER `> 36` on `64 GB` RAM!)* |
 | **4× 32 GB** (`128 GB` VRAM) | `128–256 GB` | `2.9 bpw` (100% resident) or official `FP8/MXFP4` | `--pp auto --devices all --moe-host-gb 96\|208 --max-seq 131072 --dspark 5 --compact-threshold 0.85` |
 
 > **DSpark (`--dspark`) note:** Omit `--dspark 5` if your checkpoint omits `mtp.*` (such as `joaosump` `1214 2.25bpw`). Among speculative depths (`K = 1..5`), `--dspark 5` is fastest (`14.56` vs `12.92–14.16 tok/s` for `K=1..4` on a 384-tok burst, scaling to **`20.54–21.08 tok/s`** sustained; `32K` prefill **`704–730 tok/s`**, `2× B70`, real sampling `T=1.0, P=0.95`). On short cold prompts or SATA SSDs, `--dspark 0` can be faster by avoiding disk reads on rejected draft tokens. `--moe-hot-profile` speeds up restarts **`2.0–2.8×`** (`15.30 → 5.51 s` TTFT).

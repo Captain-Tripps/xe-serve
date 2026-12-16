@@ -8,6 +8,7 @@
 #include "gemma4_dflash.hpp"
 #include "gemma4_mtp.hpp"
 #include "gemma4_model.hpp"
+#include "hardware_doctor.hpp"
 #include "http_server.hpp"
 #include "structured_speculative.hpp"
 #include "thinking_budget.hpp"
@@ -6911,6 +6912,7 @@ static void print_usage() {
         "Usage:\n"
         "  xe-serve --list-devices\n"
         "  xe-serve quickstart [--json] [--ram-gb N] [--vram-gb N] [--gpus N]\n"
+        "  xe-serve doctor [--json] [--kernels <dir>] [--models-dir <dir>] [--model <dir>] [--moe-cpu-cold auto|on|off] [--no-color]\n"
         "  xe-serve launcher|ui [--host 127.0.0.1] [--port 8080] [--serve-port 8000] [--models-dir DIR] [--api-key KEY] [--open]\n"
         "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve repl --model <dir> [--system <text>] [--no-think] [--config <file.json>]\n"
@@ -6932,7 +6934,7 @@ static void print_usage() {
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
-        "           [--dspark N (Inkling-2 1..7; DeepSeek-V4.1 0..15)] [--suffix-draft 1..15] [--prefill-chunk N (DeepSeek-V4.1 up to 49152; GLM-5.3 up to 32768; Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark N (Inkling-2 1..7; DeepSeek-V4.1 0..15)] [--suffix-draft 1..15] [--prefill-chunk N (DeepSeek-V4.1 up to 49152; GLM-5.3 up to 32768; Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-cpu-cold auto|on|off] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -6997,6 +6999,11 @@ static void print_usage() {
         "                                the full set when MemAvailable covers it plus 4 GiB, else all the RAM that is free. A value below the\n"
         "                                routed size caps tier 2; the rest is read from the checkpoint on a miss (O_DIRECT where the disk allows it;\n"
         "                                bit-exact). Needs room for 320 experts. Env: XE_MOE_HOST_GB.\n"
+        "  --moe-cpu-cold auto|on|off    Run cold RAM-resident experts on the CPU instead of moving them over PCIe. auto (when the flag is used)\n"
+        "                                picks CPU only when the detected cores and measured memory bandwidth beat PCIe BCS by 1.25x and the model\n"
+        "                                format supports it; on forces it (fails closed for unsupported formats); off keeps PCIe BCS. Qwen4 MoE\n"
+        "                                needs --moe-cache-slots. Not set: XE_MOE_CPU_COLD=0|1|fast keeps its engine meaning. `xe-serve doctor`\n"
+        "                                prints the decision and why. Env: XE_MOE_CPU_COLD=auto|on|off.\n"
         "  --moe-kv-lend 0|1             Qwen4 MoE only, with --moe-cache-slots and --kv-unified: lend unmapped unified-KV pages to extra\n"
         "                                expert slots while contexts are short, and take them back (drain, evict, unmap) before KV needs them.\n"
         "                                A reserve of 1/16 of the pool is never lent. One residency class only. Bit-exact. Env: XE_MOE_KV_LEND.\n"
@@ -7206,6 +7213,15 @@ static int run_main(int argc, char** original_argv) {
         const std::string cmd = original_argv[1];
         if (cmd == "inspect") return xe2::run_checkpoint_inspect(argc, original_argv);
         if (cmd == "launcher" || cmd == "ui") return run_launcher_subcommand(argc, original_argv);
+        if (cmd == "doctor") {
+            return xe2::doctor::run_doctor_subcommand(argc, original_argv, [] {
+                int battlemage_visible = 0;
+                for (const auto& d : xe2::L0Runtime::probe_devices()) {
+                    if (!xe2::doctor::battlemage_arch(d.device_id).empty()) ++battlemage_visible;
+                }
+                return battlemage_visible;
+            });
+        }
         if (cmd == "quickstart") {
             auto probe_quickstart = []() -> std::vector<xe2::quickstart::DetectedGpu> {
                 std::vector<xe2::quickstart::DetectedGpu> out;
@@ -7347,6 +7363,7 @@ static int run_main(int argc, char** original_argv) {
     std::string moe_cache_arg; // --moe-cache-slots <N|auto|off>; XE_MOE_CACHE_SLOTS when the flag is absent
     std::string moe_policy_arg; // --moe-cache-policy <global|per-layer|rrip>; XE_MOE_CACHE_POLICY when the flag is absent
     std::string moe_host_arg;   // --moe-host-gb <GiB|auto>; XE_MOE_HOST_GB when the flag is absent
+    std::string moe_cpu_cold_arg; // --moe-cpu-cold auto|on|off; XE_MOE_CPU_COLD=auto|on|off when the flag is absent
     std::optional<std::string> moe_kv_lend_arg;     // --moe-kv-lend <0|1>; XE_MOE_KV_LEND when the flag is absent
     std::optional<std::string> moe_hot_profile_arg; // --moe-hot-profile <path>; XE_MOE_HOT_PROFILE when the flag is absent
     bool serve_mode = false;
@@ -7576,6 +7593,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--moe-cache-slots") moe_cache_arg = next_val(a, i);
         else if (a == "--moe-cache-policy") moe_policy_arg = next_val(a, i);
         else if (a == "--moe-host-gb") moe_host_arg = next_val(a, i);
+        else if (a == "--moe-cpu-cold") moe_cpu_cold_arg = next_val(a, i);
         else if (a == "--moe-kv-lend") moe_kv_lend_arg = next_val(a, i);
         else if (a == "--moe-hot-profile") moe_hot_profile_arg = next_val(a, i);
         else if (a == "--kv-dtype") kv_dtype_str = next_val(a, i);
@@ -8012,6 +8030,37 @@ static int run_main(int argc, char** original_argv) {
     }
     if (qwen4_moe_type && moe_cache.host_gb >= 0.0 && !moe_cache.enabled) {
         throw std::runtime_error("--moe-host-gb needs --moe-cache-slots <N|auto>: it sizes the host side of the expert cache");
+    }
+    if (moe_cpu_cold_arg.empty()) {
+        // XE_MOE_CPU_COLD keeps its 0|1|fast meaning for the engine; auto|on|off are resolved here.
+        if (const char* env = std::getenv("XE_MOE_CPU_COLD")) {
+            xe2::hwpolicy::CpuColdRequest probe_req;
+            if (xe2::hwpolicy::parse_cpu_cold_request(env, probe_req)) moe_cpu_cold_arg = env;
+        }
+    }
+    if (!moe_cpu_cold_arg.empty()) {
+        xe2::hwpolicy::CpuColdRequest cold_req;
+        if (!xe2::hwpolicy::parse_cpu_cold_request(moe_cpu_cold_arg, cold_req)) {
+            throw std::runtime_error("--moe-cpu-cold must be auto, on, or off (got '" + moe_cpu_cold_arg + "')");
+        }
+        bool profile_known = false;
+        xe2::hwpolicy::ModelProfile cold_profile = xe2::doctor::load_model_profile(
+            model_dir, xe2::doctor::gpu_topology(xe2::doctor::scan_intel_gpus("/sys")), profile_known);
+        cold_profile.model_type = model_type;
+        if (!profile_known || cold_profile.format == xe2::hwpolicy::ModelFormat::Unknown) {
+            cold_profile.format = xe2::Exl3Config::is_exl3_dir(model_dir) ? xe2::hwpolicy::ModelFormat::Exl3Mul1
+                                  : qwen4_moe_type ? xe2::hwpolicy::ModelFormat::XeBit : xe2::hwpolicy::ModelFormat::Unknown;
+        }
+        cold_profile.moe = qwen4_moe_type ? !qwen4_dense_type : (dsv41_type || cold_profile.moe);
+        cold_profile.expert_offload = qwen4_moe_type ? moe_cache.enabled : cold_profile.moe;
+        xe2::hwpolicy::Topology cold_topo = xe2::doctor::detect_host_topology(false);
+        if (cold_req == xe2::hwpolicy::CpuColdRequest::Auto && xe2::hwpolicy::cpu_cold_wants_bandwidth_probe(cold_topo, cold_profile)) {
+            cold_topo = xe2::doctor::detect_host_topology(true);
+        }
+        const xe2::hwpolicy::Decision cold = xe2::hwpolicy::resolve_cpu_cold(cold_req, cold_topo, cold_profile);
+        if (cold.error) throw std::runtime_error(cold.reason);
+        setenv("XE_MOE_CPU_COLD", cold.env_value.c_str(), 1);
+        std::fprintf(stderr, "[hw-policy] --moe-cpu-cold %s -> %s (%s)\n", moe_cpu_cold_arg.c_str(), cold.policy.c_str(), cold.reason.c_str());
     }
     if (moe_cache.kv_lend) {
         if (!qwen4_moe_type) throw std::runtime_error("--moe-kv-lend is Qwen4 MoE only (got model_type=" + model_type + ")");

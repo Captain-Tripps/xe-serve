@@ -41,3 +41,16 @@ On PCIe 4.0 x8/x8 dual-B70 hosts:
   - **WORKS (`1.25x–1.5x`):** Peer-store collectives **without remote atomics** — `xe-serve --tp 2` (with full-layer BCS/CCS overlap and opt-in `v0.14.0` `--tp-collective-dtype int8` per-128-block INT8 + FP32 scale SP RS/AG collectives gated strictly to `M > 32` prefill: `1.94x` fewer wire bytes, **`+9.36%`** P2P `12,021 -> 13,145 tok/s` and **`+14.28%`** Host-USM `11,433 -> 13,066 tok/s`, exact BF16 forced for `M <= 32` decode/verify), `TensorFold --tp 2` (upstream PR `#3586`: `165.5 / 143.0 / 117.5 / 76.8 tok/s` on Qwen3.8-27B, `drafted == serial`, `~19.9 us` per 160 KiB exchange) and patched `llama.cpp` `GGML_SYCL_TP_P2P=2` (`32.18` vs `28.28` tg128; NEVER mode 1 `GGML_SYCL_TP_P2P=1` which leaks 224K cross-queue events and segfaults, `DNR-032`).
   - **CLOSED / DO NOT USE FOR SINGLE-STREAM SPEED:** Stock vLLM TP2 / oneCCL (`-45%..-71%`, `DNR-004`), `llama.cpp` RPC split (`54%` of 1 card, `DNR-005`), `Cascadia` PP2 (`0%` gain, `DNR-006`), direct Host-USM GPU reads for cold MoE experts (`L2 Design F`, `-31%` vs BCS copy + VRAM), and host-staged second-card MoE caches (`33.4 vs 48.0 tok/s`).
   - **Dual-card capacity split (`-sm tensor` / `--layer-split`):** Appropriate when a model does not fit on 1 card (`Ripple-65B`, `Bolt-74B` AutoRound TP2, `Ornith-122B`, `Qwen3.8-27B` 250K bf16 KV). Mount `/dev/dri/by-path` for only the selected cards inside Docker so oneCCL never opens unselected cards (`DNR-027`).
+
+---
+
+## 4. Large-MoE Tiering & Dual-B70 Wavefront Rules
+
+For `100B–1T+` MoE weights that exceed `2× 32 GB` VRAM (e.g. `DeepSeek-V4.1-Flash 748B/763B`, `318B` hybrid KDA+MLA MoE):
+
+- **Exclusive 3-tier slab, not an inclusive cache:** fixed-stride VRAM slab + zero-copy pinned host RAM (`256`-slot `<= 2 GiB` `alloc_host(..., 4096)` chunks; never a single `> 4 GiB` `alloc_imported_host()` slab — `DEVICE_LOST (0x70000001)` on `xe`) + `O_DIRECT` NVMe. BCS victim demotion through `d_demote_stage`, GPU-side EXL3 repack on cold misses, 5-launch batched slab-indexed EXL3 MoE decode, hit-first Wave 0 / miss-second Wave 1 split.
+- **Decode receipts (2x B70, real sampling `T = 1.0, P = 0.95`):**
+  - `318B` `97 GiB` `2.5bpw`: `0.88` (naive `384`-slot alloc/free) -> `1.20` (fixed VRAM slab) -> `4.45` (exclusive VRAM+RAM, `h2d_sync 51.8 s`) -> **`9.09 -> 11.99 tok/s`** (`13.6×`, `h2d_sync 13.2 s`, `97.1%` resident in `49.05 GiB` VRAM + `37.35 GiB` pinned RAM).
+  - `763B` `2.5bpw` + Split-KV sparse attention (`dsv41_sparse_attn_split` + `_s2`, `4.4–4.7×` at `M = 1`, `2.8–3.1×` at `M = 6`, `0 B` spills): `+11.4%` warm decode, `+22.1%` at `23.7K` decode, `+11.8%` at `47.3K` decode.
+- **`1M` context fit (`318B` hybrid):** `11.97 KiB/tok` MLA latent + compressed indexer KV across `11` sparse layers -> full `1M` fits in `11.97 GiB` BF16 on `2× B70`.
+- **Next-step checklist (not yet benchmarked):** diagonal wavefront PP prefill (no idle GPU during multi-chunk prefill); grouped INT8 DPAS + L2-Strip MoE prefill for `M >= 32` instead of `16`-row decode sub-groups; zero-copy ping-pong HC buffer swap instead of per-layer `rt.d2d(x_hc, x_hc2)` (`90` copies/tok); no per-layer `unordered_map`/`vector` heap churn in hot MoE routing.

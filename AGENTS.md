@@ -16,7 +16,7 @@ Standalone C++20 Level-Zero inference engine with custom **0-spill** Xe2 (Battle
 
 - `src/` — Engine, Level-Zero runtime (`l0_runtime.*`), model engines (`qwen4_model.*`, `qwen3_hybrid_model.*`, `gemma4_model.*`, `inkling2_model.*`, `llama_model.*`), EXL3 loaders and kernels (`*_exl3.hpp`, `exl3_dense_prefill*.hpp`), HTTP protocols (`http_server.*`, `anthropic_api.hpp`, `responses_api.hpp`, `proto_common.hpp`), prefix cache (`qwen4_prefix_cache.hpp`), loop adapter (`qwen4_loop_adapter.hpp`), harness launcher (`agent_launcher.hpp`).
 - `kernels/` — OpenCL C sources + AOT packs (`*_bmg_g21.bin`, `*_bmg_g31.bin`, `*.spv`) built via `kernels/build_all.sh`.
-- `tools/` — `xe_release_bench.py` (cross-release real-sampling before/after benchmark & Markdown comparison report), `xe_census.py` (unified safetensors/GGUF effective-bpw census & fit table), `convert_ngram_lm4.py`, `quantize_gemma4_12b_xebit4.py` (dense `gemma-4-12B-it` BF16 -> `XeBit4` with `--gptq`).
+- `tools/` — `xe_check_hf_quant.py` (zero-shard Hugging Face quant compatibility + hardware-fit inspector), `xe_release_bench.py` (cross-release real-sampling before/after benchmark & Markdown comparison report), `xe_census.py` (unified safetensors/GGUF effective-bpw census & fit table), `convert_ngram_lm4.py`, `quantize_gemma4_12b_xebit4.py` (dense `gemma-4-12B-it` BF16 -> `XeBit4` with `--gptq`).
 - `docs/` — `AGENT-UPGRADE-v0.5.0.md` to `AGENT-UPGRADE-v0.15.0.md` (per-version upgrade guides & checklists), `EXL3-CONVERSION-GUIDE.md`, `HARDWARE-SETUP-GUIDE.md`, `QUANTIZATION-TIERS.md` (EXL3 + XeBit ladders & GPU picker), `BENCHMARKS.md`, `DRAFTING-ARCHITECTURE.md`, `CASCADIA.md` (go-to distributed multi-PC, Windows & AI PC stack, Panther Lake 64 GB metrics, Cascadia OSS & Enterprise, shared vs separate files, planned Cascadia-side adapter).
 - `tests/` — `audit_static.py` (12 static gates), `cpu_suites.py` (the GPU-free suite list CI runs; add every new `test_*.cpp` / `test_*.py` there, CI-wiring gate fails otherwise), `release_smoke_matrix.py`, unit tests (`test_*.cpp`), `test_tool_calling.py`.
 - `CHANGELOG.md` — Keep-a-Changelog release history. Update on every user-visible change.
@@ -113,6 +113,9 @@ Repository-local contributor skills live under `skills/` and install with the re
 | DFlash-2, `1207` MTP, DSpark, suffix drafting, adaptive K, speculative verify parity | `skills/xe-serve-speculative-decoding/SKILL.md` |
 | Unified paged KV, VRAM reserve, Tier-1/Tier-2 prefix cache, snapshots, QSA depth boundaries, `--kv-quant` | `skills/xe-serve-kv-and-prefix-cache/SKILL.md` |
 | XeBit/INT8 and EXL3 formats, Hadamard rotation, census accounting, MoE VRAM/RAM/NVMe residency, LM4 PLE | `skills/xe-serve-quantization-and-moe-offload/SKILL.md` |
+| Cross-engine Xe2/XMX hardware-ceiling optimization, GRF/0-spill, prefill tiling, decode launch elimination, sparse attention, measured dead ends | `skills/xe-serve-xe2-xmx-playbooks/SKILL.md` |
+| Shallow per-model routing index and focused playbooks for Qwen4, DeepSeek, GLM, LFM3, GPT-OSS, and Gemma-4 | `skills/xe-serve-model-playbooks/SKILL.md` |
+| Pre-download Hugging Face quant compatibility, quality/size ranking, hardware×RAM×disk fit, DeepSeek Engram and Qwen4 v3 sidecars | `skills/xe-serve-quant-finder/SKILL.md` |
 | OpenAI/Anthropic/Responses APIs, SSE, reasoning splitters, tools, structured outputs, metrics | `skills/xe-serve-serving-and-protocols/SKILL.md` |
 | `--tp`, `--pp`, P2P/host relay, command-list graphs, graph keys/invalidation, multi-slot batching | `skills/xe-serve-multi-gpu-and-graphs/SKILL.md` |
 | Adding a model architecture, checkpoint variant, tokenizer family, or conversion path | `skills/xe-serve-adding-a-model/SKILL.md` |

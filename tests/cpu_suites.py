@@ -77,6 +77,8 @@ SUITES = [
     cpp("test_glm5_kda_chunk_cpu", srcs=["src/glm5_next_model.cpp"], flags=["-ffp-contract=off"]),
     cpp("test_glm5_warroom_cpu", flags=["-ffp-contract=off"]),
     cpp("test_host_pipeline_cpu", flags=PTHREAD),
+    cpp("test_hardware_doctor_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
+    cpp("test_hardware_policy_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=PTHREAD),
     cpp("test_i8_decode_pf_cpu", flags=["-ffp-contract=off", "-pthread"]),
     cpp("test_i8_tiers_and_prefix", flags=PTHREAD),
     cpp("test_interleave_policy_cpu"),
@@ -243,6 +245,7 @@ SUITES = [
     py("test_xe_census"),
     py("test_xe_release_bench"),
     py("test_extract_glm5_mtp_sidecar"),
+    py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
