@@ -3629,24 +3629,53 @@ struct Glm5NextModel::Impl {
             }
         }
 
-        // Pinned host images: every expert unless XE_GLM5_MTP_HOST_GB (or the option) caps them; the rest are read
-        // from the checkpoint on demand through one staging buffer.
-        const double host_gb = mtp_env_gb("XE_GLM5_MTP_HOST_GB",
-                                          opt.mtp_host_bytes ? (double)opt.mtp_host_bytes / (double)GiB : 0.0);
-        const uint64_t host_cap = host_gb > 0.0 ? (uint64_t)(host_gb * (double)GiB) : (uint64_t)E * f.stride;
-        mhost_n_ = (int)std::min<uint64_t>((uint64_t)E, host_cap / f.stride);
-        mhost_chunk_experts_ = (int)std::max<uint64_t>(1, (1ULL << 31) / f.stride);
-        for (int done = 0; done < mhost_n_; done += mhost_chunk_experts_) {
-            const int n = std::min(mhost_chunk_experts_, mhost_n_ - done);
-            mhost_chunks_.push_back(static_cast<uint8_t*>(rt.alloc_host((size_t)n * (size_t)f.stride, 4096)));
-        }
+        // When all E experts fit resident in VRAM, preload them straight into mdev_ and skip the permanent
+        // pinned host copies (saves up to 6.75 GiB of pinned RAM on FP8 sidecars and avoids TTM OOM).
         mcold_stage_ = static_cast<uint8_t*>(rt.alloc_host((size_t)f.stride, 4096));
-        if (mhost_n_ > 0) {
+        if (slots == E) {
+            mhost_n_ = 0;
+            const int batch = std::max(1, std::min(8, E));
+            uint8_t* tmp = static_cast<uint8_t*>(rt.alloc_host((size_t)batch * (size_t)f.stride, 4096));
             ColdReadPool pool((size_t)std::max(1, std::min(8, opt.io_threads * 2)));
-            pool.run((size_t)mhost_n_, [&](size_t e) {
-                mtp_build_expert_image((int)e, mtp_host_ptr((int)e), 1);
-            });
-            if (mst_ != &st) mst_->drop_pages();  // the sidecar is only a staging source once the images are pinned
+            for (int e0 = 0; e0 < E; e0 += batch) {
+                const int n = std::min(batch, E - e0);
+                pool.run((size_t)n, [&](size_t i) {
+                    mtp_build_expert_image(e0 + (int)i, tmp + (uint64_t)i * f.stride, 1);
+                });
+                rt.h2d(static_cast<uint8_t*>(mdev_) + (uint64_t)e0 * f.stride, tmp, (size_t)((uint64_t)n * f.stride));
+                rt.sync();
+                for (int i = 0; i < n; ++i) {
+                    const int e = e0 + i;
+                    DevExpert& de = mdev_exp_[(size_t)e];
+                    de.g.bits2 = mmeta_[(size_t)e].g_bits2;
+                    de.u.bits2 = mmeta_[(size_t)e].u_bits2;
+                    de.d.bits2 = mmeta_[(size_t)e].d_bits2;
+                    mdev_slot_expert_[(size_t)e] = e;
+                    mdev_expert_slot_[(size_t)e] = e;
+                    mdev_tick_[(size_t)e] = ++mdev_clock_;
+                }
+            }
+            rt.free_host(tmp);
+            if (mst_ != &st) mst_->drop_pages();
+        } else {
+            // Pinned host images: every expert unless XE_GLM5_MTP_HOST_GB (or the option) caps them; the rest are
+            // read from the checkpoint on demand through one staging buffer.
+            const double host_gb = mtp_env_gb("XE_GLM5_MTP_HOST_GB",
+                                              opt.mtp_host_bytes ? (double)opt.mtp_host_bytes / (double)GiB : 0.0);
+            const uint64_t host_cap = host_gb > 0.0 ? (uint64_t)(host_gb * (double)GiB) : (uint64_t)E * f.stride;
+            mhost_n_ = (int)std::min<uint64_t>((uint64_t)E, host_cap / f.stride);
+            mhost_chunk_experts_ = (int)std::max<uint64_t>(1, (1ULL << 31) / f.stride);
+            for (int done = 0; done < mhost_n_; done += mhost_chunk_experts_) {
+                const int n = std::min(mhost_chunk_experts_, mhost_n_ - done);
+                mhost_chunks_.push_back(static_cast<uint8_t*>(rt.alloc_host((size_t)n * (size_t)f.stride, 4096)));
+            }
+            if (mhost_n_ > 0) {
+                ColdReadPool pool((size_t)std::max(1, std::min(8, opt.io_threads * 2)));
+                pool.run((size_t)mhost_n_, [&](size_t e) {
+                    mtp_build_expert_image((int)e, mtp_host_ptr((int)e), 1);
+                });
+                if (mst_ != &st) mst_->drop_pages();  // the sidecar is only a staging source once the images are pinned
+            }
         }
         std::fprintf(stderr,
                      "[glm5_next] layer-%d draft block: %s experts, %d/%d VRAM slots (%.2f GiB, %.1f MiB/slot) | "
