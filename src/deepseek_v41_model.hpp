@@ -716,7 +716,7 @@ private:
     int hot_experts_ = 0;         // profile row width: max(backbone E, DSpark E)
     // Cross-layer async NVMe expert prefetcher during prefill (src/dsv41_async_expert_prefetch.hpp). It reads into
     // pf_arena_ (imported pinned host memory), and the cold path uploads from that arena through pf_leases_.
-    bool async_prefetch_ = true;
+    bool async_prefetch_ = false;
     Dsv41PrefetchConfig pf_cfg_;
     std::unique_ptr<Dsv41AsyncExpertPrefetcher> prefetcher_;
     Dsv41PrefillLeases pf_leases_;

@@ -1223,7 +1223,7 @@ void DeepseekV41Model::load_exl3_kernels() {
 
 void DeepseekV41Model::init(const std::string& model_dir) {
     cfg_ = DeepseekV41Config::from_file(model_dir + "/config.json");
-    async_prefetch_ = ds_parse_env_flag("XE_DSV41_ASYNC_PREFETCH", true);
+    async_prefetch_ = ds_parse_env_flag("XE_DSV41_ASYNC_PREFETCH", false);
     if (opt_.max_seq_len < 16) throw std::runtime_error("deepseek_v41: max_seq_len too small");
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const int r = cfg_.compress_ratios[(size_t)l];
