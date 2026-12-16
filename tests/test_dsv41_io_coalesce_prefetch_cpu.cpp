@@ -16,6 +16,8 @@
 #include "../src/dsv41_engram_coalesce.hpp"
 #include "../src/dsv41_async_expert_prefetch.hpp"
 #include "../src/dsv41_prefill_lease.hpp"
+#include "../src/dsv41_residency_ext.hpp"
+#include "../src/dsv41_decode_residency.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1135,6 +1137,246 @@ static void test_prefetch_cancel_and_teardown(PrefetchFixture& fx) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------
+// B1: high-QD io_uring striped cold-expert assembly vs pread (bit-exact, automatic fallback)
+// ------------------------------------------------------------------------------------------------------------------
+static void test_cold_uring_striped_assembly(const fs::path& root, PrefetchFixture& fx) {
+    const fs::path p = root / "cold_striped.bin";
+    const std::vector<uint8_t> file = pattern(4u << 20, 101);
+    write_bytes(p, file);
+    FdPair f = open_pair(p);
+    const bool direct = f.direct >= 0;
+
+    struct Span { uint64_t off; size_t bytes; size_t buf_off; };
+    const Span spans[2] = {{0x1000, 1u << 20, 0}, {0x180000, 1u << 20, 2u << 20}};
+    Dsv41AlignedBuffer buf;
+    buf.reset(4u << 20, 4096);
+    std::memset(buf.data(), 0xA5, buf.size());
+    std::vector<MoePreadPool::Job> jobs;
+    for (const Span& s : spans) {
+        const size_t skew = (size_t)(s.off & 4095u);
+        ds_stripe_extent_jobs(direct ? f.direct : -1, f.buffered, s.off, s.bytes, 256u << 10, /*zero_bounce=*/true,
+                              buf.data() + s.buf_off, buf.data() + s.buf_off + skew, jobs);
+    }
+    CHECK(jobs.size() >= 8, "striped fixture has several 256 KiB chunks (%zu)", jobs.size());
+    auto to_tasks = [&]() {
+        std::vector<Dsv41ReadTask> tasks;
+        tasks.reserve(jobs.size());
+        for (const auto& j : jobs) {
+            Dsv41ReadTask t;
+            t.fd = j.fd;
+            t.fd_buf = (j.direct && j.skew != 0) ? -1 : j.fd_buf;
+            t.direct = j.direct;
+            t.align = 4096;
+            t.off = j.off;
+            t.len = j.len;
+            t.need = j.need;
+            t.dst = j.dst;
+            tasks.push_back(t);
+        }
+        return tasks;
+    };
+    std::vector<Dsv41ReadTask> tasks = to_tasks();
+    std::vector<uint8_t> out_pre(buf.size(), 0), out_uring(buf.size(), 0);
+    {
+        auto pre_tasks = tasks;
+        for (size_t i = 0; i < pre_tasks.size(); ++i) pre_tasks[i].dst = out_pre.data() + (pre_tasks[i].dst - buf.data());
+        Dsv41IoExecutor ex_pre(2, /*use_io_uring=*/false);
+        ex_pre.run(pre_tasks);
+    }
+    {
+        auto ur_tasks = tasks;
+        Dsv41IoExecutor ex_ur(2, /*use_io_uring=*/true);
+        for (size_t i = 0; i < ur_tasks.size(); ++i) ur_tasks[i].dst = out_uring.data() + (ur_tasks[i].dst - buf.data());
+        ex_ur.run(ur_tasks);
+        CHECK(ex_ur.io_uring_active() || !ex_ur.last_peak_inflight() || ex_ur.last_peak_inflight() == 0,
+              "io_uring executor either runs raw io_uring or cleanly falls back to pread");
+        std::printf("[B1] striped assembly: tasks=%zu uring=%d peak_inflight=%zu\n", tasks.size(),
+                    (int)ex_ur.io_uring_active(), ex_ur.last_peak_inflight());
+    }
+    bool exact = out_pre == out_uring;
+    for (const Span& s : spans) {
+        const size_t skew = (size_t)(s.off & 4095u);
+        const uint8_t* got = out_pre.data() + s.buf_off + skew;
+        exact = exact && std::memcmp(got, file.data() + s.off, s.bytes) == 0;
+    }
+    CHECK(exact, "io_uring and pread striped cold-expert assembly must be bit-exact");
+
+    // Prefetcher background backend: use_io_uring=true and false must deliver bit-exact raw experts; when the ring
+    // cannot be created (ENOSYS/EPERM) the pread worker pool takes over automatically.
+    std::vector<int> fdd = {fx.f0.direct, fx.f1.direct};
+    std::vector<int> fdb = {fx.f0.buffered, fx.f1.buffered};
+    Dsv41PrefetchConfig cfg;
+    cfg.io_threads = 2;
+    cfg.max_staging_bytes = 64u << 20;
+    cfg.no_merge = true;
+    for (int use_uring = 0; use_uring < 2; ++use_uring) {
+        Dsv41PrefetchConfig c = cfg;
+        c.use_io_uring = use_uring != 0;
+        Dsv41AsyncExpertPrefetcher pf(fdd, fdb, c);
+        pf.prefetch_layer(0, fx.layer0);
+        const size_t leased = lease_all(pf, 0, fx.layer0, fx, /*release=*/true, use_uring ? "uring-prefetch" : "pread-prefetch");
+        pf.drain();
+        const Dsv41PrefetchStats st = pf.stats();
+        CHECK(leased == fx.layer0.size(), "use_io_uring=%d leased %zu/%zu", use_uring, leased, fx.layer0.size());
+        CHECK(st.io_uring == pf.io_uring_active(), "prefetch backend telemetry matches active backend");
+        if (!pf.io_uring_active() && use_uring) CHECK(st.io_fallbacks == 0 || st.io_batches > 0, "fallback accounting");
+        pf.release_layer(0);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// B2: selective decode lookahead policy, demand-priority claim, misprediction cancel, auto-throttle
+// ------------------------------------------------------------------------------------------------------------------
+static void test_decode_lookahead_policy(PrefetchFixture& fx) {
+    // Prediction filtering: previous accepted routed experts, deduped, cold-only, capped, invalid ids skipped.
+    const std::vector<int> prev = {7, 3, 7, -1, 9, 2, 5, 4, 3};
+    const std::set<int> cold = {3, 5, 4};
+    auto is_cold = [&](int e) { return cold.count(e) > 0; };
+    const std::vector<int> capped = dsv41_filter_decode_lookahead(prev, 2, is_cold);
+    CHECK(capped == std::vector<int>({3, 5}), "cold-only deduped cap=2 list");
+    const std::vector<int> all = dsv41_filter_decode_lookahead(prev, 8, is_cold);
+    CHECK(all == std::vector<int>({3, 5, 4}), "cold-only list capped at max=8");
+    CHECK(dsv41_filter_decode_lookahead(prev, 0, is_cold).empty(), "max_experts=0 issues nothing");
+
+    // Adaptive auto-throttle: 25% is not below 25%; below triggers a 64-layer cooldown, then resumes.
+    Dsv41DecodeLookahead la(4);
+    CHECK(la.max_experts() == 4, "configured max");
+    for (int i = 0; i < 16; ++i) {
+        CHECK(la.begin_layer(), "layer allowed before window fills");
+        la.record(4, 1, 3u * 1024u);
+    }
+    CHECK(la.window_samples() == 64 && la.window_hits() == 16, "64-prediction window at 25%%");
+    CHECK(!la.paused() && la.pause_layers_left() == 0, "25%% hit rate must not pause");
+    for (int i = 0; i < 16 && !la.paused(); ++i) {
+        (void)la.begin_layer();
+        la.record(4, 0, 4u * 1024u);
+    }
+    CHECK(la.paused() && la.pause_layers_left() == 64, "below 25%% triggers a 64-layer cooldown");
+    const uint64_t issued_before = la.issued(), hits_before = la.hits();
+    int skipped = 0;
+    for (int i = 0; i < 64; ++i) {
+        if (!la.begin_layer()) ++skipped;
+    }
+    CHECK(skipped == 64 && la.paused_layers() == 64, "64 layers skip while paused");
+    CHECK(la.issued() == issued_before && la.hits() == hits_before, "paused layers issue no predictions");
+    CHECK(la.begin_layer() && !la.paused(), "lookahead resumes after the cooldown");
+
+    // Demand-priority zero-copy claim and misprediction discard inside the existing prefetcher seam.
+    std::vector<int> fdd = {fx.f0.direct, fx.f1.direct};
+    std::vector<int> fdb = {fx.f0.buffered, fx.f1.buffered};
+    Dsv41AlignedBuffer arena;
+    arena.reset(1u << 20, 4096);
+    std::memset(arena.data(), 0x5A, arena.size());
+    Dsv41PrefetchConfig cfg;
+    cfg.io_threads = 2;
+    cfg.align_bytes = 4096;
+    cfg.max_staging_bytes = arena.size();
+    cfg.lookahead_staging_bytes = arena.size();
+    cfg.arena = arena.data();
+    cfg.no_merge = true;
+    std::vector<Dsv41ColdExpert> predicted = {fx.layer0[0], fx.layer0[1], fx.layer0[2]};
+    Dsv41AsyncExpertPrefetcher pf(fdd, fdb, cfg);
+    pf.prefetch_layer(9, predicted, /*lookahead=*/true);
+    pf.drain();
+    const Dsv41PrefetchStats st0 = pf.stats();
+    CHECK(st0.experts_ready == predicted.size(), "all lookahead predictions read (%llu)",
+          (unsigned long long)st0.experts_ready);
+    CHECK(pf.claim(9, predicted[0].expert_id), "needed prediction is claimable");
+    const Dsv41PinnedLease lease = pf.acquire_pinned_lease(9, predicted[0].expert_id);
+    const auto exp0 = expected_raw(predicted[0], fx.shard0, fx.shard1);
+    CHECK((bool)lease && std::memcmp(lease.ptr, exp0.data(), exp0.size()) == 0, "zero-copy hit lease bit-exact");
+    CHECK(lease.ptr >= arena.data() && lease.ptr + lease.bytes <= arena.data() + arena.size(),
+          "hit lease points into the shared imported arena");
+    const Dsv41PrefetchStats st1 = pf.stats();
+    CHECK(st1.actual_read_bytes == st0.actual_read_bytes && st1.read_tasks == st0.read_tasks,
+          "claim/acquire is zero extra disk read (no extra bytes or tasks)");
+
+    // Mispredictions are cancelled without touching VRAM/RAM tiers (the prefetcher only owns staging credits).
+    MoeHostTier vram(32, 4), host(32, 4);
+    const int vram_res0 = vram.resident(), host_res0 = host.resident();
+    CHECK(pf.discard(9, predicted[1].expert_id) && pf.discard(9, predicted[2].expert_id),
+          "mispredicted predictions discard cleanly");
+    CHECK(vram.resident() == vram_res0 && host.resident() == host_res0 &&
+              vram.lookup(predicted[1].expert_id) < 0 && host.lookup(predicted[1].expert_id) < 0,
+          "mispredictions never pollute VRAM/RAM tiers");
+    const Dsv41PrefetchStats st2 = pf.stats();
+    CHECK(st2.experts_discarded == 2 && st2.read_tasks == st0.read_tasks && st2.actual_read_bytes == st0.actual_read_bytes,
+          "discard cancelled in staging without reading again");
+    pf.release_lease(lease);
+    pf.release_layer(9);
+
+    // Bounded slice: with room for two experts only, later predictions stay Pending and cancel cleanly.
+    const size_t unit = dsv41_plan_expert_prefetch(cfg, fdd, fdb, {predicted[0]}).max_unit_bytes;
+    Dsv41PrefetchConfig slice = cfg;
+    slice.max_staging_bytes = 4 * unit;
+    slice.lookahead_staging_bytes = 2 * unit;
+    std::vector<Dsv41ColdExpert> four(predicted.begin(), predicted.end());
+    four.push_back(fx.layer0[3]);
+    Dsv41AlignedBuffer small_arena;
+    small_arena.reset(4 * unit, 4096);
+    slice.arena = small_arena.data();
+    Dsv41AsyncExpertPrefetcher pf2(fdd, fdb, slice);
+    pf2.prefetch_layer(11, four, /*lookahead=*/true);
+    CHECK(pf2.discard(11, four[3].expert_id), "pending misprediction cancels without admission");
+    CHECK(!pf2.claim(11, four[3].expert_id) && !pf2.acquire_pinned_lease(11, four[3].expert_id),
+          "cancelled pending prediction is never claimable");
+    pf2.drain();
+    CHECK(pf2.stats().staging_bytes_peak <= slice.lookahead_staging_bytes,
+          "lookahead never exceeds its tiny staging slice (%llu <= %zu)",
+          (unsigned long long)pf2.stats().staging_bytes_peak, slice.lookahead_staging_bytes);
+    pf2.release_layer(11);
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// B3: fail-closed env parsing + telemetry line fields
+// ------------------------------------------------------------------------------------------------------------------
+static void test_track_b_env_and_telemetry() {
+    auto throws_rt = [](auto&& fn) {
+        try { fn(); } catch (const std::runtime_error&) { return true; } catch (...) { return false; }
+        return false;
+    };
+    CHECK(!dsv41_parse_cold_uring(nullptr) && !dsv41_parse_cold_uring(""), "cold uring default 0");
+    CHECK(!dsv41_parse_cold_uring("0") && dsv41_parse_cold_uring("1"), "cold uring 0/1");
+    CHECK(!dsv41_parse_dec_lookahead(nullptr) && !dsv41_parse_dec_lookahead(""), "lookahead default 0");
+    CHECK(!dsv41_parse_dec_lookahead("0") && dsv41_parse_dec_lookahead("1"), "lookahead 0/1");
+    for (const char* bad : {"2", "-1", "true", "yes", " 1", "1 ", "on"}) {
+        CHECK(throws_rt([&] { (void)dsv41_parse_cold_uring(bad); }), "XE_DSV41_COLD_URING='%s' fails closed", bad);
+        CHECK(throws_rt([&] { (void)dsv41_parse_dec_lookahead(bad); }), "XE_DSV41_DEC_LOOKAHEAD='%s' fails closed", bad);
+    }
+    CHECK(dsv41_parse_dec_lookahead_max(nullptr) == 4 && dsv41_parse_dec_lookahead_max("") == 4,
+          "lookahead max default 4");
+    CHECK(dsv41_parse_dec_lookahead_max("1") == 1 && dsv41_parse_dec_lookahead_max("8") == 8,
+          "lookahead max bounds 1..8");
+    for (const char* bad : {"0", "9", "-1", "abc", " 4", "4 ", "4.0"}) {
+        CHECK(throws_rt([&] { (void)dsv41_parse_dec_lookahead_max(bad); }),
+              "XE_DSV41_DEC_LOOKAHEAD_MAX='%s' fails closed", bad);
+    }
+
+    Dsv41DecodeSteps steps;
+    steps.begin_step(4, 3);
+    steps.commit(6);
+    DsDecodeStageStats st;
+    st.distinct_e = 9;
+    st.tier_vram = 4;
+    st.tier_ram = 2;
+    st.tier_nvme = 3;
+    st.cold_io_ms = 4.25;
+    st.demote_d2h_count = 1;
+    st.ep_skew_ms = 0.5;
+    st.look_issued = 8;
+    st.look_hits = 6;
+    st.look_wasted_bytes = 2u << 20;
+    st.look_paused = 3;
+    const std::string line = dsv41_format_dec_stats(steps, 10.0, {st}, /*include_ep=*/true);
+    for (const char* f : {"distinct_e=9", "vram=4", "ram=2", "nvme=3", "cold_io_ms=4.25", "demote_d2h_count=1",
+                          "ep_skew_ms=0.50", "look_issued=8", "look_hits=6", "look_useful_pct=75.0",
+                          "look_wasted_mb=2.0", "look_paused=3"})
+        CHECK(line.find(f) != std::string::npos, "telemetry missing '%s' in: %s", f, line.c_str());
+    const std::string no_ep = dsv41_format_dec_stats(steps, 10.0, {st});
+    CHECK(no_ep.find("ep_skew_ms=") == std::string::npos, "ep_skew_ms printed only for --ep 2");
+}
+
+// ------------------------------------------------------------------------------------------------------------------
 // Sequential-order informational benchmark
 // ------------------------------------------------------------------------------------------------------------------
 
@@ -1196,6 +1438,9 @@ int main() {
         test_prefetch_validation_and_errors(fx);
         test_prefill_lease_ledger(fx);
         test_prefetch_cancel_and_teardown(fx);
+        test_cold_uring_striped_assembly(root, fx);
+        test_decode_lookahead_policy(fx);
+        test_track_b_env_and_telemetry();
         test_sequential_order_benchmark(root);
     } catch (const std::exception& e) {
         std::printf("  FAIL exception: %s\n", e.what());

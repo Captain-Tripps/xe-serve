@@ -121,6 +121,14 @@ inline bool ds_parse_switch(const char* name, const char* value, bool dflt) {
     throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + value + "')");
 }
 
+// War-Room Track B opt-in switches (default 0 for A/B, fail-closed on anything but 0|1 or empty).
+inline bool dsv41_parse_cold_uring(const char* value) {
+    return ds_parse_switch("XE_DSV41_COLD_URING", value, false);
+}
+inline bool dsv41_parse_dec_lookahead(const char* value) {
+    return ds_parse_switch("XE_DSV41_DEC_LOOKAHEAD", value, false);
+}
+
 // Expert slots per pool when pools with pinned[i] set must stay fully resident: they get every expert first when the
 // capacity holds them plus one slot of every other pool; `pack` (ds_pack_expert_slots) shares the rest among the
 // others. Otherwise `pack` over all pools, as without pinning. pinned_fit (optional) reports which case ran.

@@ -48,6 +48,8 @@ namespace xe2 {
 
 inline constexpr int kDsv41DecPromoteDefault = 2;
 inline constexpr int kDsv41DecPromoteMax = 16;
+inline constexpr int kDsv41DecLookaheadDefault = 4;
+inline constexpr int kDsv41DecLookaheadMax = 8;
 // Probation slots of a pool sized from free VRAM. A wave streams at most rows * top_k experts. Measured on 2x B70 at
 // 5 rows: 50 RAM-tier hits and 25 checkpoint misses over the 20 layers of a stage, under 4 misses per layer on average.
 inline constexpr int kDsv41DecProbSlots = 32;
@@ -70,6 +72,10 @@ inline int dsv41_parse_dec_promote(const char* value) {
 }
 inline int dsv41_parse_dec_cold_promote(const char* value) {
     return dsv41_parse_env_int("XE_DSV41_DEC_COLD_PROMOTE", value, kDsv41DecPromoteDefault, 0, kDsv41DecPromoteMax);
+}
+inline int dsv41_parse_dec_lookahead_max(const char* value) {
+    return dsv41_parse_env_int("XE_DSV41_DEC_LOOKAHEAD_MAX", value, kDsv41DecLookaheadDefault, 1,
+                               kDsv41DecLookaheadMax);
 }
 
 // Probation slots for a pool of `pool_slots` slab slots that offloads to a host tier.
@@ -268,6 +274,8 @@ struct Dsv41RouteHit {
     int pool = 0;
     int key = 0;
     uint32_t rows = 0;   // bit i set: verify row i routes to this expert
+    int layer = -1;      // optional backbone layer id (decode lookahead history)
+    int expert = -1;     // optional routed expert id inside that layer
 };
 
 class Dsv41RouteJournal {
@@ -277,7 +285,19 @@ public:
         if (!rows) return;
         for (auto& h : hits_)
             if (h.pool == pool && h.key == key) { h.rows |= rows; return; }
-        hits_.push_back({pool, key, rows});
+        hits_.push_back({pool, key, rows, -1, -1});
+    }
+    // Same durable LFU accounting, plus the layer/expert identity kept for selective decode lookahead history.
+    void record_layer(int layer, int expert, int pool, int key, uint32_t rows) {
+        if (!rows) return;
+        for (auto& h : hits_) {
+            if (h.pool == pool && h.key == key) {
+                h.rows |= rows;
+                if (h.layer < 0) { h.layer = layer; h.expert = expert; }
+                return;
+            }
+        }
+        hits_.push_back({pool, key, rows, layer, expert});
     }
     // Calls note(pool, key) once for every recorded expert with at least one accepted row; clears the journal and
     // returns the number of experts committed.
@@ -353,6 +373,14 @@ struct DsDecodeStageStats {
     uint64_t nvme_to_ram = 0;                 // of the streamed ones, copied probation -> RAM afterwards
     uint64_t demotes = 0, demote_skips = 0;   // displaced residents copied to RAM / dropped
     uint64_t prob_full = 0;                   // misses that found no free probation slot
+    // Host-only decode/verify telemetry (no sync, no extra GPU work): distinct routed experts, pre-lookup tier counts,
+    // exposed cold I/O time, victim D2H copies, EP rank arrival skew and selective lookahead accounting.
+    uint64_t distinct_e = 0;
+    uint64_t tier_vram = 0, tier_ram = 0, tier_nvme = 0;
+    uint64_t demote_d2h_count = 0;
+    double cold_io_ms = 0;
+    double ep_skew_ms = 0;
+    uint64_t look_issued = 0, look_hits = 0, look_wasted_bytes = 0, look_paused = 0;
     double resid_ms = 0;                      // host time inside ensure_resident (planning, NVMe waits, queueing)
     double call_ms = 0;                       // host time of the stage calls
 
@@ -360,6 +388,10 @@ struct DsDecodeStageStats {
         calls += o.calls; rows += o.rows; l1_hits += o.l1_hits; l2_stream += o.l2_stream; l2_prom += o.l2_prom;
         nvme_cold += o.nvme_cold; nvme_stream += o.nvme_stream; nvme_to_ram += o.nvme_to_ram;
         demotes += o.demotes; demote_skips += o.demote_skips; prob_full += o.prob_full;
+        distinct_e += o.distinct_e; tier_vram += o.tier_vram; tier_ram += o.tier_ram; tier_nvme += o.tier_nvme;
+        demote_d2h_count += o.demote_d2h_count; cold_io_ms += o.cold_io_ms; ep_skew_ms += o.ep_skew_ms;
+        look_issued += o.look_issued; look_hits += o.look_hits; look_wasted_bytes += o.look_wasted_bytes;
+        look_paused += o.look_paused;
         resid_ms += o.resid_ms; call_ms += o.call_ms;
         return *this;
     }
@@ -370,28 +402,42 @@ struct DsDecodeStageStats {
         d.l2_prom -= base.l2_prom; d.nvme_cold -= base.nvme_cold; d.nvme_stream -= base.nvme_stream;
         d.nvme_to_ram -= base.nvme_to_ram; d.demotes -= base.demotes;
         d.demote_skips -= base.demote_skips; d.prob_full -= base.prob_full;
+        d.distinct_e -= base.distinct_e; d.tier_vram -= base.tier_vram; d.tier_ram -= base.tier_ram;
+        d.tier_nvme -= base.tier_nvme; d.demote_d2h_count -= base.demote_d2h_count;
+        d.cold_io_ms -= base.cold_io_ms; d.ep_skew_ms -= base.ep_skew_ms;
+        d.look_issued -= base.look_issued; d.look_hits -= base.look_hits;
+        d.look_wasted_bytes -= base.look_wasted_bytes; d.look_paused -= base.look_paused;
         d.resid_ms -= base.resid_ms; d.call_ms -= base.call_ms;
         return d;
     }
 };
 
 // "l1_hits=.. l2_stream=.. l2_prom=.. nvme_cold=.. nvme_stream=.. nvme_prom=.. nvme_to_ram=.. demotes=.. demote_skips=..
-//  prob_full=.. resid_ms=.."
-inline std::string dsv41_format_stage_stats(const DsDecodeStageStats& d) {
-    char b[384];
+//  prob_full=.. distinct_e=.. vram=.. ram=.. nvme=.. cold_io_ms=.. demote_d2h_count=.. resid_ms=.."
+inline std::string dsv41_format_stage_stats(const DsDecodeStageStats& d, bool include_ep = false) {
+    char b[640];
     std::snprintf(b, sizeof(b), "l1_hits=%llu l2_stream=%llu l2_prom=%llu nvme_cold=%llu nvme_stream=%llu nvme_prom=%llu "
-                  "nvme_to_ram=%llu demotes=%llu demote_skips=%llu prob_full=%llu resid_ms=%.1f",
+                  "nvme_to_ram=%llu demotes=%llu demote_skips=%llu prob_full=%llu distinct_e=%llu vram=%llu ram=%llu "
+                  "nvme=%llu cold_io_ms=%.2f demote_d2h_count=%llu resid_ms=%.1f",
                   (unsigned long long)d.l1_hits, (unsigned long long)d.l2_stream, (unsigned long long)d.l2_prom,
                   (unsigned long long)d.nvme_cold, (unsigned long long)d.nvme_stream,
                   (unsigned long long)(d.nvme_cold - d.nvme_stream), (unsigned long long)d.nvme_to_ram,
-                  (unsigned long long)d.demotes, (unsigned long long)d.demote_skips, (unsigned long long)d.prob_full, d.resid_ms);
-    return b;
+                  (unsigned long long)d.demotes, (unsigned long long)d.demote_skips, (unsigned long long)d.prob_full,
+                  (unsigned long long)d.distinct_e, (unsigned long long)d.tier_vram, (unsigned long long)d.tier_ram,
+                  (unsigned long long)d.tier_nvme, d.cold_io_ms, (unsigned long long)d.demote_d2h_count, d.resid_ms);
+    std::string s = b;
+    if (include_ep) {
+        char eb[64];
+        std::snprintf(eb, sizeof(eb), " ep_skew_ms=%.2f", d.ep_skew_ms);
+        s += eb;
+    }
+    return s;
 }
 
 // The XE_DSV41_DEC_STATS=1 line body: the decode loop of one generation, the residency of every stage summed, then
 // each stage. step_ms is the wall time of the counted decode / verify calls (drafting and sampling are outside it).
 inline std::string dsv41_format_dec_stats(const Dsv41DecodeSteps& steps, double step_ms,
-                                          const std::vector<DsDecodeStageStats>& stages) {
+                                          const std::vector<DsDecodeStageStats>& stages, bool include_ep = false) {
     DsDecodeStageStats sum;
     for (const auto& d : stages) sum += d;
     char b[256];
@@ -399,9 +445,15 @@ inline std::string dsv41_format_dec_stats(const Dsv41DecodeSteps& steps, double 
     std::snprintf(b, sizeof(b), "steps=%llu emitted_tok=%llu avg_k=%.2f acc_rate=%.3f tok_per_step=%.2f step_ms=%.2f | ",
                   (unsigned long long)steps.steps(), (unsigned long long)steps.emitted(), steps.avg_k(), steps.acc_rate(),
                   (double)steps.emitted() / n, step_ms / n);
-    std::string s = b + dsv41_format_stage_stats(sum);
+    std::string s = b + dsv41_format_stage_stats(sum, include_ep);
+    const double useful_pct = sum.look_issued ? 100.0 * (double)sum.look_hits / (double)sum.look_issued : 0.0;
+    char lb[192];
+    std::snprintf(lb, sizeof(lb), " | look_issued=%llu look_hits=%llu look_useful_pct=%.1f look_wasted_mb=%.1f look_paused=%llu",
+                  (unsigned long long)sum.look_issued, (unsigned long long)sum.look_hits, useful_pct,
+                  (double)sum.look_wasted_bytes / 1048576.0, (unsigned long long)sum.look_paused);
+    s += lb;
     for (size_t k = 0; stages.size() > 1 && k < stages.size(); ++k)
-        s += " | st" + std::to_string(k) + ": " + dsv41_format_stage_stats(stages[k]);
+        s += " | st" + std::to_string(k) + ": " + dsv41_format_stage_stats(stages[k], include_ep);
     return s;
 }
 

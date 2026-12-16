@@ -763,6 +763,30 @@ private:
     DsDecodeStageStats dec_;
     std::vector<int> dec_keys_;               // ensure_resident: keys of the wave's misses (reused)
     std::vector<Dsv41MissPlan> dec_plan_;     // ensure_resident: their placement (reused)
+    // War-Room Track B: opt-in high-QD Gen4 cold-expert io_uring and selective decode/verify lookahead.
+    bool cold_uring_ = false;                 // XE_DSV41_COLD_URING (default 0, fail-closed)
+    bool dec_lookahead_ = false;              // XE_DSV41_DEC_LOOKAHEAD (default 0, fail-closed)
+    int dec_lookahead_max_ = 4;               // XE_DSV41_DEC_LOOKAHEAD_MAX (default 4, max 8, fail-closed)
+    Dsv41DecodeLookahead dec_look_;
+    struct LookaheadPrediction {
+        std::vector<Dsv41ColdExpert> cold;
+        bool prefetched = false;
+        bool outcome_recorded = false;
+    };
+    std::vector<std::vector<int>> prev_routed_;   // accepted routed expert ids of the last committed step per layer
+    std::vector<LookaheadPrediction> look_pred_;
+    bool cold_uring_failed_ = false;
+    DsExecPhase call_phase_ = DsExecPhase::Prefill;   // phase of the current stage call (EP skew telemetry)
+    void ensure_cold_ring();
+    bool cold_uring_active() const;
+    void issue_decode_lookahead(int target_layer);
+    void handle_decode_lookahead_outcome(const Layer& y, const std::vector<int>& experts);
+    bool lookahead_layer_active(int layer) const;
+    void release_decode_lookahead(int layer);
+    void clear_decode_lookahead_state();
+#ifdef DSV41_HAVE_LINUX_IO_URING
+    std::unique_ptr<Dsv41IoUring> cold_ring_;
+#endif
     // XE_DSV41_TS_CALL=1 with XE_SERVE_TS_PROFILE=1: GPU timestamps of every kernel of each call (no added syncs), printed
     // as GPU-active time vs span vs host wall, i.e. how much of a call the device sits idle waiting for the host.
     bool ts_call_ = false;
@@ -853,6 +877,7 @@ private:
     void free_prefetch_arena();
     void prefetch_layer_for_prefill(int layer);
     void release_prefetch_layer(int layer);
+    bool prefetch_wanted() const { return async_prefetch_ || dec_lookahead_; }
     void release_all_prefetches();
     void abort_prefetches();
     void build_rope_tables();
