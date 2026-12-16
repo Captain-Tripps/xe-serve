@@ -1254,11 +1254,14 @@ int main() {
     }
 
     // Effective context budget & compaction-trigger signals (KV-pool-capped effective_max_seq, live /health
-    // used/free tokens, /v1/models max_model_len, /v1/capabilities, /tokenize, /v1/messages/count_tokens,
+    // used/free tokens, /v1/capabilities, /tokenize, /v1/messages/count_tokens,
     // X-Xe-Context-* + X-Xe-Compact-Recommended on SSE/plain/400, and Anthropic prompt_too_long on pool overflow).
     {
         HttpServerConfig cfg;
         cfg.max_seq = 128;
+        cfg.n_ctx_train = 512;
+        cfg.vision = true;
+        cfg.vision_probe = [](auto&&...) { return true; };
         cfg.kv_pool_capacity_tokens = [] { return 20; };
         cfg.kv_pool_free_tokens = [] { return 12; };
         cfg.compact_threshold = 0.75; // compact_at_tokens = floor(20 * 0.75) = 15
@@ -1269,7 +1272,10 @@ int main() {
                 return c.response();
             };
             const std::string models = get("/v1/models");
-            check(has(models, "\"max_model_len\":20"), "models reports KV-pool-capped effective_max_seq", models);
+            check(has(models, "\"max_model_len\":20,") && has(models, "\"n_ctx\":20,") &&
+                  has(models, "\"n_ctx_train\":512") &&
+                  has(models, "\"input_modalities\":[\"text\",\"image\"]"),
+                  "model discovery separates pool-limited context from training and advertises vision");
             const std::string caps = get("/v1/capabilities");
             check(has(caps, "\"max_seq\":128") && has(caps, "\"effective_max_seq\":20") &&
                   has(caps, "\"kv_pool_capacity_tokens\":20") && has(caps, "\"compact_threshold\":0.75") &&

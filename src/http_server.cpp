@@ -2355,6 +2355,24 @@ int run_openai_http_server(
         std::cout << "[http] Idle exit after " << (long long)cfg.idle_exit_seconds << " s without requests\n" << std::flush;
     }
 
+    const int n_ctx = compute_context_budget(cfg).effective_max_seq;
+    std::string meta;
+    if (n_ctx > 0) meta = "\"n_ctx\":" + std::to_string(n_ctx);
+    if (cfg.n_ctx_train > 0) {
+        if (!meta.empty()) meta += ',';
+        meta += "\"n_ctx_train\":" + std::to_string(cfg.n_ctx_train);
+    }
+    const std::string model_info = "{\"id\":" + json_escape(cfg.model_id) +
+        ",\"object\":\"model\",\"created\":" + std::to_string(std::time(nullptr)) +
+        ",\"owned_by\":\"xe-serve\",\"type\":\"model\",\"display_name\":" + json_escape(cfg.model_id) +
+        (n_ctx > 0 ? ",\"max_model_len\":" + std::to_string(n_ctx) : "") +
+        ",\"meta\":{" + meta +
+        "},\"architecture\":{\"input_modalities\":[\"text\"" +
+        (cfg.vision && cfg.vision_probe ? ",\"image\"" : "") +
+        "],\"output_modalities\":[\"text\"]}}";
+    const std::string models_list =
+        "{\"object\":\"list\",\"data\":[" + model_info + "],\"has_more\":false}";
+
     StructuredVocabCache structured_vocab_cache;
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
                                                               cfg.kv_pool_exhausted, cfg.queue_wait);
@@ -2465,15 +2483,7 @@ int run_openai_http_server(
             }
 
             if (req.method == "GET" && (req.path == "/v1/models" || req.path == "/v1/models/" + cfg.model_id)) {
-                long long created = (long long)std::time(nullptr);
-                const ContextBudget cb = compute_context_budget(cfg);
-                std::string item = "{\"id\":" + json_escape(cfg.model_id) +
-                                   ",\"object\":\"model\",\"created\":" + std::to_string(created) +
-                                   ",\"owned_by\":\"xe-serve\",\"type\":\"model\",\"display_name\":" + json_escape(cfg.model_id) +
-                                   ",\"max_model_len\":" + std::to_string(cb.effective_max_seq) + "}";
-                std::string body = (req.path == "/v1/models")
-                    ? ("{\"object\":\"list\",\"data\":[" + item + "],\"has_more\":false}")
-                    : item;
+                const std::string& body = req.path == "/v1/models" ? models_list : model_info;
                 reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive) && keep_alive;
                 return;
             }

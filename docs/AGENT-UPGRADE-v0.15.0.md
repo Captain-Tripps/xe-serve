@@ -119,7 +119,8 @@ For converting your own EXL3 models and launching Gemma-4, Qwen3.8, NemotronH, L
 - `--max-seq <N>` — context window (`131072` fits easily on `2× B70` thanks to compressed MLA KV).
 - `--moe-hot-profile <PATH>` — persists hot experts to disk so restarts start warm immediately.
 - `--reasoning-effort off|low|high|xhigh` (or request `"reasoning_effort": "off"|"low"|"high"|"xhigh"|1..100`) — controls DeepSeek thinking depth natively.
-- `--compact-threshold 0.85` — signals clients via `X-Xe-Compact-Recommended: true` and `/v1/models` effective `max_model_len` before hitting `HTTP 400 context_length_exceeded`.
+- `--compact-threshold 0.85` — signals clients via `X-Xe-Compact-Recommended: true` before hitting `HTTP 400 context_length_exceeded`.
+  Read `meta.n_ctx` from `/v1/models` for the current per-request context limit.
 
 > **Qwen4 PLE table reminder (`0` extra VRAM):** `16–32 GB` RAM → `ngram_lm4_row128.bin` (`9.54 GiB`); `32–48 GB` RAM → `ngram_int8_row128.bin` (`19.37 GiB`); `64+ GB` RAM → lossless `ngram_bf16.bin` (`38.15 GiB`, `--ngram-residency ram|nvme`).
 

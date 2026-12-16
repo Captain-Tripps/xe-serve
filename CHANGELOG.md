@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Changed
+
+- `GET /v1/models` and `GET /v1/models/{id}` now report the per-request context limit as both `meta.n_ctx` and `max_model_len`, plus `meta.n_ctx_train` when known.
+  Read `architecture.input_modalities` and `architecture.output_modalities` for supported inputs and outputs.
+
 ## [0.15.0] - 2026-12-15
 
 > **Native EXL3 on all seven engines (incl. DeepSeek-V4.1-Flash 748B/763B) + native DeepSeek DSML tool calling + Glimpse v1 drafter + `xe-serve launcher` Web UI + O11y-1 Flash + context compaction signals, new kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz`, SHA-256 `3a5bae0fa52f925b40afb34d8e6af26b38f257ddabcde42064ac0357b42819ee`: `93` required files (`31` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 32nd module `qwen3_verify_shared_kv` is optional, `96` files total in the pack). All `32` modules build with `0 B` spill on `bmg_g21` and `bmg_g31` and pass the load-time `spillMemSize == 0` gate. Upgrade steps: [`docs/AGENT-UPGRADE-v0.15.0.md`](docs/AGENT-UPGRADE-v0.15.0.md). XeBit checkpoints keep working. Every figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.
