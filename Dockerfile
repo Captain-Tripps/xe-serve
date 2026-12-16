@@ -2,35 +2,51 @@
 # Multi-stage build: compiles native C++20 binary + prepares Xe2 AOT & SPIR-V kernels,
 # then ships a minimal Level Zero runtime image (no Python, no PyTorch, no compiler).
 
-FROM ubuntu:26.04 AS builder
+FROM ubuntu:26.04 AS base
 
 ARG DEBIAN_FRONTEND=noninteractive
+
+# Keep downloaded packages in the BuildKit cache instead of clearing them on install.
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+
+FROM base AS builder
+RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=xe-serve-resolute-lists,target=/var/lib/apt/lists,sharing=locked \
+    apt-get --error-on=any -o Acquire::Retries=3 update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        cmake \
+        libze-dev \
+        ninja-build
+
+WORKDIR /src
+RUN --mount=type=bind,source=CMakeLists.txt,target=/src/CMakeLists.txt \
+    --mount=type=bind,source=src,target=/src/src \
+    --mount=type=bind,source=third_party,target=/src/third_party \
+    cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /build --target xe-serve --parallel "$(nproc)"
+COPY --link LICENSE NOTICE ./
+
+FROM base AS kernels
+RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=xe-serve-resolute-lists,target=/var/lib/apt/lists,sharing=locked \
+    apt-get --error-on=any -o Acquire::Retries=3 update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        intel-ocloc \
+        libigc2 \
+        libigdfcl2 \
+        python3
+
 ARG XE_SERVE_VERSION=""
 ARG KERNEL_PACK_VERSION=""
 ARG KERNELS_SHA256=""
 ARG BUILD_KERNELS="auto"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential \
-        ca-certificates \
-        cmake \
-        curl \
-        intel-ocloc \
-        libigc2 \
-        libigdfcl2 \
-        libze-dev \
-        libze1 \
-        python3 \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /src
-COPY CMakeLists.txt install.sh LICENSE NOTICE README.md ./
-COPY src ./src
-COPY third_party ./third_party
-COPY kernels ./kernels
-
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build build -j"$(nproc)"
+COPY kernels/*.cl kernels/build_all.sh ./kernels/
 
 RUN set -eux; \
     used_pack=0; \
@@ -50,9 +66,23 @@ RUN set -eux; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
     test "${count}" -ge 93
 
-FROM ubuntu:26.04 AS runtime
+FROM base AS runtime
+RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=xe-serve-resolute-lists,target=/var/lib/apt/lists,sharing=locked \
+    apt-get --error-on=any -o Acquire::Retries=3 update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        libigc2 \
+        libze-intel-gpu1 \
+        libze1
 
-ARG DEBIAN_FRONTEND=noninteractive
+WORKDIR /opt/xe-serve
+COPY --link --from=builder /build/xe-serve /opt/xe-serve/build/xe-serve
+COPY --link --from=kernels /src/kernels/*.bin /src/kernels/*.spv /opt/xe-serve/kernels/
+COPY --from=builder /src/LICENSE /src/NOTICE /opt/xe-serve/
+RUN ln -sf /opt/xe-serve/build/xe-serve /usr/local/bin/xe-serve
+
 ARG XE_SERVE_VERSION="dev"
 
 LABEL org.opencontainers.image.title="xe-serve" \
@@ -61,19 +91,6 @@ LABEL org.opencontainers.image.title="xe-serve" \
       org.opencontainers.image.source="https://github.com/SergiioB/xe-serve" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${XE_SERVE_VERSION}"
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        libigc2 \
-        libze-intel-gpu1 \
-        libze1 \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /opt/xe-serve
-COPY --from=builder /src/build/xe-serve /opt/xe-serve/build/xe-serve
-COPY --from=builder /src/kernels/*.bin /src/kernels/*.spv /opt/xe-serve/kernels/
-COPY --from=builder /src/LICENSE /src/NOTICE /opt/xe-serve/
-RUN ln -sf /opt/xe-serve/build/xe-serve /usr/local/bin/xe-serve
 
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/xe-serve"]
