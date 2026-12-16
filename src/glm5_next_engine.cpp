@@ -673,6 +673,7 @@ struct Glm5NextModel::Impl {
     std::unique_ptr<SafetensorsStore::H2DStream> io_stream_;
     std::unordered_map<uint64_t, int> host_slot_map;
     std::unordered_set<int> host_inflight_;   // host slots read by in-flight BCS uploads
+    Glm5HostTierMode host_tier_mode_ = Glm5HostTierMode::Auto;
     Glm5HostTierPolicy host_tier_;
     std::vector<HostSlot> host_slots;
     static constexpr int kHostChunkSlots = 256;
@@ -942,7 +943,8 @@ struct Glm5NextModel::Impl {
                 else throw std::runtime_error("Fail-closed: XE_GLM5_DECODE_PROMOTE must be 0, 1, or 2 (got '" + v + "')");
             }
         }
-        host_tier_ = Glm5HostTierPolicy(glm5_parse_inclusive_host(std::getenv("XE_GLM5_INCLUSIVE_HOST")));
+        host_tier_mode_ = glm5_parse_inclusive_host_mode(std::getenv("XE_GLM5_INCLUSIVE_HOST"));
+        host_tier_ = Glm5HostTierPolicy(host_tier_mode_ == Glm5HostTierMode::Inclusive);
         mtp_norm_mode_ = glm5_mtp_parse_norm_mode(std::getenv("XE_GLM5_MTP_NORM"));
         mtp_norm_target_ = glm5_mtp_norm_target(mtp_norm_mode_);
         mtp_norm_recurrent_ = glm5_mtp_norm_recurrent(mtp_norm_mode_);
@@ -1329,9 +1331,13 @@ struct Glm5NextModel::Impl {
         if (!h_raw_stage) h_raw_stage = static_cast<uint8_t*>(rt.alloc_host((size_t)h_raw_stage_bytes, 4096));
 
         // Zero-copy chunked pinned Host RAM expert tier (256-slot <=2 GiB chunks via alloc_host, matching DeepSeek-V4.1!).
+        const uint64_t host_budget_slots =
+            (!opt.host_tier_disabled && slab_slot_stride > 0) ? (opt.expert_host_bytes / slab_slot_stride) : 0ULL;
+        host_tier_ = Glm5HostTierPolicy(
+            glm5_resolve_inclusive_host(host_tier_mode_, host_budget_slots, (uint64_t)total_stage_experts));
         if (!opt.host_tier_disabled && opt.expert_host_bytes >= slab_slot_stride && slots < total_stage_experts) {
-            const int need_host = total_stage_experts - slots;
-            host_cap_slots = (int)std::min<uint64_t>((uint64_t)need_host, opt.expert_host_bytes / slab_slot_stride);
+            const int need_host = glm5_host_need_slots(host_tier_.inclusive, total_stage_experts, slots);
+            host_cap_slots = (int)std::min<uint64_t>((uint64_t)need_host, host_budget_slots);
             if (host_cap_slots > 0) {
                 host_slab_bytes = (uint64_t)host_cap_slots * slab_slot_stride;
                 for (int done = 0; done < host_cap_slots; done += kHostChunkSlots) {
@@ -1344,10 +1350,11 @@ struct Glm5NextModel::Impl {
         }
         std::fprintf(stderr,
                      "[glm5_next] stage=[%d,%d) VRAM slab: %d/%d slots (%.2f GiB, %.2f MiB/slot) | "
-                     "host_slab: %d slots (%.2f GiB, %zu pinned chunks) | bcs=%s gpu_repack=%s\n",
+                     "host_slab: %d slots (%.2f GiB, %zu pinned chunks, %s) | bcs=%s gpu_repack=%s\n",
                      lb, le, slots, total_stage_experts, (double)expert_slab_bytes / (double)GiB,
                      (double)slab_slot_stride / (1024.0 * 1024.0),
                      host_cap_slots, (double)host_slab_bytes / (double)GiB, host_chunks.size(),
+                     host_tier_.inclusive ? "inclusive" : "exclusive",
                      use_bcs ? "on" : "off", gpu_repack_ok ? "on" : "off");
     }
 
@@ -3587,8 +3594,16 @@ struct Glm5NextModel::Impl {
         f.off_d_svh = off; off += d_svh;
         f.stride = align256(off);
 
-        // VRAM LRU cache.
-        const uint64_t vram_mb = (uint64_t)mtp_env_int("XE_GLM5_MTP_VRAM_MB", opt.mtp_vram_mb, 64, 65536);
+        // VRAM LRU cache. When an EXL3 draft block fits 100% resident in <= 3 GiB (e.g. 2.12 GiB at 2.5 bpw)
+        // and the caller kept the default 1536 MiB budget without an explicit env override, auto-expand so all
+        // routed experts sit in VRAM with zero PCIe misses.
+        const char* env_vram = std::getenv("XE_GLM5_MTP_VRAM_MB");
+        const bool explicit_vram = (env_vram && env_vram[0] != '\0') || opt.mtp_vram_mb != 1536;
+        uint64_t vram_mb = (uint64_t)mtp_env_int("XE_GLM5_MTP_VRAM_MB", opt.mtp_vram_mb, 64, 65536);
+        if (f.exl3 && !explicit_vram) {
+            const uint64_t full_mb = ((uint64_t)E * f.stride + (1ULL << 20) - 1ULL) >> 20;
+            if (full_mb <= 3072ULL && full_mb > vram_mb) vram_mb = full_mb;
+        }
         int slots = (int)std::min<uint64_t>((uint64_t)E, (vram_mb << 20) / f.stride);
         slots = std::max(slots, std::min(E, std::max(cfg.experts_per_token, 1)));
         mdev_slots_ = slots;
@@ -3651,7 +3666,6 @@ struct Glm5NextModel::Impl {
         if (!bundled && !sidecar) return;
         need(!(bundled && sidecar), "an --mtp-weights sidecar cannot be combined with a checkpoint that keeps layer " +
                                         std::to_string(cfg.layers));
-        mtp_exl3_ = bundled && exl3;
         if (sidecar) {
             mtp_st_.open_dir(opt.mtp_weights_dir);
             mst_ = &mtp_st_;
@@ -3661,6 +3675,9 @@ struct Glm5NextModel::Impl {
         const SafetensorsStore& ms = *mst_;
         const int H = cfg.hidden;
         const std::string lp = "model.language_model.layers." + std::to_string(cfg.layers) + ".";
+        mtp_exl3_ = ms.has(lp + "mlp.experts.0.gate_proj.trellis");
+        const bool mtp_attn_exl3 = ms.has(lp + "self_attn.q_a_proj.trellis");
+        const bool mtp_shared_exl3 = ms.has(lp + "mlp.shared_experts.gate_proj.trellis");
         int mtp_ctx = opt.mtp_context;
         if (const char* ctx_v = std::getenv("XE_GLM5_MTP_CTX"); ctx_v && ctx_v[0] != '\0') {
             mtp_ctx = glm5_mtp_parse_context(ctx_v, mtp_ctx);
@@ -3674,9 +3691,9 @@ struct Glm5NextModel::Impl {
         mtp_head_norm_ = upload_bf16_tensor(rt, ms.get(lp + "shared_head.norm.weight"));
         mtp_lw_.input_norm = upload_bf16_tensor(rt, ms.get(lp + "input_layernorm.weight"));
         mtp_lw_.post_norm = upload_bf16_tensor(rt, ms.get(lp + "post_attention_layernorm.weight"));
-        load_sparse_from(ms, /*exl3=*/false, mtp_lw_, lp, stream);
+        load_sparse_from(ms, mtp_attn_exl3, mtp_lw_, lp, stream);
         // Shared experts + router; the routed experts are cached separately (mtp_init_experts).
-        load_mlp_from(ms, mtp_exl3_, mtp_lw_, lp, /*sparse=*/true, stream);
+        load_mlp_from(ms, mtp_shared_exl3, mtp_lw_, lp, /*sparse=*/true, stream);
         mtp_init_experts(lp);
 
         // Per-block state: MLA latent rows, compressed indexer keys and their staging tail (same shapes as a backbone

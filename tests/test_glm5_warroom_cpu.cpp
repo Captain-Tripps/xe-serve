@@ -188,15 +188,35 @@ void test_mtp_context_and_base() {
 }
 
 void test_inclusive_host_tier() {
-    require(glm5_parse_inclusive_host(nullptr), "XE_GLM5_INCLUSIVE_HOST unset defaults to inclusive");
-    require(glm5_parse_inclusive_host(""), "XE_GLM5_INCLUSIVE_HOST empty defaults to inclusive");
-    require(glm5_parse_inclusive_host("1"), "XE_GLM5_INCLUSIVE_HOST=1 is inclusive");
-    require(!glm5_parse_inclusive_host("0"), "XE_GLM5_INCLUSIVE_HOST=0 is exclusive rollback");
-    const std::string bad_prefix = "Fail-closed: XE_GLM5_INCLUSIVE_HOST must be 0 or 1";
+    require(glm5_parse_inclusive_host_mode(nullptr) == Glm5HostTierMode::Auto,
+            "XE_GLM5_INCLUSIVE_HOST unset defaults to auto");
+    require(glm5_parse_inclusive_host_mode("") == Glm5HostTierMode::Auto,
+            "XE_GLM5_INCLUSIVE_HOST empty defaults to auto");
+    require(glm5_parse_inclusive_host_mode("auto") == Glm5HostTierMode::Auto,
+            "XE_GLM5_INCLUSIVE_HOST=auto parses");
+    require(glm5_parse_inclusive_host_mode("1") == Glm5HostTierMode::Inclusive,
+            "XE_GLM5_INCLUSIVE_HOST=1 is inclusive");
+    require(glm5_parse_inclusive_host_mode("0") == Glm5HostTierMode::Exclusive,
+            "XE_GLM5_INCLUSIVE_HOST=0 is exclusive rollback");
+    const std::string bad_prefix = "Fail-closed: XE_GLM5_INCLUSIVE_HOST must be auto, 0 or 1";
     for (const char* bad : {"2", "true", " 0", "01"}) {
-        require(throws_msg([&] { glm5_parse_inclusive_host(bad); }, bad_prefix),
+        require(throws_msg([&] { glm5_parse_inclusive_host_mode(bad); }, bad_prefix),
                 "bad XE_GLM5_INCLUSIVE_HOST fails closed");
     }
+    // 60 GiB RAM stage (budget < total_stage_experts): auto stays exclusive so VRAM+RAM covers 100% with 0 NVMe spills.
+    require(!glm5_resolve_inclusive_host(Glm5HostTierMode::Auto, 2879, 6048),
+            "auto stays exclusive when host RAM cannot hold all stage experts");
+    require(glm5_host_need_slots(false, 6048, 3169) == 2879,
+            "exclusive mode requests total_stage_experts - vram_slots");
+    // 128+ GiB RAM stage (budget >= total_stage_experts): auto enables inclusive (0 D2H + 0 NVMe).
+    require(glm5_resolve_inclusive_host(Glm5HostTierMode::Auto, 6048, 6048),
+            "auto enables inclusive when host RAM can hold all stage experts");
+    require(glm5_host_need_slots(true, 6048, 3169) == 6048,
+            "inclusive mode requests full total_stage_experts host slots");
+    require(glm5_resolve_inclusive_host(Glm5HostTierMode::Inclusive, 2879, 6048),
+            "explicit 1 forces inclusive");
+    require(!glm5_resolve_inclusive_host(Glm5HostTierMode::Exclusive, 8000, 6048),
+            "explicit 0 forces exclusive");
 
     auto run = [](bool inclusive) {
         const Glm5HostTierPolicy pol(inclusive);
@@ -293,8 +313,10 @@ void test_source_contracts() {
                 "draft-block host experts upload over BCS with a device-side wait");
     }
     {
-        require(eng.find("glm5_parse_inclusive_host(std::getenv(\"XE_GLM5_INCLUSIVE_HOST\"))") != std::string::npos,
-                "engine parses XE_GLM5_INCLUSIVE_HOST");
+        require(eng.find("glm5_parse_inclusive_host_mode(std::getenv(\"XE_GLM5_INCLUSIVE_HOST\"))") != std::string::npos,
+                "engine parses XE_GLM5_INCLUSIVE_HOST mode");
+        require(eng.find("glm5_resolve_inclusive_host(host_tier_mode_") != std::string::npos,
+                "engine resolves auto inclusive/exclusive host policy from host budget");
         require(eng.find("host_tier_.erase_host_on_promote()") != std::string::npos,
                 "inclusive host tier keeps promoted host copies");
         require(eng.find("host_tier_.demote_on_evict(") != std::string::npos,

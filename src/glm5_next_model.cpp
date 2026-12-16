@@ -539,13 +539,6 @@ Glm5SchemaReport glm5_validate_mtp_sidecar(const Glm5NextConfig& cfg, const std:
         fail("MTP sidecar rejected: config already sets num_nextn_predict_layers=" +
              std::to_string(cfg.num_nextn_predict_layers) + " (the draft block belongs to the main checkpoint)");
     }
-    // The official draft block is FP8 e4m3 [128,128] + BF16 whatever the main checkpoint's quantization is.
-    Glm5NextConfig sc = cfg;
-    sc.quant = Glm5QuantKind::Fp8Block128;
-    sc.fp8_fmt = "e4m3";
-    sc.fp8_block_m = sc.fp8_block_n = 128;
-    sc.num_nextn_predict_layers = 1;
-    sc.validate();
     const std::string lp = "model.language_model.layers." + std::to_string(cfg.layers) + ".";
     std::vector<Glm5TensorInfo> mine;
     for (const auto& t : tensors) {
@@ -553,6 +546,14 @@ Glm5SchemaReport glm5_validate_mtp_sidecar(const Glm5NextConfig& cfg, const std:
     }
     if (mine.empty()) fail("MTP sidecar has no '" + lp + "*' tensors");
     SchemaLookup lookup(mine);
+    // Support both the official FP8 e4m3 [128,128] + BF16 draft block and an EXL3 (mul1) quantized sidecar.
+    Glm5NextConfig sc = cfg;
+    const bool sidecar_exl3 = lookup.find(lp + "mlp.experts.0.gate_proj.trellis") != nullptr;
+    sc.quant = sidecar_exl3 ? Glm5QuantKind::Exl3Mul1 : Glm5QuantKind::Fp8Block128;
+    sc.fp8_fmt = sidecar_exl3 ? "" : "e4m3";
+    sc.fp8_block_m = sc.fp8_block_n = sidecar_exl3 ? 0 : 128;
+    sc.num_nextn_predict_layers = 1;
+    sc.validate();
     Glm5SchemaReport report;
     if (!lookup.find(lp + "eh_proj.weight")) fail("MTP sidecar is missing '" + lp + "eh_proj.weight'");
     validate_mtp_layer_tensors(sc, lookup, report, lp);
