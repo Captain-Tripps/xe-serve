@@ -70,10 +70,14 @@ inline float g5_reduce_add(float v) {
 #define G5_UNROLL
 #endif
 
-// Functional notation (not a C-style cast): in C++ `(float8)(a, b)` casts a comma expression.
 inline float8 g5_bf8(short8 v) {
+#ifdef __OPENCL_VERSION__
+    return (float8)(g5_bf2f((ushort)v.s0), g5_bf2f((ushort)v.s1), g5_bf2f((ushort)v.s2), g5_bf2f((ushort)v.s3),
+                    g5_bf2f((ushort)v.s4), g5_bf2f((ushort)v.s5), g5_bf2f((ushort)v.s6), g5_bf2f((ushort)v.s7));
+#else
     return float8(g5_bf2f((ushort)v[0]), g5_bf2f((ushort)v[1]), g5_bf2f((ushort)v[2]), g5_bf2f((ushort)v[3]),
                   g5_bf2f((ushort)v[4]), g5_bf2f((ushort)v[5]), g5_bf2f((ushort)v[6]), g5_bf2f((ushort)v[7]));
+#endif
 }
 inline void g5_put(G5_GLOBAL ushort* G5_RESTRICT hi, G5_GLOBAL ushort* G5_RESTRICT lo, size_t off, float x) {
     const ushort h = g5_f2bf(x);
@@ -82,36 +86,30 @@ inline void g5_put(G5_GLOBAL ushort* G5_RESTRICT hi, G5_GLOBAL ushort* G5_RESTRI
 }
 
 // acc[r] += sum_k A[r0 + r][k] * B[k][lane] over two 16 x 16 SLM blocks (k ascending, one fma per row).
-inline void g5_blk_acc(G5_LOCAL const float* G5_RESTRICT t_slm, int aslot, int bslot, int r0, int nr,
-                       float* acc, int lane) {
-    float brow[16];
-    G5_UNROLL
-    for (int k = 0; k < 16; ++k) brow[k] = t_slm[(size_t)bslot * 256 + k * 16 + lane];
-    G5_UNROLL
-    for (int k = 0; k < 16; ++k) {
+inline void g5_blk_acc_to_slot(G5_LOCAL float* G5_RESTRICT t_slm, int aslot, int bslot, int out, int r0, int nr,
+                               int lane, bool add) {
+    for (int r = 0; r < nr; ++r) {
+        float acc = add ? t_slm[(size_t)out * 256 + (r0 + r) * 16 + lane] : 0.0f;
         G5_UNROLL
-        for (int r = 0; r < nr; ++r) acc[r] = fma(t_slm[(size_t)aslot * 256 + (r0 + r) * 16 + k], brow[k], acc[r]);
+        for (int k = 0; k < 16; ++k) {
+            acc = fma(t_slm[(size_t)aslot * 256 + (r0 + r) * 16 + k],
+                      t_slm[(size_t)bslot * 256 + k * 16 + lane], acc);
+        }
+        t_slm[(size_t)out * 256 + (r0 + r) * 16 + lane] = acc;
     }
 }
-// t_slm[out][r0 + r][lane] = -(Dinv[r0 + r][:] . m[:][lane]): Dinv is the inverse diagonal block in slot `dslot`
-// and m lives in registers of the lane's column.
-inline void g5_blk_finish(G5_LOCAL float* G5_RESTRICT t_slm, int dslot, int out, int r0, int nr, const float* m,
-                          int lane) {
-    G5_UNROLL
+// t_slm[out][r0 + r][lane] = -(Dinv[r0 + r][:] . mslot[:][lane]): both operands live in SLM (zero private arrays).
+inline void g5_blk_finish_slot(G5_LOCAL float* G5_RESTRICT t_slm, int dslot, int mslot, int out, int r0, int nr,
+                               int lane) {
     for (int r = 0; r < nr; ++r) {
         float acc = 0.0f;
         G5_UNROLL
-        for (int k = 0; k < 16; ++k) acc = fma(t_slm[(size_t)dslot * 256 + (r0 + r) * 16 + k], m[k], acc);
+        for (int k = 0; k < 16; ++k) {
+            acc = fma(t_slm[(size_t)dslot * 256 + (r0 + r) * 16 + k],
+                      t_slm[(size_t)mslot * 256 + k * 16 + lane], acc);
+        }
         t_slm[(size_t)out * 256 + (r0 + r) * 16 + lane] = -acc;
     }
-}
-// The same with m staged in scratch slot `mslot` (rows r0 .. r0 + nr).
-inline void g5_blk_finish_slot(G5_LOCAL float* G5_RESTRICT t_slm, int dslot, int mslot, int out, int r0, int nr,
-                               int lane) {
-    float m[16];
-    G5_UNROLL
-    for (int k = 0; k < 16; ++k) m[k] = t_slm[(size_t)mslot * 256 + k * 16 + lane];
-    g5_blk_finish(t_slm, dslot, out, r0, nr, m, lane);
 }
 
 // Row / column block of the p-th lower 16 x 16 block pair of a 64 x 64 block matrix (p = b (b + 1) / 2 + a).
@@ -246,39 +244,30 @@ static inline void g5_kda_chunk_prep_body(
             acc_a[f] = (float8)(0.0f);
             acc_q[f] = (float8)(0.0f);
         }
-        for (int jt = 0; jt < 4; ++jt) {
-            const int8 bh0 = g5_b16c(kp_hi + brow + jt * 32);
-            const int8 bh1 = g5_b16c(kp_hi + brow + jt * 32 + 16);
-            const int8 bl0 = g5_b16c(kp_lo + brow + jt * 32);
-            const int8 bl1 = g5_b16c(kp_lo + brow + jt * 32 + 16);
-            G5_UNROLL
+#ifdef __OPENCL_VERSION__
+        __attribute__((opencl_unroll_hint(1)))
+#endif
+        for (int kt = 0; kt < 8; ++kt) {
+            const int8 bh = g5_b16c(kp_hi + brow + kt * 16);
+            const int8 bl = g5_b16c(kp_lo + brow + kt * 16);
+            const int k0 = kt * 16 + lane;
+            const float c_mid = c_slm[mid_a * 128 + k0];
             for (int f = 0; f < 2; ++f) {
                 const int t = 16 * b + 8 * f;
-                ushort8 kh0, kh1, kl0, kl1, qh0, qh1, ql0, ql1;
+                ushort8 kh, kl, qh, ql;
                 G5_UNROLL
                 for (int e = 0; e < 8; ++e) {
                     const bool live = (t + e) < L;
-                    const int k0 = jt * 32 + lane;
-                    const int k1 = k0 + 16;
-                    const float rf0 = exp(c_slm[(t + e) * 128 + k0] - c_slm[mid_a * 128 + k0]);
-                    const float rf1 = exp(c_slm[(t + e) * 128 + k1] - c_slm[mid_a * 128 + k1]);
-                    const float kv0 = live ? k_hat[(size_t)(t0 + t + e) * qd + hv * 128 + k0] * rf0 : 0.0f;
-                    const float kv1 = live ? k_hat[(size_t)(t0 + t + e) * qd + hv * 128 + k1] * rf1 : 0.0f;
-                    const float qv0 = live ? q_hat[(size_t)(t0 + t + e) * qd + hv * 128 + k0] * rf0 : 0.0f;
-                    const float qv1 = live ? q_hat[(size_t)(t0 + t + e) * qd + hv * 128 + k1] * rf1 : 0.0f;
-                    kh0[e] = g5_f2bf(kv0);
-                    kl0[e] = g5_f2bf(kv0 - g5_bf2f(kh0[e]));
-                    kh1[e] = g5_f2bf(kv1);
-                    kl1[e] = g5_f2bf(kv1 - g5_bf2f(kh1[e]));
-                    qh0[e] = g5_f2bf(qv0);
-                    ql0[e] = g5_f2bf(qv0 - g5_bf2f(qh0[e]));
-                    qh1[e] = g5_f2bf(qv1);
-                    ql1[e] = g5_f2bf(qv1 - g5_bf2f(qh1[e]));
+                    const float rf = exp(c_slm[(t + e) * 128 + k0] - c_mid);
+                    const float kv = live ? k_hat[(size_t)(t0 + t + e) * qd + hv * 128 + k0] * rf : 0.0f;
+                    const float qv = live ? q_hat[(size_t)(t0 + t + e) * qd + hv * 128 + k0] * rf : 0.0f;
+                    kh[e] = g5_f2bf(kv);
+                    kl[e] = g5_f2bf(kv - g5_bf2f(kh[e]));
+                    qh[e] = g5_f2bf(qv);
+                    ql[e] = g5_f2bf(qv - g5_bf2f(qh[e]));
                 }
-                acc_a[f] = g5_mad3(as_short8(kh0), as_short8(kl0), bh0, bl0, acc_a[f]);
-                acc_a[f] = g5_mad3(as_short8(kh1), as_short8(kl1), bh1, bl1, acc_a[f]);
-                acc_q[f] = g5_mad3(as_short8(qh0), as_short8(ql0), bh0, bl0, acc_q[f]);
-                acc_q[f] = g5_mad3(as_short8(qh1), as_short8(ql1), bh1, bl1, acc_q[f]);
+                acc_a[f] = g5_mad3(as_short8(kh), as_short8(kl), bh, bl, acc_a[f]);
+                acc_q[f] = g5_mad3(as_short8(qh), as_short8(ql), bh, bl, acc_q[f]);
             }
         }
         // Strict lower A scaled by beta goes to its natural SLM slot for the inversion; causal QK goes to global.
@@ -307,57 +296,50 @@ static inline void g5_kda_chunk_prep_body(
     }
     g5_barrier();
 
-    // 4. T = (I + L)^-1: exact FP32 block-16 inversion, same slots and stages as the GDN WY prep. Every barrier
-    //    is unconditional; lanes read the blocks straight from SLM (no shuffles).
+    // 4. T = (I + L)^-1: exact FP32 block-16 inversion in SLM (zero private arrays to stay 0-spill on Xe2).
     if (sg < 4) {
         G5_LOCAL float* diag = t_slm + ((sg * (sg + 3)) >> 1) * 256;
-        float col_t[16];
-        G5_UNROLL
-        for (int r = 0; r < 16; ++r) col_t[r] = (r == lane) ? 1.0f : diag[r * 16 + lane];   // unit diagonal
+        G5_LOCAL float* out_d = t_slm + (10 + sg) * 256;
+        out_d[lane] = (lane == 0) ? 1.0f : diag[lane];
         for (int i = 1; i < 16; ++i) {
             float s = (lane < i) ? -diag[i * 16 + lane] : ((lane == i) ? 1.0f : 0.0f);
             for (int m = 0; m < i; ++m) {
                 const float a_im = diag[i * 16 + m];
-                if (lane < m) s = fma(-a_im, col_t[m], s);
+                if (lane < m) s = fma(-a_im, out_d[m * 16 + lane], s);
             }
-            col_t[i] = s;
+            out_d[i * 16 + lane] = s;
         }
-        G5_UNROLL
-        for (int r = 0; r < 16; ++r) diag[r * 16 + lane] = col_t[r];
+    }
+    g5_barrier();
+    if (sg < 4) {
+        G5_LOCAL float* diag = t_slm + ((sg * (sg + 3)) >> 1) * 256;
+        G5_LOCAL float* out_d = t_slm + (10 + sg) * 256;
+        for (int r = 0; r < 16; ++r) diag[r * 16 + lane] = out_d[r * 16 + lane];
     }
     g5_barrier();
     if (sg < 3) {
-        float m_acc[16];
-        G5_UNROLL
-        for (int r = 0; r < 16; ++r) m_acc[r] = 0.0f;
-        if (sg == 0) {          // X10 = -X11^-1 T10 X00 -> slot 1
-            g5_blk_acc(t_slm, 1, 0, 0, 16, m_acc, lane);
-            g5_blk_finish(t_slm, 2, 1, 0, 16, m_acc, lane);
-        } else if (sg == 1) {   // X21 = -X22^-1 T21 X11 -> slot 10
-            g5_blk_acc(t_slm, 4, 2, 0, 16, m_acc, lane);
-            g5_blk_finish(t_slm, 5, 10, 0, 16, m_acc, lane);
-        } else {                // X32 = -X33^-1 T32 X22 -> slot 12
-            g5_blk_acc(t_slm, 8, 5, 0, 16, m_acc, lane);
-            g5_blk_finish(t_slm, 9, 12, 0, 16, m_acc, lane);
-        }
+        // Scratch slots 11, 13, 14 are unused during this stage; finish writes to 1, 10, 12 after a barrier.
+        if (sg == 0) g5_blk_acc_to_slot(t_slm, 1, 0, 11, 0, 16, lane, false);
+        else if (sg == 1) g5_blk_acc_to_slot(t_slm, 4, 2, 13, 0, 16, lane, false);
+        else g5_blk_acc_to_slot(t_slm, 8, 5, 14, 0, 16, lane, false);
+    }
+    g5_barrier();
+    if (sg < 3) {
+        if (sg == 0) g5_blk_finish_slot(t_slm, 2, 11, 1, 0, 16, lane);       // X10 = -X11^-1 T10 X00 -> slot 1
+        else if (sg == 1) g5_blk_finish_slot(t_slm, 5, 13, 10, 0, 16, lane); // X21 = -X22^-1 T21 X11 -> slot 10
+        else g5_blk_finish_slot(t_slm, 9, 14, 12, 0, 16, lane);              // X32 = -X33^-1 T32 X22 -> slot 12
     }
     g5_barrier();
     {
-        // X20 rows (sg < 4) and X31 rows (sg >= 4): T20 X00 + T21 X10, resp. T31 X11 + T32 X21, into scratch.
-        float m_acc[4];
-        G5_UNROLL
-        for (int r = 0; r < 4; ++r) m_acc[r] = 0.0f;
+        // X20 rows (sg < 4) and X31 rows (sg >= 4): T20 X00 + T21 X10, resp. T31 X11 + T32 X21, into scratch 13/14.
         const int r0 = (sg < 4 ? sg : sg - 4) * 4;
-        const int scratch = sg < 4 ? 13 : 14;
         if (sg < 4) {
-            g5_blk_acc(t_slm, 3, 0, r0, 4, m_acc, lane);
-            g5_blk_acc(t_slm, 4, 1, r0, 4, m_acc, lane);
+            g5_blk_acc_to_slot(t_slm, 3, 0, 13, r0, 4, lane, false);
+            g5_blk_acc_to_slot(t_slm, 4, 1, 13, r0, 4, lane, true);
         } else {
-            g5_blk_acc(t_slm, 7, 2, r0, 4, m_acc, lane);
-            g5_blk_acc(t_slm, 8, 10, r0, 4, m_acc, lane);
+            g5_blk_acc_to_slot(t_slm, 7, 2, 14, r0, 4, lane, false);
+            g5_blk_acc_to_slot(t_slm, 8, 10, 14, r0, 4, lane, true);
         }
-        G5_UNROLL
-        for (int r = 0; r < 4; ++r) t_slm[(size_t)scratch * 256 + (r0 + r) * 16 + lane] = m_acc[r];
     }
     g5_barrier();
     if (sg < 4) g5_blk_finish_slot(t_slm, 5, 13, 3, sg * 4, 4, lane);      // X20 = -X22^-1 (T20 X00 + T21 X10) -> slot 3
@@ -365,14 +347,9 @@ static inline void g5_kda_chunk_prep_body(
     g5_barrier();
     {
         // X30 rows sg * 2..: T30 X00 + T31 X10 + T32 X20 into scratch 13.
-        float m_acc[2];
-        m_acc[0] = 0.0f;
-        m_acc[1] = 0.0f;
-        g5_blk_acc(t_slm, 6, 0, sg * 2, 2, m_acc, lane);
-        g5_blk_acc(t_slm, 7, 1, sg * 2, 2, m_acc, lane);
-        g5_blk_acc(t_slm, 8, 3, sg * 2, 2, m_acc, lane);
-        t_slm[(size_t)13 * 256 + (sg * 2) * 16 + lane] = m_acc[0];
-        t_slm[(size_t)13 * 256 + (sg * 2 + 1) * 16 + lane] = m_acc[1];
+        g5_blk_acc_to_slot(t_slm, 6, 0, 13, sg * 2, 2, lane, false);
+        g5_blk_acc_to_slot(t_slm, 7, 1, 13, sg * 2, 2, lane, true);
+        g5_blk_acc_to_slot(t_slm, 8, 3, 13, sg * 2, 2, lane, true);
     }
     g5_barrier();
     g5_blk_finish_slot(t_slm, 9, 13, 6, sg * 2, 2, lane);            // X30 = -X33^-1 (...) -> slot 6
