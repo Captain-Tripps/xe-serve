@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -408,6 +410,38 @@ void test_memory_estimate() {
           "memory estimate totals");
 }
 
+
+// Regression for the 2026-12 attention input aliasing bug: layer_forward passes the normalized input x2 to the
+// attention functions, which then wrote projection outputs into x2 while later projections still read it.
+// The attention bodies must therefore never name the x2 buffer at all (scratch is x1/x3/x4/big*), and must
+// keep the runtime guard that rejects an aliased input.
+std::string function_body(const std::string& src, const std::string& header) {
+    const size_t at = src.find(header);
+    check(at != std::string::npos, "attention function present in engine source");
+    const size_t end = src.find("\n    }\n", at);
+    check(end != std::string::npos, "attention function end found");
+    return src.substr(at, end - at);
+}
+
+void test_attention_input_not_aliased() {
+    std::ifstream in("src/glm5_next_engine.cpp", std::ios::binary);
+    check((bool)in, "engine source readable from repo root");
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+    for (const char* header : {"void kda_forward(", "void sparse_forward("}) {
+        const std::string body = function_body(src, header);
+        const std::regex x2_use("\\bx2\\b");
+        check(!std::regex_search(body, x2_use), "attention body never touches the x2 (live input) buffer");
+        check(body.find("need_live_input_unaliased(x,") != std::string::npos,
+              "attention body keeps the live-input aliasing guard");
+    }
+    // The call sites must pass x2 as the live input and keep scratch distinct from it.
+    check(src.find("kda_forward(layer, lw, x2, x3, M, pos)") != std::string::npos &&
+          src.find("sparse_forward(layer, lw, x2, x3, M, pos)") != std::string::npos,
+          "layer_forward passes the normalized x2 as attention input");
+}
+
 } // namespace
 
 int main() {
@@ -417,6 +451,7 @@ int main() {
     test_official_fp8_config_shape();
     test_memory_estimate();
     test_reference_oracles();
+    test_attention_input_not_aliased();
     std::printf("test_glm53_cpu: %d passed, 0 failed\n", g_pass);
     return 0;
 }

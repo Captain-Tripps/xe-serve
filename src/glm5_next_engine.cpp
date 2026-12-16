@@ -2898,7 +2898,15 @@ struct Glm5NextModel::Impl {
                   256u, 1u, 1u, moe_acc, x4, out, M * cfg.hidden);
     }
 
+    // The normalized attention input `x` (x2) feeds many projections per layer. Every projection scratch
+    // (x1, x3, x4, big1..3, gate_f32) must be a different buffer or a later projection reads corrupted input.
+    void need_live_input_unaliased(const void* x, const char* who) const {
+        const void* scratch[] = {x1, x3, x4, big1, big2, big3, gate_f32};
+        for (const void* p : scratch) need(x != p, std::string(who) + ": live input aliases a scratch buffer");
+    }
+
     void kda_forward(int layer, const LayerW& lw, const void* x, void* out, int M, int pos) {
+        need_live_input_unaliased(x, "kda_forward");
         const int qd = cfg.linear_qkv_dim();
         const int C = 3 * qd;
         auto& stt = kda_state[(size_t)layer];
@@ -2923,9 +2931,9 @@ struct Glm5NextModel::Impl {
         launch_linear(lw.kda.f_a, x, big1, M);     // low-rank forget projection input
         launch_linear(lw.kda.f_b, big1, big3, M);  // a_in [M,qd]
         if (rollback_snapshot_this_call_) rt.d2d(stt.a_in_bak, big3, (size_t)M * (size_t)qd * 2);
-        // x2/x3 are [M,H]; b is tiny but the linear output stride is exact and independent.
-        launch_linear(lw.kda.b, x, x2, M);
-        if (rollback_snapshot_this_call_) rt.d2d(stt.b_in_bak, x2, (size_t)M * (size_t)cfg.hidden * 2);
+        // x1 is dead after the input rmsnorm: it is the [M,H] projection scratch. x is the live normalized input and is never written.
+        launch_linear(lw.kda.b, x, x1, M);
+        if (rollback_snapshot_this_call_) rt.d2d(stt.b_in_bak, x1, (size_t)M * (size_t)cfg.hidden * 2);
         if (kda_prep_enable_ && k_.kda_prep_small && k_.kda_prep &&
             k_.kda_step_prepped_small && k_.kda_step_prepped &&
             kda_qhat && kda_khat && kda_decay && kda_beta) {
@@ -2937,7 +2945,7 @@ struct Glm5NextModel::Impl {
                 const int rows = std::min(kKdaStripRows, M - r0);
                 const void* qkv_r = (const uint8_t*)big2 + (size_t)r0 * (size_t)C * 2;
                 const void* a_r = (const uint8_t*)big3 + (size_t)r0 * (size_t)qd * 2;
-                const void* b_r = (const uint8_t*)x2 + (size_t)r0 * (size_t)H * 2;
+                const void* b_r = (const uint8_t*)x1 + (size_t)r0 * (size_t)H * 2;
                 void* o_r = (uint8_t*)big1 + (size_t)r0 * (size_t)qd * 2;
                 rt.launch(rows <= 16 ? k_.kda_prep_small : k_.kda_prep,
                           (uint32_t)H, (uint32_t)rows, 1u, 16u, 1u, 1u,
@@ -2952,12 +2960,12 @@ struct Glm5NextModel::Impl {
         } else {
             rt.launch(M <= 16 ? k_.kda_step_small : k_.kda_step,
                       (uint32_t)cfg.linear_num_heads, 16u, 1u, 128u, 1u, 1u,
-                      big2, big3, x2, lw.kda.a_log, lw.kda.dt_bias, stt.state, big1,
+                      big2, big3, x1, lw.kda.a_log, lw.kda.dt_bias, stt.state, big1,
                       M, cfg.linear_num_heads, cfg.linear_lower_bound, 1, 1);
         }
 
-        launch_linear(lw.kda.g_a, x, x2, M);
-        launch_linear(lw.kda.g_b, x2, big3, M);    // gate [M,qd]
+        launch_linear(lw.kda.g_a, x, x1, M);
+        launch_linear(lw.kda.g_b, x1, big3, M);    // gate [M,qd]
         rt.launch(M <= 16 ? k_.kda_norm_gate_small : k_.kda_norm_gate,
                   (uint32_t)cfg.linear_num_heads, (uint32_t)M, 1u, 16u, 1u, 1u,
                   big1, big3, lw.kda.o_norm, big2, cfg.linear_num_heads, cfg.rms_norm_eps);
@@ -3007,23 +3015,24 @@ struct Glm5NextModel::Impl {
     }
 
     void sparse_forward(int layer, const LayerW& lw, const void* x, void* out, int M, int pos) {
+        need_live_input_unaliased(x, "sparse_forward");
         const int Hh = cfg.attention_heads;
         const int Dlat = cfg.kv_lora_rank;
         auto& stt = sparse_state[(size_t)layer];
 
-        launch_linear(lw.sparse.q_a, x, x2, M);
-        rmsnorm(x2, lw.sparse.q_norm, x3, M, cfg.q_lora_rank);
+        launch_linear(lw.sparse.q_a, x, x1, M);
+        rmsnorm(x1, lw.sparse.q_norm, x3, M, cfg.q_lora_rank);
         launch_linear(lw.sparse.q_b, x3, big1, M);       // q_nope [M,H*256]
         launch_linear(lw.sparse.ix_wq, x3, big2, M);     // indexer q [M,32*128]
 
-        launch_linear(lw.sparse.kv_a, x, x2, M);
-        rmsnorm(x2, lw.sparse.kv_norm, x3, M, Dlat);
+        launch_linear(lw.sparse.kv_a, x, x1, M);
+        rmsnorm(x1, lw.sparse.kv_norm, x3, M, Dlat);
         rt.d2d((uint8_t*)stt.kv + (size_t)pos * Dlat * 2, x3, (size_t)M * Dlat * 2);
 
         // Indexer keys and compression gates are projections of the same normalized attention input.
-        launch_linear(lw.sparse.ix_wk, x, x2, M);
+        launch_linear(lw.sparse.ix_wk, x, x1, M);
         rt.launch(k_.layernorm, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
-                  x2, lw.sparse.ix_knorm_w, lw.sparse.ix_knorm_b, x4, cfg.index_head_dim, 1e-6f);
+                  x1, lw.sparse.ix_knorm_w, lw.sparse.ix_knorm_b, x4, cfg.index_head_dim, 1e-6f);
         launch_linear(lw.sparse.ix_gate, x, gate_f32, M, true);
         if (rollback_snapshot_this_call_) {
             const size_t D = (size_t)cfg.index_head_dim;
@@ -3035,7 +3044,7 @@ struct Glm5NextModel::Impl {
         }
         update_indexer_keys_impl(layer, lw, x4, gate_f32, M);
 
-        launch_linear(lw.sparse.ix_weights, x, x2, M);
+        launch_linear(lw.sparse.ix_weights, x, x1, M);
         const int Tc = stt.compressed_rows;
         const int kg = cfg.index_topk / cfg.index_kpool;
         const float wscale = (float)(std::pow((double)cfg.index_head_dim, -0.5) * std::pow((double)cfg.index_heads, -0.5));
@@ -3054,12 +3063,12 @@ struct Glm5NextModel::Impl {
                               (const uint8_t*)big2 + (size_t)r0 * (size_t)iw * 2, ix_qt, rows);
                     rt.launch(k_.indexer_score_xmx, (uint32_t)((Tc + 15) / 16), (uint32_t)((rows + 7) / 8), 1u,
                               16u, 1u, 1u, ix_qt, stt.ix_keys,
-                              (const uint8_t*)x2 + (size_t)r0 * (size_t)cfg.index_heads * 2,
+                              (const uint8_t*)x1 + (size_t)r0 * (size_t)cfg.index_heads * 2,
                               ix_score, Tc, Tc, c_row, cfg.index_kpool, Tc, wscale, rows);
                 } else {
                     rt.launch(k_.indexer_score, (uint32_t)((Tc + 15) / 16), (uint32_t)rows, 1u, 32u, 1u, 1u,
                               (const uint8_t*)big2 + (size_t)r0 * (size_t)iw * 2, stt.ix_keys,
-                              (const uint8_t*)x2 + (size_t)r0 * (size_t)cfg.index_heads * 2,
+                              (const uint8_t*)x1 + (size_t)r0 * (size_t)cfg.index_heads * 2,
                               ix_score, Tc, Tc, c_row, cfg.index_kpool, Tc, wscale);
                 }
                 rt.launch(k_.topk_sorted, (uint32_t)rows, 1u, 1u, 256u, 1u, 1u,
