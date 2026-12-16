@@ -5284,7 +5284,7 @@ struct Glm5NextModel::Impl {
     // mdev_ (slots == E) and the batch is EXL3 with M <= 16, run the batched slab kernels over the
     // preloaded mdev_ slab instead of downloading router weights and looping 24+ expert_forward launches.
     bool mtp_try_grouped_exl3(const int32_t* ids_p, const float* w_p, const void* x, void* out, int M) {
-        if (!mtp_exl3_ || !exl3 || ep_layer()) return false;
+        if (!mtp_exl3_ || !exl3) return false;
         const int topk = cfg.experts_per_token;
         const int P = M * topk;
         const int E = cfg.routed_experts;
