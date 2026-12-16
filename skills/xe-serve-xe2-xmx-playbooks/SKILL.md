@@ -160,6 +160,20 @@ These were measured on Xe2/B70-class hardware and are preserved so future work d
 | Explicit key-row prefetch in Split-KV sparse attention | `~-10%` at `M = 6/16` (`256`-byte block loads helped `1.4×`) | Let the split-KV load path stream key rows; do not prefetch them explicitly. |
 | Single `> 4 GiB` `alloc_imported_host()` pinned slab | `DEVICE_LOST (0x70000001)` on `xe` (`18.35 GiB` slab) | Split into `<= 2 GiB` `alloc_host(..., 4096)` chunks; keep imported host for small staging only. |
 | Clamping `chunk == 0` (`auto`) with `std::max(1, std::min(chunk, kMaxPrefill))` | `step = 1`, prefill ran at decode speed (`14.8 tok/s`) | Map `chunk <= 0` to `kMaxPrefill` before clamping. |
+| Replacing subgroup-uniform `if (ch == 0)` with branchless `select()` (`EXL3 b5` decode) | `+18%` slowdown on B70 silicon (fully recovered on revert) | Keep `if (ch == 0)` for subgroup-uniform half-SG branches (`ch = lane >> 3`); `select()` doubles shift/OR ALU. |
+| Splitting overlapped `m8` reads into `m8+m4+m8` + `+8/+16` prefetches in `EXL3_DENSE_DEC_BODY` | `+11–12%` slowdown on `shared`/`qp`/`wo` on B70 silicon | Keep overlapped `m8` reads (they hit L1 cheaply); extra prefetches flood the Xe2 LSC queue. |
+| Carrying any extra live register across `EXL3_I8_STEP_K64` | `~2.2–2.8 KiB` register spill on `bmg_g21` | Keep zero live registers carried across `EXL3_I8_STEP_K64`. |
+| Short GPU P2P spin timeout (`2097152u`, ~5 ms) under asymmetric `--ep 2` offload | Silent token divergence at token 9 when peer stalled on cold NVMe read | Widen spin cap (`0x3FFFFFFFu`) AND run a host barrier across ranks immediately before P2P AllReduce (`ndiff = 0`). |
+| Single-subgroup (`local=16`) scalar 1-byte FP8 linear kernel | `~11 GB/s` on `608 GB/s` GDDR6 (~55× underutilized; 30–50 ms/draft round) | Use 8-SG WG (`local=128`), shared `x_slm[128]`, 128 B `intel_sub_group_block_read2`, single end-of-K `sub_group_reduce_add`. |
+| Permanent pinned host RAM copy when MTP experts fit 100% in VRAM (`slots == E`) | Level-Zero TTM `0x70000003` OOM (`6.75 GiB` wasted pinned RAM) | Skip permanent host copy (`host_n = 0`) when `slots == E` and preload directly into VRAM. |
+| Blocking all prefill D2H demotions while host RAM tier is still empty | Left `48 GiB` host RAM unused (`l2 = 0`) after first prefill | Populate genuinely free host slots once (`take_free_unpinned()`), with 0 evictions and 0 D2H once full (`+50%` post-40K decode). |
+
+### 6.1 Silicon-verified war-room wins (`2× Arc Pro B70`, Gen3 NVMe, real sampling `T = 1.0, P = 0.95`)
+
+- **Coalesced `io_uring` 128-QD + 512 B `O_DIRECT` Engram I/O:** `39,524`-token Engram fetch **`6,260 ms -> 123 ms` (`50.8×` faster)**; cold prefill D2H **`4,620 ms (62.8 GiB) -> 0.00 ms`**.
+- **G=32 Split-D mHC (`dsv41_hc_mix_split_p1/_p2`, bit-exact `ndiff = 0`):** **`10.64 -> 5.09 ms` (`2.09×` faster)** at `S = 6`.
+- **Bounded L0 spin-sync + cached `(lx, ly, lz)` + GPU `dsv41_argmax_rows`/`dsv41_conf_dot_rows` + XMX `M >= 1`:** warm DSpark draft **`20–30 ms -> 5.76 ms`**; DSpark `draft kv` after 40K prefill **`358.33 ms -> 0.00 ms`**.
+- **Pure Expert Parallelism (`--ep 2`, `e % 2 == rank`, P2P FP32 AllReduce + host barrier):** bit-exact greedy parity vs `--pp 2` (`ndiff = 0`, 0 spills `57/57` & `56/57`); `40K` DeepSeek prefill cold **`768 -> 1,260.61 tok/s` (`+64.1%`)**, warm **`1,314.54 tok/s`** (`30.07 s` on Gen3 NVMe), short prefill `+36–50%`. Decode tradeoff: on slow Gen3 NVMe + `48 GiB` RAM, replicating the 40L spine costs `-643` VRAM slots (`+291` NVMe misses vs `--pp 2`), while on fast Gen4/Gen5 NVMe or 0-NVMe RAM-resident MoEs (`GLM-5.3`), `--ep 2` eliminates the 50% PP bubble and doubles RAM streaming (`12.6 -> 25.2 GB/s`).
 
 ## 7. Minimum proof packet for an optimization PR
 

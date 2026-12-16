@@ -31,8 +31,10 @@
 **Do not:**
 - Do not read cold MoE experts directly from Host-USM inside Xe2 GPU warps (`L2 Design F`: `-31%` vs BCS copy + VRAM due to PCIe latency stalling warps).
 - Do not build a custom file container (`.xec`) before profiling `/proc/self/io` (`DEC-002`: `.xec` + `zeMemAllocHost` slowed 20.33 -> 24.91 ms). Revisit only if syscall rate saturates Gen5 NVMe (`io_uring` over imported pages).
-- Do not add user-space spin-polling on L0 waits (`XE_L0_SPIN_SYNC=1`: compute-runtime already polls).
+- Do not add user-space spin-polling on L0 waits when already bandwidth-bound (noise on small dense models); on launch/sync-heavy large-MoE decode (`~1,900` launches/step + speculative rounds), bounded spin-sync + cached group-size + GPU argmax/conf-dot cut warm draft latency `20–30 -> 5.76 ms`.
 - Do not free a host vector after `h2d()` before `sync()` (DMA UAF).
+- Do not block prefill host-slot population while free host RAM slots exist (`l2 = 0` after prefill), and do not permanently pin host RAM for an auxiliary layer whose experts fit 100% in VRAM (`0x70000003` TTM OOM).
+- Do not use a short (`~5 ms`) GPU P2P spin timeout under asymmetric `--ep 2` offload; widen the cap and run a host barrier before P2P AllReduce (`ndiff = 0`).
 
 **Measured evidence:**
 - Persistent scratch: cured 64K OOM w/ 2.5 GiB free in vLLM XPU FP8 Chunked-LSE (11x prefill to 512K); chunked oneDNN SDPA +12.7%/+19.9%/+27.6% (Inkling, 1x B70).

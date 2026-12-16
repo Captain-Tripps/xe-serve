@@ -101,28 +101,35 @@ Use this matrix when bringing up a new large MoE to see **what is 100% shared** 
 
 | Model | Metric | Before | After | Delta | Lever |
 |---|---|---:|---:|---:|---|
-| `DeepSeek-V4.1-Flash 1214 2.5bpw` | `45.4K` prefill | `822 tok/s` | **`1,426.4 tok/s`** | **`+73.5%`** | `--yoco-prefill-keep 128 --yoco-prefill-mode exact` (flag from the YOCO prefill truncation change; confirm with `xe-serve serve --help`) |
-| `DeepSeek-V4.1-Flash 1214 2.5bpw` | warm decode at `47.3K` | `14.18 tok/s` | **`15.85 tok/s`** | `+11.8%` | Split-KV sparse attention (`dsv41_sparse_attn_split` + `_s2`) |
-| `GLM-5.3-Flash 318B 2.5bpw` | pure serial decode | `0.88 tok/s` | **`15.20 tok/s`** | **`17.3×`** | exclusive 3-tier slab + BCS demotion + GPU repack + 5-launch batched decode + hit-first waves |
-| `GLM-5.3-Flash 318B 2.5bpw` | `32K` prefill | `14.8 tok/s` | **`719.5 tok/s`** | **`48.6×`** | auto-chunk fix (`chunk <= 0` -> `kMaxPrefill`), scratch assert, zero-D2H `2×8` tail, last-row `lm_head` |
+| `DeepSeek-V4.1-Flash 1214 2.5bpw` | `40K` (`39,531` tok) prefill (`--pp 2 --yoco-prefill-keep auto`) | `808 tok/s` | **`1,276.46 tok/s`** | **`+58%`** | `io_uring` 128-QD Engram (`6,260 -> 123 ms`, `50.8×`), zero cold D2H (`4,620 -> 0 ms`), free-slot host population (`take_free_unpinned()`), grouped `wo_a` |
+| `DeepSeek-V4.1-Flash 1214 2.5bpw` | `40K` prefill (`--ep 2 --yoco-prefill-keep auto`) | `768 tok/s` (cold) | **`1,260.61` cold / `1,314.54` warm** | **`+64.1%` cold** | Pure EP2 (`e % 2 == rank`, P2P FP32 AllReduce + host barrier, bit-exact `ndiff = 0`, `30.07 s` on Gen3 NVMe) |
+| `DeepSeek-V4.1-Flash 1214 2.5bpw` | warm decode (`--pp 2`, `Warmup-2`) | `14.18 tok/s` | **`16.33 tok/s`** (`13.60–14.55` Code) | **`+15.2%`** | `G=32` Split-D mHC (`10.64 -> 5.09 ms`), L0 spin-sync + cached group-size, GPU argmax/conf-dot (DSpark draft `20–30 -> 5.76 ms`), accepted-row LFU |
+| `DeepSeek-V4.1-Flash 1214 2.5bpw` | post-40K decode (`--pp 2`) | `3.45–7.34 tok/s` | **`9.88–10.99 tok/s`** | **`+50%`** | Free-slot host RAM population (`take_free_unpinned()`, 0 evictions / 0 D2H once full) |
+| `GLM-5.3-Flash 318B 2.5bpw` | pure serial decode (`--pp 2`) | `0.88 tok/s` | **`15.30 tok/s`** | **`17.4×`** | exclusive 3-tier slab + BCS demotion + GPU repack + 5-launch batched decode + hit-first waves + `XE_GLM5_INCLUSIVE_HOST=auto` |
+| `GLM-5.3-Flash 318B 2.5bpw` | Layer-45 MTP acceptance (`K=3` / `K=2`) | `41.4%` (`K=3`) | **`56.7%` (`K=3`) / `67.2%` (`K=2`)** | **`+15.3 pp`** | `XE_GLM5_MTP_NORM=3` (`final_norm(hc_mean)` + recurrent `shared_head.norm`), `ndiff = 0` (FP8 8-SG `block_read2` + GPU `mtp_argmax` CPU-verified, pending GPU bench) |
+| `GLM-5.3-Flash 318B 2.5bpw` | `32K` prefill | `14.8 tok/s` | **`719.5 tok/s`** | **`48.6×`** | auto-chunk fix, scratch assert, zero-D2H `2×8` tail, last-row `lm_head` (32K 1-sweep + chunkwise WY KDA + XMX `hc_mix` + P2P handoff CPU-verified, pending GPU bench) |
 
 Same hardware, same sampling. The `0.88` and `14.8` baselines are the first working builds, so the multipliers describe the bring-up path, not a tuned competitor.
 
 ### 3.5 Verified gotchas from the same bring-up
 
 - **Attention-input aliasing:** before reusing a scratch buffer as an attention input, assert it does not alias a buffer still in flight in the same layer (fail closed). The failure is valid-looking wrong output.
-- **YOCO is a real CLI flag:** `--yoco-prefill-keep N` (`0` = every layer runs every prompt token) plus `--yoco-prefill-mode exact|compact`. Use `exact` for receipts.
+- **YOCO is a real CLI flag:** `--yoco-prefill-keep N|auto` (`0` = every layer runs every prompt token) plus `--yoco-prefill-mode exact|compact`. Use `exact` for receipts.
 - **Prefetch reservation:** a whole-layer reservation holds the next layer's slots until the layer ends; a rolling credit returns slots as experts are consumed. Benchmark both and name which one produced a number.
 - **Host-wait trap:** a trace with `1,554` host waits in a BCS -> CPU -> CCS chain serialised the queues. Use device-side events between engines; synchronise on the host only where the CPU must read the data.
 - **NVMe roofline law:** miss-bound decode `tok/s <= read_GB_s / cold_GB_per_token`, with `2.4 GB/s` (Gen3 x4) vs `6.5 GB/s` (Gen4 x4). Check the drive link before tuning kernels.
+- **Decode promotion threshold:** `DEC_PROMOTE=2` (stream on 1st hit, promote on 2nd) is optimal on both DeepSeek and GLM-5.3. Raising to `4` + `PIN_VRAM=1` regressed DeepSeek (`16.33 -> 15.65`, `+247` NVMe misses); freezing VRAM (`DEC_PROMOTE=0`) crashed GLM-5.3 (`13.78 -> 2.83–8.03`, hit rate `78.7% -> 54.2%`).
+- **EP2 P2P spin timeout & host barrier:** short GPU spin caps (`2097152u`, ~5 ms) silently diverge when one rank stalls on a peer's cold NVMe miss. Always widen spin cap (`0x3FFFFFFFu`) AND call `host_barrier(2)` before launching P2P AllReduce (`ndiff = 0`).
+- **Free-slot host population vs zero cold D2H:** blocking ALL prefill D2H leaves empty host RAM unpopulated (`l2 = 0`). Populate genuinely free host slots once (`take_free_unpinned()`), then allow zero evictions / zero D2H once full.
+- **MTP full-VRAM host-copy OOM:** when an MTP layer's experts fit 100% in VRAM (`slots == E`), skip permanent pinned host allocation (`host_n = 0`) to avoid Level-Zero TTM `0x70000003` OOM.
+- **EP2 vs PP2 selection rule:** on slow shared Gen3 NVMe with tight host RAM (DeepSeek `763B` + `48 GiB` RAM), `--ep 2` wins big on prefill (`+64%` cold `40K`, `+36–50%` short) while `--pp 2` slightly leads decode (`16.33` vs `14.55`) because replicating the 40L spine trims `-643` VRAM slots (`+291` NVMe misses). On fast Gen4/Gen5 NVMe, `128+ GiB` RAM, or 0-NVMe RAM-resident MoEs (`GLM-5.3`), `--ep 2` removes the 50% PP bubble and doubles RAM streaming bandwidth (`12.6 -> 25.2 GB/s`).
 
-## 4. Next-Step Architectural Checklist (Not Yet Benchmarked)
+## 4. Implemented & CPU-Verified (Pending GPU Silicon Bench)
 
-These are the next verified-architecture levers. Treat them as a **checklist to implement and benchmark**, not as shipped receipts:
-- **Diagonal wavefront PP prefill:** never leave one GPU idle during multi-chunk pipeline-parallel prefill.
-- **Grouped INT8 DPAS + L2-Strip MoE prefill (`dsv41_moe_prefill_block`)** for `M >= 32` instead of `16`-row decode sub-groups.
-- **Zero-copy ping-pong buffer swap** instead of per-layer `rt.d2d(x_hc, x_hc2)` (`90` copies/tok!).
-- **No per-layer `std::unordered_map` / `std::vector` heap churn** in hot MoE routing loops.
+Treat these items as **implemented and CPU-verified, pending GPU bench** (do not cite unmeasured GPU speeds):
+- **GLM-5.3 32K 1-sweep prefill + chunkwise WY XMX KDA + XMX `hc_mix` + P2P prefill handoff** (Strike 2, CPU lock-step oracle PASS).
+- **GLM-5.3 8-SG coalesced `intel_sub_group_block_read2` FP8 linear + GPU `dsv41_argmax_rows` MTP argmax + `G=32` `hc_mix_split` (`M <= 16`)** (replaces ~11 GB/s scalar 1-byte FP8 kernel and 619 KiB × 3 CPU scans per draft round).
+- **GLM-5.3 Pure Expert Parallelism (`--ep 2`)** (reuses DeepSeek's 0-spill P2P AllReduce kernels with `144` disjoint experts/GPU).
 
 ## 5. Quick Diagnostic Checklist When a Large MoE Feels Slow
 

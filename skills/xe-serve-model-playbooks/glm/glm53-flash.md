@@ -92,12 +92,20 @@ GLM tool calling is a protocol contract, not prompt decoration. The bring-up tar
 | Graph replay | Removes hundreds of eager launches | Key must include layer-cadence state, dtype, depth, slot, and speculative width. |
 | INT8/EXL3 XMX strips | Cuts weight bandwidth | Quality gate per architecture; do not copy Qwen defaults. |
 
-## Next-step architectural checklist (not yet benchmarked)
+## Silicon-verified war-room receipts (`2× Arc Pro B70`, `60 GiB` RAM, `0` NVMe reads, real sampling `T = 1.0, P = 0.95`)
 
-- **Diagonal wavefront PP prefill:** never leave one GPU idle during multi-chunk pipeline-parallel prefill.
-- **`dsv41_moe_prefill_block` (INT8 DPAS + L2-Strip)** for `M >= 32` instead of `16`-row decode sub-groups.
-- **Zero-copy ping-pong buffer swap** instead of per-layer `rt.d2d(x_hc, x_hc2)` (`90` copies/tok).
-- **No per-layer `std::unordered_map` / `std::vector` heap churn** in hot MoE routing loops.
+- **Pure serial decode (`--pp 2`):** **`15.30 tok/s`** (with `XE_GLM5_INCLUSIVE_HOST=auto` selecting exclusive mode on `60 GiB` RAM -> `0` NVMe spills; `XE_GLM5_DECODE_PROMOTE=2`).
+- **Layer-45 MTP norm-chain fix (`XE_GLM5_MTP_NORM=3`: `final_norm(hc_mean(x_hc))` + recurrent `shared_head.norm`):** real-checkpoint acceptance jumped **`41.4% -> 56.7%` (`K=3`) / `67.2%` (`K=2`)** with **`ndiff = 0`**; fixed `16×` FP8 grid bug (`l.N * 16u -> l.N`), `b_in_bak` `64×` copy bug, and `mtp_init_experts()` `0x70000003` TTM OOM (skip permanent `6.75 GiB` pinned host copy when `slots == E`, 288/288 VRAM resident).
+- **Verified dead ends (do not repeat):**
+  - `XE_GLM5_DECODE_PROMOTE=0` (freezing VRAM) dropped hit rate `78.7% -> 54.2%` and crashed decode `13.78 -> 2.83–8.03 tok/s`; always keep `DEC_PROMOTE=2`.
+  - Original `local=(16,1,1)` scalar 1-byte `glm5_fp8w128_linear_bf16` ran at `~11 GB/s` (vs `608 GB/s` GDDR6) plus `3×` CPU `619 KiB` logit D2H scans in `mtp_argmax()`, making `K=2` (despite `67.2%` acceptance) run `14.58` vs `15.30 tok/s` serial.
+
+## Implemented & CPU-verified (pending GPU silicon bench)
+
+Do not cite GPU speeds for these until measured on silicon:
+- **8-SG coalesced `glm5_fp8w128_linear_bf16`** (`local=128`, shared `x_slm[128]`, 128 B `intel_sub_group_block_read2`, single end-of-K `sub_group_reduce_add`) + **GPU `dsv41_argmax_rows` in `mtp_argmax()`** (4 B D2H vs `619 KiB`) + **`G=32` `dsv41_hc_mix_split_p1/_p2`** for `M <= 16`.
+- **32K 1-sweep prefill** (`kMaxPrefill = 32768`, VRAM-hits-first expert ordering, `<= 12 MiB` L2-strip cap) + **chunkwise WY XMX KDA** (`glm5_kda_chunk_prep` + `glm5_kda_chunk_recur`, `XE_GLM5_KDA_CHUNK=0` rollback) + **XMX `hc_mix`** (`XE_GLM5_HC_XMX=0` rollback) + **P2P prefill handoff**.
+- **Pure Expert Parallelism (`--ep 2`)** (`144` disjoint routed experts/GPU, 0 NVMe contention, doubling RAM streaming `12.6 -> 25.2 GB/s`).
 
 ## Verification ladder
 

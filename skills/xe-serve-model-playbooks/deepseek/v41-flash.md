@@ -100,6 +100,19 @@ Use `--moe-host-gb 96` on `128 GB` RAM. Omit `--dspark 5` when the checkpoint ha
 - **Pipeline wavefronts:** `--pp auto` overlaps stage work; device-linked hand-off is for decode/verify widths while host hand-off remains for large prefill wavefronts. Use diagonal wavefront scheduling so no GPU idles during multi-chunk prefill.
 - **Hot profile:** `--moe-hot-profile` is a restart/warm-start optimization. Measure it; documented runs show `2.0–2.8×` faster restart TTFT.
 
+## Silicon-verified war-room wins (`2× Arc Pro B70`, `1214 2.5bpw`, `48 GiB` RAM, Gen3 NVMe, real sampling `T = 1.0, P = 0.95`)
+
+- **Engram `io_uring` 128-QD + full-prompt coalescing + 512 B `O_DIRECT` + persistent worker:** `39,524`-token Engram I/O dropped **`6,260 ms -> 123 ms` (`50.8×` faster)**.
+- **Zero cold prefill D2H + free-slot host population (`take_free_unpinned()`):** cold prefill D2H dropped **`4,620 ms (5,930 demotes / 62.8 GiB) -> 0.00 ms`** while still populating genuinely free host slots once (0 evictions / 0 D2H once full): `40K` (`39,531` tok) `--pp 2 --yoco-prefill-keep auto` warm prefill **`808 -> 1,276.46 tok/s`** (`30.97 s`, `+58%`), post-40K decode **`3.45–7.34 -> 9.88–10.99 tok/s` (`+50%`)**.
+- **`G=32` Split-D mHC (`dsv41_hc_mix_split_p1/_p2`, bit-exact `ndiff = 0`):** **`10.64 -> 5.09 ms` (`2.09×` faster)** at `S = 6`.
+- **Decode wait elimination (`spin_sync_=true`, cached `(lx, ly, lz)`, GPU `dsv41_argmax_rows`/`dsv41_conf_dot_rows`, XMX `M >= 1`, accepted-row LFU):** warm DSpark draft **`20–30 ms -> 5.76 ms`**; DSpark `draft kv` after 40K prefill **`358.33 ms -> 0.00 ms`**; warm `--pp 2` decode **`16.33 tok/s`** (`Warmup-2`), `13.60–14.55 tok/s` (`Code-A/B`).
+- **Pure Expert Parallelism (`--ep 2`, `e % 2 == rank`, P2P FP32 AllReduce + host barrier):** bit-exact greedy parity vs `--pp 2` (`EXACT_MATCH, ndiff = 0`, 0 spills `57/57` & `56/57`). `40K` prefill cold **`768 -> 1,260.61 tok/s` (`+64.1%`)**, warm **`1,314.54 tok/s`** (`30.07 s` on Gen3 NVMe), short prefill `+36–50%`. Decode note: on slow shared Gen3 NVMe with `48 GiB` RAM, replicating the 40L spine costs `-643` VRAM slots (`+291` NVMe misses -> `13.15–14.55` vs `13.60–16.33` `--pp 2`); `--ep 2` wins decode once NVMe is Gen4/Gen5 or host RAM is `128+ GiB`.
+- **Dead ends (do not repeat):**
+  - `XE_DSV41_DEC_PROMOTE=4` + `XE_DSPARK_PIN_VRAM=1` regressed decode (`16.33 -> 15.65`, `13.60 -> 12.63`, `+247` NVMe misses); keep `DEC_PROMOTE=2`.
+  - Blocking ALL prefill D2H when host RAM is empty leaves `48 GiB` RAM unused (`l2 = 0`); keep `take_free_unpinned()`.
+  - Short P2P spin timeout (`2097152u`, ~5 ms) silently diverged under asymmetric cold NVMe misses; always keep `0x3FFFFFFFu` cap + `host_barrier(2)` before P2P AllReduce.
+  - Strike 5 EXL3 `b5/b10/b12` kernel changes (`select()` for `if (ch == 0)`, `m8+m4+m8` + `+8/+16` prefetches) regressed `-11%` to `-18%` on B70 silicon; dropped.
+
 ## Prefill traps verified on `2× B70`
 
 - **Auto-chunk trap (`chunk == 0`):** `std::max(1, std::min(chunk, kMaxPrefill))` silently clamps `chunk = 0` (`auto`) to `step = 1`, running prefill at pure decode speed (`14.8 tok/s` on a `318B` sibling). Always map `chunk <= 0` to `kMaxPrefill` before clamping.
