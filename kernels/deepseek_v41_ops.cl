@@ -969,6 +969,76 @@ kernel void dsv41_moe_swiglu_rot_slab(const global ushort* g, const global ushor
     intel_sub_group_block_write_us8((global ushort*)(out + row), o);
 }
 
+// Fused dsv41_swiglu + exl3_moe_input_had128_actq_slab_g128 for the INT8 pairs of the grouped prefill path: pair m
+// reads its gate/up rows (bf16), forms bf16(rw[m] * silu(g) * u) exactly as dsv41_swiglu, multiplies by the w2 suh of
+// its expert slot, runs the sub-group H128 and quantizes each 128-group to INT8 with the actq kernel's scale, clamp
+// and rint. One work-group per pair with the actq launch's block-to-subgroup assignment, so Sx, the per-subgroup
+// xhat partials and their sum are bit-identical to the two kernels it replaces while the [P, I] bf16 intermediate
+// of the INT8 pairs never touches DRAM. The bf16 round trip is kept.
+// Grid: (P, 1, 1), Local: (128, 1, 1)
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_moe_swiglu_rot_actq_slab(
+    const global ushort* g, const global ushort* u, const global float* rw,
+    const global int* pair_slot, const global uchar* slab,
+    global char* out_i8, global float* sx, global float* xhat_sum,
+    const ulong slot_bytes, const ulong suh_off, const int P, const int I, const float limit, const int has_w
+) {
+    local float slm_sum[8];
+    const int m    = (int)get_group_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (m >= P) return;
+    const int n_blk = I >> 7;
+    global const ushort* gp = g + (size_t)m * I;
+    global const ushort* up = u + (size_t)m * I;
+    global const half* Suh  = (global const half*)(slab + (ulong)pair_slot[m] * slot_bytes + suh_off);
+    global char* op = out_i8 + (size_t)m * I;
+    const float w = has_w ? rw[m] : 1.0f;
+    float sg_xhat_sum = 0.0f;
+
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 graw = intel_sub_group_block_read_us8(gp + k0);
+        const ushort8 uraw = intel_sub_group_block_read_us8(up + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+        float v[8];
+        for (int j = 0; j < 8; ++j) {
+            float gv = bf2f(graw[j]), uv = bf2f(uraw[j]);
+            if (limit > 0.0f) { uv = clamp(uv, -limit, limit); gv = fmin(gv, limit); }
+            float h = silu_f(gv) * uv;
+            if (has_w) h = w * h;
+            v[j] = bf2f(f2bf(h)) * (float)as_half(sraw[j]);
+        }
+        fwht128_sg16(v, lane);
+
+        float gmax = 0.0f;
+        for (int j = 0; j < 8; ++j) gmax = fmax(gmax, fabs(v[j]));
+        gmax = sub_group_reduce_max(gmax);
+        const float scale = fmax(gmax / 127.0f, 1e-12f);
+        const float inv_s = (gmax > 1e-12f) ? (127.0f / gmax) : 0.0f;
+
+        int gsum = 0;
+        for (int j = 0; j < 8; ++j) {
+            const int q = clamp((int)rint(v[j] * inv_s), -127, 127);
+            op[k0 + j * 16 + lane] = (char)q;
+            gsum += q;
+        }
+        gsum = sub_group_reduce_add(gsum);
+        if (lane == 0) {
+            sx[(long)blk * P + m] = scale;
+            sg_xhat_sum += scale * (float)gsum;
+        }
+    }
+    if (lane == 0) slm_sum[sg] = sg_xhat_sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        float tot = 0.0f;
+        for (int s = 0; s < 8; ++s) tot += slm_sum[s];
+        xhat_sum[m] = tot;
+    }
+}
+
 // MoE combine: out[t] = bf16(((0 + y[p_a]) + y[p_b] + ...) + shared[t]) with pairs in ascending expert order
 // (MoE.forward accumulates fp32 expert by expert, then adds the shared expert). order[t * top_k + k] = pair index.
 __attribute__((intel_reqd_sub_group_size(SG)))

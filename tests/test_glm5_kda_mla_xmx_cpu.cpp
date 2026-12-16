@@ -643,11 +643,242 @@ void test_nobar_kernel_contract() {
             "both kernels map value row v = vblk*16 + sg");
 }
 
+// ---------------------------------------------------------------------------------------------
+// glm5_router_topk_sigmoid vs glm5_router_topk_sigmoid_par (kernels/glm5_next_ops.cl): both kernels emulated
+// statement for statement in scalar C++. The serial oracle is lane 0's loop; the parallel one runs the 256 threads
+// (16 subgroups x 16 lanes) through the per-thread stride scan, the shuffle reductions and the SLM passes in launch
+// order. Ids and FP32 weights must be bit-identical.
+// ---------------------------------------------------------------------------------------------
+
+struct RouterOut {
+    std::vector<int> ids;
+    std::vector<float> w;
+};
+
+float router_sig(float z) { return 1.0f / (1.0f + std::exp(-z)); }
+
+// logits: F32 scores [S, E] (bf16 ones are pre-rounded by the caller).
+RouterOut router_serial(const std::vector<float>& logits, const std::vector<float>& bias, int S, int E, int topk,
+                        float route_scale) {
+    RouterOut r;
+    r.ids.assign((size_t)S * topk, 0);
+    r.w.assign((size_t)S * topk, 0.0f);
+    std::vector<float> sel(512);
+    for (int s = 0; s < S; ++s) {
+        for (int e = 0; e < E; ++e) sel[e] = router_sig(logits[(size_t)s * E + e]) + bias[e];
+        float wsum = 0.0f;
+        int ids[16];
+        float ws[16];
+        for (int k = 0; k < topk; ++k) {
+            float best = -INFINITY;
+            int bi = 0;
+            for (int e = 0; e < E; ++e) {
+                const float v = sel[e];
+                if (v > best || (v == best && e < bi)) { best = v; bi = e; }
+            }
+            ids[k] = bi;
+            ws[k] = router_sig(logits[(size_t)s * E + bi]);
+            wsum += ws[k];
+            sel[bi] = -INFINITY;
+        }
+        for (int k = 0; k < topk; ++k) {
+            r.ids[(size_t)s * topk + k] = ids[k];
+            r.w[(size_t)s * topk + k] = route_scale * ws[k] / (wsum + 1e-20f);
+        }
+    }
+    return r;
+}
+
+bool router_better(float v, int i, float best, int bi) { return v > best || (v == best && i < bi); }
+
+RouterOut router_parallel(const std::vector<float>& logits, const std::vector<float>& bias, int S, int E, int topk,
+                          float route_scale) {
+    RouterOut r;
+    r.ids.assign((size_t)S * topk, 0);
+    r.w.assign((size_t)S * topk, 0.0f);
+    std::vector<float> s_sig(512), s_sc(512), s_red(16);
+    std::vector<int> s_rid(16), sel_id(16);
+    std::vector<float> sel_sig(16);
+    const int NT = 256;
+    for (int s = 0; s < S; ++s) {
+        for (int lid = 0; lid < NT; ++lid) {
+            for (int e = lid; e < E; e += NT) {
+                const float sig = router_sig(logits[(size_t)s * E + e]);
+                s_sig[e] = sig;
+                s_sc[e] = sig + bias[e];
+            }
+        }
+        // barrier
+        std::vector<float> best(NT);
+        std::vector<int> bi(NT);
+        for (int k = 0; k < topk; ++k) {
+            for (int lid = 0; lid < NT; ++lid) {
+                best[lid] = -INFINITY;
+                bi[lid] = 0;
+                for (int e = lid; e < E; e += NT) {
+                    if (router_better(s_sc[e], e, best[lid], bi[lid])) { best[lid] = s_sc[e]; bi[lid] = e; }
+                }
+            }
+            // subgroup shuffle-xor reduction: every lane sees the same reduced pair per step
+            for (int d = 8; d > 0; d >>= 1) {
+                std::vector<float> nb(NT);
+                std::vector<int> ni(NT);
+                for (int lid = 0; lid < NT; ++lid) {
+                    const int src = lid ^ d;
+                    nb[lid] = router_better(best[src], bi[src], best[lid], bi[lid]) ? best[src] : best[lid];
+                    ni[lid] = router_better(best[src], bi[src], best[lid], bi[lid]) ? bi[src] : bi[lid];
+                }
+                best.swap(nb);
+                bi.swap(ni);
+            }
+            for (int sg = 0; sg < 16; ++sg) { s_red[sg] = best[sg * 16]; s_rid[sg] = bi[sg * 16]; }
+            // barrier
+            {
+                float b[16];
+                int i[16];
+                for (int lane = 0; lane < 16; ++lane) { b[lane] = s_red[lane]; i[lane] = s_rid[lane]; }
+                for (int d = 8; d > 0; d >>= 1) {
+                    float nb[16];
+                    int ni[16];
+                    for (int lane = 0; lane < 16; ++lane) {
+                        const int src = lane ^ d;
+                        const bool take = router_better(b[src], i[src], b[lane], i[lane]);
+                        nb[lane] = take ? b[src] : b[lane];
+                        ni[lane] = take ? i[src] : i[lane];
+                    }
+                    for (int lane = 0; lane < 16; ++lane) { b[lane] = nb[lane]; i[lane] = ni[lane]; }
+                }
+                s_red[0] = b[0];
+                s_rid[0] = i[0];
+                sel_id[k] = i[0];
+                sel_sig[k] = s_sig[i[0]];
+            }
+            // barrier
+            s_sc[s_rid[0]] = -INFINITY;
+            // barrier
+        }
+        float wsum = 0.0f;
+        for (int k = 0; k < topk; ++k) wsum += sel_sig[k];
+        for (int k = 0; k < topk; ++k) {
+            r.ids[(size_t)s * topk + k] = sel_id[k];
+            r.w[(size_t)s * topk + k] = route_scale * sel_sig[k] / (wsum + 1e-20f);
+        }
+    }
+    return r;
+}
+
+uint32_t fbits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+
+void check_router_pair(const char* what, const std::vector<float>& logits, const std::vector<float>& bias, int S, int E,
+                       int topk, float route_scale) {
+    const RouterOut a = router_serial(logits, bias, S, E, topk, route_scale);
+    const RouterOut b = router_parallel(logits, bias, S, E, topk, route_scale);
+    char msg[256];
+    for (size_t i = 0; i < a.ids.size(); ++i) {
+        if (a.ids[i] != b.ids[i]) {
+            std::snprintf(msg, sizeof msg, "%s: out_idx[%zu] serial %d parallel %d", what, i, a.ids[i], b.ids[i]);
+            require(false, msg);
+        }
+        if (fbits(a.w[i]) != fbits(b.w[i])) {
+            std::snprintf(msg, sizeof msg, "%s: out_w[%zu] serial %.9g (0x%08x) parallel %.9g (0x%08x)", what, i,
+                          (double)a.w[i], fbits(a.w[i]), (double)b.w[i], fbits(b.w[i]));
+            require(false, msg);
+        }
+    }
+    ++g_checks;
+}
+
+void fill_case(std::vector<float>& logits, std::vector<float>& bias, int S, int E, int kind, uint64_t seed) {
+    Rng rng(seed);
+    logits.assign((size_t)S * E, 0.0f);
+    bias.assign(E, 0.0f);
+    for (int e = 0; e < E; ++e) bias[e] = rng.uniform() * 0.05f;
+    for (int s = 0; s < S; ++s) {
+        for (int e = 0; e < E; ++e) {
+            float z = rng.uniform() * 6.0f;
+            if (kind == 1) z = (float)(rng.next() % 5) - 2.0f;                       // coarse values: many exact ties
+            if (kind == 2) z = -std::fabs(z) - 1.0f;                                  // all negative logits
+            if (kind == 3) z = (e & 1) ? 80.0f : -80.0f;                              // saturated sigmoids
+            if (kind == 4) z = (e % 7 == 0) ? 0.0f : z;                               // exact sigmoid 0.5 among random
+            logits[(size_t)s * E + e] = z;
+        }
+    }
+    if (kind == 5) {  // bf16-rounded logits, as the BF16 path delivers them
+        for (auto& z : logits) z = bf2f(f2bf(z));
+    }
+    if (kind == 1) std::fill(bias.begin(), bias.end(), 0.0f);  // ties in the score itself
+}
+
+void test_router_topk_parallel_parity() {
+    std::ifstream in("kernels/glm5_next_ops.cl", std::ios::binary);
+    require((bool)in, "kernels/glm5_next_ops.cl readable from repo root");
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+    const std::string ser = kernel_text(src, "glm5_router_topk_sigmoid");
+    const std::string par = kernel_text(src, "glm5_router_topk_sigmoid_par");
+    require(params_of(par) == params_of(ser), "parallel top-k kernel takes exactly the serial kernel's arguments");
+    const size_t pk = src.find("kernel void glm5_router_topk_sigmoid_par(");
+    require(src.rfind("reqd_work_group_size(256, 1, 1)", pk) != std::string::npos &&
+                src.rfind("intel_reqd_sub_group_size(16)", pk) != std::string::npos,
+            "parallel top-k kernel carries the 256-thread / 16-lane launch attributes");
+    for (const char* stmt : {"s_sc[s_rid[0]] = -INFINITY", "sub_group_shuffle_xor(best, d)",
+                             "route_scale * sel_sig[k] / (wsum + 1e-20f)", "if (sg == 0)"}) {
+        require(par.find(stmt) != std::string::npos, "parallel top-k kernel carries the reduction / retire statement");
+    }
+    require(par.find("select(") == std::string::npos, "parallel top-k kernel has no select()");
+    // The sum is formed in pick order from the stored sigmoids: same statements as the serial weight loop.
+    require(par.find("wsum += sel_sig[k]") != std::string::npos && ser.find("wsum += ws[k]") != std::string::npos,
+            "both top-k kernels accumulate the weight sum in pick order");
+
+    std::vector<float> logits, bias;
+    struct Shape { int E, topk; };
+    const Shape shapes[] = {{288, 8}, {384, 6}, {160, 6}, {256, 8}, {512, 16}, {64, 8}, {17, 4}, {100, 1}, {300, 16}};
+    for (const Shape& sh : shapes) {
+        for (int kind = 0; kind <= 5; ++kind) {
+            for (uint64_t seed = 1; seed <= 6; ++seed) {
+                fill_case(logits, bias, 4, sh.E, kind, seed * 7919u + (uint64_t)sh.E * 31u + (uint64_t)kind);
+                check_router_pair("router parity", logits, bias, 4, sh.E, sh.topk, 2.5f);
+            }
+        }
+    }
+    // Fully tied experts: every pick falls to the lowest remaining id.
+    logits.assign(288 * 2, 0.0f);
+    bias.assign(288, 0.25f);
+    check_router_pair("all-tied experts", logits, bias, 2, 288, 8, 1.0f);
+    // Saturated positive logits: every sigmoid is exactly 1.0f, so bias alone orders the picks.
+    logits.assign(384, 60.0f);
+    bias.assign(384, 0.0f);
+    for (int e = 0; e < 384; ++e) bias[e] = (e % 11 == 3) ? 0.5f : -0.5f;
+    check_router_pair("saturated logits + tied bias", logits, bias, 1, 384, 6, 3.0f);
+    // Huge negative logits: every sigmoid underflows to 0, weights come out of the 1e-20f guard identically.
+    logits.assign(288 * 4, -200.0f);
+    bias.assign(288, 0.1f);
+    check_router_pair("underflowed sigmoids", logits, bias, 4, 288, 8, 1.0f);
+    // Tie across the stride boundary: expert 0 and expert 256 share the top score, 256 must never win.
+    Rng rng(4242);
+    logits.assign(288 * 4, 0.0f);
+    bias.assign(288, 0.0f);
+    for (auto& z : logits) z = rng.uniform() * 2.0f;
+    for (int s = 0; s < 4; ++s) {
+        logits[(size_t)s * 288 + 0] = 3.0f;
+        logits[(size_t)s * 288 + 256] = 3.0f;
+        logits[(size_t)s * 288 + 17] = 3.0f;
+    }
+    check_router_pair("cross-stride tie", logits, bias, 4, 288, 8, 1.5f);
+}
+
 } // namespace
 
 int main() {
     std::printf("[glm5_kda_mla_xmx_cpu] KDA prep + step_prepped oracle parity\n");
     test_kda_prep_step_parity();
+    std::printf("[glm5_kda_mla_xmx_cpu] router top-k serial vs parallel parity\n");
+    test_router_topk_parallel_parity();
     std::printf("[glm5_kda_mla_xmx_cpu] nobar KDA kernel contract\n");
     test_nobar_kernel_contract();
     std::printf("[glm5_kda_mla_xmx_cpu] MLA qback/vproj XMX tiling and layout math\n");

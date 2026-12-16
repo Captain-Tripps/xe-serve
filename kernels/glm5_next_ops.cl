@@ -592,6 +592,85 @@ kernel void glm5_router_topk_sigmoid(
     }
 }
 
+// Parallel twin of glm5_router_topk_sigmoid: same arguments, same launch size, same result bit for bit. All 256
+// threads score the experts (score = sigmoid(logit) + bias) into SLM; each of the topk picks is a 256-thread argmax
+// with the serial kernel's exact rule (larger score, then lower id) reduced by 16-lane shuffles and a 16-entry SLM
+// pass, and the winner is retired by writing -INFINITY over its score. Weights are formed from the stored sigmoids in
+// pick order, so the sum and the normalization are the serial kernel's operations on the serial kernel's values.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_router_topk_sigmoid_par(
+    global const ushort* restrict logits,
+    global const float* restrict bias,
+    global int* restrict out_idx,
+    global float* restrict out_w,
+    const int S, const int E, const int topk, const float route_scale, const int logits_f32
+) {
+    const int s = (int)get_group_id(0);
+    if (s >= S) return;
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4;
+    const int lane = lid & 15;
+    local float s_sig[512];
+    local float s_sc[512];
+    local float s_red[16];
+    local int s_rid[16];
+    local int sel_id[16];
+    local float sel_sig[16];
+    for (int e = lid; e < E; e += 256) {
+        const float z = logits_f32 ? ((global const float*)logits)[(long)s * E + e]
+                                   : g5_bf2f(logits[(long)s * E + e]);
+        const float sig = 1.0f / (1.0f + exp(-z));
+        s_sig[e] = sig;
+        s_sc[e] = sig + bias[e];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int k = 0; k < topk; ++k) {
+        // Each thread: best over its stride-256 experts.
+        float best = -INFINITY;
+        int bi = 0;
+        for (int e = lid; e < E; e += 256) {
+            const float v = s_sc[e];
+            if (v > best || (v == best && e < bi)) { best = v; bi = e; }
+        }
+        // 16 lanes -> subgroup winner.
+        for (int d = 8; d > 0; d >>= 1) {
+            const float ov = sub_group_shuffle_xor(best, d);
+            const int oi = (int)sub_group_shuffle_xor(bi, d);
+            if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+        }
+        if (lane == 0) { s_red[sg] = best; s_rid[sg] = bi; }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        // Subgroup 0: 16 subgroup winners -> work-group winner.
+        if (sg == 0) {
+            best = s_red[lane];
+            bi = s_rid[lane];
+            for (int d = 8; d > 0; d >>= 1) {
+                const float ov = sub_group_shuffle_xor(best, d);
+                const int oi = (int)sub_group_shuffle_xor(bi, d);
+                if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+            }
+            if (lane == 0) {
+                s_red[0] = best;
+                s_rid[0] = bi;
+                sel_id[k] = bi;
+                sel_sig[k] = s_sig[bi];
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid == 0) s_sc[s_rid[0]] = -INFINITY;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) {
+        float wsum = 0.0f;
+        for (int k = 0; k < topk; ++k) wsum += sel_sig[k];
+        for (int k = 0; k < topk; ++k) {
+            out_idx[(long)s * topk + k] = sel_id[k];
+            out_w[(long)s * topk + k] = route_scale * sel_sig[k] / (wsum + 1e-20f);
+        }
+    }
+}
+
 // Add the weighted output of one routed expert into an FP32 accumulator when that expert is selected.
 kernel void glm5_moe_acc_expert_bf16(
     global float* restrict acc,          // [S,H]
