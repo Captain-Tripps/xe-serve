@@ -277,6 +277,60 @@ kernel void glm5_kda_step_prepped_f32(
     if (commit_state) intel_sub_group_block_write8(s_ptr, as_uint8(s_row));
 }
 
+// Barrier-free precomputed KDA recurrence. Same math, same operation order and same launch geometry as
+// glm5_kda_step_prepped_f32 (so the results are bit-identical), but every subgroup reads the per-token q_hat /
+// k_hat / decay / beta straight from global memory (the 16 subgroups of a work-group hit the same cache lines)
+// instead of staging them in SLM, and each subgroup stores its own output element. There is no SLM and no
+// barrier, so a subgroup never waits for the other 15 and can run ahead across tokens.
+// Grid (H, 8, 1), local 256: subgroup sg of work-group (hv, vblk) owns value row v = vblk*16 + sg.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_kda_step_nobar_f32(
+    global const ushort* restrict qkv_conv, // [M, 3*H*128] (v rows only)
+    global const float* restrict q_hat,     // [M, H, 128] FP32
+    global const float* restrict k_hat,     // [M, H, 128] FP32
+    global const float* restrict decay_in,  // [M, H, 128] FP32
+    global const float* restrict beta_in,   // [M, H] FP32
+    global float* restrict S_state,         // [H, 128, 128]
+    global ushort* restrict o_out,          // [M, H*128]
+    const int M,
+    const int H,
+    const int commit_state,
+    const int write_out
+) {
+    const int hv = (int)get_group_id(0);
+    const int vblk = (int)get_group_id(1);
+    const int sg = (int)get_local_id(0) >> 4;
+    const int lane = (int)get_sub_group_local_id();
+    const int v = vblk * 16 + sg;
+    const int qd = H * 128;
+    const int cd = 3 * qd;
+
+    const long s_off = ((long)hv * 128 + v) * 128;
+    global uint* s_ptr = (global uint*)(S_state + s_off);
+    float8 s_row = as_float8(intel_sub_group_block_read8(s_ptr));
+
+    for (int t = 0; t < M; ++t) {
+        const long off = ((long)t * H + hv) * 128;
+        // Lane l receives dimensions j*16+l in element j, the layout the recurrence keeps its state in.
+        const float8 qv = as_float8(intel_sub_group_block_read8((global const uint*)(q_hat + off)));
+        const float8 kv = as_float8(intel_sub_group_block_read8((global const uint*)(k_hat + off)));
+        const float8 dec = as_float8(intel_sub_group_block_read8((global const uint*)(decay_in + off)));
+        const float beta = beta_in[(long)t * H + hv];
+        const float v_val = g5_bf2f(qkv_conv[(long)t * cd + 2 * qd + hv * 128 + v]);
+
+        s_row *= dec;
+        const float kv_mem = sub_group_reduce_add(g5_dot8(s_row, kv));
+        const float delta = (v_val - kv_mem) * beta;
+        s_row = fma((float8)(delta), kv, s_row);
+        if (write_out) {
+            const float o_val = sub_group_reduce_add(g5_dot8(s_row, qv));
+            if (lane == 0) o_out[(long)t * qd + hv * 128 + v] = g5_f2bf(o_val);
+        }
+    }
+    if (commit_state) intel_sub_group_block_write8(s_ptr, as_uint8(s_row));
+}
+
 // GLM gated RMSNorm: y = rmsnorm(o) * weight * sigmoid(gate). One subgroup per (head,row).
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void glm5_kda_norm_gate_bf16(

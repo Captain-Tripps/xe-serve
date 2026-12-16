@@ -12,6 +12,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
@@ -521,11 +524,73 @@ void test_mla_qback_vproj_layout() {
     }
 }
 
+// glm5_kda_step_nobar_f32 must stay a barrier-free drop-in for glm5_kda_step_prepped_f32: same launch geometry,
+// same arguments, same arithmetic (so run_step_prepped above is also its oracle), and no SLM or barrier. This reads
+// the kernel source because the CPU suite has no OpenCL runtime.
+std::string kernel_text(const std::string& src, const std::string& name) {
+    const size_t at = src.find("kernel void " + name + "(");
+    require(at != std::string::npos, "kernel present in glm5_next_ops.cl");
+    size_t i = src.find('{', at);
+    int depth = 0;
+    size_t end = i;
+    for (; end < src.size(); ++end) {
+        if (src[end] == '{') ++depth;
+        if (src[end] == '}' && --depth == 0) break;
+    }
+    return src.substr(at, end - at + 1);
+}
+
+std::string params_of(const std::string& kernel) {
+    const size_t a = kernel.find('(');
+    const size_t b = kernel.find(") {");
+    require(a != std::string::npos && b != std::string::npos, "kernel parameter list found");
+    std::string p = kernel.substr(a, b - a);
+    // Drop line comments so only the typed parameter list is compared.
+    std::string out;
+    std::istringstream in(p);
+    for (std::string line; std::getline(in, line);) {
+        const size_t c = line.find("//");
+        if (c != std::string::npos) line.erase(c);
+        out += line;
+    }
+    return out;
+}
+
+void test_nobar_kernel_contract() {
+    std::ifstream in("kernels/glm5_next_ops.cl", std::ios::binary);
+    require((bool)in, "kernels/glm5_next_ops.cl readable from repo root");
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+    const std::string prepped = kernel_text(src, "glm5_kda_step_prepped_f32");
+    const std::string nobar = kernel_text(src, "glm5_kda_step_nobar_f32");
+    require(nobar.find("barrier(") == std::string::npos, "nobar kernel has no barrier");
+    require(nobar.find("local ") == std::string::npos, "nobar kernel declares no SLM");
+    require(params_of(nobar) == params_of(prepped), "nobar kernel takes exactly the prepped kernel's arguments");
+    for (const char* stmt : {"s_row *= dec;", "sub_group_reduce_add(g5_dot8(s_row, kv))",
+                             "fma((float8)(delta), kv, s_row)", "sub_group_reduce_add(g5_dot8(s_row, qv))",
+                             "(v_val - kv_mem) * beta", "intel_sub_group_block_read8(s_ptr)",
+                             "intel_sub_group_block_write8(s_ptr, as_uint8(s_row))"}) {
+        require(prepped.find(stmt) != std::string::npos, "prepped kernel carries the reference statement");
+        require(nobar.find(stmt) != std::string::npos, "nobar kernel carries the same statement");
+    }
+    // Launch geometry: both are 256-thread work-groups with 16-lane subgroups, 16 value rows per group.
+    for (const char* attr : {"reqd_work_group_size(256, 1, 1)", "intel_reqd_sub_group_size(16)"}) {
+        const size_t pa = src.rfind(attr, src.find("kernel void glm5_kda_step_prepped_f32("));
+        const size_t pn = src.rfind(attr, src.find("kernel void glm5_kda_step_nobar_f32("));
+        require(pa != std::string::npos && pn != std::string::npos, "both KDA step kernels carry the launch attributes");
+    }
+    require(nobar.find("vblk * 16 + sg") != std::string::npos && prepped.find("vblk * 16 + sg") != std::string::npos,
+            "both kernels map value row v = vblk*16 + sg");
+}
+
 } // namespace
 
 int main() {
     std::printf("[glm5_kda_mla_xmx_cpu] KDA prep + step_prepped oracle parity\n");
     test_kda_prep_step_parity();
+    std::printf("[glm5_kda_mla_xmx_cpu] nobar KDA kernel contract\n");
+    test_nobar_kernel_contract();
     std::printf("[glm5_kda_mla_xmx_cpu] MLA qback/vproj XMX tiling and layout math\n");
     test_mla_qback_vproj_layout();
     std::printf("test_glm5_kda_mla_xmx_cpu: %d checks passed\n", g_checks);

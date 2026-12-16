@@ -540,6 +540,8 @@ struct Glm5NextModel::Impl {
     void* kda_beta = nullptr;
     void* hc_split = nullptr;
     bool kda_prep_enable_ = true;
+    bool kda_nobar_enable_ = false;   // XE_GLM5_KDA_NOBAR=1: barrier-free recurrence (needs the prepped path)
+    bool sa32_enable_ = false;        // XE_GLM5_SA32=1: 256-GRF 32-head sparse attention for prefill (M >= 32)
     bool mla_xmx_enable_ = true;
     bool hc_split_enable_ = true;
     void* sink_neg = nullptr;
@@ -597,6 +599,9 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t kda_prep = nullptr;
         ze_kernel_handle_t kda_step_prepped_small = nullptr;
         ze_kernel_handle_t kda_step_prepped = nullptr;
+        ze_kernel_handle_t kda_step_nobar_small = nullptr;
+        ze_kernel_handle_t kda_step_nobar = nullptr;
+        ze_kernel_handle_t sparse_attn32 = nullptr;   // dsv41_sparse_attn from the 256-GRF module: 32 heads per work-group
         ze_kernel_handle_t kda_norm_gate_small = nullptr;
         ze_kernel_handle_t kda_norm_gate = nullptr;
         ze_kernel_handle_t index_compress4 = nullptr;
@@ -788,10 +793,59 @@ struct Glm5NextModel::Impl {
     double stat_cold_ms = 0.0, stat_h2d_ms = 0.0;
     bool log_stats = false;
 
+    // XE_GLM5_PROF=1: wall time per prefill phase. Each phase is bracketed by rt.sync() so the number is the real
+    // GPU+host time of that phase; this serializes the pipeline, so totals run slower than an unprofiled call.
+    // Only prefill calls (M > kSmallRows) are profiled: decode may run recorded command lists.
+    enum Phase : int {
+        kPhHcNorm, kPhKda, kPhMlaProj, kPhIndexer, kPhQback, kPhSparseAttn, kPhVproj,
+        kPhDense, kPhShared, kPhMoeGrouped, kPhHandoff, kPhCount
+    };
+    static constexpr const char* kPhaseName[kPhCount] = {
+        "mhc+norm", "kda", "mla_proj", "indexer", "mla_qback", "sparse_attn", "mla_vproj+o",
+        "dense_mlp", "shared_mlp", "moe_grouped", "stage_handoff"};
+    bool prof_ = false;
+    double prof_ms_[kPhCount] = {};
+    uint64_t prof_calls_[kPhCount] = {};
+    uint64_t prof_rows_ = 0;
+    std::chrono::steady_clock::time_point prof_t0_;
+    bool prof_on(int M) const { return prof_ && M > kSmallRows; }
+    void prof_begin(int M) {
+        if (!prof_on(M)) return;
+        rt.sync();
+        prof_t0_ = std::chrono::steady_clock::now();
+    }
+    void prof_end(Phase ph, int M) {
+        if (!prof_on(M)) return;
+        rt.sync();
+        prof_ms_[ph] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prof_t0_).count();
+        ++prof_calls_[ph];
+    }
+    void print_phase_profile() const {
+        double total = 0.0;
+        for (int i = 0; i < kPhCount; ++i) total += prof_ms_[i];
+        if (total <= 0.0) return;
+        std::fprintf(stderr, "[glm5_next] stage=[%d,%d) prefill phases (XE_GLM5_PROF, serialized): rows=%llu total=%.1f ms (%.1f us/row)\n",
+                     lb, le, (unsigned long long)prof_rows_, total,
+                     prof_rows_ ? 1000.0 * total / (double)prof_rows_ : 0.0);
+        for (int i = 0; i < kPhCount; ++i) {
+            if (prof_calls_[i] == 0) continue;
+            std::fprintf(stderr, "[glm5_next]   %-14s %9.1f ms  %5.1f%%  calls=%llu  %.3f ms/call\n", kPhaseName[i],
+                         prof_ms_[i], 100.0 * prof_ms_[i] / total, (unsigned long long)prof_calls_[i],
+                         prof_ms_[i] / (double)prof_calls_[i]);
+        }
+    }
+
     explicit Impl(L0Runtime& r, const Glm5NextConfig& c, const Glm5NextOptions& o, int layer_begin, int layer_end)
         : rt(r), cfg(c), opt(o), lb(layer_begin), le(layer_end) {
         const char* env_s = std::getenv("XE_GLM5_STATS");
         log_stats = env_s && env_s[0] == '1';
+        if (const char* pf = std::getenv("XE_GLM5_PROF")) {
+            if (pf[0] != '\0') {
+                const std::string v(pf);
+                if (v == "1") prof_ = true;
+                else if (v != "0") throw std::runtime_error("Fail-closed: XE_GLM5_PROF must be 0 or 1 (got '" + v + "')");
+            }
+        }
         if (const char* rb = std::getenv("XE_GLM5_SOLOSPEC")) {
             if (rb[0] != '\0') {
                 const std::string v(rb);
@@ -812,6 +866,7 @@ struct Glm5NextModel::Impl {
     }
 
     ~Impl() {
+        if (prof_) print_phase_profile();
         if (log_stats && (stat_vram_hits || stat_host_hits || stat_cold_reads)) {
             const uint64_t total = stat_vram_hits + stat_host_hits + stat_cold_reads;
             std::fprintf(stderr,
@@ -920,6 +975,8 @@ struct Glm5NextModel::Impl {
         k_.kda_prep = kg_try("glm5_kda_prep_f32");
         k_.kda_step_prepped_small = kg128_try("glm5_kda_step_prepped_f32");
         k_.kda_step_prepped = kg_try("glm5_kda_step_prepped_f32");
+        k_.kda_step_nobar_small = kg128_try("glm5_kda_step_nobar_f32");
+        k_.kda_step_nobar = kg_try("glm5_kda_step_nobar_f32");
         k_.kda_norm_gate_small = kg128("glm5_kda_norm_gate_bf16");
         k_.kda_norm_gate = kg("glm5_kda_norm_gate_bf16");
         k_.index_compress4 = kg("glm5_index_compress4_bf16");
@@ -946,6 +1003,7 @@ struct Glm5NextModel::Impl {
         ze_module_handle_t ds128 = mod_ds128 ? mod_ds128 : mod_ds;
         k_.sparse_attn = rt.try_get_kernel(ds128, "dsv41_sparse_attn");
         if (!k_.sparse_attn) k_.sparse_attn = rt.get_kernel(ds128, "dsv41_sparse_attn");
+        if (mod_ds128) k_.sparse_attn32 = rt.try_get_kernel(mod_ds, "dsv41_sparse_attn");
     }
 
     static uint64_t expert_key(int layer, int e, int E) { return (uint64_t)layer * (uint64_t)E + (uint64_t)e; }
@@ -2195,6 +2253,8 @@ struct Glm5NextModel::Impl {
         };
         kda_prep_enable_ = env_flag("XE_GLM5_KDA_PREP", true);
         mla_xmx_enable_ = env_flag("XE_GLM5_MLA_XMX", true);
+        kda_nobar_enable_ = env_flag("XE_GLM5_KDA_NOBAR", false);
+        sa32_enable_ = env_flag("XE_GLM5_SA32", false);
         hc_split_enable_ = env_flag("XE_DSV41_HC_SPLIT", true);
         if (exl3) exk.load(rt, opt.kernel_dir);
         if (!exl3_dp_enable_) {
@@ -2207,6 +2267,14 @@ struct Glm5NextModel::Impl {
                                k_.kda_step_prepped_small && k_.kda_step_prepped;
         }
         if (mla_xmx_enable_) mla_xmx_enable_ = k_.mla_qback_xmx && k_.mla_vproj_xmx;
+        if (kda_nobar_enable_) {
+            kda_nobar_enable_ = kda_prep_enable_ && k_.kda_step_nobar_small && k_.kda_step_nobar;
+            if (!kda_nobar_enable_) std::fprintf(stderr, "[glm5_next] XE_GLM5_KDA_NOBAR ignored: needs the prepped KDA path and the nobar kernel in the pack\n");
+        }
+        if (sa32_enable_ && !k_.sparse_attn32) {
+            sa32_enable_ = false;
+            std::fprintf(stderr, "[glm5_next] XE_GLM5_SA32 ignored: 256-GRF dsv41_sparse_attn is not in the pack\n");
+        }
         if (hc_split_enable_) hc_split_enable_ = k_.hc_mix_split_p1 && k_.hc_mix_split_p2;
         grouped_prefill_ok_ = false;
         if (exl3 && (cfg.hidden % 128 == 0) && (cfg.moe_intermediate % 128 == 0) && exk.moe_actq &&
@@ -2681,7 +2749,9 @@ struct Glm5NextModel::Impl {
             router_ev_armed = true;
         }
         // Shared expert runs on CCS immediately after the router barrier while the host wakes and plans experts.
+        prof_begin(M);
         shared_mlp(lw, x, x4, M);
+        prof_end(kPhShared, M);
         if (router_async) {
             rt.event_host_sync(router_ev);
             rt.event_host_reset(router_ev);
@@ -2855,7 +2925,12 @@ struct Glm5NextModel::Impl {
             }
         }
 
-        if (M > kSmallRows && sparse_mlp_grouped(layer, x, out, M, ids_p, w_p)) return;
+        if (M > kSmallRows) {
+            prof_begin(M);
+            const bool grouped_ok = sparse_mlp_grouped(layer, x, out, M, ids_p, w_p);
+            prof_end(kPhMoeGrouped, M);
+            if (grouped_ok) return;
+        }
 
         // General path (FP8, tiny slab_cap_slots, or unsupported mixed expert layouts).
         rt.memset_zero(moe_acc, (size_t)M * cfg.hidden * 4);
@@ -2928,6 +3003,7 @@ struct Glm5NextModel::Impl {
 
     void kda_forward(int layer, const LayerW& lw, const void* x, void* out, int M, int pos) {
         need_live_input_unaliased(x, "kda_forward");
+        prof_begin(M);
         const int qd = cfg.linear_qkv_dim();
         const int C = 3 * qd;
         auto& stt = kda_state[(size_t)layer];
@@ -2973,7 +3049,11 @@ struct Glm5NextModel::Impl {
                           qkv_r, a_r, b_r, lw.kda.a_log, lw.kda.dt_bias,
                           kda_qhat, kda_khat, kda_decay, kda_beta,
                           rows, H, cfg.linear_lower_bound);
-                rt.launch(rows <= 16 ? k_.kda_step_prepped_small : k_.kda_step_prepped,
+                const bool few = rows <= 16;
+                const ze_kernel_handle_t step_k =
+                    kda_nobar_enable_ ? (few ? k_.kda_step_nobar_small : k_.kda_step_nobar)
+                                      : (few ? k_.kda_step_prepped_small : k_.kda_step_prepped);
+                rt.launch(step_k,
                           (uint32_t)H, 8u, 1u, 256u, 1u, 1u,
                           qkv_r, kda_qhat, kda_khat, kda_decay, kda_beta, stt.state, o_r,
                           rows, H, 1, 1);
@@ -2991,6 +3071,7 @@ struct Glm5NextModel::Impl {
                   (uint32_t)cfg.linear_num_heads, (uint32_t)M, 1u, 16u, 1u, 1u,
                   big1, big3, lw.kda.o_norm, big2, cfg.linear_num_heads, cfg.rms_norm_eps);
         launch_linear(lw.kda.o, big2, out, M);
+        prof_end(kPhKda, M);
     }
 
     static float bf16_to_float(uint16_t v) {
@@ -3041,6 +3122,7 @@ struct Glm5NextModel::Impl {
         const int Dlat = cfg.kv_lora_rank;
         auto& stt = sparse_state[(size_t)layer];
 
+        prof_begin(M);
         launch_linear(lw.sparse.q_a, x, x1, M);
         rmsnorm(x1, lw.sparse.q_norm, x3, M, cfg.q_lora_rank);
         launch_linear(lw.sparse.q_b, x3, big1, M);       // q_nope [M,H*256]
@@ -3049,8 +3131,10 @@ struct Glm5NextModel::Impl {
         launch_linear(lw.sparse.kv_a, x, x1, M);
         rmsnorm(x1, lw.sparse.kv_norm, x3, M, Dlat);
         rt.d2d((uint8_t*)stt.kv + (size_t)pos * Dlat * 2, x3, (size_t)M * Dlat * 2);
+        prof_end(kPhMlaProj, M);
 
         // Indexer keys and compression gates are projections of the same normalized attention input.
+        prof_begin(M);
         launch_linear(lw.sparse.ix_wk, x, x1, M);
         rt.launch(k_.layernorm, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
                   x1, lw.sparse.ix_knorm_w, lw.sparse.ix_knorm_b, x4, cfg.index_head_dim, 1e-6f);
@@ -3103,11 +3187,13 @@ struct Glm5NextModel::Impl {
         }
         rt.launch(k_.index_expand4, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
                   topk_groups, topk_phys, M, kg, pos);
+        prof_end(kPhIndexer, M);
 
         // MLA algebraic latent attention. qback turns per-head 256-dim q_nope into a 512-dim latent-space
         // query using the k half of kv_b; the sparse kernel then treats latent rows as both K and V exactly.
         const bool mla_xmx = mla_xmx_enable_ && M >= 8 && k_.mla_qback_xmx != nullptr &&
                              k_.mla_vproj_xmx != nullptr;
+        prof_begin(M);
         if (mla_xmx) {
             rt.launch(k_.mla_qback_xmx, (uint32_t)(((M + 31) / 32) * 4), (uint32_t)Hh, 1u,
                       128u, 1u, 1u, big1, lw.sparse.kv_b, big3, M, Hh);
@@ -3116,8 +3202,10 @@ struct Glm5NextModel::Impl {
                       2u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
                       big1, lw.sparse.kv_b, big3, Hh);
         }
+        prof_end(kPhQback, M);
         const int nc = kg * cfg.index_kpool + cfg.index_kpool - 1;
         const float scale = 1.0f / std::sqrt((float)cfg.qk_head_dim);
+        prof_begin(M);
         if (M <= kMaxVerify && Dlat == 512 && sa_split_k && sa_split_s2 && sa_mid_o && sa_mid_ml) {
             const int nseg = std::max(1, (nc + 127) / 128);
             rt.launch(sa_split_k, (uint32_t)((Hh + 15) / 16), (uint32_t)M, (uint32_t)nseg, 256u, 1u, 1u,
@@ -3125,12 +3213,20 @@ struct Glm5NextModel::Impl {
                       Hh, opt.max_seq_len, 0, nc, nseg, scale);
             rt.launch(sa_split_s2, (uint32_t)Hh, (uint32_t)M, 1u, 128u, 1u, 1u,
                       sa_mid_o, sa_mid_ml, sink_neg, big1, Hh, nseg);
+        } else if (sa32_enable_ && M >= 32 && Hh % 32 == 0) {
+            // 32 heads per work-group: every gathered K/V row is read once for 32 heads instead of twice for 16.
+            rt.launch(k_.sparse_attn32,
+                      (uint32_t)(Hh / 32), (uint32_t)M, 1u,
+                      256u, 1u, 1u, big3, stt.kv, stt.kv, sink_neg, topk_phys, topk_phys,
+                      big1, Hh, opt.max_seq_len, 0, nc, scale);
         } else {
             rt.launch(k_.sparse_attn,
                       (uint32_t)((Hh + 15) / 16), (uint32_t)M, 1u,
                       256u, 1u, 1u, big3, stt.kv, stt.kv, sink_neg, topk_phys, topk_phys,
                       big1, Hh, opt.max_seq_len, 0, nc, scale);
         }
+        prof_end(kPhSparseAttn, M);
+        prof_begin(M);
         if (mla_xmx) {
             rt.launch(k_.mla_vproj_xmx, (uint32_t)(((M + 31) / 32) * 2), (uint32_t)Hh, 1u,
                       128u, 1u, 1u, big1, lw.sparse.kv_b, big2, M, Hh);
@@ -3140,24 +3236,36 @@ struct Glm5NextModel::Impl {
                       big1, lw.sparse.kv_b, big2, Hh);
         }
         launch_linear(lw.sparse.o, big2, out, M);
+        prof_end(kPhVproj, M);
     }
 
     void layer_forward(int layer, const LayerW& lw, int M, int pos) {
+        prof_begin(M);
         hc_mix(lw.attn_hc, x_hc, M);
         hc_collapse(x1, M);
         rmsnorm(x1, lw.input_norm, x2, M, cfg.hidden);
+        prof_end(kPhHcNorm, M);
         if (cfg.is_linear_attention(layer)) kda_forward(layer, lw, x2, x3, M, pos);
         else sparse_forward(layer, lw, x2, x3, M, pos);
+        prof_begin(M);
         hc_expand(x3, x_hc, x_hc2, M);
         std::swap(x_hc, x_hc2);
 
         hc_mix(lw.ffn_hc, x_hc, M);
         hc_collapse(x1, M);
         rmsnorm(x1, lw.post_norm, x2, M, cfg.hidden);
-        if (cfg.is_sparse_mlp(layer)) sparse_mlp(layer, lw, x2, x3, M);
-        else dense_mlp(lw, x2, x3, M);
+        prof_end(kPhHcNorm, M);
+        if (cfg.is_sparse_mlp(layer)) {
+            sparse_mlp(layer, lw, x2, x3, M);
+        } else {
+            prof_begin(M);
+            dense_mlp(lw, x2, x3, M);
+            prof_end(kPhDense, M);
+        }
+        prof_begin(M);
         hc_expand(x3, x_hc, x_hc2, M);
         std::swap(x_hc, x_hc2);
+        prof_end(kPhHcNorm, M);
     }
 
     int finish_logits(int M, std::vector<float>* logits, bool all_logits) {
@@ -3233,10 +3341,12 @@ struct Glm5NextModel::Impl {
         auto* ph = static_cast<int32_t*>(pos_host_pinned);
         for (int i = 0; i < M; ++i) ph[i] = start_pos + i;
         rt.h2d(positions, ph, (size_t)M * 4);
+        if (prof_on(M)) prof_rows_ += (uint64_t)M;
         for (int l = lb; l < le; ++l) layer_forward(l, layers[(size_t)l], M, start_pos);
         if (le != cfg.layers) {
             need(io, "non-final pipeline stage needs an output state");
             io->start_pos = start_pos;
+            prof_begin(M);
             if (io->h_pinned && io->h_pinned_elems >= hidden_elems) {
                 rt.d2h(io->h_pinned, x_hc, hidden_elems * 2);
             } else {
@@ -3244,6 +3354,7 @@ struct Glm5NextModel::Impl {
                 rt.d2h(io->h.data(), x_hc, hidden_elems * 2);
             }
             rt.sync();
+            prof_end(kPhHandoff, M);
             if (rollback_snapshot_this_call_) {
                 snap_valid_ = true;
                 rollback_snapshot_this_call_ = false;
