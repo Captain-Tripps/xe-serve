@@ -2249,7 +2249,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                     // only guides victim selection, so it is not the frequency this admission reads.
                     const uint16_t ev_freq = is_prefill ? ep.vram_idx->freq_table()[(size_t)evicted_key]
                                                        : shared_freq[(size_t)evicted_key];
-                    if (is_prefill && ev_freq == 0u) {
+                    if (is_prefill && ev_freq == 0u && ep.host_idx->free_count() == 0) {
                         ++tc_.prefill_bypass;
                     } else {
                         const uint16_t max_vf = is_prefill ? 0u : 65535u;
