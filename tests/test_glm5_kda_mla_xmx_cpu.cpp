@@ -484,10 +484,69 @@ std::vector<float> vproj_xmx_emul(const std::vector<uint16_t>& lat, const std::v
     return out;
 }
 
-void test_mla_qback_vproj_layout() {
-    for (const int M : {37, 1}) {
+// Emulates the coalesced glm5_mla_vproj_bf16: one 16-lane subgroup per (m, h, i), each lane reduces two
+// contiguous K values per step (k = lane*2 + 32*t) and sub_group_reduce_add folds the lanes.
+std::vector<float> vproj_coalesced_emul(const std::vector<uint16_t>& lat, const std::vector<uint16_t>& kvb,
+                                        int M, int H, std::vector<int>& hits) {
+    std::vector<float> out((size_t)M * H * 256, 0.0f);
+    hits.assign((size_t)M * H * 256, 0);
+    for (int m = 0; m < M; ++m) {
+        for (int h = 0; h < H; ++h) {
+            for (int gx = 0; gx < 16; ++gx) {
+                for (int sg = 0; sg < 16; ++sg) {
+                    const int i = gx * 16 + sg;
+                    if (i >= 256) continue;
+                    float lane_acc[16] = {};
+                    for (int lane = 0; lane < 16; ++lane) {
+                        float acc = 0.0f;
+                        for (int k = lane * 2; k < 512; k += 32) {
+                            const float a0 = bf2f(lat[((long)m * H + h) * 512 + k]);
+                            const float w0 = bf2f(kvb[((long)h * 512 + 256 + i) * 512 + k]);
+                            acc = std::fma(a0, w0, acc);
+                            const float a1 = bf2f(lat[((long)m * H + h) * 512 + k + 1]);
+                            const float w1 = bf2f(kvb[((long)h * 512 + 256 + i) * 512 + k + 1]);
+                            acc = std::fma(a1, w1, acc);
+                        }
+                        lane_acc[lane] = acc;
+                    }
+                    float total = 0.0f;
+                    for (int lane = 0; lane < 16; ++lane) total += lane_acc[lane];
+                    const long o = ((long)m * H + h) * 256 + i;
+                    out[(size_t)o] = total;
+                    hits[(size_t)o] = 1;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+void test_mla_vproj_coalesced() {
+    for (const int M : {1, 5, 7}) {
         constexpr int H = 3;
-        Rng rng(0xD1B54A32D192ED03ull + (uint64_t)M);
+        Rng rng(0x94D049BB133111EBull + (uint64_t)M);
+        std::vector<uint16_t> lat((size_t)M * H * 512);
+        for (auto& x : lat) x = rng.bf16(0.25f);
+        std::vector<uint16_t> kvb((size_t)H * 512 * 512);
+        for (auto& x : kvb) x = rng.bf16(0.25f);
+        const std::vector<float> ref = vproj_ref(lat, kvb, M, H);
+        std::vector<int> hits;
+        const std::vector<float> got = vproj_coalesced_emul(lat, kvb, M, H, hits);
+        const float err = max_abs_diff(ref, got);
+        require(err < 1e-5f, "coalesced vproj matches scalar reference (max_err < 1e-5)");
+        require(std::all_of(hits.begin(), hits.end(), [](int c) { return c == 1; }),
+                "coalesced vproj writes every output element exactly once");
+        bool bf_ok = true;
+        for (size_t i = 0; i < ref.size(); ++i) bf_ok &= f2bf(ref[i]) == f2bf(got[i]);
+        require(bf_ok, "coalesced vproj BF16 outputs match scalar reference bit for bit");
+        std::printf("  MLA vproj coalesced M=%d H=%d: max_err=%.3e (all outputs written once, BF16 exact)\n", M, H, err);
+    }
+}
+
+void test_mla_qback_vproj_layout() {
+    for (const int M : {1, 5, 7}) {
+        constexpr int H = 3;
+        Rng rng(0x94D049BB133111EBull + (uint64_t)M);
         std::vector<uint16_t> q((size_t)M * H * 256);
         for (auto& x : q) x = rng.bf16(0.25f);
         std::vector<uint16_t> lat((size_t)M * H * 512);
@@ -593,6 +652,8 @@ int main() {
     test_nobar_kernel_contract();
     std::printf("[glm5_kda_mla_xmx_cpu] MLA qback/vproj XMX tiling and layout math\n");
     test_mla_qback_vproj_layout();
+    std::printf("[glm5_kda_mla_xmx_cpu] MLA coalesced vproj parity\n");
+    test_mla_vproj_coalesced();
     std::printf("test_glm5_kda_mla_xmx_cpu: %d checks passed\n", g_checks);
     return 0;
 }

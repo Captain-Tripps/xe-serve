@@ -74,6 +74,7 @@ SUITES = [
     cpp("test_glm53_cpu", srcs=["src/glm5_next_model.cpp"]),
     cpp("test_glm5_cold_read_pool_cpu", flags=PTHREAD),
     cpp("test_glm5_kda_mla_xmx_cpu", flags=["-ffp-contract=off"]),
+    cpp("test_glm5_warroom_cpu", flags=["-ffp-contract=off"]),
     cpp("test_host_pipeline_cpu", flags=PTHREAD),
     cpp("test_i8_decode_pf_cpu", flags=["-ffp-contract=off", "-pthread"]),
     cpp("test_i8_tiers_and_prefix", flags=PTHREAD),

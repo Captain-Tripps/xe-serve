@@ -1028,25 +1028,33 @@ static void test_block_direct() {
     }
     a.clear();
     check(blk.mtp_propose(hist, pos, 4, a) == 4, "proposal after a long gap");
-    check(blk.restarts == 1 && blk.seq.base() == pos - 8, "a gap longer than the window restarts at pos - context");
+    check(blk.restarts == 1 && blk.seq.base() == glm5_mtp_align_base(pos - 8),
+          "a gap longer than the window restarts at pos - context (base aligned to 4)");
+    check((blk.seq.base() & 3) == 0, "restarted window base is a multiple of 4");
     // A prompt shorter than the context: the window starts at 0.
     Glm5MtpSeq q(64, 16);
     q.begin(5);
     check(q.base() == 0 && q.committed() == 0, "short prompt: base 0");
+    Glm5MtpSeq dflt;
+    check(dflt.context() == 512 && kGlm5MtpDefaultContext == 512, "default MTP context is 512");
+    Glm5MtpSeq aln(64, 16);
+    aln.begin(70);
+    check(aln.base() == 4 && (aln.base() & 3) == 0, "window base rounds down to a multiple of 4");
     const Glm5MtpSeq::Plan p = q.plan_catchup(5);
     check(p.batches.size() == 1 && p.batches[0].first_pos == 0 && p.batches[0].rows == 5 && !p.restart, "short prompt: one batch of 5 rows");
     check(throws([&] { Glm5MtpSeq z(64, 16); z.plan_catchup(3); }), "proposal without begin() throws");
     check(throws([&] { Glm5MtpSeq z(0, 16); }) && throws([&] { Glm5MtpSeq z(2000, 16); }), "context range enforced");
     // plan_capture geometry.
-    Glm5MtpSeq cap(5, 16);  // ring 21
+    Glm5MtpSeq cap(5, 16);  // ring 24
     Glm5MtpSeq::Seg sg[2];
     cap.begin(10);
-    check(cap.plan_capture(19, 4, sg) == 2 && sg[0].slot == 19 && sg[0].n == 2 && sg[1].slot == 0 && sg[1].row == 2 && sg[1].n == 2, "capture wraps in two segments");
+    check(cap.ring_rows() == 24, "ring keeps context + batch + 3 rows for base alignment");
+    check(cap.plan_capture(22, 4, sg) == 2 && sg[0].slot == 22 && sg[0].n == 2 && sg[1].slot == 0 && sg[1].row == 2 && sg[1].n == 2, "capture wraps in two segments");
     check(cap.plan_capture(0, 100, sg) >= 1 && sg[0].row + sg[0].n <= 100, "capture of a huge chunk keeps only the last ring_rows rows");
     int total = 0;
     const int nseg = cap.plan_capture(0, 100, sg);
     for (int i = 0; i < nseg; ++i) total += sg[i].n;
-    check(total == 21 && sg[0].row == 79, "huge chunk: the last 21 rows (row0 = 79)");
+    check(total == 24 && sg[0].row == 76, "huge chunk: the last 24 rows (row0 = 76)");
     if (g_failed == before) pass("draft-block protocol: cached, restart, short prompt, ring geometry");
 }
 
