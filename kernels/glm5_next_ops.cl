@@ -143,6 +143,140 @@ kernel void glm5_kda_step_f32(
     if (commit_state) intel_sub_group_block_write8(s_ptr, as_uint8(s_row));
 }
 
+// Per-(head, token) KDA pre-pass: normalizes q/k and computes the per-key decay and beta ONCE instead of
+// once per value row (128x fewer exp/rsqrt calls in the recurrence). Outputs are FP32 arrays in natural
+// [M, H, 128] / [M, H] layout. Grid (H, M, 1), local 16 (one subgroup per (head, t)).
+__attribute__((reqd_work_group_size(16, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_kda_prep_f32(
+    global const ushort* restrict qkv_conv, // [M, 3*H*128]
+    global const ushort* restrict a_in,     // [M, H*128]
+    global const ushort* restrict b_in,     // [M, H]
+    global const float* restrict A_log,     // [H]
+    global const float* restrict dt_bias,   // [H*128]
+    global float* restrict q_hat,           // [M, H, 128] FP32
+    global float* restrict k_hat,           // [M, H, 128] FP32
+    global float* restrict decay_out,       // [M, H, 128] FP32
+    global float* restrict beta_out,        // [M, H] FP32
+    const int M,
+    const int H,
+    const float lower_bound
+) {
+    const int hv = (int)get_group_id(0);
+    const int t = (int)get_group_id(1);
+    if (hv >= H || t >= M) return;
+    const int lane = (int)get_sub_group_local_id();
+    const int qd = H * 128;
+    const int cd = 3 * qd;
+    const float a_exp = exp(A_log[hv]);
+    const float q_scale = 0.08838834764831845f; // 1 / sqrt(128)
+
+    global const ushort* row = qkv_conv + (long)t * cd;
+    const float8 qv0 = g5_bf16x8(intel_sub_group_block_read_us8(row + (long)hv * 128));
+    const float8 kv0 = g5_bf16x8(intel_sub_group_block_read_us8(row + (long)(qd + hv * 128)));
+    float8 qv = qv0;
+    float8 kv = kv0;
+    const float q_sq = sub_group_reduce_add(g5_dot8(qv, qv));
+    const float k_sq = sub_group_reduce_add(g5_dot8(kv, kv));
+    qv *= (rsqrt(q_sq + 1e-6f) * q_scale);
+    kv *= rsqrt(k_sq + 1e-6f);
+
+    // The 8 key dimensions owned by this lane are j*16+lane; dt_bias is per key dimension.
+    const ushort8 ab = intel_sub_group_block_read_us8(a_in + (long)t * qd + hv * 128);
+    float8 xv;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int kd = j * 16 + lane;
+        xv[j] = g5_bf2f(ab[j]) + dt_bias[hv * 128 + kd];
+    }
+    const float8 sig = 1.0f / (1.0f + exp(-a_exp * xv));
+    const float8 decay = exp(lower_bound * sig);
+    const float beta = 1.0f / (1.0f + exp(-g5_bf2f(b_in[(long)t * H + hv])));
+
+    const long off = ((long)t * H + hv) * 128;
+    intel_sub_group_block_write8((global uint*)(q_hat + off), as_uint8(qv));
+    intel_sub_group_block_write8((global uint*)(k_hat + off), as_uint8(kv));
+    intel_sub_group_block_write8((global uint*)(decay_out + off), as_uint8(decay));
+    if (lane == 0) beta_out[(long)t * H + hv] = beta;
+}
+
+// Precomputed KDA recurrence: 16 value rows per work-group (one subgroup per value row), sharing one SLM
+// copy of q_hat/k_hat/decay per token across all 16 subgroups. Grid (H, 8, 1), local 256.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_kda_step_prepped_f32(
+    global const ushort* restrict qkv_conv, // [M, 3*H*128] (v rows only)
+    global const float* restrict q_hat,     // [M, H, 128] FP32
+    global const float* restrict k_hat,     // [M, H, 128] FP32
+    global const float* restrict decay_in,  // [M, H, 128] FP32
+    global const float* restrict beta_in,   // [M, H] FP32
+    global float* restrict S_state,         // [H, 128, 128]
+    global ushort* restrict o_out,          // [M, H*128]
+    const int M,
+    const int H,
+    const int commit_state,
+    const int write_out
+) {
+    const int hv = (int)get_group_id(0);
+    const int vblk = (int)get_group_id(1);
+    const int lid = (int)get_local_id(0);
+    const int sg = lid >> 4;
+    const int lane = lid & 15;
+    const int v = vblk * 16 + sg;
+    const int qd = H * 128;
+    const int cd = 3 * qd;
+
+    local float q_slm[128];
+    local float k_slm[128];
+    local float d_slm[128];
+    local float b_slm;
+    local ushort o_slm[16];
+
+    const long s_off = ((long)hv * 128 + v) * 128;
+    global uint* s_ptr = (global uint*)(S_state + s_off);
+    float8 s_row = as_float8(intel_sub_group_block_read8(s_ptr));
+
+    for (int t = 0; t < M; ++t) {
+        const long off = ((long)t * H + hv) * 128;
+        if (lid < 128) {
+            q_slm[lid] = q_hat[off + lid];
+            d_slm[lid] = decay_in[off + lid];
+        } else {
+            k_slm[lid - 128] = k_hat[off + lid - 128];
+        }
+        if (lid == 0) b_slm = beta_in[(long)t * H + hv];
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float8 qv;
+        float8 kv;
+        float8 dec;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int d = j * 16 + lane;
+            qv[j] = q_slm[d];
+            kv[j] = k_slm[d];
+            dec[j] = d_slm[d];
+        }
+        const float beta = b_slm;
+        const float v_val = g5_bf2f(qkv_conv[(long)t * cd + 2 * qd + hv * 128 + v]);
+
+        s_row *= dec;
+        const float kv_mem = sub_group_reduce_add(g5_dot8(s_row, kv));
+        const float delta = (v_val - kv_mem) * beta;
+        s_row = fma((float8)(delta), kv, s_row);
+        if (write_out) {
+            const float o_val = sub_group_reduce_add(g5_dot8(s_row, qv));
+            if (lane == 0) o_slm[sg] = g5_f2bf(o_val);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (write_out && sg == 0) {
+            const ushort ov = o_slm[lane];
+            intel_sub_group_block_write_us(o_out + (long)t * qd + hv * 128 + vblk * 16, ov);
+        }
+    }
+    if (commit_state) intel_sub_group_block_write8(s_ptr, as_uint8(s_row));
+}
+
 // GLM gated RMSNorm: y = rmsnorm(o) * weight * sigmoid(gate). One subgroup per (head,row).
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void glm5_kda_norm_gate_bf16(
@@ -248,53 +382,6 @@ kernel void glm5_layernorm_bf16(
     global ushort* yr = y + (long)row * N;
     for (int i = lid; i < N; i += 256)
         yr[i] = g5_f2bf((g5_bf2f(xr[i]) - mean) * inv * g5_bf2f(w[i]) + g5_bf2f(b[i]));
-}
-
-// Split kv_b rows [M,H,512] (256 k_nope then 256 v per head) plus shared k_rot [M,64] into padded per-head
-// attention caches. Out rows are [M,H,512] so dsv41_sparse_attn (AD=512) can be reused unchanged:
-// key = k_nope|k_rot|zeros, value = v|zeros. One work-item per output element.
-kernel void glm5_mla_expand_store_bf16(
-    global const ushort* restrict kvb,  // [M, H*512]
-    global const ushort* restrict krot, // [M, 64]
-    global ushort* restrict kout,       // [M, H*512]
-    global ushort* restrict vout,       // [M, H*512]
-    const int H
-) {
-    const int i = (int)get_global_id(0);
-    const int n = H * 512;
-    const int m = (int)get_group_id(1);
-    if (i >= n) return;
-    const int h = i / 512;
-    const int d = i - h * 512;
-    const long kvb_off = (long)m * H * 512 + h * 512;
-    if (d < 256) {
-        const ushort kn = kvb[kvb_off + d];
-        kout[(long)m * n + i] = kn;
-        vout[(long)m * n + i] = kvb[kvb_off + 256 + d];
-    } else {
-        kout[(long)m * n + i] = (d < 320) ? krot[(long)m * 64 + d - 256] : (ushort)0;
-        vout[(long)m * n + i] = 0;
-    }
-}
-
-// Pad q_b rows [M,H,320] into the AD=512 sparse-attention query layout, zeroing dims 320..511.
-kernel void glm5_mla_pad_q_bf16(global const ushort* restrict qin, global ushort* restrict qout, const int H) {
-    const int i = (int)get_global_id(0);
-    const int n = H * 512;
-    const int m = (int)get_group_id(1);
-    if (i >= n) return;
-    const int h = i / 512, d = i - h * 512;
-    qout[(long)m * n + i] = (d < 320) ? qin[((long)m * H + h) * 320 + d] : (ushort)0;
-}
-
-// Compact sparse-attention output rows [M,H,512] to value rows [M,H,256].
-kernel void glm5_mla_compact_v_bf16(global const ushort* restrict ain, global ushort* restrict vout, const int H) {
-    const int i = (int)get_global_id(0);
-    const int n = H * 256;
-    const int m = (int)get_group_id(1);
-    if (i >= n) return;
-    const int h = i / 256, d = i - h * 256;
-    vout[(long)m * n + i] = ain[((long)m * H + h) * 512 + d];
 }
 
 // Expand compressed-group selections into physical token indices and append the always-selected unfinished tail.
@@ -505,4 +592,185 @@ kernel void glm5_mla_vproj_bf16(
                   g5_bf2f(wv[((long)h * 512 + 256 + i) * 512 + j]), acc);
     }
     out[((long)m * H + h) * 256 + i] = g5_f2bf(acc);
+}
+
+// Batched BF16 XMX back-projection: same math as glm5_mla_qback_bf16, tiled 32 rows x 128 columns per
+// work-group (2 M blocks of 8 x 2 N panels of 16 per 16-lane subgroup). The k_nope weight rows of
+// kv_b_proj [H*512, 512] are strided along K, so each lane gathers its column's 16 K values from 16
+// coalesced row segments instead of repacking the weights. Grid (ceil(M/32) * 4, H, 1), local 128.
+inline int8 g5_gather_col16(global const ushort* restrict base, const int col, const int k0) {
+    uint w[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const ushort lo = base[(long)(k0 + 2 * t) * 512 + col];
+        const ushort hi = base[(long)(k0 + 2 * t + 1) * 512 + col];
+        w[t] = (uint)lo | ((uint)hi << 16);
+    }
+    return as_int8((uint8)(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]));
+}
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_mla_qback_xmx_bf16(
+    global const ushort* restrict q,    // [M, H*256]
+    global const ushort* restrict kv_b, // [H*512, 512] BF16 kv_b_proj
+    global ushort* restrict out,        // [M, H*512]
+    const int M,
+    const int H
+) {
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int m_groups = (M + 31) / 32;
+    const int lin = (int)get_group_id(0);
+    const int h = (int)get_group_id(1);
+    const int mb = lin % m_groups;
+    const int nb = lin / m_groups;
+    const int m0 = mb * 32 + (sg >> 2) * 16;
+    const int n0 = nb * 128 + (sg & 3) * 32;
+    if (m0 >= M || n0 >= 512) return;
+    const int col0 = n0 + lane, col1 = n0 + 16 + lane;
+    const bool has_m1 = m0 + 8 < M;
+    global const ushort* qbase = q + (long)h * 256;
+    global const ushort* wbase = kv_b + (long)h * 512 * 512;
+    const int x_pitch = H * 256 * 2;
+    float8 c00 = (float8)(0.0f), c10 = c00, c01 = c00, c11 = c00;
+    for (int k0 = 0; k0 < 256; k0 += 32) {
+        ushort ab0[16], ab1[16];
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qbase, 256 * 2, M, x_pitch,
+                                                   (int2)(k0, m0), ab0);
+        if (has_m1)
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qbase, 256 * 2, M, x_pitch,
+                                                       (int2)(k0, m0 + 8), ab1);
+        const short8 x00 = as_short8(vload8(0, &ab0[0]));
+        const short8 x01 = as_short8(vload8(0, &ab0[8]));
+        short8 x10 = x00, x11 = x01;
+        if (has_m1) {
+            x10 = as_short8(vload8(0, &ab1[0]));
+            x11 = as_short8(vload8(0, &ab1[8]));
+        }
+        {
+            const int8 w0 = g5_gather_col16(wbase, col0, k0);
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c00);
+            if (has_m1) c10 = intel_sub_group_bf16_bf16_matrix_mad_k16(x10, w0, c10);
+            const int8 w1 = g5_gather_col16(wbase, col0, k0 + 16);
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c00);
+            if (has_m1) c10 = intel_sub_group_bf16_bf16_matrix_mad_k16(x11, w1, c10);
+        }
+        {
+            const int8 w0 = g5_gather_col16(wbase, col1, k0);
+            c01 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c01);
+            if (has_m1) c11 = intel_sub_group_bf16_bf16_matrix_mad_k16(x10, w0, c11);
+            const int8 w1 = g5_gather_col16(wbase, col1, k0 + 16);
+            c01 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c01);
+            if (has_m1) c11 = intel_sub_group_bf16_bf16_matrix_mad_k16(x11, w1, c11);
+        }
+    }
+    global ushort* ybase = out + (long)h * 512;
+    const long y_stride = (long)H * 512;
+    if (col0 < 512) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m0 + r;
+            if (row < M) ybase[(long)row * y_stride + col0] = g5_f2bf(c00[r]);
+            const int row1 = row + 8;
+            if (has_m1 && row1 < M) ybase[(long)row1 * y_stride + col0] = g5_f2bf(c10[r]);
+        }
+    }
+    if (col1 < 512) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m0 + r;
+            if (row < M) ybase[(long)row * y_stride + col1] = g5_f2bf(c01[r]);
+            const int row1 = row + 8;
+            if (has_m1 && row1 < M) ybase[(long)row1 * y_stride + col1] = g5_f2bf(c11[r]);
+        }
+    }
+}
+
+// Batched BF16 XMX value projection: same math as glm5_mla_vproj_bf16, reading the v rows of kv_b_proj
+// [H*512, 512] directly (row-major [N=256, K=512] per head, no repack). Grid (ceil(M/32) * 2, H, 1),
+// local 128.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_mla_vproj_xmx_bf16(
+    global const ushort* restrict lat,  // [M, H*512]
+    global const ushort* restrict kv_b, // [H*512, 512] BF16 kv_b_proj
+    global ushort* restrict out,        // [M, H*256]
+    const int M,
+    const int H
+) {
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int m_groups = (M + 31) / 32;
+    const int lin = (int)get_group_id(0);
+    const int h = (int)get_group_id(1);
+    const int mb = lin % m_groups;
+    const int nb = lin / m_groups;
+    const int m0 = mb * 32 + (sg >> 2) * 16;
+    const int n0 = nb * 128 + (sg & 3) * 32;
+    if (m0 >= M || n0 >= 256) return;
+    const int col0 = n0 + lane, col1 = n0 + 16 + lane;
+    const bool has_m1 = m0 + 8 < M;
+    global const ushort* latbase = lat + (long)h * 512;
+    global const ushort* wbase = kv_b + (long)(h * 512 + 256) * 512;
+    global const ushort* wrow0 = wbase + (long)col0 * 512;
+    global const ushort* wrow1 = wbase + (long)col1 * 512;
+    const int x_pitch = H * 512 * 2;
+    float8 c00 = (float8)(0.0f), c10 = c00, c01 = c00, c11 = c00;
+    for (int k0 = 0; k0 < 512; k0 += 32) {
+        ushort ab0[16], ab1[16];
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)latbase, 512 * 2, M, x_pitch,
+                                                   (int2)(k0, m0), ab0);
+        if (has_m1)
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)latbase, 512 * 2, M, x_pitch,
+                                                       (int2)(k0, m0 + 8), ab1);
+        const short8 x00 = as_short8(vload8(0, &ab0[0]));
+        const short8 x01 = as_short8(vload8(0, &ab0[8]));
+        short8 x10 = x00, x11 = x01;
+        if (has_m1) {
+            x10 = as_short8(vload8(0, &ab1[0]));
+            x11 = as_short8(vload8(0, &ab1[8]));
+        }
+        {
+            const global uint4* wp = (const global uint4*)(wrow0 + k0);
+            const int8 w0 = as_int8((uint8)(wp[0], wp[1]));
+            const int8 w1 = as_int8((uint8)(wp[2], wp[3]));
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c00);
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c00);
+            if (has_m1) {
+                c10 = intel_sub_group_bf16_bf16_matrix_mad_k16(x10, w0, c10);
+                c10 = intel_sub_group_bf16_bf16_matrix_mad_k16(x11, w1, c10);
+            }
+        }
+        {
+            const global uint4* wp = (const global uint4*)(wrow1 + k0);
+            const int8 w0 = as_int8((uint8)(wp[0], wp[1]));
+            const int8 w1 = as_int8((uint8)(wp[2], wp[3]));
+            c01 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c01);
+            c01 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c01);
+            if (has_m1) {
+                c11 = intel_sub_group_bf16_bf16_matrix_mad_k16(x10, w0, c11);
+                c11 = intel_sub_group_bf16_bf16_matrix_mad_k16(x11, w1, c11);
+            }
+        }
+    }
+    global ushort* ybase = out + (long)h * 256;
+    const long y_stride = (long)H * 256;
+    if (col0 < 256) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m0 + r;
+            if (row < M) ybase[(long)row * y_stride + col0] = g5_f2bf(c00[r]);
+            const int row1 = row + 8;
+            if (has_m1 && row1 < M) ybase[(long)row1 * y_stride + col0] = g5_f2bf(c10[r]);
+        }
+    }
+    if (col1 < 256) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m0 + r;
+            if (row < M) ybase[(long)row * y_stride + col1] = g5_f2bf(c01[r]);
+            const int row1 = row + 8;
+            if (has_m1 && row1 < M) ybase[(long)row1 * y_stride + col1] = g5_f2bf(c11[r]);
+        }
+    }
 }
