@@ -52,7 +52,7 @@ public:
     // weight-streaming reads across the memory-bound GEMMs (the dominant prefill cost). All row-parallel
     // kernels tile arbitrarily in M; the KDA recurrence iterates rows serially in order inside the kernel,
     // so results are chunk-size independent by construction.
-    static constexpr int kMaxPrefill = 2048;
+    static constexpr int kMaxPrefill = 8192;
 
     Glm5NextModel(const std::string& model_dir, const Glm5NextOptions& opt);
     Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const Glm5NextOptions& opt);
@@ -72,6 +72,10 @@ public:
     void rollback(int keep_pos);
     void reset();
     void prepare_prefill_rows(int rows);
+    // Prefill scratch planning: whether `rows` fits in free VRAM plus a temporary loan of the
+    // expert slab tail, and releasing that loan (shrinking back to decode scratch) after prefill.
+    bool can_prepare_prefill_rows(int rows) const;
+    void end_prefill_loan();
 
     const Glm5NextConfig& config() const { return cfg_; }
     int max_seq_len() const { return opt_.max_seq_len; }

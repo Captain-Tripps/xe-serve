@@ -6,6 +6,7 @@
 #include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
 #include "exl3_dense_dec_sk.hpp"
+#include "exl3_dense_prefill.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
 #include "vram_reserve.hpp"
@@ -144,6 +145,8 @@ struct Exl3Kernels {
     ze_kernel_handle_t moe_dec_b3 = nullptr;
     ze_kernel_handle_t dp_gemm_grp = nullptr;
     bool dp_strip_ok = false;
+    Exl3DpKernels dp_dense{};
+    bool dp_dense_ok = false;
     Exl3DecSk sk;
 
     void load(L0Runtime& rt, const std::string& kernel_dir) {
@@ -184,9 +187,40 @@ struct Exl3Kernels {
                 }
                 dp_gemm_grp = rt.try_get_kernel(dp_mod, "exl3_dp_gemm_i8_grp");
                 if (!dp_gemm_grp) dp_strip_ok = false;
+                dp_dense.module = dp_mod;
+                dp_dense.prep_f16 = input_had128;
+                dp_dense.prep_i8 = in_i8;
+                {
+                    ze_device_properties_t props{};
+                    props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+                    if (zeDeviceGetProperties(rt.device_, &props) == ZE_RESULT_SUCCESS && props.numSlices > 0 &&
+                        props.numSubslicesPerSlice > 0) {
+                        dp_dense.cores = static_cast<int>(props.numSlices * props.numSubslicesPerSlice);
+                    }
+                }
+                static constexpr const char* kAllBits[kExl3NumAllBitrates] = {"b4", "b5", "b6", "b7", "b8",
+                                                                              "b10", "b12", "b14", "b16"};
+                for (size_t i = 0; i < dp_dense.strip_f16.size(); ++i) {
+                    dp_dense.strip_f16[i] =
+                        rt.try_get_kernel(dp_mod, std::string("exl3_dp_strip_f16_") + kAllBits[i]);
+                }
+                dp_dense.gemm_f16 = rt.try_get_kernel(dp_mod, "exl3_dp_gemm_f16");
+                for (size_t i = 0; i < dp_dense.strip_i8.size(); ++i) {
+                    dp_dense.strip_i8[i] =
+                        rt.try_get_kernel(dp_mod, std::string("exl3_dp_strip_i8_") + kI8Bits[i]);
+                }
+                dp_dense.gemm_i8 = rt.try_get_kernel(dp_mod, "exl3_dp_gemm_i8");
+                dp_dense_ok = dp_dense.ready() && dp_dense.gemm_i8 != nullptr && dp_dense.prep_f16 != nullptr &&
+                              dp_dense.prep_i8 != nullptr;
+                if (dp_dense_ok) {
+                    for (auto k : dp_dense.strip_f16) if (!k) dp_dense_ok = false;
+                    for (auto k : dp_dense.strip_i8) if (!k) dp_dense_ok = false;
+                }
             } catch (const std::exception&) {
                 dp_strip_ok = false;
                 dp_mod = nullptr;
+                dp_dense = Exl3DpKernels{};
+                dp_dense_ok = false;
             }
         }
         sk = exl3_dec_sk_load(rt, mod128);
@@ -446,10 +480,26 @@ struct Glm5NextModel::Impl {
     // expert slab is sized without it (the runtime reserve covers the one-time growth).
     static constexpr int kSmallRows = 31;
     static constexpr int kIxTileRows = 64;
+    struct ScratchAlloc {
+        void* p = nullptr;
+        size_t bytes = 0;
+        bool loaned = false;
+    };
     int scratch_rows_ = 0;
     bool scratch_has_grouped_ = false;
     bool defer_prefill_scratch_ = false;
-    std::vector<std::pair<void*, size_t>> scratch_allocs_;
+    std::vector<ScratchAlloc> scratch_allocs_;
+    // Prefill scratch may temporarily borrow the tail of the persistent expert slab so a wide
+    // chunk fits without evicting the whole cache; the loan is released after prefill.
+    static constexpr int kLoanMinKeepSlots = 16;
+    static constexpr size_t kLoanPadBytes = 64ULL * 1024;
+    int loan_slots_ = 0;
+    uint8_t* loan_base_ = nullptr;
+    size_t loan_cap_ = 0;
+    size_t loan_used_ = 0;
+    size_t scratch_dev_bytes_ = 0;
+    bool exl3_dp_enable_ = true;
+    int decode_promote_ = 2;
     void* ids = nullptr;
     void* positions = nullptr;
     void* x_hc = nullptr;
@@ -471,8 +521,10 @@ struct Glm5NextModel::Impl {
     void* topk_groups = nullptr;
     void* topk_phys = nullptr;
     void* ix_score = nullptr;
+    void* ix_qt = nullptr;
     void* gate_f32 = nullptr;
     void* exl3_a = nullptr;
+    void* exl3_dp_strip_buf = nullptr;
     void* exl3_xi8 = nullptr;
     void* exl3_sx = nullptr;
     void* exl3_xhat = nullptr;
@@ -494,8 +546,60 @@ struct Glm5NextModel::Impl {
     ze_event_handle_t router_ev = nullptr;
     ze_event_handle_t router_ev_spare = nullptr;
     bool router_ev_armed = false;
+    // Kernel handles resolved once in load_all so the hot layer loop never builds strings or probes maps.
+    struct Kernels {
+        ze_kernel_handle_t bf16_linear_xmx = nullptr;
+        ze_kernel_handle_t bf16_linear_xmx_blk = nullptr;
+        ze_kernel_handle_t bf16_linear_r4 = nullptr;
+        ze_kernel_handle_t bf16_to_f32 = nullptr;
+        ze_kernel_handle_t fp8_linear_small = nullptr;
+        ze_kernel_handle_t fp8_linear = nullptr;
+        ze_kernel_handle_t router_topk_small = nullptr;
+        ze_kernel_handle_t router_topk = nullptr;
+        ze_kernel_handle_t hc_mix_small = nullptr;
+        ze_kernel_handle_t hc_mix = nullptr;
+        ze_kernel_handle_t hc_mix_x4_small = nullptr;
+        ze_kernel_handle_t hc_mix_x4 = nullptr;
+        ze_kernel_handle_t hc_pre_small = nullptr;
+        ze_kernel_handle_t hc_pre = nullptr;
+        ze_kernel_handle_t hc_post_small = nullptr;
+        ze_kernel_handle_t hc_post = nullptr;
+        ze_kernel_handle_t rmsnorm_small = nullptr;
+        ze_kernel_handle_t rmsnorm = nullptr;
+        ze_kernel_handle_t swiglu_small = nullptr;
+        ze_kernel_handle_t swiglu = nullptr;
+        ze_kernel_handle_t moe_swiglu_rot_slab = nullptr;
+        ze_kernel_handle_t moe_accum_block = nullptr;
+        ze_kernel_handle_t moe_finish_bf16 = nullptr;
+        ze_kernel_handle_t moe_combine = nullptr;
+        ze_kernel_handle_t moe_acc_expert = nullptr;
+        ze_kernel_handle_t moe_finish_shared = nullptr;
+        ze_kernel_handle_t kda_conv_silu_small = nullptr;
+        ze_kernel_handle_t kda_conv_silu = nullptr;
+        ze_kernel_handle_t kda_conv_commit_small = nullptr;
+        ze_kernel_handle_t kda_conv_commit = nullptr;
+        ze_kernel_handle_t kda_step_small = nullptr;
+        ze_kernel_handle_t kda_step = nullptr;
+        ze_kernel_handle_t kda_norm_gate_small = nullptr;
+        ze_kernel_handle_t kda_norm_gate = nullptr;
+        ze_kernel_handle_t index_compress4 = nullptr;
+        ze_kernel_handle_t layernorm = nullptr;
+        ze_kernel_handle_t index_expand4 = nullptr;
+        ze_kernel_handle_t mla_qback_small = nullptr;
+        ze_kernel_handle_t mla_qback = nullptr;
+        ze_kernel_handle_t mla_vproj_small = nullptr;
+        ze_kernel_handle_t mla_vproj = nullptr;
+        ze_kernel_handle_t hc_mean_small = nullptr;
+        ze_kernel_handle_t hc_mean = nullptr;
+        ze_kernel_handle_t embed_expand = nullptr;
+        ze_kernel_handle_t indexer_score = nullptr;
+        ze_kernel_handle_t ix_q_tiles = nullptr;
+        ze_kernel_handle_t indexer_score_xmx = nullptr;
+        ze_kernel_handle_t topk_sorted = nullptr;
+        ze_kernel_handle_t sparse_attn = nullptr;
+        ze_kernel_handle_t exl3_repack_expert = nullptr;
+    } k_;
     // Optional split-KV sparse attention (used when the kernel pack provides it).
-    ze_kernel_handle_t sparse_attn_k = nullptr;
     ze_kernel_handle_t sa_split_k = nullptr;
     ze_kernel_handle_t sa_split_s2 = nullptr;
     void* sa_mid_o = nullptr;
@@ -517,6 +621,7 @@ struct Glm5NextModel::Impl {
     struct HostSlot {
         uint64_t key = UINT64_MAX;
         uint64_t tick = 0;
+        uint32_t dec_hits = 0;
         bool occupied = false;
         G5Linear::Kind kind = G5Linear::Kind::None;
         int g_bits2 = 0, u_bits2 = 0, d_bits2 = 0;
@@ -662,6 +767,15 @@ struct Glm5NextModel::Impl {
                 else throw std::runtime_error("Fail-closed: XE_GLM5_SOLOSPEC must be 0 or 1 (got '" + v + "')");
             }
         }
+        if (const char* dp = std::getenv("XE_GLM5_DECODE_PROMOTE")) {
+            if (dp[0] != '\0') {
+                const std::string v(dp);
+                if (v == "0") decode_promote_ = 0;
+                else if (v == "1") decode_promote_ = 1;
+                else if (v == "2") decode_promote_ = 2;
+                else throw std::runtime_error("Fail-closed: XE_GLM5_DECODE_PROMOTE must be 0, 1, or 2 (got '" + v + "')");
+            }
+        }
     }
 
     ~Impl() {
@@ -700,12 +814,11 @@ struct Glm5NextModel::Impl {
         free_host_buf(pre_pw_h);
         free_host_buf(pre_ord_h);
         free_host_buf(pre_tab_h);
-        if (pre_wq) { rt.free_device(pre_wq, pre_wq_bytes); pre_wq = nullptr; pre_wq_bytes = 0; }
         if (sa_mid_o) { rt.free_device(sa_mid_o, sa_mid_o_bytes); sa_mid_o = nullptr; sa_mid_o_bytes = 0; }
         if (sa_mid_ml) { rt.free_device(sa_mid_ml, sa_mid_ml_bytes); sa_mid_ml = nullptr; sa_mid_ml_bytes = 0; }
         if (lmhead_tmp) { rt.free_device(lmhead_tmp, lmhead_tmp_elems * 2); lmhead_tmp = nullptr; lmhead_tmp_elems = 0; }
-        for (auto& p : scratch_allocs_) {
-            if (p.first) rt.free_device(p.first, p.second);
+        for (auto& a : scratch_allocs_) {
+            if (a.p && !a.loaned) rt.free_device(a.p, a.bytes);
         }
         scratch_allocs_.clear();
         if (h_moe_meta) { rt.free_host(h_moe_meta); h_moe_meta = nullptr; }
@@ -723,10 +836,65 @@ struct Glm5NextModel::Impl {
         if (expert_slab) { rt.free_device(expert_slab, (size_t)expert_slab_bytes); expert_slab = nullptr; }
     }
 
-    ze_kernel_handle_t KG(const char* name) const { return rt.get_kernel(mod_glm, name); }
-    ze_kernel_handle_t KG128(const char* name) const { return mod_glm128 ? rt.get_kernel(mod_glm128, name) : rt.get_kernel(mod_glm, name); }
-    ze_kernel_handle_t KD(const char* name) const { return rt.get_kernel(mod_ds, name); }
-    ze_kernel_handle_t KD128(const char* name) const { return mod_ds128 ? rt.get_kernel(mod_ds128, name) : rt.get_kernel(mod_ds, name); }
+    void load_kernels() {
+        auto kg = [&](const char* n) { return rt.get_kernel(mod_glm, n); };
+        auto kg128 = [&](const char* n) { return mod_glm128 ? rt.get_kernel(mod_glm128, n) : rt.get_kernel(mod_glm, n); };
+        auto kd = [&](const char* n) { return rt.get_kernel(mod_ds, n); };
+        auto kd128 = [&](const char* n) { return mod_ds128 ? rt.get_kernel(mod_ds128, n) : rt.get_kernel(mod_ds, n); };
+        auto kdt = [&](const char* n) { return rt.try_get_kernel(mod_ds, n); };
+        k_.bf16_linear_xmx = kd("dsv41_bf16_linear_xmx");
+        k_.bf16_linear_xmx_blk = kdt("dsv41_bf16_linear_xmx_blk");
+        k_.bf16_linear_r4 = kd128("dsv41_bf16_linear_r4");
+        k_.bf16_to_f32 = kd("dsv41_bf16_to_f32");
+        k_.fp8_linear_small = kg128("glm5_fp8w128_linear_bf16");
+        k_.fp8_linear = kg("glm5_fp8w128_linear_bf16");
+        k_.router_topk_small = kg128("glm5_router_topk_sigmoid");
+        k_.router_topk = kg("glm5_router_topk_sigmoid");
+        k_.hc_mix_small = kd128("dsv41_hc_mix_sinkhorn");
+        k_.hc_mix = kd("dsv41_hc_mix_sinkhorn");
+        k_.hc_mix_x4_small = kd128("dsv41_hc_mix_sinkhorn_x4");
+        k_.hc_mix_x4 = kd("dsv41_hc_mix_sinkhorn_x4");
+        k_.hc_pre_small = kd128("dsv41_hc_pre");
+        k_.hc_pre = kd("dsv41_hc_pre");
+        k_.hc_post_small = kd128("dsv41_hc_post");
+        k_.hc_post = kd("dsv41_hc_post");
+        k_.rmsnorm_small = kd128("dsv41_rmsnorm_bf16");
+        k_.rmsnorm = kd("dsv41_rmsnorm_bf16");
+        k_.swiglu_small = kd128("dsv41_swiglu");
+        k_.swiglu = kd("dsv41_swiglu");
+        k_.moe_swiglu_rot_slab = kd128("dsv41_moe_swiglu_rot_slab");
+        k_.moe_accum_block = kd("dsv41_moe_accum_block_bf16");
+        k_.moe_finish_bf16 = kd("dsv41_moe_finish_bf16");
+        k_.moe_combine = kd128("dsv41_moe_combine");
+        k_.moe_acc_expert = kg("glm5_moe_acc_expert_bf16");
+        k_.moe_finish_shared = kg("glm5_moe_finish_shared_bf16");
+        k_.kda_conv_silu_small = kg128("glm5_kda_conv_silu_bf16");
+        k_.kda_conv_silu = kg("glm5_kda_conv_silu_bf16");
+        k_.kda_conv_commit_small = kg128("glm5_kda_conv_commit_bf16");
+        k_.kda_conv_commit = kg("glm5_kda_conv_commit_bf16");
+        k_.kda_step_small = kg128("glm5_kda_step_f32");
+        k_.kda_step = kg("glm5_kda_step_f32");
+        k_.kda_norm_gate_small = kg128("glm5_kda_norm_gate_bf16");
+        k_.kda_norm_gate = kg("glm5_kda_norm_gate_bf16");
+        k_.index_compress4 = kg("glm5_index_compress4_bf16");
+        k_.layernorm = kg("glm5_layernorm_bf16");
+        k_.index_expand4 = kg("glm5_index_expand4_bf16");
+        k_.mla_qback_small = kg128("glm5_mla_qback_bf16");
+        k_.mla_qback = kg("glm5_mla_qback_bf16");
+        k_.mla_vproj_small = kg128("glm5_mla_vproj_bf16");
+        k_.mla_vproj = kg("glm5_mla_vproj_bf16");
+        k_.hc_mean_small = kg128("glm5_hc_mean_bf16");
+        k_.hc_mean = kg("glm5_hc_mean_bf16");
+        k_.embed_expand = kd("dsv41_embed_expand");
+        k_.indexer_score = kd("dsv41_indexer_score");
+        k_.ix_q_tiles = kdt("dsv41_ix_q_tiles");
+        k_.indexer_score_xmx = kdt("dsv41_indexer_score_xmx");
+        k_.topk_sorted = kd("dsv41_topk_sorted");
+        k_.exl3_repack_expert = kdt("dsv41_exl3_repack_expert");
+        ze_module_handle_t ds128 = mod_ds128 ? mod_ds128 : mod_ds;
+        k_.sparse_attn = rt.try_get_kernel(ds128, "dsv41_sparse_attn");
+        if (!k_.sparse_attn) k_.sparse_attn = rt.get_kernel(ds128, "dsv41_sparse_attn");
+    }
 
     static uint64_t expert_key(int layer, int e, int E) { return (uint64_t)layer * (uint64_t)E + (uint64_t)e; }
     static uint64_t align256(uint64_t x) { return (x + 255ULL) & ~255ULL; }
@@ -734,21 +902,59 @@ struct Glm5NextModel::Impl {
     void launch_linear(const G5Linear& l, const void* x, void* y, int M, bool out_f32 = false) {
         need(M >= 1 && M <= kMaxPrefill, "internal linear row count outside 1.." + std::to_string(kMaxPrefill));
         if (l.kind == G5Linear::Kind::BF16) {
-            if (M >= 8 && (l.K % 16 == 0)) {
-                rt.launch(KD("dsv41_bf16_linear_xmx"), (uint32_t)((l.N + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
+            if (M >= 32 && (l.K % 32 == 0) && l.N >= 128 && k_.bf16_linear_xmx_blk != nullptr) {
+                const int mg = (M + 31) / 32, ng = (l.N + 127) / 128;
+                rt.launch(k_.bf16_linear_xmx_blk, (uint32_t)(mg * ng), 1u, 1u, 128u, 1u, 1u,
+                          x, l.w, y, M, l.N, l.K, l.K, out_f32 ? 1 : 0);
+            } else if (M >= 8 && (l.K % 16 == 0)) {
+                rt.launch(k_.bf16_linear_xmx, (uint32_t)((l.N + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
                           128u, 1u, 1u, x, l.w, y, M, l.N, l.K, l.K, out_f32 ? 1 : 0);
             } else {
-                rt.launch(KD128("dsv41_bf16_linear_r4"), (uint32_t)((l.N + 15) / 16), (uint32_t)((M + 7) / 8), 1u,
+                rt.launch(k_.bf16_linear_r4, (uint32_t)((l.N + 15) / 16), (uint32_t)((M + 7) / 8), 1u,
                           64u, 1u, 1u, x, l.w, y, M, l.N, l.K, l.K, out_f32 ? 1 : 0);
             }
         } else if (l.kind == G5Linear::Kind::FP8) {
             need(!out_f32, "FP8 linear helper currently outputs BF16");
-            rt.launch(M <= 16 ? KG128("glm5_fp8w128_linear_bf16") : KG("glm5_fp8w128_linear_bf16"),
+            rt.launch(M <= 16 ? k_.fp8_linear_small : k_.fp8_linear,
                       (uint32_t)l.N * 16u, (uint32_t)M, 1u, 16u, 1u, 1u, x, l.w, l.scales, y, M, l.N, l.K, 0);
         } else if (l.kind == G5Linear::Kind::EXL3) {
             const int slot = exl3_bits2_index(l.bits2);
             need(slot >= 0, "missing EXL3 decode kernel bits2=" + std::to_string(l.bits2));
             need((size_t)M * (size_t)l.K <= exl3_a_elems, "EXL3 activation scratch overflow K=" + std::to_string(l.K));
+            if (!out_f32 && exl3_dp_enable_ && exk.dp_dense_ok && exl3_dp_strip_buf != nullptr &&
+                exl3_dp_shape_ok(l.N, l.K)) {
+                const Exl3PrefillDtype pol = exl3_prefill_i8_ ? Exl3PrefillDtype::Int8 : Exl3PrefillDtype::Fp16;
+                const Exl3DpPath dp_path = exl3_dp_choose(pol, true, l.bits2, M, l.N, l.K, false);
+                if (dp_path == Exl3DpPath::StripInt8 || dp_path == Exl3DpPath::StripFp16) {
+                    Exl3DpScratch s{};
+                    s.strip = exl3_dp_strip_buf;
+                    if (dp_path == Exl3DpPath::StripInt8) {
+                        s.a_i8 = exl3_xi8;
+                        s.sx = exl3_sx;
+                        s.xhat = exl3_xhat;
+                        need(s.a_i8 != nullptr && s.sx != nullptr && s.xhat != nullptr,
+                             "EXL3 INT8 strip scratch missing");
+                    } else {
+                        s.a_f16 = exl3_a;
+                    }
+                    Exl3DpPart p{};
+                    p.x = x;
+                    p.suh = l.suh;
+                    p.w_pack = l.pack;
+                    p.svh = l.svh;
+                    p.out = y;
+                    p.M = M;
+                    p.N = l.N;
+                    p.K = l.K;
+                    p.bits2 = l.bits2;
+                    p.ldc = l.N;
+                    p.col_off = 0;
+                    p.apply_h128 = 1;
+                    p.prep_done = false;
+                    exl3_dp_launch_part(rt, exk.dp_dense, s, dp_path, p);
+                    return;
+                }
+            }
             if (!out_f32 && M >= 32 && exk.in_i8 != nullptr && exk.pre_i8[(size_t)slot] != nullptr && exl3_xi8 != nullptr) {
                 rt.launch(exk.in_i8, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
                           const_cast<void*>(x), l.suh, exl3_xi8, exl3_sx, exl3_xhat, M, l.K);
@@ -780,7 +986,7 @@ struct Glm5NextModel::Impl {
                         exl3_dense_dec_launch(rt, exk.sk, exk.dec[(size_t)slot], l.bits2, exl3_a, l.pack, l.svh,
                                               lmhead_tmp, rows, l.N, l.K, 1, false);
                         const int tot = rows * l.N;
-                        rt.launch(KD("dsv41_bf16_to_f32"), (uint32_t)((tot + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                        rt.launch(k_.bf16_to_f32, (uint32_t)((tot + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                                   lmhead_tmp, yr, tot);
                     }
                 } else {
@@ -795,14 +1001,18 @@ struct Glm5NextModel::Impl {
 
     void launch_router(const void* x, void* logits_f32, int M, const LayerW& lw) {
         const int E = cfg.routed_experts;
-        if (M >= 8 && (cfg.hidden % 16 == 0)) {
-            rt.launch(KD("dsv41_bf16_linear_xmx"), (uint32_t)((E + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
+        if (M >= 32 && (cfg.hidden % 32 == 0) && E >= 128 && k_.bf16_linear_xmx_blk != nullptr) {
+            const int mg = (M + 31) / 32, ng = (E + 127) / 128;
+            rt.launch(k_.bf16_linear_xmx_blk, (uint32_t)(mg * ng), 1u, 1u, 128u, 1u, 1u,
+                      x, lw.mlp.router_w, logits_f32, M, E, cfg.hidden, cfg.hidden, 1);
+        } else if (M >= 8 && (cfg.hidden % 16 == 0)) {
+            rt.launch(k_.bf16_linear_xmx, (uint32_t)((E + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
                       128u, 1u, 1u, x, lw.mlp.router_w, logits_f32, M, E, cfg.hidden, cfg.hidden, 1);
         } else {
-            rt.launch(KD128("dsv41_bf16_linear_r4"), (uint32_t)((E + 15) / 16), (uint32_t)((M + 7) / 8), 1u,
+            rt.launch(k_.bf16_linear_r4, (uint32_t)((E + 15) / 16), (uint32_t)((M + 7) / 8), 1u,
                       64u, 1u, 1u, x, lw.mlp.router_w, logits_f32, M, E, cfg.hidden, cfg.hidden, 1);
         }
-        rt.launch(M <= 16 ? KG128("glm5_router_topk_sigmoid") : KG("glm5_router_topk_sigmoid"),
+        rt.launch(M <= 16 ? k_.router_topk_small : k_.router_topk,
                   (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
                   logits_f32, lw.mlp.router_bias, route_ids, route_w, M, E, cfg.experts_per_token,
                   cfg.routed_scaling_factor, 1);
@@ -861,8 +1071,7 @@ struct Glm5NextModel::Impl {
         slab_slot_stride = align256(off);
 
         use_bcs = rt.init_copy_engine(6);
-        gpu_repack_ok = exl3 && (H % 128 == 0) && (I % 128 == 0) &&
-                        (rt.try_get_kernel(mod_ds, "dsv41_exl3_repack_expert") != nullptr);
+        gpu_repack_ok = exl3 && (H % 128 == 0) && (I % 128 == 0) && k_.exl3_repack_expert != nullptr;
 
         const int total_stage_experts = sparse_layers * cfg.routed_experts;
         stage_cap_slots = std::max(1, std::min(8, total_stage_experts));
@@ -1030,6 +1239,7 @@ struct Glm5NextModel::Impl {
             vs.occupied = false;
             ++stat_evictions;
         }
+        vs.dec_hits = 0;
         return best;
     }
 
@@ -1042,10 +1252,12 @@ struct Glm5NextModel::Impl {
 
     int alloc_slab_slot(const std::unordered_set<uint64_t>& pinned_keys, bool& need_drain_before_write,
                         std::vector<DemoteVictim>& demote_list) {
-        if (slab_free_cursor < slab_cap_slots) {
+        const int cap = slab_cap_slots - loan_slots_;
+        if (cap <= 0) throw std::runtime_error("Fail-closed glm5_next: expert slab fully lent to prefill scratch");
+        if (slab_free_cursor < cap) {
             return slab_free_cursor++;
         }
-        const int n = slab_cap_slots;
+        const int n = cap;
         const int probe = std::min(n, 64);
         int best = -1;
         uint64_t best_tick = UINT64_MAX;
@@ -1104,7 +1316,7 @@ struct Glm5NextModel::Impl {
                 const DemoteVictim& dv = demote_list[di];
                 const int hs = alloc_host_slot(busy_host_slots);
                 HostSlot& h = host_slots[(size_t)hs];
-                h.key = dv.key; h.tick = ++expert_tick; h.occupied = true;
+                h.key = dv.key; h.tick = ++expert_tick; h.occupied = true; h.dec_hits = 0;
                 h.kind = dv.kind; h.g_bits2 = dv.g_bits2; h.u_bits2 = dv.u_bits2; h.d_bits2 = dv.d_bits2;
                 host_slot_map[dv.key] = hs;
                 host_bytes += slab_slot_stride;
@@ -1123,7 +1335,7 @@ struct Glm5NextModel::Impl {
         for (const DemoteVictim& dv : demote_list) {
             const int hs = alloc_host_slot(busy_host_slots);
             HostSlot& h = host_slots[(size_t)hs];
-            h.key = dv.key; h.tick = ++expert_tick; h.occupied = true;
+            h.key = dv.key; h.tick = ++expert_tick; h.occupied = true; h.dec_hits = 0;
             h.kind = dv.kind; h.g_bits2 = dv.g_bits2; h.u_bits2 = dv.u_bits2; h.d_bits2 = dv.d_bits2;
             host_slot_map[dv.key] = hs;
             host_bytes += slab_slot_stride;
@@ -1178,6 +1390,7 @@ struct Glm5NextModel::Impl {
                 busy_host_slots.insert(hs);
                 host_slot_map.erase(hit);
                 host_slots[(size_t)hs].occupied = false;
+                host_slots[(size_t)hs].dec_hits = 0;
                 host_bytes -= slab_slot_stride;
                 ++stat_host_hits;
             } else {
@@ -1241,7 +1454,7 @@ struct Glm5NextModel::Impl {
         if (!cold_pos.empty()) {
             const auto tc0 = std::chrono::steady_clock::now();
             const size_t chunk_cap = (size_t)std::max(1, stage_cap_slots);
-            ze_kernel_handle_t k_repack = gpu_repack_ok ? KD("dsv41_exl3_repack_expert") : nullptr;
+            ze_kernel_handle_t k_repack = gpu_repack_ok ? k_.exl3_repack_expert : nullptr;
             for (size_t c0 = 0; c0 < cold_pos.size(); c0 += chunk_cap) {
                 const size_t c1 = std::min(cold_pos.size(), c0 + chunk_cap);
                 const size_t cn = c1 - c0;
@@ -1457,7 +1670,6 @@ struct Glm5NextModel::Impl {
         pre_pw = rt.alloc_device(Pmax * 4, 64);
         pre_ord = rt.alloc_device(Pmax * 4, 64);
         pre_tab = rt.alloc_device(pre_tab_cap * 4, 64);
-        sparse_attn_k = rt.try_get_kernel(mod_ds128, "dsv41_sparse_attn");
         static const char* kSplitName = "dsv41_sparse_attn_split";
         static const char* kSplitS2Name = "dsv41_sparse_attn_split_s2";
         sa_split_k = rt.try_get_kernel(mod_ds128, std::string(kSplitName));
@@ -1521,8 +1733,12 @@ struct Glm5NextModel::Impl {
         push((size_t)M * kg * 4);                     // topk_groups
         push((size_t)M * (kg * cfg.index_kpool + cfg.index_kpool - 1) * 4); // topk_phys
         push((size_t)ix_rows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2) * 4); // ix_score
+        push((size_t)kIxTileRows * (size_t)cfg.index_heads * (size_t)cfg.index_head_dim * 2); // ix_qt
         push((size_t)M * cfg.index_head_dim * 4);     // gate_f32
         push((size_t)M * max_exl3_k * 2);             // exl3_a
+        if (exl3) {
+            push(exl3_dp_scratch_bytes());            // exl3_dp_strip
+        }
         if (exl3 && (max_exl3_k % 128 == 0)) {
             const size_t n_blk = (size_t)(max_exl3_k / 128);
             push((size_t)M * max_exl3_k);             // exl3_xi8
@@ -1549,11 +1765,11 @@ struct Glm5NextModel::Impl {
             dummy.max_np = 4096;
             dummy.max_dec = 512;
             dummy.max_q = 4096;
-            dummy.max_items = 0;
+            dummy.max_items = 8;
             const Dsv41MoeScratchSizes z = dsv41_moe_scratch_sizes(dummy, H, cfg.moe_intermediate);
             push(z.q8); push(z.sx); push(z.xh);
             push(z.gp); push(z.up); push(z.a8d); push(z.sxd); push(z.xhd);
-            push(z.a_g); push(z.a_u); push(z.a_d);
+            push(z.a_g); push(z.a_u); push(z.a_d); push(z.wq);
         }
         return s;
     }
@@ -1565,20 +1781,60 @@ struct Glm5NextModel::Impl {
         return total;
     }
 
-    void alloc_scratch_arena(int M, bool grouped, std::vector<std::pair<void*, size_t>>& out) {
+    static size_t plan_scratch_dev_bytes(const std::vector<size_t>& sizes, size_t avail_dev) {
+        size_t used = 0;
+        for (size_t b : sizes) {
+            if (b <= avail_dev - used) used += b;
+        }
+        return used;
+    }
+
+    uint64_t scratch_avail_dev() const {
+        const uint64_t total = rt.total_vram_bytes_;
+        if (total == 0) return 0;
+        const uint64_t used = rt.alloc_device_bytes_.load();
+        const uint64_t used_after = used > scratch_dev_bytes_ ? used - scratch_dev_bytes_ : 0;
+        const uint64_t reserve = vram_reserve_bytes();
+        const uint64_t keep = 64ULL << 20;
+        return total > used_after + reserve + keep ? total - used_after - reserve - keep : 0;
+    }
+
+    int max_loan_slots() const {
+        return std::max(0, slab_cap_slots - std::max(kLoanMinKeepSlots, cfg.experts_per_token));
+    }
+
+    void alloc_scratch_arena(int M, bool grouped, std::vector<ScratchAlloc>& out, size_t dev_budget) {
         const auto sizes = scratch_sizes(M, grouped);
         size_t si = 0;
+        size_t dev_used = 0;
+        loan_used_ = 0;
+        scratch_dev_bytes_ = 0;
         auto A = [&]() -> void* {
             const size_t b = sizes[si++];
-            void* p = rt.alloc_device(b, 64);
-            out.push_back({p, b});
+            if (b <= dev_budget - dev_used) {
+                void* p = rt.alloc_device(b, 64);
+                dev_used += b;
+                scratch_dev_bytes_ += b;
+                out.push_back({p, b, false});
+                return p;
+            }
+            const size_t ab = (b + 63ULL) & ~63ULL;
+            need(loan_base_ != nullptr && loan_used_ + ab <= loan_cap_,
+                 "glm5_next prefill scratch exceeds VRAM and loan region");
+            void* p = loan_base_ + loan_used_;
+            loan_used_ += ab;
+            out.push_back({p, b, true});
             return p;
         };
         exl3_xi8 = exl3_sx = exl3_xhat = nullptr;
+        exl3_dp_strip_buf = nullptr;
+        ix_qt = nullptr;
         moe_a_g = moe_a_u = moe_gp = moe_up = moe_a_d = moe_yp = nullptr;
         moe_tok = moe_pw = moe_ord = moe_pslot = moe_grp = nullptr;
         pre_q8 = pre_sx = pre_xh = pre_gp = pre_up = pre_a8d = pre_sxd = pre_xhd = nullptr;
         pre_a_g = pre_a_u = pre_a_d = nullptr;
+        pre_wq = nullptr;
+        pre_wq_bytes = 0;
         ids = A();
         positions = A();
         x_hc = A();
@@ -1600,6 +1856,7 @@ struct Glm5NextModel::Impl {
         topk_groups = A();
         topk_phys = A();
         ix_score = A();
+        ix_qt = A();
         gate_f32 = A();
         exl3_a = A();
         const int max_exl3_k = std::max({cfg.hidden, cfg.dense_intermediate, cfg.moe_intermediate,
@@ -1607,6 +1864,9 @@ struct Glm5NextModel::Impl {
                                          cfg.attention_heads * cfg.v_head_dim,
                                          cfg.attention_heads * cfg.qk_head_dim});
         exl3_a_elems = (size_t)M * (size_t)max_exl3_k;
+        if (exl3) {
+            exl3_dp_strip_buf = A();
+        }
         if (exl3 && (max_exl3_k % 128 == 0)) {
             exl3_xi8 = A();
             exl3_sx = A();
@@ -1637,12 +1897,69 @@ struct Glm5NextModel::Impl {
             pre_a_g = A();
             pre_a_u = A();
             pre_a_d = A();
+            pre_wq = A();
+            pre_wq_bytes = (size_t)8 * (size_t)cfg.hidden * (size_t)cfg.moe_intermediate;
         }
-        const int kg = cfg.index_topk / cfg.index_kpool;
         const int ix_rows = std::min(kIxTileRows, std::max(1, M));
         ix_score_elems = (size_t)ix_rows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2);
         need(si == sizes.size(), "internal scratch layout mismatch");
-        (void)kg;
+    }
+
+    void free_scratch_and_loan() {
+        finish_bcs_demote();
+        rt.sync();
+        for (auto& a : scratch_allocs_) {
+            if (a.p && !a.loaned) rt.free_device(a.p, a.bytes);
+        }
+        scratch_allocs_.clear();
+        scratch_dev_bytes_ = 0;
+        loan_used_ = 0;
+        loan_slots_ = 0;
+        loan_base_ = nullptr;
+        loan_cap_ = 0;
+        scratch_rows_ = 0;
+        scratch_has_grouped_ = false;
+    }
+
+    void begin_prefill_loan(int n_slots) {
+        need(n_slots > 0 && n_slots <= slab_cap_slots, "invalid prefill loan slot count");
+        finish_bcs_demote();
+        rt.sync();
+        const int slot0 = slab_cap_slots - n_slots;
+        uint8_t* base = static_cast<uint8_t*>(expert_slab);
+        std::unordered_set<int> no_busy;
+        for (int s = slot0; s < slab_cap_slots; ++s) {
+            SlabSlot& sl = slab_slots[(size_t)s];
+            if (!sl.occupied) continue;
+            const uint64_t key = sl.key;
+            if (host_cap_slots > 0 && host_slot_map.find(key) == host_slot_map.end()) {
+                const int hs = alloc_host_slot(no_busy);
+                HostSlot& h = host_slots[(size_t)hs];
+                h.key = key;
+                h.tick = ++expert_tick;
+                h.occupied = true;
+                h.dec_hits = 0;
+                h.kind = sl.dev.g.kind;
+                h.g_bits2 = sl.dev.g.bits2;
+                h.u_bits2 = sl.dev.u.bits2;
+                h.d_bits2 = sl.dev.d.bits2;
+                host_slot_map[key] = hs;
+                host_bytes += slab_slot_stride;
+                rt.d2h(host_slot_ptr(hs), base + (uint64_t)s * slab_slot_stride, (size_t)slab_slot_stride);
+            }
+            dev_slot_map.erase(key);
+            dev_expert_bytes -= sl.dev.bytes;
+            ++stat_evictions;
+            sl.occupied = false;
+            sl.key = UINT64_MAX;
+            sl.tick = 0;
+            sl.last_use_epoch = 0;
+        }
+        rt.sync();
+        loan_slots_ = n_slots;
+        loan_base_ = base + (uint64_t)slot0 * slab_slot_stride;
+        loan_cap_ = (size_t)n_slots * (size_t)slab_slot_stride;
+        loan_used_ = 0;
     }
 
     void alloc_scratch() {
@@ -1653,15 +1970,44 @@ struct Glm5NextModel::Impl {
         const uint64_t margin = vram_reserve_bytes();
         defer_prefill_scratch_ = init_reserve >= max_need + margin + (64ULL << 20);
         scratch_allocs_.clear();
+        scratch_dev_bytes_ = 0;
         if (defer_prefill_scratch_) {
-            alloc_scratch_arena(kSmallRows, false, scratch_allocs_);
+            alloc_scratch_arena(kSmallRows, false, scratch_allocs_, std::numeric_limits<size_t>::max());
             scratch_rows_ = kSmallRows;
             scratch_has_grouped_ = false;
         } else {
-            alloc_scratch_arena(kMaxPrefill, grouped_prefill_ok_, scratch_allocs_);
+            alloc_scratch_arena(kMaxPrefill, grouped_prefill_ok_, scratch_allocs_, std::numeric_limits<size_t>::max());
             scratch_rows_ = kMaxPrefill;
             scratch_has_grouped_ = grouped_prefill_ok_;
         }
+    }
+
+    bool can_prepare_scratch_for(int rows) const {
+        need(rows >= 1 && rows <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
+        const bool want_grouped = (rows > kSmallRows) && grouped_prefill_ok_;
+        if (scratch_rows_ >= rows && (!want_grouped || scratch_has_grouped_)) return true;
+        const int new_rows = std::max(rows, kSmallRows);
+        const auto sizes = scratch_sizes(new_rows, want_grouped);
+        size_t total = 0;
+        for (size_t b : sizes) total += b;
+        const uint64_t avail64 = scratch_avail_dev();
+        const size_t avail = avail64 > (uint64_t)std::numeric_limits<size_t>::max()
+                                 ? std::numeric_limits<size_t>::max()
+                                 : (size_t)avail64;
+        const size_t dev_plan = plan_scratch_dev_bytes(sizes, avail);
+        if (dev_plan == total) return true;
+        if (slab_slot_stride == 0 || slab_cap_slots <= 0) return false;
+        const size_t loan_need = total - dev_plan + kLoanPadBytes;
+        const int n = (int)((loan_need + slab_slot_stride - 1) / slab_slot_stride);
+        return n <= max_loan_slots();
+    }
+
+    void end_prefill_loan() {
+        if (loan_slots_ == 0 && scratch_rows_ <= kSmallRows && !scratch_has_grouped_) return;
+        free_scratch_and_loan();
+        alloc_scratch_arena(kSmallRows, false, scratch_allocs_, std::numeric_limits<size_t>::max());
+        scratch_rows_ = kSmallRows;
+        scratch_has_grouped_ = false;
     }
 
     void ensure_scratch_for(int M) {
@@ -1669,15 +2015,36 @@ struct Glm5NextModel::Impl {
         const bool want_grouped = (M > kSmallRows) && grouped_prefill_ok_;
         if (scratch_rows_ >= M && (!want_grouped || scratch_has_grouped_)) return;
         const int new_rows = std::max(M, kSmallRows);
-        const bool new_grouped = want_grouped || scratch_has_grouped_;
-        rt.sync();
-        for (auto& p : scratch_allocs_) {
-            if (p.first) rt.free_device(p.first, p.second);
+        free_scratch_and_loan();
+        const auto sizes = scratch_sizes(new_rows, want_grouped);
+        size_t total = 0;
+        for (size_t b : sizes) total += b;
+        const uint64_t avail64 = scratch_avail_dev();
+        const size_t avail = avail64 > (uint64_t)std::numeric_limits<size_t>::max()
+                                 ? std::numeric_limits<size_t>::max()
+                                 : (size_t)avail64;
+        const size_t dev_plan = plan_scratch_dev_bytes(sizes, avail);
+        if (dev_plan < total) {
+            need(slab_slot_stride > 0 && slab_cap_slots > 0,
+                 "glm5_next prefill scratch exceeds free VRAM with no expert slab to loan");
+            const size_t loan_need = total - dev_plan + kLoanPadBytes;
+            const int n = (int)((loan_need + slab_slot_stride - 1) / slab_slot_stride);
+            const int max_loan = max_loan_slots();
+            need(n <= max_loan,
+                 "glm5_next prefill scratch needs " + std::to_string(total >> 20) + " MiB (" +
+                     std::to_string((total - dev_plan) >> 20) + " MiB over free VRAM) but only " +
+                     std::to_string(max_loan) + " expert slots (" +
+                     std::to_string(((uint64_t)max_loan * slab_slot_stride) >> 20) + " MiB) can be lent");
+            begin_prefill_loan(n);
+            std::fprintf(stderr,
+                         "[glm5_next] stage=[%d,%d) prefill loan: %d slots (%.1f MiB) for %d rows "
+                         "(scratch %.1f MiB, %.1f MiB device)\n",
+                         lb, le, n, (double)n * (double)slab_slot_stride / (1024.0 * 1024.0), new_rows,
+                         (double)total / (1024.0 * 1024.0), (double)dev_plan / (1024.0 * 1024.0));
         }
-        scratch_allocs_.clear();
-        alloc_scratch_arena(new_rows, new_grouped, scratch_allocs_);
+        alloc_scratch_arena(new_rows, want_grouped, scratch_allocs_, avail);
         scratch_rows_ = new_rows;
-        scratch_has_grouped_ = new_grouped;
+        scratch_has_grouped_ = want_grouped;
     }
 
     int Hh() const { return cfg.attention_heads; }
@@ -1729,7 +2096,6 @@ struct Glm5NextModel::Impl {
         mod_glm128 = rt.load_module(opt.kernel_dir, "glm5_next_ops_decode128");
         mod_ds = rt.load_module(opt.kernel_dir, "deepseek_v41_ops");
         mod_ds128 = rt.load_module(opt.kernel_dir, "deepseek_v41_ops_decode128");
-        if (exl3) exk.load(rt, opt.kernel_dir);
         if (const char* pd = std::getenv("XE_EXL3_PREFILL_DTYPE")) {
             if (pd[0] != '\0') {
                 const std::string v(pd);
@@ -1740,15 +2106,22 @@ struct Glm5NextModel::Impl {
         } else if (const char* i8 = std::getenv("XE_EXL3_DENSE_I8")) {
             exl3_prefill_i8_ = !(i8[0] == '0');
         }
+        if (const char* de = std::getenv("XE_EXL3_DENSE_STRIP")) {
+            exl3_dp_enable_ = exl3_dp_parse_enable_env(de);
+        }
+        if (exl3) exk.load(rt, opt.kernel_dir);
+        if (!exl3_dp_enable_) {
+            exk.dp_strip_ok = false;
+            exk.dp_dense_ok = false;
+        }
+        load_kernels();
         grouped_prefill_ok_ = false;
         if (exl3 && (cfg.hidden % 128 == 0) && (cfg.moe_intermediate % 128 == 0) && exk.moe_actq &&
             exk.moe_rot_slab && exk.moe_dec_b3 != nullptr) {
             bool all_ok = true;
             for (auto k : exk.moe_dec_slab) if (!k) all_ok = false;
             for (auto k : exk.moe_pre_i8) if (!k) all_ok = false;
-            if (all_ok && rt.try_get_kernel(mod_ds, "dsv41_swiglu") != nullptr &&
-                rt.try_get_kernel(mod_ds, "dsv41_moe_accum_block_bf16") != nullptr &&
-                rt.try_get_kernel(mod_ds, "dsv41_moe_finish_bf16") != nullptr) {
+            if (all_ok && k_.swiglu && k_.moe_accum_block && k_.moe_finish_bf16) {
                 grouped_prefill_ok_ = true;
             }
         }
@@ -1790,32 +2163,37 @@ struct Glm5NextModel::Impl {
     }
 
     void hc_mix(const HcW& w, const void* x, int M) {
-        rt.launch(M <= 16 ? KD128("dsv41_hc_mix_sinkhorn_x4") : KD("dsv41_hc_mix_sinkhorn_x4"),
-                  (uint32_t)((M + 3) / 4), 1u, 1u, 256u, 1u, 1u,
-                  x, w.fn, w.scale, w.base, hc_pre, hc_post, hc_comb,
-                  kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters, M);
+        if (M < 4) {
+            rt.launch(M <= 16 ? k_.hc_mix_small : k_.hc_mix, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                      x, w.fn, w.scale, w.base, hc_pre, hc_post, hc_comb,
+                      kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
+        } else {
+            rt.launch(M <= 16 ? k_.hc_mix_x4_small : k_.hc_mix_x4, (uint32_t)((M + 3) / 4), 1u, 1u, 256u, 1u, 1u,
+                      x, w.fn, w.scale, w.base, hc_pre, hc_post, hc_comb,
+                      kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters, M);
+        }
     }
 
     void hc_collapse(void* out, int M) {
-        rt.launch(M <= 16 ? KD128("dsv41_hc_pre") : KD("dsv41_hc_pre"),
+        rt.launch(M <= 16 ? k_.hc_pre_small : k_.hc_pre,
                   (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                   x_hc, hc_pre, out, cfg.hidden);
     }
 
     void hc_expand(const void* y, const void* residual, void* out, int M) {
-        rt.launch(M <= 16 ? KD128("dsv41_hc_post") : KD("dsv41_hc_post"),
+        rt.launch(M <= 16 ? k_.hc_post_small : k_.hc_post,
                   (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                   y, residual, hc_post, hc_comb, out, cfg.hidden);
     }
 
     void rmsnorm(const void* x, const void* w, void* y, int rows, int N) {
-        rt.launch(rows <= 16 ? KD128("dsv41_rmsnorm_bf16") : KD("dsv41_rmsnorm_bf16"),
+        rt.launch(rows <= 16 ? k_.rmsnorm_small : k_.rmsnorm,
                   (uint32_t)rows, 1u, 1u, 128u, 1u, 1u,
                   x, w, y, N, N, N, cfg.rms_norm_eps);
     }
 
     void swiglu(const void* g, const void* u, void* out, int rows, int I, const void* rw = nullptr, bool weighted = false) {
-        rt.launch(rows <= 16 ? KD128("dsv41_swiglu") : KD("dsv41_swiglu"),
+        rt.launch(rows <= 16 ? k_.swiglu_small : k_.swiglu,
                   (uint32_t)((I + 15) / 16), (uint32_t)rows, 1u, 16u, 1u, 1u,
                   g, u, rw, out, I, cfg.swiglu_limit, weighted ? 1 : 0);
     }
@@ -1876,7 +2254,7 @@ struct Glm5NextModel::Impl {
                       sb, slab_off_u_w, slab_off_u_svh, slab_off_u_w, slab_off_u_svh, I, H, 1);
         }
         void* a_d_w = (uint8_t*)moe_a_d + (size_t)pa * (size_t)I * 2;
-        rt.launch(KD128("dsv41_moe_swiglu_rot_slab"), (uint32_t)(I / 128), (uint32_t)np, 1u, 16u, 1u, 1u,
+        rt.launch(k_.moe_swiglu_rot_slab, (uint32_t)(I / 128), (uint32_t)np, 1u, 16u, 1u, 1u,
                   (uint8_t*)moe_gp + (size_t)pa * (size_t)I * 2, (uint8_t*)moe_up + (size_t)pa * (size_t)I * 2,
                   (uint8_t*)moe_pw + (size_t)pa * 4, d_slot_w, expert_slab, a_d_w,
                   sb, slab_off_d_aux, np, I, cfg.swiglu_limit, 1);
@@ -1963,9 +2341,10 @@ struct Glm5NextModel::Impl {
         moe_first_[(size_t)n_exp] = q;
         need(q == P, "grouped MoE pair count mismatch");
 
+        const int usable_slots = slab_cap_slots - loan_slots_;
         const bool streaming = (stream_slots >= 2 * kStreamBankSlots) && use_bcs &&
-                               (slab_cap_slots >= kStreamBankSlots);
-        const int wave_max = streaming ? kStreamBankSlots : std::max(1, std::min(slab_cap_slots, n_exp));
+                               (usable_slots >= kStreamBankSlots);
+        const int wave_max = streaming ? kStreamBankSlots : std::max(1, std::min(usable_slots, n_exp));
         Dsv41Exl3PathCfg pcfg;
         pcfg.strip_on = exk.dp_strip_ok && exl3_prefill_i8_;
         pcfg.prefill_i8 = exl3_prefill_i8_;
@@ -1974,10 +2353,7 @@ struct Glm5NextModel::Impl {
         if (!dsv41_moe_plan(moe_first_, wave_max, H, I, bits, pcfg, lim, pre_plan_)) return false;
         if (pre_plan_.max_items > 0) {
             const size_t need_bytes = (size_t)lim.max_strip_items * (size_t)H * (size_t)I;
-            if (!pre_wq) {
-                pre_wq = rt.alloc_device(need_bytes, 64);
-                pre_wq_bytes = need_bytes;
-            }
+            need(pre_wq != nullptr && pre_wq_bytes >= need_bytes, "grouped prefill strip scratch missing");
         }
 
         int32_t* nt = static_cast<int32_t*>(pre_tok_h);
@@ -2001,8 +2377,8 @@ struct Glm5NextModel::Impl {
         kp.pre_i8 = exk.moe_pre_i8;
         kp.strip = exk.dp_strip;
         kp.gemm = exk.dp_gemm_grp;
-        kp.swiglu = KD("dsv41_swiglu");
-        kp.accum = KD("dsv41_moe_accum_block_bf16");
+        kp.swiglu = k_.swiglu;
+        kp.accum = k_.moe_accum_block;
         Dsv41ExpertSlab es;
         es.slab = expert_slab;
         es.slot_bytes = slab_slot_stride;
@@ -2170,7 +2546,7 @@ struct Glm5NextModel::Impl {
             }
             if (w + 1 < n_waves) prepare_wave_meta(w + 1);
         }
-        rt.launch(KD("dsv41_moe_finish_bf16"), (uint32_t)((H + 15) / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
+        rt.launch(k_.moe_finish_bf16, (uint32_t)((H + 15) / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
                   moe_acc, x4, out, M, H);
         for (int bi = 0; bi < 2; ++bi) {
             if (ev_armed[bi]) {
@@ -2241,14 +2617,22 @@ struct Glm5NextModel::Impl {
                 const uint64_t key = expert_key(layer, e, E);
                 if (dev_slot_map.find(key) != dev_slot_map.end()) {
                     moe_hit_.push_back(e);
+                    continue;
+                }
+                auto hit = can_stream ? host_slot_map.find(key) : host_slot_map.end();
+                bool promote = false;
+                if (hit != host_slot_map.end()) {
+                    const uint32_t hits = host_slots[(size_t)hit->second].dec_hits;
+                    if (decode_promote_ == 1) promote = true;
+                    else if (decode_promote_ == 2) promote = hits >= 1;
+                }
+                if (hit != host_slot_map.end() && !promote && (int)moe_stream_hosts_.size() < stream_slots) {
+                    moe_stream_slots_.push_back(e);
+                    moe_stream_hosts_.push_back(hit->second);
+                    HostSlot& h = host_slots[(size_t)hit->second];
+                    if (h.dec_hits < UINT32_MAX) ++h.dec_hits;
                 } else {
-                    auto hit = can_stream ? host_slot_map.find(key) : host_slot_map.end();
-                    if (hit != host_slot_map.end() && (int)moe_stream_hosts_.size() < stream_slots) {
-                        moe_stream_slots_.push_back(e);
-                        moe_stream_hosts_.push_back(hit->second);
-                    } else {
-                        moe_miss_.push_back(e);
-                    }
+                    moe_miss_.push_back(e);
                 }
             }
             if ((int)(moe_hit_.size() + moe_stream_slots_.size() + moe_miss_.size()) <= slab_cap_slots + stream_slots) {
@@ -2362,7 +2746,7 @@ struct Glm5NextModel::Impl {
                     prepare_expert_batch(layer, moe_miss_, moe_miss_slots_, &hit_keys_);
                     run_wave_slots(moe_hit_.size() + moe_stream_hosts_.size(), moe_ordered_.size(), moe_miss_slots_);
                 }
-                rt.launch(KD128("dsv41_moe_combine"), (uint32_t)(cfg.hidden / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
+                rt.launch(k_.moe_combine, (uint32_t)(cfg.hidden / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
                           moe_yp, moe_ord, x4, out, cfg.hidden, topk);
                 return;
             }
@@ -2424,11 +2808,11 @@ struct Glm5NextModel::Impl {
                         }
                     }
                 }
-                rt.launch(KG("glm5_moe_acc_expert_bf16"), (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                rt.launch(k_.moe_acc_expert, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                           moe_acc, big1, route_ids, route_w, e, topk, cfg.hidden);
             }
         }
-        rt.launch(KG("glm5_moe_finish_shared_bf16"), (uint32_t)((M * cfg.hidden + 255) / 256), 1u, 1u,
+        rt.launch(k_.moe_finish_shared, (uint32_t)((M * cfg.hidden + 255) / 256), 1u, 1u,
                   256u, 1u, 1u, moe_acc, x4, out, M * cfg.hidden);
     }
 
@@ -2446,10 +2830,10 @@ struct Glm5NextModel::Impl {
         }
         // positions for this pass were uploaded once in forward_impl (identical across layers).
         // big2 holds the convolved stream (used directly by the recurrence), big3 the raw save rows.
-        rt.launch(M <= 16 ? KG128("glm5_kda_conv_silu_bf16") : KG("glm5_kda_conv_silu_bf16"),
+        rt.launch(M <= 16 ? k_.kda_conv_silu_small : k_.kda_conv_silu,
                   (uint32_t)((C + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                   big1, stt.conv_ring, lw.kda.conv, big2, big3, positions, C, C);
-        rt.launch(M <= 16 ? KG128("glm5_kda_conv_commit_bf16") : KG("glm5_kda_conv_commit_bf16"),
+        rt.launch(M <= 16 ? k_.kda_conv_commit_small : k_.kda_conv_commit,
                   (uint32_t)((C + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                   big3, stt.conv_ring, C, M, pos);
         if (rollback_snapshot_this_call_) rt.d2d(stt.qkv_conv_bak, big2, (size_t)M * C * 2);
@@ -2460,14 +2844,14 @@ struct Glm5NextModel::Impl {
         // x2/x3 are [M,H]; b is tiny but the linear output stride is exact and independent.
         launch_linear(lw.kda.b, x, x2, M);
         if (rollback_snapshot_this_call_) rt.d2d(stt.b_in_bak, x2, (size_t)M * (size_t)cfg.hidden * 2);
-        rt.launch(M <= 16 ? KG128("glm5_kda_step_f32") : KG("glm5_kda_step_f32"),
+        rt.launch(M <= 16 ? k_.kda_step_small : k_.kda_step,
                   (uint32_t)cfg.linear_num_heads, 16u, 1u, 128u, 1u, 1u,
                   big2, big3, x2, lw.kda.a_log, lw.kda.dt_bias, stt.state, big1,
                   M, cfg.linear_num_heads, cfg.linear_lower_bound, 1, 1);
 
         launch_linear(lw.kda.g_a, x, x2, M);
         launch_linear(lw.kda.g_b, x2, big3, M);    // gate [M,qd]
-        rt.launch(M <= 16 ? KG128("glm5_kda_norm_gate_bf16") : KG("glm5_kda_norm_gate_bf16"),
+        rt.launch(M <= 16 ? k_.kda_norm_gate_small : k_.kda_norm_gate,
                   (uint32_t)cfg.linear_num_heads, (uint32_t)M, 1u, 16u, 1u, 1u,
                   big1, big3, lw.kda.o_norm, big2, cfg.linear_num_heads, cfg.rms_norm_eps);
         launch_linear(lw.kda.o, big2, out, M);
@@ -2494,7 +2878,7 @@ struct Glm5NextModel::Impl {
         const int total = stt.tail_len + M;
         const int groups = total / kp;
         if (groups > 0) {
-            rt.launch(KG("glm5_index_compress4_bf16"), (uint32_t)((groups * D + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+            rt.launch(k_.index_compress4, (uint32_t)((groups * D + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                       stt.stage_k, stt.stage_g, lw.sparse.ix_ape,
                       (uint8_t*)stt.ix_keys + (size_t)stt.compressed_rows * D * 2, groups);
             stt.compressed_rows += groups;
@@ -2531,7 +2915,7 @@ struct Glm5NextModel::Impl {
 
         // Indexer keys and compression gates are projections of the same normalized attention input.
         launch_linear(lw.sparse.ix_wk, x, x2, M);
-        rt.launch(KG("glm5_layernorm_bf16"), (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+        rt.launch(k_.layernorm, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
                   x2, lw.sparse.ix_knorm_w, lw.sparse.ix_knorm_b, x4, cfg.index_head_dim, 1e-6f);
         launch_linear(lw.sparse.ix_gate, x, gate_f32, M, true);
         if (rollback_snapshot_this_call_) {
@@ -2552,15 +2936,26 @@ struct Glm5NextModel::Impl {
         // score rows use stride Tc, tiled in 64-row strips so ix_score stays compact even at 1M context.
         if (Tc > 0) {
             const int iw = cfg.index_heads * cfg.index_head_dim;
+            const bool has_xmx_indexer = k_.ix_q_tiles != nullptr && k_.indexer_score_xmx != nullptr && ix_qt != nullptr;
             for (int r0 = 0; r0 < M; r0 += 64) {
                 const int rows = std::min(64, M - r0);
                 need((size_t)rows * (size_t)Tc <= ix_score_elems, "indexer score scratch overflow");
                 const int c_row = causal + r0;
-                rt.launch(KD("dsv41_indexer_score"), (uint32_t)((Tc + 15) / 16), (uint32_t)rows, 1u, 32u, 1u, 1u,
-                          (const uint8_t*)big2 + (size_t)r0 * (size_t)iw * 2, stt.ix_keys,
-                          (const uint8_t*)x2 + (size_t)r0 * (size_t)cfg.index_heads * 2,
-                          ix_score, Tc, Tc, c_row, cfg.index_kpool, Tc, wscale);
-                rt.launch(KD("dsv41_topk_sorted"), (uint32_t)rows, 1u, 1u, 256u, 1u, 1u,
+                if (rows >= 8 && has_xmx_indexer) {
+                    const size_t qt_elems = (size_t)((rows + 7) / 8) * 8 * (size_t)iw;
+                    rt.launch(k_.ix_q_tiles, (uint32_t)((qt_elems + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                              (const uint8_t*)big2 + (size_t)r0 * (size_t)iw * 2, ix_qt, rows);
+                    rt.launch(k_.indexer_score_xmx, (uint32_t)((Tc + 15) / 16), (uint32_t)((rows + 7) / 8), 1u,
+                              16u, 1u, 1u, ix_qt, stt.ix_keys,
+                              (const uint8_t*)x2 + (size_t)r0 * (size_t)cfg.index_heads * 2,
+                              ix_score, Tc, Tc, c_row, cfg.index_kpool, Tc, wscale, rows);
+                } else {
+                    rt.launch(k_.indexer_score, (uint32_t)((Tc + 15) / 16), (uint32_t)rows, 1u, 32u, 1u, 1u,
+                              (const uint8_t*)big2 + (size_t)r0 * (size_t)iw * 2, stt.ix_keys,
+                              (const uint8_t*)x2 + (size_t)r0 * (size_t)cfg.index_heads * 2,
+                              ix_score, Tc, Tc, c_row, cfg.index_kpool, Tc, wscale);
+                }
+                rt.launch(k_.topk_sorted, (uint32_t)rows, 1u, 1u, 256u, 1u, 1u,
                           ix_score, ix_score, (uint8_t*)topk_groups + (size_t)r0 * (size_t)kg * 4,
                           Tc, Tc, kg, kg, 0, 0, Tc, 1, c_row, cfg.index_kpool);
             }
@@ -2569,12 +2964,12 @@ struct Glm5NextModel::Impl {
             rt.h2d(topk_groups, none.data(), none.size() * 4);
             rt.sync();
         }
-        rt.launch(KG("glm5_index_expand4_bf16"), (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+        rt.launch(k_.index_expand4, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
                   topk_groups, topk_phys, M, kg, pos);
 
         // MLA algebraic latent attention. qback turns per-head 256-dim q_nope into a 512-dim latent-space
         // query using the k half of kv_b; the sparse kernel then treats latent rows as both K and V exactly.
-        rt.launch(M <= 16 ? KG128("glm5_mla_qback_bf16") : KG("glm5_mla_qback_bf16"),
+        rt.launch(M <= 16 ? k_.mla_qback_small : k_.mla_qback,
                   2u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
                   big1, lw.sparse.kv_b, big3, Hh);
         const int nc = kg * cfg.index_kpool + cfg.index_kpool - 1;
@@ -2587,12 +2982,12 @@ struct Glm5NextModel::Impl {
             rt.launch(sa_split_s2, (uint32_t)Hh, (uint32_t)M, 1u, 128u, 1u, 1u,
                       sa_mid_o, sa_mid_ml, sink_neg, big1, Hh, nseg);
         } else {
-            rt.launch(sparse_attn_k ? sparse_attn_k : rt.get_kernel(mod_ds128, "dsv41_sparse_attn"),
+            rt.launch(k_.sparse_attn,
                       (uint32_t)((Hh + 15) / 16), (uint32_t)M, 1u,
                       256u, 1u, 1u, big3, stt.kv, stt.kv, sink_neg, topk_phys, topk_phys,
                       big1, Hh, opt.max_seq_len, 0, nc, scale);
         }
-        rt.launch(M <= 16 ? KG128("glm5_mla_vproj_bf16") : KG("glm5_mla_vproj_bf16"),
+        rt.launch(M <= 16 ? k_.mla_vproj_small : k_.mla_vproj,
                   1u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
                   big1, lw.sparse.kv_b, big2, Hh);
         launch_linear(lw.sparse.o, big2, out, M);
@@ -2620,7 +3015,7 @@ struct Glm5NextModel::Impl {
         if (!all_logits) {
             // Prefill/decode only needs the final row's logits — skip running lm_head on the other M-1 rows!
             const uint8_t* x_hc_last = static_cast<const uint8_t*>(x_hc) + (size_t)(M - 1) * kHc * (size_t)cfg.hidden * 2;
-            rt.launch(KG128("glm5_hc_mean_bf16"), (uint32_t)((cfg.hidden + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+            rt.launch(k_.hc_mean_small, (uint32_t)((cfg.hidden + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                       x_hc_last, x1, cfg.hidden, kHc);
             rmsnorm(x1, final_norm, x2, 1, cfg.hidden);
             launch_linear(lm_head, x2, logits_dev, 1, true);
@@ -2636,7 +3031,7 @@ struct Glm5NextModel::Impl {
             return best;
         }
         need(M <= kMaxVerify, "all_logits requires M <= kMaxVerify");
-        rt.launch(KG("glm5_hc_mean_bf16"), (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+        rt.launch(k_.hc_mean, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                   x_hc, x1, cfg.hidden, kHc);
         rmsnorm(x1, final_norm, x2, M, cfg.hidden);
         launch_linear(lm_head, x2, logits_dev, M, true);
@@ -2660,6 +3055,9 @@ struct Glm5NextModel::Impl {
         const int M = (int)tokens.size();
         need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
         need(start_pos >= 0 && start_pos + M <= opt.max_seq_len, "forward outside max_seq");
+        if (M <= kSmallRows && (scratch_rows_ > kSmallRows || scratch_has_grouped_ || loan_slots_ > 0)) {
+            end_prefill_loan();
+        }
         ensure_scratch_for(M);
         rollback_snapshot_this_call_ = rollback_enabled_ && start_pos > 0 && M >= 2 && M <= kMaxVerify;
         if (rollback_snapshot_this_call_) {
@@ -2672,7 +3070,7 @@ struct Glm5NextModel::Impl {
             auto* ih = static_cast<int32_t*>(ids_host);
             std::memcpy(ih, tokens.data(), tokens.size() * 4);
             rt.h2d(ids, ih, tokens.size() * 4);
-            rt.launch(KD("dsv41_embed_expand"), (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+            rt.launch(k_.embed_expand, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                       ids, embed, x_hc, cfg.hidden);
         } else {
             if (io && io->h_pinned && io->h_pinned_elems >= hidden_elems) {
@@ -2744,7 +3142,7 @@ struct Glm5NextModel::Impl {
                            (const uint8_t*)s.raw_bak + (size_t)j * C * 2, (size_t)C * 2);
                 }
                 if (r > 0) {
-                    rt.launch(KG128("glm5_kda_step_f32"),
+                    rt.launch(k_.kda_step_small,
                               (uint32_t)cfg.linear_num_heads, 16u, 1u, 128u, 1u, 1u,
                               s.qkv_conv_bak, s.a_in_bak, s.b_in_bak,
                               layers[(size_t)l].kda.a_log, layers[(size_t)l].kda.dt_bias,
@@ -2867,6 +3265,10 @@ void Glm5NextModel::reset() { impl_->reset_state(); }
 
 void Glm5NextModel::prepare_prefill_rows(int rows) { impl_->ensure_scratch_for(rows); }
 
+bool Glm5NextModel::can_prepare_prefill_rows(int rows) const { return impl_->can_prepare_scratch_for(rows); }
+
+void Glm5NextModel::end_prefill_loan() { impl_->end_prefill_loan(); }
+
 std::string Glm5NextModel::describe() const {
     const Glm5MemoryEstimate mem = glm5_estimate_bf16_memory(cfg_);
     return "glm5_next layers=" + std::to_string(cfg_.layers) +
@@ -2984,10 +3386,35 @@ int Glm5NextPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::
 int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std::vector<float>* logits,
                               bool, const std::function<bool()>& abort_fn) {
     if (prompt.empty()) throw std::runtime_error("glm5_next: empty prompt");
+    reset();
     const int n_prompt = (int)prompt.size();
-    const int step = (chunk <= 0) ? Glm5NextModel::kMaxPrefill : std::min(chunk, Glm5NextModel::kMaxPrefill);
+    int step = (chunk <= 0) ? Glm5NextModel::kMaxPrefill : std::min(chunk, Glm5NextModel::kMaxPrefill);
     const int depth = num_stages();
-    for (auto& s : stages_) s->prepare_prefill_rows(step);
+    auto fits_all = [&](int rows) {
+        for (auto& s : stages_) if (!s->can_prepare_prefill_rows(rows)) return false;
+        return true;
+    };
+    if (!fits_all(step)) {
+        static constexpr int kFallback[] = {8192, 4096, 2048, 1024, 512};
+        for (int c : kFallback) {
+            if (c >= step) continue;
+            if (fits_all(c)) { step = c; break; }
+        }
+    }
+    struct LoanRelease {
+        std::vector<std::unique_ptr<Glm5NextModel>>& stages;
+        ~LoanRelease() {
+            for (auto& s : stages) {
+                try { s->end_prefill_loan(); } catch (...) {}
+            }
+        }
+    } loan_release{stages_};
+    try {
+        for (auto& s : stages_) s->prepare_prefill_rows(step);
+    } catch (...) {
+        for (auto& s : stages_) { try { s->end_prefill_loan(); } catch (...) {} }
+        throw;
+    }
     int tok = -1;
     if (depth <= 1) {
         int pos = 0;
