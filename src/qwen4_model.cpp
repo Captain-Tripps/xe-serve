@@ -2112,6 +2112,7 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
 
 Qwen4Engine::~Qwen4Engine() {
     stop_snapshot_worker();
+    stop_upload_worker();
     if (l0_.dma_fault_poisoned_) return;
     if (cpu_cold_pool_) {
         cpu_cold_pool_->drain_noexcept();
@@ -4296,6 +4297,44 @@ Q4RankSnapshot Qwen4Engine::capture_rank_snapshot(int len, bool include_mtp) {
     return snap;
 }
 
+template <class Vec, class Cow>
+void Qwen4Engine::visit_restore(const Q4RankSnapshot& snap, Vec&& upload_vec, Cow&& upload_cow) {
+    const int n_layers = total_state_layers();
+    for (int l = 0; l < n_layers; ++l) {
+        auto& lw = state_layer(l);
+        if (lw.has_ple) upload_vec(lw.ple_conv_ring, snap.ple_conv_ring);
+        if (lw.is_linear) {
+            upload_vec(lw.S_state, snap.S_state[l]);
+            upload_vec(lw.conv_ring, snap.conv_ring[l]);
+        } else {
+            upload_cow(lw.k_cache, snap.k_cache[l]);
+            upload_cow(lw.v_cache, snap.v_cache[l]);
+            if (kv_scaled()) {
+                upload_cow(lw.k_scale, snap.k_scale[l]);
+                upload_cow(lw.v_scale, snap.v_scale[l]);
+            }
+            if (kv_layout_.has_k_sink() && l < (int)snap.k_sink.size()) upload_vec(lw.k_sink, snap.k_sink[l]);
+            if (kv_layout_.has_v_sink() && l < (int)snap.v_sink.size()) upload_vec(lw.v_sink, snap.v_sink[l]);
+            upload_vec(lw.idx_raw_k_ring, snap.idx_raw_k_ring[l]);
+            upload_cow(lw.idx_k_pool, snap.idx_k_pool[l]);
+        }
+    }
+    if (cfg_.has_mtp && tp_rank_ == 0) {
+        if (snap.has_mtp) {
+            upload_cow(mtp_layer_.k_cache, snap.mtp_k_cache);
+            upload_cow(mtp_layer_.v_cache, snap.mtp_v_cache);
+            if (kv_scaled()) {
+                upload_cow(mtp_layer_.k_scale, snap.mtp_k_scale);
+                upload_cow(mtp_layer_.v_scale, snap.mtp_v_scale);
+            }
+            if (kv_layout_.has_k_sink()) upload_vec(mtp_layer_.k_sink, snap.mtp_k_sink);
+            if (kv_layout_.has_v_sink()) upload_vec(mtp_layer_.v_sink, snap.mtp_v_sink);
+            upload_vec(mtp_layer_.idx_raw_k_ring, snap.mtp_idx_raw_k_ring);
+            upload_cow(mtp_layer_.idx_k_pool, snap.mtp_idx_k_pool);
+        }
+    }
+}
+
 void Qwen4Engine::restore_rank_snapshot(const Q4RankSnapshot& snap, const std::vector<int32_t>& tokens) {
     flush_async_prefix_entry();
     if (snap.len <= 0 || snap.len > max_seq_ || (int)tokens.size() != snap.len) {
@@ -4395,41 +4434,8 @@ void Qwen4Engine::restore_rank_snapshot(const Q4RankSnapshot& snap, const std::v
             }
         }
     };
-    for (int l = 0; l < n_layers; ++l) {
-        auto& lw = state_layer(l);
-        if (lw.has_ple) upload_vec(lw.ple_conv_ring, snap.ple_conv_ring);
-        if (lw.is_linear) {
-            upload_vec(lw.S_state, snap.S_state[l]);
-            upload_vec(lw.conv_ring, snap.conv_ring[l]);
-        } else {
-            upload_cow(lw.k_cache, snap.k_cache[l]);
-            upload_cow(lw.v_cache, snap.v_cache[l]);
-            if (kv_scaled()) {
-                upload_cow(lw.k_scale, snap.k_scale[l]);
-                upload_cow(lw.v_scale, snap.v_scale[l]);
-            }
-            if (kv_layout_.has_k_sink() && l < (int)snap.k_sink.size()) upload_vec(lw.k_sink, snap.k_sink[l]);
-            if (kv_layout_.has_v_sink() && l < (int)snap.v_sink.size()) upload_vec(lw.v_sink, snap.v_sink[l]);
-            upload_vec(lw.idx_raw_k_ring, snap.idx_raw_k_ring[l]);
-            upload_cow(lw.idx_k_pool, snap.idx_k_pool[l]);
-        }
-    }
-    if (cfg_.has_mtp && tp_rank_ == 0) {
-        if (snap.has_mtp) {
-            upload_cow(mtp_layer_.k_cache, snap.mtp_k_cache);
-            upload_cow(mtp_layer_.v_cache, snap.mtp_v_cache);
-            if (kv_scaled()) {
-                upload_cow(mtp_layer_.k_scale, snap.mtp_k_scale);
-                upload_cow(mtp_layer_.v_scale, snap.mtp_v_scale);
-            }
-            if (kv_layout_.has_k_sink()) upload_vec(mtp_layer_.k_sink, snap.mtp_k_sink);
-            if (kv_layout_.has_v_sink()) upload_vec(mtp_layer_.v_sink, snap.mtp_v_sink);
-            upload_vec(mtp_layer_.idx_raw_k_ring, snap.mtp_idx_raw_k_ring);
-            upload_cow(mtp_layer_.idx_k_pool, snap.mtp_idx_k_pool);
-        } else {
-            l0_.memset_zero(mtp_layer_.idx_raw_k_ring, 64ULL * cfg_.indexer_head_dim * 2);
-        }
-    }
+    visit_restore(snap, upload_vec, upload_cow);
+    if (cfg_.has_mtp && tp_rank_ == 0 && !snap.has_mtp) l0_.memset_zero(mtp_layer_.idx_raw_k_ring, 64ULL * cfg_.indexer_head_dim * 2);
     l0_.sync();
     imm_dirty_ = false;
 }
@@ -4457,6 +4463,112 @@ void Qwen4Engine::restore_prefix_entry(const Q4PrefixEntry& entry) {
         throw std::runtime_error("restore_prefix_entry: rank count mismatch");
     }
     restore_rank_snapshot(entry.ranks[0], entry.tokens);
+}
+
+std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr<const Q4PrefixEntry> entry) {
+    if (upload_disabled_ || l0_.dma_fault_poisoned_ || cfg_.has_mtp || entry->ranks.size() != 1 || entry->gdn_state_dtype != gdn_state_dtype_) return nullptr;
+    const Q4RankSnapshot& snap = entry->ranks[0];
+    if (snap.len <= 0 || snap.len > max_seq_ || (int)entry->tokens.size() != snap.len || (int)snap.S_state.size() != total_state_layers()) return nullptr;
+    validate_q4_rank_snapshot_gdn_dtype(snap, gdn_state_dtype_, gdn_sstate_layer_bytes());
+    if (!h_upload_stage_) {
+        try {
+            upload_cl_ = l0_.make_copy_list();
+            if (upload_cl_) h_upload_stage_ = static_cast<uint8_t*>(l0_.alloc_host_cached(2 * kUploadHalfBytes, 64));
+        } catch (...) {}
+        if (!h_upload_stage_) { upload_disabled_ = true; return nullptr; }
+    }
+    if (!upload_thread_.joinable()) {
+        auto worker = [this] {
+            std::unique_lock<std::mutex> lk(upload_mu_);
+            for (;;) {
+                upload_cv_.wait(lk, [this] { return upload_quit_ || !upload_q_.empty(); });
+                if (upload_q_.empty()) return;
+                std::shared_ptr<Q4PrefixUpload> u = std::move(upload_q_.front());
+                upload_q_.pop_front();
+                lk.unlock();
+                int state = Q4PrefixUpload::Done;
+                try {
+                    if (upload_undrained_) throw std::runtime_error("prefix upload disabled after DMA drain failure");
+                    run_prefix_upload(*u);
+                } catch (...) {
+                    u->error = std::current_exception();
+                    state = upload_undrained_ ? Q4PrefixUpload::Undrained : Q4PrefixUpload::Failed;
+                }
+                u->state.store(state, std::memory_order_release);
+                u.reset();
+                lk.lock();
+            }
+        };
+        // A pinned stage alone is not a running consumer. Fall back synchronously on launch failure.
+        try { upload_thread_ = std::thread(worker); } catch (...) { return nullptr; }
+    }
+    // The slot is free: finish_job flushed any capture still reading it, and no batch names it until the caller admits the job.
+    invalidate_prefill_prefetch();
+    l0_.drain_deferred();
+    ensure_slot_kv_capacity(active_slot_, snap.len);
+    token_history_ = entry->tokens;
+    auto u = std::make_shared<Q4PrefixUpload>();
+    auto add = [&](void* dst, size_t off, const uint8_t* src, size_t n) { u->copies.push_back({static_cast<uint8_t*>(dst) + off, src, n}); };
+    visit_restore(snap,
+        [&](void* dst, const std::vector<uint8_t>& src) { if (!src.empty()) add(dst, 0, src.data(), src.size()); },
+        [&](void* dst, const Q4CowBuf& src) {
+            size_t off = 0;
+            for (const auto& blk : src.blocks) if (blk && !blk->empty()) { add(dst, off, blk->data(), blk->size()); off += blk->size(); }
+        });
+    u->entry = std::move(entry);
+    { std::lock_guard<std::mutex> lk(upload_mu_); upload_q_.push_back(u); }
+    upload_cv_.notify_one();
+    return u;
+}
+
+// Fills one pinned half from the blocks, hands it to the copy engine and fills the other meanwhile. A half is refilled only after the list
+// that reads it has drained. Blocks that are contiguous on the card go as one copy.
+void Qwen4Engine::run_prefix_upload(Q4PrefixUpload& u) {
+    auto drain = [&] { ze_check(zeCommandListHostSynchronize(upload_cl_, UINT64_MAX), "prefix upload sync"); };
+    int half = 0;
+    size_t fill = 0, run0 = 0;
+    uint8_t* run_dst = nullptr;
+    bool in_flight = false;
+    auto close_run = [&] {
+        if (run_dst && fill > run0)
+            ze_check(zeCommandListAppendMemoryCopy(upload_cl_, run_dst, h_upload_stage_ + half * kUploadHalfBytes + run0, fill - run0, nullptr, 0, nullptr), "prefix upload copy");
+        run_dst = nullptr;
+        run0 = fill;
+    };
+    try {
+        for (const auto& c : u.copies) {
+            size_t off = 0;
+            while (off < c.bytes) {
+                if (fill == kUploadHalfBytes) {
+                    if (in_flight) drain();
+                    close_run();
+                    in_flight = true;
+                    half ^= 1;
+                    fill = run0 = 0;
+                }
+                const size_t n = std::min(c.bytes - off, kUploadHalfBytes - fill);
+                if (!run_dst || run_dst + (fill - run0) != c.dst + off) { close_run(); run_dst = c.dst + off; }
+                std::memcpy(h_upload_stage_ + half * kUploadHalfBytes + fill, c.src + off, n);
+                fill += n;
+                off += n;
+            }
+        }
+        close_run();
+        drain();
+    } catch (...) {
+        upload_undrained_ = zeCommandListHostSynchronize(upload_cl_, UINT64_MAX) != ZE_RESULT_SUCCESS;
+        throw;
+    }
+}
+
+void Qwen4Engine::stop_upload_worker() noexcept {
+    if (upload_thread_.joinable()) {
+        { std::lock_guard<std::mutex> lk(upload_mu_); upload_quit_ = true; }
+        upload_cv_.notify_all();
+        upload_thread_.join();
+    }
+    if (upload_undrained_) { poison_for_teardown(); return; }
+    if (upload_cl_) { zeCommandListDestroy(upload_cl_); upload_cl_ = nullptr; }
 }
 
 // Tier-2 mid-prompt checkpoint: the state after exactly the first `len` prompt tokens, the snapshot

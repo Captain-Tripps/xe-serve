@@ -10,6 +10,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - **Qwen4 Tier-2 prefix snapshots no longer hold the batch scheduler (1 GPU, text prompts):** `Q4PrefixCache::share_prefix_blocks()` takes the full 1,024-token K/V blocks a stored entry already has instead of copying them from the card again, and a worker thread builds and stores the entry while the GPU steps. `1x Arc Pro B70`, Qwen4-35B-A3B `XeBit3.6m`, INT4 KV, agents in a closed loop with growing conversations (`T=1.0, P=0.95, K=20`, `n=3` median): decode `268 -> 312 tok/s` at `8K`, `191 -> 224` at `32K` (16 slots), `103 -> 193` at `128K` (6 slots). `XE_NO_ASYNC_PREFIX_CAPTURE=1` still turns asynchronous capture off.
+- **Qwen4 Tier-2 prefix restores upload on a worker thread through a copy-only command list, so running slots keep decoding (1 GPU, text prompts, no drafter loaded):** same load as above, on top of the snapshot change: decode `193 -> 218 tok/s` and `p99` gap between stream chunks `378 -> 117 ms` at `128K` (6 slots); decode `312 -> 324` at `8K` and `224 -> 229` at `32K`.
 
 ---
 
