@@ -828,3 +828,70 @@ kernel void glm5_mla_vproj_xmx_bf16(
         }
     }
 }
+
+// ------------------------------------------------------------------------------------------------------------
+// Prefill-only kernels, 256-GRF build only: chunkwise WY Kimi delta attention and the batched mHC mix. The bodies are
+// plain C in glm5_next_ops_prefill.h so tests/test_glm5_kda_chunk_cpu.cpp runs the same code work-item by work-item.
+// ------------------------------------------------------------------------------------------------------------
+#ifndef GLM5_DECODE128_ONLY
+#include "glm5_next_ops_prefill.h"
+
+// One (chunk, head): cumulative log-decay, the split-BF16 tiles of the chunk, QK and T = (I + L)^-1.
+// Grid (n_chunks, H), local 128. Rows are relative to the strip; the state images are refreshed at chunk 0.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_kda_chunk_prep(const global float* q_hat, const global float* k_hat, const global ushort* a_in,
+                                const global float* a_log, const global float* dt_bias, const global float* beta_in,
+                                const global ushort* v_rows, global float* c_end,
+                                global ushort* kp_hi, global ushort* kp_lo, global ushort* kc_hi, global ushort* kc_lo,
+                                global ushort* vv_hi, global ushort* vv_lo, global ushort* qd_hi, global ushort* qd_lo,
+                                global ushort* kd_hi, global ushort* kd_lo, global ushort* qk_hi, global ushort* qk_lo,
+                                global float* t_mat, const global float* s_state, global ushort* s_hi, global ushort* s_lo,
+                                const float lower_bound, const int rows, const int H, const int n_chunks) {
+    local float c_slm[64 * 128];
+    local float t_slm[15 * 16 * 16];
+    g5_kda_chunk_prep_body(q_hat, k_hat, a_in, a_log, dt_bias, beta_in, v_rows, c_end, kp_hi, kp_lo, kc_hi, kc_lo,
+                           vv_hi, vv_lo, qd_hi, qd_lo, kd_hi, kd_lo, qk_hi, qk_lo, t_mat, s_state, s_hi, s_lo, c_slm,
+                           t_slm, lower_bound, rows, H, n_chunks, (int)get_group_id(0), (int)get_group_id(1),
+                           (int)get_local_id(0));
+}
+
+// One strip of up to 512 rows: the chunk recurrence, outputs and the carried FP32 state. Grid (4, H), local 128.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_kda_chunk_recur(const global ushort* kc_hi, const global ushort* kc_lo, const global ushort* vv_hi,
+                                 const global ushort* vv_lo, const global ushort* qd_hi, const global ushort* qd_lo,
+                                 const global ushort* kd_hi, const global ushort* kd_lo, const global ushort* qk_hi,
+                                 const global ushort* qk_lo, const global float* t_mat, const global float* c_end,
+                                 global float* s_state, global ushort* s_hi, global ushort* s_lo, global ushort* o_out,
+                                 const int rows, const int H, const int n_chunks) {
+    local ushort y_hi[32 * 72], y_lo[32 * 72], d_hi[32 * 72], d_lo[32 * 72];
+    g5_kda_chunk_recur_body(kc_hi, kc_lo, vv_hi, vv_lo, qd_hi, qd_lo, kd_hi, kd_lo, qk_hi, qk_lo, t_mat, c_end, s_state,
+                            s_hi, s_lo, o_out, y_hi, y_lo, d_hi, d_lo, rows, H, n_chunks, (int)get_group_id(0),
+                            (int)get_group_id(1), (int)get_local_id(0));
+}
+
+// FP32 mHC mix matrix -> BF16 hi / lo (rows past nrow zero). Grid (ceil(D / 256), 1), local 256.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+kernel void glm5_hc_fn_split(const global float* fn, global ushort* fn_hi, global ushort* fn_lo, const int nrow,
+                             const int D) {
+    g5_hc_fn_split_body(fn, fn_hi, fn_lo, nrow, D, (int)get_global_id(0), (int)get_global_size(0));
+}
+
+// mixes[row][n] = x[row] . fn[n] and sq[row] = |x[row]|^2 in FP32 on XMX. Grid (ceil(rows / 128), 1), local 128.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_hc_mix_xmx(const global ushort* x, const global ushort* fn_hi, const global ushort* fn_lo,
+                            global float* mixes, global float* sq, const int D, const int rows) {
+    g5_hc_mix_xmx_body(x, fn_hi, fn_lo, mixes, sq, D, rows, (int)get_group_id(0), (int)get_local_id(0));
+}
+
+// mHC Sinkhorn epilogue, one work-item per token. Grid (ceil(rows / 128), 1), local 128.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void glm5_hc_sinkhorn(const global float* mixes, const global float* sq, const global float* scale,
+                             const global float* base, global float* pre, global float* post, global float* comb,
+                             const int D, const float norm_eps, const float hc_eps, const int iters, const int rows) {
+    g5_hc_sinkhorn_body(mixes, sq, scale, base, pre, post, comb, D, norm_eps, hc_eps, iters, rows,
+                        (int)get_global_id(0), (int)get_global_size(0));
+}
+#endif  // GLM5_DECODE128_ONLY

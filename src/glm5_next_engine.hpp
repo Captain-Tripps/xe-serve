@@ -53,6 +53,9 @@ struct Glm5StageState {
     std::vector<uint16_t> h;            // [S,hc*H] BF16 stream state (fallback when no pinned buffer is supplied)
     uint16_t* h_pinned = nullptr;       // optional pinned host staging buffer owned by the caller
     size_t h_pinned_elems = 0;
+    // Set by the producing stage when it pushed this chunk over P2P into this stage's inbox (link_consumer): the
+    // consumer then takes it on the device and h_pinned is not read.
+    bool via_p2p = false;
 };
 
 struct Glm5ValidateReport {
@@ -66,9 +69,12 @@ public:
     static constexpr int kMaxVerify = 16;
     // Prefill forward passes may use wider row batches than the decode/verify path: larger M amortizes
     // weight-streaming reads across the memory-bound GEMMs (the dominant prefill cost). All row-parallel
-    // kernels tile arbitrarily in M; the KDA recurrence iterates rows serially in order inside the kernel,
-    // so results are chunk-size independent by construction.
-    static constexpr int kMaxPrefill = 8192;
+    // kernels tile arbitrarily in M and the token-serial KDA recurrence iterates rows in order inside the
+    // kernel. Wide prompts agree across chunk sizes and expert-residency states to rounding only: the chunkwise
+    // KDA (64-row tiles from the first row of each call; XE_GLM5_KDA_CHUNK=0 restores the token loop) and the
+    // XMX mHC mix (M >= 32; XE_GLM5_HC_XMX=0 restores the per-token mix) reorder the rounding, and grouped
+    // prefill adds a token's experts in VRAM-hit-first order. Decode, verify and other small calls are unchanged.
+    static constexpr int kMaxPrefill = 32768;
 
     Glm5NextModel(const std::string& model_dir, const Glm5NextOptions& opt);
     Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const Glm5NextOptions& opt);
@@ -82,11 +88,13 @@ public:
     static Glm5SchemaReport validate_mtp_sidecar(const Glm5NextConfig& cfg, const std::string& sidecar_dir);
 
     // Batch-1 forward. start_pos == 0 is prefill; otherwise one decode row or a verify block.
-    // logits is [vocab] or [S*vocab] when all_logits. Returns the greedy token of the last row.
+    // logits is [vocab] or [S*vocab] when all_logits. Returns the greedy token of the last row (the LM head runs
+    // even with logits == nullptr: greedy decoding reads the token). skip_logits is for the intermediate chunks of
+    // a prompt, whose token nobody reads: no LM head, no sync, returns -1.
     int forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits,
-                bool all_logits = false);
+                bool all_logits = false, bool skip_logits = false);
     int forward_stage(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
-                      std::vector<float>* logits, bool all_logits = false);
+                      std::vector<float>* logits, bool all_logits = false, bool skip_logits = false);
     void rollback(int keep_pos);
     void reset();
     // Layer-45 drafter (last stage only; every call is a no-op / false elsewhere).
@@ -102,6 +110,17 @@ public:
     // expert slab tail, and releasing that loan (shrinking back to decode scratch) after prefill.
     bool can_prepare_prefill_rows(int rows) const;
     void end_prefill_loan();
+    // Pipeline hand-off between two stages of Glm5NextPipeline (both stages in one Level Zero context).
+    //  link_producer: this stage's residual stream is consumed by `next`.
+    //  link_consumer: this stage starts where the stage on runtime `peer` ends; `peer`'s device writes the inbox.
+    //  link_reset: forget a push the consumer never took (an aborted sequence).
+    // Events are owned by the pipeline, signalled and waited on the device, host-visible. Without them, or when
+    // the consumer cannot provide an inbox, every hand-off goes through the pinned host relay.
+    void link_producer(Glm5NextModel* next, ze_event_handle_t ready, ze_event_handle_t free_ev);
+    void link_consumer(const L0Runtime* peer, ze_event_handle_t ready, ze_event_handle_t free_ev);
+    void link_reset();
+    // link_consumer stage: whether its inbox can take a hand-off of `bytes` right now.
+    bool link_inbox_ready(size_t bytes) const;
 
     const Glm5NextConfig& config() const { return cfg_; }
     int max_seq_len() const { return opt_.max_seq_len; }
@@ -110,6 +129,10 @@ public:
     bool is_last_stage() const { return le_ == cfg_.layers; }
     std::string describe() const;
     std::string tier_stats() const;
+    // Which optional prefill paths are live on this stage, for logs and parity tests: "kda=chunkwise|serial
+    // mhc=xmx|scalar". A path is on only when its kernels are in the loaded pack (and XE_GLM5_KDA_CHUNK /
+    // XE_GLM5_HC_XMX allow it).
+    std::string prefill_features() const;
 
 private:
     struct Impl;
@@ -139,8 +162,9 @@ public:
 
     int prefill(const std::vector<int32_t>& prompt, int chunk, std::vector<float>* logits = nullptr,
                 bool capture_mtp = false, const std::function<bool()>& abort_fn = {});
+    // skip_logits: an intermediate prompt chunk (no LM head, returns -1); see Glm5NextModel::forward.
     int forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits = nullptr,
-                bool all_logits = false);
+                bool all_logits = false, bool skip_logits = false);
     void rollback(int keep_pos);
     void reset();
     const Glm5NextConfig& config() const;
@@ -157,7 +181,9 @@ public:
 private:
     void ensure_decode_pinned(size_t elems);
     void ensure_prefill_pinned(size_t slots, size_t elems);
+    void release_prefill_pinned();
     void release_pinned();
+    bool setup_link();
     std::vector<std::unique_ptr<L0Runtime>> runtimes_;
     std::vector<std::unique_ptr<Glm5NextModel>> stages_;
     Glm5NextPipelineOptions opt_;
@@ -165,6 +191,11 @@ private:
     size_t pinned_ring_elems_ = 0;
     void* decode_pinned_ = nullptr;
     size_t decode_pinned_elems_ = 0;
+    // Stage hand-off events (shared Level Zero context); null with the pinned host relay.
+    ze_event_pool_handle_t link_pool_ = nullptr;
+    ze_event_handle_t link_ready_ev_ = nullptr;
+    ze_event_handle_t link_free_ev_ = nullptr;
+    bool peer_p2p_ = false;
 };
 
 } // namespace xe2

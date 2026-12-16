@@ -45,6 +45,12 @@ inline void need(bool ok, const std::string& msg) {
     if (!ok) throw std::runtime_error("Fail-closed glm5_next: " + msg);
 }
 
+// XE_PP_NO_P2P=1 keeps the stage hand-off on pinned host memory even when the cards can reach each other.
+inline bool glm5_link_env_ok() {
+    const char* e = std::getenv("XE_PP_NO_P2P");
+    return !(e && *e && std::string(e) != "0");
+}
+
 inline uint16_t f32_to_bf16(float f) {
     uint32_t u = 0;
     std::memcpy(&u, &f, 4);
@@ -486,6 +492,13 @@ struct Glm5NextModel::Impl {
     static constexpr int kSmallRows = 31;
     static constexpr int kIxTileRows = 64;
     static constexpr int kKdaStripRows = 512;
+    // Wide chunks run every layer in strips of this many rows: only what spans the whole chunk (residual stream, MoE
+    // input / output / accumulators, router tables) is sized by M, every projection scratch by the strip. Scratch
+    // for 32K rows is about 3 GiB instead of 11 GiB, so a 32K prompt prefills in one chunk and streams the
+    // host-resident experts once instead of once per 8K chunk.
+    static constexpr int kLayerStripRows = 2048;
+    static constexpr int kKdaChunkRows = 64;                 // chunkwise WY recurrence from this many rows up
+    static constexpr float kKdaChunkMinLowerBound = -8.0f;   // below, the 16-token decay factors can leave BF16 range
     struct ScratchAlloc {
         void* p = nullptr;
         size_t bytes = 0;
@@ -523,6 +536,7 @@ struct Glm5NextModel::Impl {
     void* route_ids = nullptr;
     void* route_w = nullptr;
     void* moe_acc = nullptr;
+    void* gen_out = nullptr;   // per-expert path, wide chunks: expert outputs staged per row of the whole chunk
     void* topk_groups = nullptr;
     void* topk_phys = nullptr;
     void* ix_score = nullptr;
@@ -539,7 +553,41 @@ struct Glm5NextModel::Impl {
     void* kda_decay = nullptr;
     void* kda_beta = nullptr;
     void* hc_split = nullptr;
+    // Chunkwise KDA prefill tiles of one 512-row strip (glm5_kda_chunk_prep / glm5_kda_chunk_recur).
+    void* kda_c_end = nullptr;
+    void* kda_kp_hi = nullptr;
+    void* kda_kp_lo = nullptr;
+    void* kda_kc_hi = nullptr;
+    void* kda_kc_lo = nullptr;
+    void* kda_vv_hi = nullptr;
+    void* kda_vv_lo = nullptr;
+    void* kda_qe_hi = nullptr;
+    void* kda_qe_lo = nullptr;
+    void* kda_kd_hi = nullptr;
+    void* kda_kd_lo = nullptr;
+    void* kda_qk_hi = nullptr;
+    void* kda_qk_lo = nullptr;
+    void* kda_t_mat = nullptr;
+    void* kda_s_hi = nullptr;
+    void* kda_s_lo = nullptr;
+    // XMX mHC mix: split mix matrix, then per-row mixes and norms of the chunk.
+    void* hc_fn_hi = nullptr;
+    void* hc_fn_lo = nullptr;
+    void* hc_mixes = nullptr;
+    void* hc_sq = nullptr;
     bool kda_prep_enable_ = true;
+    bool kda_chunk_enable_ = true;    // XE_GLM5_KDA_CHUNK=0: token-serial KDA recurrence for prefill
+    bool hc_xmx_enable_ = true;       // XE_GLM5_HC_XMX=0: per-token scalar mHC mix
+    // Pipeline hand-off over P2P (link_producer / link_consumer).
+    Glm5NextModel* link_next_ = nullptr;
+    const L0Runtime* link_peer_ = nullptr;
+    ze_event_handle_t link_ready_ev_ = nullptr;   // producer -> consumer: the inbox holds a complete chunk
+    ze_event_handle_t link_free_ev_ = nullptr;    // consumer -> producer: the inbox was copied out and can be refilled
+    bool link_producer_ = false;
+    std::atomic<bool> link_consumer_{false};
+    bool link_pending_ = false;       // producer: a push was made and its copy-out not awaited yet
+    void* x_hc_link = nullptr;        // consumer inbox [rows, hc * H] BF16, peer-written, uncompressed
+    size_t x_hc_link_bytes = 0;
     bool kda_nobar_enable_ = true;    // XE_GLM5_KDA_NOBAR=0: fallback to SLM-barrier prepped KDA recurrence
     bool sa32_enable_ = true;         // XE_GLM5_SA32=0: fallback to 128-GRF sparse attention for prefill (M >= 32)
     bool mla_xmx_enable_ = true;
@@ -575,6 +623,9 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t hc_mix = nullptr;
         ze_kernel_handle_t hc_mix_x4_small = nullptr;
         ze_kernel_handle_t hc_mix_x4 = nullptr;
+        ze_kernel_handle_t hc_fn_split = nullptr;
+        ze_kernel_handle_t hc_mix_xmx = nullptr;
+        ze_kernel_handle_t hc_sinkhorn = nullptr;
         ze_kernel_handle_t hc_pre_small = nullptr;
         ze_kernel_handle_t hc_pre = nullptr;
         ze_kernel_handle_t hc_post_small = nullptr;
@@ -601,6 +652,8 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t kda_step_prepped = nullptr;
         ze_kernel_handle_t kda_step_nobar_small = nullptr;
         ze_kernel_handle_t kda_step_nobar = nullptr;
+        ze_kernel_handle_t kda_chunk_prep = nullptr;
+        ze_kernel_handle_t kda_chunk_recur = nullptr;
         ze_kernel_handle_t sparse_attn32 = nullptr;   // dsv41_sparse_attn from the 256-GRF module: 32 heads per work-group
         ze_kernel_handle_t kda_norm_gate_small = nullptr;
         ze_kernel_handle_t kda_norm_gate = nullptr;
@@ -830,6 +883,7 @@ struct Glm5NextModel::Impl {
     std::vector<int> stream_h2d_slots_, stream_h2d_hosts_;
     std::vector<int> pre_wave_b0_, pre_wave_b1_, pre_wave_bank_;
     std::vector<uint8_t> pre_wave_stream_;
+    std::vector<std::vector<uint64_t>> pre_wave_hits_;
     bool exl3_prefill_i8_ = true;
     bool grouped_prefill_ok_ = false;
     // Expert bitrate cache (per layer, lazy).
@@ -1017,6 +1071,10 @@ struct Glm5NextModel::Impl {
         k_.hc_mix = kd("dsv41_hc_mix_sinkhorn");
         k_.hc_mix_x4_small = kd128("dsv41_hc_mix_sinkhorn_x4");
         k_.hc_mix_x4 = kd("dsv41_hc_mix_sinkhorn_x4");
+        // Prefill-only kernels of the 256-GRF build; an older kernel pack simply leaves them null.
+        k_.hc_fn_split = kg_try("glm5_hc_fn_split");
+        k_.hc_mix_xmx = kg_try("glm5_hc_mix_xmx");
+        k_.hc_sinkhorn = kg_try("glm5_hc_sinkhorn");
         k_.hc_pre_small = kd128("dsv41_hc_pre");
         k_.hc_pre = kd("dsv41_hc_pre");
         k_.hc_post_small = kd128("dsv41_hc_post");
@@ -1043,6 +1101,8 @@ struct Glm5NextModel::Impl {
         k_.kda_step_prepped = kg_try("glm5_kda_step_prepped_f32");
         k_.kda_step_nobar_small = kg128_try("glm5_kda_step_nobar_f32");
         k_.kda_step_nobar = kg_try("glm5_kda_step_nobar_f32");
+        k_.kda_chunk_prep = kg_try("glm5_kda_chunk_prep");
+        k_.kda_chunk_recur = kg_try("glm5_kda_chunk_recur");
         k_.kda_norm_gate_small = kg128("glm5_kda_norm_gate_bf16");
         k_.kda_norm_gate = kg("glm5_kda_norm_gate_bf16");
         k_.index_compress4 = kg("glm5_index_compress4_bf16");
@@ -1819,10 +1879,26 @@ struct Glm5NextModel::Impl {
         lw.mlp.router_bias = upload_f32_tensor(rt, st.get(p + "gate.e_score_correction_bias"));
     }
 
+    // Device table words of the grouped MoE over `max_rows` rows. Every block emits its slots (<= np) and its tokens
+    // (<= np), three words per Dec tile, three per 128-row INT8 tile and four per 256-row strip tile (each tile has at
+    // least one row, so at most np of them per block in total), and one word per strip item: under 10.1 words per
+    // pair overall. tests/test_glm5_kda_chunk_cpu.cpp brute-forces the bound against the real planner.
     size_t prefill_tab_cap(int max_rows) const {
         const size_t P = (size_t)max_rows * (size_t)cfg.experts_per_token;
-        return 16 * P + (size_t)max_rows * ((P + 127) / 128 + 4 + (size_t)cfg.routed_experts) + 65536;
+        return 12 * P + 16 * (size_t)cfg.routed_experts + 1024;
     }
+    // Strip items per block of the grouped MoE plan. One item dequantizes to H * I bytes and the strip GEMM only
+    // stays in cache while the items of its block fit the L2-strip budget (kExl3DpStripBytes).
+    int moe_strip_item_cap() const {
+        const size_t item = (size_t)cfg.hidden * (size_t)cfg.moe_intermediate;
+        return (int)std::max<size_t>(1, kExl3DpStripBytes / std::max<size_t>(item, 1));
+    }
+    // (chunk, head) tiles of one 512-row strip for the chunkwise KDA kernels.
+    size_t kda_chunk_tiles() const {
+        return ((size_t)cfg.linear_num_heads * kKdaStripRows + 63) / 64;
+    }
+    // A prefill arena of a P2P link consumer starts with the inbox; decode arenas have none (relay as before).
+    bool link_inbox(int M) const { return M > kSmallRows && link_consumer_.load(); }
 
     void alloc_host_scratch() {
         auto A = [&](size_t bytes, void*& p) {
@@ -1878,6 +1954,14 @@ struct Glm5NextModel::Impl {
         }
     }
 
+    // Device scratch of a forward with M rows. The arena is laid out in this order by alloc_scratch_arena.
+    //   whole chunk (M rows): on a link consumer the P2P inbox first, then token ids, positions, the residual
+    //     stream x_hc, the MLP input x2 and shared-expert output x4, router tables, the MoE accumulators and the
+    //     per-token mHC tables;
+    //   strip (kLayerStripRows rows): every projection scratch (x_hc2, x1, x3, big1..3, sparse-attention tables,
+    //     EXL3 activation staging), because wide chunks run each layer strip by strip;
+    //   fixed: indexer score tiles, the L2-strip engine, the batched and grouped MoE block scratch, the KDA prep and
+    //     chunk tiles, the mHC XMX mix.
     std::vector<size_t> scratch_sizes(int M, bool grouped) const {
         const int H = cfg.hidden;
         const int qd = cfg.linear_qkv_dim();
@@ -1885,6 +1969,7 @@ struct Glm5NextModel::Impl {
         const int kg = cfg.index_topk / cfg.index_kpool;
         const int ix_rows = std::min(kIxTileRows, std::max(1, M));
         const bool prefill = M > kSmallRows;
+        const int R = std::min(M, kLayerStripRows);
         const int max_exl3_k = std::max({cfg.hidden, cfg.dense_intermediate, cfg.moe_intermediate,
                                          cfg.q_lora_rank, cfg.kv_lora_rank, cfg.linear_qkv_dim(),
                                          cfg.attention_heads * cfg.v_head_dim,
@@ -1898,43 +1983,54 @@ struct Glm5NextModel::Impl {
         const int big3_elems = std::max({3 * qd, cfg.attention_heads * 512,
                                          cfg.dense_intermediate, cfg.moe_intermediate, qd,
                                          cfg.attention_heads * cfg.v_head_dim});
+        const bool kda_chunk = kda_chunk_enable_ && prefill && cfg.linear_num_heads > 0;
+        const size_t nch = kda_chunk_tiles();
         std::vector<size_t> s;
-        s.reserve(48);
+        s.reserve(64);
         auto push = [&](size_t b) { s.push_back(std::max<size_t>(b, 64)); };
+        // A link consumer's P2P inbox comes first, in prefill arenas only: it is the one buffer that cannot spill
+        // into the expert slab loan (a peer device cannot write compressed slab memory), so it claims free VRAM
+        // ahead of everything that can.
+        if (link_inbox(M)) push((size_t)M * kHc * H * 2);   // x_hc_link
         push((size_t)M * 4);                          // ids
         push((size_t)M * 4);                          // positions
         push((size_t)M * kHc * H * 2);                // x_hc
-        push((size_t)M * kHc * H * 2);                // x_hc2
-        push((size_t)M * H * 2);                      // x1
+        push((size_t)R * kHc * H * 2);                // x_hc2
+        push((size_t)R * H * 2);                      // x1
         push((size_t)M * H * 2);                      // x2
-        push((size_t)M * H * 2);                      // x3
+        push((size_t)R * H * 2);                      // x3
         push((size_t)M * H * 2);                      // x4
+        // The mHC tables are per token and outlive the strip they were mixed in (the FFN tables of every strip
+        // feed the chunk-wide expert pass), so they span the chunk: 80 bytes per row.
         push((size_t)M * kHc * 4);                    // hc_pre
         push((size_t)M * kHc * 4);                    // hc_post
         push((size_t)M * kHc * kHc * 4);              // hc_comb
-        push((size_t)M * big1_elems * 2);             // big1
-        push((size_t)M * big2_elems * 2);             // big2
-        push((size_t)M * big3_elems * 2);             // big3
+        push((size_t)R * big1_elems * 2);             // big1
+        push((size_t)R * big2_elems * 2);             // big2
+        push((size_t)R * big3_elems * 2);             // big3
         push((size_t)M * cfg.routed_experts * 4);     // route_logits
         push((size_t)M * topk * 4);                   // route_ids
         push((size_t)M * topk * 4);                   // route_w
         push((size_t)M * H * 4);                      // moe_acc
-        push((size_t)M * kg * 4);                     // topk_groups
-        push((size_t)M * (kg * cfg.index_kpool + cfg.index_kpool - 1) * 4); // topk_phys
+        if (M > kSmallRows && !grouped_prefill_ok_ && cfg.first_k_dense_replace < cfg.layers) {
+            push((size_t)M * H * 2);                  // gen_out: per-expert outputs of the whole chunk
+        }
+        push((size_t)R * kg * 4);                     // topk_groups
+        push((size_t)R * (kg * cfg.index_kpool + cfg.index_kpool - 1) * 4); // topk_phys
         push((size_t)ix_rows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2) * 4); // ix_score
         if (prefill) {
             push((size_t)kIxTileRows * (size_t)cfg.index_heads * (size_t)cfg.index_head_dim * 2); // ix_qt
         }
-        push((size_t)M * cfg.index_head_dim * 4);     // gate_f32
-        push((size_t)M * max_exl3_k * 2);             // exl3_a
+        push((size_t)R * cfg.index_head_dim * 4);     // gate_f32
+        push((size_t)R * max_exl3_k * 2);             // exl3_a
         if (exl3 && prefill) {
             push(exl3_dp_scratch_bytes());            // exl3_dp_strip
         }
         if (exl3 && (max_exl3_k % 128 == 0)) {
             const size_t n_blk = (size_t)(max_exl3_k / 128);
-            push((size_t)M * max_exl3_k);             // exl3_xi8
-            push((size_t)M * n_blk * 4);              // exl3_sx
-            push((size_t)M * n_blk * 4);              // exl3_xhat
+            push((size_t)R * max_exl3_k);             // exl3_xi8
+            push((size_t)R * n_blk * 4);              // exl3_sx
+            push((size_t)R * n_blk * 4);              // exl3_xhat
         }
         if (exl3 && (H % 128 == 0) && (cfg.moe_intermediate % 128 == 0)) {
             const size_t P = (size_t)batched_p_cap_;
@@ -1956,16 +2052,17 @@ struct Glm5NextModel::Impl {
             dummy.max_np = 4096;
             dummy.max_dec = 512;
             dummy.max_q = 4096;
-            dummy.max_items = 8;
+            dummy.max_items = moe_strip_item_cap();
             const Dsv41MoeScratchSizes z = dsv41_moe_scratch_sizes(dummy, H, cfg.moe_intermediate);
             push(z.q8); push(z.sx); push(z.xh);
             push(z.gp); push(z.up); push(z.a8d); push(z.sxd); push(z.xhd);
-            push(z.a_g); push(z.a_u); push(z.a_d); push(z.wq);
+            push(z.a_g); push(z.a_u); push(z.a_d);
+            push((size_t)moe_strip_item_cap() * (size_t)H * (size_t)cfg.moe_intermediate);   // pre_wq
             const size_t Pmax = (size_t)kMaxPrefill * (size_t)cfg.experts_per_token;
             push(Pmax * 4);                           // pre_tok
             push(Pmax * 4);                           // pre_pw
             push(Pmax * 4);                           // pre_ord
-            push(pre_tab_cap * 4);                    // pre_tab
+            push(pre_tab_cap * 4);                   // pre_tab
         }
         if (cfg.linear_num_heads > 0) {
             const size_t kda_l = (size_t)std::min(M, kKdaStripRows) * (size_t)cfg.linear_num_heads;
@@ -1973,8 +2070,26 @@ struct Glm5NextModel::Impl {
             push(kda_l * 128 * 4);                    // kda_khat
             push(kda_l * 128 * 4);                    // kda_decay
             push(kda_l * 4);                          // kda_beta
+            if (kda_chunk) {
+                push(nch * 128 * 4);                  // kda_c_end
+                for (int i = 0; i < 8; ++i) push(nch * 64 * 128 * 2);   // k', beta k e^c, beta v, q e^c: hi and lo
+                push(nch * 128 * 64 * 2);             // kda_kd_hi
+                push(nch * 128 * 64 * 2);             // kda_kd_lo
+                push(nch * 64 * 64 * 2);              // kda_qk_hi
+                push(nch * 64 * 64 * 2);              // kda_qk_lo
+                push(nch * 64 * 64 * 4);              // kda_t_mat
+                push((size_t)cfg.linear_num_heads * 128 * 128 * 2);   // kda_s_hi
+                push((size_t)cfg.linear_num_heads * 128 * 128 * 2);   // kda_s_lo
+            }
         }
         push((size_t)3 * 16 * 25 * 4);                // hc_split
+        if (hc_xmx_enable_) {
+            const size_t D = (size_t)kHc * (size_t)H;
+            push(32 * D * 2);                         // hc_fn_hi
+            push(32 * D * 2);                         // hc_fn_lo
+            push((size_t)M * 32 * 4);                 // hc_mixes
+            push((size_t)M * 4);                      // hc_sq
+        }
         return s;
     }
 
@@ -2009,6 +2124,7 @@ struct Glm5NextModel::Impl {
 
     void alloc_scratch_arena(int M, bool grouped, std::vector<ScratchAlloc>& out, size_t dev_budget) {
         const auto sizes = scratch_sizes(M, grouped);
+        const int H = cfg.hidden;
         size_t si = 0;
         size_t dev_used = 0;
         loan_used_ = 0;
@@ -2036,6 +2152,14 @@ struct Glm5NextModel::Impl {
         ix_qt = nullptr;
         kda_qhat = kda_khat = kda_decay = kda_beta = nullptr;
         hc_split = nullptr;
+        kda_c_end = nullptr;
+        kda_kp_hi = kda_kp_lo = kda_kc_hi = kda_kc_lo = nullptr;
+        kda_vv_hi = kda_vv_lo = kda_qe_hi = kda_qe_lo = nullptr;
+        kda_kd_hi = kda_kd_lo = kda_qk_hi = kda_qk_lo = nullptr;
+        kda_t_mat = kda_s_hi = kda_s_lo = nullptr;
+        hc_fn_hi = hc_fn_lo = hc_mixes = hc_sq = nullptr;
+        x_hc_link = nullptr;
+        x_hc_link_bytes = 0;
         moe_a_g = moe_a_u = moe_gp = moe_up = moe_a_d = moe_yp = nullptr;
         moe_tok = moe_pw = moe_ord = moe_pslot = moe_grp = nullptr;
         pre_q8 = pre_sx = pre_xh = pre_gp = pre_up = pre_a8d = pre_sxd = pre_xhd = nullptr;
@@ -2043,6 +2167,35 @@ struct Glm5NextModel::Impl {
         pre_wq = nullptr;
         pre_tok = pre_pw = pre_ord = pre_tab = nullptr;
         pre_wq_bytes = 0;
+        // The inbox of a P2P stage link is a plain (uncompressed) device allocation that the previous stage writes
+        // over PCIe. It never comes out of the expert slab loan, and without free VRAM the hand-off stays on the
+        // pinned host relay (the producer checks the inbox size on every push).
+        if (link_inbox(M)) {
+            const size_t b = sizes[si++];
+            need(b == std::max<size_t>((size_t)M * kHc * (size_t)H * 2, 64), "internal scratch layout mismatch");
+            if (b <= dev_budget - dev_used) {
+                void* p = rt.alloc_device_peer(b, 64);
+                bool ok = true;
+                if (link_peer_ && link_peer_->device_ != rt.device_) {
+                    try {
+                        ze_check(zeContextMakeMemoryResident(rt.context_, link_peer_->device_, p, b),
+                                 "zeContextMakeMemoryResident(glm5_next stage link)");
+                    } catch (const std::exception&) {
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    x_hc_link = p;
+                    x_hc_link_bytes = b;
+                    dev_used += b;
+                    scratch_dev_bytes_ += b;
+                    out.push_back({p, b, false});
+                } else {
+                    rt.free_device(p, b);
+                    disable_link_consumer("the inbox could not be made resident on the previous stage's device");
+                }
+            }
+        }
         ids = A();
         positions = A();
         x_hc = A();
@@ -2061,6 +2214,8 @@ struct Glm5NextModel::Impl {
         route_ids = A();
         route_w = A();
         moe_acc = A();
+        gen_out = nullptr;
+        if (M > kSmallRows && !grouped_prefill_ok_ && cfg.first_k_dense_replace < cfg.layers) gen_out = A();
         topk_groups = A();
         topk_phys = A();
         ix_score = A();
@@ -2071,7 +2226,8 @@ struct Glm5NextModel::Impl {
                                          cfg.q_lora_rank, cfg.kv_lora_rank, cfg.linear_qkv_dim(),
                                          cfg.attention_heads * cfg.v_head_dim,
                                          cfg.attention_heads * cfg.qk_head_dim});
-        exl3_a_elems = (size_t)M * (size_t)max_exl3_k;
+        // EXL3 projections are only ever launched for at most a strip of rows (whole-chunk calls are BF16).
+        exl3_a_elems = (size_t)std::min(M, kLayerStripRows) * (size_t)max_exl3_k;
         if (exl3 && prefill) {
             exl3_dp_strip_buf = A();
         }
@@ -2080,7 +2236,7 @@ struct Glm5NextModel::Impl {
             exl3_sx = A();
             exl3_xhat = A();
         }
-        if (exl3 && (cfg.hidden % 128 == 0) && (cfg.moe_intermediate % 128 == 0)) {
+        if (exl3 && (H % 128 == 0) && (cfg.moe_intermediate % 128 == 0)) {
             moe_a_g = A();
             moe_a_u = A();
             moe_gp = A();
@@ -2106,7 +2262,7 @@ struct Glm5NextModel::Impl {
             pre_a_u = A();
             pre_a_d = A();
             pre_wq = A();
-            pre_wq_bytes = (size_t)8 * (size_t)cfg.hidden * (size_t)cfg.moe_intermediate;
+            pre_wq_bytes = (size_t)moe_strip_item_cap() * (size_t)H * (size_t)cfg.moe_intermediate;
             pre_tok = A();
             pre_pw = A();
             pre_ord = A();
@@ -2117,8 +2273,32 @@ struct Glm5NextModel::Impl {
             kda_khat = A();
             kda_decay = A();
             kda_beta = A();
+            if (kda_chunk_enable_ && prefill) {
+                kda_c_end = A();
+                kda_kp_hi = A();
+                kda_kp_lo = A();
+                kda_kc_hi = A();
+                kda_kc_lo = A();
+                kda_vv_hi = A();
+                kda_vv_lo = A();
+                kda_qe_hi = A();
+                kda_qe_lo = A();
+                kda_kd_hi = A();
+                kda_kd_lo = A();
+                kda_qk_hi = A();
+                kda_qk_lo = A();
+                kda_t_mat = A();
+                kda_s_hi = A();
+                kda_s_lo = A();
+            }
         }
         hc_split = A();
+        if (hc_xmx_enable_) {
+            hc_fn_hi = A();
+            hc_fn_lo = A();
+            hc_mixes = A();
+            hc_sq = A();
+        }
         const int ix_rows = std::min(kIxTileRows, std::max(1, M));
         ix_score_elems = (size_t)ix_rows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2);
         need(si == sizes.size(), "internal scratch layout mismatch");
@@ -2138,6 +2318,8 @@ struct Glm5NextModel::Impl {
         loan_cap_ = 0;
         scratch_rows_ = 0;
         scratch_has_grouped_ = false;
+        x_hc_link = nullptr;
+        x_hc_link_bytes = 0;
     }
 
     void begin_prefill_loan(int n_slots) {
@@ -2222,6 +2404,110 @@ struct Glm5NextModel::Impl {
         scratch_has_grouped_ = false;
     }
 
+    // ---- pipeline hand-off over P2P ------------------------------------------------------------------------------
+    // With two pipeline stages the first stage hands its residual stream to the second one. Over pinned host memory
+    // that is a device-to-host copy plus a sync of the producing stage on every chunk. When both devices sit in one
+    // Level Zero context and can reach each other, the producer copies a prefill chunk straight into an inbox in the
+    // consumer's VRAM and returns without a sync; the consumer's command list waits for the copy, moves the rows into
+    // its own scratch and signals the inbox free. Two events carry the handshake:
+    //   link_ready_ev_: signalled by the producer's list after its copy; the consumer's list waits for it first;
+    //   link_free_ev_:  signalled by the consumer's list after the copy-out; the producer's host thread waits for
+    //                   it before refilling the inbox (the previous chunk was copied out long before, at the start of
+    //                   the consumer's previous forward, so this never blocks in the steady state).
+    // Decode and verify calls (a few rows) keep the pinned host relay exactly as before. Any missing piece (no peer
+    // access, XE_PP_NO_P2P=1, no free VRAM for the inbox) keeps the relay for prefill too.
+    static bool link_env_ok() { return glm5_link_env_ok(); }
+    void disable_link_consumer(const char* why) {
+        if (link_consumer_.exchange(false)) {
+            std::fprintf(stderr, "[glm5_next] stage hand-off over P2P off (%s): pinned host relay\n", why);
+        }
+    }
+    // Producer side: `next` consumes this stage's residual stream.
+    void link_producer(Glm5NextModel* next, ze_event_handle_t ready, ze_event_handle_t free_ev) {
+        link_next_ = next;
+        link_ready_ev_ = ready;
+        link_free_ev_ = free_ev;
+        link_producer_ = next && ready && free_ev;
+        link_pending_ = false;
+    }
+    // Consumer side: `peer` is the producing stage's runtime, whose device writes the inbox. The inbox is part of
+    // the prefill arena from the next allocation on (alloc_scratch_arena); the decode arena stays as it is.
+    void link_consumer(const L0Runtime* peer, ze_event_handle_t ready, ze_event_handle_t free_ev) {
+        link_peer_ = peer;
+        link_ready_ev_ = ready;
+        link_free_ev_ = free_ev;
+        link_consumer_.store(ready && free_ev);
+    }
+    // A stopped sequence may leave a push that the consumer never took, or a copy-out still queued on the
+    // consumer's list: drain both lists, then forget the handshake before the next one.
+    void link_reset() {
+        if (!link_producer_) return;
+        rt.sync();
+        link_next_->impl_->rt.sync();
+        rt.event_host_reset(link_ready_ev_);
+        rt.event_host_reset(link_free_ev_);
+        link_pending_ = false;
+    }
+    // Producer, last step of a non-final stage: the residual stream of this chunk goes to the inbox (P2P, prefill
+    // chunks only) or to the caller's pinned buffer, followed by a sync (the relay needs complete data before the
+    // stage returns).
+    void link_push(int M, Glm5StageState* io) {
+        const size_t bytes = (size_t)M * kHc * (size_t)cfg.hidden * 2;
+        io->via_p2p = false;
+        Impl& nx = *link_next_->impl_;
+        if (M > kSmallRows && link_producer_ && nx.link_consumer_.load() && nx.x_hc_link != nullptr &&
+            nx.x_hc_link_bytes >= bytes) {
+            if (link_pending_) rt.event_host_sync(link_free_ev_);
+            link_pending_ = true;
+            rt.event_host_reset(link_ready_ev_);
+            rt.event_host_reset(link_free_ev_);
+            rt.d2d(nx.x_hc_link, x_hc, bytes);
+            rt.ccs_barrier_signal(link_ready_ev_);
+            io->via_p2p = true;
+            return;
+        }
+        if (io->h_pinned && io->h_pinned_elems >= bytes / 2) {
+            rt.d2h(io->h_pinned, x_hc, bytes);
+        } else {
+            io->h.resize(bytes / 2);
+            rt.d2h(io->h.data(), x_hc, bytes);
+        }
+        rt.sync();
+    }
+    // Consumer, first step of a non-initial stage. A push that arrived over P2P is taken on the device when the
+    // arena can keep it; otherwise (the arena is about to be rebuilt) it is drained through the pinned relay.
+    // Returns true when x_hc already holds the chunk's rows.
+    bool link_take(int M, Glm5StageState* io, bool arena_rebuild_pending) {
+        const size_t elems = (size_t)M * kHc * (size_t)cfg.hidden;
+        const size_t bytes = elems * 2;
+        if (!io || !io->via_p2p) return false;
+        io->via_p2p = false;
+        need(link_consumer_.load() && x_hc_link != nullptr && x_hc_link_bytes >= bytes,
+             "glm5_next stage input was pushed over P2P without an inbox for it");
+        // If anything below throws, release the producer anyway: it is waiting on the host for this copy-out.
+        struct Release {
+            ze_event_handle_t ev;
+            ~Release() { if (ev) zeEventHostSignal(ev); }
+        } release{link_free_ev_};
+        rt.ccs_wait(link_ready_ev_);
+        if (!arena_rebuild_pending) {
+            rt.d2d(x_hc, x_hc_link, bytes);
+            rt.ccs_barrier_signal(link_free_ev_);
+            release.ev = nullptr;
+            return true;
+        }
+        if (io->h_pinned && io->h_pinned_elems >= elems) {
+            rt.d2h(io->h_pinned, x_hc_link, bytes);
+        } else {
+            io->h.resize(elems);
+            rt.d2h(io->h.data(), x_hc_link, bytes);
+        }
+        rt.ccs_barrier_signal(link_free_ev_);
+        release.ev = nullptr;
+        rt.sync();
+        return false;
+    }
+
     void ensure_scratch_for(int M) {
         need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
         const bool want_grouped = (M > kSmallRows) && grouped_prefill_ok_;
@@ -2285,8 +2571,9 @@ struct Glm5NextModel::Impl {
                 auto& s = sparse_state[(size_t)l];
                 s.kv = rt.alloc_device((size_t)opt.max_seq_len * cfg.kv_lora_rank * 2, 64);
                 s.ix_keys = rt.alloc_device(((size_t)opt.max_seq_len / cfg.index_kpool + 2) * cfg.index_head_dim * 2, 64);
-                s.stage_k = rt.alloc_device((size_t)(cfg.index_kpool + kMaxPrefill) * cfg.index_head_dim * 2, 64);
-                s.stage_g = rt.alloc_device((size_t)(cfg.index_kpool + kMaxPrefill) * cfg.index_head_dim * 4, 64);
+                // Wide chunks append their keys strip by strip (kLayerStripRows rows at a time).
+                s.stage_k = rt.alloc_device((size_t)(cfg.index_kpool + kLayerStripRows) * cfg.index_head_dim * 2, 64);
+                s.stage_g = rt.alloc_device((size_t)(cfg.index_kpool + kLayerStripRows) * cfg.index_head_dim * 4, 64);
                 rt.memset_zero(s.kv, (size_t)opt.max_seq_len * cfg.kv_lora_rank * 2);
                 rt.memset_zero(s.ix_keys, ((size_t)opt.max_seq_len / cfg.index_kpool + 2) * cfg.index_head_dim * 2);
                 if (rollback_enabled_) {
@@ -2334,6 +2621,12 @@ struct Glm5NextModel::Impl {
         const bool sa32_explicit = std::getenv("XE_GLM5_SA32") != nullptr &&
                                    std::getenv("XE_GLM5_SA32")[0] != '\0';
         kda_prep_enable_ = env_flag("XE_GLM5_KDA_PREP", true);
+        const bool kda_chunk_explicit = std::getenv("XE_GLM5_KDA_CHUNK") != nullptr &&
+                                         std::getenv("XE_GLM5_KDA_CHUNK")[0] != '\0';
+        const bool hc_xmx_explicit = std::getenv("XE_GLM5_HC_XMX") != nullptr &&
+                                      std::getenv("XE_GLM5_HC_XMX")[0] != '\0';
+        kda_chunk_enable_ = env_flag("XE_GLM5_KDA_CHUNK", true);
+        hc_xmx_enable_ = env_flag("XE_GLM5_HC_XMX", true);
         mla_xmx_enable_ = env_flag("XE_GLM5_MLA_XMX", true);
         kda_nobar_enable_ = env_flag("XE_GLM5_KDA_NOBAR", true);
         sa32_enable_ = env_flag("XE_GLM5_SA32", true);
@@ -2347,6 +2640,24 @@ struct Glm5NextModel::Impl {
         if (kda_prep_enable_) {
             kda_prep_enable_ = k_.kda_prep_small && k_.kda_prep &&
                                k_.kda_step_prepped_small && k_.kda_step_prepped;
+        }
+        if (kda_chunk_enable_) {
+            kda_chunk_enable_ = kda_prep_enable_ && k_.kda_chunk_prep && k_.kda_chunk_recur;
+            if (!kda_chunk_enable_ && kda_chunk_explicit) {
+                std::fprintf(stderr, "[glm5_next] XE_GLM5_KDA_CHUNK ignored: needs the prepped KDA path and the chunk kernels in the pack\n");
+            }
+        }
+        if (hc_xmx_enable_) {
+            hc_xmx_enable_ = k_.hc_fn_split && k_.hc_mix_xmx && k_.hc_sinkhorn;
+            if (!hc_xmx_enable_ && hc_xmx_explicit) {
+                std::fprintf(stderr, "[glm5_next] XE_GLM5_HC_XMX ignored: the mHC XMX kernels are not in the pack\n");
+            }
+        }
+        if (lb == 0 && (!(k_.kda_chunk_prep && k_.kda_chunk_recur) ||
+                        !(k_.hc_fn_split && k_.hc_mix_xmx && k_.hc_sinkhorn))) {
+            std::fprintf(stderr,
+                         "[glm5_next] this kernel pack has no chunkwise KDA / XMX mHC prefill kernels: wide prefill "
+                         "runs the token loops until kernels/build_all.sh rebuilds the pack\n");
         }
         if (mla_xmx_enable_) mla_xmx_enable_ = k_.mla_qback_xmx && k_.mla_vproj_xmx;
         if (kda_nobar_enable_) {
@@ -2411,7 +2722,13 @@ struct Glm5NextModel::Impl {
         init_expert_slab();
     }
 
-    void hc_mix(const HcW& w, const void* x, int M) {
+    // Hyper-connection mix of M rows of the residual stream `x`. The per-token tables (hc_pre, hc_post, hc_comb)
+    // span the whole chunk and are indexed by token row, so tab0 is the first row of `x` inside the chunk: the FFN
+    // tables of every strip of a wide chunk stay valid until the chunk-wide expert pass has run.
+    void hc_mix(const HcW& w, const void* x, int M, int tab0 = 0) {
+        float* pre = static_cast<float*>(hc_pre) + (size_t)tab0 * kHc;
+        float* post = static_cast<float*>(hc_post) + (size_t)tab0 * kHc;
+        float* comb = static_cast<float*>(hc_comb) + (size_t)tab0 * kHc * kHc;
         if (M < 4) {
             if (hc_split_enable_ && M <= 3 && hc_split != nullptr &&
                 k_.hc_mix_split_p1 != nullptr && k_.hc_mix_split_p2 != nullptr) {
@@ -2419,31 +2736,47 @@ struct Glm5NextModel::Impl {
                 rt.launch(k_.hc_mix_split_p1, kHcSplitG, (uint32_t)M, 1u, 256u, 1u, 1u,
                           x, w.fn, hc_split, kHc * cfg.hidden, (int)kHcSplitG);
                 rt.launch(k_.hc_mix_split_p2, (uint32_t)M, 1u, 1u, 32u, 1u, 1u,
-                          hc_split, w.scale, w.base, hc_pre, hc_post, hc_comb,
+                          hc_split, w.scale, w.base, pre, post, comb,
                           kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
                           (int)kHcSplitG);
             } else {
                 rt.launch(M <= 16 ? k_.hc_mix_small : k_.hc_mix, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
-                          x, w.fn, w.scale, w.base, hc_pre, hc_post, hc_comb,
+                          x, w.fn, w.scale, w.base, pre, post, comb,
                           kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
             }
+        } else if (hc_xmx_enable_ && M >= 32 && k_.hc_fn_split && k_.hc_mix_xmx && k_.hc_sinkhorn &&
+                   hc_fn_hi && hc_mixes && hc_sq) {
+            // Batched mHC mix on XMX: [M, D] x [D, 24] with the FP32 mix matrix split to BF16 hi / lo (the split
+            // kernel reads 1.5 MiB once per call), then the same Sinkhorn epilogue per token. x rows are D wide.
+            const int D = kHc * cfg.hidden;
+            rt.launch(k_.hc_fn_split, (uint32_t)((32 * D + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                      w.fn, hc_fn_hi, hc_fn_lo, (2 + kHc) * kHc, D);
+            rt.launch(k_.hc_mix_xmx, (uint32_t)((M + 127) / 128), 1u, 1u, 128u, 1u, 1u,
+                      x, hc_fn_hi, hc_fn_lo, hc_mixes, hc_sq, D, M);
+            rt.launch(k_.hc_sinkhorn, (uint32_t)((M + 127) / 128), 1u, 1u, 128u, 1u, 1u,
+                      hc_mixes, hc_sq, w.scale, w.base, pre, post, comb,
+                      D, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters, M);
         } else {
             rt.launch(M <= 16 ? k_.hc_mix_x4_small : k_.hc_mix_x4, (uint32_t)((M + 3) / 4), 1u, 1u, 256u, 1u, 1u,
-                      x, w.fn, w.scale, w.base, hc_pre, hc_post, hc_comb,
+                      x, w.fn, w.scale, w.base, pre, post, comb,
                       kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters, M);
         }
     }
 
-    void hc_collapse(void* out, int M) {
+    // The collapsed (normalized) stream of M rows into `out`: `residual` defaults to the whole residual stream and
+    // is a strip of it for a wide chunk.
+    void hc_collapse(void* out, int M, int tab0 = 0, const void* residual = nullptr) {
         rt.launch(M <= 16 ? k_.hc_pre_small : k_.hc_pre,
                   (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
-                  x_hc, hc_pre, out, cfg.hidden);
+                  residual ? residual : x_hc, static_cast<const float*>(hc_pre) + (size_t)tab0 * kHc,
+                  out, cfg.hidden);
     }
 
-    void hc_expand(const void* y, const void* residual, void* out, int M) {
+    void hc_expand(const void* y, const void* residual, void* out, int M, int tab0 = 0) {
         rt.launch(M <= 16 ? k_.hc_post_small : k_.hc_post,
                   (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
-                  y, residual, hc_post, hc_comb, out, cfg.hidden);
+                  y, residual, static_cast<const float*>(hc_post) + (size_t)tab0 * kHc,
+                  static_cast<const float*>(hc_comb) + (size_t)tab0 * kHc * kHc, out, cfg.hidden);
     }
 
     void rmsnorm(const void* x, const void* w, void* y, int rows, int N) {
@@ -2472,6 +2805,15 @@ struct Glm5NextModel::Impl {
         launch_linear(lw.mlp.shared_up, x, big2, M);
         swiglu(big1, big2, big3, M, I);
         launch_linear(lw.mlp.shared_down, big3, out, M);
+    }
+
+    // The same in strips of kLayerStripRows rows: the gate / up / activation scratch is strip-sized.
+    void shared_mlp_strips(const LayerW& lw, const void* x, void* out, int M) {
+        const size_t row = (size_t)cfg.hidden * 2;
+        for (int s0 = 0; s0 < M; s0 += kLayerStripRows) {
+            const int rows = std::min(kLayerStripRows, M - s0);
+            shared_mlp(lw, (const uint8_t*)x + (size_t)s0 * row, (uint8_t*)out + (size_t)s0 * row, rows);
+        }
     }
 
     void expert_forward(const DevExpert& ep, const void* x, void* out, int M) {
@@ -2570,6 +2912,16 @@ struct Glm5NextModel::Impl {
         for (int e = 0; e < E; ++e) if (moe_cnt_[(size_t)e] > 0) moe_uniq_.push_back(e);
         const int n_exp = (int)moe_uniq_.size();
         if (n_exp == 0) return false;
+        // VRAM-resident experts first, then the ones that stream from host RAM or disk, each class in ascending
+        // expert order: every hit of the call is computed before any upload is waited for. The hits stay pinned for
+        // the whole call (until their wave has run), so cold reads never evict a hit that has not computed yet.
+        const uint64_t key_base = (uint64_t)layer * (uint64_t)E;
+        const auto in_vram = [&](int e) { return dev_slot_map.find(key_base + (uint64_t)e) != dev_slot_map.end(); };
+        std::stable_partition(moe_uniq_.begin(), moe_uniq_.end(), in_vram);
+        hit_keys_.clear();
+        for (int e : moe_uniq_) {
+            if (in_vram(e)) hit_keys_.insert(key_base + (uint64_t)e);
+        }
 
         const auto* ebits = layer_expert_bits(layer);
         const std::array<int, 3> b0 = ebits[moe_uniq_[0]];
@@ -2608,7 +2960,8 @@ struct Glm5NextModel::Impl {
         Dsv41Exl3PathCfg pcfg;
         pcfg.strip_on = exk.dp_strip_ok && exl3_prefill_i8_;
         pcfg.prefill_i8 = exl3_prefill_i8_;
-        Dsv41MoeLimits lim{4096, 512, 8};
+        // At most kExl3DpStripBytes of dequantized weights per block, so a block's strip items stay in cache.
+        Dsv41MoeLimits lim{4096, 512, moe_strip_item_cap()};
         pre_plan_ = Dsv41MoePlan{};
         if (!dsv41_moe_plan(moe_first_, wave_max, H, I, bits, pcfg, lim, pre_plan_)) return false;
         if (pre_plan_.max_items > 0) {
@@ -2684,6 +3037,7 @@ struct Glm5NextModel::Impl {
         pre_wave_b1_.assign((size_t)n_waves, 0);
         pre_wave_bank_.assign((size_t)n_waves, 0);
         pre_wave_stream_.assign((size_t)n_waves, 0);
+        pre_wave_hits_.assign((size_t)n_waves, {});
         {
             int bi = 0;
             for (int w = 0; w < n_waves; ++w) {
@@ -2713,14 +3067,14 @@ struct Glm5NextModel::Impl {
             const int w1 = std::min(n_exp, w0 + wave_max);
             ++gpu_dispatch_epoch;
             moe_miss_.clear();
-            hit_keys_.clear();
+            pre_wave_hits_[(size_t)w].clear();
             stream_h2d_hosts_.clear();
             for (int i = w0; i < w1; ++i) {
                 const int e = moe_uniq_[(size_t)i];
                 const uint64_t key = expert_key(layer, e, E);
                 auto dit = dev_slot_map.find(key);
                 if (dit != dev_slot_map.end()) {
-                    hit_keys_.insert(key);
+                    pre_wave_hits_[(size_t)w].push_back(key);   // pinned since the call started
                 } else if (streaming && host_slot_map.find(key) != host_slot_map.end()) {
                     stream_h2d_hosts_.push_back(host_slot_map.at(key));
                 } else {
@@ -2799,7 +3153,14 @@ struct Glm5NextModel::Impl {
             }
         };
 
-        prepare_wave_meta(0);
+        // Two waves in flight. A streamed wave uploads into the bank its predecessor on that bank has finished with,
+        // and that predecessor's free event is only known once its compute is enqueued, so a wave is prepared once
+        // the wave two before it is enqueued. With the VRAM hits first this primes both banks while the hits compute.
+        int prepared = 0;
+        auto prepare_upto = [&](int upto) {
+            while (prepared < upto && prepared < n_waves) prepare_wave_meta(prepared++);
+        };
+        prepare_upto(2);
         for (int w = 0; w < n_waves; ++w) {
             if (pre_wave_stream_[(size_t)w]) rt.ccs_wait(ev_ready(w));  // device-side: uploads landed
             const int b0i = pre_wave_b0_[(size_t)w], b1i = pre_wave_b1_[(size_t)w];
@@ -2810,7 +3171,9 @@ struct Glm5NextModel::Impl {
                 rt.ccs_barrier_signal(ev_free(w));
                 bank_free_ev[w & 1] = ev_free(w);
             }
-            if (w + 1 < n_waves) prepare_wave_meta(w + 1);
+            // The wave's hits have computed: their slots are fair game for the cold reads of later waves.
+            for (uint64_t key : pre_wave_hits_[(size_t)w]) hit_keys_.erase(key);
+            prepare_upto(w + 3);   // waves w + 1 and w + 2
         }
         rt.launch(k_.moe_finish_bf16, (uint32_t)((H + 15) / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
                   moe_acc, x4, out, M, H);
@@ -2838,7 +3201,7 @@ struct Glm5NextModel::Impl {
         }
         // Shared expert runs on CCS immediately after the router barrier while the host wakes and plans experts.
         prof_begin(M);
-        shared_mlp(lw, x, x4, M);
+        shared_mlp_strips(lw, x, x4, M);
         prof_end(kPhShared, M);
         if (router_async) {
             rt.event_host_sync(router_ev);
@@ -3021,9 +3384,38 @@ struct Glm5NextModel::Impl {
         }
 
         // General path (FP8, tiny slab_cap_slots, or unsupported mixed expert layouts).
-        rt.memset_zero(moe_acc, (size_t)M * cfg.hidden * 4);
+        if (M > kLayerStripRows && gen_out == nullptr) {
+            // No whole-chunk staging for the per-expert path (an EXL3 layer whose layout the grouped path rejects):
+            // row strips, each preparing its own experts.
+            const size_t row = (size_t)cfg.hidden * 2;
+            for (int s0 = 0; s0 < M; s0 += kLayerStripRows) {
+                const int rows = std::min(kLayerStripRows, M - s0);
+                sparse_mlp_general(layer, (const uint8_t*)x + (size_t)s0 * row, (uint8_t*)out + (size_t)s0 * row, rows,
+                                   ids_p + (size_t)s0 * topk, w_p + (size_t)s0 * topk,
+                                   (const int32_t*)route_ids + (size_t)s0 * topk, (const float*)route_w + (size_t)s0 * topk,
+                                   (float*)moe_acc + (size_t)s0 * cfg.hidden, (uint8_t*)x4 + (size_t)s0 * row);
+            }
+            return;
+        }
+        sparse_mlp_general(layer, x, out, M, ids_p, w_p, (const int32_t*)route_ids, (const float*)route_w,
+                           (float*)moe_acc, x4);
+    }
+
+    // Per-expert MoE of `M` rows: the touched experts in batches of slab_cap_slots, the rows of each expert through
+    // the expert in strips of kLayerStripRows rows (gathered into x1 when they are not the whole chunk), staged
+    // row by row in `stage` and accumulated per row with the router weights. ids_p / w_p are the host router
+    // tables of these rows, ids_dev / w_dev their device copies; acc [M, H] FP32, shared and out [M, H] BF16.
+    void sparse_mlp_general(int layer, const void* x, void* out, int M, const int32_t* ids_p,
+                            const float* w_p, const int32_t* ids_dev, const float* w_dev, float* acc, void* shared) {
+        const int topk = cfg.experts_per_token;
+        const int E = cfg.routed_experts;
+        const int H = cfg.hidden;
+        const size_t row_bytes = (size_t)H * 2;
+        // Outputs go to their token rows: the whole chunk's staging when it exists, else big1 (a strip of rows).
+        uint8_t* stage = (uint8_t*)(M > kLayerStripRows ? gen_out : big1);
+        rt.memset_zero(acc, (size_t)M * H * 4);
         moe_uniq_.clear();
-        moe_uniq_.reserve((size_t)P);
+        moe_uniq_.reserve((size_t)M * topk);
         std::vector<std::vector<int>> rows_by_expert;
         if (M > 1) rows_by_expert.resize((size_t)E);
         for (int m = 0; m < M; ++m) {
@@ -3040,7 +3432,6 @@ struct Glm5NextModel::Impl {
         moe_uniq_.erase(std::unique(moe_uniq_.begin(), moe_uniq_.end()), moe_uniq_.end());
         need(!moe_uniq_.empty(), "router selected no experts");
 
-        const size_t row_bytes = (size_t)cfg.hidden * 2;
         const size_t max_batch = (size_t)std::max(1, slab_cap_slots);
         moe_ordered_.clear();
         for (size_t i0 = 0; i0 < moe_uniq_.size(); i0 += max_batch) {
@@ -3052,34 +3443,36 @@ struct Glm5NextModel::Impl {
                 const int e = moe_ordered_[bi];
                 const DevExpert& ep = slab_slots[(size_t)moe_miss_slots_[bi]].dev;
                 if (M == 1) {
-                    expert_forward(ep, x, big1, 1);
+                    expert_forward(ep, x, stage, 1);
                 } else {
                     const auto& rv = rows_by_expert[(size_t)e];
                     const int ke = (int)rv.size();
-                    if (ke == M) {
-                        expert_forward(ep, x, big1, M);
-                    } else if (ke == 1) {
-                        const size_t off = (size_t)rv[0] * row_bytes;
-                        expert_forward(ep, (const uint8_t*)x + off, x3, 1);
-                        rt.d2d((uint8_t*)big1 + off, x3, row_bytes);
-                    } else {
-                        for (int j = 0; j < ke; ++j) {
-                            rt.d2d((uint8_t*)x1 + (size_t)j * row_bytes,
-                                   (const uint8_t*)x + (size_t)rv[(size_t)j] * row_bytes, row_bytes);
+                    const bool all_rows = ke == M;
+                    for (int j0 = 0; j0 < ke; j0 += kLayerStripRows) {
+                        const int nr = std::min(kLayerStripRows, ke - j0);
+                        if (all_rows) {
+                            // Token rows j0 .. j0 + nr are this expert's output rows already in place.
+                            expert_forward(ep, (const uint8_t*)x + (size_t)j0 * row_bytes,
+                                           stage + (size_t)j0 * row_bytes, nr);
+                            continue;
                         }
-                        expert_forward(ep, x1, x3, ke);
-                        for (int j = 0; j < ke; ++j) {
-                            rt.d2d((uint8_t*)big1 + (size_t)rv[(size_t)j] * row_bytes,
-                                   (const uint8_t*)x3 + (size_t)j * row_bytes, row_bytes);
+                        for (int i = 0; i < nr; ++i) {
+                            rt.d2d((uint8_t*)x1 + (size_t)i * row_bytes,
+                                   (const uint8_t*)x + (size_t)rv[(size_t)j0 + i] * row_bytes, row_bytes);
+                        }
+                        expert_forward(ep, x1, x3, nr);
+                        for (int i = 0; i < nr; ++i) {
+                            rt.d2d(stage + (size_t)rv[(size_t)j0 + i] * row_bytes,
+                                   (const uint8_t*)x3 + (size_t)i * row_bytes, row_bytes);
                         }
                     }
                 }
-                rt.launch(k_.moe_acc_expert, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
-                          moe_acc, big1, route_ids, route_w, e, topk, cfg.hidden);
+                rt.launch(k_.moe_acc_expert, (uint32_t)((H + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                          acc, stage, ids_dev, w_dev, e, topk, H);
             }
         }
-        rt.launch(k_.moe_finish_shared, (uint32_t)((M * cfg.hidden + 255) / 256), 1u, 1u,
-                  256u, 1u, 1u, moe_acc, x4, out, M * cfg.hidden);
+        rt.launch(k_.moe_finish_shared, (uint32_t)((M * H + 255) / 256), 1u, 1u,
+                  256u, 1u, 1u, acc, shared, out, M * H);
     }
 
     // The normalized attention input `x` (x2) feeds many projections per layer. Every projection scratch
@@ -3089,11 +3482,15 @@ struct Glm5NextModel::Impl {
         for (const void* p : scratch) need(x != p, std::string(who) + ": live input aliases a scratch buffer");
     }
 
-    void kda_forward(int layer, const LayerW& lw, const void* x, void* out, int M, int pos) {
+    // pos_rows: the position rows of this call inside the chunk-wide `positions` buffer (a strip of a wide chunk
+    // passes its own rows; the convolution reads the first of them).
+    void kda_forward(int layer, const LayerW& lw, const void* x, void* out, int M, int pos,
+                     const int32_t* pos_rows = nullptr) {
         need_live_input_unaliased(x, "kda_forward");
         prof_begin(M);
         const int qd = cfg.linear_qkv_dim();
         const int C = 3 * qd;
+        const int32_t* prow = pos_rows ? pos_rows : static_cast<const int32_t*>(positions);
         auto& stt = kda_state[(size_t)layer];
         if (rollback_snapshot_this_call_) {
             rt.d2d(stt.state_bak, stt.state, (size_t)cfg.linear_num_heads * 128 * 128 * 4);
@@ -3107,7 +3504,7 @@ struct Glm5NextModel::Impl {
         // big2 holds the convolved stream (used directly by the recurrence), big3 the raw save rows.
         rt.launch(M <= 16 ? k_.kda_conv_silu_small : k_.kda_conv_silu,
                   (uint32_t)((C + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
-                  big1, stt.conv_ring, lw.kda.conv, big2, big3, positions, C, C);
+                  big1, stt.conv_ring, lw.kda.conv, big2, big3, prow, C, C);
         rt.launch(M <= 16 ? k_.kda_conv_commit_small : k_.kda_conv_commit,
                   (uint32_t)((C + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                   big3, stt.conv_ring, C, M, pos);
@@ -3123,8 +3520,8 @@ struct Glm5NextModel::Impl {
             k_.kda_step_prepped_small && k_.kda_step_prepped &&
             kda_qhat && kda_khat && kda_decay && kda_beta) {
             // Tile the pre-pass + recurrence in kKdaStripRows strips so the precomputed FP32
-            // q/k/decay/beta scratch stays bounded (48 MiB at 512 rows x 64 heads) even for 8192-row
-            // chunks; the recurrence carries state sequentially across strips.
+            // q/k/decay/beta scratch stays bounded (48 MiB at 512 rows x 64 heads) whatever the chunk
+            // width; the recurrence carries state sequentially across strips.
             const int H = cfg.linear_num_heads;
             for (int r0 = 0; r0 < M; r0 += kKdaStripRows) {
                 const int rows = std::min(kKdaStripRows, M - r0);
@@ -3137,6 +3534,22 @@ struct Glm5NextModel::Impl {
                           qkv_r, a_r, b_r, lw.kda.a_log, lw.kda.dt_bias,
                           kda_qhat, kda_khat, kda_decay, kda_beta,
                           rows, H, cfg.linear_lower_bound);
+                // From 64 rows up the strip runs as chunkwise WY recurrence on XMX (64-token chunks, the FP32
+                // state carried chunk to chunk) instead of one token-serial launch per token.
+                if (kda_chunk_enable_ && rows >= kKdaChunkRows && cfg.linear_lower_bound >= kKdaChunkMinLowerBound &&
+                    k_.kda_chunk_prep && k_.kda_chunk_recur && kda_c_end != nullptr) {
+                    const int n_chunks = (rows + kKdaChunkRows - 1) / kKdaChunkRows;
+                    rt.launch(k_.kda_chunk_prep, (uint32_t)n_chunks, (uint32_t)H, 1u, 128u, 1u, 1u,
+                              kda_qhat, kda_khat, a_r, lw.kda.a_log, lw.kda.dt_bias, kda_beta, qkv_r,
+                              kda_c_end, kda_kp_hi, kda_kp_lo, kda_kc_hi, kda_kc_lo, kda_vv_hi, kda_vv_lo,
+                              kda_qe_hi, kda_qe_lo, kda_kd_hi, kda_kd_lo, kda_qk_hi, kda_qk_lo, kda_t_mat,
+                              stt.state, kda_s_hi, kda_s_lo, cfg.linear_lower_bound, rows, H, n_chunks);
+                    rt.launch(k_.kda_chunk_recur, 4u, (uint32_t)H, 1u, 128u, 1u, 1u,
+                              kda_kc_hi, kda_kc_lo, kda_vv_hi, kda_vv_lo, kda_qe_hi, kda_qe_lo, kda_kd_hi, kda_kd_lo,
+                              kda_qk_hi, kda_qk_lo, kda_t_mat, kda_c_end, stt.state, kda_s_hi, kda_s_lo, o_r,
+                              rows, H, n_chunks);
+                    continue;
+                }
                 const bool few = rows <= 16;
                 const ze_kernel_handle_t step_k =
                     kda_nobar_enable_ ? (few ? k_.kda_step_nobar_small : k_.kda_step_nobar)
@@ -3177,7 +3590,8 @@ struct Glm5NextModel::Impl {
         const int D = cfg.index_head_dim;
         const int kp = cfg.index_kpool;
         need(kp == 4, "index compression kernel assumes index_kpool=4");
-        // Append this chunk after the resident tail rows.
+        need(stt.tail_len + M <= cfg.index_kpool + kLayerStripRows, "indexer key staging overflows: append the keys strip by strip");
+        // Append this chunk's rows after the resident tail rows.
         rt.d2d((uint8_t*)stt.stage_k + (size_t)stt.tail_len * D * 2, keys_bf16, (size_t)M * D * 2);
         rt.d2d((uint8_t*)stt.stage_g + (size_t)stt.tail_len * D * 4, gates_f32, (size_t)M * D * 4);
         const int total = stt.tail_len + M;
@@ -3328,6 +3742,10 @@ struct Glm5NextModel::Impl {
     }
 
     void layer_forward(int layer, const LayerW& lw, int M, int pos) {
+        if (M > kLayerStripRows) {
+            layer_forward_strips(layer, lw, M, pos);
+            return;
+        }
         prof_begin(M);
         hc_mix(lw.attn_hc, x_hc, M);
         hc_collapse(x1, M);
@@ -3354,6 +3772,66 @@ struct Glm5NextModel::Impl {
         hc_expand(x3, x_hc, x_hc2, M);
         std::swap(x_hc, x_hc2);
         prof_end(kPhHcNorm, M);
+    }
+
+    // Wide chunk: every step of the layer runs on strips of kLayerStripRows rows, so all projection scratch stays
+    // strip-sized (see scratch_sizes); only the residual stream, the MoE input / output and the per-token mHC
+    // tables span the chunk. Attention works strip by strip and joins the residual rows in place (the expand kernel
+    // reads a row's four streams before it writes them). The MLP normalizes every strip into the chunk-wide MoE
+    // input first and runs the experts of the whole chunk once; each strip then joins with its own mHC tables,
+    // which is what the table row offset (s0) of the mix calls is for.
+    void layer_forward_strips(int layer, const LayerW& lw, int M, int pos) {
+        const int H = cfg.hidden;
+        const size_t row_hc = (size_t)kHc * (size_t)H * 2, row_h = (size_t)H * 2;
+        auto for_each_strip = [&](auto&& fn) {
+            for (int s0 = 0; s0 < M; s0 += kLayerStripRows) fn(s0, std::min(kLayerStripRows, M - s0));
+        };
+        for_each_strip([&](int s0, int rows) {
+            uint8_t* res = (uint8_t*)x_hc + (size_t)s0 * row_hc;
+            prof_begin(M);
+            hc_mix(lw.attn_hc, res, rows, s0);
+            hc_collapse(x1, rows, s0, res);
+            rmsnorm(x1, lw.input_norm, x2, rows, H);
+            prof_end(kPhHcNorm, M);
+            // x2 rows [0, rows) hold the normalized attention input, x3 the attention output of the strip.
+            if (cfg.is_linear_attention(layer)) {
+                kda_forward(layer, lw, x2, x3, rows, pos + s0,
+                            static_cast<const int32_t*>(positions) + (size_t)s0);
+            } else {
+                sparse_forward(layer, lw, x2, x3, rows, pos + s0);
+            }
+            prof_begin(M);
+            hc_expand(x3, res, res, rows, s0);
+            prof_end(kPhHcNorm, M);
+        });
+        for_each_strip([&](int s0, int rows) {
+            uint8_t* res = (uint8_t*)x_hc + (size_t)s0 * row_hc;
+            prof_begin(M);
+            hc_mix(lw.ffn_hc, res, rows, s0);
+            hc_collapse(x1, rows, s0, res);
+            rmsnorm(x1, lw.post_norm, (uint8_t*)x2 + (size_t)s0 * row_h, rows, H);
+            prof_end(kPhHcNorm, M);
+        });
+        if (cfg.is_sparse_mlp(layer)) {
+            // x2 is the chunk-wide MoE input, x4 its output (routed + shared experts).
+            sparse_mlp(layer, lw, x2, x4, M);
+            for_each_strip([&](int s0, int rows) {
+                prof_begin(M);
+                hc_expand((uint8_t*)x4 + (size_t)s0 * row_h, (uint8_t*)x_hc + (size_t)s0 * row_hc,
+                          (uint8_t*)x_hc + (size_t)s0 * row_hc, rows, s0);
+                prof_end(kPhHcNorm, M);
+            });
+        } else {
+            for_each_strip([&](int s0, int rows) {
+                uint8_t* res = (uint8_t*)x_hc + (size_t)s0 * row_hc;
+                prof_begin(M);
+                dense_mlp(lw, (const uint8_t*)x2 + (size_t)s0 * row_h, x3, rows);
+                prof_end(kPhDense, M);
+                prof_begin(M);
+                hc_expand(x3, res, res, rows, s0);
+                prof_end(kPhHcNorm, M);
+            });
+        }
     }
 
     int finish_logits(int M, std::vector<float>* logits, bool all_logits) {
@@ -3913,10 +4391,15 @@ struct Glm5NextModel::Impl {
     }
 
     int forward_impl(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
-                     std::vector<float>* logits, bool all_logits) {
+                     std::vector<float>* logits, bool all_logits, bool skip_logits) {
         const int M = (int)tokens.size();
         need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
         need(start_pos >= 0 && start_pos + M <= opt.max_seq_len, "forward outside max_seq");
+        const size_t hidden_elems = (size_t)M * kHc * (size_t)cfg.hidden;
+        // A hand-off that arrived over P2P is taken before anything can resize the arena.
+        const bool rebuild = (M <= kSmallRows && (scratch_rows_ > kSmallRows || scratch_has_grouped_ || loan_slots_ > 0)) ||
+                             !(scratch_rows_ >= M && (!((M > kSmallRows) && grouped_prefill_ok_) || scratch_has_grouped_));
+        const bool x_on_device = link_take(M, io, rebuild);
         if (M <= kSmallRows && (scratch_rows_ > kSmallRows || scratch_has_grouped_ || loan_slots_ > 0)) {
             end_prefill_loan();
         }
@@ -3927,14 +4410,13 @@ struct Glm5NextModel::Impl {
             snap_M_ = M;
             snap_valid_ = false;
         }
-        const size_t hidden_elems = (size_t)M * kHc * (size_t)cfg.hidden;
         if (lb == 0) {
             auto* ih = static_cast<int32_t*>(ids_host);
             std::memcpy(ih, tokens.data(), tokens.size() * 4);
             rt.h2d(ids, ih, tokens.size() * 4);
             rt.launch(k_.embed_expand, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                       ids, embed, x_hc, cfg.hidden);
-        } else {
+        } else if (!x_on_device) {
             if (io && io->h_pinned && io->h_pinned_elems >= hidden_elems) {
                 rt.h2d(x_hc, io->h_pinned, hidden_elems * 2);
             } else {
@@ -3949,16 +4431,8 @@ struct Glm5NextModel::Impl {
         if (prof_on(M)) prof_rows_ += (uint64_t)M;
         for (int l = lb; l < le; ++l) layer_forward(l, layers[(size_t)l], M, start_pos);
         if (le != cfg.layers) {
-            need(io, "non-final pipeline stage needs an output state");
-            io->start_pos = start_pos;
             prof_begin(M);
-            if (io->h_pinned && io->h_pinned_elems >= hidden_elems) {
-                rt.d2h(io->h_pinned, x_hc, hidden_elems * 2);
-            } else {
-                io->h.resize(hidden_elems);
-                rt.d2h(io->h.data(), x_hc, hidden_elems * 2);
-            }
-            rt.sync();
+            link_push(M, io);
             prof_end(kPhHandoff, M);
             if (rollback_snapshot_this_call_) {
                 snap_valid_ = true;
@@ -3967,7 +4441,8 @@ struct Glm5NextModel::Impl {
             return -1;
         }
         mtp_capture(M, start_pos);
-        const int tok = finish_logits(M, logits, all_logits);
+        // An intermediate prompt chunk needs neither logits nor its argmax: skip the LM head and its sync.
+        const int tok = skip_logits ? -1 : finish_logits(M, logits, all_logits);
         if (rollback_snapshot_this_call_) {
             snap_valid_ = true;
             rollback_snapshot_this_call_ = false;
@@ -4135,13 +4610,13 @@ Glm5ValidateReport Glm5NextModel::validate(const std::string& model_dir) {
 }
 
 int Glm5NextModel::forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits,
-                           bool all_logits) {
-    return impl_->forward_impl(tokens, start_pos, nullptr, logits, all_logits);
+                           bool all_logits, bool skip_logits) {
+    return impl_->forward_impl(tokens, start_pos, nullptr, logits, all_logits, skip_logits);
 }
 
 int Glm5NextModel::forward_stage(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
-                                 std::vector<float>* logits, bool all_logits) {
-    return impl_->forward_impl(tokens, start_pos, io, logits, all_logits);
+                                 std::vector<float>* logits, bool all_logits, bool skip_logits) {
+    return impl_->forward_impl(tokens, start_pos, io, logits, all_logits, skip_logits);
 }
 
 void Glm5NextModel::rollback(int keep_pos) { impl_->rollback_impl(keep_pos); }
@@ -4164,6 +4639,20 @@ bool Glm5NextModel::can_prepare_prefill_rows(int rows) const { return impl_->can
 
 void Glm5NextModel::end_prefill_loan() { impl_->end_prefill_loan(); }
 
+void Glm5NextModel::link_producer(Glm5NextModel* next, ze_event_handle_t ready, ze_event_handle_t free_ev) {
+    impl_->link_producer(next, ready, free_ev);
+}
+
+void Glm5NextModel::link_consumer(const L0Runtime* peer, ze_event_handle_t ready, ze_event_handle_t free_ev) {
+    impl_->link_consumer(peer, ready, free_ev);
+}
+
+void Glm5NextModel::link_reset() { impl_->link_reset(); }
+
+bool Glm5NextModel::link_inbox_ready(size_t bytes) const {
+    return impl_->link_consumer_.load() && impl_->x_hc_link != nullptr && impl_->x_hc_link_bytes >= bytes;
+}
+
 std::string Glm5NextModel::describe() const {
     const Glm5MemoryEstimate mem = glm5_estimate_bf16_memory(cfg_);
     return "glm5_next layers=" + std::to_string(cfg_.layers) +
@@ -4185,6 +4674,11 @@ std::string Glm5NextModel::tier_stats() const {
            " evictions=" + std::to_string(impl_->stat_evictions) +
            " device_bytes=" + std::to_string(impl_->dev_expert_bytes) +
            " host_bytes=" + std::to_string(impl_->host_bytes);
+}
+
+std::string Glm5NextModel::prefill_features() const {
+    return std::string("kda=") + (impl_->kda_chunk_enable_ ? "chunkwise" : "serial") +
+           " mhc=" + (impl_->hc_xmx_enable_ ? "xmx" : "scalar");
 }
 
 Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextPipelineOptions& opt)
@@ -4214,6 +4708,19 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
         mo.layer_end = stage + 1 == pp ? cfg.layers : pp2_split;
         if (pp == 1) { mo.layer_begin = 0; mo.layer_end = cfg.layers; }
         stages_.push_back(std::make_unique<Glm5NextModel>(*runtimes_.back(), model_dir, mo));
+    }
+    // Stage hand-off: device to device when both cards sit in one Level Zero context and can reach each other,
+    // else the pinned host relay (also with XE_PP_NO_P2P=1, or when the events cannot be created).
+    if (stages_.size() == 2 && glm5_link_env_ok() &&
+        L0Runtime::can_access_peer(*runtimes_[(size_t)0], *runtimes_[(size_t)1])) {
+        try {
+            peer_p2p_ = setup_link();
+        } catch (const std::exception&) {
+            peer_p2p_ = false;
+        }
+        if (!peer_p2p_) {
+            std::fprintf(stderr, "[glm5_next] stage hand-off over P2P unavailable: pinned host relay\n");
+        }
     }
     // Community EXL3 repacks stripped layer 45. Tell the user how to get the draft block back (MIT-licensed upstream).
     const char* quiet = std::getenv("XE_GLM5_NO_TIPS");
@@ -4252,6 +4759,16 @@ void Glm5NextPipeline::ensure_prefill_pinned(size_t slots, size_t elems) {
     pinned_ring_elems_ = elems;
 }
 
+void Glm5NextPipeline::release_prefill_pinned() {
+    if (!runtimes_.empty()) {
+        for (void* p : pinned_ring_) {
+            if (p) runtimes_.front()->free_host(p);
+        }
+    }
+    pinned_ring_.clear();
+    pinned_ring_elems_ = 0;
+}
+
 void Glm5NextPipeline::release_pinned() {
     if (!runtimes_.empty()) {
         for (void* p : pinned_ring_) {
@@ -4265,12 +4782,48 @@ void Glm5NextPipeline::release_pinned() {
     decode_pinned_elems_ = 0;
 }
 
+bool Glm5NextPipeline::setup_link() {
+    ze_event_pool_desc_t pd{};
+    pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+    pd.count = 2;
+    ze_event_desc_t ed{};
+    ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+    ed.signal = ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE;
+    ed.wait = ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE;
+    // Context-level pool (no device list): both stages' lists signal and wait on these events.
+    if (zeEventPoolCreate(runtimes_.front()->context_, &pd, 0, nullptr, &link_pool_) != ZE_RESULT_SUCCESS) {
+        link_pool_ = nullptr;
+        return false;
+    }
+    ed.index = 0;
+    if (zeEventCreate(link_pool_, &ed, &link_ready_ev_) != ZE_RESULT_SUCCESS) {
+        zeEventPoolDestroy(link_pool_);
+        link_pool_ = nullptr;
+        return false;
+    }
+    ed.index = 1;
+    if (zeEventCreate(link_pool_, &ed, &link_free_ev_) != ZE_RESULT_SUCCESS) {
+        zeEventDestroy(link_ready_ev_);
+        zeEventPoolDestroy(link_pool_);
+        link_ready_ev_ = nullptr;
+        link_pool_ = nullptr;
+        return false;
+    }
+    stages_[(size_t)0]->link_producer(stages_[(size_t)1].get(), link_ready_ev_, link_free_ev_);
+    stages_[(size_t)1]->link_consumer(runtimes_.front().get(), link_ready_ev_, link_free_ev_);
+    return true;
+}
+
 Glm5NextPipeline::~Glm5NextPipeline() {
     for (auto& r : runtimes_) {
         try { r->sync(); } catch (...) {}
     }
     release_pinned();
     stages_.clear();
+    if (link_ready_ev_) zeEventDestroy(link_ready_ev_);
+    if (link_free_ev_) zeEventDestroy(link_free_ev_);
+    if (link_pool_) zeEventPoolDestroy(link_pool_);
     while (!runtimes_.empty()) runtimes_.pop_back();   // runtimes_[0] owns the shared context
 }
 
@@ -4278,7 +4831,7 @@ const Glm5NextConfig& Glm5NextPipeline::config() const { return stages_.front()-
 int Glm5NextPipeline::max_seq_len() const { return stages_.front()->max_seq_len(); }
 
 int Glm5NextPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits,
-                              bool all_logits) {
+                              bool all_logits, bool skip_logits) {
     Glm5StageState io;
     if (stages_.size() > 1) {
         const size_t elems = (size_t)tokens.size() * kHc * (size_t)config().hidden;
@@ -4288,7 +4841,7 @@ int Glm5NextPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::
     }
     int tok = -1;
     for (size_t i = 0; i < stages_.size(); ++i) {
-        tok = stages_[i]->forward_stage(tokens, pos, &io, logits, all_logits);
+        tok = stages_[i]->forward_stage(tokens, pos, &io, logits, all_logits, skip_logits);
     }
     return tok;
 }
@@ -4306,6 +4859,8 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
                               bool capture_mtp, const std::function<bool()>& abort_fn) {
     if (prompt.empty()) throw std::runtime_error("glm5_next: empty prompt");
     reset();
+    // A previous sequence may have stopped with a hand-off in flight: start from a clean handshake.
+    stages_.front()->link_reset();
     if (capture_mtp && has_mtp()) stages_.back()->mtp_begin((int)prompt.size());
     const int n_prompt = (int)prompt.size();
     int step = (chunk <= 0) ? Glm5NextModel::kMaxPrefill : std::min(chunk, Glm5NextModel::kMaxPrefill);
@@ -4316,7 +4871,7 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
         return true;
     };
     if (!fits_all(step)) {
-        static constexpr int kFallback[] = {8192, 4096, 2048, 1024, 512};
+        static constexpr int kFallback[] = {16384, 8192, 4096, 2048, 1024, 512};
         for (int c : kFallback) {
             if (c >= step) continue;
             if (fits_all(c)) { step = c; break; }
@@ -4340,11 +4895,15 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
     if (depth <= 1) {
         int pos = 0;
         while (pos < n_prompt) {
-            if (abort_fn && abort_fn()) return -1;
+            if (abort_fn && abort_fn()) {
+                stages_.front()->link_reset();
+                return -1;
+            }
             const int n = std::min(step, n_prompt - pos);
             std::vector<int32_t> part(prompt.begin() + pos, prompt.begin() + pos + n);
             const bool last = pos + n == n_prompt;
-            tok = forward(part, pos, last ? logits : nullptr, false);
+            // Intermediate chunks skip the LM head: only the last one produces the first sample.
+            tok = forward(part, pos, last ? logits : nullptr, false, !last);
             pos += n;
         }
         return tok;
@@ -4352,18 +4911,25 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
     const int chunks = 1 + (n_prompt - 1) / step;
     const size_t ring_size = (size_t)std::min(depth, chunks);
     const size_t hidden_elems = (size_t)step * kHc * (size_t)config().hidden;
-    ensure_prefill_pinned(ring_size, hidden_elems);
+    // With a device inbox on the last stage the chunks never touch host memory: no pinned ring (2 GiB at 32K rows).
+    // The arenas were prepared above, so the inbox is already known to exist (or not).
+    const bool handoff_on_device = peer_p2p_ && stages_.back()->link_inbox_ready(hidden_elems * 2);
+    if (handoff_on_device) release_prefill_pinned();
+    else ensure_prefill_pinned(ring_size, hidden_elems);
     struct Chunk {
         std::vector<int32_t> tokens;
         Glm5StageState io;
     };
     std::vector<Chunk> ring(ring_size);
     for (size_t i = 0; i < ring.size(); ++i) {
-        ring[i].io.h_pinned = static_cast<uint16_t*>(pinned_ring_[i]);
-        ring[i].io.h_pinned_elems = pinned_ring_elems_;
+        ring[i].io.h_pinned = handoff_on_device ? nullptr : static_cast<uint16_t*>(pinned_ring_[i]);
+        ring[i].io.h_pinned_elems = handoff_on_device ? 0 : pinned_ring_elems_;
     }
     for (int tick = 0; tick < chunks + depth - 1; ++tick) {
-        if (abort_fn && abort_fn()) return -1;
+        if (abort_fn && abort_fn()) {
+            stages_.front()->link_reset();
+            return -1;
+        }
         const int first = std::max(0, tick - chunks + 1);
         const int last = std::min(tick, depth - 1);
         auto run = [&, tick](int stage) {
@@ -4376,7 +4942,7 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
             }
             const bool output = stage == depth - 1 && chunk_idx == chunks - 1;
             return stages_[(size_t)stage]->forward_stage(slot.tokens, pos, &slot.io,
-                                                         output ? logits : nullptr, false);
+                                                         output ? logits : nullptr, false, !output);
         };
         std::vector<std::future<int>> pending;
         pending.reserve((size_t)(last - first));
@@ -4399,6 +4965,8 @@ void Glm5NextPipeline::reset() {
 
 std::string Glm5NextPipeline::describe() const {
     std::string out = stages_.front()->describe() + " pp=" + std::to_string(num_stages());
+    if (num_stages() > 1) out += peer_p2p_ ? " | stage hand-off: P2P" : " | stage hand-off: pinned host";
+    out += " | prefill: " + stages_.front()->prefill_features();
     if (has_mtp()) out += " mtp=layer" + std::to_string(config().layers);
     for (size_t i = 0; i < stages_.size(); ++i) {
         out += " | s" + std::to_string(i) + "=[" + std::to_string(stages_[i]->layer_begin()) + "," +

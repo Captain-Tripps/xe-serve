@@ -74,6 +74,7 @@ SUITES = [
     cpp("test_glm53_cpu", srcs=["src/glm5_next_model.cpp"]),
     cpp("test_glm5_cold_read_pool_cpu", flags=PTHREAD),
     cpp("test_glm5_kda_mla_xmx_cpu", flags=["-ffp-contract=off"]),
+    cpp("test_glm5_kda_chunk_cpu", srcs=["src/glm5_next_model.cpp"], flags=["-ffp-contract=off"]),
     cpp("test_host_pipeline_cpu", flags=PTHREAD),
     cpp("test_i8_decode_pf_cpu", flags=["-ffp-contract=off", "-pthread"]),
     cpp("test_i8_tiers_and_prefix", flags=PTHREAD),
@@ -287,6 +288,7 @@ EXCLUDED = {
     "test_dsv41_grouped_prefill_moe_gpu": "needs a GPU (real-shape DeepSeek-V4.1 grouped prefill vs per-expert EXL3 MoE exactness + microbenchmark)",
     "test_dsv41_tokenizer": "needs a DeepSeek-V4.1 tokenizer.json and Python transformers (run standalone against 1214/1017 tokenizer)",
     "test_glm53_gpu": "needs a GPU and synthetic GLM-5.3 fixtures (hybrid KDA/DSA, EXL3/FP8, 3-tier and --pp 2 parity)",
+    "test_glm53_prefill_gpu": "needs a GPU and a synthetic GLM-5.3 fixture (chunkwise KDA, XMX mHC, strip-tiled wide chunks and the P2P stage hand-off against their fallbacks)",
     "test_glm53_tokenizer": "needs a GLM-5.3 tokenizer.json and Python transformers (run standalone against the zai-org tokenizer)",
 }
 
