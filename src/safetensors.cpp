@@ -227,6 +227,33 @@ void SafetensorsStore::H2DStream::upload(const SafetensorsStore& st, const Tenso
     l0_.sync();
 }
 
+void SafetensorsStore::H2DStream::read_host(const SafetensorsStore& st, const TensorView& tv, void* dst_host) {
+    if (tv.nbytes == 0) return;
+    if (dst_host == nullptr) throw std::invalid_argument("H2DStream::read_host: null destination");
+    if (tv.file_idx >= st.num_files()) throw std::runtime_error("H2DStream::read_host: tensor file index out of range");
+    const auto& mf = st.files_.at(tv.file_idx);
+    if (tv.file_off > mf.size || tv.nbytes > mf.size - tv.file_off) {
+        throw std::runtime_error("H2DStream::read_host: tensor byte range exceeds its shard");
+    }
+    if (tv.nbytes < kMinStreamBytes) {
+        st.read_tensor(tv, dst_host);
+        return;
+    }
+    ensure_stage();
+    const Fds& f = fds_for(st, tv.file_idx);
+    size_t done = 0;
+    int bank = 0;
+    while (done < tv.nbytes) {
+        const size_t len = std::min(kChunkBytes, tv.nbytes - done);
+        size_t skew = 0;
+        stream_pread_range_exact(f.dir, f.buf, tv.file_off + done, len,
+                                 stage_[bank], kStageCap, skew, direct_ok_);
+        std::memcpy(static_cast<uint8_t*>(dst_host) + done, stage_[bank] + skew, len);
+        done += len;
+        bank ^= 1;
+    }
+}
+
 void SafetensorsStore::h2d_from_tensor(L0Runtime& l0, const TensorView& tv, void* dst_dev) const {
     H2DStream stream(l0);
     stream.upload(*this, tv, dst_dev);

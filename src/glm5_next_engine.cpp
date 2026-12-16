@@ -1,0 +1,3497 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 xe-serve contributors
+
+#include "glm5_next_engine.hpp"
+
+#include "dsv41_moe_prefill.hpp"
+#include "dsv41_repack.hpp"
+#include "exl3_dense_dec_sk.hpp"
+#include "exl3_dense_prefill.hpp"
+#include "qwen4_exl3.hpp"
+#include "safetensors.hpp"
+#include "vram_reserve.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
+#include <future>
+#include <limits>
+#include <list>
+#include <mutex>
+#include <numeric>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace xe2 {
+namespace {
+
+constexpr int kHc = 4;
+constexpr uint64_t GiB = 1ULL << 30;
+
+inline void need(bool ok, const std::string& msg) {
+    if (!ok) throw std::runtime_error("Fail-closed glm5_next: " + msg);
+}
+
+inline uint16_t f32_to_bf16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline float f16_to_f32(uint16_t h) { return exl3_f16_to_f32(h); }
+
+std::vector<uint16_t> tensor_as_bf16(const TensorView& tv) {
+    int64_t n = 1;
+    for (int64_t d : tv.shape) n *= d;
+    std::vector<uint16_t> out((size_t)n);
+    if (tv.dtype == "BF16") {
+        need(tv.nbytes == out.size() * 2, "BF16 tensor byte mismatch");
+        std::memcpy(out.data(), tv.data, tv.nbytes);
+    } else if (tv.dtype == "F16") {
+        need(tv.nbytes == out.size() * 2, "F16 tensor byte mismatch");
+        const auto* p = reinterpret_cast<const uint16_t*>(tv.data);
+        for (size_t i = 0; i < out.size(); ++i) out[i] = f32_to_bf16(f16_to_f32(p[i]));
+    } else if (tv.dtype == "F32") {
+        need(tv.nbytes == out.size() * 4, "F32 tensor byte mismatch");
+        const auto* p = reinterpret_cast<const float*>(tv.data);
+        for (size_t i = 0; i < out.size(); ++i) out[i] = f32_to_bf16(p[i]);
+    } else {
+        throw std::runtime_error("Fail-closed glm5_next: cannot convert dtype " + tv.dtype + " to BF16");
+    }
+    return out;
+}
+
+std::vector<float> tensor_as_f32(const TensorView& tv) {
+    int64_t n = 1;
+    for (int64_t d : tv.shape) n *= d;
+    std::vector<float> out((size_t)n);
+    if (tv.dtype == "F32") {
+        need(tv.nbytes == out.size() * 4, "F32 tensor byte mismatch");
+        std::memcpy(out.data(), tv.data, tv.nbytes);
+    } else if (tv.dtype == "BF16") {
+        need(tv.nbytes == out.size() * 2, "BF16 tensor byte mismatch");
+        const auto* p = reinterpret_cast<const uint16_t*>(tv.data);
+        for (size_t i = 0; i < out.size(); ++i) {
+            uint32_t u = (uint32_t)p[i] << 16;
+            std::memcpy(&out[i], &u, 4);
+        }
+    } else if (tv.dtype == "F16") {
+        need(tv.nbytes == out.size() * 2, "F16 tensor byte mismatch");
+        const auto* p = reinterpret_cast<const uint16_t*>(tv.data);
+        for (size_t i = 0; i < out.size(); ++i) out[i] = f16_to_f32(p[i]);
+    } else {
+        throw std::runtime_error("Fail-closed glm5_next: cannot convert dtype " + tv.dtype + " to F32");
+    }
+    return out;
+}
+
+struct G5Linear {
+    enum class Kind { None, BF16, FP8, EXL3 } kind = Kind::None;
+    int N = 0, K = 0;
+    int bits2 = 0;
+    void* w = nullptr;       // BF16 words or FP8 codes
+    void* scales = nullptr;  // FP8 scale_inv F32
+    void* pack = nullptr;    // EXL3 super-tile words
+    void* suh = nullptr;
+    void* svh = nullptr;
+    uint64_t bytes = 0;
+
+    bool valid() const { return kind != Kind::None; }
+};
+
+[[maybe_unused]] void free_linear(L0Runtime& rt, G5Linear& l) {
+    auto df = [&](void*& p, uint64_t bytes) {
+        if (p) rt.free_device(p, (size_t)bytes);
+        p = nullptr;
+    };
+    if (l.kind == G5Linear::Kind::BF16) {
+        df(l.w, (uint64_t)l.N * l.K * 2);
+    } else if (l.kind == G5Linear::Kind::FP8) {
+        const uint64_t nb = (uint64_t)((l.N + 127) / 128) * (uint64_t)((l.K + 127) / 128) * 4;
+        df(l.w, (uint64_t)l.N * l.K);
+        df(l.scales, nb);
+    } else if (l.kind == G5Linear::Kind::EXL3) {
+        df(l.pack, exl3_supertile_words(l.K, l.N, l.bits2) * 4);
+        df(l.suh, (uint64_t)l.K * 2);
+        df(l.svh, (uint64_t)l.N * 2);
+    }
+    l = G5Linear{};
+}
+
+struct Exl3Kernels {
+    ze_module_handle_t mod = nullptr;
+    ze_module_handle_t mod128 = nullptr;
+    ze_module_handle_t dp_mod = nullptr;
+    std::array<ze_kernel_handle_t, kExl3NumAllBitrates> dec{};
+    std::array<ze_kernel_handle_t, kExl3NumAllBitrates> pre_f16{};
+    std::array<ze_kernel_handle_t, kExl3NumAllBitrates> pre_i8{};
+    std::array<ze_kernel_handle_t, kExl3NumAllBitrates> lmhead_dec{};
+    std::array<ze_kernel_handle_t, kExl3NumAllBitrates> moe_dec_slab{};
+    std::array<ze_kernel_handle_t, kExl3NumI8Bitrates> moe_pre_i8{};
+    std::array<ze_kernel_handle_t, kExl3NumI8Bitrates> dp_strip{};
+    ze_kernel_handle_t input_had128 = nullptr;
+    ze_kernel_handle_t in_i8 = nullptr;
+    ze_kernel_handle_t moe_rot_slab = nullptr;
+    ze_kernel_handle_t moe_actq = nullptr;
+    ze_kernel_handle_t moe_dec_b3 = nullptr;
+    ze_kernel_handle_t dp_gemm_grp = nullptr;
+    bool dp_strip_ok = false;
+    Exl3DpKernels dp_dense{};
+    bool dp_dense_ok = false;
+    Exl3DecSk sk;
+
+    void load(L0Runtime& rt, const std::string& kernel_dir) {
+        mod = rt.load_module(kernel_dir, "qwen4_exl3");
+        mod128 = rt.load_module(kernel_dir, "qwen4_exl3_decode128");
+        for (size_t i = 0; i < dec.size(); ++i) {
+            const std::string suf = std::to_string(kExl3AllBits2[i]);
+            dec[i] = rt.try_get_kernel(mod128, "exl3_mul1_dense_dec_b" + suf);
+            if (!dec[i]) dec[i] = rt.get_kernel(mod, "exl3_mul1_dense_dec_b" + suf);
+            pre_f16[i] = rt.try_get_kernel(mod, "exl3_mul1_dense_pre_f16_b" + suf);
+            pre_i8[i] = rt.try_get_kernel(mod, "exl3_mul1_dense_pre_i8_b" + suf);
+            lmhead_dec[i] = rt.try_get_kernel(mod128, "exl3_mul1_lmhead_dec_b" + suf);
+            if (!lmhead_dec[i]) lmhead_dec[i] = rt.try_get_kernel(mod, "exl3_mul1_lmhead_dec_b" + suf);
+            moe_dec_slab[i] = rt.try_get_kernel(mod128, "exl3_mul1_moe_dec_slab_b" + suf);
+        }
+        input_had128 = rt.get_kernel(mod128, "exl3_input_had128_bf16");
+        in_i8 = rt.try_get_kernel(mod128, "exl3_input_had128_actq_g128");
+        moe_rot_slab = rt.try_get_kernel(mod128, "exl3_moe_input_had128_slab_bf16");
+        moe_actq = rt.try_get_kernel(mod128, "exl3_moe_input_had128_actq_slab_g128");
+        moe_dec_b3 = rt.try_get_kernel(mod128, "exl3_mul1_moe_dec_slab_b3");
+        static constexpr const char* kI8Bits[kExl3NumI8Bitrates] = {"b4", "b5", "b6", "b7", "b8", "b10"};
+        for (size_t i = 0; i < kExl3NumI8Bitrates; ++i) {
+            const std::string nm = std::string("exl3_mul1_moe_pre_i8_slab_") + kI8Bits[i];
+            moe_pre_i8[i] = rt.try_get_kernel(mod, nm);
+        }
+        const bool has_dp = std::filesystem::exists(kernel_dir + "/exl3_dense_prefill_l2.spv") ||
+                            (!rt.arch_tag_.empty() &&
+                             std::filesystem::exists(kernel_dir + "/exl3_dense_prefill_l2_" + rt.arch_tag_ + ".bin"));
+        if (has_dp) {
+            try {
+                dp_mod = rt.load_module(kernel_dir, "exl3_dense_prefill_l2",
+                                        "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
+                dp_strip_ok = true;
+                for (size_t i = 0; i < kExl3NumI8Bitrates; ++i) {
+                    const std::string nm = std::string("exl3_dp_strip_i8_slab_") + kI8Bits[i];
+                    dp_strip[i] = rt.try_get_kernel(dp_mod, nm);
+                    if (!dp_strip[i]) dp_strip_ok = false;
+                }
+                dp_gemm_grp = rt.try_get_kernel(dp_mod, "exl3_dp_gemm_i8_grp");
+                if (!dp_gemm_grp) dp_strip_ok = false;
+                dp_dense.module = dp_mod;
+                dp_dense.prep_f16 = input_had128;
+                dp_dense.prep_i8 = in_i8;
+                {
+                    ze_device_properties_t props{};
+                    props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+                    if (zeDeviceGetProperties(rt.device_, &props) == ZE_RESULT_SUCCESS && props.numSlices > 0 &&
+                        props.numSubslicesPerSlice > 0) {
+                        dp_dense.cores = static_cast<int>(props.numSlices * props.numSubslicesPerSlice);
+                    }
+                }
+                static constexpr const char* kAllBits[kExl3NumAllBitrates] = {"b4", "b5", "b6", "b7", "b8",
+                                                                              "b10", "b12", "b14", "b16"};
+                for (size_t i = 0; i < dp_dense.strip_f16.size(); ++i) {
+                    dp_dense.strip_f16[i] =
+                        rt.try_get_kernel(dp_mod, std::string("exl3_dp_strip_f16_") + kAllBits[i]);
+                }
+                dp_dense.gemm_f16 = rt.try_get_kernel(dp_mod, "exl3_dp_gemm_f16");
+                for (size_t i = 0; i < dp_dense.strip_i8.size(); ++i) {
+                    dp_dense.strip_i8[i] =
+                        rt.try_get_kernel(dp_mod, std::string("exl3_dp_strip_i8_") + kI8Bits[i]);
+                }
+                dp_dense.gemm_i8 = rt.try_get_kernel(dp_mod, "exl3_dp_gemm_i8");
+                dp_dense_ok = dp_dense.ready() && dp_dense.gemm_i8 != nullptr && dp_dense.prep_f16 != nullptr &&
+                              dp_dense.prep_i8 != nullptr;
+                if (dp_dense_ok) {
+                    for (auto k : dp_dense.strip_f16) if (!k) dp_dense_ok = false;
+                    for (auto k : dp_dense.strip_i8) if (!k) dp_dense_ok = false;
+                }
+            } catch (const std::exception&) {
+                dp_strip_ok = false;
+                dp_mod = nullptr;
+                dp_dense = Exl3DpKernels{};
+                dp_dense_ok = false;
+            }
+        }
+        sk = exl3_dec_sk_load(rt, mod128);
+    }
+};
+
+int64_t numel(const TensorView& tv) {
+    int64_t n = 1;
+    for (int64_t d : tv.shape) n *= d;
+    return n;
+}
+
+G5Linear load_bf16_linear(L0Runtime& rt, const SafetensorsStore& st, const std::string& base,
+                          int N, int K, SafetensorsStore::H2DStream* stream = nullptr) {
+    const TensorView& tv = st.get(base + ".weight");
+    need(tv.shape.size() == 2 && tv.shape[0] == N && tv.shape[1] == K, "bad shape for " + base);
+    need(numel(tv) == (int64_t)N * K, "element-count mismatch for " + base);
+    G5Linear l;
+    l.kind = G5Linear::Kind::BF16;
+    l.N = N;
+    l.K = K;
+    l.bytes = (uint64_t)N * K * 2;
+    l.w = rt.alloc_device((size_t)l.bytes, 64);
+    if (tv.dtype == "BF16") {
+        if (stream) stream->upload(st, tv, l.w);
+        else rt.h2d(l.w, tv.data, (size_t)l.bytes);
+    } else {
+        auto host = tensor_as_bf16(tv);
+        rt.h2d(l.w, host.data(), (size_t)l.bytes);
+        rt.sync();
+    }
+    rt.sync();
+    return l;
+}
+
+G5Linear load_fp8_linear(L0Runtime& rt, const SafetensorsStore& st, const std::string& base,
+                         int N, int K, SafetensorsStore::H2DStream* stream = nullptr) {
+    const TensorView& tw = st.get(base + ".weight");
+    const TensorView& ts = st.get(base + ".weight_scale_inv");
+    need(tw.dtype == "F8_E4M3" && tw.shape.size() == 2 && tw.shape[0] == N && tw.shape[1] == K,
+         "bad FP8 weight for " + base);
+    need(ts.dtype == "F32" && ts.shape.size() == 2 && ts.shape[0] == (N + 127) / 128 && ts.shape[1] == (K + 127) / 128,
+         "bad FP8 scale_inv for " + base);
+    G5Linear l;
+    l.kind = G5Linear::Kind::FP8;
+    l.N = N;
+    l.K = K;
+    const uint64_t wb = (uint64_t)N * K;
+    const uint64_t sb = (uint64_t)((N + 127) / 128) * (uint64_t)((K + 127) / 128) * 4;
+    l.bytes = wb + sb;
+    l.w = rt.alloc_device((size_t)wb, 64);
+    l.scales = rt.alloc_device((size_t)sb, 64);
+    if (stream) stream->upload(st, tw, l.w);
+    else rt.h2d(l.w, tw.data, (size_t)wb);
+    rt.h2d(l.scales, ts.data, (size_t)sb);
+    rt.sync();
+    return l;
+}
+
+G5Linear load_exl3_linear(L0Runtime& rt, const SafetensorsStore& st, const std::string& base,
+                          int N, int K, int num_threads = 1) {
+    need(!st.has(base + ".mcg") && !st.has(base + ".3inst"),
+         "Fail-closed glm5_next: unsupported EXL3 codebook at " + base + " (only mul1 is supported)");
+    need(st.has(base + ".mul1"), "Fail-closed glm5_next: EXL3 tensor " + base + " is missing the .mul1 codebook marker");
+    const TensorView& tt = st.get(base + ".trellis");
+    const TensorView& tu = st.get(base + ".suh");
+    const TensorView& tv = st.get(base + ".svh");
+    need(tt.dtype == "I16" && tt.shape.size() == 3 && tt.shape[0] == K / 16 && tt.shape[1] == N / 16,
+         "bad EXL3 trellis for " + base);
+    need((tt.shape[2] % 8) == 0, "bad EXL3 trellis words for " + base);
+    const int bits2 = (int)tt.shape[2] / 8;
+    need(exl3_valid_bits2(bits2), "unsupported EXL3 bits2=" + std::to_string(bits2) + " at " + base);
+    need(tu.dtype == "F16" && numel(tu) == K, "bad EXL3 suh at " + base);
+    need(tv.dtype == "F16" && numel(tv) == N, "bad EXL3 svh at " + base);
+    std::vector<uint32_t> pack;
+    exl3_pack_supertile(reinterpret_cast<const uint16_t*>(tt.data), K, N, bits2, pack, std::max(1, num_threads));
+    G5Linear l;
+    l.kind = G5Linear::Kind::EXL3;
+    l.N = N;
+    l.K = K;
+    l.bits2 = bits2;
+    l.bytes = (uint64_t)pack.size() * 4 + (uint64_t)(K + N) * 2;
+    l.pack = rt.alloc_device((uint64_t)pack.size() * 4, 64);
+    l.suh = rt.alloc_device((uint64_t)K * 2, 64);
+    l.svh = rt.alloc_device((uint64_t)N * 2, 64);
+    rt.h2d(l.pack, pack.data(), (uint64_t)pack.size() * 4);
+    rt.h2d(l.suh, tu.data, (uint64_t)K * 2);
+    rt.h2d(l.svh, tv.data, (uint64_t)N * 2);
+    rt.sync();
+    return l;
+}
+
+G5Linear load_linear(L0Runtime& rt, const SafetensorsStore& st, const std::string& base,
+                     int N, int K, bool exl3, SafetensorsStore::H2DStream* stream = nullptr,
+                     int num_threads = 1) {
+    if (exl3) return load_exl3_linear(rt, st, base, N, K, num_threads);
+    const TensorView& tw = st.get(base + ".weight");
+    if (tw.dtype == "F8_E4M3") return load_fp8_linear(rt, st, base, N, K, stream);
+    return load_bf16_linear(rt, st, base, N, K, stream);
+}
+
+// The indexer APE-compression gate is one of the rare GLM tensors stored without a ".weight" suffix in
+// both the official FP8 checkpoint and the EXL3 export (verified against the live indexes).
+G5Linear load_bf16_linear_bare(L0Runtime& rt, const SafetensorsStore& st, const std::string& name,
+                               int N, int K, SafetensorsStore::H2DStream* stream = nullptr) {
+    const TensorView& tv = st.get(name);
+    need(tv.shape.size() == 2 && tv.shape[0] == N && tv.shape[1] == K, "bad shape for " + name);
+    need(numel(tv) == (int64_t)N * K, "element-count mismatch for " + name);
+    G5Linear l;
+    l.kind = G5Linear::Kind::BF16;
+    l.N = N;
+    l.K = K;
+    l.bytes = (uint64_t)N * K * 2;
+    l.w = rt.alloc_device((size_t)l.bytes, 64);
+    if (tv.dtype == "BF16") {
+        if (stream) stream->upload(st, tv, l.w);
+        else rt.h2d(l.w, tv.data, (size_t)l.bytes);
+    } else {
+        auto host = tensor_as_bf16(tv);
+        rt.h2d(l.w, host.data(), (size_t)l.bytes);
+        rt.sync();
+    }
+    rt.sync();
+    return l;
+}
+
+// The FP8 reference checkpoint splits KDA q/k/v and their depthwise convs. The recurrent kernel consumes
+// one q|k|v stream, so these matrices are concatenated once at load time (rows remain in exactly that order).
+G5Linear load_split_kda_qkv(L0Runtime& rt, const SafetensorsStore& st, const std::string& base,
+                            int qkv, int H, SafetensorsStore::H2DStream& stream) {
+    G5Linear l;
+    l.kind = G5Linear::Kind::BF16;
+    l.N = 3 * qkv;
+    l.K = H;
+    l.bytes = (uint64_t)l.N * l.K * 2;
+    l.w = rt.alloc_device((size_t)l.bytes, 64);
+    // Concatenation is row-contiguous; stream the three large matrices into adjacent device row ranges.
+    for (int i = 0; i < 3; ++i) {
+        const char* names[3] = {"q_proj", "k_proj", "v_proj"};
+        const TensorView& tv = st.get(base + "." + names[i] + ".weight");
+        need(tv.dtype == "BF16" && tv.shape.size() == 2 && tv.shape[0] == qkv && tv.shape[1] == H,
+             "bad split KDA projection " + base + "." + names[i]);
+        stream.upload(st, tv, (uint8_t*)l.w + (size_t)i * qkv * H * 2);
+    }
+    rt.sync();
+    return l;
+}
+
+void* upload_bf16_tensor(L0Runtime& rt, const TensorView& tv, uint64_t* bytes_out = nullptr) {
+    auto h = tensor_as_bf16(tv);
+    const uint64_t bytes = (uint64_t)h.size() * 2;
+    void* p = rt.alloc_device((size_t)bytes, 64);
+    rt.h2d(p, h.data(), (size_t)bytes);
+    rt.sync();
+    if (bytes_out) *bytes_out = bytes;
+    return p;
+}
+
+void* upload_f32_tensor(L0Runtime& rt, const TensorView& tv, uint64_t* bytes_out = nullptr) {
+    auto h = tensor_as_f32(tv);
+    const uint64_t bytes = (uint64_t)h.size() * 4;
+    void* p = rt.alloc_device((size_t)bytes, 64);
+    rt.h2d(p, h.data(), (size_t)bytes);
+    rt.sync();
+    if (bytes_out) *bytes_out = bytes;
+    return p;
+}
+
+} // namespace
+
+struct Glm5NextModel::Impl {
+    L0Runtime& rt;
+    const Glm5NextConfig& cfg;
+    const Glm5NextOptions& opt;
+    int lb = 0, le = 0;
+    bool exl3 = false;
+    SafetensorsStore st;
+    ze_module_handle_t mod_glm = nullptr;
+    ze_module_handle_t mod_glm128 = nullptr;
+    ze_module_handle_t mod_ds = nullptr;
+    ze_module_handle_t mod_ds128 = nullptr;
+    Exl3Kernels exk;
+
+    struct HcW {
+        void* fn = nullptr;
+        void* base = nullptr;
+        void* scale = nullptr;
+    };
+    struct KdaW {
+        G5Linear qkv, f_a, f_b, g_a, g_b, b, o;
+        void* conv = nullptr;
+        void* dt_bias = nullptr;
+        void* a_log = nullptr;
+        void* o_norm = nullptr;
+    };
+    struct SparseW {
+        G5Linear q_a, q_b, kv_a, o;
+        void* q_norm = nullptr;
+        void* kv_norm = nullptr;
+        void* kv_b = nullptr;
+        G5Linear ix_wq, ix_wk, ix_weights, ix_gate;
+        void* ix_knorm_w = nullptr;
+        void* ix_knorm_b = nullptr;
+        void* ix_ape = nullptr;
+        void* sink = nullptr;
+    };
+    struct MlpW {
+        G5Linear gate, up, down;
+        G5Linear shared_gate, shared_up, shared_down;
+        void* router_w = nullptr;
+        void* router_bias = nullptr;
+    };
+    struct LayerW {
+        void* input_norm = nullptr;
+        void* post_norm = nullptr;
+        HcW attn_hc, ffn_hc;
+        KdaW kda;
+        SparseW sparse;
+        MlpW mlp;
+    };
+    std::vector<LayerW> layers;
+
+    // Persistent sequence state (batch 1).
+    struct KdaState {
+        void* state = nullptr;      // [heads,128,128] F32
+        void* conv_ring = nullptr;  // [16,3*qkv] BF16
+        void* state_bak = nullptr;  // verify rollback snapshot of state
+        void* conv_bak = nullptr;   // verify rollback snapshot of conv_ring
+        void* raw_bak = nullptr;    // verify raw qkv rows for conv_ring reconstruction
+        void* qkv_conv_bak = nullptr; // verify convolved qkv rows for state replay
+        void* a_in_bak = nullptr;   // verify forget-projection rows for state replay
+        void* b_in_bak = nullptr;   // verify b-projection rows for state replay
+    };
+    struct SparseState {
+        void* kv = nullptr;          // [max_seq,512] BF16 latent rows
+        void* ix_keys = nullptr;     // [max_seq/4,128] BF16 compressed rows
+        int compressed_rows = 0;
+        // Device-resident compression pipeline: rows 0..tail_len-1 of the staging buffers hold the pending
+        // incomplete group across chunk boundaries, so compression never leaves the device and never syncs.
+        void* stage_k = nullptr;     // [4+kMaxPrefill,128] BF16 staged keys (tail rows then chunk rows)
+        void* stage_g = nullptr;     // [4+kMaxPrefill,128] F32 staged gates
+        int tail_len = 0;
+        void* ver_k_bak = nullptr;   // verify keys [M,128] BF16 for tail reconstruction
+        void* ver_g_bak = nullptr;   // verify gates [M,128] F32
+        void* tail_k_bak = nullptr;  // pending tail keys [3,128] BF16 before verify
+        void* tail_g_bak = nullptr;  // pending tail gates [3,128] F32
+    };
+    std::vector<KdaState> kda_state;
+    std::vector<SparseState> sparse_state;
+    bool rollback_enabled_ = false;
+    bool rollback_snapshot_this_call_ = false;
+    bool snap_valid_ = false;
+    int snap_start_ = 0;
+    int snap_M_ = 0;
+
+    // Scratch arena: small decode/verify footprint at init; grown on the first wide prefill so the
+    // expert slab is sized without it (the runtime reserve covers the one-time growth).
+    static constexpr int kSmallRows = 31;
+    static constexpr int kIxTileRows = 64;
+    struct ScratchAlloc {
+        void* p = nullptr;
+        size_t bytes = 0;
+        bool loaned = false;
+    };
+    int scratch_rows_ = 0;
+    bool scratch_has_grouped_ = false;
+    bool defer_prefill_scratch_ = false;
+    std::vector<ScratchAlloc> scratch_allocs_;
+    // Prefill scratch may temporarily borrow the tail of the persistent expert slab so a wide
+    // chunk fits without evicting the whole cache; the loan is released after prefill.
+    static constexpr int kLoanMinKeepSlots = 16;
+    static constexpr size_t kLoanPadBytes = 64ULL * 1024;
+    int loan_slots_ = 0;
+    uint8_t* loan_base_ = nullptr;
+    size_t loan_cap_ = 0;
+    size_t loan_used_ = 0;
+    size_t scratch_dev_bytes_ = 0;
+    bool exl3_dp_enable_ = true;
+    int decode_promote_ = 2;
+    void* ids = nullptr;
+    void* positions = nullptr;
+    void* x_hc = nullptr;
+    void* x_hc2 = nullptr;
+    void* x1 = nullptr;
+    void* x2 = nullptr;
+    void* x3 = nullptr;
+    void* x4 = nullptr;
+    void* hc_pre = nullptr;
+    void* hc_post = nullptr;
+    void* hc_comb = nullptr;
+    void* big1 = nullptr;
+    void* big2 = nullptr;
+    void* big3 = nullptr;
+    void* route_logits = nullptr;
+    void* route_ids = nullptr;
+    void* route_w = nullptr;
+    void* moe_acc = nullptr;
+    void* topk_groups = nullptr;
+    void* topk_phys = nullptr;
+    void* ix_score = nullptr;
+    void* ix_qt = nullptr;
+    void* gate_f32 = nullptr;
+    void* exl3_a = nullptr;
+    void* exl3_dp_strip_buf = nullptr;
+    void* exl3_xi8 = nullptr;
+    void* exl3_sx = nullptr;
+    void* exl3_xhat = nullptr;
+    size_t exl3_a_elems = 0;
+    void* sink_neg = nullptr;
+    void* logits_dev = nullptr;
+    void* lmhead_tmp = nullptr;
+    size_t lmhead_tmp_elems = 0;
+    size_t ix_score_elems = 0;
+    // Pinned host staging for async uploads without host syncs.
+    void* ids_host = nullptr;
+    void* pos_host_pinned = nullptr;
+    void* route_ids_h = nullptr;
+    void* route_w_h = nullptr;
+    void* logits_host = nullptr;
+    size_t logits_host_elems = 0;
+    // Router completion event pair.
+    ze_event_pool_handle_t router_pool = nullptr;
+    ze_event_handle_t router_ev = nullptr;
+    ze_event_handle_t router_ev_spare = nullptr;
+    bool router_ev_armed = false;
+    // Kernel handles resolved once in load_all so the hot layer loop never builds strings or probes maps.
+    struct Kernels {
+        ze_kernel_handle_t bf16_linear_xmx = nullptr;
+        ze_kernel_handle_t bf16_linear_xmx_blk = nullptr;
+        ze_kernel_handle_t bf16_linear_r4 = nullptr;
+        ze_kernel_handle_t bf16_to_f32 = nullptr;
+        ze_kernel_handle_t fp8_linear_small = nullptr;
+        ze_kernel_handle_t fp8_linear = nullptr;
+        ze_kernel_handle_t router_topk_small = nullptr;
+        ze_kernel_handle_t router_topk = nullptr;
+        ze_kernel_handle_t hc_mix_small = nullptr;
+        ze_kernel_handle_t hc_mix = nullptr;
+        ze_kernel_handle_t hc_mix_x4_small = nullptr;
+        ze_kernel_handle_t hc_mix_x4 = nullptr;
+        ze_kernel_handle_t hc_pre_small = nullptr;
+        ze_kernel_handle_t hc_pre = nullptr;
+        ze_kernel_handle_t hc_post_small = nullptr;
+        ze_kernel_handle_t hc_post = nullptr;
+        ze_kernel_handle_t rmsnorm_small = nullptr;
+        ze_kernel_handle_t rmsnorm = nullptr;
+        ze_kernel_handle_t swiglu_small = nullptr;
+        ze_kernel_handle_t swiglu = nullptr;
+        ze_kernel_handle_t moe_swiglu_rot_slab = nullptr;
+        ze_kernel_handle_t moe_accum_block = nullptr;
+        ze_kernel_handle_t moe_finish_bf16 = nullptr;
+        ze_kernel_handle_t moe_combine = nullptr;
+        ze_kernel_handle_t moe_acc_expert = nullptr;
+        ze_kernel_handle_t moe_finish_shared = nullptr;
+        ze_kernel_handle_t kda_conv_silu_small = nullptr;
+        ze_kernel_handle_t kda_conv_silu = nullptr;
+        ze_kernel_handle_t kda_conv_commit_small = nullptr;
+        ze_kernel_handle_t kda_conv_commit = nullptr;
+        ze_kernel_handle_t kda_step_small = nullptr;
+        ze_kernel_handle_t kda_step = nullptr;
+        ze_kernel_handle_t kda_norm_gate_small = nullptr;
+        ze_kernel_handle_t kda_norm_gate = nullptr;
+        ze_kernel_handle_t index_compress4 = nullptr;
+        ze_kernel_handle_t layernorm = nullptr;
+        ze_kernel_handle_t index_expand4 = nullptr;
+        ze_kernel_handle_t mla_qback_small = nullptr;
+        ze_kernel_handle_t mla_qback = nullptr;
+        ze_kernel_handle_t mla_vproj_small = nullptr;
+        ze_kernel_handle_t mla_vproj = nullptr;
+        ze_kernel_handle_t hc_mean_small = nullptr;
+        ze_kernel_handle_t hc_mean = nullptr;
+        ze_kernel_handle_t embed_expand = nullptr;
+        ze_kernel_handle_t indexer_score = nullptr;
+        ze_kernel_handle_t ix_q_tiles = nullptr;
+        ze_kernel_handle_t indexer_score_xmx = nullptr;
+        ze_kernel_handle_t topk_sorted = nullptr;
+        ze_kernel_handle_t sparse_attn = nullptr;
+        ze_kernel_handle_t exl3_repack_expert = nullptr;
+    } k_;
+    // Optional split-KV sparse attention (used when the kernel pack provides it).
+    ze_kernel_handle_t sa_split_k = nullptr;
+    ze_kernel_handle_t sa_split_s2 = nullptr;
+    void* sa_mid_o = nullptr;
+    void* sa_mid_ml = nullptr;
+    size_t sa_mid_o_bytes = 0;
+    size_t sa_mid_ml_bytes = 0;
+
+    // Embedding / final head.
+    void* embed = nullptr;
+    void* final_norm = nullptr;
+    G5Linear lm_head;
+
+    // Pre-allocated fixed VRAM expert slab + zero-copy pinned/imported Host RAM slab + BCS copy engine.
+    // Mirrors DeepSeek-V4.1's 3-tier architecture:
+    //   1) Exclusive VRAM slab + zero-copy Host RAM slab (alloc_imported_host -> zero CPU memcpy on host hits/demotions).
+    //   2) GPU-side cold EXL3 repack (dsv41_exl3_repack_expert) -> eliminates CPU exl3_pack_supertile bottleneck.
+    //   3) Async BCS overlap: Hit-first Wave 0 on CCS runs in parallel with Wave 1 RAM-hit h2d_bcs, and evicted
+    //      victims copy_bcs to d_demote_stage then drain d2h_bcs in the background while CCS continues.
+    struct HostSlot {
+        uint64_t key = UINT64_MAX;
+        uint64_t tick = 0;
+        uint32_t dec_hits = 0;
+        bool occupied = false;
+        G5Linear::Kind kind = G5Linear::Kind::None;
+        int g_bits2 = 0, u_bits2 = 0, d_bits2 = 0;
+    };
+    struct DevExpert {
+        G5Linear g, u, d;
+        uint64_t bytes = 0;
+        uint64_t tick = 0;
+    };
+    struct SlabSlot {
+        uint64_t key = UINT64_MAX;
+        uint64_t tick = 0;
+        uint64_t last_use_epoch = 0;
+        bool occupied = false;
+        DevExpert dev;
+    };
+    struct RawColdMeta {
+        G5Linear::Kind kind = G5Linear::Kind::None;
+        int g_bits2 = 0, u_bits2 = 0, d_bits2 = 0;
+        Dsv41Repack3 rp{};
+    };
+    std::unique_ptr<SafetensorsStore::H2DStream> io_stream_;
+    std::unordered_map<uint64_t, int> host_slot_map;
+    std::vector<HostSlot> host_slots;
+    static constexpr int kHostChunkSlots = 256;
+    std::vector<uint8_t*> host_chunks;
+    uint64_t host_slab_bytes = 0;
+    int host_cap_slots = 0;
+    int host_free_cursor = 0;
+    int host_clock_hand = 0;
+    uint8_t* host_slot_ptr(int s) const {
+        return host_chunks[(size_t)(s / kHostChunkSlots)] + (uint64_t)(s % kHostChunkSlots) * slab_slot_stride;
+    }
+
+    std::unordered_map<uint64_t, int> dev_slot_map;
+    std::vector<SlabSlot> slab_slots;
+    void* expert_slab = nullptr;
+    uint64_t expert_slab_bytes = 0;
+    void* d_demote_stage = nullptr;
+    uint64_t d_demote_stage_bytes = 0;
+    void* d_raw_stage = nullptr;
+    uint64_t d_raw_stage_bytes = 0;
+    uint8_t* h_raw_stage = nullptr;
+    uint64_t h_raw_stage_bytes = 0;
+    bool h_raw_stage_imported = false;
+    int stage_cap_slots = 0;
+    bool use_bcs = false;
+    bool bcs_demote_live = false;
+    bool gpu_repack_ok = false;
+
+    // Batched slab MoE scratch (covers M <= kSmallRows) and grouped prefill scratch (bounded by block limits).
+    static constexpr int kStreamBankSlots = 16;
+    int stream_slots = 0; // Tail streaming slots [slab_cap_slots .. slab_cap_slots + stream_slots) for zero-D2H prefill!
+    int batched_p_cap_ = 0;
+    void* moe_a_g = nullptr;
+    void* moe_a_u = nullptr;
+    void* moe_gp = nullptr;
+    void* moe_up = nullptr;
+    void* moe_a_d = nullptr;
+    void* moe_yp = nullptr;
+    void* moe_tok = nullptr;
+    void* moe_pw = nullptr;
+    void* moe_ord = nullptr;
+    void* moe_pslot = nullptr;
+    void* moe_grp = nullptr;
+    int32_t* h_moe_tok = nullptr;
+    float* h_moe_pw = nullptr;
+    int32_t* h_moe_ord = nullptr;
+    int32_t* h_moe_slot = nullptr;
+    int32_t* h_moe_grp = nullptr;
+    void* h_moe_meta = nullptr;
+    // Grouped prefill MoE device buffers and host metadata.
+    void* pre_q8 = nullptr;
+    void* pre_sx = nullptr;
+    void* pre_xh = nullptr;
+    void* pre_gp = nullptr;
+    void* pre_up = nullptr;
+    void* pre_a8d = nullptr;
+    void* pre_sxd = nullptr;
+    void* pre_xhd = nullptr;
+    void* pre_a_g = nullptr;
+    void* pre_a_u = nullptr;
+    void* pre_a_d = nullptr;
+    void* pre_wq = nullptr;
+    size_t pre_wq_bytes = 0;
+    void* pre_tok = nullptr;
+    void* pre_pw = nullptr;
+    void* pre_ord = nullptr;
+    void* pre_tab = nullptr;
+    void* pre_tok_h = nullptr;
+    void* pre_pw_h = nullptr;
+    void* pre_ord_h = nullptr;
+    void* pre_tab_h = nullptr;
+    size_t pre_tab_cap = 0;
+    // Reusable host scratch for flat expert grouping (no per-layer heap churn).
+    std::vector<int> moe_cnt_, moe_off_, moe_cur_, moe_flat_, moe_first_;
+    std::vector<int> moe_uniq_, moe_hit_, moe_miss_, moe_ordered_;
+    std::vector<int> moe_hit_slots_, moe_stream_slots_, moe_miss_slots_;
+    std::vector<int> moe_stream_hosts_;
+    std::vector<int> moe_pair_pos_, moe_tok_ord_pos_;
+    std::vector<int> pre_slot_of_, pre_mark_;
+    std::vector<int32_t> pre_old_tok_, pre_old_ord_, pre_tab_vec_;
+    std::vector<float> pre_old_pw_;
+    std::vector<Dsv41MoeBlockTables> pre_tbs_;
+    Dsv41MoePlan pre_plan_;
+    std::unordered_set<uint64_t> hit_keys_;
+    std::vector<int> stream_h2d_slots_, stream_h2d_hosts_;
+    std::vector<int> pre_wave_b0_, pre_wave_b1_, pre_wave_bank_;
+    std::vector<uint8_t> pre_wave_stream_;
+    bool exl3_prefill_i8_ = true;
+    bool grouped_prefill_ok_ = false;
+    // Expert bitrate cache (per layer, lazy).
+    std::vector<std::array<int, 3>> expert_bits_flat_;
+    std::vector<uint8_t> expert_bits_built_;
+
+    uint64_t slab_slot_stride = 0;
+    uint64_t slab_off_g_w = 0, slab_off_g_aux = 0, slab_off_g_svh = 0;
+    uint64_t slab_off_u_w = 0, slab_off_u_aux = 0, slab_off_u_svh = 0;
+    uint64_t slab_off_d_w = 0, slab_off_d_aux = 0, slab_off_d_svh = 0;
+    uint64_t slab_max_gu_w = 0, slab_max_d_w = 0;
+    uint64_t slab_max_gu_aux = 0, slab_max_d_aux = 0;
+    int slab_cap_slots = 0;
+    int slab_free_cursor = 0;
+    int slab_clock_hand = 0;
+    uint64_t gpu_dispatch_epoch = 1;
+    uint64_t gpu_synced_epoch = 0;
+    uint64_t host_bytes = 0;
+    uint64_t dev_expert_bytes = 0;
+    uint64_t expert_tick = 0;
+    uint64_t stat_vram_hits = 0, stat_host_hits = 0, stat_cold_reads = 0, stat_evictions = 0;
+    double stat_cold_ms = 0.0, stat_h2d_ms = 0.0;
+    bool log_stats = false;
+
+    explicit Impl(L0Runtime& r, const Glm5NextConfig& c, const Glm5NextOptions& o, int layer_begin, int layer_end)
+        : rt(r), cfg(c), opt(o), lb(layer_begin), le(layer_end) {
+        const char* env_s = std::getenv("XE_GLM5_STATS");
+        log_stats = env_s && env_s[0] == '1';
+        if (const char* rb = std::getenv("XE_GLM5_SOLOSPEC")) {
+            if (rb[0] != '\0') {
+                const std::string v(rb);
+                if (v == "1") rollback_enabled_ = true;
+                else if (v == "0") rollback_enabled_ = false;
+                else throw std::runtime_error("Fail-closed: XE_GLM5_SOLOSPEC must be 0 or 1 (got '" + v + "')");
+            }
+        }
+        if (const char* dp = std::getenv("XE_GLM5_DECODE_PROMOTE")) {
+            if (dp[0] != '\0') {
+                const std::string v(dp);
+                if (v == "0") decode_promote_ = 0;
+                else if (v == "1") decode_promote_ = 1;
+                else if (v == "2") decode_promote_ = 2;
+                else throw std::runtime_error("Fail-closed: XE_GLM5_DECODE_PROMOTE must be 0, 1, or 2 (got '" + v + "')");
+            }
+        }
+    }
+
+    ~Impl() {
+        if (log_stats && (stat_vram_hits || stat_host_hits || stat_cold_reads)) {
+            const uint64_t total = stat_vram_hits + stat_host_hits + stat_cold_reads;
+            std::fprintf(stderr,
+                         "[glm5_next] stage=[%d,%d) expert stats: total=%llu vram_hits=%llu (%.1f%%) "
+                         "host_hits=%llu (%.1f%%) cold_reads=%llu (%.1f%%) evictions=%llu | "
+                         "cold_io=%.1f ms h2d_sync=%.1f ms | bcs=%s gpu_repack=%s\n",
+                         lb, le, (unsigned long long)total,
+                         (unsigned long long)stat_vram_hits, total ? 100.0 * stat_vram_hits / total : 0.0,
+                         (unsigned long long)stat_host_hits, total ? 100.0 * stat_host_hits / total : 0.0,
+                         (unsigned long long)stat_cold_reads, total ? 100.0 * stat_cold_reads / total : 0.0,
+                         (unsigned long long)stat_evictions, stat_cold_ms, stat_h2d_ms,
+                         use_bcs ? "on" : "off", gpu_repack_ok ? "on" : "off");
+        }
+        if (use_bcs) rt.sync_bcs();
+        rt.sync();
+        if (router_pool) {
+            if (router_ev) zeEventDestroy(router_ev);
+            if (router_ev_spare) zeEventDestroy(router_ev_spare);
+            zeEventPoolDestroy(router_pool);
+            router_pool = nullptr;
+            router_ev = nullptr;
+            router_ev_spare = nullptr;
+        }
+        auto free_host_buf = [&](void*& p) {
+            if (p) { rt.free_host(p); p = nullptr; }
+        };
+        free_host_buf(ids_host);
+        free_host_buf(pos_host_pinned);
+        free_host_buf(route_ids_h);
+        free_host_buf(route_w_h);
+        free_host_buf(logits_host);
+        free_host_buf(pre_tok_h);
+        free_host_buf(pre_pw_h);
+        free_host_buf(pre_ord_h);
+        free_host_buf(pre_tab_h);
+        if (sa_mid_o) { rt.free_device(sa_mid_o, sa_mid_o_bytes); sa_mid_o = nullptr; sa_mid_o_bytes = 0; }
+        if (sa_mid_ml) { rt.free_device(sa_mid_ml, sa_mid_ml_bytes); sa_mid_ml = nullptr; sa_mid_ml_bytes = 0; }
+        if (lmhead_tmp) { rt.free_device(lmhead_tmp, lmhead_tmp_elems * 2); lmhead_tmp = nullptr; lmhead_tmp_elems = 0; }
+        for (auto& a : scratch_allocs_) {
+            if (a.p && !a.loaned) rt.free_device(a.p, a.bytes);
+        }
+        scratch_allocs_.clear();
+        if (h_moe_meta) { rt.free_host(h_moe_meta); h_moe_meta = nullptr; }
+        if (h_raw_stage) {
+            if (h_raw_stage_imported) rt.free_imported_host(h_raw_stage, (size_t)h_raw_stage_bytes);
+            else rt.free_host(h_raw_stage);
+            h_raw_stage = nullptr;
+        }
+        for (uint8_t* hc : host_chunks) {
+            if (hc) rt.free_host(hc);
+        }
+        host_chunks.clear();
+        if (d_raw_stage) { rt.free_device(d_raw_stage, (size_t)d_raw_stage_bytes); d_raw_stage = nullptr; }
+        if (d_demote_stage) { rt.free_device(d_demote_stage, (size_t)d_demote_stage_bytes); d_demote_stage = nullptr; }
+        if (expert_slab) { rt.free_device(expert_slab, (size_t)expert_slab_bytes); expert_slab = nullptr; }
+    }
+
+    void load_kernels() {
+        auto kg = [&](const char* n) { return rt.get_kernel(mod_glm, n); };
+        auto kg128 = [&](const char* n) { return mod_glm128 ? rt.get_kernel(mod_glm128, n) : rt.get_kernel(mod_glm, n); };
+        auto kd = [&](const char* n) { return rt.get_kernel(mod_ds, n); };
+        auto kd128 = [&](const char* n) { return mod_ds128 ? rt.get_kernel(mod_ds128, n) : rt.get_kernel(mod_ds, n); };
+        auto kdt = [&](const char* n) { return rt.try_get_kernel(mod_ds, n); };
+        k_.bf16_linear_xmx = kd("dsv41_bf16_linear_xmx");
+        k_.bf16_linear_xmx_blk = kdt("dsv41_bf16_linear_xmx_blk");
+        k_.bf16_linear_r4 = kd128("dsv41_bf16_linear_r4");
+        k_.bf16_to_f32 = kd("dsv41_bf16_to_f32");
+        k_.fp8_linear_small = kg128("glm5_fp8w128_linear_bf16");
+        k_.fp8_linear = kg("glm5_fp8w128_linear_bf16");
+        k_.router_topk_small = kg128("glm5_router_topk_sigmoid");
+        k_.router_topk = kg("glm5_router_topk_sigmoid");
+        k_.hc_mix_small = kd128("dsv41_hc_mix_sinkhorn");
+        k_.hc_mix = kd("dsv41_hc_mix_sinkhorn");
+        k_.hc_mix_x4_small = kd128("dsv41_hc_mix_sinkhorn_x4");
+        k_.hc_mix_x4 = kd("dsv41_hc_mix_sinkhorn_x4");
+        k_.hc_pre_small = kd128("dsv41_hc_pre");
+        k_.hc_pre = kd("dsv41_hc_pre");
+        k_.hc_post_small = kd128("dsv41_hc_post");
+        k_.hc_post = kd("dsv41_hc_post");
+        k_.rmsnorm_small = kd128("dsv41_rmsnorm_bf16");
+        k_.rmsnorm = kd("dsv41_rmsnorm_bf16");
+        k_.swiglu_small = kd128("dsv41_swiglu");
+        k_.swiglu = kd("dsv41_swiglu");
+        k_.moe_swiglu_rot_slab = kd128("dsv41_moe_swiglu_rot_slab");
+        k_.moe_accum_block = kd("dsv41_moe_accum_block_bf16");
+        k_.moe_finish_bf16 = kd("dsv41_moe_finish_bf16");
+        k_.moe_combine = kd128("dsv41_moe_combine");
+        k_.moe_acc_expert = kg("glm5_moe_acc_expert_bf16");
+        k_.moe_finish_shared = kg("glm5_moe_finish_shared_bf16");
+        k_.kda_conv_silu_small = kg128("glm5_kda_conv_silu_bf16");
+        k_.kda_conv_silu = kg("glm5_kda_conv_silu_bf16");
+        k_.kda_conv_commit_small = kg128("glm5_kda_conv_commit_bf16");
+        k_.kda_conv_commit = kg("glm5_kda_conv_commit_bf16");
+        k_.kda_step_small = kg128("glm5_kda_step_f32");
+        k_.kda_step = kg("glm5_kda_step_f32");
+        k_.kda_norm_gate_small = kg128("glm5_kda_norm_gate_bf16");
+        k_.kda_norm_gate = kg("glm5_kda_norm_gate_bf16");
+        k_.index_compress4 = kg("glm5_index_compress4_bf16");
+        k_.layernorm = kg("glm5_layernorm_bf16");
+        k_.index_expand4 = kg("glm5_index_expand4_bf16");
+        k_.mla_qback_small = kg128("glm5_mla_qback_bf16");
+        k_.mla_qback = kg("glm5_mla_qback_bf16");
+        k_.mla_vproj_small = kg128("glm5_mla_vproj_bf16");
+        k_.mla_vproj = kg("glm5_mla_vproj_bf16");
+        k_.hc_mean_small = kg128("glm5_hc_mean_bf16");
+        k_.hc_mean = kg("glm5_hc_mean_bf16");
+        k_.embed_expand = kd("dsv41_embed_expand");
+        k_.indexer_score = kd("dsv41_indexer_score");
+        k_.ix_q_tiles = kdt("dsv41_ix_q_tiles");
+        k_.indexer_score_xmx = kdt("dsv41_indexer_score_xmx");
+        k_.topk_sorted = kd("dsv41_topk_sorted");
+        k_.exl3_repack_expert = kdt("dsv41_exl3_repack_expert");
+        ze_module_handle_t ds128 = mod_ds128 ? mod_ds128 : mod_ds;
+        k_.sparse_attn = rt.try_get_kernel(ds128, "dsv41_sparse_attn");
+        if (!k_.sparse_attn) k_.sparse_attn = rt.get_kernel(ds128, "dsv41_sparse_attn");
+    }
+
+    static uint64_t expert_key(int layer, int e, int E) { return (uint64_t)layer * (uint64_t)E + (uint64_t)e; }
+    static uint64_t align256(uint64_t x) { return (x + 255ULL) & ~255ULL; }
+
+    void launch_linear(const G5Linear& l, const void* x, void* y, int M, bool out_f32 = false) {
+        need(M >= 1 && M <= kMaxPrefill, "internal linear row count outside 1.." + std::to_string(kMaxPrefill));
+        if (l.kind == G5Linear::Kind::BF16) {
+            if (M >= 32 && (l.K % 32 == 0) && l.N >= 128 && k_.bf16_linear_xmx_blk != nullptr) {
+                const int mg = (M + 31) / 32, ng = (l.N + 127) / 128;
+                rt.launch(k_.bf16_linear_xmx_blk, (uint32_t)(mg * ng), 1u, 1u, 128u, 1u, 1u,
+                          x, l.w, y, M, l.N, l.K, l.K, out_f32 ? 1 : 0);
+            } else if (M >= 8 && (l.K % 16 == 0)) {
+                rt.launch(k_.bf16_linear_xmx, (uint32_t)((l.N + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
+                          128u, 1u, 1u, x, l.w, y, M, l.N, l.K, l.K, out_f32 ? 1 : 0);
+            } else {
+                rt.launch(k_.bf16_linear_r4, (uint32_t)((l.N + 15) / 16), (uint32_t)((M + 7) / 8), 1u,
+                          64u, 1u, 1u, x, l.w, y, M, l.N, l.K, l.K, out_f32 ? 1 : 0);
+            }
+        } else if (l.kind == G5Linear::Kind::FP8) {
+            need(!out_f32, "FP8 linear helper currently outputs BF16");
+            rt.launch(M <= 16 ? k_.fp8_linear_small : k_.fp8_linear,
+                      (uint32_t)l.N * 16u, (uint32_t)M, 1u, 16u, 1u, 1u, x, l.w, l.scales, y, M, l.N, l.K, 0);
+        } else if (l.kind == G5Linear::Kind::EXL3) {
+            const int slot = exl3_bits2_index(l.bits2);
+            need(slot >= 0, "missing EXL3 decode kernel bits2=" + std::to_string(l.bits2));
+            need((size_t)M * (size_t)l.K <= exl3_a_elems, "EXL3 activation scratch overflow K=" + std::to_string(l.K));
+            if (!out_f32 && exl3_dp_enable_ && exk.dp_dense_ok && exl3_dp_strip_buf != nullptr &&
+                exl3_dp_shape_ok(l.N, l.K)) {
+                const Exl3PrefillDtype pol = exl3_prefill_i8_ ? Exl3PrefillDtype::Int8 : Exl3PrefillDtype::Fp16;
+                const Exl3DpPath dp_path = exl3_dp_choose(pol, true, l.bits2, M, l.N, l.K, false);
+                if (dp_path == Exl3DpPath::StripInt8 || dp_path == Exl3DpPath::StripFp16) {
+                    Exl3DpScratch s{};
+                    s.strip = exl3_dp_strip_buf;
+                    if (dp_path == Exl3DpPath::StripInt8) {
+                        s.a_i8 = exl3_xi8;
+                        s.sx = exl3_sx;
+                        s.xhat = exl3_xhat;
+                        need(s.a_i8 != nullptr && s.sx != nullptr && s.xhat != nullptr,
+                             "EXL3 INT8 strip scratch missing");
+                    } else {
+                        s.a_f16 = exl3_a;
+                    }
+                    Exl3DpPart p{};
+                    p.x = x;
+                    p.suh = l.suh;
+                    p.w_pack = l.pack;
+                    p.svh = l.svh;
+                    p.out = y;
+                    p.M = M;
+                    p.N = l.N;
+                    p.K = l.K;
+                    p.bits2 = l.bits2;
+                    p.ldc = l.N;
+                    p.col_off = 0;
+                    p.apply_h128 = 1;
+                    p.prep_done = false;
+                    exl3_dp_launch_part(rt, exk.dp_dense, s, dp_path, p);
+                    return;
+                }
+            }
+            if (!out_f32 && M >= 32 && exk.in_i8 != nullptr && exk.pre_i8[(size_t)slot] != nullptr && exl3_xi8 != nullptr) {
+                rt.launch(exk.in_i8, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                          const_cast<void*>(x), l.suh, exl3_xi8, exl3_sx, exl3_xhat, M, l.K);
+                rt.launch(exk.pre_i8[(size_t)slot], (uint32_t)((l.N + 127) / 128), (uint32_t)((M + 127) / 128), 1u,
+                          128u, 1u, 1u, exl3_xi8, exl3_sx, exl3_xhat, l.pack, l.svh, y, M, l.N, l.K, 1);
+                return;
+            }
+            if (!out_f32 && M >= 16 && exk.pre_f16[(size_t)slot] != nullptr) {
+                rt.launch(exk.input_had128, (uint32_t)(l.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
+                          const_cast<void*>(x), l.suh, exl3_a, M, l.K);
+                rt.launch(exk.pre_f16[(size_t)slot], (uint32_t)((l.N + 127) / 128), (uint32_t)((M + 127) / 128), 1u,
+                          128u, 1u, 1u, exl3_a, l.pack, l.svh, y, M, l.N, l.K, 1);
+                return;
+            }
+            for (int r0 = 0; r0 < M; r0 += 16) {
+                const int rows = std::min(16, M - r0);
+                const void* xr = (const uint8_t*)x + (size_t)r0 * l.K * 2;
+                void* yr = out_f32 ? (void*)((float*)y + (size_t)r0 * l.N)
+                                   : (void*)((uint16_t*)y + (size_t)r0 * l.N);
+                rt.launch(exk.input_had128, (uint32_t)(l.K / 128), (uint32_t)rows, 1u, 16u, 1u, 1u,
+                          const_cast<void*>(xr), l.suh, exl3_a, rows, l.K);
+                if (out_f32) {
+                    if (exk.lmhead_dec[(size_t)slot] != nullptr) {
+                        exl3_dense_dec_launch(rt, exk.sk, exk.lmhead_dec[(size_t)slot], l.bits2, exl3_a, l.pack, l.svh,
+                                              yr, rows, l.N, l.K, 1, true);
+                    } else {
+                        need((size_t)rows * (size_t)l.N <= lmhead_tmp_elems,
+                             "EXL3 fp32 output scratch overflow N=" + std::to_string(l.N));
+                        exl3_dense_dec_launch(rt, exk.sk, exk.dec[(size_t)slot], l.bits2, exl3_a, l.pack, l.svh,
+                                              lmhead_tmp, rows, l.N, l.K, 1, false);
+                        const int tot = rows * l.N;
+                        rt.launch(k_.bf16_to_f32, (uint32_t)((tot + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                                  lmhead_tmp, yr, tot);
+                    }
+                } else {
+                    exl3_dense_dec_launch(rt, exk.sk, exk.dec[(size_t)slot], l.bits2, exl3_a, l.pack, l.svh, yr,
+                                          rows, l.N, l.K, 1, false);
+                }
+            }
+        } else {
+            throw std::runtime_error("Fail-closed glm5_next: launching an unloaded linear");
+        }
+    }
+
+    void launch_router(const void* x, void* logits_f32, int M, const LayerW& lw) {
+        const int E = cfg.routed_experts;
+        if (M >= 32 && (cfg.hidden % 32 == 0) && E >= 128 && k_.bf16_linear_xmx_blk != nullptr) {
+            const int mg = (M + 31) / 32, ng = (E + 127) / 128;
+            rt.launch(k_.bf16_linear_xmx_blk, (uint32_t)(mg * ng), 1u, 1u, 128u, 1u, 1u,
+                      x, lw.mlp.router_w, logits_f32, M, E, cfg.hidden, cfg.hidden, 1);
+        } else if (M >= 8 && (cfg.hidden % 16 == 0)) {
+            rt.launch(k_.bf16_linear_xmx, (uint32_t)((E + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
+                      128u, 1u, 1u, x, lw.mlp.router_w, logits_f32, M, E, cfg.hidden, cfg.hidden, 1);
+        } else {
+            rt.launch(k_.bf16_linear_r4, (uint32_t)((E + 15) / 16), (uint32_t)((M + 7) / 8), 1u,
+                      64u, 1u, 1u, x, lw.mlp.router_w, logits_f32, M, E, cfg.hidden, cfg.hidden, 1);
+        }
+        rt.launch(M <= 16 ? k_.router_topk_small : k_.router_topk,
+                  (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                  logits_f32, lw.mlp.router_bias, route_ids, route_w, M, E, cfg.experts_per_token,
+                  cfg.routed_scaling_factor, 1);
+    }
+
+    void init_expert_slab() {
+        int sparse_layers = 0;
+        uint64_t max_gu_w = 0, max_d_w = 0;
+        uint64_t max_gu_aux = 0, max_d_aux = 0;
+        const int H = cfg.hidden, I = cfg.moe_intermediate;
+        for (int l = lb; l < le; ++l) {
+            if (!cfg.is_sparse_mlp(l)) continue;
+            ++sparse_layers;
+            const std::string ep = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.0.";
+            if (exl3) {
+                auto scan = [&](const std::string& p, int N, int K, uint64_t& mw) {
+                    const TensorView& tt = st.get(p + ".trellis");
+                    const int bits2 = (int)tt.shape[2] / 8;
+                    mw = std::max<uint64_t>(mw, (uint64_t)exl3_supertile_words(K, N, bits2) * 4ULL);
+                };
+                scan(ep + "gate_proj", I, H, max_gu_w);
+                scan(ep + "up_proj", I, H, max_gu_w);
+                scan(ep + "down_proj", H, I, max_d_w);
+                max_gu_aux = std::max<uint64_t>(max_gu_aux, (uint64_t)H * 2ULL);
+                max_d_aux = std::max<uint64_t>(max_d_aux, (uint64_t)I * 2ULL);
+            } else {
+                const TensorView& gw = st.get(ep + "gate_proj.weight");
+                const TensorView& gs = st.get(ep + "gate_proj.weight_scale_inv");
+                const TensorView& dw = st.get(ep + "down_proj.weight");
+                const TensorView& ds = st.get(ep + "down_proj.weight_scale_inv");
+                max_gu_w = std::max(max_gu_w, (uint64_t)gw.nbytes);
+                max_gu_aux = std::max(max_gu_aux, (uint64_t)gs.nbytes);
+                max_d_w = std::max(max_d_w, (uint64_t)dw.nbytes);
+                max_d_aux = std::max(max_d_aux, (uint64_t)ds.nbytes);
+            }
+        }
+        if (sparse_layers == 0) return;
+
+        slab_max_gu_w = max_gu_w;
+        slab_max_d_w = max_d_w;
+        slab_max_gu_aux = max_gu_aux;
+        slab_max_d_aux = max_d_aux;
+
+        uint64_t off = 0;
+        const uint64_t gu_svh = exl3 ? align256((uint64_t)I * 2ULL) : 0;
+        const uint64_t d_svh = exl3 ? align256((uint64_t)H * 2ULL) : 0;
+        slab_off_g_w = off;   off += align256(max_gu_w);
+        slab_off_g_aux = off; off += align256(max_gu_aux);
+        slab_off_g_svh = off; off += gu_svh;
+        slab_off_u_w = off;   off += align256(max_gu_w);
+        slab_off_u_aux = off; off += align256(max_gu_aux);
+        slab_off_u_svh = off; off += gu_svh;
+        slab_off_d_w = off;   off += align256(max_d_w);
+        slab_off_d_aux = off; off += align256(max_d_aux);
+        slab_off_d_svh = off; off += d_svh;
+        slab_slot_stride = align256(off);
+
+        use_bcs = rt.init_copy_engine(6);
+        gpu_repack_ok = exl3 && (H % 128 == 0) && (I % 128 == 0) && k_.exl3_repack_expert != nullptr;
+
+        const int total_stage_experts = sparse_layers * cfg.routed_experts;
+        stage_cap_slots = std::max(1, std::min(8, total_stage_experts));
+
+        // Pre-allocate small VRAM staging buffers before auto-sizing the main expert slab.
+        if (gpu_repack_ok) {
+            d_raw_stage_bytes = (uint64_t)stage_cap_slots * slab_slot_stride;
+            d_raw_stage = rt.alloc_device((size_t)d_raw_stage_bytes, 4096);
+        }
+        if (use_bcs && !opt.host_tier_disabled && opt.expert_host_bytes >= slab_slot_stride) {
+            d_demote_stage_bytes = (uint64_t)stage_cap_slots * slab_slot_stride;
+            d_demote_stage = rt.alloc_device((size_t)d_demote_stage_bytes, 4096);
+        }
+
+        int slots = opt.expert_vram_slots;
+        if (slots <= 0) {
+            const uint64_t reserve = opt.vram_reserve_bytes > 0 ? opt.vram_reserve_bytes : (2ULL << 30);
+            const uint64_t used = rt.alloc_device_bytes_.load();
+            const uint64_t avail = rt.total_vram_bytes_ > used + reserve ? (rt.total_vram_bytes_ - used - reserve) : 0;
+            slots = (int)std::min<uint64_t>((uint64_t)total_stage_experts,
+                                            std::max<uint64_t>(16ULL, avail / slab_slot_stride));
+        }
+        slots = std::max(1, std::min(slots, total_stage_experts));
+        // Reserve 32 tail streaming slots (2x16 double-buffered) inside expert_slab when offloaded,
+        // enabling zero-D2H, non-thrashing prefill streaming from host_chunks over BCS.
+        stream_slots = (exl3 && use_bcs && !opt.host_tier_disabled && slots < total_stage_experts &&
+                        slots > 3 * kStreamBankSlots)
+                           ? (2 * kStreamBankSlots)
+                           : 0;
+        if (stream_slots > 0) slots -= stream_slots;
+        slab_cap_slots = slots;
+        const int total_alloc_slots = slots + stream_slots;
+        expert_slab_bytes = (uint64_t)total_alloc_slots * slab_slot_stride;
+        expert_slab = rt.alloc_device((size_t)expert_slab_bytes, 4096);
+        slab_slots.resize((size_t)total_alloc_slots);
+        uint8_t* base = static_cast<uint8_t*>(expert_slab);
+        for (int s = 0; s < total_alloc_slots; ++s) {
+            uint8_t* sb = base + (uint64_t)s * slab_slot_stride;
+            DevExpert& de = slab_slots[(size_t)s].dev;
+            if (exl3) {
+                de.g.kind = de.u.kind = de.d.kind = G5Linear::Kind::EXL3;
+                de.g.N = I; de.g.K = H; de.g.pack = sb + slab_off_g_w; de.g.suh = sb + slab_off_g_aux; de.g.svh = sb + slab_off_g_svh;
+                de.u.N = I; de.u.K = H; de.u.pack = sb + slab_off_u_w; de.u.suh = sb + slab_off_u_aux; de.u.svh = sb + slab_off_u_svh;
+                de.d.N = H; de.d.K = I; de.d.pack = sb + slab_off_d_w; de.d.suh = sb + slab_off_d_aux; de.d.svh = sb + slab_off_d_svh;
+            } else {
+                de.g.kind = de.u.kind = de.d.kind = G5Linear::Kind::FP8;
+                de.g.N = I; de.g.K = H; de.g.w = sb + slab_off_g_w; de.g.scales = sb + slab_off_g_aux;
+                de.u.N = I; de.u.K = H; de.u.w = sb + slab_off_u_w; de.u.scales = sb + slab_off_u_aux;
+                de.d.N = H; de.d.K = I; de.d.w = sb + slab_off_d_w; de.d.scales = sb + slab_off_d_aux;
+            }
+        }
+        dev_slot_map.reserve((size_t)slots * 2);
+
+        h_raw_stage_bytes = (uint64_t)stage_cap_slots * slab_slot_stride;
+        h_raw_stage = static_cast<uint8_t*>(rt.alloc_imported_host((size_t)h_raw_stage_bytes));
+        h_raw_stage_imported = (h_raw_stage != nullptr);
+        if (!h_raw_stage) h_raw_stage = static_cast<uint8_t*>(rt.alloc_host((size_t)h_raw_stage_bytes, 4096));
+
+        // Zero-copy chunked pinned Host RAM expert tier (256-slot <=2 GiB chunks via alloc_host, matching DeepSeek-V4.1!).
+        if (!opt.host_tier_disabled && opt.expert_host_bytes >= slab_slot_stride && slots < total_stage_experts) {
+            const int need_host = total_stage_experts - slots;
+            host_cap_slots = (int)std::min<uint64_t>((uint64_t)need_host, opt.expert_host_bytes / slab_slot_stride);
+            if (host_cap_slots > 0) {
+                host_slab_bytes = (uint64_t)host_cap_slots * slab_slot_stride;
+                for (int done = 0; done < host_cap_slots; done += kHostChunkSlots) {
+                    const int n = std::min(kHostChunkSlots, host_cap_slots - done);
+                    host_chunks.push_back(static_cast<uint8_t*>(rt.alloc_host((size_t)n * (size_t)slab_slot_stride, 4096)));
+                }
+                host_slots.resize((size_t)host_cap_slots);
+                host_slot_map.reserve((size_t)host_cap_slots * 2);
+            }
+        }
+        std::fprintf(stderr,
+                     "[glm5_next] stage=[%d,%d) VRAM slab: %d/%d slots (%.2f GiB, %.2f MiB/slot) | "
+                     "host_slab: %d slots (%.2f GiB, %zu pinned chunks) | bcs=%s gpu_repack=%s\n",
+                     lb, le, slots, total_stage_experts, (double)expert_slab_bytes / (double)GiB,
+                     (double)slab_slot_stride / (1024.0 * 1024.0),
+                     host_cap_slots, (double)host_slab_bytes / (double)GiB, host_chunks.size(),
+                     use_bcs ? "on" : "off", gpu_repack_ok ? "on" : "off");
+    }
+
+    // Thread-safe cold expert read straight into a staging slot (raw trellis for GPU repack, or CPU-packed fallback).
+    RawColdMeta read_cold_expert_into(int layer, int e, uint8_t* dst, bool raw_for_gpu_repack, int pack_threads) const {
+        RawColdMeta meta;
+        meta.kind = exl3 ? G5Linear::Kind::EXL3 : G5Linear::Kind::FP8;
+        const std::string ep = "model.language_model.layers." + std::to_string(layer) +
+                               ".mlp.experts." + std::to_string(e) + ".";
+        auto read_one = [&](const std::string& base, int pj, int N, int K,
+                            uint64_t off_w, uint64_t off_aux, uint64_t off_svh,
+                            uint64_t max_w, uint64_t max_aux) -> int {
+            if (exl3) {
+                const TensorView& tt = st.get(base + ".trellis");
+                const TensorView& tu = st.get(base + ".suh");
+                const TensorView& tv = st.get(base + ".svh");
+                need(tt.dtype == "I16" && tt.shape.size() == 3 && tt.shape[0] == K / 16 && tt.shape[1] == N / 16,
+                     "bad expert EXL3 trellis " + base);
+                const int bits2 = (int)tt.shape[2] / 8;
+                need(tt.nbytes <= max_w && tu.nbytes <= max_aux && tv.nbytes == (size_t)N * 2,
+                     "expert EXL3 tensor exceeds slab slot bounds: " + base);
+                if (raw_for_gpu_repack) {
+                    st.read_tensor(tt, dst + off_w);
+                } else {
+                    std::vector<uint16_t> trellis_host(tt.nbytes / 2);
+                    st.read_tensor(tt, trellis_host.data());
+                    std::vector<uint32_t> pack;
+                    exl3_pack_supertile(trellis_host.data(), K, N, bits2, pack, std::max(1, pack_threads));
+                    std::memcpy(dst + off_w, pack.data(), pack.size() * 4);
+                }
+                st.read_tensor(tu, dst + off_aux);
+                st.read_tensor(tv, dst + off_svh);
+                meta.rp.raw_off[pj * 3 + 0] = off_w;   meta.rp.dst_off[pj * 3 + 0] = off_w;
+                meta.rp.raw_off[pj * 3 + 1] = off_aux; meta.rp.dst_off[pj * 3 + 1] = off_aux;
+                meta.rp.raw_off[pj * 3 + 2] = off_svh; meta.rp.dst_off[pj * 3 + 2] = off_svh;
+                meta.rp.k[pj] = K; meta.rp.n[pj] = N; meta.rp.bits2[pj] = bits2;
+                return bits2;
+            } else {
+                const TensorView& tw = st.get(base + ".weight");
+                const TensorView& ts = st.get(base + ".weight_scale_inv");
+                need(tw.dtype == "F8_E4M3" && ts.dtype == "F32", "routed FP8 experts require e4m3 + scale_inv");
+                need(tw.nbytes <= max_w && ts.nbytes <= max_aux,
+                     "expert FP8 tensor exceeds slab slot bounds: " + base);
+                st.read_tensor(tw, dst + off_w);
+                st.read_tensor(ts, dst + off_aux);
+                return 0;
+            }
+        };
+        meta.g_bits2 = read_one(ep + "gate_proj", 0, cfg.moe_intermediate, cfg.hidden,
+                                slab_off_g_w, slab_off_g_aux, slab_off_g_svh, slab_max_gu_w, slab_max_gu_aux);
+        meta.u_bits2 = read_one(ep + "up_proj", 1, cfg.moe_intermediate, cfg.hidden,
+                                slab_off_u_w, slab_off_u_aux, slab_off_u_svh, slab_max_gu_w, slab_max_gu_aux);
+        meta.d_bits2 = read_one(ep + "down_proj", 2, cfg.hidden, cfg.moe_intermediate,
+                                slab_off_d_w, slab_off_d_aux, slab_off_d_svh, slab_max_d_w, slab_max_d_aux);
+        return meta;
+    }
+
+    int alloc_host_slot(const std::unordered_set<int>& busy_host_slots) {
+        if (host_free_cursor < host_cap_slots) {
+            return host_free_cursor++;
+        }
+        const int n = host_cap_slots;
+        const int probe = std::min(n, 64);
+        int best = -1;
+        uint64_t best_tick = UINT64_MAX;
+        for (int p = 0; p < probe; ++p) {
+            const int s = (host_clock_hand + p) % n;
+            if (busy_host_slots.count(s)) continue;
+            const HostSlot& hs = host_slots[(size_t)s];
+            if (!hs.occupied) { best = s; break; }
+            if (hs.tick < best_tick) { best_tick = hs.tick; best = s; }
+        }
+        if (best < 0) {
+            for (int s = 0; s < n; ++s) {
+                if (busy_host_slots.count(s)) continue;
+                const HostSlot& hs = host_slots[(size_t)s];
+                if (!hs.occupied) { best = s; break; }
+                if (hs.tick < best_tick) { best_tick = hs.tick; best = s; }
+            }
+        }
+        if (best < 0) best = host_clock_hand % n;
+        host_clock_hand = (best + 1) % n;
+        HostSlot& vs = host_slots[(size_t)best];
+        if (vs.occupied) {
+            host_slot_map.erase(vs.key);
+            host_bytes -= slab_slot_stride;
+            vs.occupied = false;
+            ++stat_evictions;
+        }
+        vs.dec_hits = 0;
+        return best;
+    }
+
+    struct DemoteVictim {
+        int slot = -1;
+        uint64_t key = UINT64_MAX;
+        G5Linear::Kind kind = G5Linear::Kind::None;
+        int g_bits2 = 0, u_bits2 = 0, d_bits2 = 0;
+    };
+
+    int alloc_slab_slot(const std::unordered_set<uint64_t>& pinned_keys, bool& need_drain_before_write,
+                        std::vector<DemoteVictim>& demote_list) {
+        const int cap = slab_cap_slots - loan_slots_;
+        if (cap <= 0) throw std::runtime_error("Fail-closed glm5_next: expert slab fully lent to prefill scratch");
+        if (slab_free_cursor < cap) {
+            return slab_free_cursor++;
+        }
+        const int n = cap;
+        const int probe = std::min(n, 64);
+        int best = -1;
+        uint64_t best_tick = UINT64_MAX;
+        for (int p = 0; p < probe; ++p) {
+            const int s = (slab_clock_hand + p) % n;
+            const SlabSlot& sl = slab_slots[(size_t)s];
+            if (pinned_keys.count(sl.key)) continue;
+            if (sl.tick < best_tick) { best_tick = sl.tick; best = s; }
+        }
+        if (best < 0) {
+            for (int s = 0; s < n; ++s) {
+                const SlabSlot& sl = slab_slots[(size_t)s];
+                if (pinned_keys.count(sl.key)) continue;
+                if (sl.tick < best_tick) { best_tick = sl.tick; best = s; }
+            }
+        }
+        if (best < 0) best = slab_clock_hand % n;
+        slab_clock_hand = (best + 1) % n;
+        SlabSlot& vs = slab_slots[(size_t)best];
+        if (vs.occupied) {
+            if (vs.last_use_epoch > gpu_synced_epoch) need_drain_before_write = true;
+            if (host_cap_slots > 0 && host_slot_map.find(vs.key) == host_slot_map.end()) {
+                demote_list.push_back({best, vs.key, vs.dev.g.kind, vs.dev.g.bits2, vs.dev.u.bits2, vs.dev.d.bits2});
+            }
+            dev_slot_map.erase(vs.key);
+            dev_expert_bytes -= vs.dev.bytes;
+            vs.occupied = false;
+            ++stat_evictions;
+        }
+        return best;
+    }
+
+    void finish_bcs_demote() {
+        if (bcs_demote_live) {
+            rt.sync_bcs();
+            bcs_demote_live = false;
+        }
+    }
+
+    // Queue victim demotions from VRAM -> host_slab (via d_demote_stage on BCS when available, else synchronous d2h).
+    // Returns true if background d2h_bcs transfers were left in flight (`bcs_demote_live = true`).
+    void demote_victims(const std::vector<DemoteVictim>& demote_list, const std::unordered_set<int>& busy_host_slots,
+                        bool defer_bcs_d2h, std::vector<std::pair<int, int>>& out_deferred_d2h) {
+        if (demote_list.empty() || host_cap_slots == 0) return;
+        finish_bcs_demote();
+        uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
+        const bool can_stage = use_bcs && d_demote_stage != nullptr && (int)demote_list.size() <= stage_cap_slots;
+        if (can_stage) {
+            uint8_t* stg_base = static_cast<uint8_t*>(d_demote_stage);
+            for (size_t di = 0; di < demote_list.size(); ++di) {
+                rt.copy_bcs(stg_base + (uint64_t)di * slab_slot_stride,
+                            dev_base + (uint64_t)demote_list[di].slot * slab_slot_stride,
+                            (size_t)slab_slot_stride, nullptr);
+            }
+            for (size_t di = 0; di < demote_list.size(); ++di) {
+                const DemoteVictim& dv = demote_list[di];
+                const int hs = alloc_host_slot(busy_host_slots);
+                HostSlot& h = host_slots[(size_t)hs];
+                h.key = dv.key; h.tick = ++expert_tick; h.occupied = true; h.dec_hits = 0;
+                h.kind = dv.kind; h.g_bits2 = dv.g_bits2; h.u_bits2 = dv.u_bits2; h.d_bits2 = dv.d_bits2;
+                host_slot_map[dv.key] = hs;
+                host_bytes += slab_slot_stride;
+                if (defer_bcs_d2h) {
+                    out_deferred_d2h.push_back({(int)di, hs});
+                } else {
+                    rt.d2h_bcs(host_slot_ptr(hs),
+                               stg_base + (uint64_t)di * slab_slot_stride,
+                               (size_t)slab_slot_stride, nullptr);
+                    bcs_demote_live = true;
+                }
+            }
+            return;
+        }
+        // Fallback when demote_list > stage_cap_slots or BCS unavailable: direct zero-copy D2H into host_slab.
+        for (const DemoteVictim& dv : demote_list) {
+            const int hs = alloc_host_slot(busy_host_slots);
+            HostSlot& h = host_slots[(size_t)hs];
+            h.key = dv.key; h.tick = ++expert_tick; h.occupied = true; h.dec_hits = 0;
+            h.kind = dv.kind; h.g_bits2 = dv.g_bits2; h.u_bits2 = dv.u_bits2; h.d_bits2 = dv.d_bits2;
+            host_slot_map[dv.key] = hs;
+            host_bytes += slab_slot_stride;
+            rt.d2h(host_slot_ptr(hs),
+                   dev_base + (uint64_t)dv.slot * slab_slot_stride,
+                   (size_t)slab_slot_stride);
+        }
+        rt.sync();
+        gpu_synced_epoch = gpu_dispatch_epoch;
+    }
+
+    // Batch-prepare all experts in `batch` (size <= slab_cap_slots):
+    // Exclusive VRAM slab + zero-copy Host RAM slab + GPU dsv41_exl3_repack_expert + BCS async overlap.
+    void prepare_expert_batch(int layer, const std::vector<int>& batch, std::vector<int>& out_slots,
+                              const std::unordered_set<uint64_t>* extra_pinned = nullptr,
+                              const std::vector<int>* extra_busy_host = nullptr) {
+        out_slots.assign(batch.size(), -1);
+        std::unordered_set<uint64_t> pinned;
+        pinned.reserve(batch.size() * 2 + (extra_pinned ? extra_pinned->size() : 0));
+        if (extra_pinned) pinned.insert(extra_pinned->begin(), extra_pinned->end());
+        std::vector<size_t> miss_idx;
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const uint64_t key = expert_key(layer, batch[i], cfg.routed_experts);
+            pinned.insert(key);
+            auto dit = dev_slot_map.find(key);
+            if (dit != dev_slot_map.end()) {
+                const int s = dit->second;
+                slab_slots[(size_t)s].tick = ++expert_tick;
+                slab_slots[(size_t)s].last_use_epoch = gpu_dispatch_epoch;
+                out_slots[i] = s;
+                ++stat_vram_hits;
+            } else {
+                miss_idx.push_back(i);
+            }
+        }
+        if (miss_idx.empty()) return;
+
+        // Classify misses into Host-RAM hits (zero-copy!) and Cold NVMe reads.
+        struct HostHitInfo { size_t mi; int hslot; G5Linear::Kind kind; int g_b2, u_b2, d_b2; };
+        std::vector<HostHitInfo> ram_hits;
+        std::vector<size_t> cold_pos;
+        std::unordered_set<int> busy_host_slots;
+        if (extra_busy_host) busy_host_slots.insert(extra_busy_host->begin(), extra_busy_host->end());
+        for (size_t mi = 0; mi < miss_idx.size(); ++mi) {
+            const int e = batch[miss_idx[mi]];
+            const uint64_t key = expert_key(layer, e, cfg.routed_experts);
+            auto hit = host_slot_map.find(key);
+            if (hit != host_slot_map.end()) {
+                const int hs = hit->second;
+                const HostSlot& h = host_slots[(size_t)hs];
+                ram_hits.push_back({mi, hs, h.kind, h.g_bits2, h.u_bits2, h.d_bits2});
+                busy_host_slots.insert(hs);
+                host_slot_map.erase(hit);
+                host_slots[(size_t)hs].occupied = false;
+                host_slots[(size_t)hs].dec_hits = 0;
+                host_bytes -= slab_slot_stride;
+                ++stat_host_hits;
+            } else {
+                cold_pos.push_back(mi);
+            }
+        }
+
+        std::vector<int> miss_slots(miss_idx.size(), -1);
+        std::vector<DemoteVictim> demote_list;
+        bool need_drain = false;
+        for (size_t mi = 0; mi < miss_idx.size(); ++mi) {
+            miss_slots[mi] = alloc_slab_slot(pinned, need_drain, demote_list);
+        }
+        if (need_drain) {
+            rt.sync();
+            gpu_synced_epoch = gpu_dispatch_epoch;
+        }
+
+        uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
+        const auto th0 = std::chrono::steady_clock::now();
+        std::vector<std::pair<int, int>> deferred_d2h;
+        demote_victims(demote_list, busy_host_slots, /*defer_bcs_d2h=*/true, deferred_d2h);
+
+        // 1) Zero-copy RAM hits -> VRAM directly from host_slab (no CPU memcpy!).
+        if (!ram_hits.empty()) {
+            finish_bcs_demote();
+            for (const auto& rh : ram_hits) {
+                const int e = batch[miss_idx[rh.mi]];
+                const uint64_t key = expert_key(layer, e, cfg.routed_experts);
+                const int s = miss_slots[rh.mi];
+                const uint8_t* hsrc = host_slot_ptr(rh.hslot);
+                if (use_bcs) rt.h2d_bcs(dev_base + (uint64_t)s * slab_slot_stride, hsrc, (size_t)slab_slot_stride, nullptr);
+                else rt.h2d(dev_base + (uint64_t)s * slab_slot_stride, hsrc, (size_t)slab_slot_stride);
+                SlabSlot& sl = slab_slots[(size_t)s];
+                sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = rh.kind;
+                sl.dev.g.bits2 = rh.g_b2; sl.dev.u.bits2 = rh.u_b2; sl.dev.d.bits2 = rh.d_b2;
+                sl.dev.bytes = slab_slot_stride;
+                sl.key = key; sl.tick = ++expert_tick; sl.last_use_epoch = gpu_dispatch_epoch; sl.occupied = true;
+                dev_slot_map[key] = s;
+                dev_expert_bytes += sl.dev.bytes;
+                out_slots[miss_idx[rh.mi]] = s;
+            }
+            if (use_bcs) rt.sync_bcs();
+            else { rt.sync(); gpu_synced_epoch = gpu_dispatch_epoch; }
+        }
+
+        // Queue deferred background d2h_bcs for evicted victims now that VRAM slots are copied to d_demote_stage.
+        if (!deferred_d2h.empty()) {
+            uint8_t* stg_base = static_cast<uint8_t*>(d_demote_stage);
+            for (const auto& [di, hs] : deferred_d2h) {
+                rt.d2h_bcs(host_slot_ptr(hs),
+                           stg_base + (uint64_t)di * slab_slot_stride,
+                           (size_t)slab_slot_stride, nullptr);
+            }
+            bcs_demote_live = true;
+        }
+        const auto th1 = std::chrono::steady_clock::now();
+        stat_h2d_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
+
+        // 2) Cold NVMe reads -> GPU dsv41_exl3_repack_expert (or CPU fallback for FP8 / tiny tests).
+        if (!cold_pos.empty()) {
+            const auto tc0 = std::chrono::steady_clock::now();
+            const size_t chunk_cap = (size_t)std::max(1, stage_cap_slots);
+            ze_kernel_handle_t k_repack = gpu_repack_ok ? k_.exl3_repack_expert : nullptr;
+            for (size_t c0 = 0; c0 < cold_pos.size(); c0 += chunk_cap) {
+                const size_t c1 = std::min(cold_pos.size(), c0 + chunk_cap);
+                const size_t cn = c1 - c0;
+                std::vector<RawColdMeta> metas(cn);
+                if (cn == 1) {
+                    const int e = batch[miss_idx[cold_pos[c0]]];
+                    metas[0] = read_cold_expert_into(layer, e, h_raw_stage, gpu_repack_ok, std::max(1, opt.io_threads));
+                } else {
+                    const size_t n_thr = std::min<size_t>(cn, (size_t)std::max(1, std::min(8, opt.io_threads * 2)));
+                    std::atomic<size_t> next{0};
+                    std::mutex err_mu;
+                    std::exception_ptr first_err;
+                    std::vector<std::thread> workers;
+                    workers.reserve(n_thr);
+                    for (size_t t = 0; t < n_thr; ++t) {
+                        workers.emplace_back([&]() {
+                            for (;;) {
+                                const size_t local = next.fetch_add(1, std::memory_order_relaxed);
+                                if (local >= cn) break;
+                                try {
+                                    const int e = batch[miss_idx[cold_pos[c0 + local]]];
+                                    metas[local] = read_cold_expert_into(
+                                        layer, e, h_raw_stage + (uint64_t)local * slab_slot_stride, gpu_repack_ok, 1);
+                                } catch (...) {
+                                    std::lock_guard<std::mutex> lk(err_mu);
+                                    if (!first_err) first_err = std::current_exception();
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    for (auto& w : workers) w.join();
+                    if (first_err) std::rethrow_exception(first_err);
+                }
+
+                if (gpu_repack_ok) {
+                    uint8_t* raw_dev = static_cast<uint8_t*>(d_raw_stage);
+                    if (use_bcs) {
+                        rt.h2d_bcs(raw_dev, h_raw_stage, (size_t)((uint64_t)cn * slab_slot_stride), nullptr);
+                        rt.sync_bcs();
+                    } else {
+                        rt.h2d(raw_dev, h_raw_stage, (size_t)((uint64_t)cn * slab_slot_stride));
+                    }
+                    for (size_t local = 0; local < cn; ++local) {
+                        const size_t mi = cold_pos[c0 + local];
+                        const int s = miss_slots[mi];
+                        const uint32_t ng = dsv41_repack_groups(metas[local].rp);
+                        rt.launch(k_repack, ng, 1u, 1u, 256u, 1u, 1u,
+                                  raw_dev + (uint64_t)local * slab_slot_stride,
+                                  dev_base + (uint64_t)s * slab_slot_stride,
+                                  metas[local].rp);
+                    }
+                    if (!use_bcs) { rt.sync(); gpu_synced_epoch = gpu_dispatch_epoch; }
+                } else {
+                    for (size_t local = 0; local < cn; ++local) {
+                        const size_t mi = cold_pos[c0 + local];
+                        const int s = miss_slots[mi];
+                        rt.h2d(dev_base + (uint64_t)s * slab_slot_stride,
+                               h_raw_stage + (uint64_t)local * slab_slot_stride, (size_t)slab_slot_stride);
+                    }
+                    rt.sync();
+                    gpu_synced_epoch = gpu_dispatch_epoch;
+                }
+
+                for (size_t local = 0; local < cn; ++local) {
+                    const size_t mi = cold_pos[c0 + local];
+                    const int e = batch[miss_idx[mi]];
+                    const uint64_t key = expert_key(layer, e, cfg.routed_experts);
+                    const int s = miss_slots[mi];
+                    SlabSlot& sl = slab_slots[(size_t)s];
+                    sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = metas[local].kind;
+                    sl.dev.g.bits2 = metas[local].g_bits2;
+                    sl.dev.u.bits2 = metas[local].u_bits2;
+                    sl.dev.d.bits2 = metas[local].d_bits2;
+                    sl.dev.bytes = slab_slot_stride;
+                    sl.key = key; sl.tick = ++expert_tick; sl.last_use_epoch = gpu_dispatch_epoch; sl.occupied = true;
+                    dev_slot_map[key] = s;
+                    dev_expert_bytes += sl.dev.bytes;
+                    out_slots[miss_idx[mi]] = s;
+                }
+            }
+            const auto tc1 = std::chrono::steady_clock::now();
+            stat_cold_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+            stat_cold_reads += cold_pos.size();
+        }
+    }
+
+    void* load_norm(const std::string& name) {
+        return upload_bf16_tensor(rt, st.get(name));
+    }
+
+    HcW load_hc(const std::string& lp, const char* tag) {
+        HcW h;
+        const std::string p = lp + "hc_" + tag + "_";
+        h.fn = upload_f32_tensor(rt, st.get(p + "fn"));
+        h.base = upload_f32_tensor(rt, st.get(p + "base"));
+        h.scale = upload_f32_tensor(rt, st.get(p + "scale"));
+        return h;
+    }
+
+    void load_kda(LayerW& lw, const std::string& lp, SafetensorsStore::H2DStream& stream) {
+        const std::string p = lp + "self_attn";
+        const int qd = cfg.linear_qkv_dim();
+        if (exl3) {
+            lw.kda.qkv = load_exl3_linear(rt, st, p + ".qkv_proj", 3 * qd, cfg.hidden, opt.io_threads);
+            lw.kda.conv = upload_bf16_tensor(rt, st.get(p + ".conv1d.weight"));
+        } else {
+            lw.kda.qkv = load_split_kda_qkv(rt, st, p, qd, cfg.hidden, stream);
+            // Concatenate q|k|v depthwise conv rows to the same fused layout.
+            std::vector<uint16_t> all;
+            for (const char* x : {"q", "k", "v"}) {
+                auto one = tensor_as_bf16(st.get(p + "." + x + "_conv1d.weight"));
+                all.insert(all.end(), one.begin(), one.end());
+            }
+            lw.kda.conv = rt.alloc_device(all.size() * 2, 64);
+            rt.h2d(lw.kda.conv, all.data(), all.size() * 2);
+            rt.sync();
+        }
+        lw.kda.f_a = load_linear(rt, st, p + ".f_a_proj", cfg.linear_head_dim, cfg.hidden, false, &stream);
+        lw.kda.f_b = load_linear(rt, st, p + ".f_b_proj", qd, cfg.linear_head_dim, false, &stream);
+        lw.kda.g_a = load_linear(rt, st, p + ".g_a_proj", cfg.linear_head_dim, cfg.hidden, false, &stream);
+        lw.kda.g_b = load_linear(rt, st, p + ".g_b_proj", qd, cfg.linear_head_dim, false, &stream);
+        lw.kda.b = load_linear(rt, st, p + ".b_proj", cfg.linear_num_heads, cfg.hidden, false, &stream);
+        lw.kda.o = load_linear(rt, st, p + ".o_proj", cfg.hidden, qd, exl3, &stream, opt.io_threads);
+        lw.kda.dt_bias = upload_f32_tensor(rt, st.get(p + ".dt_bias"));
+        lw.kda.a_log = upload_f32_tensor(rt, st.get(p + ".A_log"));
+        lw.kda.o_norm = upload_bf16_tensor(rt, st.get(p + ".o_norm.weight"));
+    }
+
+    void load_sparse(LayerW& lw, const std::string& lp, SafetensorsStore::H2DStream& stream) {
+        const std::string p = lp + "self_attn";
+        const int Hh = cfg.attention_heads;
+        lw.sparse.q_a = load_linear(rt, st, p + ".q_a_proj", cfg.q_lora_rank, cfg.hidden, exl3, &stream, opt.io_threads);
+        lw.sparse.q_b = load_linear(rt, st, p + ".q_b_proj", Hh * cfg.qk_head_dim, cfg.q_lora_rank, exl3, &stream, opt.io_threads);
+        lw.sparse.kv_a = load_linear(rt, st, p + ".kv_a_proj_with_mqa", cfg.kv_lora_rank + cfg.qk_rope_head_dim,
+                                     cfg.hidden, exl3, &stream, opt.io_threads);
+        lw.sparse.o = load_linear(rt, st, p + ".o_proj", cfg.hidden, Hh * cfg.v_head_dim, exl3, &stream, opt.io_threads);
+        lw.sparse.q_norm = upload_bf16_tensor(rt, st.get(p + ".q_a_layernorm.weight"));
+        lw.sparse.kv_norm = upload_bf16_tensor(rt, st.get(p + ".kv_a_layernorm.weight"));
+        lw.sparse.kv_b = upload_bf16_tensor(rt, st.get(p + ".kv_b_proj.weight"));
+
+        const std::string ip = p + ".indexer.";
+        const int iw = cfg.index_heads * cfg.index_head_dim;
+        lw.sparse.ix_wq = load_linear(rt, st, ip + "wq_b", iw, cfg.q_lora_rank, exl3, &stream, opt.io_threads);
+        lw.sparse.ix_wk = load_linear(rt, st, ip + "wk", cfg.index_head_dim, cfg.hidden, false, &stream);
+        lw.sparse.ix_weights = load_linear(rt, st, ip + "weights_proj", cfg.index_heads, cfg.hidden, false, &stream);
+        lw.sparse.ix_gate = load_bf16_linear_bare(rt, st, ip + "index_kpool_compress_gate", cfg.index_head_dim,
+                                                  cfg.hidden, &stream);
+        lw.sparse.ix_knorm_w = upload_bf16_tensor(rt, st.get(ip + "k_norm.weight"));
+        lw.sparse.ix_knorm_b = upload_bf16_tensor(rt, st.get(ip + "k_norm.bias"));
+        lw.sparse.ix_ape = upload_f32_tensor(rt, st.get(ip + "index_kpool_compress_ape"));
+    }
+
+    void load_mlp(LayerW& lw, const std::string& lp, bool sparse, SafetensorsStore::H2DStream& stream) {
+        const std::string p = lp + "mlp.";
+        if (!sparse) {
+            lw.mlp.gate = load_linear(rt, st, p + "gate_proj", cfg.dense_intermediate, cfg.hidden, exl3, &stream, opt.io_threads);
+            lw.mlp.up = load_linear(rt, st, p + "up_proj", cfg.dense_intermediate, cfg.hidden, exl3, &stream, opt.io_threads);
+            lw.mlp.down = load_linear(rt, st, p + "down_proj", cfg.hidden, cfg.dense_intermediate, exl3, &stream, opt.io_threads);
+            return;
+        }
+        lw.mlp.shared_gate = load_linear(rt, st, p + "shared_experts.gate_proj", cfg.moe_intermediate, cfg.hidden,
+                                         exl3, &stream, opt.io_threads);
+        lw.mlp.shared_up = load_linear(rt, st, p + "shared_experts.up_proj", cfg.moe_intermediate, cfg.hidden,
+                                       exl3, &stream, opt.io_threads);
+        lw.mlp.shared_down = load_linear(rt, st, p + "shared_experts.down_proj", cfg.hidden, cfg.moe_intermediate,
+                                         exl3, &stream, opt.io_threads);
+        lw.mlp.router_w = upload_bf16_tensor(rt, st.get(p + "gate.weight"));
+        lw.mlp.router_bias = upload_f32_tensor(rt, st.get(p + "gate.e_score_correction_bias"));
+    }
+
+    size_t prefill_tab_cap(int max_rows) const {
+        const size_t P = (size_t)max_rows * (size_t)cfg.experts_per_token;
+        return 16 * P + (size_t)max_rows * ((P + 127) / 128 + 4 + (size_t)cfg.routed_experts) + 65536;
+    }
+
+    void alloc_host_scratch() {
+        auto A = [&](size_t bytes, void*& p) {
+            p = rt.alloc_host(std::max<size_t>(bytes, 64), 64);
+        };
+        const size_t Pmax = (size_t)kMaxPrefill * (size_t)cfg.experts_per_token;
+        A((size_t)kMaxPrefill * 4, ids_host);
+        A((size_t)kMaxPrefill * 4, pos_host_pinned);
+        A(Pmax * 4, route_ids_h);
+        A(Pmax * 4, route_w_h);
+        A(Pmax * 4, pre_tok_h);
+        A(Pmax * 4, pre_pw_h);
+        A(Pmax * 4, pre_ord_h);
+        pre_tab_cap = prefill_tab_cap(kMaxPrefill);
+        A(pre_tab_cap * 4, pre_tab_h);
+        batched_p_cap_ = std::max(1, kSmallRows * cfg.experts_per_token);
+        A((size_t)batched_p_cap_ * 7 * 4, h_moe_meta);
+        auto* hm = static_cast<int32_t*>(h_moe_meta);
+        h_moe_tok  = hm;
+        h_moe_pw   = reinterpret_cast<float*>(hm + batched_p_cap_);
+        h_moe_ord  = hm + 2 * batched_p_cap_;
+        h_moe_slot = hm + 3 * batched_p_cap_;
+        h_moe_grp  = hm + 4 * batched_p_cap_;
+        logits_host_elems = (size_t)kMaxVerify * (size_t)cfg.vocab;
+        A(logits_host_elems * 4, logits_host);
+    }
+
+    void alloc_constant_scratch() {
+        sink_neg = rt.alloc_device((size_t)cfg.attention_heads * 4, 64);
+        std::vector<float> neg((size_t)cfg.attention_heads, -std::numeric_limits<float>::infinity());
+        rt.h2d(sink_neg, neg.data(), neg.size() * 4);
+        rt.sync();
+        if (le == cfg.layers) logits_dev = rt.alloc_device((size_t)kMaxVerify * cfg.vocab * 4, 64);
+        lmhead_tmp_elems = (size_t)kMaxVerify * (size_t)cfg.vocab;
+        lmhead_tmp = rt.alloc_device(lmhead_tmp_elems * 2, 64);
+        const size_t Pmax = (size_t)kMaxPrefill * (size_t)cfg.experts_per_token;
+        pre_tok = rt.alloc_device(Pmax * 4, 64);
+        pre_pw = rt.alloc_device(Pmax * 4, 64);
+        pre_ord = rt.alloc_device(Pmax * 4, 64);
+        pre_tab = rt.alloc_device(pre_tab_cap * 4, 64);
+        static const char* kSplitName = "dsv41_sparse_attn_split";
+        static const char* kSplitS2Name = "dsv41_sparse_attn_split_s2";
+        sa_split_k = rt.try_get_kernel(mod_ds128, std::string(kSplitName));
+        sa_split_s2 = rt.try_get_kernel(mod_ds128, std::string(kSplitS2Name));
+        if (sa_split_k && sa_split_s2) {
+            const int nc = cfg.index_topk + cfg.index_kpool - 1;
+            const int max_seg = std::max(1, (nc + 127) / 128);
+            sa_mid_o_bytes = (size_t)kMaxVerify * (size_t)cfg.attention_heads * (size_t)max_seg *
+                             (size_t)cfg.kv_lora_rank * 4;
+            sa_mid_ml_bytes = (size_t)kMaxVerify * (size_t)cfg.attention_heads * (size_t)max_seg * 2 * 4;
+            sa_mid_o = rt.alloc_device(sa_mid_o_bytes, 64);
+            sa_mid_ml = rt.alloc_device(sa_mid_ml_bytes, 64);
+        }
+        if (!rt.create_host_event_pair(router_pool, router_ev, router_ev_spare)) {
+            router_pool = nullptr;
+            router_ev = nullptr;
+            router_ev_spare = nullptr;
+        }
+    }
+
+    std::vector<size_t> scratch_sizes(int M, bool grouped) const {
+        const int H = cfg.hidden;
+        const int qd = cfg.linear_qkv_dim();
+        const int topk = cfg.experts_per_token;
+        const int kg = cfg.index_topk / cfg.index_kpool;
+        const int ix_rows = std::min(kIxTileRows, std::max(1, M));
+        const int max_exl3_k = std::max({cfg.hidden, cfg.dense_intermediate, cfg.moe_intermediate,
+                                         cfg.q_lora_rank, cfg.kv_lora_rank, cfg.linear_qkv_dim(),
+                                         cfg.attention_heads * cfg.v_head_dim,
+                                         cfg.attention_heads * cfg.qk_head_dim});
+        const int big1_elems = std::max({3 * qd, cfg.attention_heads * cfg.qk_head_dim,
+                                         cfg.attention_heads * 512, cfg.dense_intermediate,
+                                         cfg.moe_intermediate, qd, cfg.linear_head_dim});
+        const int big2_elems = std::max({3 * qd, cfg.attention_heads * cfg.v_head_dim,
+                                         cfg.dense_intermediate, cfg.moe_intermediate,
+                                         cfg.index_heads * cfg.index_head_dim, qd});
+        const int big3_elems = std::max({3 * qd, cfg.attention_heads * 512,
+                                         cfg.dense_intermediate, cfg.moe_intermediate, qd,
+                                         cfg.attention_heads * cfg.v_head_dim});
+        std::vector<size_t> s;
+        s.reserve(48);
+        auto push = [&](size_t b) { s.push_back(std::max<size_t>(b, 64)); };
+        push((size_t)M * 4);                          // ids
+        push((size_t)M * 4);                          // positions
+        push((size_t)M * kHc * H * 2);                // x_hc
+        push((size_t)M * kHc * H * 2);                // x_hc2
+        push((size_t)M * H * 2);                      // x1
+        push((size_t)M * H * 2);                      // x2
+        push((size_t)M * H * 2);                      // x3
+        push((size_t)M * H * 2);                      // x4
+        push((size_t)M * kHc * 4);                    // hc_pre
+        push((size_t)M * kHc * 4);                    // hc_post
+        push((size_t)M * kHc * kHc * 4);              // hc_comb
+        push((size_t)M * big1_elems * 2);             // big1
+        push((size_t)M * big2_elems * 2);             // big2
+        push((size_t)M * big3_elems * 2);             // big3
+        push((size_t)M * cfg.routed_experts * 4);     // route_logits
+        push((size_t)M * topk * 4);                   // route_ids
+        push((size_t)M * topk * 4);                   // route_w
+        push((size_t)M * H * 4);                      // moe_acc
+        push((size_t)M * kg * 4);                     // topk_groups
+        push((size_t)M * (kg * cfg.index_kpool + cfg.index_kpool - 1) * 4); // topk_phys
+        push((size_t)ix_rows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2) * 4); // ix_score
+        push((size_t)kIxTileRows * (size_t)cfg.index_heads * (size_t)cfg.index_head_dim * 2); // ix_qt
+        push((size_t)M * cfg.index_head_dim * 4);     // gate_f32
+        push((size_t)M * max_exl3_k * 2);             // exl3_a
+        if (exl3) {
+            push(exl3_dp_scratch_bytes());            // exl3_dp_strip
+        }
+        if (exl3 && (max_exl3_k % 128 == 0)) {
+            const size_t n_blk = (size_t)(max_exl3_k / 128);
+            push((size_t)M * max_exl3_k);             // exl3_xi8
+            push((size_t)M * n_blk * 4);              // exl3_sx
+            push((size_t)M * n_blk * 4);              // exl3_xhat
+        }
+        if (exl3 && (H % 128 == 0) && (cfg.moe_intermediate % 128 == 0)) {
+            const size_t P = (size_t)batched_p_cap_;
+            const size_t I = (size_t)cfg.moe_intermediate;
+            push(P * (size_t)H * 2);                  // moe_a_g
+            push(P * (size_t)H * 2);                  // moe_a_u
+            push(P * I * 2);                          // moe_gp
+            push(P * I * 2);                          // moe_up
+            push(P * I * 2);                          // moe_a_d
+            push(P * (size_t)H * 2);                  // moe_yp
+            push(P * 4);                              // moe_tok
+            push(P * 4);                              // moe_pw
+            push(P * 4);                              // moe_ord
+            push(P * 4);                              // moe_pslot
+            push(P * 3 * 4);                          // moe_grp
+        }
+        if (grouped) {
+            Dsv41MoePlan dummy;
+            dummy.max_np = 4096;
+            dummy.max_dec = 512;
+            dummy.max_q = 4096;
+            dummy.max_items = 8;
+            const Dsv41MoeScratchSizes z = dsv41_moe_scratch_sizes(dummy, H, cfg.moe_intermediate);
+            push(z.q8); push(z.sx); push(z.xh);
+            push(z.gp); push(z.up); push(z.a8d); push(z.sxd); push(z.xhd);
+            push(z.a_g); push(z.a_u); push(z.a_d); push(z.wq);
+        }
+        return s;
+    }
+
+    size_t scratch_total_bytes(int M, bool grouped) const {
+        const auto s = scratch_sizes(M, grouped);
+        size_t total = 0;
+        for (size_t b : s) total += b;
+        return total;
+    }
+
+    static size_t plan_scratch_dev_bytes(const std::vector<size_t>& sizes, size_t avail_dev) {
+        size_t used = 0;
+        for (size_t b : sizes) {
+            if (b <= avail_dev - used) used += b;
+        }
+        return used;
+    }
+
+    uint64_t scratch_avail_dev() const {
+        const uint64_t total = rt.total_vram_bytes_;
+        if (total == 0) return 0;
+        const uint64_t used = rt.alloc_device_bytes_.load();
+        const uint64_t used_after = used > scratch_dev_bytes_ ? used - scratch_dev_bytes_ : 0;
+        const uint64_t reserve = vram_reserve_bytes();
+        const uint64_t keep = 64ULL << 20;
+        return total > used_after + reserve + keep ? total - used_after - reserve - keep : 0;
+    }
+
+    int max_loan_slots() const {
+        return std::max(0, slab_cap_slots - std::max(kLoanMinKeepSlots, cfg.experts_per_token));
+    }
+
+    void alloc_scratch_arena(int M, bool grouped, std::vector<ScratchAlloc>& out, size_t dev_budget) {
+        const auto sizes = scratch_sizes(M, grouped);
+        size_t si = 0;
+        size_t dev_used = 0;
+        loan_used_ = 0;
+        scratch_dev_bytes_ = 0;
+        auto A = [&]() -> void* {
+            const size_t b = sizes[si++];
+            if (b <= dev_budget - dev_used) {
+                void* p = rt.alloc_device(b, 64);
+                dev_used += b;
+                scratch_dev_bytes_ += b;
+                out.push_back({p, b, false});
+                return p;
+            }
+            const size_t ab = (b + 63ULL) & ~63ULL;
+            need(loan_base_ != nullptr && loan_used_ + ab <= loan_cap_,
+                 "glm5_next prefill scratch exceeds VRAM and loan region");
+            void* p = loan_base_ + loan_used_;
+            loan_used_ += ab;
+            out.push_back({p, b, true});
+            return p;
+        };
+        exl3_xi8 = exl3_sx = exl3_xhat = nullptr;
+        exl3_dp_strip_buf = nullptr;
+        ix_qt = nullptr;
+        moe_a_g = moe_a_u = moe_gp = moe_up = moe_a_d = moe_yp = nullptr;
+        moe_tok = moe_pw = moe_ord = moe_pslot = moe_grp = nullptr;
+        pre_q8 = pre_sx = pre_xh = pre_gp = pre_up = pre_a8d = pre_sxd = pre_xhd = nullptr;
+        pre_a_g = pre_a_u = pre_a_d = nullptr;
+        pre_wq = nullptr;
+        pre_wq_bytes = 0;
+        ids = A();
+        positions = A();
+        x_hc = A();
+        x_hc2 = A();
+        x1 = A();
+        x2 = A();
+        x3 = A();
+        x4 = A();
+        hc_pre = A();
+        hc_post = A();
+        hc_comb = A();
+        big1 = A();
+        big2 = A();
+        big3 = A();
+        route_logits = A();
+        route_ids = A();
+        route_w = A();
+        moe_acc = A();
+        topk_groups = A();
+        topk_phys = A();
+        ix_score = A();
+        ix_qt = A();
+        gate_f32 = A();
+        exl3_a = A();
+        const int max_exl3_k = std::max({cfg.hidden, cfg.dense_intermediate, cfg.moe_intermediate,
+                                         cfg.q_lora_rank, cfg.kv_lora_rank, cfg.linear_qkv_dim(),
+                                         cfg.attention_heads * cfg.v_head_dim,
+                                         cfg.attention_heads * cfg.qk_head_dim});
+        exl3_a_elems = (size_t)M * (size_t)max_exl3_k;
+        if (exl3) {
+            exl3_dp_strip_buf = A();
+        }
+        if (exl3 && (max_exl3_k % 128 == 0)) {
+            exl3_xi8 = A();
+            exl3_sx = A();
+            exl3_xhat = A();
+        }
+        if (exl3 && (cfg.hidden % 128 == 0) && (cfg.moe_intermediate % 128 == 0)) {
+            moe_a_g = A();
+            moe_a_u = A();
+            moe_gp = A();
+            moe_up = A();
+            moe_a_d = A();
+            moe_yp = A();
+            moe_tok = A();
+            moe_pw = A();
+            moe_ord = A();
+            moe_pslot = A();
+            moe_grp = A();
+        }
+        if (grouped) {
+            pre_q8 = A();
+            pre_sx = A();
+            pre_xh = A();
+            pre_gp = A();
+            pre_up = A();
+            pre_a8d = A();
+            pre_sxd = A();
+            pre_xhd = A();
+            pre_a_g = A();
+            pre_a_u = A();
+            pre_a_d = A();
+            pre_wq = A();
+            pre_wq_bytes = (size_t)8 * (size_t)cfg.hidden * (size_t)cfg.moe_intermediate;
+        }
+        const int ix_rows = std::min(kIxTileRows, std::max(1, M));
+        ix_score_elems = (size_t)ix_rows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2);
+        need(si == sizes.size(), "internal scratch layout mismatch");
+    }
+
+    void free_scratch_and_loan() {
+        finish_bcs_demote();
+        rt.sync();
+        for (auto& a : scratch_allocs_) {
+            if (a.p && !a.loaned) rt.free_device(a.p, a.bytes);
+        }
+        scratch_allocs_.clear();
+        scratch_dev_bytes_ = 0;
+        loan_used_ = 0;
+        loan_slots_ = 0;
+        loan_base_ = nullptr;
+        loan_cap_ = 0;
+        scratch_rows_ = 0;
+        scratch_has_grouped_ = false;
+    }
+
+    void begin_prefill_loan(int n_slots) {
+        need(n_slots > 0 && n_slots <= slab_cap_slots, "invalid prefill loan slot count");
+        finish_bcs_demote();
+        rt.sync();
+        const int slot0 = slab_cap_slots - n_slots;
+        uint8_t* base = static_cast<uint8_t*>(expert_slab);
+        std::unordered_set<int> no_busy;
+        for (int s = slot0; s < slab_cap_slots; ++s) {
+            SlabSlot& sl = slab_slots[(size_t)s];
+            if (!sl.occupied) continue;
+            const uint64_t key = sl.key;
+            if (host_cap_slots > 0 && host_slot_map.find(key) == host_slot_map.end()) {
+                const int hs = alloc_host_slot(no_busy);
+                HostSlot& h = host_slots[(size_t)hs];
+                h.key = key;
+                h.tick = ++expert_tick;
+                h.occupied = true;
+                h.dec_hits = 0;
+                h.kind = sl.dev.g.kind;
+                h.g_bits2 = sl.dev.g.bits2;
+                h.u_bits2 = sl.dev.u.bits2;
+                h.d_bits2 = sl.dev.d.bits2;
+                host_slot_map[key] = hs;
+                host_bytes += slab_slot_stride;
+                rt.d2h(host_slot_ptr(hs), base + (uint64_t)s * slab_slot_stride, (size_t)slab_slot_stride);
+            }
+            dev_slot_map.erase(key);
+            dev_expert_bytes -= sl.dev.bytes;
+            ++stat_evictions;
+            sl.occupied = false;
+            sl.key = UINT64_MAX;
+            sl.tick = 0;
+            sl.last_use_epoch = 0;
+        }
+        rt.sync();
+        loan_slots_ = n_slots;
+        loan_base_ = base + (uint64_t)slot0 * slab_slot_stride;
+        loan_cap_ = (size_t)n_slots * (size_t)slab_slot_stride;
+        loan_used_ = 0;
+    }
+
+    void alloc_scratch() {
+        alloc_host_scratch();
+        alloc_constant_scratch();
+        const size_t max_need = scratch_total_bytes(kMaxPrefill, grouped_prefill_ok_);
+        const uint64_t init_reserve = opt.vram_reserve_bytes > 0 ? opt.vram_reserve_bytes : (2ULL << 30);
+        const uint64_t margin = vram_reserve_bytes();
+        defer_prefill_scratch_ = init_reserve >= max_need + margin + (64ULL << 20);
+        scratch_allocs_.clear();
+        scratch_dev_bytes_ = 0;
+        if (defer_prefill_scratch_) {
+            alloc_scratch_arena(kSmallRows, false, scratch_allocs_, std::numeric_limits<size_t>::max());
+            scratch_rows_ = kSmallRows;
+            scratch_has_grouped_ = false;
+        } else {
+            alloc_scratch_arena(kMaxPrefill, grouped_prefill_ok_, scratch_allocs_, std::numeric_limits<size_t>::max());
+            scratch_rows_ = kMaxPrefill;
+            scratch_has_grouped_ = grouped_prefill_ok_;
+        }
+    }
+
+    bool can_prepare_scratch_for(int rows) const {
+        need(rows >= 1 && rows <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
+        const bool want_grouped = (rows > kSmallRows) && grouped_prefill_ok_;
+        if (scratch_rows_ >= rows && (!want_grouped || scratch_has_grouped_)) return true;
+        const int new_rows = std::max(rows, kSmallRows);
+        const auto sizes = scratch_sizes(new_rows, want_grouped);
+        size_t total = 0;
+        for (size_t b : sizes) total += b;
+        const uint64_t avail64 = scratch_avail_dev();
+        const size_t avail = avail64 > (uint64_t)std::numeric_limits<size_t>::max()
+                                 ? std::numeric_limits<size_t>::max()
+                                 : (size_t)avail64;
+        const size_t dev_plan = plan_scratch_dev_bytes(sizes, avail);
+        if (dev_plan == total) return true;
+        if (slab_slot_stride == 0 || slab_cap_slots <= 0) return false;
+        const size_t loan_need = total - dev_plan + kLoanPadBytes;
+        const int n = (int)((loan_need + slab_slot_stride - 1) / slab_slot_stride);
+        return n <= max_loan_slots();
+    }
+
+    void end_prefill_loan() {
+        if (loan_slots_ == 0 && scratch_rows_ <= kSmallRows && !scratch_has_grouped_) return;
+        free_scratch_and_loan();
+        alloc_scratch_arena(kSmallRows, false, scratch_allocs_, std::numeric_limits<size_t>::max());
+        scratch_rows_ = kSmallRows;
+        scratch_has_grouped_ = false;
+    }
+
+    void ensure_scratch_for(int M) {
+        need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
+        const bool want_grouped = (M > kSmallRows) && grouped_prefill_ok_;
+        if (scratch_rows_ >= M && (!want_grouped || scratch_has_grouped_)) return;
+        const int new_rows = std::max(M, kSmallRows);
+        free_scratch_and_loan();
+        const auto sizes = scratch_sizes(new_rows, want_grouped);
+        size_t total = 0;
+        for (size_t b : sizes) total += b;
+        const uint64_t avail64 = scratch_avail_dev();
+        const size_t avail = avail64 > (uint64_t)std::numeric_limits<size_t>::max()
+                                 ? std::numeric_limits<size_t>::max()
+                                 : (size_t)avail64;
+        const size_t dev_plan = plan_scratch_dev_bytes(sizes, avail);
+        if (dev_plan < total) {
+            need(slab_slot_stride > 0 && slab_cap_slots > 0,
+                 "glm5_next prefill scratch exceeds free VRAM with no expert slab to loan");
+            const size_t loan_need = total - dev_plan + kLoanPadBytes;
+            const int n = (int)((loan_need + slab_slot_stride - 1) / slab_slot_stride);
+            const int max_loan = max_loan_slots();
+            need(n <= max_loan,
+                 "glm5_next prefill scratch needs " + std::to_string(total >> 20) + " MiB (" +
+                     std::to_string((total - dev_plan) >> 20) + " MiB over free VRAM) but only " +
+                     std::to_string(max_loan) + " expert slots (" +
+                     std::to_string(((uint64_t)max_loan * slab_slot_stride) >> 20) + " MiB) can be lent");
+            begin_prefill_loan(n);
+            std::fprintf(stderr,
+                         "[glm5_next] stage=[%d,%d) prefill loan: %d slots (%.1f MiB) for %d rows "
+                         "(scratch %.1f MiB, %.1f MiB device)\n",
+                         lb, le, n, (double)n * (double)slab_slot_stride / (1024.0 * 1024.0), new_rows,
+                         (double)total / (1024.0 * 1024.0), (double)dev_plan / (1024.0 * 1024.0));
+        }
+        alloc_scratch_arena(new_rows, want_grouped, scratch_allocs_, avail);
+        scratch_rows_ = new_rows;
+        scratch_has_grouped_ = want_grouped;
+    }
+
+    int Hh() const { return cfg.attention_heads; }
+
+    void alloc_state() {
+        const int qd = cfg.linear_qkv_dim();
+        kda_state.resize((size_t)cfg.layers);
+        sparse_state.resize((size_t)cfg.layers);
+        for (int l = lb; l < le; ++l) {
+            if (cfg.is_linear_attention(l)) {
+                auto& s = kda_state[(size_t)l];
+                s.state = rt.alloc_device((size_t)cfg.linear_num_heads * 128 * 128 * 4, 64);
+                s.conv_ring = rt.alloc_device((size_t)16 * 3 * qd * 2, 64);
+                rt.memset_zero(s.state, (size_t)cfg.linear_num_heads * 128 * 128 * 4);
+                rt.memset_zero(s.conv_ring, (size_t)16 * 3 * qd * 2);
+                if (rollback_enabled_) {
+                    const size_t C = (size_t)3 * qd;
+                    s.state_bak = rt.alloc_device((size_t)cfg.linear_num_heads * 128 * 128 * 4, 64);
+                    s.conv_bak = rt.alloc_device((size_t)16 * C * 2, 64);
+                    s.raw_bak = rt.alloc_device((size_t)kMaxVerify * C * 2, 64);
+                    s.qkv_conv_bak = rt.alloc_device((size_t)kMaxVerify * C * 2, 64);
+                    s.a_in_bak = rt.alloc_device((size_t)kMaxVerify * (size_t)qd * 2, 64);
+                    s.b_in_bak = rt.alloc_device((size_t)kMaxVerify * (size_t)cfg.hidden * 2, 64);
+                }
+            } else {
+                auto& s = sparse_state[(size_t)l];
+                s.kv = rt.alloc_device((size_t)opt.max_seq_len * cfg.kv_lora_rank * 2, 64);
+                s.ix_keys = rt.alloc_device(((size_t)opt.max_seq_len / cfg.index_kpool + 2) * cfg.index_head_dim * 2, 64);
+                s.stage_k = rt.alloc_device((size_t)(cfg.index_kpool + kMaxPrefill) * cfg.index_head_dim * 2, 64);
+                s.stage_g = rt.alloc_device((size_t)(cfg.index_kpool + kMaxPrefill) * cfg.index_head_dim * 4, 64);
+                rt.memset_zero(s.kv, (size_t)opt.max_seq_len * cfg.kv_lora_rank * 2);
+                rt.memset_zero(s.ix_keys, ((size_t)opt.max_seq_len / cfg.index_kpool + 2) * cfg.index_head_dim * 2);
+                if (rollback_enabled_) {
+                    const size_t D = (size_t)cfg.index_head_dim;
+                    const size_t tail_rows = (size_t)std::max(1, cfg.index_kpool - 1);
+                    s.ver_k_bak = rt.alloc_device((size_t)kMaxVerify * D * 2, 64);
+                    s.ver_g_bak = rt.alloc_device((size_t)kMaxVerify * D * 4, 64);
+                    s.tail_k_bak = rt.alloc_device(tail_rows * D * 2, 64);
+                    s.tail_g_bak = rt.alloc_device(tail_rows * D * 4, 64);
+                }
+            }
+        }
+    }
+
+    void load_all(const std::string& model_dir) {
+        st.open_dir(model_dir);
+        exl3 = cfg.quant == Glm5QuantKind::Exl3Mul1;
+        mod_glm = rt.load_module(opt.kernel_dir, "glm5_next_ops");
+        mod_glm128 = rt.load_module(opt.kernel_dir, "glm5_next_ops_decode128");
+        mod_ds = rt.load_module(opt.kernel_dir, "deepseek_v41_ops");
+        mod_ds128 = rt.load_module(opt.kernel_dir, "deepseek_v41_ops_decode128");
+        if (const char* pd = std::getenv("XE_EXL3_PREFILL_DTYPE")) {
+            if (pd[0] != '\0') {
+                const std::string v(pd);
+                if (v == "fp16") exl3_prefill_i8_ = false;
+                else if (v == "int8" || v == "auto") exl3_prefill_i8_ = true;
+                else throw std::runtime_error("Fail-closed: unsupported XE_EXL3_PREFILL_DTYPE='" + v + "' (expected auto|fp16|int8)");
+            }
+        } else if (const char* i8 = std::getenv("XE_EXL3_DENSE_I8")) {
+            exl3_prefill_i8_ = !(i8[0] == '0');
+        }
+        if (const char* de = std::getenv("XE_EXL3_DENSE_STRIP")) {
+            exl3_dp_enable_ = exl3_dp_parse_enable_env(de);
+        }
+        if (exl3) exk.load(rt, opt.kernel_dir);
+        if (!exl3_dp_enable_) {
+            exk.dp_strip_ok = false;
+            exk.dp_dense_ok = false;
+        }
+        load_kernels();
+        grouped_prefill_ok_ = false;
+        if (exl3 && (cfg.hidden % 128 == 0) && (cfg.moe_intermediate % 128 == 0) && exk.moe_actq &&
+            exk.moe_rot_slab && exk.moe_dec_b3 != nullptr) {
+            bool all_ok = true;
+            for (auto k : exk.moe_dec_slab) if (!k) all_ok = false;
+            for (auto k : exk.moe_pre_i8) if (!k) all_ok = false;
+            if (all_ok && k_.swiglu && k_.moe_accum_block && k_.moe_finish_bf16) {
+                grouped_prefill_ok_ = true;
+            }
+        }
+        alloc_scratch();
+        alloc_state();
+        const size_t E = (size_t)cfg.routed_experts;
+        expert_bits_flat_.assign((size_t)cfg.layers * E, {0, 0, 0});
+        expert_bits_built_.assign((size_t)cfg.layers, 0);
+
+        io_stream_ = std::make_unique<SafetensorsStore::H2DStream>(rt);
+        SafetensorsStore::H2DStream& stream = *io_stream_;
+        const std::string root = "model.language_model.";
+        if (lb == 0) {
+            const TensorView& emb = st.get(root + "embed_tokens.weight");
+            need(emb.dtype == "BF16", "embed_tokens must be BF16");
+            embed = rt.alloc_device(emb.nbytes, 64);
+            stream.upload(st, emb, embed);
+        }
+        if (le == cfg.layers) {
+            final_norm = upload_bf16_tensor(rt, st.get(root + "norm.weight"));
+            if (exl3) lm_head = load_exl3_linear(rt, st, "lm_head", cfg.vocab, cfg.hidden, opt.io_threads);
+            else lm_head = load_bf16_linear(rt, st, "lm_head", cfg.vocab, cfg.hidden, &stream);
+        }
+
+        layers.resize((size_t)cfg.layers);
+        for (int l = lb; l < le; ++l) {
+            LayerW& lw = layers[(size_t)l];
+            const std::string lp = root + "layers." + std::to_string(l) + ".";
+            lw.input_norm = upload_bf16_tensor(rt, st.get(lp + "input_layernorm.weight"));
+            lw.post_norm = upload_bf16_tensor(rt, st.get(lp + "post_attention_layernorm.weight"));
+            lw.attn_hc = load_hc(lp, "attn");
+            lw.ffn_hc = load_hc(lp, "ffn");
+            if (cfg.is_linear_attention(l)) load_kda(lw, lp, stream);
+            else load_sparse(lw, lp, stream);
+            load_mlp(lw, lp, cfg.is_sparse_mlp(l), stream);
+        }
+        rt.sync();
+        init_expert_slab();
+    }
+
+    void hc_mix(const HcW& w, const void* x, int M) {
+        if (M < 4) {
+            rt.launch(M <= 16 ? k_.hc_mix_small : k_.hc_mix, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                      x, w.fn, w.scale, w.base, hc_pre, hc_post, hc_comb,
+                      kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
+        } else {
+            rt.launch(M <= 16 ? k_.hc_mix_x4_small : k_.hc_mix_x4, (uint32_t)((M + 3) / 4), 1u, 1u, 256u, 1u, 1u,
+                      x, w.fn, w.scale, w.base, hc_pre, hc_post, hc_comb,
+                      kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters, M);
+        }
+    }
+
+    void hc_collapse(void* out, int M) {
+        rt.launch(M <= 16 ? k_.hc_pre_small : k_.hc_pre,
+                  (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                  x_hc, hc_pre, out, cfg.hidden);
+    }
+
+    void hc_expand(const void* y, const void* residual, void* out, int M) {
+        rt.launch(M <= 16 ? k_.hc_post_small : k_.hc_post,
+                  (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                  y, residual, hc_post, hc_comb, out, cfg.hidden);
+    }
+
+    void rmsnorm(const void* x, const void* w, void* y, int rows, int N) {
+        rt.launch(rows <= 16 ? k_.rmsnorm_small : k_.rmsnorm,
+                  (uint32_t)rows, 1u, 1u, 128u, 1u, 1u,
+                  x, w, y, N, N, N, cfg.rms_norm_eps);
+    }
+
+    void swiglu(const void* g, const void* u, void* out, int rows, int I, const void* rw = nullptr, bool weighted = false) {
+        rt.launch(rows <= 16 ? k_.swiglu_small : k_.swiglu,
+                  (uint32_t)((I + 15) / 16), (uint32_t)rows, 1u, 16u, 1u, 1u,
+                  g, u, rw, out, I, cfg.swiglu_limit, weighted ? 1 : 0);
+    }
+
+    void dense_mlp(const LayerW& lw, const void* x, void* out, int M) {
+        const int I = cfg.dense_intermediate;
+        launch_linear(lw.mlp.gate, x, big1, M);
+        launch_linear(lw.mlp.up, x, big2, M);
+        swiglu(big1, big2, big3, M, I);
+        launch_linear(lw.mlp.down, big3, out, M);
+    }
+
+    void shared_mlp(const LayerW& lw, const void* x, void* out, int M) {
+        const int I = cfg.moe_intermediate;
+        launch_linear(lw.mlp.shared_gate, x, big1, M);
+        launch_linear(lw.mlp.shared_up, x, big2, M);
+        swiglu(big1, big2, big3, M, I);
+        launch_linear(lw.mlp.shared_down, big3, out, M);
+    }
+
+    void expert_forward(const DevExpert& ep, const void* x, void* out, int M) {
+        const int I = cfg.moe_intermediate;
+        launch_linear(ep.g, x, big1, M);
+        launch_linear(ep.u, x, big2, M);
+        swiglu(big1, big2, big3, M, I);
+        launch_linear(ep.d, big3, out, M);
+    }
+
+    void launch_batched_exl3_moe_wave(const void* x, int pa, int np, int w0, int ng,
+                                      int b2_g, int b2_u, int b2_d) {
+        const int H = cfg.hidden, I = cfg.moe_intermediate;
+        const uint64_t sb = slab_slot_stride;
+        auto get_dec = [&](int bits2) -> ze_kernel_handle_t {
+            const int idx = exl3_bits2_index(bits2);
+            ze_kernel_handle_t k = (idx >= 0) ? exk.moe_dec_slab[(size_t)idx] : nullptr;
+            need(k != nullptr, "missing exl3_mul1_moe_dec_slab kernel for bits2=" + std::to_string(bits2));
+            return k;
+        };
+        void* d_slot_w = (uint8_t*)moe_pslot + (size_t)pa * 4;
+        void* d_grp_w  = (uint8_t*)moe_grp + (size_t)w0 * 3 * 4;
+        rt.h2d(d_slot_w, h_moe_slot + pa, (size_t)np * 4);
+        rt.h2d(d_grp_w, h_moe_grp + (size_t)w0 * 3, (size_t)ng * 3 * 4);
+        void* a_g_w = (uint8_t*)moe_a_g + (size_t)pa * (size_t)H * 2;
+        void* a_u_w = (uint8_t*)moe_a_u + (size_t)pa * (size_t)H * 2;
+        rt.launch(exk.moe_rot_slab, (uint32_t)(H / 128), (uint32_t)np, 2u, 16u, 1u, 1u,
+                  x, (uint8_t*)moe_tok + (size_t)pa * 4, d_slot_w, expert_slab, a_g_w, a_u_w,
+                  sb, slab_off_g_aux, slab_off_u_aux, np, H);
+        if (b2_g == b2_u) {
+            rt.launch(get_dec(b2_g), (uint32_t)((I + 127) / 128), (uint32_t)ng, 2u, 512u, 1u, 1u,
+                      moe_a_g, moe_a_u, expert_slab, d_grp_w, moe_gp, moe_up,
+                      sb, slab_off_g_w, slab_off_g_svh, slab_off_u_w, slab_off_u_svh, I, H, 1);
+        } else {
+            rt.launch(get_dec(b2_g), (uint32_t)((I + 127) / 128), (uint32_t)ng, 1u, 512u, 1u, 1u,
+                      moe_a_g, moe_a_g, expert_slab, d_grp_w, moe_gp, moe_gp,
+                      sb, slab_off_g_w, slab_off_g_svh, slab_off_g_w, slab_off_g_svh, I, H, 1);
+            rt.launch(get_dec(b2_u), (uint32_t)((I + 127) / 128), (uint32_t)ng, 1u, 512u, 1u, 1u,
+                      moe_a_u, moe_a_u, expert_slab, d_grp_w, moe_up, moe_up,
+                      sb, slab_off_u_w, slab_off_u_svh, slab_off_u_w, slab_off_u_svh, I, H, 1);
+        }
+        void* a_d_w = (uint8_t*)moe_a_d + (size_t)pa * (size_t)I * 2;
+        rt.launch(k_.moe_swiglu_rot_slab, (uint32_t)(I / 128), (uint32_t)np, 1u, 16u, 1u, 1u,
+                  (uint8_t*)moe_gp + (size_t)pa * (size_t)I * 2, (uint8_t*)moe_up + (size_t)pa * (size_t)I * 2,
+                  (uint8_t*)moe_pw + (size_t)pa * 4, d_slot_w, expert_slab, a_d_w,
+                  sb, slab_off_d_aux, np, I, cfg.swiglu_limit, 1);
+        rt.launch(get_dec(b2_d), (uint32_t)((H + 127) / 128), (uint32_t)ng, 1u, 512u, 1u, 1u,
+                  moe_a_d, moe_a_d, expert_slab, d_grp_w, moe_yp, moe_yp,
+                  sb, slab_off_d_w, slab_off_d_svh, slab_off_d_w, slab_off_d_svh, H, I, 1);
+    }
+
+    const std::array<int, 3>* layer_expert_bits(int layer) {
+        const int E = cfg.routed_experts;
+        if (!expert_bits_built_[(size_t)layer]) {
+            const std::string lp = "model.language_model.layers." + std::to_string(layer) + ".mlp.experts.";
+            for (int e = 0; e < E; ++e) {
+                const std::string ep = lp + std::to_string(e) + ".";
+                auto& b = expert_bits_flat_[(size_t)layer * (size_t)E + (size_t)e];
+                b[0] = (int)st.get(ep + "gate_proj.trellis").shape[2] / 8;
+                b[1] = (int)st.get(ep + "up_proj.trellis").shape[2] / 8;
+                b[2] = (int)st.get(ep + "down_proj.trellis").shape[2] / 8;
+            }
+            expert_bits_built_[(size_t)layer] = 1;
+        }
+        return &expert_bits_flat_[(size_t)layer * (size_t)E];
+    }
+
+    // Grouped routed-expert compute for wide prefill chunks (M >= 32): one INT8/Dec/strip launch sequence per block
+    // of pairs via src/dsv41_moe_prefill.hpp, with double-buffered BCS streaming of host-resident experts through the
+    // tail slab slots so steady-state prefill never demotes VRAM victims.
+    bool sparse_mlp_grouped(int layer, const void* x, void* out, int M, const int32_t* ids_h, const float* w_h) {
+        if (!grouped_prefill_ok_ || !scratch_has_grouped_ || !pre_q8) return false;
+        const int topk = cfg.experts_per_token;
+        const int P = M * topk;
+        const int E = cfg.routed_experts;
+        const int H = cfg.hidden, I = cfg.moe_intermediate;
+        if (P > (int)((size_t)kMaxPrefill * (size_t)topk)) return false;
+
+        // Flat counting sort: pairs in ascending expert order.
+        moe_cnt_.assign((size_t)E, 0);
+        moe_flat_.resize((size_t)P);
+        moe_tok_ord_pos_.resize((size_t)M);
+        moe_pair_pos_.resize((size_t)P);
+        for (int p = 0; p < P; ++p) {
+            const int e = ids_h[p];
+            need(e >= 0 && e < E, "router id outside expert range");
+            ++moe_cnt_[(size_t)e];
+        }
+        moe_off_.resize((size_t)E + 1);
+        moe_off_[0] = 0;
+        for (int e = 0; e < E; ++e) moe_off_[(size_t)e + 1] = moe_off_[(size_t)e] + moe_cnt_[(size_t)e];
+        moe_cur_.resize((size_t)E);
+        for (int e = 0; e < E; ++e) moe_cur_[(size_t)e] = moe_off_[(size_t)e];
+        for (int p = 0; p < P; ++p) moe_flat_[(size_t)moe_cur_[(size_t)ids_h[p]]++] = p;
+        moe_uniq_.clear();
+        for (int e = 0; e < E; ++e) if (moe_cnt_[(size_t)e] > 0) moe_uniq_.push_back(e);
+        const int n_exp = (int)moe_uniq_.size();
+        if (n_exp == 0) return false;
+
+        const auto* ebits = layer_expert_bits(layer);
+        const std::array<int, 3> b0 = ebits[moe_uniq_[0]];
+        for (int e : moe_uniq_) {
+            const std::array<int, 3>& b = ebits[e];
+            if (b[0] != b0[0] || b[1] != b0[1] || b[2] != b0[2]) return false;
+        }
+        const int bits[3] = {b0[0], b0[1], b0[2]};
+
+        // Old pair numbering: sequential in ascending expert order.
+        moe_first_.resize((size_t)n_exp + 1);
+        pre_old_tok_.resize((size_t)P);
+        pre_old_pw_.resize((size_t)P);
+        pre_old_ord_.resize((size_t)P);
+        std::fill(moe_tok_ord_pos_.begin(), moe_tok_ord_pos_.begin() + M, 0);
+        int q = 0;
+        for (int i = 0; i < n_exp; ++i) {
+            const int e = moe_uniq_[(size_t)i];
+            moe_first_[(size_t)i] = q;
+            for (int idx = moe_off_[(size_t)e]; idx < moe_off_[(size_t)e + 1]; ++idx) {
+                const int p_orig = moe_flat_[(size_t)idx];
+                const int tok = p_orig / topk;
+                pre_old_tok_[(size_t)q] = tok;
+                pre_old_pw_[(size_t)q] = w_h[p_orig];
+                pre_old_ord_[(size_t)(tok * topk + moe_tok_ord_pos_[(size_t)tok]++)] = q;
+                ++q;
+            }
+        }
+        moe_first_[(size_t)n_exp] = q;
+        need(q == P, "grouped MoE pair count mismatch");
+
+        const int usable_slots = slab_cap_slots - loan_slots_;
+        const bool streaming = (stream_slots >= 2 * kStreamBankSlots) && use_bcs &&
+                               (usable_slots >= kStreamBankSlots);
+        const int wave_max = streaming ? kStreamBankSlots : std::max(1, std::min(usable_slots, n_exp));
+        Dsv41Exl3PathCfg pcfg;
+        pcfg.strip_on = exk.dp_strip_ok && exl3_prefill_i8_;
+        pcfg.prefill_i8 = exl3_prefill_i8_;
+        Dsv41MoeLimits lim{4096, 512, 8};
+        pre_plan_ = Dsv41MoePlan{};
+        if (!dsv41_moe_plan(moe_first_, wave_max, H, I, bits, pcfg, lim, pre_plan_)) return false;
+        if (pre_plan_.max_items > 0) {
+            const size_t need_bytes = (size_t)lim.max_strip_items * (size_t)H * (size_t)I;
+            need(pre_wq != nullptr && pre_wq_bytes >= need_bytes, "grouped prefill strip scratch missing");
+        }
+
+        int32_t* nt = static_cast<int32_t*>(pre_tok_h);
+        float* np = static_cast<float*>(pre_pw_h);
+        int32_t* no = static_cast<int32_t*>(pre_ord_h);
+        for (int p = 0; p < P; ++p) {
+            const int dst = pre_plan_.perm[(size_t)p];
+            nt[dst] = pre_old_tok_[(size_t)p];
+            np[dst] = pre_old_pw_[(size_t)p];
+        }
+        for (int i = 0; i < P; ++i) no[i] = pre_plan_.perm[(size_t)pre_old_ord_[(size_t)i]];
+        rt.h2d(pre_tok, nt, (size_t)P * 4);
+        rt.h2d(pre_pw, np, (size_t)P * 4);
+        rt.h2d(pre_ord, no, (size_t)P * 4);
+
+        Dsv41MoePrefillKernels kp;
+        kp.actq = exk.moe_actq;
+        kp.rot = exk.moe_rot_slab;
+        kp.dec_b3 = exk.moe_dec_b3;
+        kp.dec = exk.moe_dec_slab;
+        kp.pre_i8 = exk.moe_pre_i8;
+        kp.strip = exk.dp_strip;
+        kp.gemm = exk.dp_gemm_grp;
+        kp.swiglu = k_.swiglu;
+        kp.accum = k_.moe_accum_block;
+        Dsv41ExpertSlab es;
+        es.slab = expert_slab;
+        es.slot_bytes = slab_slot_stride;
+        es.off = {slab_off_g_w, slab_off_g_aux, slab_off_g_svh,
+                  slab_off_u_w, slab_off_u_aux, slab_off_u_svh,
+                  slab_off_d_w, slab_off_d_aux, slab_off_d_svh};
+        es.bits2 = {bits[0], bits[1], bits[2]};
+        Dsv41MoePrefillBufs b;
+        b.sz = dsv41_moe_scratch_sizes(pre_plan_, H, I);
+        b.q8 = static_cast<uint8_t*>(pre_q8);
+        b.sx = static_cast<uint8_t*>(pre_sx);
+        b.xh = static_cast<uint8_t*>(pre_xh);
+        b.gp = pre_gp;
+        b.up = pre_up;
+        b.a8d = pre_a8d;
+        b.sxd = pre_sxd;
+        b.xhd = pre_xhd;
+        b.a_g = pre_a_g;
+        b.a_u = pre_a_u;
+        b.a_d = pre_a_d;
+        b.wq = pre_wq;
+        need(b.sz.q8 <= (size_t)4096 * (size_t)H * 2 + 256, "grouped q8 scratch overflow");
+        Dsv41MoeBlockIo io;
+        io.x = x;
+        io.d_tok = pre_tok;
+        io.d_pw = pre_pw;
+        io.d_ord = pre_ord;
+        io.d_tab = pre_tab;
+        io.acc = moe_acc;
+        io.H = H;
+        io.I = I;
+        io.top_k = topk;
+        io.swiglu_limit = cfg.swiglu_limit;
+
+        rt.memset_zero(moe_acc, (size_t)M * (size_t)H * 4);
+        pre_slot_of_.resize((size_t)n_exp);
+        pre_mark_.assign((size_t)M, -1);
+        pre_tab_vec_.clear();
+        pre_tbs_.resize(pre_plan_.blocks.size());
+
+        const int n_waves = (n_exp + wave_max - 1) / wave_max;
+        pre_wave_b0_.assign((size_t)n_waves, 0);
+        pre_wave_b1_.assign((size_t)n_waves, 0);
+        pre_wave_bank_.assign((size_t)n_waves, 0);
+        pre_wave_stream_.assign((size_t)n_waves, 0);
+        {
+            int bi = 0;
+            for (int w = 0; w < n_waves; ++w) {
+                pre_wave_b0_[(size_t)w] = bi;
+                while (bi < (int)pre_plan_.blocks.size() && pre_plan_.blocks[(size_t)bi].wave == w) ++bi;
+                pre_wave_b1_[(size_t)w] = bi;
+                pre_wave_bank_[(size_t)w] = w & 1;
+            }
+        }
+
+        ze_event_handle_t ev[2] = {rt.copy_event(2), rt.copy_event(3)};
+        bool ev_armed[2] = {false, false};
+
+        auto prepare_wave_meta = [&](int w) {
+            const int w0 = w * wave_max;
+            const int w1 = std::min(n_exp, w0 + wave_max);
+            ++gpu_dispatch_epoch;
+            moe_miss_.clear();
+            hit_keys_.clear();
+            stream_h2d_hosts_.clear();
+            for (int i = w0; i < w1; ++i) {
+                const int e = moe_uniq_[(size_t)i];
+                const uint64_t key = expert_key(layer, e, E);
+                auto dit = dev_slot_map.find(key);
+                if (dit != dev_slot_map.end()) {
+                    hit_keys_.insert(key);
+                } else if (streaming && host_slot_map.find(key) != host_slot_map.end()) {
+                    stream_h2d_hosts_.push_back(host_slot_map.at(key));
+                } else {
+                    moe_miss_.push_back(e);
+                }
+            }
+            if (!moe_miss_.empty()) {
+                prepare_expert_batch(layer, moe_miss_, moe_miss_slots_, &hit_keys_, &stream_h2d_hosts_);
+                if (bcs_demote_live) finish_bcs_demote();
+            }
+            stream_h2d_slots_.clear();
+            stream_h2d_hosts_.clear();
+            const int bank = w & 1;
+            int host_idx = 0;
+            for (int i = w0; i < w1; ++i) {
+                const int e = moe_uniq_[(size_t)i];
+                const uint64_t key = expert_key(layer, e, E);
+                int slot = -1;
+                auto dit = dev_slot_map.find(key);
+                if (dit != dev_slot_map.end()) {
+                    slot = dit->second;
+                    slab_slots[(size_t)slot].tick = ++expert_tick;
+                    slab_slots[(size_t)slot].last_use_epoch = gpu_dispatch_epoch;
+                    ++stat_vram_hits;
+                } else {
+                    auto hit = host_slot_map.find(key);
+                    need(streaming && hit != host_slot_map.end(),
+                         "grouped prefill expert missing after residency preparation");
+                    const int hs = hit->second;
+                    need(host_idx < kStreamBankSlots, "streaming wave exceeded bank capacity");
+                    slot = slab_cap_slots + bank * kStreamBankSlots + host_idx;
+                    const HostSlot& h = host_slots[(size_t)hs];
+                    SlabSlot& sl = slab_slots[(size_t)slot];
+                    sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = h.kind;
+                    sl.dev.g.bits2 = h.g_bits2;
+                    sl.dev.u.bits2 = h.u_bits2;
+                    sl.dev.d.bits2 = h.d_bits2;
+                    sl.key = key;
+                    sl.tick = ++expert_tick;
+                    sl.last_use_epoch = gpu_dispatch_epoch;
+                    sl.occupied = false;
+                    stream_h2d_slots_.push_back(slot);
+                    stream_h2d_hosts_.push_back(hs);
+                    ++host_idx;
+                    ++stat_host_hits;
+                }
+                pre_slot_of_[(size_t)i] = slot;
+            }
+            const int b0i = pre_wave_b0_[(size_t)w], b1i = pre_wave_b1_[(size_t)w];
+            const size_t tab_before = pre_tab_vec_.size();
+            for (int bi = b0i; bi < b1i; ++bi) {
+                pre_tbs_[(size_t)bi] = dsv41_moe_block_tables(pre_plan_, bi, pre_slot_of_, nt, pre_mark_, pre_tab_vec_);
+            }
+            const size_t tab_after = pre_tab_vec_.size();
+            need(tab_after <= pre_tab_cap, "grouped prefill block table overflow");
+            if (tab_after > tab_before) {
+                std::memcpy(static_cast<int32_t*>(pre_tab_h) + tab_before, pre_tab_vec_.data() + tab_before,
+                            (tab_after - tab_before) * 4);
+                rt.h2d((uint8_t*)pre_tab + tab_before * 4, static_cast<int32_t*>(pre_tab_h) + tab_before,
+                       (tab_after - tab_before) * 4);
+            }
+            pre_wave_stream_[(size_t)w] = stream_h2d_slots_.empty() ? 0 : 1;
+            if (!stream_h2d_slots_.empty()) {
+                if (ev_armed[bank]) {
+                    rt.event_host_sync(ev[bank]);
+                    rt.event_host_reset(ev[bank]);
+                    ev_armed[bank] = false;
+                }
+                if (bcs_demote_live) finish_bcs_demote();
+                uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
+                for (size_t i = 0; i < stream_h2d_slots_.size(); ++i) {
+                    const int vs = stream_h2d_slots_[i];
+                    const int hs = stream_h2d_hosts_[i];
+                    rt.h2d_bcs(dev_base + (uint64_t)vs * slab_slot_stride, host_slot_ptr(hs),
+                               (size_t)slab_slot_stride, nullptr);
+                }
+            }
+        };
+
+        prepare_wave_meta(0);
+        for (int w = 0; w < n_waves; ++w) {
+            if (pre_wave_stream_[(size_t)w]) {
+                rt.sync_bcs();
+                bcs_demote_live = false;
+            }
+            const int b0i = pre_wave_b0_[(size_t)w], b1i = pre_wave_b1_[(size_t)w];
+            for (int bi = b0i; bi < b1i; ++bi) {
+                dsv41_moe_prefill_block(rt, kp, es, b, pre_plan_.blocks[(size_t)bi], pre_tbs_[(size_t)bi], io);
+            }
+            if (pre_wave_stream_[(size_t)w]) {
+                const int bank = w & 1;
+                rt.ccs_barrier_signal(ev[bank]);
+                ev_armed[bank] = true;
+            }
+            if (w + 1 < n_waves) prepare_wave_meta(w + 1);
+        }
+        rt.launch(k_.moe_finish_bf16, (uint32_t)((H + 15) / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
+                  moe_acc, x4, out, M, H);
+        for (int bi = 0; bi < 2; ++bi) {
+            if (ev_armed[bi]) {
+                rt.event_host_sync(ev[bi]);
+                rt.event_host_reset(ev[bi]);
+                ev_armed[bi] = false;
+            }
+        }
+        return true;
+    }
+
+    void sparse_mlp(int layer, const LayerW& lw, const void* x, void* out, int M) {
+        const int topk = cfg.experts_per_token;
+        const int P = M * topk;
+        const int E = cfg.routed_experts;
+        launch_router(x, route_logits, M, lw);
+        auto* ids_p = static_cast<int32_t*>(route_ids_h);
+        auto* w_p = static_cast<float*>(route_w_h);
+        rt.d2h(ids_p, route_ids, (size_t)P * 4);
+        rt.d2h(w_p, route_w, (size_t)P * 4);
+        const bool router_async = router_ev != nullptr;
+        if (router_async) {
+            if (router_ev_armed) {
+                rt.sync();
+                rt.event_host_reset(router_ev);
+                router_ev_armed = false;
+            }
+            rt.ccs_barrier_signal(router_ev);
+            router_ev_armed = true;
+        }
+        // Shared expert runs on CCS immediately after the router barrier while the host wakes and plans experts.
+        shared_mlp(lw, x, x4, M);
+        if (router_async) {
+            rt.event_host_sync(router_ev);
+            rt.event_host_reset(router_ev);
+            router_ev_armed = false;
+        } else {
+            rt.sync();
+        }
+        gpu_synced_epoch = gpu_dispatch_epoch;
+        for (int p = 0; p < P; ++p) {
+            need(ids_p[p] >= 0 && ids_p[p] < E, "router id outside expert range");
+        }
+
+        const bool can_batched = exl3 && M <= kSmallRows && P <= batched_p_cap_ && moe_a_g != nullptr &&
+                                 exk.moe_rot_slab != nullptr && slab_cap_slots >= topk;
+        if (can_batched) {
+            moe_cnt_.assign((size_t)E, 0);
+            moe_flat_.resize((size_t)P);
+            moe_pair_pos_.resize((size_t)P);
+            moe_tok_ord_pos_.resize((size_t)M);
+            for (int p = 0; p < P; ++p) ++moe_cnt_[(size_t)ids_p[p]];
+            moe_off_.resize((size_t)E + 1);
+            moe_off_[0] = 0;
+            for (int e = 0; e < E; ++e) moe_off_[(size_t)e + 1] = moe_off_[(size_t)e] + moe_cnt_[(size_t)e];
+            moe_cur_.resize((size_t)E);
+            for (int e = 0; e < E; ++e) moe_cur_[(size_t)e] = moe_off_[(size_t)e];
+            for (int p = 0; p < P; ++p) moe_flat_[(size_t)moe_cur_[(size_t)ids_p[p]]++] = p;
+            moe_uniq_.clear();
+            for (int e = 0; e < E; ++e) if (moe_cnt_[(size_t)e] > 0) moe_uniq_.push_back(e);
+
+            moe_hit_.clear();
+            moe_miss_.clear();
+            moe_stream_slots_.clear();
+            moe_stream_hosts_.clear();
+            const bool can_stream = (stream_slots > 0) && use_bcs;
+            for (int e : moe_uniq_) {
+                const uint64_t key = expert_key(layer, e, E);
+                if (dev_slot_map.find(key) != dev_slot_map.end()) {
+                    moe_hit_.push_back(e);
+                    continue;
+                }
+                auto hit = can_stream ? host_slot_map.find(key) : host_slot_map.end();
+                bool promote = false;
+                if (hit != host_slot_map.end()) {
+                    const uint32_t hits = host_slots[(size_t)hit->second].dec_hits;
+                    if (decode_promote_ == 1) promote = true;
+                    else if (decode_promote_ == 2) promote = hits >= 1;
+                }
+                if (hit != host_slot_map.end() && !promote && (int)moe_stream_hosts_.size() < stream_slots) {
+                    moe_stream_slots_.push_back(e);
+                    moe_stream_hosts_.push_back(hit->second);
+                    HostSlot& h = host_slots[(size_t)hit->second];
+                    if (h.dec_hits < UINT32_MAX) ++h.dec_hits;
+                } else {
+                    moe_miss_.push_back(e);
+                }
+            }
+            if ((int)(moe_hit_.size() + moe_stream_slots_.size() + moe_miss_.size()) <= slab_cap_slots + stream_slots) {
+                moe_ordered_.clear();
+                moe_ordered_.insert(moe_ordered_.end(), moe_hit_.begin(), moe_hit_.end());
+                moe_ordered_.insert(moe_ordered_.end(), moe_stream_slots_.begin(), moe_stream_slots_.end());
+                moe_ordered_.insert(moe_ordered_.end(), moe_miss_.begin(), moe_miss_.end());
+                moe_first_.resize(moe_ordered_.size() + 1);
+                int p_cur = 0;
+                for (size_t ei = 0; ei < moe_ordered_.size(); ++ei) {
+                    moe_first_[ei] = p_cur;
+                    const int e = moe_ordered_[ei];
+                    for (int idx = moe_off_[(size_t)e]; idx < moe_off_[(size_t)e + 1]; ++idx) {
+                        const int p_orig = moe_flat_[(size_t)idx];
+                        h_moe_tok[p_cur] = p_orig / topk;
+                        h_moe_pw[p_cur] = w_p[p_orig];
+                        moe_pair_pos_[(size_t)p_orig] = p_cur;
+                        ++p_cur;
+                    }
+                }
+                moe_first_[moe_ordered_.size()] = p_cur;
+                std::fill(moe_tok_ord_pos_.begin(), moe_tok_ord_pos_.begin() + M, 0);
+                for (int e : moe_uniq_) {
+                    for (int idx = moe_off_[(size_t)e]; idx < moe_off_[(size_t)e + 1]; ++idx) {
+                        const int p_orig = moe_flat_[(size_t)idx];
+                        const int tok = p_orig / topk;
+                        h_moe_ord[tok * topk + moe_tok_ord_pos_[(size_t)tok]++] = moe_pair_pos_[(size_t)p_orig];
+                    }
+                }
+                rt.h2d(moe_tok, h_moe_tok, (size_t)P * 4);
+                rt.h2d(moe_pw, h_moe_pw, (size_t)P * 4);
+                rt.h2d(moe_ord, h_moe_ord, (size_t)P * 4);
+
+                ++gpu_dispatch_epoch;
+                hit_keys_.clear();
+                int grp_cursor = 0;
+                auto run_wave_slots = [&](size_t w0, size_t w1, const std::vector<int>& wslots) {
+                    if (w0 == w1) return;
+                    const int n_exp = (int)(w1 - w0);
+                    const int pa = moe_first_[w0], np = moe_first_[w1] - pa;
+                    const int g0 = grp_cursor;
+                    bool uniform = true;
+                    const DevExpert& d0 = slab_slots[(size_t)wslots[0]].dev;
+                    const int bg = d0.g.bits2, bu = d0.u.bits2, bd = d0.d.bits2;
+                    for (int i = 0; i < n_exp; ++i) {
+                        const int s = wslots[(size_t)i];
+                        const DevExpert& de = slab_slots[(size_t)s].dev;
+                        if (de.g.bits2 != bg || de.u.bits2 != bu || de.d.bits2 != bd) uniform = false;
+                        const int a = moe_first_[w0 + (size_t)i], b = moe_first_[w0 + (size_t)i + 1];
+                        for (int p = a; p < b; ++p) h_moe_slot[p] = s;
+                        for (int sub = a; sub < b; sub += 16) {
+                            h_moe_grp[grp_cursor * 3 + 0] = s;
+                            h_moe_grp[grp_cursor * 3 + 1] = sub;
+                            h_moe_grp[grp_cursor * 3 + 2] = std::min(16, b - sub);
+                            ++grp_cursor;
+                        }
+                    }
+                    const int ng = grp_cursor - g0;
+                    if (uniform && exl3_bits2_index(bg) >= 0 && exk.moe_dec_slab[(size_t)exl3_bits2_index(bg)] != nullptr) {
+                        launch_batched_exl3_moe_wave(x, pa, np, g0, ng, bg, bu, bd);
+                    } else {
+                        int gi = g0;
+                        for (int i = 0; i < n_exp; ++i) {
+                            const int a = moe_first_[w0 + (size_t)i], b = moe_first_[w0 + (size_t)i + 1];
+                            const int sg = (b - a + 15) / 16;
+                            const DevExpert& de = slab_slots[(size_t)wslots[(size_t)i]].dev;
+                            launch_batched_exl3_moe_wave(x, a, b - a, gi, sg, de.g.bits2, de.u.bits2, de.d.bits2);
+                            gi += sg;
+                        }
+                    }
+                };
+                // Host-resident experts stream through the tail slab slots over BCS while Wave 0 computes on CCS:
+                // no promotion into the persistent slab and no victim demotion (cuts decode PCIe traffic ~2x).
+                if (!moe_stream_hosts_.empty()) {
+                    uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
+                    for (size_t i = 0; i < moe_stream_hosts_.size(); ++i) {
+                        const int hs = moe_stream_hosts_[i];
+                        const int vs = slab_cap_slots + (int)i;
+                        const HostSlot& h = host_slots[(size_t)hs];
+                        SlabSlot& sl = slab_slots[(size_t)vs];
+                        sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = h.kind;
+                        sl.dev.g.bits2 = h.g_bits2;
+                        sl.dev.u.bits2 = h.u_bits2;
+                        sl.dev.d.bits2 = h.d_bits2;
+                        host_slots[(size_t)hs].tick = ++expert_tick;
+                        moe_stream_slots_[i] = vs;
+                        rt.h2d_bcs(dev_base + (uint64_t)vs * slab_slot_stride, host_slot_ptr(hs),
+                                   (size_t)slab_slot_stride, nullptr);
+                        ++stat_host_hits;
+                    }
+                }
+                if (!moe_hit_.empty()) {
+                    moe_hit_slots_.resize(moe_hit_.size());
+                    for (size_t i = 0; i < moe_hit_.size(); ++i) {
+                        const uint64_t key = expert_key(layer, moe_hit_[i], E);
+                        hit_keys_.insert(key);
+                        const int s = dev_slot_map.at(key);
+                        slab_slots[(size_t)s].tick = ++expert_tick;
+                        slab_slots[(size_t)s].last_use_epoch = gpu_dispatch_epoch;
+                        moe_hit_slots_[i] = s;
+                        ++stat_vram_hits;
+                    }
+                    run_wave_slots(0, moe_hit_.size(), moe_hit_slots_);
+                }
+                if (!moe_stream_hosts_.empty()) {
+                    rt.sync_bcs();
+                    bcs_demote_live = false;
+                    run_wave_slots(moe_hit_.size(), moe_hit_.size() + moe_stream_hosts_.size(), moe_stream_slots_);
+                }
+                if (!moe_miss_.empty()) {
+                    prepare_expert_batch(layer, moe_miss_, moe_miss_slots_, &hit_keys_);
+                    run_wave_slots(moe_hit_.size() + moe_stream_hosts_.size(), moe_ordered_.size(), moe_miss_slots_);
+                }
+                rt.launch(k_.moe_combine, (uint32_t)(cfg.hidden / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
+                          moe_yp, moe_ord, x4, out, cfg.hidden, topk);
+                return;
+            }
+        }
+
+        if (M > kSmallRows && sparse_mlp_grouped(layer, x, out, M, ids_p, w_p)) return;
+
+        // General path (FP8, tiny slab_cap_slots, or unsupported mixed expert layouts).
+        rt.memset_zero(moe_acc, (size_t)M * cfg.hidden * 4);
+        moe_uniq_.clear();
+        moe_uniq_.reserve((size_t)P);
+        std::vector<std::vector<int>> rows_by_expert;
+        if (M > 1) rows_by_expert.resize((size_t)E);
+        for (int m = 0; m < M; ++m) {
+            for (int k = 0; k < topk; ++k) {
+                const int v = ids_p[(size_t)m * (size_t)topk + (size_t)k];
+                moe_uniq_.push_back(v);
+                if (M > 1) {
+                    auto& rv = rows_by_expert[(size_t)v];
+                    if (rv.empty() || rv.back() != m) rv.push_back(m);
+                }
+            }
+        }
+        std::sort(moe_uniq_.begin(), moe_uniq_.end());
+        moe_uniq_.erase(std::unique(moe_uniq_.begin(), moe_uniq_.end()), moe_uniq_.end());
+        need(!moe_uniq_.empty(), "router selected no experts");
+
+        const size_t row_bytes = (size_t)cfg.hidden * 2;
+        const size_t max_batch = (size_t)std::max(1, slab_cap_slots);
+        moe_ordered_.clear();
+        for (size_t i0 = 0; i0 < moe_uniq_.size(); i0 += max_batch) {
+            const size_t i1 = std::min(moe_uniq_.size(), i0 + max_batch);
+            moe_ordered_.assign(moe_uniq_.begin() + (ptrdiff_t)i0, moe_uniq_.begin() + (ptrdiff_t)i1);
+            ++gpu_dispatch_epoch;
+            prepare_expert_batch(layer, moe_ordered_, moe_miss_slots_);
+            for (size_t bi = 0; bi < moe_ordered_.size(); ++bi) {
+                const int e = moe_ordered_[bi];
+                const DevExpert& ep = slab_slots[(size_t)moe_miss_slots_[bi]].dev;
+                if (M == 1) {
+                    expert_forward(ep, x, big1, 1);
+                } else {
+                    const auto& rv = rows_by_expert[(size_t)e];
+                    const int ke = (int)rv.size();
+                    if (ke == M) {
+                        expert_forward(ep, x, big1, M);
+                    } else if (ke == 1) {
+                        const size_t off = (size_t)rv[0] * row_bytes;
+                        expert_forward(ep, (const uint8_t*)x + off, x3, 1);
+                        rt.d2d((uint8_t*)big1 + off, x3, row_bytes);
+                    } else {
+                        for (int j = 0; j < ke; ++j) {
+                            rt.d2d((uint8_t*)x1 + (size_t)j * row_bytes,
+                                   (const uint8_t*)x + (size_t)rv[(size_t)j] * row_bytes, row_bytes);
+                        }
+                        expert_forward(ep, x1, x3, ke);
+                        for (int j = 0; j < ke; ++j) {
+                            rt.d2d((uint8_t*)big1 + (size_t)rv[(size_t)j] * row_bytes,
+                                   (const uint8_t*)x3 + (size_t)j * row_bytes, row_bytes);
+                        }
+                    }
+                }
+                rt.launch(k_.moe_acc_expert, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                          moe_acc, big1, route_ids, route_w, e, topk, cfg.hidden);
+            }
+        }
+        rt.launch(k_.moe_finish_shared, (uint32_t)((M * cfg.hidden + 255) / 256), 1u, 1u,
+                  256u, 1u, 1u, moe_acc, x4, out, M * cfg.hidden);
+    }
+
+    void kda_forward(int layer, const LayerW& lw, const void* x, void* out, int M, int pos) {
+        const int qd = cfg.linear_qkv_dim();
+        const int C = 3 * qd;
+        auto& stt = kda_state[(size_t)layer];
+        if (rollback_snapshot_this_call_) {
+            rt.d2d(stt.state_bak, stt.state, (size_t)cfg.linear_num_heads * 128 * 128 * 4);
+            rt.d2d(stt.conv_bak, stt.conv_ring, (size_t)16 * C * 2);
+        }
+        launch_linear(lw.kda.qkv, x, big1, M);   // raw fused q|k|v [M,C]
+        if (rollback_snapshot_this_call_) {
+            rt.d2d(stt.raw_bak, big1, (size_t)M * C * 2);
+        }
+        // positions for this pass were uploaded once in forward_impl (identical across layers).
+        // big2 holds the convolved stream (used directly by the recurrence), big3 the raw save rows.
+        rt.launch(M <= 16 ? k_.kda_conv_silu_small : k_.kda_conv_silu,
+                  (uint32_t)((C + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                  big1, stt.conv_ring, lw.kda.conv, big2, big3, positions, C, C);
+        rt.launch(M <= 16 ? k_.kda_conv_commit_small : k_.kda_conv_commit,
+                  (uint32_t)((C + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                  big3, stt.conv_ring, C, M, pos);
+        if (rollback_snapshot_this_call_) rt.d2d(stt.qkv_conv_bak, big2, (size_t)M * C * 2);
+
+        launch_linear(lw.kda.f_a, x, big1, M);     // low-rank forget projection input
+        launch_linear(lw.kda.f_b, big1, big3, M);  // a_in [M,qd]
+        if (rollback_snapshot_this_call_) rt.d2d(stt.a_in_bak, big3, (size_t)M * (size_t)qd * 2);
+        // x2/x3 are [M,H]; b is tiny but the linear output stride is exact and independent.
+        launch_linear(lw.kda.b, x, x2, M);
+        if (rollback_snapshot_this_call_) rt.d2d(stt.b_in_bak, x2, (size_t)M * (size_t)cfg.hidden * 2);
+        rt.launch(M <= 16 ? k_.kda_step_small : k_.kda_step,
+                  (uint32_t)cfg.linear_num_heads, 16u, 1u, 128u, 1u, 1u,
+                  big2, big3, x2, lw.kda.a_log, lw.kda.dt_bias, stt.state, big1,
+                  M, cfg.linear_num_heads, cfg.linear_lower_bound, 1, 1);
+
+        launch_linear(lw.kda.g_a, x, x2, M);
+        launch_linear(lw.kda.g_b, x2, big3, M);    // gate [M,qd]
+        rt.launch(M <= 16 ? k_.kda_norm_gate_small : k_.kda_norm_gate,
+                  (uint32_t)cfg.linear_num_heads, (uint32_t)M, 1u, 16u, 1u, 1u,
+                  big1, big3, lw.kda.o_norm, big2, cfg.linear_num_heads, cfg.rms_norm_eps);
+        launch_linear(lw.kda.o, big2, out, M);
+    }
+
+    static float bf16_to_float(uint16_t v) {
+        uint32_t u = (uint32_t)v << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    }
+
+    // Device-side compression: stage the pending tail rows plus the whole chunk contiguously, compress all
+    // complete groups in one launch straight into ix_keys, and rotate the incomplete remainder back to the
+    // staging head. Group counts are pure host arithmetic on positions, so the pipeline never synchronizes.
+    void update_indexer_keys_impl(int layer, const LayerW& lw, const void* keys_bf16, const void* gates_f32, int M) {
+        auto& stt = sparse_state[(size_t)layer];
+        const int D = cfg.index_head_dim;
+        const int kp = cfg.index_kpool;
+        need(kp == 4, "index compression kernel assumes index_kpool=4");
+        // Append this chunk after the resident tail rows.
+        rt.d2d((uint8_t*)stt.stage_k + (size_t)stt.tail_len * D * 2, keys_bf16, (size_t)M * D * 2);
+        rt.d2d((uint8_t*)stt.stage_g + (size_t)stt.tail_len * D * 4, gates_f32, (size_t)M * D * 4);
+        const int total = stt.tail_len + M;
+        const int groups = total / kp;
+        if (groups > 0) {
+            rt.launch(k_.index_compress4, (uint32_t)((groups * D + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                      stt.stage_k, stt.stage_g, lw.sparse.ix_ape,
+                      (uint8_t*)stt.ix_keys + (size_t)stt.compressed_rows * D * 2, groups);
+            stt.compressed_rows += groups;
+        }
+        const int rem = total - groups * kp;
+        if (rem > 0) {
+            // Rotate the incomplete tail to the staging head (ranges never overlap: rem < kp <= consumed headroom).
+            const int off = groups * kp;
+            if (rem != total) {
+                rt.d2d(stt.stage_k, (uint8_t*)stt.stage_k + (size_t)off * D * 2, (size_t)rem * D * 2);
+                rt.d2d(stt.stage_g, (uint8_t*)stt.stage_g + (size_t)off * D * 4, (size_t)rem * D * 4);
+            }
+        }
+        stt.tail_len = rem;
+    }
+
+    void prepare_indexer_tail_state() {
+        // Tails live entirely on device; there is no host state to prepare.
+    }
+
+    void sparse_forward(int layer, const LayerW& lw, const void* x, void* out, int M, int pos) {
+        const int Hh = cfg.attention_heads;
+        const int Dlat = cfg.kv_lora_rank;
+        auto& stt = sparse_state[(size_t)layer];
+
+        launch_linear(lw.sparse.q_a, x, x2, M);
+        rmsnorm(x2, lw.sparse.q_norm, x3, M, cfg.q_lora_rank);
+        launch_linear(lw.sparse.q_b, x3, big1, M);       // q_nope [M,H*256]
+        launch_linear(lw.sparse.ix_wq, x3, big2, M);     // indexer q [M,32*128]
+
+        launch_linear(lw.sparse.kv_a, x, x2, M);
+        rmsnorm(x2, lw.sparse.kv_norm, x3, M, Dlat);
+        rt.d2d((uint8_t*)stt.kv + (size_t)pos * Dlat * 2, x3, (size_t)M * Dlat * 2);
+
+        // Indexer keys and compression gates are projections of the same normalized attention input.
+        launch_linear(lw.sparse.ix_wk, x, x2, M);
+        rt.launch(k_.layernorm, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                  x2, lw.sparse.ix_knorm_w, lw.sparse.ix_knorm_b, x4, cfg.index_head_dim, 1e-6f);
+        launch_linear(lw.sparse.ix_gate, x, gate_f32, M, true);
+        if (rollback_snapshot_this_call_) {
+            const size_t D = (size_t)cfg.index_head_dim;
+            const size_t tail_rows = (size_t)std::max(1, cfg.index_kpool - 1);
+            rt.d2d(stt.ver_k_bak, x4, (size_t)M * D * 2);
+            rt.d2d(stt.ver_g_bak, gate_f32, (size_t)M * D * 4);
+            rt.d2d(stt.tail_k_bak, stt.stage_k, tail_rows * D * 2);
+            rt.d2d(stt.tail_g_bak, stt.stage_g, tail_rows * D * 4);
+        }
+        update_indexer_keys_impl(layer, lw, x4, gate_f32, M);
+
+        launch_linear(lw.sparse.ix_weights, x, x2, M);
+        const int Tc = stt.compressed_rows;
+        const int kg = cfg.index_topk / cfg.index_kpool;
+        const float wscale = (float)(std::pow((double)cfg.index_head_dim, -0.5) * std::pow((double)cfg.index_heads, -0.5));
+        const int causal = pos + 1;
+        // score rows use stride Tc, tiled in 64-row strips so ix_score stays compact even at 1M context.
+        if (Tc > 0) {
+            const int iw = cfg.index_heads * cfg.index_head_dim;
+            const bool has_xmx_indexer = k_.ix_q_tiles != nullptr && k_.indexer_score_xmx != nullptr && ix_qt != nullptr;
+            for (int r0 = 0; r0 < M; r0 += 64) {
+                const int rows = std::min(64, M - r0);
+                need((size_t)rows * (size_t)Tc <= ix_score_elems, "indexer score scratch overflow");
+                const int c_row = causal + r0;
+                if (rows >= 8 && has_xmx_indexer) {
+                    const size_t qt_elems = (size_t)((rows + 7) / 8) * 8 * (size_t)iw;
+                    rt.launch(k_.ix_q_tiles, (uint32_t)((qt_elems + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                              (const uint8_t*)big2 + (size_t)r0 * (size_t)iw * 2, ix_qt, rows);
+                    rt.launch(k_.indexer_score_xmx, (uint32_t)((Tc + 15) / 16), (uint32_t)((rows + 7) / 8), 1u,
+                              16u, 1u, 1u, ix_qt, stt.ix_keys,
+                              (const uint8_t*)x2 + (size_t)r0 * (size_t)cfg.index_heads * 2,
+                              ix_score, Tc, Tc, c_row, cfg.index_kpool, Tc, wscale, rows);
+                } else {
+                    rt.launch(k_.indexer_score, (uint32_t)((Tc + 15) / 16), (uint32_t)rows, 1u, 32u, 1u, 1u,
+                              (const uint8_t*)big2 + (size_t)r0 * (size_t)iw * 2, stt.ix_keys,
+                              (const uint8_t*)x2 + (size_t)r0 * (size_t)cfg.index_heads * 2,
+                              ix_score, Tc, Tc, c_row, cfg.index_kpool, Tc, wscale);
+                }
+                rt.launch(k_.topk_sorted, (uint32_t)rows, 1u, 1u, 256u, 1u, 1u,
+                          ix_score, ix_score, (uint8_t*)topk_groups + (size_t)r0 * (size_t)kg * 4,
+                          Tc, Tc, kg, kg, 0, 0, Tc, 1, c_row, cfg.index_kpool);
+            }
+        } else {
+            std::vector<int> none((size_t)M * kg, -1);
+            rt.h2d(topk_groups, none.data(), none.size() * 4);
+            rt.sync();
+        }
+        rt.launch(k_.index_expand4, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                  topk_groups, topk_phys, M, kg, pos);
+
+        // MLA algebraic latent attention. qback turns per-head 256-dim q_nope into a 512-dim latent-space
+        // query using the k half of kv_b; the sparse kernel then treats latent rows as both K and V exactly.
+        rt.launch(M <= 16 ? k_.mla_qback_small : k_.mla_qback,
+                  2u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
+                  big1, lw.sparse.kv_b, big3, Hh);
+        const int nc = kg * cfg.index_kpool + cfg.index_kpool - 1;
+        const float scale = 1.0f / std::sqrt((float)cfg.qk_head_dim);
+        if (M <= kMaxVerify && Dlat == 512 && sa_split_k && sa_split_s2 && sa_mid_o && sa_mid_ml) {
+            const int nseg = std::max(1, (nc + 127) / 128);
+            rt.launch(sa_split_k, (uint32_t)((Hh + 15) / 16), (uint32_t)M, (uint32_t)nseg, 256u, 1u, 1u,
+                      big3, stt.kv, stt.kv, topk_phys, topk_phys, sa_mid_o, sa_mid_ml,
+                      Hh, opt.max_seq_len, 0, nc, nseg, scale);
+            rt.launch(sa_split_s2, (uint32_t)Hh, (uint32_t)M, 1u, 128u, 1u, 1u,
+                      sa_mid_o, sa_mid_ml, sink_neg, big1, Hh, nseg);
+        } else {
+            rt.launch(k_.sparse_attn,
+                      (uint32_t)((Hh + 15) / 16), (uint32_t)M, 1u,
+                      256u, 1u, 1u, big3, stt.kv, stt.kv, sink_neg, topk_phys, topk_phys,
+                      big1, Hh, opt.max_seq_len, 0, nc, scale);
+        }
+        rt.launch(M <= 16 ? k_.mla_vproj_small : k_.mla_vproj,
+                  1u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
+                  big1, lw.sparse.kv_b, big2, Hh);
+        launch_linear(lw.sparse.o, big2, out, M);
+    }
+
+    void layer_forward(int layer, const LayerW& lw, int M, int pos) {
+        hc_mix(lw.attn_hc, x_hc, M);
+        hc_collapse(x1, M);
+        rmsnorm(x1, lw.input_norm, x2, M, cfg.hidden);
+        if (cfg.is_linear_attention(layer)) kda_forward(layer, lw, x2, x3, M, pos);
+        else sparse_forward(layer, lw, x2, x3, M, pos);
+        hc_expand(x3, x_hc, x_hc2, M);
+        std::swap(x_hc, x_hc2);
+
+        hc_mix(lw.ffn_hc, x_hc, M);
+        hc_collapse(x1, M);
+        rmsnorm(x1, lw.post_norm, x2, M, cfg.hidden);
+        if (cfg.is_sparse_mlp(layer)) sparse_mlp(layer, lw, x2, x3, M);
+        else dense_mlp(lw, x2, x3, M);
+        hc_expand(x3, x_hc, x_hc2, M);
+        std::swap(x_hc, x_hc2);
+    }
+
+    int finish_logits(int M, std::vector<float>* logits, bool all_logits) {
+        if (!all_logits) {
+            // Prefill/decode only needs the final row's logits — skip running lm_head on the other M-1 rows!
+            const uint8_t* x_hc_last = static_cast<const uint8_t*>(x_hc) + (size_t)(M - 1) * kHc * (size_t)cfg.hidden * 2;
+            rt.launch(k_.hc_mean_small, (uint32_t)((cfg.hidden + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                      x_hc_last, x1, cfg.hidden, kHc);
+            rmsnorm(x1, final_norm, x2, 1, cfg.hidden);
+            launch_linear(lm_head, x2, logits_dev, 1, true);
+            auto* host = static_cast<float*>(logits_host);
+            rt.d2h(host, logits_dev, (size_t)cfg.vocab * 4);
+            rt.sync();
+            if (logits) logits->assign(host, host + cfg.vocab);
+            int best = 0;
+            float bv = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < cfg.vocab; ++i) {
+                if (host[i] > bv) { bv = host[i]; best = i; }
+            }
+            return best;
+        }
+        need(M <= kMaxVerify, "all_logits requires M <= kMaxVerify");
+        rt.launch(k_.hc_mean, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                  x_hc, x1, cfg.hidden, kHc);
+        rmsnorm(x1, final_norm, x2, M, cfg.hidden);
+        launch_linear(lm_head, x2, logits_dev, M, true);
+        const size_t n_logits = (size_t)M * (size_t)cfg.vocab;
+        need(n_logits <= logits_host_elems, "logits host scratch overflow");
+        auto* host = static_cast<float*>(logits_host);
+        rt.d2h(host, logits_dev, n_logits * 4);
+        rt.sync();
+        if (logits) logits->assign(host, host + n_logits);
+        const float* last = host + ((size_t)M - 1) * (size_t)cfg.vocab;
+        int best = 0;
+        float bv = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < cfg.vocab; ++i) {
+            if (last[i] > bv) { bv = last[i]; best = i; }
+        }
+        return best;
+    }
+
+    int forward_impl(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
+                     std::vector<float>* logits, bool all_logits) {
+        const int M = (int)tokens.size();
+        need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
+        need(start_pos >= 0 && start_pos + M <= opt.max_seq_len, "forward outside max_seq");
+        if (M <= kSmallRows && (scratch_rows_ > kSmallRows || scratch_has_grouped_ || loan_slots_ > 0)) {
+            end_prefill_loan();
+        }
+        ensure_scratch_for(M);
+        rollback_snapshot_this_call_ = rollback_enabled_ && start_pos > 0 && M >= 2 && M <= kMaxVerify;
+        if (rollback_snapshot_this_call_) {
+            snap_start_ = start_pos;
+            snap_M_ = M;
+            snap_valid_ = false;
+        }
+        const size_t hidden_elems = (size_t)M * kHc * (size_t)cfg.hidden;
+        if (lb == 0) {
+            auto* ih = static_cast<int32_t*>(ids_host);
+            std::memcpy(ih, tokens.data(), tokens.size() * 4);
+            rt.h2d(ids, ih, tokens.size() * 4);
+            rt.launch(k_.embed_expand, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                      ids, embed, x_hc, cfg.hidden);
+        } else {
+            if (io && io->h_pinned && io->h_pinned_elems >= hidden_elems) {
+                rt.h2d(x_hc, io->h_pinned, hidden_elems * 2);
+            } else {
+                need(io && io->h.size() == hidden_elems, "pipeline stage input has wrong hidden size");
+                rt.h2d(x_hc, io->h.data(), io->h.size() * 2);
+                rt.sync();
+            }
+        }
+        auto* ph = static_cast<int32_t*>(pos_host_pinned);
+        for (int i = 0; i < M; ++i) ph[i] = start_pos + i;
+        rt.h2d(positions, ph, (size_t)M * 4);
+        for (int l = lb; l < le; ++l) layer_forward(l, layers[(size_t)l], M, start_pos);
+        if (le != cfg.layers) {
+            need(io, "non-final pipeline stage needs an output state");
+            io->start_pos = start_pos;
+            if (io->h_pinned && io->h_pinned_elems >= hidden_elems) {
+                rt.d2h(io->h_pinned, x_hc, hidden_elems * 2);
+            } else {
+                io->h.resize(hidden_elems);
+                rt.d2h(io->h.data(), x_hc, hidden_elems * 2);
+            }
+            rt.sync();
+            if (rollback_snapshot_this_call_) {
+                snap_valid_ = true;
+                rollback_snapshot_this_call_ = false;
+            }
+            return -1;
+        }
+        const int tok = finish_logits(M, logits, all_logits);
+        if (rollback_snapshot_this_call_) {
+            snap_valid_ = true;
+            rollback_snapshot_this_call_ = false;
+        }
+        return tok;
+    }
+
+    void rollback_impl(int keep_pos) {
+        if (!rollback_enabled_) {
+            throw std::runtime_error("Fail-closed glm5_next: rollback requires XE_GLM5_SOLOSPEC=1");
+        }
+        if (!snap_valid_) {
+            throw std::runtime_error("Fail-closed glm5_next: rollback without a verify snapshot");
+        }
+        if (keep_pos < snap_start_ || keep_pos > snap_start_ + snap_M_) {
+            throw std::runtime_error("Fail-closed glm5_next: rollback keep_pos outside the verified span");
+        }
+        const int r = keep_pos - snap_start_;
+        snap_valid_ = false;
+        if (r == snap_M_) return;
+        const int qd = cfg.linear_qkv_dim();
+        const int C = 3 * qd;
+        const int kp = cfg.index_kpool;
+        const int D = cfg.index_head_dim;
+        const int old_tail = snap_start_ % kp;
+        const int old_start = snap_start_ - old_tail;
+        const int new_tail = keep_pos % kp;
+        const int new_comp = keep_pos / kp;
+        for (int l = lb; l < le; ++l) {
+            if (cfg.is_linear_attention(l)) {
+                auto& s = kda_state[(size_t)l];
+                rt.d2d(s.state, s.state_bak, (size_t)cfg.linear_num_heads * 128 * 128 * 4);
+                rt.d2d(s.conv_ring, s.conv_bak, (size_t)16 * C * 2);
+                const int j0 = std::max(0, r - 3);
+                for (int j = j0; j < r; ++j) {
+                    const int pos = snap_start_ + j;
+                    rt.d2d((uint8_t*)s.conv_ring + (size_t)(pos & 15) * C * 2,
+                           (const uint8_t*)s.raw_bak + (size_t)j * C * 2, (size_t)C * 2);
+                }
+                if (r > 0) {
+                    rt.launch(k_.kda_step_small,
+                              (uint32_t)cfg.linear_num_heads, 16u, 1u, 128u, 1u, 1u,
+                              s.qkv_conv_bak, s.a_in_bak, s.b_in_bak,
+                              layers[(size_t)l].kda.a_log, layers[(size_t)l].kda.dt_bias,
+                              s.state, big1, r, cfg.linear_num_heads, cfg.linear_lower_bound, 1, 0);
+                }
+            } else {
+                auto& s = sparse_state[(size_t)l];
+                for (int j = 0; j < new_tail; ++j) {
+                    const int p = keep_pos - new_tail + j;
+                    const void* src_k = nullptr;
+                    const void* src_g = nullptr;
+                    if (p < snap_start_) {
+                        const int idx = p - old_start;
+                        src_k = (const uint8_t*)s.tail_k_bak + (size_t)idx * D * 2;
+                        src_g = (const uint8_t*)s.tail_g_bak + (size_t)idx * D * 4;
+                    } else {
+                        const int idx = p - snap_start_;
+                        src_k = (const uint8_t*)s.ver_k_bak + (size_t)idx * D * 2;
+                        src_g = (const uint8_t*)s.ver_g_bak + (size_t)idx * D * 4;
+                    }
+                    rt.d2d((uint8_t*)s.stage_k + (size_t)j * D * 2, src_k, (size_t)D * 2);
+                    rt.d2d((uint8_t*)s.stage_g + (size_t)j * D * 4, src_g, (size_t)D * 4);
+                }
+                s.compressed_rows = new_comp;
+                s.tail_len = new_tail;
+            }
+        }
+    }
+
+    void reset_state() {
+        const int qd = cfg.linear_qkv_dim();
+        for (int l = lb; l < le; ++l) {
+            if (cfg.is_linear_attention(l)) {
+                auto& s = kda_state[(size_t)l];
+                rt.memset_zero(s.state, (size_t)cfg.linear_num_heads * 128 * 128 * 4);
+                rt.memset_zero(s.conv_ring, (size_t)16 * 3 * qd * 2);
+            } else {
+                auto& s = sparse_state[(size_t)l];
+                s.compressed_rows = 0;
+                s.tail_len = 0;
+            }
+        }
+        rt.sync();
+    }
+};
+
+// ------------------------------------------------------------------------------------------------------------
+// Public model / pipeline wrappers
+// ------------------------------------------------------------------------------------------------------------
+
+Glm5NextModel::Glm5NextModel(const std::string& model_dir, const Glm5NextOptions& opt)
+    : opt_(opt) {
+    owned_rt_ = std::make_unique<L0Runtime>(opt.device);
+    rt_ = owned_rt_.get();
+    cfg_ = Glm5NextConfig::from_file(model_dir + "/config.json");
+    cfg_.validate();
+    lb_ = opt.layer_begin;
+    le_ = opt.layer_end < 0 ? cfg_.layers : opt.layer_end;
+    impl_ = std::make_unique<Impl>(*rt_, cfg_, opt_, lb_, le_);
+    impl_->load_all(model_dir);
+    impl_->prepare_indexer_tail_state();
+    // State buffers (KDA recurrence, conv ring, indexer tails) must start zeroed: the pipeline constructor
+    // is the only guaranteed initialization point, and tests/servers may never call reset() explicitly.
+    impl_->reset_state();
+}
+
+Glm5NextModel::Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const Glm5NextOptions& opt)
+    : rt_(&rt), opt_(opt) {
+    cfg_ = Glm5NextConfig::from_file(model_dir + "/config.json");
+    cfg_.validate();
+    lb_ = opt.layer_begin;
+    le_ = opt.layer_end < 0 ? cfg_.layers : opt.layer_end;
+    impl_ = std::make_unique<Impl>(*rt_, cfg_, opt_, lb_, le_);
+    impl_->load_all(model_dir);
+    impl_->prepare_indexer_tail_state();
+    // State buffers (KDA recurrence, conv ring, indexer tails) must start zeroed: the pipeline constructor
+    // is the only guaranteed initialization point, and tests/servers may never call reset() explicitly.
+    impl_->reset_state();
+}
+
+Glm5NextModel::~Glm5NextModel() { impl_.reset(); }
+
+Glm5ValidateReport Glm5NextModel::validate(const std::string& model_dir) {
+    Glm5ValidateReport out;
+    const Glm5NextConfig cfg = Glm5NextConfig::from_file(model_dir + "/config.json");
+    cfg.validate();
+    SafetensorsStore st;
+    st.open_dir(model_dir);
+    std::vector<Glm5TensorInfo> infos;
+    infos.reserve(st.num_tensors());
+    for (const auto& kv : st.tensors()) {
+        Glm5TensorInfo ti;
+        ti.name = kv.first;
+        ti.dtype = kv.second.dtype;
+        ti.shape = kv.second.shape;
+        ti.nbytes = kv.second.nbytes;
+        infos.push_back(std::move(ti));
+    }
+    out.schema = glm5_validate_text_schema(cfg, infos);
+    out.memory = glm5_estimate_bf16_memory(cfg);
+    out.summary = "tensors=" + std::to_string(out.schema.required_tensors) +
+                  " quantized_linears=" + std::to_string(out.schema.quantized_linears) +
+                  " bf16_reference_bytes=" + std::to_string(out.memory.total_bytes);
+    return out;
+}
+
+int Glm5NextModel::forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits,
+                           bool all_logits) {
+    return impl_->forward_impl(tokens, start_pos, nullptr, logits, all_logits);
+}
+
+int Glm5NextModel::forward_stage(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
+                                 std::vector<float>* logits, bool all_logits) {
+    return impl_->forward_impl(tokens, start_pos, io, logits, all_logits);
+}
+
+void Glm5NextModel::rollback(int keep_pos) { impl_->rollback_impl(keep_pos); }
+
+void Glm5NextModel::reset() { impl_->reset_state(); }
+
+void Glm5NextModel::prepare_prefill_rows(int rows) { impl_->ensure_scratch_for(rows); }
+
+bool Glm5NextModel::can_prepare_prefill_rows(int rows) const { return impl_->can_prepare_scratch_for(rows); }
+
+void Glm5NextModel::end_prefill_loan() { impl_->end_prefill_loan(); }
+
+std::string Glm5NextModel::describe() const {
+    const Glm5MemoryEstimate mem = glm5_estimate_bf16_memory(cfg_);
+    return "glm5_next layers=" + std::to_string(cfg_.layers) +
+           " stage=[" + std::to_string(lb_) + "," + std::to_string(le_) + ")" +
+           " H=" + std::to_string(cfg_.hidden) +
+           " KDA:DSA=" + std::to_string(cfg_.kda_layers.size()) + ":" +
+           std::to_string(cfg_.full_attention_layers.size()) +
+           " E=" + std::to_string(cfg_.routed_experts) + "/" + std::to_string(cfg_.experts_per_token) +
+           " quant=" + (cfg_.quant == Glm5QuantKind::Exl3Mul1 ? "exl3_mul1" : "fp8_e4m3") +
+           " bf16_ref=" + std::to_string(mem.total_bytes / GiB) + " GiB";
+}
+
+std::string Glm5NextModel::tier_stats() const {
+    return "experts device=" + std::to_string(impl_->dev_slot_map.size()) +
+           "/" + std::to_string(impl_->slab_cap_slots) +
+           " host=" + std::to_string(impl_->host_slot_map.size()) +
+           " host_hits=" + std::to_string(impl_->stat_host_hits) +
+           " cold_reads=" + std::to_string(impl_->stat_cold_reads) +
+           " evictions=" + std::to_string(impl_->stat_evictions) +
+           " device_bytes=" + std::to_string(impl_->dev_expert_bytes) +
+           " host_bytes=" + std::to_string(impl_->host_bytes);
+}
+
+Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextPipelineOptions& opt)
+    : opt_(opt) {
+    int pp = opt.pp;
+    if (pp == 0) pp = opt.devices.size() >= 2 ? 2 : 1;
+    if (pp != 1 && pp != 2) throw std::runtime_error("glm5_next supports --pp 1, --pp 2, or --pp auto");
+    std::vector<int> devs = opt.devices;
+    if (devs.empty()) devs.push_back(opt.model.device);
+    while ((int)devs.size() < pp) devs.push_back(devs.back());
+    const Glm5NextConfig cfg = Glm5NextConfig::from_file(model_dir + "/config.json");
+    cfg.validate();
+    for (int stage = 0; stage < pp; ++stage) {
+        runtimes_.push_back(std::make_unique<L0Runtime>(devs[(size_t)stage],
+                                                         stage == 0 ? nullptr : runtimes_.front()->context_));
+        runtimes_.back()->force_spirv_ = opt.force_spirv;
+        Glm5NextOptions mo = opt.model;
+        mo.device = devs[(size_t)stage];
+        if (opt.host_budget_bytes > 0) mo.expert_host_bytes = opt.host_budget_bytes / (uint64_t)pp;
+        mo.host_tier_disabled = opt.host_tier_disabled || opt.model.host_tier_disabled;
+        mo.layer_begin = stage == 0 ? 0 : (cfg.layers + 1) / 2;
+        mo.layer_end = stage + 1 == pp ? cfg.layers : (cfg.layers + 1) / 2;
+        if (pp == 1) { mo.layer_begin = 0; mo.layer_end = cfg.layers; }
+        stages_.push_back(std::make_unique<Glm5NextModel>(*runtimes_.back(), model_dir, mo));
+    }
+}
+
+void Glm5NextPipeline::ensure_decode_pinned(size_t elems) {
+    if (decode_pinned_ && decode_pinned_elems_ >= elems) return;
+    if (decode_pinned_) {
+        runtimes_.front()->free_host(decode_pinned_);
+        decode_pinned_ = nullptr;
+        decode_pinned_elems_ = 0;
+    }
+    if (elems == 0) return;
+    decode_pinned_ = runtimes_.front()->alloc_host(elems * 2, 64);
+    decode_pinned_elems_ = elems;
+}
+
+void Glm5NextPipeline::ensure_prefill_pinned(size_t slots, size_t elems) {
+    if (pinned_ring_.size() >= slots && pinned_ring_elems_ >= elems) return;
+    for (void* p : pinned_ring_) {
+        if (p) runtimes_.front()->free_host(p);
+    }
+    pinned_ring_.clear();
+    pinned_ring_elems_ = 0;
+    if (slots == 0 || elems == 0) return;
+    pinned_ring_.reserve(slots);
+    for (size_t i = 0; i < slots; ++i) pinned_ring_.push_back(runtimes_.front()->alloc_host(elems * 2, 64));
+    pinned_ring_elems_ = elems;
+}
+
+void Glm5NextPipeline::release_pinned() {
+    if (!runtimes_.empty()) {
+        for (void* p : pinned_ring_) {
+            if (p) runtimes_.front()->free_host(p);
+        }
+        if (decode_pinned_) runtimes_.front()->free_host(decode_pinned_);
+    }
+    pinned_ring_.clear();
+    pinned_ring_elems_ = 0;
+    decode_pinned_ = nullptr;
+    decode_pinned_elems_ = 0;
+}
+
+Glm5NextPipeline::~Glm5NextPipeline() {
+    for (auto& r : runtimes_) {
+        try { r->sync(); } catch (...) {}
+    }
+    release_pinned();
+    stages_.clear();
+    while (!runtimes_.empty()) runtimes_.pop_back();   // runtimes_[0] owns the shared context
+}
+
+const Glm5NextConfig& Glm5NextPipeline::config() const { return stages_.front()->config(); }
+int Glm5NextPipeline::max_seq_len() const { return stages_.front()->max_seq_len(); }
+
+int Glm5NextPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits,
+                              bool all_logits) {
+    Glm5StageState io;
+    if (stages_.size() > 1) {
+        const size_t elems = (size_t)tokens.size() * kHc * (size_t)config().hidden;
+        ensure_decode_pinned(elems);
+        io.h_pinned = static_cast<uint16_t*>(decode_pinned_);
+        io.h_pinned_elems = decode_pinned_elems_;
+    }
+    int tok = -1;
+    for (size_t i = 0; i < stages_.size(); ++i) {
+        tok = stages_[i]->forward_stage(tokens, pos, &io, logits, all_logits);
+    }
+    return tok;
+}
+
+int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std::vector<float>* logits,
+                              bool, const std::function<bool()>& abort_fn) {
+    if (prompt.empty()) throw std::runtime_error("glm5_next: empty prompt");
+    reset();
+    const int n_prompt = (int)prompt.size();
+    int step = (chunk <= 0) ? Glm5NextModel::kMaxPrefill : std::min(chunk, Glm5NextModel::kMaxPrefill);
+    const int depth = num_stages();
+    auto fits_all = [&](int rows) {
+        for (auto& s : stages_) if (!s->can_prepare_prefill_rows(rows)) return false;
+        return true;
+    };
+    if (!fits_all(step)) {
+        static constexpr int kFallback[] = {8192, 4096, 2048, 1024, 512};
+        for (int c : kFallback) {
+            if (c >= step) continue;
+            if (fits_all(c)) { step = c; break; }
+        }
+    }
+    struct LoanRelease {
+        std::vector<std::unique_ptr<Glm5NextModel>>& stages;
+        ~LoanRelease() {
+            for (auto& s : stages) {
+                try { s->end_prefill_loan(); } catch (...) {}
+            }
+        }
+    } loan_release{stages_};
+    try {
+        for (auto& s : stages_) s->prepare_prefill_rows(step);
+    } catch (...) {
+        for (auto& s : stages_) { try { s->end_prefill_loan(); } catch (...) {} }
+        throw;
+    }
+    int tok = -1;
+    if (depth <= 1) {
+        int pos = 0;
+        while (pos < n_prompt) {
+            if (abort_fn && abort_fn()) return -1;
+            const int n = std::min(step, n_prompt - pos);
+            std::vector<int32_t> part(prompt.begin() + pos, prompt.begin() + pos + n);
+            const bool last = pos + n == n_prompt;
+            tok = forward(part, pos, last ? logits : nullptr, false);
+            pos += n;
+        }
+        return tok;
+    }
+    const int chunks = 1 + (n_prompt - 1) / step;
+    const size_t ring_size = (size_t)std::min(depth, chunks);
+    const size_t hidden_elems = (size_t)step * kHc * (size_t)config().hidden;
+    ensure_prefill_pinned(ring_size, hidden_elems);
+    struct Chunk {
+        std::vector<int32_t> tokens;
+        Glm5StageState io;
+    };
+    std::vector<Chunk> ring(ring_size);
+    for (size_t i = 0; i < ring.size(); ++i) {
+        ring[i].io.h_pinned = static_cast<uint16_t*>(pinned_ring_[i]);
+        ring[i].io.h_pinned_elems = pinned_ring_elems_;
+    }
+    for (int tick = 0; tick < chunks + depth - 1; ++tick) {
+        if (abort_fn && abort_fn()) return -1;
+        const int first = std::max(0, tick - chunks + 1);
+        const int last = std::min(tick, depth - 1);
+        auto run = [&, tick](int stage) {
+            const int chunk_idx = tick - stage;
+            const int pos = chunk_idx * step;
+            Chunk& slot = ring[(size_t)chunk_idx % ring.size()];
+            if (stage == 0) {
+                const int n = std::min(step, n_prompt - pos);
+                slot.tokens.assign(prompt.begin() + pos, prompt.begin() + pos + n);
+            }
+            const bool output = stage == depth - 1 && chunk_idx == chunks - 1;
+            return stages_[(size_t)stage]->forward_stage(slot.tokens, pos, &slot.io,
+                                                         output ? logits : nullptr, false);
+        };
+        std::vector<std::future<int>> pending;
+        pending.reserve((size_t)(last - first));
+        for (int stage = first; stage < last; ++stage) {
+            pending.push_back(std::async(std::launch::async, run, stage));
+        }
+        tok = run(last);
+        for (auto& job : pending) job.get();
+    }
+    return tok;
+}
+
+void Glm5NextPipeline::rollback(int keep_pos) {
+    for (auto& s : stages_) s->rollback(keep_pos);
+}
+
+void Glm5NextPipeline::reset() {
+    for (auto& s : stages_) s->reset();
+}
+
+std::string Glm5NextPipeline::describe() const {
+    std::string out = stages_.front()->describe() + " pp=" + std::to_string(num_stages());
+    for (size_t i = 0; i < stages_.size(); ++i) {
+        out += " | s" + std::to_string(i) + "=[" + std::to_string(stages_[i]->layer_begin()) + "," +
+               std::to_string(stages_[i]->layer_end()) + ")";
+    }
+    return out;
+}
+
+std::string Glm5NextPipeline::tier_stats() const {
+    std::string out;
+    for (size_t i = 0; i < stages_.size(); ++i) {
+        if (i) out += " | ";
+        out += "s" + std::to_string(i) + ":" + stages_[i]->tier_stats();
+    }
+    return out;
+}
+
+} // namespace xe2

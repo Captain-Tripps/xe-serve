@@ -62,7 +62,7 @@ TARGETS = [
      8, True, None),
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     11, True, None),
+     12, True, None),
     # 38 = 35 + masked/row-pos multi-slot propose kernels (gconv_masked, post_inj_masked, qkv_norm_rope_pos).
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -165,6 +165,14 @@ TARGETS = [
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",
          "qwen4_moe_actq8_scatter_had128", "qwen4_moe_reduce_add_shared_inv_w_bf16", "nh_moe_",
      )),
+    # GLM-5.3-Flash KDA/indexer/MLA helpers: one source, two GRF budgets.
+    # 17 kernels; IGC inlines the float math builtins here, so no Intel_Symbol_Table_Void_Program.
+    ("glm5_next_ops", "glm5_next_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     17, True, None),
+    ("glm5_next_ops_decode128", "glm5_next_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     17, False, ("glm5_",)),
     # DeepSeek-V4.1-Flash: one source, two GRF budgets; every kernel must be spill-free in both builds.
     # Kernel counts include Intel_Symbol_Table_Void_Program for the math builtins.
     # 47 = 46 kernels + Intel_Symbol_Table_Void_Program (includes DSpark fused Markov/init/r4 + MoE SwiGLU+rot + 1-launch repack).

@@ -376,7 +376,13 @@ public:
                 uint32_t lx, uint32_t ly, uint32_t lz,
                 const Args&... args) {
         drain_before_imm_append();
-        ze_check(zeKernelSetGroupSize(k, lx, ly, lz), "zeKernelSetGroupSize");
+        {
+            auto it = kernel_names_.find(k);
+            const std::string what = std::string("zeKernelSetGroupSize ") +
+                (it != kernel_names_.end() ? it->second : "?") + " local " + std::to_string(lx) + "," +
+                std::to_string(ly) + "," + std::to_string(lz);
+            ze_check(zeKernelSetGroupSize(k, lx, ly, lz), what.c_str());
+        }
         uint32_t idx = 0;
         (set_one_arg(k, idx++, args), ...);
         ze_group_count_t gc{gx, gy, gz};

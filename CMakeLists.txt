@@ -29,6 +29,8 @@ add_executable(xe-serve
     src/inkling2_dspark.cpp
     src/deepseek_v41_model.cpp
     src/deepseek_v41_engram.cpp
+    src/glm5_next_model.cpp
+    src/glm5_next_engine.cpp
     src/main.cpp
 )
 target_include_directories(xe-serve PRIVATE src)
@@ -69,6 +71,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")
     target_include_directories(test_qwen3_tp_gpu PRIVATE src)
     target_compile_options(test_qwen3_tp_gpu PRIVATE -O3 -Wall -Wextra)
     target_link_libraries(test_qwen3_tp_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_glm53_gpu.cpp")
+    add_executable(test_glm53_gpu EXCLUDE_FROM_ALL
+        tests/test_glm53_gpu.cpp
+        src/glm5_next_model.cpp
+        src/glm5_next_engine.cpp
+        src/safetensors.cpp
+        src/l0_runtime.cpp
+    )
+    target_include_directories(test_glm53_gpu PRIVATE src)
+    target_compile_options(test_glm53_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_glm53_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 
 # GPU A/B test for --vision-residency. Needs a 333-tensor BF16 vision file (real, or one from
