@@ -150,7 +150,10 @@ def build(out, exl3):
         for hc in ['attn','ffn']:
             add_f32(t,rng,lp+f'hc_{hc}_base',[rows],zeros=True)
             add_f32(t,rng,lp+f'hc_{hc}_scale',[3],ones=True)
-            add_f32(t,rng,lp+f'hc_{hc}_fn',[rows,4*H],0.004)
+            # The FP8 checkpoint stores hc fn BF16 while the EXL3 export keeps it F32 (both verified
+            # against the live safetensors headers); base/scale are F32 in both.
+            if exl3: add_f32(t,rng,lp+f'hc_{hc}_fn',[rows,4*H],0.004)
+            else: add_bf(t,rng,lp+f'hc_{hc}_fn',[rows,4*H],0.004)
         ap=lp+'self_attn.'
         if l < 3:
             if exl3:
@@ -185,7 +188,9 @@ def build(out, exl3):
             # LayerNorm bias is zero in the fixture.
             n=ID; vals=[0.0]*n; t[ip+'k_norm.bias']=(auxdtype,[ID],aux(vals))
             add_aux(ip+'weights_proj.weight',[IH,H],0.02)
-            add_f32(t,rng,ip+'index_kpool_compress_ape',[4,ID],0.01)
+            # APE is BF16 in the FP8 checkpoint and F32 in the EXL3 export (verified in the live headers).
+            if exl3: add_f32(t,rng,ip+'index_kpool_compress_ape',[4,ID],0.01)
+            else: add_bf(t,rng,ip+'index_kpool_compress_ape',[4,ID],0.01)
             add_aux(ip+'index_kpool_compress_gate',[ID,H],0.015)
         mp=lp+'mlp.'
         if l < 3:

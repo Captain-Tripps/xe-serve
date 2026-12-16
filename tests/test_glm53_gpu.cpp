@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -41,6 +42,7 @@ static int g_pass = 0, g_fail = 0;
 struct RunOut {
     std::vector<int> tokens;
     std::vector<float> logits;
+    std::vector<float> prefill_logits;
     std::string describe;
     std::string tiers;
 };
@@ -61,6 +63,7 @@ static RunOut run_model(const std::string& dir, const std::string& kernel_dir, i
     std::vector<float> logits;
     int tok = pipe.prefill(prompt, chunk, &logits);
     RunOut out;
+    out.prefill_logits = logits;
     out.tokens.push_back(tok);
     int pos = (int)prompt.size();
     for (int step = 0; step < 8; ++step) {
@@ -82,7 +85,12 @@ static bool finite_logits(const std::vector<float>& x) {
 static int ndiff_tokens(const std::vector<int>& a, const std::vector<int>& b) {
     if (a.size() != b.size()) return (int)std::max(a.size(), b.size());
     int n = 0;
-    for (size_t i = 0; i < a.size(); ++i) n += a[i] != b[i];
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] != b[i]) {
+            ++n;
+            std::printf("  [ndiff] pos %zu: %d vs %d\n", i, a[i], b[i]);
+        }
+    }
     return n;
 }
 
@@ -129,6 +137,8 @@ int main(int argc, char** argv) {
         RunOut c1 = run_model(fp8_dir, kernel_dir, 1, {0}, 64ull << 20, 8, 1);
         const int tok_nd = ndiff_tokens(c7.tokens, c1.tokens);
         const int log_nd = ndiff_logits_bits(c7.logits, c1.logits);
+        const int pre_nd = ndiff_logits_bits(c7.prefill_logits, c1.prefill_logits);
+        std::printf("  prefill logits: bit ndiff=%d maxabs=%.3e\n", pre_nd, max_abs_logits(c7.prefill_logits, c1.prefill_logits));
         CHECK(tok_nd == 0, "prefill chunk token ndiff=%d", tok_nd);
         CHECK(log_nd == 0, "prefill chunk logits bit ndiff=%d maxabs=%.3e", log_nd, max_abs_logits(c7.logits, c1.logits));
         std::printf("  chunk7 vs chunk1: token ndiff=%d logits bit ndiff=%d\n", tok_nd, log_nd);
@@ -172,6 +182,29 @@ int main(int argc, char** argv) {
             std::printf("  exl3 tokens:");
             for (int t : x1.tokens) std::printf(" %d", t);
             std::printf("\n");
+        }
+
+        std::printf("[glm5_next gpu] prefill chunk timing (S=512)\n");
+        for (int tchunk : {1, 16, 64}) {
+            Glm5NextPipelineOptions po;
+            po.pp = 1;
+            po.devices = {0};
+            po.host_budget_bytes = 64ull << 20;
+            po.model.kernel_dir = kernel_dir;
+            po.model.max_seq_len = 640;
+            po.model.expert_vram_slots = 8;
+            Glm5NextPipeline pipe(fp8_dir, po);
+            std::vector<int32_t> prompt;
+            for (int i = 0; i < 512; ++i) prompt.push_back((17 + i * 11) % 499 + 1);
+            // warmup
+            pipe.prefill(prompt, tchunk, nullptr);
+            pipe.reset();
+            const auto t0 = std::chrono::steady_clock::now();
+            pipe.prefill(prompt, tchunk, nullptr);
+            const auto t1 = std::chrono::steady_clock::now();
+            const double us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+            std::printf("  chunk=%d: %.0f us total, %.1f us/token, %.1f tok/s\n", tchunk, us,
+                        us / 512.0, 512.0 * 1e6 / us);
         }
 
         std::printf("test_glm53_gpu: %d passed, %d failed\n", g_pass, g_fail);

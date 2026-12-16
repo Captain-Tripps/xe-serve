@@ -229,6 +229,31 @@ G5Linear load_linear(L0Runtime& rt, const SafetensorsStore& st, const std::strin
     return load_bf16_linear(rt, st, base, N, K, stream);
 }
 
+// The indexer APE-compression gate is one of the rare GLM tensors stored without a ".weight" suffix in
+// both the official FP8 checkpoint and the EXL3 export (verified against the live indexes).
+G5Linear load_bf16_linear_bare(L0Runtime& rt, const SafetensorsStore& st, const std::string& name,
+                               int N, int K, SafetensorsStore::H2DStream* stream = nullptr) {
+    const TensorView& tv = st.get(name);
+    need(tv.shape.size() == 2 && tv.shape[0] == N && tv.shape[1] == K, "bad shape for " + name);
+    need(numel(tv) == (int64_t)N * K, "element-count mismatch for " + name);
+    G5Linear l;
+    l.kind = G5Linear::Kind::BF16;
+    l.N = N;
+    l.K = K;
+    l.bytes = (uint64_t)N * K * 2;
+    l.w = rt.alloc_device((size_t)l.bytes, 64);
+    if (tv.dtype == "BF16") {
+        if (stream) stream->upload(st, tv, l.w);
+        else rt.h2d(l.w, tv.data, (size_t)l.bytes);
+    } else {
+        auto host = tensor_as_bf16(tv);
+        rt.h2d(l.w, host.data(), (size_t)l.bytes);
+        rt.sync();
+    }
+    rt.sync();
+    return l;
+}
+
 // The FP8 reference checkpoint splits KDA q/k/v and their depthwise convs. The recurrent kernel consumes
 // one q|k|v stream, so these matrices are concatenated once at load time (rows remain in exactly that order).
 G5Linear load_split_kda_qkv(L0Runtime& rt, const SafetensorsStore& st, const std::string& base,
@@ -336,12 +361,12 @@ struct Glm5NextModel::Impl {
         void* kv = nullptr;          // [max_seq,512] BF16 latent rows
         void* ix_keys = nullptr;     // [max_seq/4,128] BF16 compressed rows
         int compressed_rows = 0;
-        std::vector<uint16_t> tail_k;
-        std::vector<float> tail_g;
+        // Device-resident compression pipeline: rows 0..tail_len-1 of the staging buffers hold the pending
+        // incomplete group across chunk boundaries, so compression never leaves the device and never syncs.
+        void* stage_k = nullptr;     // [4+kMaxPrefill,128] BF16 staged keys (tail rows then chunk rows)
+        void* stage_g = nullptr;     // [4+kMaxPrefill,128] F32 staged gates
         int tail_len = 0;
         int snap_compressed_rows = 0;
-        std::vector<uint16_t> snap_tail_k;
-        std::vector<float> snap_tail_g;
         int snap_tail_len = 0;
     };
     std::vector<KdaState> kda_state;
@@ -370,6 +395,7 @@ struct Glm5NextModel::Impl {
     void* topk_groups = nullptr;
     void* topk_phys = nullptr;
     void* ix_score = nullptr;
+    void* gate_f32 = nullptr;
     void* exl3_a = nullptr;
     size_t exl3_a_elems = 0;
     void* sink_neg = nullptr;
@@ -418,10 +444,10 @@ struct Glm5NextModel::Impl {
     static uint64_t expert_key(int layer, int e, int E) { return (uint64_t)layer * (uint64_t)E + (uint64_t)e; }
 
     void launch_linear(const G5Linear& l, const void* x, void* y, int M, bool out_f32 = false) {
-        need(M >= 1 && M <= kMaxVerify, "internal linear row count outside 1..16");
+        need(M >= 1 && M <= kMaxPrefill, "internal linear row count outside 1..64");
         if (l.kind == G5Linear::Kind::BF16) {
             rt.launch(KD("dsv41_bf16_linear_xmx"), (uint32_t)((l.N + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
-                      256u, 1u, 1u, x, l.w, y, M, l.N, l.K, l.K, out_f32 ? 1 : 0);
+                      128u, 1u, 1u, x, l.w, y, M, l.N, l.K, l.K, out_f32 ? 1 : 0);
         } else if (l.kind == G5Linear::Kind::FP8) {
             need(!out_f32, "FP8 linear helper currently outputs BF16");
             rt.launch(KG("glm5_fp8w128_linear_bf16"), (uint32_t)l.N * 16u, (uint32_t)M, 1u,
@@ -429,13 +455,19 @@ struct Glm5NextModel::Impl {
         } else if (l.kind == G5Linear::Kind::EXL3) {
             const int slot = exl3_bits2_index(l.bits2);
             need(slot >= 0, "missing EXL3 decode kernel bits2=" + std::to_string(l.bits2));
-            need((size_t)M * (size_t)l.K <= exl3_a_elems, "EXL3 activation scratch overflow");
-            // mul1 stores the input-side Hadamard signs/scales in suh. The decode kernels consume the
-            // rotated FP16 activation, not raw BF16; prepare it exactly like the other EXL3 engines.
-            rt.launch(exk.input_had128, (uint32_t)(l.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
-                      const_cast<void*>(x), l.suh, exl3_a, M, l.K);
-            exl3_dense_dec_launch(rt, exk.sk, exk.dec[(size_t)slot], l.bits2, exl3_a, l.pack, l.svh, y,
-                                  M, l.N, l.K, 1, out_f32);
+            // The mul1 decode kernels process at most 16 rows per launch but are bit-exact per output row
+            // (reduction order over K is fixed and row-independent), so wider prefill batches iterate row
+            // tiles of 16. Queue ordering makes reuse of the rotation scratch safe across tiles.
+            for (int r0 = 0; r0 < M; r0 += 16) {
+                const int rows = std::min(16, M - r0);
+                const void* xr = (const uint8_t*)x + (size_t)r0 * l.K * 2;
+                void* yr = out_f32 ? (void*)((float*)y + (size_t)r0 * l.N)
+                                   : (void*)((uint16_t*)y + (size_t)r0 * l.N);
+                rt.launch(exk.input_had128, (uint32_t)(l.K / 128), (uint32_t)rows, 1u, 16u, 1u, 1u,
+                          const_cast<void*>(xr), l.suh, exl3_a, rows, l.K);
+                exl3_dense_dec_launch(rt, exk.sk, exk.dec[(size_t)slot], l.bits2, exl3_a, l.pack, l.svh, yr,
+                                      rows, l.N, l.K, 1, out_f32);
+            }
         } else {
             throw std::runtime_error("Fail-closed glm5_next: launching an unloaded linear");
         }
@@ -445,7 +477,7 @@ struct Glm5NextModel::Impl {
         // The router matrix is tiny and always stored BF16/F16; the generic BF16 XMX kernel can emit F32.
         const int E = cfg.routed_experts;
         rt.launch(KD("dsv41_bf16_linear_xmx"), (uint32_t)((E + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
-                  256u, 1u, 1u, x, lw.mlp.router_w, logits_f32, M, E, cfg.hidden, cfg.hidden, 1);
+                  128u, 1u, 1u, x, lw.mlp.router_w, logits_f32, M, E, cfg.hidden, cfg.hidden, 1);
         rt.launch(KG("glm5_router_topk_sigmoid"), (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
                   logits_f32, lw.mlp.router_bias, route_ids, route_w, M, E, cfg.experts_per_token,
                   cfg.routed_scaling_factor, 1);
@@ -536,6 +568,14 @@ struct Glm5NextModel::Impl {
         const uint64_t slot_bytes = need_bytes;
         const int cap_slots = std::max(1, slots);
         const uint64_t cap = (uint64_t)cap_slots * slot_bytes;
+        if (dev_experts.empty() ||
+            ((int)dev_experts.size() < cap_slots && dev_expert_bytes + need_bytes <= cap)) {
+            return;
+        }
+        // Device memory must never be freed while in-flight kernels can still read it. zeMemFree is a host-side
+        // operation with no implicit ordering against the compute queue, so the queue is drained once here
+        // before any victim pages are released (the free itself is immediate, not queue-ordered).
+        rt.sync();
         while (!dev_experts.empty() &&
                ((int)dev_experts.size() >= cap_slots || dev_expert_bytes + need_bytes > cap)) {
             auto victim = dev_experts.begin();
@@ -547,6 +587,7 @@ struct Glm5NextModel::Impl {
             free_linear(rt, victim->second.d);
             dev_expert_bytes -= victim->second.bytes;
             dev_experts.erase(victim);
+            ++stat_evictions;
         }
     }
 
@@ -657,8 +698,8 @@ struct Glm5NextModel::Impl {
         lw.sparse.ix_wq = load_linear(rt, st, ip + "wq_b", iw, cfg.q_lora_rank, exl3, &stream, opt.io_threads);
         lw.sparse.ix_wk = load_linear(rt, st, ip + "wk", cfg.index_head_dim, cfg.hidden, false, &stream);
         lw.sparse.ix_weights = load_linear(rt, st, ip + "weights_proj", cfg.index_heads, cfg.hidden, false, &stream);
-        lw.sparse.ix_gate = load_linear(rt, st, ip + "index_kpool_compress_gate", cfg.index_head_dim, cfg.hidden,
-                                        false, &stream);
+        lw.sparse.ix_gate = load_bf16_linear_bare(rt, st, ip + "index_kpool_compress_gate", cfg.index_head_dim,
+                                                  cfg.hidden, &stream);
         lw.sparse.ix_knorm_w = upload_bf16_tensor(rt, st.get(ip + "k_norm.weight"));
         lw.sparse.ix_knorm_b = upload_bf16_tensor(rt, st.get(ip + "k_norm.bias"));
         lw.sparse.ix_ape = upload_f32_tensor(rt, st.get(ip + "index_kpool_compress_ape"));
@@ -683,7 +724,7 @@ struct Glm5NextModel::Impl {
     }
 
     void alloc_scratch() {
-        const int M = kMaxVerify;
+        const int M = kMaxPrefill;
         const int H = cfg.hidden;
         const int qd = cfg.linear_qkv_dim();
         ids = rt.alloc_device(M * sizeof(int), 64);
@@ -712,6 +753,7 @@ struct Glm5NextModel::Impl {
         topk_phys = rt.alloc_device((size_t)M * (kg * cfg.index_kpool + cfg.index_kpool - 1) * 4, 64);
         ix_score_elems = (size_t)M * ((size_t)opt.max_seq_len / cfg.index_kpool + 2);
         ix_score = rt.alloc_device(ix_score_elems * 4, 64);
+        gate_f32 = rt.alloc_device((size_t)M * cfg.index_head_dim * 4, 64);
         sink_neg = rt.alloc_device((size_t)cfg.attention_heads * 4, 64);
         std::vector<float> neg((size_t)cfg.attention_heads, -std::numeric_limits<float>::infinity());
         rt.h2d(sink_neg, neg.data(), neg.size() * 4);
@@ -740,6 +782,8 @@ struct Glm5NextModel::Impl {
                 auto& s = sparse_state[(size_t)l];
                 s.kv = rt.alloc_device((size_t)opt.max_seq_len * cfg.kv_lora_rank * 2, 64);
                 s.ix_keys = rt.alloc_device(((size_t)opt.max_seq_len / cfg.index_kpool + 2) * cfg.index_head_dim * 2, 64);
+                s.stage_k = rt.alloc_device((size_t)(cfg.index_kpool + kMaxPrefill) * cfg.index_head_dim * 2, 64);
+                s.stage_g = rt.alloc_device((size_t)(cfg.index_kpool + kMaxPrefill) * cfg.index_head_dim * 4, 64);
                 rt.memset_zero(s.kv, (size_t)opt.max_seq_len * cfg.kv_lora_rank * 2);
                 rt.memset_zero(s.ix_keys, ((size_t)opt.max_seq_len / cfg.index_kpool + 2) * cfg.index_head_dim * 2);
             }
@@ -897,45 +941,39 @@ struct Glm5NextModel::Impl {
         return f;
     }
 
-    // Host-side compression tail. Keys/gates are tiny (128 dimensions per token), and this path is
-    // synchronous but mathematically simple and exact. The compressed keys themselves remain on device.
-    void update_indexer_keys_impl(int layer, const LayerW& lw, const void* keys_bf16, const void* gates_bf16, int M) {
+    // Device-side compression: stage the pending tail rows plus the whole chunk contiguously, compress all
+    // complete groups in one launch straight into ix_keys, and rotate the incomplete remainder back to the
+    // staging head. Group counts are pure host arithmetic on positions, so the pipeline never synchronizes.
+    void update_indexer_keys_impl(int layer, const LayerW& lw, const void* keys_bf16, const void* gates_f32, int M) {
         auto& stt = sparse_state[(size_t)layer];
         const int D = cfg.index_head_dim;
-        std::vector<uint16_t> kb((size_t)M * D), gb((size_t)M * D);
-        rt.d2h(kb.data(), keys_bf16, kb.size() * 2);
-        rt.d2h(gb.data(), gates_bf16, gb.size() * 2);
-        rt.sync();
-        std::vector<float> ape((size_t)cfg.index_kpool * D);
-        rt.d2h(ape.data(), lw.sparse.ix_ape, ape.size() * 4);
-        rt.sync();
-        for (int m = 0; m < M; ++m) {
-            for (int d = 0; d < D; ++d) {
-                stt.tail_k[(size_t)stt.tail_len * D + d] = kb[(size_t)m * D + d];
-                stt.tail_g[(size_t)stt.tail_len * D + d] = bf16_to_float(gb[(size_t)m * D + d]);
-            }
-            ++stt.tail_len;
-            if (stt.tail_len == cfg.index_kpool) {
-                std::vector<float> keysf((size_t)cfg.index_kpool * D), outf((size_t)D);
-                for (size_t i = 0; i < keysf.size(); ++i) keysf[i] = bf16_to_float(stt.tail_k[i]);
-                glm5_index_compress4_reference(keysf.data(), stt.tail_g.data(), ape.data(), D, outf.data());
-                std::vector<uint16_t> outb((size_t)D);
-                for (int d = 0; d < D; ++d) outb[(size_t)d] = f32_to_bf16(outf[(size_t)d]);
-                rt.h2d((uint8_t*)stt.ix_keys + (size_t)stt.compressed_rows * D * 2, outb.data(), (size_t)D * 2);
-                rt.sync();
-                ++stt.compressed_rows;
-                stt.tail_len = 0;
+        const int kp = cfg.index_kpool;
+        need(kp == 4, "index compression kernel assumes index_kpool=4");
+        // Append this chunk after the resident tail rows.
+        rt.d2d((uint8_t*)stt.stage_k + (size_t)stt.tail_len * D * 2, keys_bf16, (size_t)M * D * 2);
+        rt.d2d((uint8_t*)stt.stage_g + (size_t)stt.tail_len * D * 4, gates_f32, (size_t)M * D * 4);
+        const int total = stt.tail_len + M;
+        const int groups = total / kp;
+        if (groups > 0) {
+            rt.launch(KG("glm5_index_compress4_bf16"), (uint32_t)((groups * D + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                      stt.stage_k, stt.stage_g, lw.sparse.ix_ape,
+                      (uint8_t*)stt.ix_keys + (size_t)stt.compressed_rows * D * 2, groups);
+            stt.compressed_rows += groups;
+        }
+        const int rem = total - groups * kp;
+        if (rem > 0) {
+            // Rotate the incomplete tail to the staging head (ranges never overlap: rem < kp <= consumed headroom).
+            const int off = groups * kp;
+            if (rem != total) {
+                rt.d2d(stt.stage_k, (uint8_t*)stt.stage_k + (size_t)off * D * 2, (size_t)rem * D * 2);
+                rt.d2d(stt.stage_g, (uint8_t*)stt.stage_g + (size_t)off * D * 4, (size_t)rem * D * 4);
             }
         }
-        rt.sync();
+        stt.tail_len = rem;
     }
 
     void prepare_indexer_tail_state() {
-        const int D = cfg.index_head_dim;
-        for (auto& s : sparse_state) {
-            s.tail_k.assign((size_t)cfg.index_kpool * D, 0);
-            s.tail_g.assign((size_t)cfg.index_kpool * D, 0.0f);
-        }
+        // Tails live entirely on device; there is no host state to prepare.
     }
 
     void sparse_forward(int layer, const LayerW& lw, const void* x, void* out, int M, int pos) {
@@ -956,8 +994,8 @@ struct Glm5NextModel::Impl {
         launch_linear(lw.sparse.ix_wk, x, x2, M);
         rt.launch(KG("glm5_layernorm_bf16"), (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
                   x2, lw.sparse.ix_knorm_w, lw.sparse.ix_knorm_b, x4, cfg.index_head_dim, 1e-6f);
-        launch_linear(lw.sparse.ix_gate, x, x2, M);
-        update_indexer_keys_impl(layer, lw, x4, x2, M);
+        launch_linear(lw.sparse.ix_gate, x, gate_f32, M, true);
+        update_indexer_keys_impl(layer, lw, x4, gate_f32, M);
 
         launch_linear(lw.sparse.ix_weights, x, x2, M);
         const int Tc = stt.compressed_rows;
@@ -1037,7 +1075,7 @@ struct Glm5NextModel::Impl {
     int forward_impl(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
                      std::vector<float>* logits, bool all_logits) {
         const int M = (int)tokens.size();
-        need(M >= 1 && M <= kMaxVerify, "glm5_next forward rows must be 1..16 in this slice");
+        need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1..64 in this slice");
         need(start_pos >= 0 && start_pos + M <= opt.max_seq_len, "forward outside max_seq");
         if (lb == 0) {
             rt.h2d(ids, tokens.data(), tokens.size() * 4);
@@ -1093,8 +1131,11 @@ Glm5NextModel::Glm5NextModel(const std::string& model_dir, const Glm5NextOptions
     lb_ = opt.layer_begin;
     le_ = opt.layer_end < 0 ? cfg_.layers : opt.layer_end;
     impl_ = std::make_unique<Impl>(*rt_, cfg_, opt_, lb_, le_);
-    impl_->prepare_indexer_tail_state();
     impl_->load_all(model_dir);
+    impl_->prepare_indexer_tail_state();
+    // State buffers (KDA recurrence, conv ring, indexer tails) must start zeroed: the pipeline constructor
+    // is the only guaranteed initialization point, and tests/servers may never call reset() explicitly.
+    impl_->reset_state();
 }
 
 Glm5NextModel::Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const Glm5NextOptions& opt)
@@ -1104,8 +1145,11 @@ Glm5NextModel::Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const 
     lb_ = opt.layer_begin;
     le_ = opt.layer_end < 0 ? cfg_.layers : opt.layer_end;
     impl_ = std::make_unique<Impl>(*rt_, cfg_, opt_, lb_, le_);
-    impl_->prepare_indexer_tail_state();
     impl_->load_all(model_dir);
+    impl_->prepare_indexer_tail_state();
+    // State buffers (KDA recurrence, conv ring, indexer tails) must start zeroed: the pipeline constructor
+    // is the only guaranteed initialization point, and tests/servers may never call reset() explicitly.
+    impl_->reset_state();
 }
 
 Glm5NextModel::~Glm5NextModel() = default;
@@ -1216,7 +1260,7 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
     if (prompt.empty()) throw std::runtime_error("glm5_next: empty prompt");
     int pos = 0;
     int tok = -1;
-    const int step = std::max(1, std::min(chunk, Glm5NextModel::kMaxVerify));
+    const int step = std::max(1, std::min(chunk, Glm5NextModel::kMaxPrefill));
     while (pos < (int)prompt.size()) {
         if (abort_fn && abort_fn()) return -1;
         const int n = std::min(step, (int)prompt.size() - pos);

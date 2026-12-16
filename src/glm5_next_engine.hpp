@@ -45,6 +45,11 @@ struct Glm5ValidateReport {
 class Glm5NextModel {
 public:
     static constexpr int kMaxVerify = 16;
+    // Prefill forward passes may use wider row batches than the decode/verify path: larger M amortizes
+    // weight-streaming reads across the memory-bound GEMMs (the dominant prefill cost). All row-parallel
+    // kernels tile arbitrarily in M; the KDA recurrence iterates rows serially in order inside the kernel,
+    // so results are chunk-size independent by construction.
+    static constexpr int kMaxPrefill = 64;
 
     Glm5NextModel(const std::string& model_dir, const Glm5NextOptions& opt);
     Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const Glm5NextOptions& opt);
