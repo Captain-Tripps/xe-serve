@@ -487,8 +487,8 @@ kernel void dsv41_hc_mix_split_p1(const global ushort* x, const global float* fn
     const int j0 = sg;
     const int j1 = sg + 16;
     const int sref = (G == 32) ? (g >> 1) : g;
-    const int half = (G == 32) ? (g & 1) : 0;
-    const int base = sref * 16 + half * 8 + r;
+    const int half_idx = (G == 32) ? (g & 1) : 0;
+    const int base = sref * 16 + half_idx * 8 + r;
     const bool active = (G != 32) || (r < 8);
     const global ushort* xr = x + (size_t)t * D;
     float acc0 = 0.0f, acc1 = 0.0f;
