@@ -49,7 +49,7 @@ public:
     // weight-streaming reads across the memory-bound GEMMs (the dominant prefill cost). All row-parallel
     // kernels tile arbitrarily in M; the KDA recurrence iterates rows serially in order inside the kernel,
     // so results are chunk-size independent by construction.
-    static constexpr int kMaxPrefill = 64;
+    static constexpr int kMaxPrefill = 512;
 
     Glm5NextModel(const std::string& model_dir, const Glm5NextOptions& opt);
     Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const Glm5NextOptions& opt);

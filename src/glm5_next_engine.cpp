@@ -126,9 +126,11 @@ struct Exl3Kernels {
     ze_module_handle_t mod128 = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> dec{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> pre_f16{};
+    std::array<ze_kernel_handle_t, kExl3NumAllBitrates> pre_i8{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> lmhead_dec{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> moe_dec_slab{};
     ze_kernel_handle_t input_had128 = nullptr;
+    ze_kernel_handle_t in_i8 = nullptr;
     ze_kernel_handle_t moe_rot_slab = nullptr;
     Exl3DecSk sk;
 
@@ -140,11 +142,13 @@ struct Exl3Kernels {
             dec[i] = rt.try_get_kernel(mod128, "exl3_mul1_dense_dec_b" + suf);
             if (!dec[i]) dec[i] = rt.get_kernel(mod, "exl3_mul1_dense_dec_b" + suf);
             pre_f16[i] = rt.try_get_kernel(mod, "exl3_mul1_dense_pre_f16_b" + suf);
+            pre_i8[i] = rt.try_get_kernel(mod, "exl3_mul1_dense_pre_i8_b" + suf);
             lmhead_dec[i] = rt.try_get_kernel(mod128, "exl3_mul1_lmhead_dec_b" + suf);
             if (!lmhead_dec[i]) lmhead_dec[i] = rt.try_get_kernel(mod, "exl3_mul1_lmhead_dec_b" + suf);
             moe_dec_slab[i] = rt.try_get_kernel(mod128, "exl3_mul1_moe_dec_slab_b" + suf);
         }
         input_had128 = rt.get_kernel(mod128, "exl3_input_had128_bf16");
+        in_i8 = rt.try_get_kernel(mod128, "exl3_input_had128_actq_g128");
         moe_rot_slab = rt.try_get_kernel(mod128, "exl3_moe_input_had128_slab_bf16");
         sk = exl3_dec_sk_load(rt, mod128);
     }
@@ -414,6 +418,9 @@ struct Glm5NextModel::Impl {
     void* ix_score = nullptr;
     void* gate_f32 = nullptr;
     void* exl3_a = nullptr;
+    void* exl3_xi8 = nullptr;
+    void* exl3_sx = nullptr;
+    void* exl3_xhat = nullptr;
     size_t exl3_a_elems = 0;
     void* sink_neg = nullptr;
     void* logits_dev = nullptr;
@@ -483,8 +490,10 @@ struct Glm5NextModel::Impl {
     bool bcs_demote_live = false;
     bool gpu_repack_ok = false;
 
-    // Batched slab MoE scratch (covers M <= kMaxPrefill=64, P <= 512).
-    static constexpr int kMaxBatchedP = 512;
+    // Batched slab MoE scratch (covers M <= kMaxPrefill=512, P <= 4096).
+    static constexpr int kMaxBatchedP = 4096;
+    static constexpr int kStreamBankSlots = 8;
+    int stream_slots = 0; // Tail streaming slots [slab_cap_slots .. slab_cap_slots + stream_slots) for zero-D2H prefill!
     void* moe_a_g = nullptr;
     void* moe_a_u = nullptr;
     void* moe_gp = nullptr;
@@ -567,7 +576,7 @@ struct Glm5NextModel::Impl {
     static uint64_t align256(uint64_t x) { return (x + 255ULL) & ~255ULL; }
 
     void launch_linear(const G5Linear& l, const void* x, void* y, int M, bool out_f32 = false) {
-        need(M >= 1 && M <= kMaxPrefill, "internal linear row count outside 1..64");
+        need(M >= 1 && M <= kMaxPrefill, "internal linear row count outside 1.." + std::to_string(kMaxPrefill));
         if (l.kind == G5Linear::Kind::BF16) {
             if (M >= 8 && (l.K % 16 == 0)) {
                 rt.launch(KD("dsv41_bf16_linear_xmx"), (uint32_t)((l.N + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
@@ -583,6 +592,14 @@ struct Glm5NextModel::Impl {
         } else if (l.kind == G5Linear::Kind::EXL3) {
             const int slot = exl3_bits2_index(l.bits2);
             need(slot >= 0, "missing EXL3 decode kernel bits2=" + std::to_string(l.bits2));
+            need((size_t)M * (size_t)l.K <= exl3_a_elems, "EXL3 activation scratch overflow K=" + std::to_string(l.K));
+            if (!out_f32 && M >= 32 && exk.in_i8 != nullptr && exk.pre_i8[(size_t)slot] != nullptr && exl3_xi8 != nullptr) {
+                rt.launch(exk.in_i8, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                          const_cast<void*>(x), l.suh, exl3_xi8, exl3_sx, exl3_xhat, M, l.K);
+                rt.launch(exk.pre_i8[(size_t)slot], (uint32_t)((l.N + 127) / 128), (uint32_t)((M + 127) / 128), 1u,
+                          128u, 1u, 1u, exl3_xi8, exl3_sx, exl3_xhat, l.pack, l.svh, y, M, l.N, l.K, 1);
+                return;
+            }
             if (!out_f32 && M >= 16 && exk.pre_f16[(size_t)slot] != nullptr) {
                 rt.launch(exk.input_had128, (uint32_t)(l.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
                           const_cast<void*>(x), l.suh, exl3_a, M, l.K);
@@ -689,7 +706,7 @@ struct Glm5NextModel::Impl {
         slab_off_d_svh = off; off += d_svh;
         slab_slot_stride = align256(off);
 
-        use_bcs = rt.init_copy_engine(4);
+        use_bcs = rt.init_copy_engine(6);
         gpu_repack_ok = exl3 && (H % 128 == 0) && (I % 128 == 0) &&
                         (rt.try_get_kernel(mod_ds, "dsv41_exl3_repack_expert") != nullptr);
 
@@ -715,12 +732,19 @@ struct Glm5NextModel::Impl {
                                             std::max<uint64_t>(16ULL, avail / slab_slot_stride));
         }
         slots = std::max(1, std::min(slots, total_stage_experts));
+        // Reserve 16 tail streaming slots (2x8 double-buffered) inside expert_slab when offloaded,
+        // enabling zero-D2H, non-thrashing prefill streaming from host_chunks over BCS!
+        stream_slots = (exl3 && use_bcs && !opt.host_tier_disabled && slots < total_stage_experts && slots > 32)
+                           ? (2 * kStreamBankSlots)
+                           : 0;
+        if (stream_slots > 0) slots -= stream_slots;
         slab_cap_slots = slots;
-        expert_slab_bytes = (uint64_t)slots * slab_slot_stride;
+        const int total_alloc_slots = slots + stream_slots;
+        expert_slab_bytes = (uint64_t)total_alloc_slots * slab_slot_stride;
         expert_slab = rt.alloc_device((size_t)expert_slab_bytes, 4096);
-        slab_slots.resize((size_t)slots);
+        slab_slots.resize((size_t)total_alloc_slots);
         uint8_t* base = static_cast<uint8_t*>(expert_slab);
-        for (int s = 0; s < slots; ++s) {
+        for (int s = 0; s < total_alloc_slots; ++s) {
             uint8_t* sb = base + (uint64_t)s * slab_slot_stride;
             DevExpert& de = slab_slots[(size_t)s].dev;
             if (exl3) {
@@ -1260,7 +1284,8 @@ struct Glm5NextModel::Impl {
         const int kg = cfg.index_topk / cfg.index_kpool;
         topk_groups = rt.alloc_device((size_t)M * kg * 4, 64);
         topk_phys = rt.alloc_device((size_t)M * (kg * cfg.index_kpool + cfg.index_kpool - 1) * 4, 64);
-        ix_score_elems = (size_t)M * ((size_t)opt.max_seq_len / cfg.index_kpool + 2);
+        static constexpr int kIxTileRows = 64;
+        ix_score_elems = (size_t)kIxTileRows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2);
         ix_score = rt.alloc_device(ix_score_elems * 4, 64);
         gate_f32 = rt.alloc_device((size_t)M * cfg.index_head_dim * 4, 64);
         sink_neg = rt.alloc_device((size_t)cfg.attention_heads * 4, 64);
@@ -1268,9 +1293,17 @@ struct Glm5NextModel::Impl {
         rt.h2d(sink_neg, neg.data(), neg.size() * 4);
         rt.sync();
         const int max_exl3_k = std::max({cfg.hidden, cfg.dense_intermediate, cfg.moe_intermediate,
-                                         cfg.q_lora_rank, cfg.kv_lora_rank, cfg.linear_qkv_dim()});
+                                         cfg.q_lora_rank, cfg.kv_lora_rank, cfg.linear_qkv_dim(),
+                                         cfg.attention_heads * cfg.v_head_dim,
+                                         cfg.attention_heads * cfg.qk_head_dim});
         exl3_a_elems = (size_t)M * (size_t)max_exl3_k;
         exl3_a = rt.alloc_device(exl3_a_elems * 2, 64);
+        if (exl3 && (max_exl3_k % 128 == 0)) {
+            const size_t n_blk = (size_t)(max_exl3_k / 128);
+            exl3_xi8  = rt.alloc_device((size_t)M * (size_t)max_exl3_k, 64);
+            exl3_sx   = rt.alloc_device((size_t)M * n_blk * 4, 64);
+            exl3_xhat = rt.alloc_device((size_t)M * n_blk * 4, 64);
+        }
         if (exl3 && (cfg.hidden % 128 == 0) && (cfg.moe_intermediate % 128 == 0)) {
             const size_t P = (size_t)kMaxBatchedP;
             const size_t I = (size_t)cfg.moe_intermediate;
@@ -1293,7 +1326,7 @@ struct Glm5NextModel::Impl {
             h_moe_slot = hm + 3 * P;
             h_moe_grp  = hm + 4 * P;
         }
-        if (le == cfg.layers) logits_dev = rt.alloc_device((size_t)M * cfg.vocab * 4, 64);
+        if (le == cfg.layers) logits_dev = rt.alloc_device((size_t)kMaxVerify * cfg.vocab * 4, 64);
     }
 
     int Hh() const { return cfg.attention_heads; }
@@ -1488,9 +1521,12 @@ struct Glm5NextModel::Impl {
                     pairs.push_back({v, m, k, w_h[(size_t)m * (size_t)topk + (size_t)k]});
                 }
             }
-            // Partition unique experts into VRAM hits (Wave 0) and misses (Wave 1) so Wave 0 executes
-            // immediately on CCS while CPU + BCS fetch/repack Wave 1 in parallel!
-            std::vector<int> hit_e, miss_e;
+            // Partition unique experts into:
+            //   1) hit_e: VRAM-resident (Wave 0 -> runs immediately on CCS!)
+            //   2) stream_ram_e (on prefill M >= 32 when stream_slots >= 16): already clean in host_chunks ->
+            //      streams through 2x8 double-buffered tail slots over BCS with ZERO D2H and ZERO VRAM thrashing!
+            //   3) miss_e: cold NVMe misses (or decode RAM misses that promote into the persistent VRAM slab).
+            std::vector<int> hit_e, stream_ram_e, miss_e;
             std::unordered_map<int, std::vector<PairRef>> by_e;
             by_e.reserve((size_t)P * 2);
             for (const auto& pr : pairs) by_e[pr.e].push_back(pr);
@@ -1498,9 +1534,11 @@ struct Glm5NextModel::Impl {
             uniq.reserve(by_e.size());
             for (const auto& kv : by_e) uniq.push_back(kv.first);
             std::sort(uniq.begin(), uniq.end());
+            const bool use_prefill_stream = (M >= 32) && (stream_slots >= 2 * kStreamBankSlots) && use_bcs;
             for (int e : uniq) {
                 const uint64_t key = expert_key(layer, e, cfg.routed_experts);
                 if (dev_slot_map.find(key) != dev_slot_map.end()) hit_e.push_back(e);
+                else if (use_prefill_stream && host_slot_map.find(key) != host_slot_map.end()) stream_ram_e.push_back(e);
                 else miss_e.push_back(e);
             }
 
@@ -1508,6 +1546,7 @@ struct Glm5NextModel::Impl {
                 std::vector<int> ordered;
                 ordered.reserve(uniq.size());
                 ordered.insert(ordered.end(), hit_e.begin(), hit_e.end());
+                ordered.insert(ordered.end(), stream_ram_e.begin(), stream_ram_e.end());
                 ordered.insert(ordered.end(), miss_e.begin(), miss_e.end());
 
                 std::vector<int> first(ordered.size() + 1, 0);
@@ -1574,7 +1613,34 @@ struct Glm5NextModel::Impl {
                     }
                 };
 
-                // Wave 0: VRAM hits launch IMMEDIATELY on CCS (zero stall!).
+                // Kick off streaming wave 0 H2D on BCS BEFORE Wave 0 computes on CCS -> overlaps PCIe with VRAM hits!
+                uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
+                const size_t n_stream = stream_ram_e.size();
+                const size_t n_swaves = (n_stream + (size_t)kStreamBankSlots - 1) / (size_t)kStreamBankSlots;
+                auto queue_stream_h2d = [&](size_t sw) {
+                    const int bank = (int)(sw & 1);
+                    const size_t s0 = sw * (size_t)kStreamBankSlots;
+                    const size_t s1 = std::min(n_stream, s0 + (size_t)kStreamBankSlots);
+                    for (size_t i = s0; i < s1; ++i) {
+                        const int e = stream_ram_e[i];
+                        const uint64_t key = expert_key(layer, e, cfg.routed_experts);
+                        const int hs = host_slot_map.at(key);
+                        const HostSlot& h = host_slots[(size_t)hs];
+                        const int vs = slab_cap_slots + bank * kStreamBankSlots + (int)(i - s0);
+                        SlabSlot& sl = slab_slots[(size_t)vs];
+                        sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = h.kind;
+                        sl.dev.g.bits2 = h.g_bits2; sl.dev.u.bits2 = h.u_bits2; sl.dev.d.bits2 = h.d_bits2;
+                        rt.h2d_bcs(dev_base + (uint64_t)vs * slab_slot_stride, host_slot_ptr(hs),
+                                   (size_t)slab_slot_stride, nullptr);
+                        ++stat_host_hits;
+                    }
+                };
+                if (n_swaves > 0) {
+                    finish_bcs_demote();
+                    queue_stream_h2d(0);
+                }
+
+                // Wave 0: VRAM hits launch IMMEDIATELY on CCS (in parallel with streaming wave 0 H2D!).
                 if (!hit_e.empty()) {
                     std::vector<int> hit_slots(hit_e.size(), -1);
                     for (size_t i = 0; i < hit_e.size(); ++i) {
@@ -1589,11 +1655,49 @@ struct Glm5NextModel::Impl {
                     run_wave_slots(0, hit_e.size(), hit_slots);
                 }
 
-                // Wave 1: prepare misses while Wave 0 computes on CCS, then launch Wave 1!
+                // Double-buffered zero-D2H prefill streaming waves from host_chunks -> 2x8 tail slots!
+                if (n_swaves > 0) {
+                    const auto ts0 = std::chrono::steady_clock::now();
+                    ze_event_handle_t ev_ccs[2] = {rt.copy_event(2), rt.copy_event(3)};
+                    bool ev_armed[2] = {false, false};
+                    for (size_t sw = 0; sw < n_swaves; ++sw) {
+                        const int bank = (int)(sw & 1);
+                        const size_t s0 = sw * (size_t)kStreamBankSlots;
+                        const size_t s1 = std::min(n_stream, s0 + (size_t)kStreamBankSlots);
+                        rt.sync_bcs();
+                        std::vector<int> sslots(s1 - s0);
+                        for (size_t i = s0; i < s1; ++i) {
+                            sslots[i - s0] = slab_cap_slots + bank * kStreamBankSlots + (int)(i - s0);
+                        }
+                        run_wave_slots(hit_e.size() + s0, hit_e.size() + s1, sslots);
+                        rt.ccs_barrier_signal(ev_ccs[bank]);
+                        ev_armed[bank] = true;
+                        if (sw + 1 < n_swaves) {
+                            const int nbank = (int)((sw + 1) & 1);
+                            if (ev_armed[nbank]) {
+                                rt.event_host_sync(ev_ccs[nbank]);
+                                rt.event_host_reset(ev_ccs[nbank]);
+                                ev_armed[nbank] = false;
+                            }
+                            queue_stream_h2d(sw + 1);
+                        }
+                    }
+                    for (int b = 0; b < 2; ++b) {
+                        if (ev_armed[b]) {
+                            rt.event_host_sync(ev_ccs[b]);
+                            rt.event_host_reset(ev_ccs[b]);
+                        }
+                    }
+                    gpu_synced_epoch = gpu_dispatch_epoch;
+                    const auto ts1 = std::chrono::steady_clock::now();
+                    stat_h2d_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+                }
+
+                // Remaining cold/decode misses promote through persistent VRAM+RAM slab as usual.
                 if (!miss_e.empty()) {
                     std::vector<int> miss_slots;
                     prepare_expert_batch(layer, miss_e, miss_slots, &hit_keys);
-                    run_wave_slots(hit_e.size(), ordered.size(), miss_slots);
+                    run_wave_slots(hit_e.size() + n_stream, ordered.size(), miss_slots);
                 }
 
                 rt.launch(KD128("dsv41_moe_combine"), (uint32_t)(cfg.hidden / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
@@ -1768,13 +1872,21 @@ struct Glm5NextModel::Impl {
         const int kg = cfg.index_topk / cfg.index_kpool;
         const float wscale = (float)(std::pow((double)cfg.index_head_dim, -0.5) * std::pow((double)cfg.index_heads, -0.5));
         const int causal = pos + 1;
-        // score rows use stride Tc. Tc can be zero early in a sequence; topk then emits all -1 except the tail.
+        // score rows use stride Tc, tiled in 64-row strips so ix_score stays compact even at 1M context.
         if (Tc > 0) {
-            need((size_t)M * Tc <= ix_score_elems, "indexer score scratch overflow");
-            rt.launch(KD("dsv41_indexer_score"), (uint32_t)((Tc + 15) / 16), (uint32_t)M, 1u, 32u, 1u, 1u,
-                      big2, stt.ix_keys, x2, ix_score, Tc, Tc, causal, cfg.index_kpool, Tc, wscale);
-            rt.launch(KD("dsv41_topk_sorted"), (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
-                      ix_score, ix_score, topk_groups, Tc, Tc, kg, kg, 0, 0, Tc, 1, causal, cfg.index_kpool);
+            const int iw = cfg.index_heads * cfg.index_head_dim;
+            for (int r0 = 0; r0 < M; r0 += 64) {
+                const int rows = std::min(64, M - r0);
+                need((size_t)rows * (size_t)Tc <= ix_score_elems, "indexer score scratch overflow");
+                const int c_row = causal + r0;
+                rt.launch(KD("dsv41_indexer_score"), (uint32_t)((Tc + 15) / 16), (uint32_t)rows, 1u, 32u, 1u, 1u,
+                          (const uint8_t*)big2 + (size_t)r0 * (size_t)iw * 2, stt.ix_keys,
+                          (const uint8_t*)x2 + (size_t)r0 * (size_t)cfg.index_heads * 2,
+                          ix_score, Tc, Tc, c_row, cfg.index_kpool, Tc, wscale);
+                rt.launch(KD("dsv41_topk_sorted"), (uint32_t)rows, 1u, 1u, 256u, 1u, 1u,
+                          ix_score, ix_score, (uint8_t*)topk_groups + (size_t)r0 * (size_t)kg * 4,
+                          Tc, Tc, kg, kg, 0, 0, Tc, 1, c_row, cfg.index_kpool);
+            }
         } else {
             std::vector<int> none((size_t)M * kg, -1);
             rt.h2d(topk_groups, none.data(), none.size() * 4);
@@ -1818,20 +1930,37 @@ struct Glm5NextModel::Impl {
     }
 
     int finish_logits(int M, std::vector<float>* logits, bool all_logits) {
+        if (!all_logits) {
+            // Prefill/decode only needs the final row's logits — skip running lm_head on the other M-1 rows!
+            const uint8_t* x_hc_last = static_cast<const uint8_t*>(x_hc) + (size_t)(M - 1) * kHc * (size_t)cfg.hidden * 2;
+            rt.launch(KG128("glm5_hc_mean_bf16"), (uint32_t)((cfg.hidden + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                      x_hc_last, x1, cfg.hidden, kHc);
+            rmsnorm(x1, final_norm, x2, 1, cfg.hidden);
+            launch_linear(lm_head, x2, logits_dev, 1, true);
+            std::vector<float> host((size_t)cfg.vocab);
+            rt.d2h(host.data(), logits_dev, host.size() * 4);
+            rt.sync();
+            if (logits) *logits = host;
+            int best = 0;
+            float bv = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < cfg.vocab; ++i) {
+                if (host[(size_t)i] > bv) { bv = host[(size_t)i]; best = i; }
+            }
+            return best;
+        }
+        need(M <= kMaxVerify, "all_logits requires M <= kMaxVerify");
         rt.launch(KG("glm5_hc_mean_bf16"), (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                   x_hc, x1, cfg.hidden, kHc);
         rmsnorm(x1, final_norm, x2, M, cfg.hidden);
         launch_linear(lm_head, x2, logits_dev, M, true);
-        const size_t want_rows = all_logits ? (size_t)M : 1;
-        const size_t row0 = all_logits ? 0 : (size_t)M - 1;
-        std::vector<float> host(want_rows * (size_t)cfg.vocab);
-        rt.d2h(host.data(), (float*)logits_dev + row0 * (size_t)cfg.vocab, host.size() * 4);
+        std::vector<float> host((size_t)M * (size_t)cfg.vocab);
+        rt.d2h(host.data(), logits_dev, host.size() * 4);
         rt.sync();
         if (logits) {
             logits->resize(host.size());
             std::memcpy(logits->data(), host.data(), host.size() * 4);
         }
-        const float* last = host.data() + (want_rows - 1) * (size_t)cfg.vocab;
+        const float* last = host.data() + ((size_t)M - 1) * (size_t)cfg.vocab;
         int best = 0;
         float bv = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < cfg.vocab; ++i) {
@@ -1843,7 +1972,7 @@ struct Glm5NextModel::Impl {
     int forward_impl(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
                      std::vector<float>* logits, bool all_logits) {
         const int M = (int)tokens.size();
-        need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1..64 in this slice");
+        need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
         need(start_pos >= 0 && start_pos + M <= opt.max_seq_len, "forward outside max_seq");
         if (lb == 0) {
             rt.h2d(ids, tokens.data(), tokens.size() * 4);
@@ -2033,7 +2162,7 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
     if (prompt.empty()) throw std::runtime_error("glm5_next: empty prompt");
     int pos = 0;
     int tok = -1;
-    const int step = std::max(1, std::min(chunk, Glm5NextModel::kMaxPrefill));
+    const int step = (chunk <= 0) ? Glm5NextModel::kMaxPrefill : std::min(chunk, Glm5NextModel::kMaxPrefill);
     while (pos < (int)prompt.size()) {
         if (abort_fn && abort_fn()) return -1;
         const int n = std::min(step, (int)prompt.size() - pos);
