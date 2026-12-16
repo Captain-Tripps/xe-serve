@@ -637,6 +637,9 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t fp8_linear = nullptr;
         ze_kernel_handle_t router_topk_small = nullptr;
         ze_kernel_handle_t router_topk = nullptr;
+        ze_kernel_handle_t router_topk_par_small = nullptr;
+        ze_kernel_handle_t router_topk_par = nullptr;
+        ze_kernel_handle_t swiglu_rot_actq = nullptr;
         ze_kernel_handle_t hc_mix_small = nullptr;
         ze_kernel_handle_t hc_mix = nullptr;
         ze_kernel_handle_t hc_mix_x4_small = nullptr;
@@ -1167,6 +1170,9 @@ struct Glm5NextModel::Impl {
         k_.fp8_linear = kg("glm5_fp8w128_linear_bf16");
         k_.router_topk_small = kg128("glm5_router_topk_sigmoid");
         k_.router_topk = kg("glm5_router_topk_sigmoid");
+        k_.router_topk_par_small = kg128_try("glm5_router_topk_sigmoid_par");
+        k_.router_topk_par = kg_try("glm5_router_topk_sigmoid_par");
+        k_.swiglu_rot_actq = kdt("dsv41_moe_swiglu_rot_actq_slab");
         k_.hc_mix_small = kd128("dsv41_hc_mix_sinkhorn");
         k_.hc_mix = kd("dsv41_hc_mix_sinkhorn");
         k_.hc_mix_x4_small = kd128("dsv41_hc_mix_sinkhorn_x4");
@@ -1359,7 +1365,18 @@ struct Glm5NextModel::Impl {
             rt.launch(k_.bf16_linear_r4, (uint32_t)((E + 15) / 16), (uint32_t)((M + 7) / 8), 1u,
                       64u, 1u, 1u, x, lw.mlp.router_w, logits_f32, M, E, cfg.hidden, cfg.hidden, 1);
         }
-        rt.launch(M <= 16 ? k_.router_topk_small : k_.router_topk,
+        static const bool topk_par = []() {
+            const char* e = std::getenv("XE_GLM5_TOPK_PAR");
+            if (!e || !*e) return true;
+            const std::string s(e);
+            if (s == "0" || s == "off" || s == "false") return false;
+            if (s == "1" || s == "on" || s == "true") return true;
+            throw std::runtime_error("Fail-closed: XE_GLM5_TOPK_PAR must be 0 or 1 (got '" + s + "')");
+        }();
+        const ze_kernel_handle_t tk = (topk_par && k_.router_topk_par_small && k_.router_topk_par && E <= 512)
+            ? (M <= 16 ? k_.router_topk_par_small : k_.router_topk_par)
+            : (M <= 16 ? k_.router_topk_small : k_.router_topk);
+        rt.launch(tk,
                   (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
                   logits_f32, lw.mlp.router_bias, route_ids, route_w, M, E, cfg.experts_per_token,
                   cfg.routed_scaling_factor, 1);
@@ -3735,6 +3752,17 @@ struct Glm5NextModel::Impl {
         kp.strip = exk.dp_strip;
         kp.gemm = exk.dp_gemm_grp;
         kp.swiglu = k_.swiglu;
+        {
+            static const bool fused_down = []() {
+                const char* e = std::getenv("XE_DS_MOE_FUSED_DOWN");
+                if (!e || !*e) return false;
+                const std::string s(e);
+                if (s == "0" || s == "off" || s == "false") return false;
+                if (s == "1" || s == "on" || s == "true") return true;
+                throw std::runtime_error("Fail-closed: XE_DS_MOE_FUSED_DOWN must be 0 or 1 (got '" + s + "')");
+            }();
+            if (fused_down) kp.swiglu_rot_actq = k_.swiglu_rot_actq;
+        }
         kp.accum = k_.moe_accum_block;
         Dsv41ExpertSlab es;
         es.slab = expert_slab;
