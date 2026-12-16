@@ -155,6 +155,22 @@ struct DsYocoStageRows {
 };
 DsYocoStageRows ds_yoco_stage_rows(const DeepseekV41Config& c, const std::vector<int>& layer_from, int lb, int le,
                                    int pos, int S);
+// Stage hand-off: true when the stage starting at next_lb recomputes the shared top-k / candidate mask before any of
+// its layers reads it, so the previous stage need not copy those rows across.
+inline bool ds_stage_recomputes_topk(const DeepseekV41Config& c, int next_lb) {
+    return next_lb < c.n_layers && c.is_idx_src(next_lb);
+}
+inline bool ds_stage_recomputes_keep(const DeepseekV41Config& c, int next_lb) {
+    return c.cand_src >= 0 && next_lb <= c.cand_src;
+}
+// True when the stage starting at next_lb creates its own compressed-KV / index-key cache in its first layer, so the
+// previous stage need not allocate or fill an imported mirror for it.
+inline bool ds_stage_starts_kv_src(const DeepseekV41Config& c, int next_lb) {
+    return next_lb >= 0 && next_lb < c.n_layers && c.is_kv_src(next_lb);
+}
+inline bool ds_stage_starts_owns_idx(const DeepseekV41Config& c, int next_lb) {
+    return next_lb >= 0 && next_lb < c.n_layers && c.is_idx_src(next_lb) && c.is_kv_src(next_lb);
+}
 
 // DSpark draft gate (DSparkConfidenceHead). The head gives draft token i an acceptance probability
 // p_i = sigmoid(logit_i / temperature_i). Drafting stops before the first token that fails a rule. Every token that
@@ -494,6 +510,16 @@ private:
     // ~190 MiB of block scratch at H = 5120, I = 2304 (see moe_exl3_grouped_prefill), independent of S.
     static constexpr Dsv41MoeLimits kGroupedPrefillLimits{4096, 512, 8};
     static constexpr size_t kChunkExperts = 12;
+    // Persistent host-side scratch for MoE grouping / grouped prefill planning and block tables.
+    Dsv41MoePlan moe_plan_;
+    std::vector<int> moe_experts_, moe_first_, moe_slots_;
+    std::vector<int32_t> moe_perm32_;
+    std::vector<float> moe_permf_;
+    std::vector<int> moe_hit_e_, moe_miss_e_, moe_hit_f_, moe_miss_f_, moe_nfirst_, moe_wave_;
+    std::vector<int32_t> moe_split_perm_;
+    std::vector<int> moe_gp_slots_, moe_gp_slot_of_, moe_gp_mark_;
+    std::vector<int32_t> moe_gp_tab_;
+    std::vector<Dsv41MoeBlockTables> moe_gp_tbs_;
     std::array<uint64_t, 3> gp_rows_{};
     ze_kernel_handle_t k_exl3_moe_actq_slab_ = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates> k_exl3_moe_pre_i8_slab_{};
@@ -543,8 +569,12 @@ private:
     float* h_moe_pw_ = nullptr;
     int32_t* h_moe_ord_ = nullptr;
     int32_t* h_moe_grp_ = nullptr;   // grouped MoE: [P pair slots | 3 ints (slot, first pair, pairs) per expert], 4 * cap
-    int32_t* h_moe_ptab_ = nullptr;  // grouped prefill MoE: block tables of one residency wave
-    size_t h_moe_ptab_cap_ = 0;
+    // Grouped prefill MoE: two pinned block-table lanes, so a later wave never needs a full queue sync before
+    // rewriting the table of the wave two before it.
+    int32_t* h_moe_ptab_[2] = {nullptr, nullptr};
+    size_t h_moe_ptab_cap_[2] = {0, 0};
+    bool ptab_h2d_live_[2] = {false, false};
+    int ptab_lane_ = 0;
     int32_t* h_router_idx_ = nullptr;
     float* h_router_w_ = nullptr;
     size_t h_moe_cap_ = 0;
@@ -751,8 +781,9 @@ struct DsPipelinePlan {
 // capacity holds everything resident, else every device. Throws when a stage cannot hold its dense weights.
 DsPipelinePlan ds_plan_pipeline(const DsPipelinePlanInput& in, int pp);
 
-// Largest prefill chunk (rows per forward call). Every kernel and host offset stays below 2^31 elements at this size.
-inline constexpr int kDsPrefillMaxChunk = 32768;
+// Largest prefill chunk (rows per forward call). Every kernel and host offset stays below 2^31 elements at this size
+// (H = 5120, hc = 4: h rows * hc * H = 1.01e9 at 49152).
+inline constexpr int kDsPrefillMaxChunk = 49152;
 // Prefill chunk size. forced > 0 is used as given (capped at n_prompt and kDsPrefillMaxChunk). Otherwise the whole
 // prompt up to kDsPrefillMaxChunk, else progressively smaller chunks down to the reserved verify size.
 int ds_prefill_chunk(int n_prompt, int forced, const std::function<bool(int rows, bool chunked)>& fits);
@@ -814,6 +845,12 @@ private:
     DsPipelinePlan plan_;
     DsYocoOptions yoco_;
     DsStageState io_;
+    // Persistent diagonal-wavefront slots: token and stage-state vectors keep their capacity across prefill calls.
+    struct PrefillChunk {
+        std::vector<int32_t> tokens;
+        DsStageState io;
+    };
+    std::vector<PrefillChunk> prefill_ring_;
 };
 
 uint64_t ds_host_mem_available_bytes();   // /proc/meminfo MemAvailable

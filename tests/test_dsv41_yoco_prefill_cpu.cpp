@@ -187,6 +187,23 @@ static void t2_options() {
 static void t3_layer_from() {
     std::printf("T3 rows per layer\n");
     const DeepseekV41Config c = released();
+    {
+        // Stage hand-off skip: the next stage recomputes top-k at an index source and the candidate mask at or
+        // before the candidate source.
+        CHECK(ds_stage_recomputes_topk(c, 2) && ds_stage_recomputes_topk(c, 14) && ds_stage_recomputes_topk(c, 20) &&
+              ds_stage_recomputes_topk(c, 24) && ds_stage_recomputes_topk(c, 36), "released: index sources recompute top-k");
+        CHECK(!ds_stage_recomputes_topk(c, 1) && !ds_stage_recomputes_topk(c, 3) && !ds_stage_recomputes_topk(c, 21) &&
+              !ds_stage_recomputes_topk(c, 40), "released: non-index starts keep the handed-on top-k");
+        CHECK(ds_stage_recomputes_keep(c, 0) && ds_stage_recomputes_keep(c, 19) && ds_stage_recomputes_keep(c, 20),
+              "released: a stage starting at or before the candidate source recomputes the mask");
+        CHECK(!ds_stage_recomputes_keep(c, 21) && !ds_stage_recomputes_keep(c, 24), "released: later stages need the mask");
+        CHECK(ds_stage_starts_kv_src(c, 2) && ds_stage_starts_kv_src(c, 20) && !ds_stage_starts_kv_src(c, 19) &&
+              !ds_stage_starts_kv_src(c, 21), "released: a kv source starting a stage owns its compressed KV");
+        CHECK(ds_stage_starts_owns_idx(c, 2) && ds_stage_starts_owns_idx(c, 20) && !ds_stage_starts_owns_idx(c, 24),
+              "released: only a kv+index source starting a stage owns its index keys");
+        const DeepseekV41Config s = small();
+        CHECK(ds_stage_recomputes_keep(s, 5) && !ds_stage_recomputes_keep(s, 6), "small: candidate source boundary");
+    }
     const int L = 32768;
     const auto ex = ds_yoco_layer_from(c, L, opt(140, DsYocoMode::Exact));
     const auto co = ds_yoco_layer_from(c, L, opt(140, DsYocoMode::Compact));

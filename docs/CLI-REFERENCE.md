@@ -31,7 +31,7 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `--tp-ratio <A:B\|auto>` | `1:1` | Qwen4 `--tp 2` split planner (128-aligned) |
 | `--pp <N\|auto>`, `--pp-split <a,b,..>` | `1` | Pipeline parallel `1..8`; excludes `--tp > 1`, `--loop`, `--dflash`, `--mtp-k > 0` |
 | `--max-seq <N>` | `32768` | Up to `1,048,576` on Qwen4 when memory fits |
-| `--prefill-chunk <N>` | `0` auto | `0..8192` (DeepSeek-V4.1: `0..32768`; auto runs prompts up to 32K in one call); `> 128` only on Qwen4 MoE and Qwen3.5/3.8 hybrid; dense EXL3 caps at `2048` |
+| `--prefill-chunk <N>` | `0` auto | `0..8192` (DeepSeek-V4.1: `0..49152`; auto runs prompts up to 48K in one call); `> 128` only on Qwen4 MoE and Qwen3.5/3.8 hybrid; dense EXL3 caps at `2048` |
 | `--exl3-prefill-dtype <auto\|fp16\|int8>` | `auto` | EXL3 (`mul1`) prefill (`M > 16`) precision. Env `XE_EXL3_PREFILL_DTYPE`. Qwen3.8 / Llama: `auto` = INT8 L2-Strip (`<= 5 bpw`). Gemma-4: `auto` = exact FP16, `int8` opt-in. Qwen4: `auto` = INT8 experts at `<= 5 bpw` |
 | `--vision [path]` / `--no-vision` | auto | Bare `--vision` finds a sidecar or embedded weights. EXL3 Qwen4 with embedded non-BF16 vision auto-disables with a notice; explicit `--vision` / `--image` still fails closed |
 | `--vision-residency <vram\|ram>` | `vram` | `ram` keeps the `851.8 MiB` ViT in host RAM (`XE_VISION_RESIDENCY`) |
