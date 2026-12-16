@@ -409,6 +409,21 @@ struct Glm5NextModel::Impl {
     const Glm5NextOptions& opt;
     int lb = 0, le = 0;
     bool exl3 = false;
+    // Pure Expert Parallelism (--ep 2): one model per rank, full layer stack on both, routed experts split e % 2.
+    int ep_size_ = 1, ep_rank_ = 0;
+    Dsv41EpPeer* ep_peer_ = nullptr;
+    void* d_ep_recv_ = nullptr;
+    void* d_ep_flags_ = nullptr;
+    void* d_ep_sync_ = nullptr;
+    void* d_ep_peer_bufs_ = nullptr;
+    void* d_ep_peer_flags_ = nullptr;
+    void* ep_peer_recv_ = nullptr;
+    uint8_t* h_ep_host_ = nullptr;
+    size_t ep_slot_elems_ = 0;
+    size_t ep_recv_bytes_ = 0;
+    size_t ep_host_bytes_ = 0;
+    uint32_t ep_epoch_ = 0;
+    bool ep_layer() const { return ep_size_ > 1; }
     SafetensorsStore st;
     ze_module_handle_t mod_glm = nullptr;
     ze_module_handle_t mod_glm128 = nullptr;
@@ -641,6 +656,10 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t moe_accum_block = nullptr;
         ze_kernel_handle_t moe_finish_bf16 = nullptr;
         ze_kernel_handle_t moe_combine = nullptr;
+        ze_kernel_handle_t moe_combine_f32 = nullptr;   // dsv41_moe_combine_f32 (--ep 2 local routed partial)
+        ze_kernel_handle_t ep_ar_small = nullptr;       // dsv41_ep2_ar_small_f32
+        ze_kernel_handle_t ep_barrier = nullptr;        // dsv41_ep2_barrier_peer
+        ze_kernel_handle_t ep_reduce = nullptr;         // dsv41_ep2_reduce_f32
         ze_kernel_handle_t moe_acc_expert = nullptr;
         ze_kernel_handle_t moe_finish_shared = nullptr;
         ze_kernel_handle_t kda_conv_silu_small = nullptr;
@@ -970,6 +989,32 @@ struct Glm5NextModel::Impl {
 
     explicit Impl(L0Runtime& r, const Glm5NextConfig& c, const Glm5NextOptions& o, int layer_begin, int layer_end)
         : rt(r), cfg(c), opt(o), lb(layer_begin), le(layer_end) {
+        ep_size_ = opt.ep_size;
+        ep_rank_ = opt.ep_rank;
+        ep_peer_ = opt.ep_peer;
+        if (ep_size_ != 1 && ep_size_ != 2) {
+            throw std::runtime_error("Fail-closed: glm5_next --ep must be 1 or 2 (got " + std::to_string(ep_size_) + ")");
+        }
+        if (ep_size_ > 1) {
+            if (ep_rank_ < 0 || ep_rank_ >= ep_size_) {
+                throw std::runtime_error("Fail-closed: glm5_next --ep rank out of range (" + std::to_string(ep_rank_) + "/" +
+                                         std::to_string(ep_size_) + ")");
+            }
+            if (cfg.routed_experts < ep_size_) {
+                throw std::runtime_error("Fail-closed: glm5_next --ep 2 needs at least 2 routed experts per layer");
+            }
+            if (cfg.hidden % 256 != 0) {
+                throw std::runtime_error("Fail-closed: glm5_next --ep 2 needs hidden_size divisible by 256 (got " +
+                                         std::to_string(cfg.hidden) + ")");
+            }
+            if (lb != 0 || le != cfg.layers) {
+                throw std::runtime_error("Fail-closed: glm5_next --ep 2 runs the full layer stack on every rank (got layers [" +
+                                         std::to_string(lb) + ", " + std::to_string(le) + "))");
+            }
+            if (!ep_peer_) {
+                throw std::runtime_error("Fail-closed: glm5_next --ep 2 requires the pipeline peer coordinator");
+            }
+        }
         const char* env_s = std::getenv("XE_GLM5_STATS");
         log_stats = env_s && env_s[0] == '1';
         if (const char* pf = std::getenv("XE_GLM5_PROF")) {
@@ -1041,6 +1086,12 @@ struct Glm5NextModel::Impl {
         free_host_buf(route_w_h);
         free_host_buf(logits_host);
         free_host_buf(mtp_argmax_host_);
+        if (d_ep_recv_) { rt.free_device(d_ep_recv_, ep_recv_bytes_); d_ep_recv_ = nullptr; }
+        if (d_ep_flags_) { rt.free_device(d_ep_flags_, 64); d_ep_flags_ = nullptr; }
+        if (d_ep_sync_) { rt.free_device(d_ep_sync_, 256); d_ep_sync_ = nullptr; }
+        if (d_ep_peer_bufs_) { rt.free_device(d_ep_peer_bufs_, 2 * sizeof(uint64_t)); d_ep_peer_bufs_ = nullptr; }
+        if (d_ep_peer_flags_) { rt.free_device(d_ep_peer_flags_, 2 * sizeof(uint64_t)); d_ep_peer_flags_ = nullptr; }
+        if (h_ep_host_) { rt.free_host(h_ep_host_); h_ep_host_ = nullptr; }
         free_host_buf(pre_tok_h);
         free_host_buf(pre_pw_h);
         free_host_buf(pre_ord_h);
@@ -1112,6 +1163,16 @@ struct Glm5NextModel::Impl {
         k_.moe_accum_block = kd("dsv41_moe_accum_block_bf16");
         k_.moe_finish_bf16 = kd("dsv41_moe_finish_bf16");
         k_.moe_combine = kd128("dsv41_moe_combine");
+        if (ep_size_ > 1) {
+            // Zero-new-kernel --ep 2: reuse the four silicon-verified DeepSeek-V4.1 EP kernels from the same pack.
+            k_.moe_combine_f32 = rt.try_get_kernel(mod_ds, "dsv41_moe_combine_f32");
+            k_.ep_ar_small = rt.try_get_kernel(mod_ds, "dsv41_ep2_ar_small_f32");
+            k_.ep_barrier = rt.try_get_kernel(mod_ds, "dsv41_ep2_barrier_peer");
+            k_.ep_reduce = rt.try_get_kernel(mod_ds, "dsv41_ep2_reduce_f32");
+            need(k_.moe_combine_f32 && k_.ep_ar_small && k_.ep_barrier && k_.ep_reduce,
+                 "--ep 2 needs kernels dsv41_moe_combine_f32, dsv41_ep2_ar_small_f32, dsv41_ep2_barrier_peer and "
+                 "dsv41_ep2_reduce_f32 (rebuild the kernel pack with kernels/build_all.sh)");
+        }
         k_.moe_acc_expert = kg("glm5_moe_acc_expert_bf16");
         k_.moe_finish_shared = kg("glm5_moe_finish_shared_bf16");
         k_.kda_conv_silu_small = kg128("glm5_kda_conv_silu_bf16");
@@ -1280,15 +1341,156 @@ struct Glm5NextModel::Impl {
                   cfg.routed_scaling_factor, 1);
     }
 
+    // ------------------------------------------------------------------------------------------------------------
+    // Pure Expert Parallelism (--ep 2): ownership, peer allocation and routed-MoE FP32 AllReduce.
+    // ------------------------------------------------------------------------------------------------------------
+    void setup_ep_alloc() {
+        if (ep_size_ <= 1) return;
+        if (!ep_peer_) throw std::runtime_error("Fail-closed: glm5_next --ep 2 setup without peer coordinator");
+        const int slot_rows = std::max(kDsv41EpSmallMaxRows, kDsv41EpArTileRows);
+        ep_slot_elems_ = (size_t)slot_rows * (size_t)cfg.hidden;
+        ep_recv_bytes_ = 2u * ep_slot_elems_ * sizeof(float);
+        ep_host_bytes_ = ep_slot_elems_ * sizeof(float);
+        if (ep_peer_->p2p) {
+            d_ep_recv_ = rt.alloc_device_peer(ep_recv_bytes_, 4096);
+            d_ep_flags_ = rt.alloc_device_peer(64, 64);
+            d_ep_sync_ = rt.alloc_device_peer(256, 64);
+            d_ep_peer_bufs_ = rt.alloc_device_peer(2 * sizeof(uint64_t), 64);
+            d_ep_peer_flags_ = rt.alloc_device_peer(2 * sizeof(uint64_t), 64);
+            rt.memset_zero(d_ep_sync_, 256);
+            rt.memset_zero(d_ep_flags_, 64);
+            ze_kernel_indirect_access_flags_t ind = ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE |
+                                                    ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST |
+                                                    ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
+            for (ze_kernel_handle_t k : {k_.ep_ar_small, k_.ep_barrier}) {
+                ze_check(zeKernelSetIndirectAccess(k, ind), "zeKernelSetIndirectAccess(glm5 ep)");
+            }
+            rt.sync();
+        } else {
+            h_ep_host_ = static_cast<uint8_t*>(rt.alloc_host(ep_host_bytes_, 4096));
+        }
+        ep_peer_->publish_rank(ep_rank_, ep_peer_->p2p ? d_ep_recv_ : nullptr, ep_peer_->p2p ? d_ep_flags_ : nullptr,
+                              ep_peer_->p2p ? nullptr : static_cast<void*>(h_ep_host_), ep_recv_bytes_, slot_rows,
+                              ep_slot_elems_, ep_size_);
+    }
+
+    void link_ep_peers() {
+        if (ep_size_ <= 1) return;
+        if (!ep_peer_) throw std::runtime_error("Fail-closed: glm5_next --ep 2 link without peer coordinator");
+        if (!ep_peer_->p2p) {
+            if (!h_ep_host_ || !ep_peer_->rank_host[1 - ep_rank_]) {
+                throw std::runtime_error("Fail-closed: glm5_next --ep 2 host fallback buffer missing");
+            }
+            ep_peer_->mark_linked(ep_rank_);
+            return;
+        }
+        if (!ep_peer_->rank_recv[0] || !ep_peer_->rank_recv[1] || !ep_peer_->rank_flags[0] || !ep_peer_->rank_flags[1]) {
+            throw std::runtime_error("Fail-closed: glm5_next --ep 2 peer buffers were not published by both ranks");
+        }
+        const uint64_t bufs[2] = {reinterpret_cast<uint64_t>(ep_peer_->rank_recv[0]),
+                                  reinterpret_cast<uint64_t>(ep_peer_->rank_recv[1])};
+        const uint64_t flags[2] = {reinterpret_cast<uint64_t>(ep_peer_->rank_flags[0]),
+                                   reinterpret_cast<uint64_t>(ep_peer_->rank_flags[1])};
+        rt.h2d(d_ep_peer_bufs_, bufs, sizeof(bufs));
+        rt.h2d(d_ep_peer_flags_, flags, sizeof(flags));
+        rt.sync();
+        ep_peer_recv_ = ep_peer_->rank_recv[1 - ep_rank_];
+        const size_t rb = ep_peer_->recv_bytes ? ep_peer_->recv_bytes : ep_recv_bytes_;
+        for (int r = 0; r < 2; ++r) {
+            ze_check(zeContextMakeMemoryResident(rt.context_, rt.device_, ep_peer_->rank_recv[r], rb),
+                     "zeContextMakeMemoryResident(glm5 ep recv)");
+            ze_check(zeContextMakeMemoryResident(rt.context_, rt.device_, ep_peer_->rank_flags[r], 64),
+                     "zeContextMakeMemoryResident(glm5 ep flags)");
+        }
+        ep_peer_->mark_linked(ep_rank_);
+    }
+
+    // out = BF16(acc + bf16(shared)), identical on both ranks once acc holds the ordered FP32 sum.
+    void ep_finish_moe(void* acc, const void* shared, void* out, int M) {
+        const int H = cfg.hidden;
+        rt.launch(k_.moe_finish_shared, (uint32_t)(((size_t)M * (size_t)H + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                  acc, shared, out, M * H);
+    }
+
+    // FP32 AllReduce of the local routed-MoE partial [M, H], then add the shared expert once and round to BF16.
+    // S <= 32 rows: one peer-store kernel; larger prefill calls: tiled d2d + barrier + reduce kernels; host-USM
+    // staging fallback when peer access is unavailable (or XE_PP_NO_P2P=1).
+    void ep_allreduce_routed(void* acc, const void* shared, void* out, int M) {
+        if (ep_size_ <= 1) {
+            ep_finish_moe(acc, shared, out, M);
+            return;
+        }
+        if (M <= 0) return;
+        if (!ep_peer_) throw std::runtime_error("Fail-closed: glm5_next --ep 2 AllReduce without peer coordinator");
+        const int H = cfg.hidden;
+        if (ep_peer_->p2p) {
+            // Align both CPU workers after their independent host/NVMe residency work so neither GPU enters the P2P
+            // spin-wait while the peer is still stalled on cold expert uploads.
+            ep_peer_->host_barrier(2);
+        }
+        if (!ep_peer_->p2p) {
+            if (!h_ep_host_ || !ep_peer_->rank_host[1 - ep_rank_]) {
+                throw std::runtime_error("Fail-closed: glm5_next --ep 2 host fallback buffer missing");
+            }
+            void* peer_host = ep_peer_->rank_host[1 - ep_rank_];
+            for (int r0 = 0; r0 < M; r0 += kDsv41EpArTileRows) {
+                const int tr = std::min(kDsv41EpArTileRows, M - r0);
+                const size_t bytes = (size_t)tr * (size_t)H * sizeof(float);
+                const size_t n = (size_t)tr * (size_t)H;
+                rt.d2h(h_ep_host_, static_cast<uint8_t*>(acc) + (size_t)r0 * (size_t)H * 4, bytes);
+                rt.sync();
+                ep_peer_->host_barrier(2);
+                float* own = reinterpret_cast<float*>(h_ep_host_);
+                const float* peer = reinterpret_cast<const float*>(peer_host);
+                if (ep_rank_ == 0) for (size_t i = 0; i < n; ++i) own[i] = own[i] + peer[i];
+                else for (size_t i = 0; i < n; ++i) own[i] = peer[i] + own[i];
+                ep_peer_->host_barrier(2);
+                rt.h2d(static_cast<uint8_t*>(acc) + (size_t)r0 * (size_t)H * 4, h_ep_host_, bytes);
+            }
+            ep_finish_moe(acc, shared, out, M);
+            return;
+        }
+        if (!d_ep_recv_ || !ep_peer_recv_ || !d_ep_sync_ || !d_ep_peer_bufs_ || !d_ep_peer_flags_) {
+            throw std::runtime_error("Fail-closed: glm5_next --ep 2 peer buffers are not linked");
+        }
+        if (M <= kDsv41EpSmallMaxRows) {
+            ++ep_epoch_;
+            rt.launch(k_.ep_ar_small, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                      reinterpret_cast<float*>(acc), d_ep_peer_bufs_, d_ep_peer_flags_,
+                      reinterpret_cast<uint32_t*>(d_ep_sync_), ep_rank_, M, H, (int)ep_slot_elems_);
+            ep_finish_moe(acc, shared, out, M);
+            return;
+        }
+        for (int r0 = 0; r0 < M; r0 += kDsv41EpArTileRows) {
+            const int tr = std::min(kDsv41EpArTileRows, M - r0);
+            const size_t bytes = (size_t)tr * (size_t)H * sizeof(float);
+            const uint32_t slot = (++ep_epoch_) & 1u;
+            const size_t off = (size_t)slot * ep_slot_elems_;
+            rt.d2d(reinterpret_cast<float*>(ep_peer_recv_) + off,
+                   reinterpret_cast<const float*>(acc) + (size_t)r0 * (size_t)H, bytes);
+            rt.launch(k_.ep_barrier, 1u, 1u, 1u, 1u, 1u, 1u, d_ep_peer_flags_,
+                      reinterpret_cast<uint32_t*>(d_ep_sync_), ep_rank_);
+            const int n_elems = tr * H;
+            const uint32_t gx = (uint32_t)(((size_t)(n_elems >> 2) + 255u) / 256u);
+            rt.launch(k_.ep_reduce, gx, 1u, 1u, 256u, 1u, 1u,
+                      reinterpret_cast<float*>(acc) + (size_t)r0 * (size_t)H,
+                      reinterpret_cast<const float*>(d_ep_recv_) + off, n_elems, ep_rank_);
+        }
+        ep_finish_moe(acc, shared, out, M);
+    }
+
     void init_expert_slab() {
         int sparse_layers = 0;
         uint64_t max_gu_w = 0, max_d_w = 0;
         uint64_t max_gu_aux = 0, max_d_aux = 0;
         const int H = cfg.hidden, I = cfg.moe_intermediate;
+        const int owned_per_layer = glm5_ep_local_experts(cfg.routed_experts, ep_rank_, ep_size_);
+        const int probe_expert = ep_layer() ? ep_rank_ : 0;
         for (int l = lb; l < le; ++l) {
             if (!cfg.is_sparse_mlp(l)) continue;
             ++sparse_layers;
-            const std::string ep = "model.language_model.layers." + std::to_string(l) + ".mlp.experts.0.";
+            const std::string ep = "model.language_model.layers." + std::to_string(l) + ".mlp.experts." +
+                                   std::to_string(probe_expert) + ".";
             if (exl3) {
                 auto scan = [&](const std::string& p, int N, int K, uint64_t& mw) {
                     const TensorView& tt = st.get(p + ".trellis");
@@ -1333,12 +1535,14 @@ struct Glm5NextModel::Impl {
         slab_slot_stride = align256(off);
 
         // Events: raw-stage lanes, then a (ready, free) pair for every wave of one streamed grouped prefill call.
-        const uint32_t max_stream_waves = (uint32_t)((cfg.routed_experts + kStreamBankSlots - 1) / kStreamBankSlots);
+        const uint32_t max_stream_waves = (uint32_t)((owned_per_layer + kStreamBankSlots - 1) / kStreamBankSlots);
         use_bcs = rt.init_copy_engine(kEvStreamBase + 2u * max_stream_waves);
         stream_ev_waves_cap_ = max_stream_waves;
         gpu_repack_ok = exl3 && (H % 128 == 0) && (I % 128 == 0) && k_.exl3_repack_expert != nullptr;
 
-        const int total_stage_experts = sparse_layers * cfg.routed_experts;
+        // --ep 2: each rank owns e % 2 == rank_per_rank experts per sparse layer (144 of 288), so both the VRAM slab
+        // and the host tier are sized for the local shard with zero expert duplication across ranks.
+        const int total_stage_experts = glm5_ep_stage_experts(sparse_layers, cfg.routed_experts, ep_rank_, ep_size_);
         stage_cap_slots = std::max(1, std::min(8, total_stage_experts));
 
         // Pre-allocate small VRAM staging buffers before auto-sizing the main expert slab.
@@ -2130,7 +2334,7 @@ struct Glm5NextModel::Impl {
             push(P * I * 2);                          // moe_gp
             push(P * I * 2);                          // moe_up
             push(P * I * 2);                          // moe_a_d
-            push(P * (size_t)H * 2);                  // moe_yp
+            push((P + (ep_size_ > 1 ? 1u : 0u)) * (size_t)H * 2); // moe_yp (+all-zero combine sentinel row for --ep 2)
             push(P * 4);                              // moe_tok
             push(P * 4);                              // moe_pw
             push(P * 4);                              // moe_ord
@@ -2790,8 +2994,11 @@ struct Glm5NextModel::Impl {
         }
         if (le == cfg.layers) {
             final_norm = upload_bf16_tensor(rt, st.get(root + "norm.weight"));
-            if (exl3) lm_head = load_exl3_linear(rt, st, "lm_head", cfg.vocab, cfg.hidden, opt.io_threads);
-            else lm_head = load_bf16_linear(rt, st, "lm_head", cfg.vocab, cfg.hidden, &stream);
+            // --ep 2: rank 0 owns lm_head (and the layer-N draft block); rank 1 skips both to keep its VRAM for its shard.
+            if (ep_size_ <= 1 || ep_rank_ == 0) {
+                if (exl3) lm_head = load_exl3_linear(rt, st, "lm_head", cfg.vocab, cfg.hidden, opt.io_threads);
+                else lm_head = load_bf16_linear(rt, st, "lm_head", cfg.vocab, cfg.hidden, &stream);
+            }
         }
 
         layers.resize((size_t)cfg.layers);
@@ -2807,6 +3014,8 @@ struct Glm5NextModel::Impl {
             load_mlp(lw, lp, cfg.is_sparse_mlp(l), stream);
         }
         rt.sync();
+        // --ep 2 peer buffers are allocated before the draft block and the expert slab auto-size against free VRAM.
+        if (ep_size_ > 1) setup_ep_alloc();
         // The draft block's weights and caches are allocated before the expert slab auto-sizes itself on free VRAM.
         load_mtp(stream);
         init_expert_slab();
@@ -2986,9 +3195,46 @@ struct Glm5NextModel::Impl {
         moe_flat_.resize((size_t)P);
         moe_tok_ord_pos_.resize((size_t)M);
         moe_pair_pos_.resize((size_t)P);
+        if (ep_layer()) {
+            // Rank-symmetric grouped-path eligibility: both --ep 2 ranks must take the identical grouped-vs-general
+            // decision so their per-layer routed AllReduce sequence can never diverge.
+            for (int p = 0; p < P; ++p) {
+                const int e = ids_h[p];
+                need(e >= 0 && e < E, "router id outside expert range");
+                ++moe_cnt_[(size_t)e];
+            }
+            std::vector<int> all_first((size_t)E + 1, 0);
+            for (int e = 0; e < E; ++e) all_first[(size_t)e + 1] = all_first[(size_t)e] + moe_cnt_[(size_t)e];
+            const auto* ebits_all = layer_expert_bits(layer);
+            int bits_all[3] = {0, 0, 0};
+            int n_all = 0;
+            for (int e = 0; e < E; ++e) {
+                if (moe_cnt_[(size_t)e] == 0) continue;
+                const auto& b = ebits_all[e];
+                if (n_all == 0) {
+                    bits_all[0] = b[0]; bits_all[1] = b[1]; bits_all[2] = b[2];
+                } else if (b[0] != bits_all[0] || b[1] != bits_all[1] || b[2] != bits_all[2]) {
+                    return false;
+                }
+                ++n_all;
+            }
+            if (n_all == 0) return false;
+            const int usable_all = slab_cap_slots - loan_slots_;
+            const bool streaming_all = (stream_slots >= 2 * kStreamBankSlots) && use_bcs &&
+                                       (usable_all >= kStreamBankSlots);
+            const int wave_all = streaming_all ? kStreamBankSlots : std::max(1, std::min(usable_all, n_all));
+            Dsv41Exl3PathCfg pcfg_all;
+            pcfg_all.strip_on = exk.dp_strip_ok && exl3_prefill_i8_;
+            pcfg_all.prefill_i8 = exl3_prefill_i8_;
+            Dsv41MoeLimits lim_all{4096, 512, moe_strip_item_cap()};
+            Dsv41MoePlan full_plan;
+            if (!dsv41_moe_plan(all_first, wave_all, H, I, bits_all, pcfg_all, lim_all, full_plan)) return false;
+            moe_cnt_.assign((size_t)E, 0);
+        }
         for (int p = 0; p < P; ++p) {
             const int e = ids_h[p];
             need(e >= 0 && e < E, "router id outside expert range");
+            if (ep_layer() && !dsv41_ep_owns(e, ep_rank_, ep_size_)) continue;
             ++moe_cnt_[(size_t)e];
         }
         moe_off_.resize((size_t)E + 1);
@@ -2996,11 +3242,21 @@ struct Glm5NextModel::Impl {
         for (int e = 0; e < E; ++e) moe_off_[(size_t)e + 1] = moe_off_[(size_t)e] + moe_cnt_[(size_t)e];
         moe_cur_.resize((size_t)E);
         for (int e = 0; e < E; ++e) moe_cur_[(size_t)e] = moe_off_[(size_t)e];
-        for (int p = 0; p < P; ++p) moe_flat_[(size_t)moe_cur_[(size_t)ids_h[p]]++] = p;
+        for (int p = 0; p < P; ++p) {
+            const int e = ids_h[p];
+            if (ep_layer() && !dsv41_ep_owns(e, ep_rank_, ep_size_)) continue;
+            moe_flat_[(size_t)moe_cur_[(size_t)e]++] = p;
+        }
         moe_uniq_.clear();
         for (int e = 0; e < E; ++e) if (moe_cnt_[(size_t)e] > 0) moe_uniq_.push_back(e);
         const int n_exp = (int)moe_uniq_.size();
-        if (n_exp == 0) return false;
+        if (n_exp == 0) {
+            if (!ep_layer()) return false;
+            // This rank owns no routed expert of the call: its partial is zero; still join the peer AllReduce.
+            rt.memset_zero(moe_acc, (size_t)M * (size_t)H * 4);
+            ep_allreduce_routed(moe_acc, x4, out, M);
+            return true;
+        }
         // VRAM-resident experts first, then the ones that stream from host RAM or disk, each class in ascending
         // expert order: every hit of the call is computed before any upload is waited for. The hits stay pinned for
         // the whole call (until their wave has run), so cold reads never evict a hit that has not computed yet.
@@ -3040,7 +3296,15 @@ struct Glm5NextModel::Impl {
             }
         }
         moe_first_[(size_t)n_exp] = q;
-        need(q == P, "grouped MoE pair count mismatch");
+        const int P_local = q;
+        if (ep_layer()) {
+            // Unowned slots of each token point at the zero-row sentinel P_local (the combine kernels skip it).
+            for (int t = 0; t < M; ++t)
+                for (int j = moe_tok_ord_pos_[(size_t)t]; j < topk; ++j)
+                    pre_old_ord_[(size_t)(t * topk + j)] = P_local;
+        } else {
+            need(q == P, "grouped MoE pair count mismatch");
+        }
 
         const int usable_slots = slab_cap_slots - loan_slots_;
         const bool streaming = (stream_slots >= 2 * kStreamBankSlots) && use_bcs &&
@@ -3061,14 +3325,17 @@ struct Glm5NextModel::Impl {
         int32_t* nt = static_cast<int32_t*>(pre_tok_h);
         float* np = static_cast<float*>(pre_pw_h);
         int32_t* no = static_cast<int32_t*>(pre_ord_h);
-        for (int p = 0; p < P; ++p) {
+        for (int p = 0; p < P_local; ++p) {
             const int dst = pre_plan_.perm[(size_t)p];
             nt[dst] = pre_old_tok_[(size_t)p];
             np[dst] = pre_old_pw_[(size_t)p];
         }
-        for (int i = 0; i < P; ++i) no[i] = pre_plan_.perm[(size_t)pre_old_ord_[(size_t)i]];
-        rt.h2d(pre_tok, nt, (size_t)P * 4);
-        rt.h2d(pre_pw, np, (size_t)P * 4);
+        for (int i = 0; i < P; ++i) {
+            const int v = pre_old_ord_[(size_t)i];
+            no[i] = v < P_local ? pre_plan_.perm[(size_t)v] : P_local;
+        }
+        rt.h2d(pre_tok, nt, (size_t)P_local * 4);
+        rt.h2d(pre_pw, np, (size_t)P_local * 4);
         rt.h2d(pre_ord, no, (size_t)P * 4);
 
         Dsv41MoePrefillKernels kp;
@@ -3265,8 +3532,12 @@ struct Glm5NextModel::Impl {
             for (uint64_t key : pre_wave_hits_[(size_t)w]) hit_keys_.erase(key);
             prepare_upto(w + 3);   // waves w + 1 and w + 2
         }
-        rt.launch(k_.moe_finish_bf16, (uint32_t)((H + 15) / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
-                  moe_acc, x4, out, M, H);
+        if (ep_layer()) {
+            ep_allreduce_routed(moe_acc, x4, out, M);
+        } else {
+            rt.launch(k_.moe_finish_bf16, (uint32_t)((H + 15) / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
+                      moe_acc, x4, out, M, H);
+        }
         return true;
     }
 
@@ -3321,7 +3592,18 @@ struct Glm5NextModel::Impl {
             for (int e = 0; e < E; ++e) moe_cur_[(size_t)e] = moe_off_[(size_t)e];
             for (int p = 0; p < P; ++p) moe_flat_[(size_t)moe_cur_[(size_t)ids_p[p]]++] = p;
             moe_uniq_.clear();
-            for (int e = 0; e < E; ++e) if (moe_cnt_[(size_t)e] > 0) moe_uniq_.push_back(e);
+            for (int e = 0; e < E; ++e) {
+                if (moe_cnt_[(size_t)e] == 0) continue;
+                if (ep_layer() && !dsv41_ep_owns(e, ep_rank_, ep_size_)) continue;
+                moe_uniq_.push_back(e);
+            }
+            if (moe_uniq_.empty()) {
+                // --ep 2: this rank owns no routed expert for any token of the call (its partial is exactly zero).
+                need(ep_layer(), "router selected no experts");
+                rt.memset_zero(moe_acc, (size_t)M * (size_t)cfg.hidden * 4);
+                ep_allreduce_routed(moe_acc, x4, out, M);
+                return;
+            }
 
             moe_hit_.clear();
             moe_miss_.clear();
@@ -3376,6 +3658,17 @@ struct Glm5NextModel::Impl {
                         const int tok = p_orig / topk;
                         h_moe_ord[tok * topk + moe_tok_ord_pos_[(size_t)tok]++] = moe_pair_pos_[(size_t)p_orig];
                     }
+                }
+                if (ep_layer()) {
+                    // Local pairs are 0..p_cur-1; every unowned slot points at the all-zero row p_cur of moe_yp.
+                    for (int t = 0; t < M; ++t)
+                        for (int j = moe_tok_ord_pos_[(size_t)t]; j < topk; ++j)
+                            h_moe_ord[t * topk + j] = p_cur;
+                    for (int p = p_cur; p < P; ++p) {
+                        h_moe_tok[p] = 0;
+                        h_moe_pw[p] = 0.0f;
+                    }
+                    rt.memset_zero((uint8_t*)moe_yp + (size_t)p_cur * (size_t)cfg.hidden * 2, (size_t)cfg.hidden * 2);
                 }
                 rt.h2d(moe_tok, h_moe_tok, (size_t)P * 4);
                 rt.h2d(moe_pw, h_moe_pw, (size_t)P * 4);
@@ -3464,8 +3757,16 @@ struct Glm5NextModel::Impl {
                     prepare_expert_batch(layer, moe_miss_, moe_miss_slots_, &hit_keys_);
                     run_wave_slots(moe_hit_.size() + moe_stream_hosts_.size(), moe_ordered_.size(), moe_miss_slots_);
                 }
-                rt.launch(k_.moe_combine, (uint32_t)(cfg.hidden / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
-                          moe_yp, moe_ord, x4, out, cfg.hidden, topk);
+                if (ep_layer()) {
+                    // Local routed partial in FP32 (sentinel row p_cur reads as exact zero), pair AllReduce, then shared
+                    // expert added once -> BF16 out identically on both ranks.
+                    rt.launch(k_.moe_combine_f32, (uint32_t)(cfg.hidden / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                              moe_yp, moe_ord, moe_acc, cfg.hidden, topk);
+                    ep_allreduce_routed(moe_acc, x4, out, M);
+                } else {
+                    rt.launch(k_.moe_combine, (uint32_t)(cfg.hidden / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
+                              moe_yp, moe_ord, x4, out, cfg.hidden, topk);
+                }
                 return;
             }
         }
@@ -3515,6 +3816,7 @@ struct Glm5NextModel::Impl {
         for (int m = 0; m < M; ++m) {
             for (int k = 0; k < topk; ++k) {
                 const int v = ids_p[(size_t)m * (size_t)topk + (size_t)k];
+                if (ep_layer() && !dsv41_ep_owns(v, ep_rank_, ep_size_)) continue;
                 moe_uniq_.push_back(v);
                 if (M > 1) {
                     auto& rv = rows_by_expert[(size_t)v];
@@ -3524,7 +3826,12 @@ struct Glm5NextModel::Impl {
         }
         std::sort(moe_uniq_.begin(), moe_uniq_.end());
         moe_uniq_.erase(std::unique(moe_uniq_.begin(), moe_uniq_.end()), moe_uniq_.end());
-        need(!moe_uniq_.empty(), "router selected no experts");
+        if (moe_uniq_.empty()) {
+            need(ep_layer(), "router selected no experts");
+            // Unowned rank: acc is already zero; join the AllReduce and add the shared expert once.
+            ep_allreduce_routed(acc, shared, out, M);
+            return;
+        }
 
         const size_t max_batch = (size_t)std::max(1, slab_cap_slots);
         moe_ordered_.clear();
@@ -3565,8 +3872,12 @@ struct Glm5NextModel::Impl {
                           acc, stage, ids_dev, w_dev, e, topk, H);
             }
         }
-        rt.launch(k_.moe_finish_shared, (uint32_t)((M * H + 255) / 256), 1u, 1u,
-                  256u, 1u, 1u, acc, shared, out, M * H);
+        if (ep_layer()) {
+            ep_allreduce_routed(acc, shared, out, M);
+        } else {
+            rt.launch(k_.moe_finish_shared, (uint32_t)((M * H + 255) / 256), 1u, 1u,
+                      256u, 1u, 1u, acc, shared, out, M * H);
+        }
     }
 
     // The normalized attention input `x` (x2) feeds many projections per layer. Every projection scratch
@@ -4177,6 +4488,7 @@ struct Glm5NextModel::Impl {
 
     void load_mtp(SafetensorsStore::H2DStream& stream) {
         if (le != cfg.layers || opt.mtp_disable) return;
+        if (ep_size_ > 1 && ep_rank_ != 0) return;   // --ep 2: the layer-N draft block runs on rank 0 only
         const bool bundled = cfg.has_mtp();
         const bool sidecar = !opt.mtp_weights_dir.empty();
         if (!bundled && !sidecar) return;
@@ -4626,8 +4938,9 @@ struct Glm5NextModel::Impl {
             return -1;
         }
         mtp_capture(M, start_pos);
-        // An intermediate prompt chunk needs neither logits nor its argmax: skip the LM head and its sync.
-        const int tok = skip_logits ? -1 : finish_logits(M, logits, all_logits);
+        // An intermediate prompt chunk needs neither logits nor its argmax: skip the LM head and its sync. Under --ep 2
+        // only rank 0 owns lm_head and produces tokens; rank 1 runs the layer stack and join the AllReduces.
+        const int tok = (skip_logits || (ep_size_ > 1 && ep_rank_ != 0)) ? -1 : finish_logits(M, logits, all_logits);
         if (rollback_snapshot_this_call_) {
             snap_valid_ = true;
             rollback_snapshot_this_call_ = false;
@@ -4731,8 +5044,10 @@ Glm5NextModel::Glm5NextModel(const std::string& model_dir, const Glm5NextOptions
     cfg_.validate();
     lb_ = opt.layer_begin;
     le_ = opt.layer_end < 0 ? cfg_.layers : opt.layer_end;
-    // Stage 0 validates the NextN sidecar once; later pipeline stages share the same option.
-    if (!opt.mtp_weights_dir.empty() && lb_ == 0) (void)validate_mtp_sidecar(cfg_, opt.mtp_weights_dir);
+    // Stage 0 validates the NextN sidecar once; later pipeline stages share the same option. Under --ep 2 only rank 0
+    // loads the layer-N draft block.
+    if (!opt.mtp_weights_dir.empty() && lb_ == 0 && (opt.ep_size <= 1 || opt.ep_rank == 0))
+        (void)validate_mtp_sidecar(cfg_, opt.mtp_weights_dir);
     impl_ = std::make_unique<Impl>(*rt_, cfg_, opt_, lb_, le_);
     impl_->load_all(model_dir);
     impl_->prepare_indexer_tail_state();
@@ -4747,8 +5062,10 @@ Glm5NextModel::Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const 
     cfg_.validate();
     lb_ = opt.layer_begin;
     le_ = opt.layer_end < 0 ? cfg_.layers : opt.layer_end;
-    // Stage 0 validates the NextN sidecar once; later pipeline stages share the same option.
-    if (!opt.mtp_weights_dir.empty() && lb_ == 0) (void)validate_mtp_sidecar(cfg_, opt.mtp_weights_dir);
+    // Stage 0 validates the NextN sidecar once; later pipeline stages share the same option. Under --ep 2 only rank 0
+    // loads the layer-N draft block.
+    if (!opt.mtp_weights_dir.empty() && lb_ == 0 && (opt.ep_size <= 1 || opt.ep_rank == 0))
+        (void)validate_mtp_sidecar(cfg_, opt.mtp_weights_dir);
     impl_ = std::make_unique<Impl>(*rt_, cfg_, opt_, lb_, le_);
     impl_->load_all(model_dir);
     impl_->prepare_indexer_tail_state();
@@ -4838,6 +5155,8 @@ bool Glm5NextModel::link_inbox_ready(size_t bytes) const {
     return impl_->link_consumer_.load() && impl_->x_hc_link != nullptr && impl_->x_hc_link_bytes >= bytes;
 }
 
+void Glm5NextModel::link_ep_peers() { impl_->link_ep_peers(); }
+
 std::string Glm5NextModel::describe() const {
     const Glm5MemoryEstimate mem = glm5_estimate_bf16_memory(cfg_);
     return "glm5_next layers=" + std::to_string(cfg_.layers) +
@@ -4866,14 +5185,122 @@ std::string Glm5NextModel::prefill_features() const {
            " mhc=" + (impl_->hc_xmx_enable_ ? "xmx" : "scalar");
 }
 
+// Persistent two-rank worker pool for --ep 2: one reusable std::thread per rank, so a decode/verify step or prefill
+// chunk never spawns a thread. Each submission runs rank 0 and rank 1 jobs concurrently; both are joined before an
+// exception is rethrown so the peer never runs while the caller unwinds.
+class Glm5EpWorkers {
+public:
+    explicit Glm5EpWorkers(Dsv41EpPeer* peer) : peer_(peer) {
+        for (int i = 0; i < 2; ++i) {
+            w_[i].th = std::thread([this, i] { run_worker(i); });
+        }
+    }
+    ~Glm5EpWorkers() { stop(); }
+    Glm5EpWorkers(const Glm5EpWorkers&) = delete;
+    Glm5EpWorkers& operator=(const Glm5EpWorkers&) = delete;
+
+    void run(std::function<void()> rank0_job, std::function<void()> rank1_job) {
+        submit(0, std::move(rank0_job));
+        submit(1, std::move(rank1_job));
+        std::exception_ptr e0 = wait(0);
+        std::exception_ptr e1 = wait(1);
+        if (e0 || e1) {
+            if (peer_) peer_->notify_failure();
+            if (e0) std::rethrow_exception(e0);
+            std::rethrow_exception(e1);
+        }
+    }
+
+private:
+    struct Worker {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::function<void()> job;
+        uint64_t req = 0, done = 0;
+        std::exception_ptr err;
+        bool stop = false;
+    };
+    Dsv41EpPeer* peer_ = nullptr;
+    Worker w_[2];
+
+    void submit(int i, std::function<void()> fn) {
+        Worker& w = w_[i];
+        {
+            std::lock_guard<std::mutex> lk(w.mu);
+            if (w.stop) throw std::runtime_error("glm5_next: EP worker stopped");
+            w.job = std::move(fn);
+            w.err = nullptr;
+            ++w.req;
+        }
+        w.cv.notify_one();
+    }
+    std::exception_ptr wait(int i) {
+        Worker& w = w_[i];
+        std::unique_lock<std::mutex> lk(w.mu);
+        w.cv.wait(lk, [&] { return w.done >= w.req || w.stop; });
+        return w.err;
+    }
+    void run_worker(int i) {
+        Worker& w = w_[i];
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lk(w.mu);
+                w.cv.wait(lk, [&] { return w.stop || w.req > w.done; });
+                if (w.stop && w.req <= w.done) return;
+                job = std::move(w.job);
+            }
+            std::exception_ptr err;
+            try {
+                if (job) job();
+            } catch (...) {
+                err = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lk(w.mu);
+                w.job = nullptr;
+                w.err = err;
+                ++w.done;
+            }
+            if (err && peer_) peer_->notify_failure();
+            w.cv.notify_all();
+        }
+    }
+    void stop() noexcept {
+        for (int i = 0; i < 2; ++i) {
+            {
+                std::lock_guard<std::mutex> lk(w_[i].mu);
+                w_[i].stop = true;
+            }
+            w_[i].cv.notify_all();
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (w_[i].th.joinable()) {
+                try { w_[i].th.join(); } catch (...) {}
+            }
+        }
+    }
+};
+
+void Glm5NextPipeline::ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job) {
+    if (!ep_workers_) throw std::runtime_error("glm5_next: EP worker pool is not initialized");
+    ep_workers_->run(std::move(rank0_job), std::move(rank1_job));
+}
+
 Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextPipelineOptions& opt)
     : opt_(opt) {
+    if (opt.ep != 1 && opt.ep != 2) {
+        throw std::runtime_error("Fail-closed: glm5_next --ep must be 1 or 2 (got " + std::to_string(opt.ep) + ")");
+    }
+    const bool ep_mode = opt.ep == 2;
     int pp = opt.pp;
     if (pp == 0) pp = opt.devices.size() >= 2 ? 2 : 1;
     if (pp != 1 && pp != 2) throw std::runtime_error("glm5_next supports --pp 1, --pp 2, or --pp auto");
-    std::vector<int> devs = opt.devices;
-    if (devs.empty()) devs.push_back(opt.model.device);
-    while ((int)devs.size() < pp) devs.push_back(devs.back());
+    if (ep_mode && pp > 1) {
+        throw std::runtime_error("Fail-closed: --ep 2 cannot combine with --pp " + std::to_string(pp) +
+                                 " (expert parallelism runs every layer on both GPUs)");
+    }
     const Glm5NextConfig cfg = Glm5NextConfig::from_file(model_dir + "/config.json");
     cfg.validate();
     const int dense_prefix = std::clamp(cfg.first_k_dense_replace, 0, cfg.layers);
@@ -4881,30 +5308,87 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
     const int pp2_split = (moe_layers >= 2 && cfg.layers >= 2)
                               ? std::clamp(dense_prefix + (moe_layers + 1) / 2, 1, cfg.layers - 1)
                               : (cfg.layers + 1) / 2;
-    for (int stage = 0; stage < pp; ++stage) {
-        runtimes_.push_back(std::make_unique<L0Runtime>(devs[(size_t)stage],
-                                                         stage == 0 ? nullptr : runtimes_.front()->context_));
-        runtimes_.back()->force_spirv_ = opt.force_spirv;
-        Glm5NextOptions mo = opt.model;
-        mo.device = devs[(size_t)stage];
-        if (opt.host_budget_bytes > 0) mo.expert_host_bytes = opt.host_budget_bytes / (uint64_t)pp;
-        mo.host_tier_disabled = opt.host_tier_disabled || opt.model.host_tier_disabled;
-        mo.layer_begin = stage == 0 ? 0 : pp2_split;
-        mo.layer_end = stage + 1 == pp ? cfg.layers : pp2_split;
-        if (pp == 1) { mo.layer_begin = 0; mo.layer_end = cfg.layers; }
-        stages_.push_back(std::make_unique<Glm5NextModel>(*runtimes_.back(), model_dir, mo));
-    }
-    // Stage hand-off: device to device when both cards sit in one Level Zero context and can reach each other,
-    // else the pinned host relay (also with XE_PP_NO_P2P=1, or when the events cannot be created).
-    if (stages_.size() == 2 && glm5_link_env_ok() &&
-        L0Runtime::can_access_peer(*runtimes_[(size_t)0], *runtimes_[(size_t)1])) {
-        try {
-            peer_p2p_ = setup_link();
-        } catch (const std::exception&) {
-            peer_p2p_ = false;
+    std::vector<int> devs = opt.devices;
+    if (ep_mode) {
+        if (devs.empty()) {
+            const int nd = (int)L0Runtime::probe_devices().size();
+            for (int d = 0; d < nd; ++d) devs.push_back(d);
         }
-        if (!peer_p2p_) {
-            std::fprintf(stderr, "[glm5_next] stage hand-off over P2P unavailable: pinned host relay\n");
+        if (devs.size() < 2) {
+            throw std::runtime_error("Fail-closed: --ep 2 requires 2 devices (found " + std::to_string(devs.size()) + ")");
+        }
+        if (devs.size() > 2) devs.resize(2);
+        if (cfg.routed_experts < 2) {
+            throw std::runtime_error("Fail-closed: glm5_next --ep 2 needs at least 2 routed experts per layer");
+        }
+        if (cfg.hidden % 256 != 0) {
+            throw std::runtime_error("Fail-closed: glm5_next --ep 2 needs hidden_size divisible by 256 (got " +
+                                     std::to_string(cfg.hidden) + ")");
+        }
+        for (int r = 0; r < 2; ++r) {
+            runtimes_.push_back(std::make_unique<L0Runtime>(devs[(size_t)r],
+                                                             r == 0 ? nullptr : runtimes_.front()->context_));
+            runtimes_.back()->force_spirv_ = opt.force_spirv;
+        }
+        // Pure Expert Parallelism: both ranks run the full layer stack with interleaved routed-expert shards. The host
+        // expert-tier budget splits 50/50 across the ranks (each owns half of the routed experts, no duplication);
+        // rank 0 additionally owns lm_head and the layer-N NextN draft block, rank 1 skips both.
+        const uint64_t host_total = opt.host_budget_bytes > 0 ? opt.host_budget_bytes : opt.model.expert_host_bytes;
+        const uint64_t host_each = glm5_ep_host_budget_per_rank(host_total, 2);
+        ep_peer_.size = 2;
+        ep_peer_.p2p = L0Runtime::can_access_peer(*runtimes_[0], *runtimes_[1]);
+        if (const char* e = std::getenv("XE_PP_NO_P2P"); e && *e && std::string(e) != "0") ep_peer_.p2p = false;
+        for (int r = 0; r < 2; ++r) {
+            Glm5NextOptions mo = opt.model;
+            mo.device = devs[(size_t)r];
+            mo.layer_begin = 0;
+            mo.layer_end = cfg.layers;
+            mo.ep_size = 2;
+            mo.ep_rank = r;
+            mo.ep_peer = &ep_peer_;
+            mo.expert_host_bytes = host_each;
+            mo.host_tier_disabled = opt.host_tier_disabled || opt.model.host_tier_disabled;
+            if (r == 1) {
+                // Rank 0 owns lm_head and the layer-N NextN draft block; rank 1 keeps all VRAM for its expert shard.
+                mo.mtp_weights_dir.clear();
+                mo.mtp_disable = true;
+            }
+            stages_.push_back(std::make_unique<Glm5NextModel>(*runtimes_[(size_t)r], model_dir, mo));
+        }
+        for (auto& s : stages_) s->link_ep_peers();
+        ep_workers_ = std::make_unique<Glm5EpWorkers>(&ep_peer_);
+        ep_mode_ = true;
+        std::fprintf(stderr,
+                     "[glm5_next] ep=2/2 2 ranks, full %d-layer stack on 2 GPUs, routed experts split e%%2, AllReduce: %s\n",
+                     cfg.layers, ep_peer_.p2p ? "p2p=on (P2P peer-store/tiled d2d)" : "p2p=host_fallback (host-USM staging)");
+    } else {
+        if (devs.empty()) devs.push_back(opt.model.device);
+        while ((int)devs.size() < pp) devs.push_back(devs.back());
+        for (int stage = 0; stage < pp; ++stage) {
+            runtimes_.push_back(std::make_unique<L0Runtime>(devs[(size_t)stage],
+                                                             stage == 0 ? nullptr : runtimes_.front()->context_));
+            runtimes_.back()->force_spirv_ = opt.force_spirv;
+            Glm5NextOptions mo = opt.model;
+            mo.device = devs[(size_t)stage];
+            if (opt.host_budget_bytes > 0) mo.expert_host_bytes = opt.host_budget_bytes / (uint64_t)pp;
+            mo.host_tier_disabled = opt.host_tier_disabled || opt.model.host_tier_disabled;
+            mo.layer_begin = stage == 0 ? 0 : pp2_split;
+            mo.layer_end = stage + 1 == pp ? cfg.layers : pp2_split;
+            if (pp == 1) { mo.layer_begin = 0; mo.layer_end = cfg.layers; }
+            stages_.push_back(std::make_unique<Glm5NextModel>(*runtimes_.back(), model_dir, mo));
+        }
+        // Stage hand-off: device to device when both cards sit in one Level Zero context and can reach each other,
+        // else the pinned host relay (also with XE_PP_NO_P2P=1, or when the events cannot be created).
+        if (stages_.size() == 2 && glm5_link_env_ok() &&
+            L0Runtime::can_access_peer(*runtimes_[(size_t)0], *runtimes_[(size_t)1])) {
+            try {
+                peer_p2p_ = setup_link();
+            } catch (const std::exception&) {
+                peer_p2p_ = false;
+            }
+            if (!peer_p2p_) {
+                std::fprintf(stderr, "[glm5_next] stage hand-off over P2P unavailable: pinned host relay\n");
+            }
         }
     }
     // Community EXL3 repacks stripped layer 45. Tell the user how to get the draft block back (MIT-licensed upstream).
@@ -5001,6 +5485,9 @@ bool Glm5NextPipeline::setup_link() {
 }
 
 Glm5NextPipeline::~Glm5NextPipeline() {
+    if (ep_workers_) {
+        try { ep_workers_.reset(); } catch (...) {}
+    }
     for (auto& r : runtimes_) {
         try { r->sync(); } catch (...) {}
     }
@@ -5017,6 +5504,15 @@ int Glm5NextPipeline::max_seq_len() const { return stages_.front()->max_seq_len(
 
 int Glm5NextPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits,
                               bool all_logits, bool skip_logits) {
+    if (ep_mode_) {
+        int tok = -1;
+        ep_parallel([&] {
+            tok = stages_[0]->forward_stage(tokens, pos, nullptr, logits, all_logits, skip_logits);
+        }, [&] {
+            (void)stages_[1]->forward_stage(tokens, pos, nullptr, nullptr, false, true);
+        });
+        return tok;
+    }
     Glm5StageState io;
     if (stages_.size() > 1) {
         const size_t elems = (size_t)tokens.size() * kHc * (size_t)config().hidden;
@@ -5031,14 +5527,20 @@ int Glm5NextPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::
     return tok;
 }
 
-bool Glm5NextPipeline::has_mtp() const { return !stages_.empty() && stages_.back()->has_mtp(); }
+bool Glm5NextPipeline::has_mtp() const {
+    if (stages_.empty()) return false;
+    return ep_mode_ ? stages_.front()->has_mtp() : stages_.back()->has_mtp();
+}
 
 int Glm5NextPipeline::mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts) {
     if (!has_mtp()) throw std::runtime_error("Fail-closed glm5_next: no layer-45 draft block is loaded");
-    return stages_.back()->mtp_propose(hist, pos, k, out_drafts);
+    return (ep_mode_ ? stages_.front() : stages_.back())->mtp_propose(hist, pos, k, out_drafts);
 }
 
-std::string Glm5NextPipeline::mtp_stats() const { return has_mtp() ? stages_.back()->mtp_stats() : std::string(); }
+std::string Glm5NextPipeline::mtp_stats() const {
+    if (!has_mtp()) return std::string();
+    return (ep_mode_ ? stages_.front() : stages_.back())->mtp_stats();
+}
 
 int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std::vector<float>* logits,
                               bool capture_mtp, const std::function<bool()>& abort_fn) {
@@ -5046,7 +5548,7 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
     reset();
     // A previous sequence may have stopped with a hand-off in flight: start from a clean handshake.
     stages_.front()->link_reset();
-    if (capture_mtp && has_mtp()) stages_.back()->mtp_begin((int)prompt.size());
+    if (capture_mtp && has_mtp()) (ep_mode_ ? stages_.front() : stages_.back())->mtp_begin((int)prompt.size());
     const int n_prompt = (int)prompt.size();
     int step = (chunk <= 0) ? Glm5NextModel::kMaxPrefill : std::min(chunk, Glm5NextModel::kMaxPrefill);
     step = std::min(step, n_prompt);
@@ -5077,6 +5579,24 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
         throw;
     }
     int tok = -1;
+    if (ep_mode_) {
+        // Both ranks process every prompt chunk concurrently (same tokens/positions, peer AllReduce in each layer);
+        // rank 0 runs the output head on the last chunk, rank 1 skips lm_head and the draft block.
+        int pos = 0;
+        while (pos < n_prompt) {
+            if (abort_fn && abort_fn()) return -1;
+            const int n = std::min(step, n_prompt - pos);
+            std::vector<int32_t> part(prompt.begin() + pos, prompt.begin() + pos + n);
+            const bool last = pos + n == n_prompt;
+            ep_parallel([&] {
+                tok = stages_[0]->forward_stage(part, pos, nullptr, last ? logits : nullptr, false, !last);
+            }, [&] {
+                (void)stages_[1]->forward_stage(part, pos, nullptr, nullptr, false, true);
+            });
+            pos += n;
+        }
+        return tok;
+    }
     if (depth <= 1) {
         int pos = 0;
         while (pos < n_prompt) {
@@ -5141,14 +5661,34 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
 }
 
 void Glm5NextPipeline::rollback(int keep_pos) {
+    if (ep_mode_) {
+        ep_parallel([&] { stages_[0]->rollback(keep_pos); }, [&] { stages_[1]->rollback(keep_pos); });
+        return;
+    }
     for (auto& s : stages_) s->rollback(keep_pos);
 }
 
 void Glm5NextPipeline::reset() {
+    if (ep_mode_) {
+        ep_parallel([&] { stages_[0]->reset(); }, [&] { stages_[1]->reset(); });
+        return;
+    }
     for (auto& s : stages_) s->reset();
 }
 
 std::string Glm5NextPipeline::describe() const {
+    if (ep_mode_) {
+        std::string out = "ep=2/2 2 ranks (full " + std::to_string(config().layers) +
+                          " layers each, routed experts e%2) | AllReduce " +
+                          (ep_peer_.p2p ? "p2p=on" : "p2p=host_fallback");
+        for (size_t i = 0; i < stages_.size(); ++i) {
+            out += " | r" + std::to_string(i) + "=[0," + std::to_string(stages_[i]->layer_end()) + ") " +
+                   stages_[i]->describe();
+        }
+        out += " | prefill: " + stages_.front()->prefill_features();
+        if (has_mtp()) out += " mtp=layer" + std::to_string(config().layers);
+        return out;
+    }
     std::string out = stages_.front()->describe() + " pp=" + std::to_string(num_stages());
     if (num_stages() > 1) out += peer_p2p_ ? " | stage hand-off: P2P" : " | stage hand-off: pinned host";
     out += " | prefill: " + stages_.front()->prefill_features();
