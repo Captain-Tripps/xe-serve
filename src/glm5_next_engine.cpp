@@ -540,8 +540,8 @@ struct Glm5NextModel::Impl {
     void* kda_beta = nullptr;
     void* hc_split = nullptr;
     bool kda_prep_enable_ = true;
-    bool kda_nobar_enable_ = false;   // XE_GLM5_KDA_NOBAR=1: barrier-free recurrence (needs the prepped path)
-    bool sa32_enable_ = false;        // XE_GLM5_SA32=1: 256-GRF 32-head sparse attention for prefill (M >= 32)
+    bool kda_nobar_enable_ = true;    // XE_GLM5_KDA_NOBAR=0: fallback to SLM-barrier prepped KDA recurrence
+    bool sa32_enable_ = true;         // XE_GLM5_SA32=0: fallback to 128-GRF sparse attention for prefill (M >= 32)
     bool mla_xmx_enable_ = true;
     bool hc_split_enable_ = true;
     void* sink_neg = nullptr;
@@ -2251,10 +2251,14 @@ struct Glm5NextModel::Impl {
             if (s == "1") return true;
             throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + s + "')");
         };
+        const bool kda_nobar_explicit = std::getenv("XE_GLM5_KDA_NOBAR") != nullptr &&
+                                        std::getenv("XE_GLM5_KDA_NOBAR")[0] != '\0';
+        const bool sa32_explicit = std::getenv("XE_GLM5_SA32") != nullptr &&
+                                   std::getenv("XE_GLM5_SA32")[0] != '\0';
         kda_prep_enable_ = env_flag("XE_GLM5_KDA_PREP", true);
         mla_xmx_enable_ = env_flag("XE_GLM5_MLA_XMX", true);
-        kda_nobar_enable_ = env_flag("XE_GLM5_KDA_NOBAR", false);
-        sa32_enable_ = env_flag("XE_GLM5_SA32", false);
+        kda_nobar_enable_ = env_flag("XE_GLM5_KDA_NOBAR", true);
+        sa32_enable_ = env_flag("XE_GLM5_SA32", true);
         hc_split_enable_ = env_flag("XE_DSV41_HC_SPLIT", true);
         if (exl3) exk.load(rt, opt.kernel_dir);
         if (!exl3_dp_enable_) {
@@ -2269,11 +2273,15 @@ struct Glm5NextModel::Impl {
         if (mla_xmx_enable_) mla_xmx_enable_ = k_.mla_qback_xmx && k_.mla_vproj_xmx;
         if (kda_nobar_enable_) {
             kda_nobar_enable_ = kda_prep_enable_ && k_.kda_step_nobar_small && k_.kda_step_nobar;
-            if (!kda_nobar_enable_) std::fprintf(stderr, "[glm5_next] XE_GLM5_KDA_NOBAR ignored: needs the prepped KDA path and the nobar kernel in the pack\n");
+            if (!kda_nobar_enable_ && kda_nobar_explicit) {
+                std::fprintf(stderr, "[glm5_next] XE_GLM5_KDA_NOBAR ignored: needs the prepped KDA path and the nobar kernel in the pack\n");
+            }
         }
         if (sa32_enable_ && !k_.sparse_attn32) {
             sa32_enable_ = false;
-            std::fprintf(stderr, "[glm5_next] XE_GLM5_SA32 ignored: 256-GRF dsv41_sparse_attn is not in the pack\n");
+            if (sa32_explicit) {
+                std::fprintf(stderr, "[glm5_next] XE_GLM5_SA32 ignored: 256-GRF dsv41_sparse_attn is not in the pack\n");
+            }
         }
         if (hc_split_enable_) hc_split_enable_ = k_.hc_mix_split_p1 && k_.hc_mix_split_p2;
         grouped_prefill_ok_ = false;
@@ -3577,6 +3585,11 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
     while ((int)devs.size() < pp) devs.push_back(devs.back());
     const Glm5NextConfig cfg = Glm5NextConfig::from_file(model_dir + "/config.json");
     cfg.validate();
+    const int dense_prefix = std::clamp(cfg.first_k_dense_replace, 0, cfg.layers);
+    const int moe_layers = cfg.layers - dense_prefix;
+    const int pp2_split = (moe_layers >= 2 && cfg.layers >= 2)
+                              ? std::clamp(dense_prefix + (moe_layers + 1) / 2, 1, cfg.layers - 1)
+                              : (cfg.layers + 1) / 2;
     for (int stage = 0; stage < pp; ++stage) {
         runtimes_.push_back(std::make_unique<L0Runtime>(devs[(size_t)stage],
                                                          stage == 0 ? nullptr : runtimes_.front()->context_));
@@ -3585,8 +3598,8 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
         mo.device = devs[(size_t)stage];
         if (opt.host_budget_bytes > 0) mo.expert_host_bytes = opt.host_budget_bytes / (uint64_t)pp;
         mo.host_tier_disabled = opt.host_tier_disabled || opt.model.host_tier_disabled;
-        mo.layer_begin = stage == 0 ? 0 : (cfg.layers + 1) / 2;
-        mo.layer_end = stage + 1 == pp ? cfg.layers : (cfg.layers + 1) / 2;
+        mo.layer_begin = stage == 0 ? 0 : pp2_split;
+        mo.layer_end = stage + 1 == pp ? cfg.layers : pp2_split;
         if (pp == 1) { mo.layer_begin = 0; mo.layer_end = cfg.layers; }
         stages_.push_back(std::make_unique<Glm5NextModel>(*runtimes_.back(), model_dir, mo));
     }
