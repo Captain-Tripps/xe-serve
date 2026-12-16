@@ -3802,6 +3802,7 @@ struct Glm5NextModel::Impl {
     // tables of these rows, ids_dev / w_dev their device copies; acc [M, H] FP32, shared and out [M, H] BF16.
     void sparse_mlp_general(int layer, const void* x, void* out, int M, const int32_t* ids_p,
                             const float* w_p, const int32_t* ids_dev, const float* w_dev, float* acc, void* shared) {
+        (void)w_p;
         const int topk = cfg.experts_per_token;
         const int E = cfg.routed_experts;
         const int H = cfg.hidden;
