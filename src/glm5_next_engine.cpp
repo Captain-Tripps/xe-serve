@@ -3461,6 +3461,8 @@ Glm5NextModel::Glm5NextModel(const std::string& model_dir, const Glm5NextOptions
     cfg_.validate();
     lb_ = opt.layer_begin;
     le_ = opt.layer_end < 0 ? cfg_.layers : opt.layer_end;
+    // Stage 0 validates the NextN sidecar once; later pipeline stages share the same option.
+    if (!opt.mtp_weights_dir.empty() && lb_ == 0) (void)validate_mtp_sidecar(cfg_, opt.mtp_weights_dir);
     impl_ = std::make_unique<Impl>(*rt_, cfg_, opt_, lb_, le_);
     impl_->load_all(model_dir);
     impl_->prepare_indexer_tail_state();
@@ -3475,6 +3477,8 @@ Glm5NextModel::Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const 
     cfg_.validate();
     lb_ = opt.layer_begin;
     le_ = opt.layer_end < 0 ? cfg_.layers : opt.layer_end;
+    // Stage 0 validates the NextN sidecar once; later pipeline stages share the same option.
+    if (!opt.mtp_weights_dir.empty() && lb_ == 0) (void)validate_mtp_sidecar(cfg_, opt.mtp_weights_dir);
     impl_ = std::make_unique<Impl>(*rt_, cfg_, opt_, lb_, le_);
     impl_->load_all(model_dir);
     impl_->prepare_indexer_tail_state();
@@ -3485,12 +3489,10 @@ Glm5NextModel::Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const 
 
 Glm5NextModel::~Glm5NextModel() { impl_.reset(); }
 
-Glm5ValidateReport Glm5NextModel::validate(const std::string& model_dir) {
-    Glm5ValidateReport out;
-    const Glm5NextConfig cfg = Glm5NextConfig::from_file(model_dir + "/config.json");
-    cfg.validate();
+namespace {
+std::vector<Glm5TensorInfo> read_tensor_infos(const std::string& dir) {
     SafetensorsStore st;
-    st.open_dir(model_dir);
+    st.open_dir(dir);
     std::vector<Glm5TensorInfo> infos;
     infos.reserve(st.num_tensors());
     for (const auto& kv : st.tensors()) {
@@ -3501,6 +3503,19 @@ Glm5ValidateReport Glm5NextModel::validate(const std::string& model_dir) {
         ti.nbytes = kv.second.nbytes;
         infos.push_back(std::move(ti));
     }
+    return infos;
+}
+} // namespace
+
+Glm5SchemaReport Glm5NextModel::validate_mtp_sidecar(const Glm5NextConfig& cfg, const std::string& sidecar_dir) {
+    return glm5_validate_mtp_sidecar(cfg, read_tensor_infos(sidecar_dir));
+}
+
+Glm5ValidateReport Glm5NextModel::validate(const std::string& model_dir) {
+    Glm5ValidateReport out;
+    const Glm5NextConfig cfg = Glm5NextConfig::from_file(model_dir + "/config.json");
+    cfg.validate();
+    const std::vector<Glm5TensorInfo> infos = read_tensor_infos(model_dir);
     out.schema = glm5_validate_text_schema(cfg, infos);
     out.memory = glm5_estimate_bf16_memory(cfg);
     out.summary = "tensors=" + std::to_string(out.schema.required_tensors) +

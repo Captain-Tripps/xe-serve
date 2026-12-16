@@ -128,6 +128,14 @@ struct Glm5SchemaReport {
 // malformed required tensor throws.
 Glm5SchemaReport glm5_validate_text_schema(const Glm5NextConfig& cfg, const std::vector<Glm5TensorInfo>& tensors);
 
+// Validates an optional official NextN (layer `cfg.layers`) sidecar for a checkpoint whose config and tensors
+// stripped the draft block (num_nextn_predict_layers == 0, as in the community EXL3 repacks; zai-org/GLM-5.3-Flash
+// ships it as FP8 + BF16). `tensors` may be the whole official checkpoint or an extract of layer N: tensors
+// outside layer N are ignored, every layer-N tensor the draft block needs must be present with the exact dtype
+// and shape. Fails closed when the config already carries MTP weights (two sources would be ambiguous) or when
+// the sidecar has no layer-N tensors.
+Glm5SchemaReport glm5_validate_mtp_sidecar(const Glm5NextConfig& cfg, const std::vector<Glm5TensorInfo>& tensors);
+
 struct Glm5MemoryEstimate {
     uint64_t embedding_bytes = 0;
     uint64_t dense_attention_bytes = 0;

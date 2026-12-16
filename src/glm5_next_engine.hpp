@@ -29,6 +29,9 @@ struct Glm5NextOptions {
     int layer_begin = 0;
     int layer_end = -1;                 // half-open stage range; -1 = num_hidden_layers
     uint64_t vram_reserve_bytes = 0;
+    // Optional official NextN draft-block sidecar for checkpoints that stripped layer N (empty = none). The
+    // sidecar is validated fail-closed at load; speculative drafting itself stays gated off in this slice.
+    std::string mtp_weights_dir;
     bool verbose = false;
 };
 
@@ -62,6 +65,8 @@ public:
 
     // Validates config + complete tensor schema without constructing a GPU runtime.
     static Glm5ValidateReport validate(const std::string& model_dir);
+    // Reads the safetensors headers of `sidecar_dir` and validates its layer-N NextN tensors against `cfg`.
+    static Glm5SchemaReport validate_mtp_sidecar(const Glm5NextConfig& cfg, const std::string& sidecar_dir);
 
     // Batch-1 forward. start_pos == 0 is prefill; otherwise one decode row or a verify block.
     // logits is [vocab] or [S*vocab] when all_logits. Returns the greedy token of the last row.

@@ -353,6 +353,82 @@ void expect_exl3_or_raw_linear(const SchemaLookup& lookup, Glm5SchemaReport& rep
     }
 }
 
+void validate_mlp_tensors(const Glm5NextConfig& cfg, const SchemaLookup& lookup, Glm5SchemaReport& report,
+                         bool sparse_mlp, const std::string& lp) {
+    const bool exl3 = cfg.quant == Glm5QuantKind::Exl3Mul1;
+    const char* aux16 = exl3 ? "F16" : "BF16";
+    const int64_t H = cfg.hidden;
+    const int64_t di = cfg.dense_intermediate;
+    const int64_t mi = cfg.moe_intermediate;
+    if (!sparse_mlp) {
+        for (const char* p : {"gate_proj", "up_proj"}) {
+            if (exl3) expect_exl3_linear(lookup, report, lp + "mlp." + p, di, H);
+            else expect_fp8_linear(lookup, report, lp + "mlp." + p, di, H, cfg.fp8_block_m, cfg.fp8_block_n);
+        }
+        if (exl3) expect_exl3_linear(lookup, report, lp + "mlp.down_proj", H, di);
+        else expect_fp8_linear(lookup, report, lp + "mlp.down_proj", H, di, cfg.fp8_block_m, cfg.fp8_block_n);
+    } else {
+        expect_tensor(lookup, report, lp + "mlp.gate.weight", aux16, {cfg.routed_experts, H});
+        expect_tensor(lookup, report, lp + "mlp.gate.e_score_correction_bias", "F32", {cfg.routed_experts});
+        for (const char* p : {"gate_proj", "up_proj"}) {
+            if (exl3) expect_exl3_linear(lookup, report, lp + "mlp.shared_experts." + p, mi, H);
+            else expect_fp8_linear(lookup, report, lp + "mlp.shared_experts." + p, mi, H, cfg.fp8_block_m, cfg.fp8_block_n);
+        }
+        if (exl3) expect_exl3_linear(lookup, report, lp + "mlp.shared_experts.down_proj", H, mi);
+        else expect_fp8_linear(lookup, report, lp + "mlp.shared_experts.down_proj", H, mi, cfg.fp8_block_m, cfg.fp8_block_n);
+        for (int e = 0; e < cfg.routed_experts; ++e) {
+            const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
+            for (const char* p : {"gate_proj", "up_proj"}) {
+                if (exl3) expect_exl3_linear(lookup, report, ep + p, mi, H);
+                else expect_fp8_linear(lookup, report, ep + p, mi, H, cfg.fp8_block_m, cfg.fp8_block_n);
+            }
+            if (exl3) expect_exl3_linear(lookup, report, ep + "down_proj", H, mi);
+            else expect_fp8_linear(lookup, report, ep + "down_proj", H, mi, cfg.fp8_block_m, cfg.fp8_block_n);
+        }
+    }
+}
+
+// Layer-N NextN draft block: eh_proj/enorm/hnorm, a sparse-attention + sparse-MoE block and the shared head.
+// It is stored as FP8 + BF16 in the official checkpoint; `cfg.quant` only selects the routed-expert layout.
+void validate_mtp_layer_tensors(const Glm5NextConfig& cfg, const SchemaLookup& lookup, Glm5SchemaReport& report,
+                                const std::string& lp) {
+    const int64_t H = cfg.hidden;
+    const int64_t hq = cfg.attention_heads;
+    const int64_t qk = cfg.qk_head_dim;
+    const int64_t vv = cfg.v_head_dim;
+    const int64_t ql = cfg.q_lora_rank;
+    const int64_t kl = cfg.kv_lora_rank;
+    const int64_t idxdim = cfg.index_heads * cfg.index_head_dim;
+    report.has_mtp_weights = true;
+    expect_tensor(lookup, report, lp + "eh_proj.weight", "BF16", {H, 2 * H});
+    expect_tensor(lookup, report, lp + "enorm.weight", "BF16", {H});
+    expect_tensor(lookup, report, lp + "hnorm.weight", "BF16", {H});
+    expect_tensor(lookup, report, lp + "shared_head.norm.weight", "BF16", {H});
+    expect_tensor(lookup, report, lp + "input_layernorm.weight", "BF16", {H});
+    expect_tensor(lookup, report, lp + "post_attention_layernorm.weight", "BF16", {H});
+    // The draft block is a sparse-attention + sparse-MoE block. It has no mHC tensors.
+    expect_tensor(lookup, report, lp + "self_attn.q_a_proj.weight", "F8_E4M3", {ql, H});
+    expect_tensor(lookup, report, lp + "self_attn.q_a_proj.weight_scale_inv", "F32", {(ql + 127) / 128, (H + 127) / 128});
+    expect_tensor(lookup, report, lp + "self_attn.q_a_layernorm.weight", "BF16", {ql});
+    expect_tensor(lookup, report, lp + "self_attn.q_b_proj.weight", "F8_E4M3", {hq * qk, ql});
+    expect_tensor(lookup, report, lp + "self_attn.q_b_proj.weight_scale_inv", "F32", {(hq * qk + 127) / 128, (ql + 127) / 128});
+    expect_tensor(lookup, report, lp + "self_attn.kv_a_proj_with_mqa.weight", "F8_E4M3", {kl, H});
+    expect_tensor(lookup, report, lp + "self_attn.kv_a_proj_with_mqa.weight_scale_inv", "F32", {(kl + 127) / 128, (H + 127) / 128});
+    expect_tensor(lookup, report, lp + "self_attn.kv_a_layernorm.weight", "BF16", {kl});
+    expect_tensor(lookup, report, lp + "self_attn.kv_b_proj.weight", "BF16", {hq * (cfg.qk_nope_head_dim + vv), kl});
+    expect_tensor(lookup, report, lp + "self_attn.o_proj.weight", "F8_E4M3", {H, hq * vv});
+    expect_tensor(lookup, report, lp + "self_attn.o_proj.weight_scale_inv", "F32", {(H + 127) / 128, (hq * vv + 127) / 128});
+    const std::string ip = lp + "self_attn.indexer.";
+    expect_tensor(lookup, report, ip + "wq_b.weight", "BF16", {idxdim, ql});
+    expect_tensor(lookup, report, ip + "wk.weight", "BF16", {cfg.index_head_dim, H});
+    expect_tensor(lookup, report, ip + "k_norm.weight", "BF16", {cfg.index_head_dim});
+    expect_tensor(lookup, report, ip + "k_norm.bias", "BF16", {cfg.index_head_dim});
+    expect_tensor(lookup, report, ip + "weights_proj.weight", "BF16", {cfg.index_heads, H});
+    expect_tensor(lookup, report, ip + "index_kpool_compress_ape", "BF16", {cfg.index_kpool, cfg.index_head_dim});
+    expect_tensor(lookup, report, ip + "index_kpool_compress_gate", "BF16", {cfg.index_head_dim, H});
+    validate_mlp_tensors(cfg, lookup, report, true, lp);
+}
+
 } // namespace
 
 Glm5SchemaReport glm5_validate_text_schema(const Glm5NextConfig& cfg, const std::vector<Glm5TensorInfo>& tensors) {
@@ -369,8 +445,6 @@ Glm5SchemaReport glm5_validate_text_schema(const Glm5NextConfig& cfg, const std:
     const int64_t vv = cfg.v_head_dim;
     const int64_t ql = cfg.q_lora_rank;
     const int64_t kl = cfg.kv_lora_rank;
-    const int64_t di = cfg.dense_intermediate;
-    const int64_t mi = cfg.moe_intermediate;
     const int64_t idxdim = cfg.index_heads * cfg.index_head_dim;
 
     expect_tensor(lookup, report, root + "embed_tokens.weight", "BF16", {cfg.vocab, H});
@@ -426,32 +500,7 @@ Glm5SchemaReport glm5_validate_text_schema(const Glm5NextConfig& cfg, const std:
     };
 
     auto validate_mlp = [&](bool sparse_mlp, const std::string& lp) {
-        if (!sparse_mlp) {
-            for (const char* p : {"gate_proj", "up_proj"}) {
-                if (exl3) expect_exl3_linear(lookup, report, lp + "mlp." + p, di, H);
-                else expect_fp8_linear(lookup, report, lp + "mlp." + p, di, H, cfg.fp8_block_m, cfg.fp8_block_n);
-            }
-            if (exl3) expect_exl3_linear(lookup, report, lp + "mlp.down_proj", H, di);
-            else expect_fp8_linear(lookup, report, lp + "mlp.down_proj", H, di, cfg.fp8_block_m, cfg.fp8_block_n);
-        } else {
-            expect_tensor(lookup, report, lp + "mlp.gate.weight", aux16, {cfg.routed_experts, H});
-            expect_tensor(lookup, report, lp + "mlp.gate.e_score_correction_bias", "F32", {cfg.routed_experts});
-            for (const char* p : {"gate_proj", "up_proj"}) {
-                if (exl3) expect_exl3_linear(lookup, report, lp + "mlp.shared_experts." + p, mi, H);
-                else expect_fp8_linear(lookup, report, lp + "mlp.shared_experts." + p, mi, H, cfg.fp8_block_m, cfg.fp8_block_n);
-            }
-            if (exl3) expect_exl3_linear(lookup, report, lp + "mlp.shared_experts.down_proj", H, mi);
-            else expect_fp8_linear(lookup, report, lp + "mlp.shared_experts.down_proj", H, mi, cfg.fp8_block_m, cfg.fp8_block_n);
-            for (int e = 0; e < cfg.routed_experts; ++e) {
-                const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
-                for (const char* p : {"gate_proj", "up_proj"}) {
-                    if (exl3) expect_exl3_linear(lookup, report, ep + p, mi, H);
-                    else expect_fp8_linear(lookup, report, ep + p, mi, H, cfg.fp8_block_m, cfg.fp8_block_n);
-                }
-                if (exl3) expect_exl3_linear(lookup, report, ep + "down_proj", H, mi);
-                else expect_fp8_linear(lookup, report, ep + "down_proj", H, mi, cfg.fp8_block_m, cfg.fp8_block_n);
-            }
-        }
+        validate_mlp_tensors(cfg, lookup, report, sparse_mlp, lp);
     };
 
     for (int layer = 0; layer < cfg.layers; ++layer) {
@@ -475,34 +524,7 @@ Glm5SchemaReport glm5_validate_text_schema(const Glm5NextConfig& cfg, const std:
         const int layer = cfg.layers;
         const std::string lp = root + "layers." + std::to_string(layer) + ".";
         if (lookup.find(lp + "eh_proj.weight")) {
-            report.has_mtp_weights = true;
-            expect_tensor(lookup, report, lp + "eh_proj.weight", "BF16", {H, 2 * H});
-            expect_tensor(lookup, report, lp + "enorm.weight", "BF16", {H});
-            expect_tensor(lookup, report, lp + "hnorm.weight", "BF16", {H});
-            expect_tensor(lookup, report, lp + "shared_head.norm.weight", "BF16", {H});
-            expect_tensor(lookup, report, lp + "input_layernorm.weight", "BF16", {H});
-            expect_tensor(lookup, report, lp + "post_attention_layernorm.weight", "BF16", {H});
-            // The draft block is a sparse-attention + sparse-MoE block. It has no mHC tensors.
-            expect_tensor(lookup, report, lp + "self_attn.q_a_proj.weight", "F8_E4M3", {ql, H});
-            expect_tensor(lookup, report, lp + "self_attn.q_a_proj.weight_scale_inv", "F32", {(ql + 127) / 128, (H + 127) / 128});
-            expect_tensor(lookup, report, lp + "self_attn.q_a_layernorm.weight", "BF16", {ql});
-            expect_tensor(lookup, report, lp + "self_attn.q_b_proj.weight", "F8_E4M3", {hq * qk, ql});
-            expect_tensor(lookup, report, lp + "self_attn.q_b_proj.weight_scale_inv", "F32", {(hq * qk + 127) / 128, (ql + 127) / 128});
-            expect_tensor(lookup, report, lp + "self_attn.kv_a_proj_with_mqa.weight", "F8_E4M3", {kl, H});
-            expect_tensor(lookup, report, lp + "self_attn.kv_a_proj_with_mqa.weight_scale_inv", "F32", {(kl + 127) / 128, (H + 127) / 128});
-            expect_tensor(lookup, report, lp + "self_attn.kv_a_layernorm.weight", "BF16", {kl});
-            expect_tensor(lookup, report, lp + "self_attn.kv_b_proj.weight", "BF16", {hq * (cfg.qk_nope_head_dim + vv), kl});
-            expect_tensor(lookup, report, lp + "self_attn.o_proj.weight", "F8_E4M3", {H, hq * vv});
-            expect_tensor(lookup, report, lp + "self_attn.o_proj.weight_scale_inv", "F32", {(H + 127) / 128, (hq * vv + 127) / 128});
-            const std::string ip = lp + "self_attn.indexer.";
-            expect_tensor(lookup, report, ip + "wq_b.weight", "BF16", {idxdim, ql});
-            expect_tensor(lookup, report, ip + "wk.weight", "BF16", {cfg.index_head_dim, H});
-            expect_tensor(lookup, report, ip + "k_norm.weight", "BF16", {cfg.index_head_dim});
-            expect_tensor(lookup, report, ip + "k_norm.bias", "BF16", {cfg.index_head_dim});
-            expect_tensor(lookup, report, ip + "weights_proj.weight", "BF16", {cfg.index_heads, H});
-            expect_tensor(lookup, report, ip + "index_kpool_compress_ape", "BF16", {cfg.index_kpool, cfg.index_head_dim});
-            expect_tensor(lookup, report, ip + "index_kpool_compress_gate", "BF16", {cfg.index_head_dim, H});
-            validate_mlp(true, lp);
+            validate_mtp_layer_tensors(cfg, lookup, report, lp);
         } else {
             fail("config requests num_nextn_predict_layers but checkpoint has no layers." + std::to_string(layer) + " MTP weights");
         }
@@ -510,6 +532,32 @@ Glm5SchemaReport glm5_validate_text_schema(const Glm5NextConfig& cfg, const std:
     return report;
 }
 
+
+Glm5SchemaReport glm5_validate_mtp_sidecar(const Glm5NextConfig& cfg, const std::vector<Glm5TensorInfo>& tensors) {
+    cfg.validate();
+    if (cfg.has_mtp()) {
+        fail("MTP sidecar rejected: config already sets num_nextn_predict_layers=" +
+             std::to_string(cfg.num_nextn_predict_layers) + " (the draft block belongs to the main checkpoint)");
+    }
+    // The official draft block is FP8 e4m3 [128,128] + BF16 whatever the main checkpoint's quantization is.
+    Glm5NextConfig sc = cfg;
+    sc.quant = Glm5QuantKind::Fp8Block128;
+    sc.fp8_fmt = "e4m3";
+    sc.fp8_block_m = sc.fp8_block_n = 128;
+    sc.num_nextn_predict_layers = 1;
+    sc.validate();
+    const std::string lp = "model.language_model.layers." + std::to_string(cfg.layers) + ".";
+    std::vector<Glm5TensorInfo> mine;
+    for (const auto& t : tensors) {
+        if (t.name.rfind(lp, 0) == 0) mine.push_back(t);
+    }
+    if (mine.empty()) fail("MTP sidecar has no '" + lp + "*' tensors");
+    SchemaLookup lookup(mine);
+    Glm5SchemaReport report;
+    if (!lookup.find(lp + "eh_proj.weight")) fail("MTP sidecar is missing '" + lp + "eh_proj.weight'");
+    validate_mtp_layer_tensors(sc, lookup, report, lp);
+    return report;
+}
 
 void glm5_kda_step_reference(const float* q, const float* k, const float* v, const float* g,
                              float b_raw, float A_log, float lower_bound, int head_dim,

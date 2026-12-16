@@ -285,6 +285,56 @@ void test_schema_validation() {
     expect_throw([&] { (void)glm5_validate_text_schema(fp8, bad); }, "wrong kv_b shape fails closed");
 }
 
+// Official NextN sidecar for a checkpoint that stripped layer 45 (the community EXL3 repack has
+// num_nextn_predict_layers = 0 while zai-org/GLM-5.3-Flash ships the FP8 draft block).
+void test_mtp_sidecar_contract() {
+    const Glm5NextConfig fp8_mtp = Glm5NextConfig::from_json_text(canonical_config(false, 1));
+    const std::vector<Glm5TensorInfo> official = canonical_schema(fp8_mtp, false);
+    const std::string lp45 = "model.language_model.layers.45.";
+    std::vector<Glm5TensorInfo> layer45;
+    for (const auto& t : official) {
+        if (t.name.rfind(lp45, 0) == 0) layer45.push_back(t);
+    }
+    check(layer45.size() > 1000, "official layer-45 extract carries the full draft block (attention + 256 experts)");
+
+    const Glm5NextConfig exl3 = Glm5NextConfig::from_json_text(canonical_config(true, 0));
+    const Glm5SchemaReport extract = glm5_validate_mtp_sidecar(exl3, layer45);
+    check(extract.has_mtp_weights && extract.required_tensors > 1000, "layer-45 extract validates against the EXL3 main config");
+    const Glm5SchemaReport whole = glm5_validate_mtp_sidecar(exl3, official);
+    check(whole.required_tensors == extract.required_tensors, "the whole official checkpoint validates the same layer-45 tensors");
+
+    // The main checkpoint already carrying MTP weights makes a second source ambiguous.
+    expect_throw([&] { (void)glm5_validate_mtp_sidecar(fp8_mtp, layer45); }, "sidecar rejected when config already has MTP");
+    // A sidecar without layer 45 fails closed.
+    expect_throw([&] { (void)glm5_validate_mtp_sidecar(exl3, {}); }, "empty sidecar fails closed");
+    std::vector<Glm5TensorInfo> other_layers;
+    for (const auto& t : official) {
+        if (t.name.rfind(lp45, 0) != 0) other_layers.push_back(t);
+    }
+    expect_throw([&] { (void)glm5_validate_mtp_sidecar(exl3, other_layers); }, "sidecar without layer 45 fails closed");
+    // Mismatches fail closed: wrong shape, wrong dtype, a missing expert tensor, a missing head tensor.
+    std::vector<Glm5TensorInfo> bad = layer45;
+    for (auto& t : bad) {
+        if (t.name == lp45 + "eh_proj.weight") t.shape[1] = 4096;
+    }
+    expect_throw([&] { (void)glm5_validate_mtp_sidecar(exl3, bad); }, "eh_proj shape mismatch fails closed");
+    bad = layer45;
+    for (auto& t : bad) {
+        if (t.name == lp45 + "self_attn.q_a_proj.weight") t.dtype = "BF16";
+    }
+    expect_throw([&] { (void)glm5_validate_mtp_sidecar(exl3, bad); }, "q_a_proj dtype mismatch fails closed");
+    bad = layer45;
+    bad.erase(std::remove_if(bad.begin(), bad.end(), [&](const Glm5TensorInfo& t) {
+        return t.name == lp45 + "mlp.experts.255.down_proj.weight";
+    }), bad.end());
+    expect_throw([&] { (void)glm5_validate_mtp_sidecar(exl3, bad); }, "missing routed expert tensor fails closed");
+    bad = layer45;
+    bad.erase(std::remove_if(bad.begin(), bad.end(), [&](const Glm5TensorInfo& t) {
+        return t.name == lp45 + "enorm.weight";
+    }), bad.end());
+    expect_throw([&] { (void)glm5_validate_mtp_sidecar(exl3, bad); }, "missing enorm fails closed");
+}
+
 void test_fail_closed_config() {
     std::string bad_rope = canonical_config(false, 0);
     replace_once(bad_rope, "\"qk_rope_head_dim\":0", "\"qk_rope_head_dim\":64");
@@ -448,6 +498,7 @@ int main() {
     test_config_and_schedules();
     test_schema_validation();
     test_fail_closed_config();
+    test_mtp_sidecar_contract();
     test_official_fp8_config_shape();
     test_memory_estimate();
     test_reference_oracles();
