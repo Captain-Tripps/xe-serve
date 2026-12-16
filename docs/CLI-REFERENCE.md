@@ -8,6 +8,7 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 |---|---|
 | `xe-serve --help` / `--version` / `--list-devices` | Usage, version, visible Level-Zero GPUs |
 | `xe-serve quickstart` | Detect GPU + RAM, print exact download and launch commands |
+| `xe-serve doctor` | Diagnose Arc Battlemage Linux setup pitfalls (`--json --kernels <dir> --models-dir <dir> --no-color`) |
 | `xe-serve launcher` / `ui` | Embedded zero-dep Web UI & process manager (`--host 127.0.0.1 --port 8080 --serve-port 8000 --models-dir ~/models --api-key <key> --open`) |
 | `xe-serve inspect <dir> [--verify-sha256] [--json]` | Audit a checkpoint (counts EXL3 `.trellis` groups; fails closed on legacy or non-`mul1` files) |
 | `xe-serve [serve] --model <dir>` | One generation, or the HTTP server (`serve` = `--serve`) |
@@ -18,6 +19,19 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `xe-serve addon list\|path\|install\|remove <loop\|dflash>` | Optional add-ons (`--model <dir>`; loop takes `--depth 2\|3`) |
 
 `--config <file.json>` loads one JSON object before the command line. Keys map to long option names (`snake_case` becomes kebab-case); unknown keys, wrong types and duplicates fail closed; explicit flags win. Typed options live in `src/cli_config.hpp`.
+
+## Hardware and setup diagnostics
+
+`xe-serve doctor` is a zero-dependency host audit for the Linux pitfalls that most often break or slow Arc Battlemage serving. It checks the `xe`/`i915` DRM binding, `/dev/dri/renderD*` permissions and render/video groups, displays connected to the inference GPU (issue `#29`), PCIe link speed/width, Resizable BAR aperture, power-cap and thermal telemetry, Level-Zero device visibility, host RAM/swap, `vm.max_map_count`, `RLIMIT_MEMLOCK`, model-disk tier/free space/`O_DIRECT`, and the required 93-file kernel pack. Every warning or failure carries a one-line remediation or verification command.
+
+| Option | Default | Notes |
+|---|---|---|
+| `--json` | off | Emit strict machine-readable `xe-serve.doctor.v1` JSON |
+| `--kernels <dir>` | auto | Kernel-pack directory to audit |
+| `--models-dir <dir>` | off | Also classify model storage (`NVMe`/SATA/HDD), free space, and non-destructive `O_DIRECT` capability |
+| `--no-color` | off | Disable ANSI badges; `NO_COLOR` is respected too |
+
+Exit code is `1` when any check is `FAIL`, otherwise `0` (`PASS`-only or warnings). Human output uses TTY-aware color badges.
 
 ## Model, devices, topology
 

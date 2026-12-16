@@ -8,6 +8,7 @@
 #include "gemma4_dflash.hpp"
 #include "gemma4_mtp.hpp"
 #include "gemma4_model.hpp"
+#include "hardware_doctor.hpp"
 #include "http_server.hpp"
 #include "structured_speculative.hpp"
 #include "thinking_budget.hpp"
@@ -6699,6 +6700,7 @@ static void print_usage() {
         "Usage:\n"
         "  xe-serve --list-devices\n"
         "  xe-serve quickstart [--json] [--ram-gb N] [--vram-gb N] [--gpus N]\n"
+        "  xe-serve doctor [--json] [--kernels <dir>] [--models-dir <dir>] [--no-color]\n"
         "  xe-serve launcher|ui [--host 127.0.0.1] [--port 8080] [--serve-port 8000] [--models-dir DIR] [--api-key KEY] [--open]\n"
         "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve repl --model <dir> [--system <text>] [--no-think] [--config <file.json>]\n"
@@ -6988,6 +6990,15 @@ static int run_main(int argc, char** original_argv) {
         const std::string cmd = original_argv[1];
         if (cmd == "inspect") return xe2::run_checkpoint_inspect(argc, original_argv);
         if (cmd == "launcher" || cmd == "ui") return run_launcher_subcommand(argc, original_argv);
+        if (cmd == "doctor") {
+            return xe2::doctor::run_doctor_subcommand(argc, original_argv, [] {
+                int battlemage_visible = 0;
+                for (const auto& d : xe2::L0Runtime::probe_devices()) {
+                    if (!xe2::doctor::battlemage_arch(d.device_id).empty()) ++battlemage_visible;
+                }
+                return battlemage_visible;
+            });
+        }
         if (cmd == "quickstart") {
             auto probe_quickstart = []() -> std::vector<xe2::quickstart::DetectedGpu> {
                 std::vector<xe2::quickstart::DetectedGpu> out;
