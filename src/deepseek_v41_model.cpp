@@ -4362,7 +4362,9 @@ void DeepseekV41Model::alloc_import_mirrors() {
         import_mirror(idx_owner, 1, cfg_.compress_ratios[(size_t)idx_owner], cfg_.idx_dim);
 }
 
-void DeepseekV41Model::import_shared(const DsStageState& io) {
+// Host hand-off of a stage: uploads the stream rows h / pm (none when Sin == 0: only cache rows arrive) and the shared
+// attention caches, then syncs once. The stage-state vectors may be freed after the call.
+void DeepseekV41Model::import_shared(const DsStageState& io, void* h, void* pm, int Sin) {
     const auto& c = cfg_;
     sh_ = SharedAttn{};
     void* cmp_m = nullptr;
@@ -4391,11 +4393,13 @@ void DeepseekV41Model::import_shared(const DsStageState& io) {
     const bool do_idx = idx_m && io.idx_to > io.idx_from;
     const bool do_topk = !io.topk.empty();   // no row of this call for the stage: nothing to upload
     const bool do_keep = !io.keep.empty();
+    if (Sin > 0) rt_->h2d(h, io.h.data(), io.h.size() * 2);
+    if (Sin > 0) rt_->h2d(pm, io.pm.data(), io.pm.size() * 4);
     if (do_cmp)  rt_->h2d((uint8_t*)cmp_m + (size_t)io.cmp_from * c.head_dim * 2, io.cmp_kv.data(), io.cmp_kv.size() * 2);
     if (do_idx)  rt_->h2d((uint8_t*)idx_m + (size_t)io.idx_from * c.idx_dim * 2, io.idx_k.data(), io.idx_k.size() * 2);
     if (do_topk) rt_->h2d(sh_.topk, io.topk.data(), io.topk.size() * 4);
     if (do_keep) rt_->h2d(sh_.keep, io.keep.data(), io.keep.size());
-    rt_->sync();   // the uploads also cover h / pm queued just before this call; stage-state vectors may be freed after
+    rt_->sync();
 }
 
 DeepseekV41Model::CallStage DeepseekV41Model::call_stage_layout(size_t ids_b, size_t pm0_b, size_t iw_b, size_t qpm_b) {
@@ -4731,11 +4735,7 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
             (int)io->pm.size() != Sin * c.hc)
             throw std::runtime_error("deepseek_v41: stage state does not match this call");
         const auto tx0 = pclock::now();
-        // Sin == 0: no row of this call for the stage, only the cache rows arrive.
-        if (Sin > 0) rt_->h2d(h, io->h.data(), io->h.size() * 2);
-        if (Sin > 0) rt_->h2d(pm, io->pm.data(), io->pm.size() * 4);
-        import_shared(*io);
-        rt_->sync();
+        import_shared(*io, h, pm, Sin);
         prof_acc_.xfer += pms(tx0);
     }
     // Start the Engram row fetch for the whole call as early as possible (the row ids depend only on the token ids):

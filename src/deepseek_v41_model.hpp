@@ -443,7 +443,7 @@ private:
     void alloc_import_mirrors();                // the mirrors this stage will import, before the expert pool is sized
     int lb_ = 0, le_ = 0;
     void export_shared(DsStageState& io, int S);   // per-call rows [io.row0, S); cache rows of the whole call
-    void import_shared(const DsStageState& io);
+    void import_shared(const DsStageState& io, void* h, void* pm, int Sin);
     // Linked hand-off. A stage after the first owns an inbox: one device allocation (peer-written, so uncompressed) with
     // fixed regions for kMaxVerify rows of h, pm, top-k and candidate mask, the DSpark taps, and new compressed-KV / index-
     // key rows; host is a pinned buffer of the same layout. The stage before writes it (push): straight into dev (and the
