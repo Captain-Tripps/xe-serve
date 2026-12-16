@@ -595,6 +595,7 @@ struct Glm5NextModel::Impl {
     bool hc_split_enable_ = true;
     void* sink_neg = nullptr;
     void* logits_dev = nullptr;
+    void* mtp_argmax_dev_ = nullptr;
     void* lmhead_tmp = nullptr;
     size_t lmhead_tmp_elems = 0;
     size_t ix_score_elems = 0;
@@ -604,6 +605,7 @@ struct Glm5NextModel::Impl {
     void* route_ids_h = nullptr;
     void* route_w_h = nullptr;
     void* logits_host = nullptr;
+    void* mtp_argmax_host_ = nullptr;
     size_t logits_host_elems = 0;
     // Router completion event pair.
     ze_event_pool_handle_t router_pool = nullptr;
@@ -678,6 +680,7 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t topk_sorted = nullptr;
         ze_kernel_handle_t sparse_attn = nullptr;
         ze_kernel_handle_t exl3_repack_expert = nullptr;
+        ze_kernel_handle_t argmax_rows = nullptr;
     } k_;
     // Optional split-KV sparse attention (used when the kernel pack provides it).
     ze_kernel_handle_t sa_split_k = nullptr;
@@ -1037,10 +1040,12 @@ struct Glm5NextModel::Impl {
         free_host_buf(route_ids_h);
         free_host_buf(route_w_h);
         free_host_buf(logits_host);
+        free_host_buf(mtp_argmax_host_);
         free_host_buf(pre_tok_h);
         free_host_buf(pre_pw_h);
         free_host_buf(pre_ord_h);
         free_host_buf(pre_tab_h);
+        if (mtp_argmax_dev_) { rt.free_device(mtp_argmax_dev_, 64); mtp_argmax_dev_ = nullptr; }
         if (sa_mid_o) { rt.free_device(sa_mid_o, sa_mid_o_bytes); sa_mid_o = nullptr; sa_mid_o_bytes = 0; }
         if (sa_mid_ml) { rt.free_device(sa_mid_ml, sa_mid_ml_bytes); sa_mid_ml = nullptr; sa_mid_ml_bytes = 0; }
         if (lmhead_tmp) { rt.free_device(lmhead_tmp, lmhead_tmp_elems * 2); lmhead_tmp = nullptr; lmhead_tmp_elems = 0; }
@@ -1146,6 +1151,7 @@ struct Glm5NextModel::Impl {
         k_.indexer_score_xmx = kdt("dsv41_indexer_score_xmx");
         k_.topk_sorted = kd("dsv41_topk_sorted");
         k_.exl3_repack_expert = kdt("dsv41_exl3_repack_expert");
+        k_.argmax_rows = kd128_try("dsv41_argmax_rows");
         ze_module_handle_t ds128 = mod_ds128 ? mod_ds128 : mod_ds;
         k_.sparse_attn = rt.try_get_kernel(ds128, "dsv41_sparse_attn");
         if (!k_.sparse_attn) k_.sparse_attn = rt.get_kernel(ds128, "dsv41_sparse_attn");
@@ -1172,7 +1178,7 @@ struct Glm5NextModel::Impl {
         } else if (l.kind == G5Linear::Kind::FP8) {
             need(!out_f32, "FP8 linear helper currently outputs BF16");
             rt.launch(M <= 16 ? k_.fp8_linear_small : k_.fp8_linear,
-                      (uint32_t)l.N, (uint32_t)M, 1u, 16u, 1u, 1u, x, l.w, l.scales, y, M, l.N, l.K, 0);
+                      (uint32_t)((l.N + 7) / 8), (uint32_t)M, 1u, 128u, 1u, 1u, x, l.w, l.scales, y, M, l.N, l.K, 0);
         } else if (l.kind == G5Linear::Kind::EXL3) {
             const int slot = exl3_bits2_index(l.bits2);
             need(slot >= 0, "missing EXL3 decode kernel bits2=" + std::to_string(l.bits2));
@@ -2004,6 +2010,7 @@ struct Glm5NextModel::Impl {
         h_moe_grp  = hm + 4 * batched_p_cap_;
         logits_host_elems = (size_t)kMaxVerify * (size_t)cfg.vocab;
         A(logits_host_elems * 4, logits_host);
+        A(64, mtp_argmax_host_);
     }
 
     void alloc_constant_scratch() {
@@ -2011,7 +2018,10 @@ struct Glm5NextModel::Impl {
         std::vector<float> neg((size_t)cfg.attention_heads, -std::numeric_limits<float>::infinity());
         rt.h2d(sink_neg, neg.data(), neg.size() * 4);
         rt.sync();
-        if (le == cfg.layers) logits_dev = rt.alloc_device((size_t)kMaxVerify * cfg.vocab * 4, 64);
+        if (le == cfg.layers) {
+            logits_dev = rt.alloc_device((size_t)kMaxVerify * cfg.vocab * 4, 64);
+            mtp_argmax_dev_ = rt.alloc_device(64, 64);
+        }
         lmhead_tmp_elems = (size_t)kMaxVerify * (size_t)cfg.vocab;
         lmhead_tmp = rt.alloc_device(lmhead_tmp_elems * 2, 64);
         static const char* kSplitName = "dsv41_sparse_attn_split";
@@ -2162,7 +2172,7 @@ struct Glm5NextModel::Impl {
                 push((size_t)cfg.linear_num_heads * 128 * 128 * 2);   // kda_s_lo
             }
         }
-        push((size_t)3 * 16 * 25 * 4);                // hc_split
+        push((size_t)16 * 32 * 25 * 4);               // hc_split (up to 16 rows x 32 groups x 25 partials)
         if (hc_xmx_enable_) {
             const size_t D = (size_t)kHc * (size_t)H;
             push(32 * D * 2);                         // hc_fn_hi
@@ -2809,21 +2819,20 @@ struct Glm5NextModel::Impl {
         float* pre = static_cast<float*>(hc_pre) + (size_t)tab0 * kHc;
         float* post = static_cast<float*>(hc_post) + (size_t)tab0 * kHc;
         float* comb = static_cast<float*>(hc_comb) + (size_t)tab0 * kHc * kHc;
-        if (M < 4) {
-            if (hc_split_enable_ && M <= 3 && hc_split != nullptr &&
-                k_.hc_mix_split_p1 != nullptr && k_.hc_mix_split_p2 != nullptr) {
-                constexpr uint32_t kHcSplitG = 16;
-                rt.launch(k_.hc_mix_split_p1, kHcSplitG, (uint32_t)M, 1u, 256u, 1u, 1u,
-                          x, w.fn, hc_split, kHc * cfg.hidden, (int)kHcSplitG);
-                rt.launch(k_.hc_mix_split_p2, (uint32_t)M, 1u, 1u, 32u, 1u, 1u,
-                          hc_split, w.scale, w.base, pre, post, comb,
-                          kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
-                          (int)kHcSplitG);
-            } else {
-                rt.launch(M <= 16 ? k_.hc_mix_small : k_.hc_mix, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
-                          x, w.fn, w.scale, w.base, pre, post, comb,
-                          kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
-            }
+        const int split_max_m = (k_.argmax_rows != nullptr) ? 16 : 3;
+        const uint32_t split_g = (k_.argmax_rows != nullptr) ? 32u : 16u;
+        if (hc_split_enable_ && M <= split_max_m && hc_split != nullptr &&
+            k_.hc_mix_split_p1 != nullptr && k_.hc_mix_split_p2 != nullptr) {
+            rt.launch(k_.hc_mix_split_p1, split_g, (uint32_t)M, 1u, 256u, 1u, 1u,
+                      x, w.fn, hc_split, kHc * cfg.hidden, (int)split_g);
+            rt.launch(k_.hc_mix_split_p2, (uint32_t)M, 1u, 1u, 32u, 1u, 1u,
+                      hc_split, w.scale, w.base, pre, post, comb,
+                      kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
+                      (int)split_g);
+        } else if (M < 4) {
+            rt.launch(M <= 16 ? k_.hc_mix_small : k_.hc_mix, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                      x, w.fn, w.scale, w.base, pre, post, comb,
+                      kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
         } else if (hc_xmx_enable_ && M >= 32 && k_.hc_fn_split && k_.hc_mix_xmx && k_.hc_sinkhorn &&
                    hc_fn_hi && hc_mixes && hc_sq) {
             // Batched mHC mix on XMX: [M, D] x [D, 24] with the FP32 mix matrix split to BF16 hi / lo (the split
@@ -4425,6 +4434,12 @@ struct Glm5NextModel::Impl {
         const int H = cfg.hidden;
         mtp_rmsnorm_strided(h_row, mtp_head_norm_, x2, 1, H, H, H);
         launch_linear(lm_head, x2, logits_dev, 1, true);
+        if (k_.argmax_rows != nullptr && mtp_argmax_dev_ != nullptr && mtp_argmax_host_ != nullptr) {
+            rt.launch(k_.argmax_rows, 1u, 1u, 1u, 256u, 1u, 1u, logits_dev, mtp_argmax_dev_, cfg.vocab);
+            rt.d2h(mtp_argmax_host_, mtp_argmax_dev_, sizeof(int32_t));
+            rt.sync();
+            return *static_cast<const int32_t*>(mtp_argmax_host_);
+        }
         auto* host = static_cast<float*>(logits_host);
         rt.d2h(host, logits_dev, (size_t)cfg.vocab * 4);
         rt.sync();

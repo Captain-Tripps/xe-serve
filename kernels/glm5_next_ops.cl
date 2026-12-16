@@ -472,11 +472,17 @@ kernel void glm5_index_expand4_bf16(
 // ------------------------------------------------------------------------------------------------------------
 
 // Native FP8 e4m3 [128,128] scale_inv linear: y[m,n] = sum_kb scale[n/128,kb] * sum_{k in kb} x[m,k] * w[n,k].
-// Activations stay BF16 (the checkpoint's FP8 tensors are weight-only). One sub-group per output column.
-inline float g5_e4m3_to_f(uint c) {
+// Activations stay BF16 (the checkpoint's FP8 tensors are weight-only). 8 sub-groups (8 output columns) per
+// work-group share each 128-element activation tile in SLM and stream 128-byte coalesced weight blocks with
+// intel_sub_group_block_read2 when K % 128 == 0, reducing across the sub-group once at the end of K.
+inline float g5_e4m3_to_f_raw(uint c) {
     ushort h = (ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8));
-    return convert_float(as_half(h)) * 256.0f;
+    return convert_float(as_half(h));
 }
+inline float g5_e4m3_to_f(uint c) {
+    return g5_e4m3_to_f_raw(c) * 256.0f;
+}
+__attribute__((reqd_work_group_size(128, 1, 1)))
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void glm5_fp8w128_linear_bf16(
     global const ushort* restrict x,     // [M,K] BF16
@@ -485,34 +491,59 @@ kernel void glm5_fp8w128_linear_bf16(
     global ushort* restrict y,           // [M,N] BF16 (or F32 when out_f32)
     const int M, const int N, const int K, const int out_f32
 ) {
-    const int n = (int)get_global_id(0) / 16;
-    if (n >= N) return;
-    const int lane = (int)get_sub_group_local_id();
     const int m = (int)get_group_id(1);
+    if (m >= M) return;
+    local float x_slm[128];
+    const int lid = (int)get_local_id(0);
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int n = (int)get_group_id(0) * 8 + sg;
     const int ksb = (K + 127) >> 7;
+    const bool full_blk = ((K & 127) == 0);
+    const global ushort* xm = x + (long)m * K;
+    const global uchar* wn = (n < N) ? (w + (long)n * K) : w;
+    const global float* scn = (n < N) ? (scales + (long)(n >> 7) * ksb) : scales;
+    const int base0 = lane << 2;
+    const int base1 = 64 + base0;
     float acc = 0.0f;
     for (int kb = 0; kb < ksb; ++kb) {
         const int k0 = kb << 7;
-        float part = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int k = k0 + lane + j * 16;
-            if (k < K) {
-                const float xv = g5_bf2f(x[(long)m * K + k]);
-                const float wv = g5_e4m3_to_f(w[(long)n * K + k]);
-                part = fma(xv, wv, part);
+        const int xk = k0 + lid;
+        x_slm[lid] = (xk < K) ? g5_bf2f(xm[xk]) : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (n < N) {
+            float part = 0.0f;
+            if (full_blk) {
+                const uint2 blk = intel_sub_group_block_read2((global const uint*)(wn + k0));
+                const uint u0 = blk.s0;
+                const uint u1 = blk.s1;
+                part = fma(x_slm[base0 + 0], g5_e4m3_to_f_raw(u0 & 0xFFu), part);
+                part = fma(x_slm[base0 + 1], g5_e4m3_to_f_raw((u0 >> 8) & 0xFFu), part);
+                part = fma(x_slm[base0 + 2], g5_e4m3_to_f_raw((u0 >> 16) & 0xFFu), part);
+                part = fma(x_slm[base0 + 3], g5_e4m3_to_f_raw(u0 >> 24), part);
+                part = fma(x_slm[base1 + 0], g5_e4m3_to_f_raw(u1 & 0xFFu), part);
+                part = fma(x_slm[base1 + 1], g5_e4m3_to_f_raw((u1 >> 8) & 0xFFu), part);
+                part = fma(x_slm[base1 + 2], g5_e4m3_to_f_raw((u1 >> 16) & 0xFFu), part);
+                part = fma(x_slm[base1 + 3], g5_e4m3_to_f_raw(u1 >> 24), part);
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int off = lane + j * 16;
+                    if (k0 + off < K) {
+                        part = fma(x_slm[off], g5_e4m3_to_f_raw(wn[k0 + off]), part);
+                    }
+                }
             }
+            acc = fma(part, scn[kb] * 256.0f, acc);
         }
-        part = sub_group_reduce_add(part);
-        if (lane == 0) {
-            const float sc = scales[(long)(n >> 7) * ksb + kb];
-            acc = fma(part, sc, acc);
-        }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
-    acc = sub_group_broadcast(acc, 0);
-    if (lane == 0) {
-        if (out_f32) ((global float*)y)[(long)m * N + n] = acc;
-        else y[(long)m * N + n] = g5_f2bf(acc);
+    if (n < N) {
+        acc = sub_group_reduce_add(acc);
+        if (lane == 0) {
+            if (out_f32) ((global float*)y)[(long)m * N + n] = acc;
+            else y[(long)m * N + n] = g5_f2bf(acc);
+        }
     }
 }
 

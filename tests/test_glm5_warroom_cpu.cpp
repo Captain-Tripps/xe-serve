@@ -286,9 +286,29 @@ void test_source_contracts() {
         const size_t at = eng.find("rt.launch(M <= 16 ? k_.fp8_linear_small : k_.fp8_linear");
         require(at != std::string::npos, "FP8 linear branch present");
         const std::string block = eng.substr(at, 420);
-        require(block.find("(uint32_t)l.N, (uint32_t)M, 1u, 16u, 1u, 1u") != std::string::npos,
-                "FP8 linear launches one 16-lane work-group per output column (gx = l.N)");
+        require(block.find("(uint32_t)((l.N + 7) / 8), (uint32_t)M, 1u, 128u, 1u, 1u") != std::string::npos,
+                "FP8 linear launches 8-subgroup 128-thread work-groups (gx = ceil(N/8), local = 128)");
         require(block.find("l.N * 16u") == std::string::npos, "FP8 16x work-group dispatch bug removed");
+        const std::string fk = kernel_text(ksrc, "glm5_fp8w128_linear_bf16");
+        require(fk.find("local float x_slm[128];") != std::string::npos,
+                "FP8 linear shares 128-element activation tile in SLM");
+        require(fk.find("intel_sub_group_block_read2") != std::string::npos,
+                "FP8 linear streams 128-byte coalesced weight blocks");
+        const size_t fp = ksrc.find("kernel void glm5_fp8w128_linear_bf16(");
+        const std::string fattr = ksrc.substr(fp > 256 ? fp - 256 : 0, 256);
+        require(fattr.find("reqd_work_group_size(128, 1, 1)") != std::string::npos &&
+                    fattr.find("intel_reqd_sub_group_size(16)") != std::string::npos,
+                "FP8 linear carries 128-thread / 16-lane subgroup attributes");
+    }
+    {
+        require(eng.find("k_.argmax_rows = kd128_try(\"dsv41_argmax_rows\")") != std::string::npos,
+                "engine probes GPU dsv41_argmax_rows for MTP");
+        require(eng.find("rt.launch(k_.argmax_rows, 1u, 1u, 1u, 256u, 1u, 1u, logits_dev, mtp_argmax_dev_, cfg.vocab)") !=
+                    std::string::npos,
+                "mtp_argmax dispatches GPU argmax instead of full-vocab D2H");
+        require(eng.find("const int split_max_m = (k_.argmax_rows != nullptr) ? 16 : 3;") != std::string::npos &&
+                    eng.find("const uint32_t split_g = (k_.argmax_rows != nullptr) ? 32u : 16u;") != std::string::npos,
+                "hc_mix upgrades to G=32 split-D mHC for M <= 16 when Strike-4+ pack is loaded");
     }
     {
         require(eng.find("stt.b_in_bak, x1, (size_t)M * (size_t)cfg.linear_num_heads * 2") != std::string::npos,
@@ -356,6 +376,153 @@ void test_source_contracts() {
     }
 }
 
+float sim_e4m3_to_f_raw(uint32_t c) {
+    const uint16_t h = (uint16_t)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8));
+    const uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int e = -14;
+            while ((m & 0x400u) == 0) { m <<= 1; --e; }
+            m &= 0x3FFu;
+            bits = sign | ((uint32_t)(e + 127) << 23) | (m << 13);
+        }
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, 4);
+    return out;
+}
+
+void test_fp8_linear_block_read_oracle() {
+    auto run_case = [](int M, int N, int K, bool out_f32) {
+        const int nsb = (N + 127) / 128;
+        const int ksb = (K + 127) / 128;
+        std::vector<uint16_t> x((size_t)M * K);
+        std::vector<uint8_t> w((size_t)N * K);
+        std::vector<float> scales((size_t)nsb * ksb);
+        uint32_t rng = (uint32_t)(M * 131 + N * 977 + K * 17 + (out_f32 ? 1 : 0));
+        auto next_u = [&]() -> uint32_t {
+            rng = rng * 1664525u + 1013904223u;
+            return rng;
+        };
+        for (auto& v : x) {
+            float f = ((int)(next_u() & 0x3FFu) - 512) * 0.004f;
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            v = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        }
+        for (auto& c : w) {
+            uint8_t mag = (uint8_t)(next_u() % 126u); // avoid 0x7F NaN
+            uint8_t sgn = (uint8_t)((next_u() & 1u) << 7);
+            c = (uint8_t)(sgn | mag);
+        }
+        for (auto& sc : scales) {
+            sc = 0.002f + (float)(next_u() & 0xFFu) * 0.0002f;
+        }
+        auto bf2f = [](uint16_t b) {
+            uint32_t u = ((uint32_t)b) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4);
+            return f;
+        };
+        auto f2bf = [](float f) {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        };
+
+        std::vector<float> out_k((size_t)M * N, 0.0f);
+        const int gx = (N + 7) / 8;
+        const bool full_blk = ((K & 127) == 0);
+        for (int m = 0; m < M; ++m) {
+            for (int wg = 0; wg < gx; ++wg) {
+                float x_slm[128];
+                float acc[8][16] = {};
+                for (int kb = 0; kb < ksb; ++kb) {
+                    const int k0 = kb << 7;
+                    for (int lid = 0; lid < 128; ++lid) {
+                        const int xk = k0 + lid;
+                        x_slm[lid] = (xk < K) ? bf2f(x[(size_t)m * K + xk]) : 0.0f;
+                    }
+                    for (int sg = 0; sg < 8; ++sg) {
+                        const int n = wg * 8 + sg;
+                        if (n >= N) continue;
+                        const float sc256 = scales[(size_t)(n >> 7) * ksb + kb] * 256.0f;
+                        const uint8_t* wn = w.data() + (size_t)n * K;
+                        for (int lane = 0; lane < 16; ++lane) {
+                            float part = 0.0f;
+                            if (full_blk) {
+                                uint32_t u0 = 0, u1 = 0;
+                                std::memcpy(&u0, wn + k0 + (size_t)lane * 4, 4);
+                                std::memcpy(&u1, wn + k0 + 64 + (size_t)lane * 4, 4);
+                                const int base0 = lane << 2;
+                                const int base1 = 64 + base0;
+                                part = std::fma(x_slm[base0 + 0], sim_e4m3_to_f_raw(u0 & 0xFFu), part);
+                                part = std::fma(x_slm[base0 + 1], sim_e4m3_to_f_raw((u0 >> 8) & 0xFFu), part);
+                                part = std::fma(x_slm[base0 + 2], sim_e4m3_to_f_raw((u0 >> 16) & 0xFFu), part);
+                                part = std::fma(x_slm[base0 + 3], sim_e4m3_to_f_raw(u0 >> 24), part);
+                                part = std::fma(x_slm[base1 + 0], sim_e4m3_to_f_raw(u1 & 0xFFu), part);
+                                part = std::fma(x_slm[base1 + 1], sim_e4m3_to_f_raw((u1 >> 8) & 0xFFu), part);
+                                part = std::fma(x_slm[base1 + 2], sim_e4m3_to_f_raw((u1 >> 16) & 0xFFu), part);
+                                part = std::fma(x_slm[base1 + 3], sim_e4m3_to_f_raw(u1 >> 24), part);
+                            } else {
+                                for (int j = 0; j < 8; ++j) {
+                                    const int off = lane + j * 16;
+                                    if (k0 + off < K) {
+                                        part = std::fma(x_slm[off], sim_e4m3_to_f_raw(wn[k0 + off]), part);
+                                    }
+                                }
+                            }
+                            acc[sg][lane] = std::fma(part, sc256, acc[sg][lane]);
+                        }
+                    }
+                }
+                for (int sg = 0; sg < 8; ++sg) {
+                    const int n = wg * 8 + sg;
+                    if (n >= N) continue;
+                    float sum = 0.0f;
+                    for (int lane = 0; lane < 16; ++lane) sum += acc[sg][lane];
+                    out_k[(size_t)m * N + n] = out_f32 ? sum : bf2f(f2bf(sum));
+                }
+            }
+        }
+
+        double max_abs = 0.0;
+        for (int m = 0; m < M; ++m) {
+            for (int n = 0; n < N; ++n) {
+                double ref = 0.0;
+                for (int kb = 0; kb < ksb; ++kb) {
+                    const int k0 = kb << 7;
+                    double part = 0.0;
+                    for (int off = 0; off < 128 && k0 + off < K; ++off) {
+                        const double xv = (double)bf2f(x[(size_t)m * K + k0 + off]);
+                        const double wv = (double)sim_e4m3_to_f_raw(w[(size_t)n * K + k0 + off]) * 256.0;
+                        part += xv * wv;
+                    }
+                    ref += part * (double)scales[(size_t)(n >> 7) * ksb + kb];
+                }
+                const double ref_cmp = out_f32 ? ref : (double)bf2f(f2bf((float)ref));
+                max_abs = std::max(max_abs, std::fabs((double)out_k[(size_t)m * N + n] - ref_cmp));
+            }
+        }
+        const double tol = out_f32 ? 1e-4 : 0.05;
+        require(max_abs <= tol, "FP8 8-subgroup block_read2 kernel matches FP64 reference");
+    };
+
+    run_case(1, 256, 512, true);
+    run_case(1, 256, 512, false);
+    run_case(4, 13, 384, true);    // non-multiple-of-8 N, multiple-of-128 K
+    run_case(2, 135, 200, true);   // non-multiple-of-128 K fallback + cross-128 scale block
+    run_case(2, 135, 200, false);
+}
+
 } // namespace
 
 int main() {
@@ -367,7 +534,9 @@ int main() {
     test_mtp_context_and_base();
     std::printf("[glm5_warroom_cpu] inclusive host tier zero-D2H eviction\n");
     test_inclusive_host_tier();
-    std::printf("[glm5_warroom_cpu] source contracts (FP8 grid, b_in_bak, BCS, vproj)\n");
+    std::printf("[glm5_warroom_cpu] FP8 8-subgroup block_read2 kernel oracle\n");
+    test_fp8_linear_block_read_oracle();
+    std::printf("[glm5_warroom_cpu] source contracts (FP8 grid, b_in_bak, BCS, vproj, argmax, hc_split)\n");
     test_source_contracts();
     std::printf("test_glm5_warroom_cpu: %d checks passed\n", g_checks);
     return 0;
