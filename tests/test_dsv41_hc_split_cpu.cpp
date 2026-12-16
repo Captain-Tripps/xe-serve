@@ -7,12 +7,13 @@
 //
 //   K1 kernel ABI: the two kernels exist with the expected work-group sizes and exact parameter lists the host
 //      launches pass, and stage 1 keeps the reference lane / sub-group decomposition.
-//   R1 partition: the 16 work-groups of stage 1 cover every column i of D exactly once, and stage 1 writes every
-//      entry of the [rows, 16, 25] partial buffer.
+//   R1 partition: the 32 work-groups of stage 1 (two half-subgroups per reference sub-group) cover every column i
+//      of D exactly once, and stage 1 writes every entry of the [rows, 32, 25] partial buffer.
 //   R2 bit-exact: split stage 1 + stage 2 equals dsv41_hc_mix_sinkhorn bit for bit (pre, post, comb) over rows
-//      1 / 2 / 3, D = 20480 (DeepSeek H = 5120), 16384 (H = 4096), small and non-multiple D, Sinkhorn iterations
-//      1 / 3 / 20 and extreme inputs.
-//   R3 reduction order: stage 2 adds the 16 partials in ascending work-group order, the reference's sub-group order.
+//      1 / 2 / 3 / 6 / 16, D = 20480 (DeepSeek H = 5120), 16384 (H = 4096), small and non-multiple D, Sinkhorn
+//      iterations 1 / 3 / 20 and extreme inputs.
+//   R3 reduction order: stage 2 pairs each reference sub-group's half partials and adds the 16 pairs in ascending
+//      sub-group order, the reference's sub-group order.
 //   R4 numerics: both paths stay finite and close to an fp64 Sinkhorn reference.
 //
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -ffp-contract=off tests/test_dsv41_hc_split_cpu.cpp -o test_dsv41_hc_split_cpu
@@ -32,7 +33,7 @@
 
 namespace {
 
-constexpr int HC = 4, MIX = 24, VALS = MIX + 1, SG = 16, G = 16, LANES = 256;
+constexpr int HC = 4, MIX = 24, VALS = MIX + 1, SG = 16, G = 32, LANES = 256;
 
 int g_pass = 0, g_fail = 0;
 #define CHECK(cond, ...)                                                                                          \
@@ -168,19 +169,23 @@ void ref_mix(const std::vector<uint16_t>& x, const std::vector<float>& fn, int r
     }
 }
 
-// dsv41_hc_mix_split_p1: work-group g owns residues [16 g, 16 g + 15] mod 256; sub-group sg computes values
-// j = sg and j = sg + 16 (when <= MIX), each over the same lane and sub-group reduction order as the reference.
+// dsv41_hc_mix_split_p1: work-group g owns half of reference sub-group sref = g >> 1: lanes r = 0..7 accumulate
+// residues base = 16 sref + 8 * (g & 1) + r mod 256 (lanes 8..15 stay 0); sub-group sg computes values j = sg and
+// j = sg + 16 (when <= MIX), each over the same lane and sub-group reduction order as the reference.
 void split_p1(const std::vector<uint16_t>& x, const std::vector<float>& fn, int rows, const HcParams& p,
               std::vector<float>& partials) {
     partials.assign((size_t)rows * G * VALS, std::numeric_limits<float>::quiet_NaN());
     for (int t = 0; t < rows; ++t) {
         const uint16_t* xr = x.data() + (size_t)t * p.D;
         for (int g = 0; g < G; ++g) {
+            const int sref = (G == 32) ? (g >> 1) : g;
+            const int half = (G == 32) ? (g & 1) : 0;
             for (int sg = 0; sg < SG; ++sg) {
                 const int j0 = sg, j1 = sg + 16;
                 float v0[SG] = {}, v1[SG] = {};
                 for (int r = 0; r < SG; ++r) {
-                    const int base = g * SG + r;
+                    if (G == 32 && r >= 8) continue;
+                    const int base = sref * 16 + half * 8 + r;
                     float acc0 = 0.0f, acc1 = 0.0f;
                     if (j1 <= MIX) {
                         if (j1 == MIX) {
@@ -213,14 +218,23 @@ void split_p1(const std::vector<uint16_t>& x, const std::vector<float>& fn, int 
     }
 }
 
-// dsv41_hc_mix_split_p2: lane j adds the G partials in ascending work-group order, then runs dsv41_sinkhorn_sg.
+// dsv41_hc_mix_split_p2: lane j pairs each reference sub-group's half partials and sums the 16 pairs in ascending
+// sub-group order (G = 16 sums the 16 work-group partials in ascending order), then runs dsv41_sinkhorn_sg.
 void split_p2(const std::vector<float>& partials, int rows, const HcParams& p, std::vector<HcOut>& out) {
     out.resize((size_t)rows);
     for (int t = 0; t < rows; ++t) {
         float mixes[VALS];
         for (int j = 0; j < VALS; ++j) {
             float s = 0.0f;
-            for (int g = 0; g < G; ++g) s += partials[((size_t)t * G + g) * VALS + j];
+            if (G == 32) {
+                for (int sref = 0; sref < 16; ++sref) {
+                    const float a = partials[((size_t)t * G + (size_t)(2 * sref)) * VALS + j];
+                    const float b = partials[((size_t)t * G + (size_t)(2 * sref + 1)) * VALS + j];
+                    s += a + b;
+                }
+            } else {
+                for (int g = 0; g < G; ++g) s += partials[((size_t)t * G + g) * VALS + j];
+            }
             mixes[j] = s;
         }
         sinkhorn_sg(mixes, p, out[(size_t)t]);
@@ -429,21 +443,28 @@ void test_kernel_abi() {
         CHECK(src.find(w.wg, back) != std::string::npos && src.find(w.wg, back) < pos,
               "K1: %s is not declared with %s", w.name, w.wg);
     }
-    CHECK(src.find("const int base = g * 16 + r;") != std::string::npos, "K1: stage 1 lane base changed");
+    CHECK(src.find("const int sref = (G == 32) ? (g >> 1) : g;") != std::string::npos, "K1: stage 1 subgroup split changed");
+    CHECK(src.find("const int half = (G == 32) ? (g & 1) : 0;") != std::string::npos, "K1: stage 1 half split changed");
+    CHECK(src.find("const int base = sref * 16 + half * 8 + r;") != std::string::npos, "K1: stage 1 lane base changed");
     CHECK(src.find("const int j1 = sg + 16;") != std::string::npos, "K1: stage 1 sub-group value split changed");
     CHECK(src.find("i += 256") != std::string::npos, "K1: stage 1 column stride changed");
     const size_t p2 = src.find("kernel void dsv41_hc_mix_split_p2(");
     CHECK(p2 != std::string::npos && src.find("dsv41_sinkhorn_sg(", p2) != std::string::npos,
           "K1: stage 2 must call dsv41_sinkhorn_sg");
+    CHECK(p2 != std::string::npos && src.find("for (int sref = 0; sref < 16; ++sref)", p2) != std::string::npos,
+          "K1: stage 2 must pair the G = 32 half-subgroup partials");
 }
 
 void test_partition() {
-    // Every column i belongs to exactly one (g, r): g = (i % 256) / 16, r = i % 16, stride 256.
+    // Every column i belongs to exactly one (g, r): sref = (g >> 1), half = g & 1, r = 0..7, stride 256.
     for (int D : {1, 2, 15, 16, 17, 255, 256, 257, 1000, 20480}) {
         std::vector<int> hits((size_t)D, 0);
-        for (int g = 0; g < G; ++g)
-            for (int r = 0; r < SG; ++r)
-                for (int i = g * SG + r; i < D; i += LANES) ++hits[(size_t)i];
+        for (int g = 0; g < G; ++g) {
+            const int sref = (G == 32) ? (g >> 1) : g;
+            const int half = (G == 32) ? (g & 1) : 0;
+            for (int r = 0; r < (G == 32 ? 8 : SG); ++r)
+                for (int i = sref * 16 + half * 8 + r; i < D; i += LANES) ++hits[(size_t)i];
+        }
         size_t bad = 0;
         for (int h : hits) bad += h != 1;
         CHECK(bad == 0, "R1 D=%d: %zu columns are not covered exactly once", D, bad);
@@ -451,8 +472,8 @@ void test_partition() {
 }
 
 void test_reduction_order() {
-    // Stage 2 adds the 16 work-group partials in ascending g order; a different order must not be accepted as the
-    // model of the reference (unless the partials happen to add identically).
+    // Stage 2 adds the 16 reference sub-group partials in ascending order; a different order must not be accepted as
+    // the model of the reference (unless the partials happen to add identically).
     const Case c{20480, 1, 20, 1.0f, 0.0f, false};
     std::vector<uint16_t> x;
     std::vector<float> fn;
@@ -462,11 +483,14 @@ void test_reduction_order() {
     split_p1(x, fn, c.rows, p, partials);
     std::vector<HcOut> asc, rev;
     split_p2(partials, c.rows, p, asc);
-    // reverse-order sum for comparison
+    // reverse pair order for comparison (whole reference sub-groups, both halves together)
     std::vector<float> rev_partials = partials;
-    for (int g = 0; g < G; ++g)
-        for (int j = 0; j < VALS; ++j)
-            rev_partials[((size_t)g) * VALS + (size_t)j] = partials[((size_t)(G - 1 - g)) * VALS + (size_t)j];
+    const int n_pairs = G / 2;
+    for (int sr = 0; sr < n_pairs; ++sr)
+        for (int h = 0; h < 2; ++h)
+            for (int j = 0; j < VALS; ++j)
+                rev_partials[((size_t)(2 * sr + h)) * VALS + (size_t)j] =
+                    partials[((size_t)(2 * (n_pairs - 1 - sr) + h)) * VALS + (size_t)j];
     split_p2(rev_partials, c.rows, p, rev);
     std::vector<HcOut> ref;
     ref_mix(x, fn, c.rows, p, ref);
@@ -474,16 +498,20 @@ void test_reduction_order() {
     // The partials of different work-groups are non-zero and distinct, so reversal is not an equivalent order.
     size_t differing = 0;
     for (int j = 0; j < VALS; ++j) {
-        float lo = partials[(size_t)j], hi = partials[(size_t)((G - 1) * VALS + j)];
+        float lo = partials[(size_t)j], hi = partials[((size_t)(G - 2)) * VALS + j];
         differing += fbits(lo) != fbits(hi);
     }
-    CHECK(differing == (size_t)VALS, "R3 setup: the first and last work-group partials must differ for every value");
+    CHECK(differing == (size_t)VALS, "R3 setup: the first and last pair partials must differ for every value");
 }
 
 void test_accuracy_and_extremes() {
     run_case({20480, 1, 20, 1.0f, 0.0f, false}, 20261216u, true);
     run_case({20480, 2, 20, 1.0f, 0.0f, false}, 20261217u, true);
     run_case({20480, 3, 20, 1.0f, 0.0f, false}, 20261218u, true);
+    // Decode / verify row counts: S = 6 and the full kMaxVerify = 16 rows with G = 32.
+    run_case({20480, 6, 20, 1.0f, 0.0f, false}, 20261241u, true);
+    run_case({20480, 16, 20, 1.0f, 0.0f, false}, 20261242u, true);
+    run_case({16384, 6, 20, 1.0f, 0.0f, false}, 20261243u, true);
     run_case({16384, 1, 20, 1.0f, 0.0f, false}, 20261219u, true);
     run_case({16384, 3, 20, 1.0f, 0.0f, false}, 20261220u, true);
     run_case({1000, 1, 20, 1.0f, 0.0f, false}, 20261221u, true);

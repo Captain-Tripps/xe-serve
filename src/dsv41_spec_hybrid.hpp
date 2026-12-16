@@ -48,6 +48,27 @@ inline void ds_dspark_check_k(int k) {
                                  " (got " + std::to_string(k) + ")");
 }
 
+// Maximum verify rows (1 + drafts) one hybrid suffix / echo step may use. With offloaded routed experts extra rows
+// beyond one DSpark block read cold NVMe experts in a single dependent step (measured S=12: 350 experts, 2.35 s), so the
+// cap is 1 + dspark_k unless XE_DSV41_SOLOSPEC_MAX_VERIFY (whole number in [1, max_verify_cap]) raises it. When every
+// routed expert is resident, the cap is max_verify_cap. Returns the number of drafts allowed (rows - 1).
+inline int ds_solo_max_verify(bool offloading, int dspark_k, int max_verify_cap, const char* env) {
+    ds_dspark_check_k(dspark_k);
+    if (max_verify_cap < 1 || max_verify_cap > kDsDsparkMaxK + 1)
+        throw std::invalid_argument("ds_solo_max_verify: max_verify_cap must be in 1.." + std::to_string(kDsDsparkMaxK + 1));
+    int rows = offloading ? std::min(max_verify_cap, dspark_k + 1) : max_verify_cap;
+    if (env != nullptr && env[0] != '\0') {
+        char* end = nullptr;
+        const bool digits = env[0] >= '0' && env[0] <= '9';
+        const long v = digits ? std::strtol(env, &end, 10) : 0;
+        if (!digits || *end != '\0' || v < 1 || v > max_verify_cap)
+            throw std::runtime_error(std::string("Fail-closed: XE_DSV41_SOLOSPEC_MAX_VERIFY must be a whole number in [1, ") +
+                                     std::to_string(max_verify_cap) + "] (got '" + env + "')");
+        rows = (int)v;
+    }
+    return rows - 1;
+}
+
 // A 0/1 switch: unset or empty keeps `dflt`; anything but "0" and "1" fails closed.
 inline bool ds_env_switch(const char* name, const char* value, bool dflt) {
     if (value == nullptr || value[0] == '\0') return dflt;

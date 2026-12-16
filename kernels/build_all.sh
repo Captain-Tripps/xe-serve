@@ -172,11 +172,11 @@ TARGETS = [
     # dsv41_hc_mix_split_p1 / dsv41_hc_mix_split_p2).
     ("deepseek_v41_ops", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     51, True, None),
+     53, True, None),
     # One 8-head group per subgroup on the narrower register file.
     ("deepseek_v41_ops_decode128", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DDSV41_GRF128",
-     51, False, ("dsv41_",)),
+     53, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",

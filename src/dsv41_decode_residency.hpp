@@ -167,8 +167,12 @@ struct Dsv41DecodeResidency {
 //   - A streamed RAM-tier hit keeps its host slot (touched, pinned for the epoch) and takes no persistent slot.
 //   - A streamed cold expert is mapped to save_to in the host tier (pinned for the epoch) or to nothing.
 //   - A host slot written by this wave (demote_to, save_to) is never one a copy of this wave reads (host_src).
+// count_hits: whether this wave may count its hits in the durable frequency table (decode calls). Verify and DSpark
+// draft waves pass false: their rows are speculative until the verify commits, and the caller commits durable
+// note_hit() increments through Dsv41RouteJournal for accepted rows only.
 inline void dsv41_plan_decode_misses(MoeHostTier& vram, MoeHostTier* host, Dsv41DecodeResidency& st, const int* keys,
-                                     size_t n, uint64_t epoch, std::vector<Dsv41MissPlan>& out) {
+                                     size_t n, uint64_t epoch, std::vector<Dsv41MissPlan>& out,
+                                     bool count_hits = true) {
     const Dsv41DecodePolicy& pol = st.pol;
     out.assign(n, Dsv41MissPlan{});
     if (host) {
@@ -195,7 +199,7 @@ inline void dsv41_plan_decode_misses(MoeHostTier& vram, MoeHostTier* host, Dsv41
         const int pmin = hs >= 0 ? pol.promote_min : pol.cold_promote_min;
         int vs = -1, ev = -1;
         if (pmin != 1) {
-            const uint32_t f = std::min<uint32_t>(65000u, (uint32_t)vram.hit_freq(key) + 1u);   // counts this hit
+            const uint32_t f = std::min<uint32_t>(65000u, (uint32_t)vram.hit_freq(key) + (count_hits ? 1u : 0u));
             if (pmin >= 2 && f >= (uint32_t)pmin)
                 vs = vram.take_victim_lfu(epoch, pol.scan, &ev, nullptr, (uint16_t)(f - (uint32_t)(pmin - 1)));
             else
@@ -203,7 +207,7 @@ inline void dsv41_plan_decode_misses(MoeHostTier& vram, MoeHostTier* host, Dsv41
             if (vs < 0) {
                 const int ps = st.prob.take(epoch);
                 if (ps >= 0) {
-                    vram.note_hit(key, pol.decay);
+                    if (count_hits) vram.note_hit(key, pol.decay);
                     p.slot = ps;
                     if (hs >= 0) {
                         host->touch(hs);
@@ -230,7 +234,7 @@ inline void dsv41_plan_decode_misses(MoeHostTier& vram, MoeHostTier* host, Dsv41
         if (vs < 0) throw std::runtime_error("Fail-closed: every VRAM expert slot is pinned by this wave");
         vram.assign(vs, key);
         vram.pin(vs, epoch);
-        vram.note_hit(key, pol.decay);
+        if (count_hits) vram.note_hit(key, pol.decay);
         p.slot = vs;
         p.evicted_key = ev;
         if (hs >= 0) {
@@ -256,6 +260,43 @@ inline void dsv41_plan_decode_misses(MoeHostTier& vram, MoeHostTier* host, Dsv41
         }
     }
 }
+
+// Route journal of one verify call: MoE records every routed expert's key with the bitmask of query rows that route
+// to it. Durable LFU hits (MoeHostTier::note_hit) are committed only for entries touched by an accepted row, so a
+// rejected draft row never inflates persistent VRAM/RAM frequency tables or promotes itself.
+struct Dsv41RouteHit {
+    int pool = 0;
+    int key = 0;
+    uint32_t rows = 0;   // bit i set: verify row i routes to this expert
+};
+
+class Dsv41RouteJournal {
+public:
+    void begin() { hits_.clear(); }
+    void record(int pool, int key, uint32_t rows) {
+        if (!rows) return;
+        for (auto& h : hits_)
+            if (h.pool == pool && h.key == key) { h.rows |= rows; return; }
+        hits_.push_back({pool, key, rows});
+    }
+    // Calls note(pool, key) once for every recorded expert with at least one accepted row; clears the journal and
+    // returns the number of experts committed.
+    template <class Note>
+    size_t commit(uint32_t accepted_rows, Note&& note) {
+        size_t n = 0;
+        for (const auto& h : hits_)
+            if (h.rows & accepted_rows) { note(h.pool, h.key); ++n; }
+        hits_.clear();
+        return n;
+    }
+    size_t size() const { return hits_.size(); }
+    bool empty() const { return hits_.empty(); }
+    const std::vector<Dsv41RouteHit>& hits() const { return hits_; }
+    void clear() { hits_.clear(); }
+
+private:
+    std::vector<Dsv41RouteHit> hits_;
+};
 
 // Decode-loop accounting from the three calls a pipeline sees: a decode or verify call, the rollback after a verify,
 // and the next call. No device work.

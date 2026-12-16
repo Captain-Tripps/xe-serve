@@ -30,6 +30,11 @@
 
 namespace xe2 {
 
+// Split-D mHC mixes (dsv41_hc_mix_split_p1/p2): G = 32 work-groups fills all 32 Xe2 cores even at 1 row.
+constexpr uint32_t kDsHcSplitG = 32;
+constexpr int kDsHcMixVals = 25;
+constexpr int kDsHcSplitMaxRows = 16;
+
 namespace fs = std::filesystem;
 
 // Argument block of one expert's dsv41_exl3_repack_expert launch. raw_off: byte offset of each of the 9 parts inside the
@@ -556,6 +561,9 @@ uint64_t ds_scratch_bound_bytes(const DsScratchParams& p) {
     uint64_t b = 0;
     // stream state: ids, pm_a/pm_b, h (updated in place), window index, mHC mixes, x_a/x_n/x_sub
     b += s * (4 + hc * 8 + hc * H * 2 + win * 4 + 176 + 3 * H * 2);
+    // Split-D mHC partials [16, 32, 25] FP32 (verify/backbone) + [8, 32, 25] FP32 (DSpark block).
+    b += (uint64_t)kDsHcSplitMaxRows * kDsHcSplitG * (uint64_t)kDsHcMixVals * 4 +
+         (uint64_t)8 * kDsHcSplitG * (uint64_t)kDsHcMixVals * 4;
     // A later prefill chunk may hold both window tables: layers that continue their ring, and decoder layers a YOCO row
     // plan starts inside it. Not at verify size: the non-loan headroom stays as it was, and two tables of at most
     // kMaxVerify rows fit the slack below.
@@ -1287,6 +1295,7 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     dec_host_tie_ = ds_parse_env_flag("XE_DSV41_DEC_HOST_TIE", true);
     dec_stripe_fixed_ = ds_parse_dec_stripe(std::getenv("XE_DSV41_DEC_STRIPE_KB"));
     dspark_pin_vram_ = ds_parse_switch("XE_DSPARK_PIN_VRAM", std::getenv("XE_DSPARK_PIN_VRAM"), false);
+    xmx_small_ = ds_parse_switch("XE_DSV41_XMX_SMALL", std::getenv("XE_DSV41_XMX_SMALL"), true);
     loan_rehydrate_ = ds_parse_switch("XE_DSV41_LOAN_REHYDRATE", std::getenv("XE_DSV41_LOAN_REHYDRATE"), true);
     if (opt_.max_seq_len < 16) throw std::runtime_error("deepseek_v41: max_seq_len too small");
     for (int l = 0; l < cfg_.n_layers; ++l) {
@@ -1924,6 +1933,11 @@ void DeepseekV41Model::load_dspark_weights() {
         dspark_.d_noise_row = dalloc((size_t)H * 2);
         rt_->h2d(dspark_.d_noise_row, dspark_.noise_row_bf16.data(), (size_t)H * 2);
         rt_->sync();
+        if (!dspark_.conf_w.empty()) {
+            dspark_.d_conf_w = dalloc(dspark_.conf_w.size() * sizeof(float));
+            dh2d(dspark_.d_conf_w, dspark_.conf_w.data(), dspark_.conf_w.size() * sizeof(float));
+            rt_->sync();
+        }
         dspark_.h_stage = static_cast<uint16_t*>(rt_->alloc_host((size_t)(H + c.dspark_markov_rank) * 2, 64));
     }
     dspark_.loaded = true;
@@ -2509,7 +2523,9 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
         if (s >= 0) {
             ep.vram_idx->touch(s);
             ep.vram_idx->pin(s, epoch_);
-            if (!is_prefill) ep.vram_idx->note_hit(key, decode_decay);
+            // Only decode counts durable hits immediately; verify / draft hits are committed for accepted rows on
+            // rollback through the route journal (Dsv41RouteJournal).
+            if (phase == DsExecPhase::Decode) ep.vram_idx->note_hit(key, decode_decay);
             slots[i] = s;
             ++tc_.vram_hit;
         } else {
@@ -2566,7 +2582,8 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                 keys.resize(miss.size());
                 for (size_t mi = 0; mi < miss.size(); ++mi) keys[mi] = y.pool_key_base + experts[miss[mi]];
                 const Dsv41DecodeCounters n0 = ep.dec.n;
-                dsv41_plan_decode_misses(*ep.vram_idx, ep.host_idx.get(), ep.dec, keys.data(), keys.size(), epoch_, dec_plan_);
+                dsv41_plan_decode_misses(*ep.vram_idx, ep.host_idx.get(), ep.dec, keys.data(), keys.size(), epoch_, dec_plan_,
+                                         /*count_hits=*/phase == DsExecPhase::Decode);
                 tc_.host_stream += ep.dec.n.stream - n0.stream;
                 tc_.cold_stream += ep.dec.n.cold_stream - n0.cold_stream;
                 tc_.cold_saved += ep.dec.n.cold_saved - n0.cold_saved;
@@ -3252,7 +3269,9 @@ void DeepseekV41Model::ds_linear_bf16in(const void* x, const DsLin& w, void* y, 
     }
 }
 void DeepseekV41Model::bf16_linear(const void* x, const void* w, void* y, int M, int N, int Kd, bool out_f32) {
-    if (M >= 8 && (Kd % 16 == 0)) {
+    // M >= 1 keeps serial decode (M = 1) and verify / draft (M = 2..16) on the same XMX arithmetic (ndiff = 0).
+    const int xmx_min_m = xmx_small_ ? 1 : 8;
+    if (M >= xmx_min_m && (Kd % 16 == 0)) {
         rt_->launch(K("dsv41_bf16_linear_xmx"), (uint32_t)((N + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
                     128u, 1u, 1u, x, w, y, M, N, Kd, Kd, out_f32 ? 1 : 0);
         return;
@@ -3716,7 +3735,7 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
             const int Tc = clen;
             void* score = buf("ix_score", (size_t)qs * (size_t)Tc * 4);
             const int causal = (S == 1 && start_pos > 0) ? 0 : (q_pos + 1);   // one decode row: every key so far
-            if (qs >= 8 && !dbg_attn_) {
+            if (qs >= (xmx_small_ ? 1 : 8) && !dbg_attn_) {
                 const size_t qt_elems = (size_t)((qs + 7) / 8) * 8 * (size_t)ih * (size_t)id;
                 void* qt = buf("ix_qt", qt_elems * 2);
                 rt_->launch(K("dsv41_ix_q_tiles"), (uint32_t)((qt_elems + 255) / 256), 1u, 1u, 256u, 1u, 1u, qi, qt, qs);
@@ -4015,6 +4034,19 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         }
     }
     first.push_back(P);
+
+    // Accepted-row-only LFU accounting: record (pool, key, routed query rows) for verify calls. The durable note_hit
+    // increments are committed on rollback() for the accepted rows only (rejected draft rows never pollute LFU).
+    if (phase == DsExecPhase::Verify && ep.vram_idx && route_journal_live_) {
+        for (size_t i = 0; i < experts.size(); ++i) {
+            uint32_t mask = 0;
+            for (int p = first[i]; p < first[i + 1]; ++p) {
+                const int tok = h_moe_tok_[(size_t)p];
+                if (tok >= 0 && tok < 32) mask |= 1u << tok;
+            }
+            route_journal_.record(y.pool_id, y.pool_key_base + experts[i], mask);
+        }
+    }
 
     const int wave_max = ep.vram_idx
         ? ((ep.fmt == Layer::ExpertFmt::Exl3 || ep.host_slots == 0) ? ep.vram_slots : std::min(ep.vram_slots, ep.host_slots))
@@ -4611,8 +4643,8 @@ void DeepseekV41Model::engram(int li, void* h, int S, const std::vector<int64_t>
             e_in = engram_rows(li, r);
         }
         void* kv = buf("eg_kv", (size_t)ss * y.e_wkv.N * 2);
-        // Match bf16_linear's scalar cutoff: the two XMX variants agree, but scalar reduction differs.
-        if (ss >= 8 && y.e_wkv.kind == DsLin::Kind::Bf16 && (y.e_wkv.K % 32) == 0) {
+        // Match bf16_linear's cutoff: the two XMX variants agree, but scalar reduction differs.
+        if (ss >= (xmx_small_ ? 1 : 8) && y.e_wkv.kind == DsLin::Kind::Bf16 && (y.e_wkv.K % 32) == 0) {
             // Engram wkv is BF16 (F16 in the released EXL3 checkpoints). The blocked-tiling XMX kernel is
             // bit-identical to dsv41_bf16_linear_xmx and reads each 128-column weight panel once per tile instead of
             // re-reading both operands for every 32x32 work-group.
@@ -4634,6 +4666,9 @@ void DeepseekV41Model::reset() {
     pos_ = 0;
     last_verify_start_pos_ = -1;
     last_verify_len_ = 0;
+    route_journal_.clear();
+    route_journal_live_ = false;
+    last_row_argmax_.clear();
     dspark_.main_hidden_rows = 0;
     dspark_.main_hidden_pos0 = 0;
     ehash_.history.clear();
@@ -5114,6 +5149,13 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
         throw std::runtime_error("deepseek_v41: verify length " + std::to_string(S) +
                                  " exceeds min(kMaxVerify, sliding_window)");
     }
+    // A verify that was never rolled back settles as if every row were accepted; a new verify starts a fresh journal.
+    if (route_journal_live_) commit_route_journal(0xFFFFFFFFu);
+    last_row_argmax_.clear();
+    if (for_verify) {
+        route_journal_.begin();
+        route_journal_live_ = true;
+    }
     if (start_pos + S > opt_.max_seq_len) throw std::runtime_error("deepseek_v41: context exceeds max_seq_len");
     for (int t : tokens) if (t < 0 || t >= c.vocab) throw std::runtime_error("deepseek_v41: token id out of range");
 
@@ -5252,10 +5294,8 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     void* xa = buf("x_a", n_in * H * 2);
     void* xn = buf("x_n", n_in * H * 2);
     void* sub = buf("x_sub", n_in * H * 2);
-    // Split-D mHC partials [S, 16, 25] FP32 for the <= 3-row split path (fixed 3-row size, 4.8 KiB).
-    constexpr uint32_t kHcSplitG = 16;
-    constexpr int kHcMixVals = 25;   // 24 mix weights + the norm square (MIX + 1 in the kernel)
-    void* hc_part = hc_split_ ? buf("hc_split", (size_t)3 * kHcSplitG * kHcMixVals * 4) : nullptr;
+    // Split-D mHC partials [rows, 32, 25] FP32 for the <= 16-row decode / verify split path (51.2 KiB).
+    void* hc_part = hc_split_ ? buf("hc_split", (size_t)kDsHcSplitMaxRows * kDsHcSplitG * kDsHcMixVals * 4) : nullptr;
 
     void* d_mean_pm = nullptr;
     void* d_mean_tmp = nullptr;
@@ -5385,15 +5425,16 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
         // attention sub-block
         auto th0 = pclock::now();
         auto mix = [&](void* fn, void* scale, void* base, void* pre, void* post, void* comb) {
-            if (Sq >= 4)
+            if (hc_split_ && Sq > 0 && Sq <= kDsHcSplitMaxRows) {
+                // All decode, verify and DSpark row counts (1..16): split across all 32 Xe2 cores, bit-exact.
+                rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)Sq, 1, 256, 1, 1,
+                            h_q, fn, hc_part, hcH, (int)kDsHcSplitG);
+                rt_->launch(K("dsv41_hc_mix_split_p2"), (uint32_t)Sq, 1, 1, 32, 1, 1,
+                            hc_part, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, (int)kDsHcSplitG);
+            } else if (Sq >= 4)
                 rt_->launch(K("dsv41_hc_mix_sinkhorn_x4"), (uint32_t)((Sq + 3) / 4), 1, 1, 256, 1, 1,
                             h_q, fn, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, Sq);
-            else if (hc_split_ && Sq > 0) {
-                rt_->launch(K("dsv41_hc_mix_split_p1"), kHcSplitG, (uint32_t)Sq, 1, 256, 1, 1,
-                            h_q, fn, hc_part, hcH, (int)kHcSplitG);
-                rt_->launch(K("dsv41_hc_mix_split_p2"), (uint32_t)Sq, 1, 1, 32, 1, 1,
-                            hc_part, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, (int)kHcSplitG);
-            } else
+            else
                 rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)Sq, 1, 1, 256, 1, 1,
                             h_q, fn, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);
         };
@@ -5539,11 +5580,15 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     } else {
         bf16_linear(lastn, head_, lg, n_out, c.vocab, H, true);
     }
-    void* d_tok = buf("argmax", 4);
-    rt_->launch(K("dsv41_argmax"), 1, 1, 1, 256, 1, 1,
-                (uint8_t*)lg + (size_t)(n_out - 1) * c.vocab * 4, d_tok, c.vocab);
+    // Per-row GPU argmax for every output row (24 B..64 B D2H instead of scanning S * vocab floats on the CPU).
+    void* d_tok = buf("argmax", (size_t)n_out * 4);
+    rt_->launch(K("dsv41_argmax_rows"), (uint32_t)n_out, 1, 1, 256, 1, 1, lg, d_tok, c.vocab);
     int32_t tok = 0;
-    rt_->d2h(&tok, d_tok, 4);
+    rt_->d2h(&tok, (uint8_t*)d_tok + (size_t)(n_out - 1) * 4, 4);
+    if (out_mode == DsOutputMode::All) {
+        last_row_argmax_.resize((size_t)n_out);
+        rt_->d2h(last_row_argmax_.data(), d_tok, (size_t)n_out * 4);
+    }
     if (logits) {
         logits->resize((size_t)n_out * c.vocab);
         rt_->d2h(logits->data(), lg, (size_t)n_out * c.vocab * 4);
@@ -5563,7 +5608,21 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     return tok;
 }
 
+void DeepseekV41Model::commit_route_journal(uint32_t accepted_rows) {
+    route_journal_.commit(accepted_rows, [&](int pool, int key) {
+        if (pool < 0 || pool >= (int)expert_pools_.size()) return;
+        ExpertPool& ep = expert_pools_[(size_t)pool];
+        if (ep.vram_idx) ep.vram_idx->note_hit(key, ep.dec.pol.decay);
+    });
+    route_journal_live_ = false;
+}
+
 void DeepseekV41Model::rollback(int keep_pos) {
+    // Commit accepted-row-only durable LFU hits (rows [0, kept) of the verify call) before any early return.
+    if (route_journal_live_ && last_verify_start_pos_ >= 0) {
+        const int kept = std::clamp(keep_pos - last_verify_start_pos_, 0, last_verify_len_);
+        commit_route_journal(kept >= 32 ? 0xFFFFFFFFu : ((1u << kept) - 1u));
+    }
     if (keep_pos == pos_) return;
     if (last_verify_start_pos_ < 0 || keep_pos < last_verify_start_pos_ || keep_pos > last_verify_start_pos_ + last_verify_len_) {
         throw std::runtime_error("deepseek_v41: invalid rollback keep_pos=" + std::to_string(keep_pos));
@@ -5771,6 +5830,21 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
     void* x_col = buf("ds_xcol", (size_t)B * H * 2);
     void* x_nrm = buf("ds_xnrm", (size_t)B * H * 2);
     void* lg = buf("ds_logits", (size_t)B * V * 4);
+    // Split-D mHC partials for the draft block rows (all 32 Xe2 cores, bit-exact).
+    void* hc_part = (hc_split_ && B > 0 && B <= kDsHcSplitMaxRows)
+        ? buf("ds_hc_split", (size_t)B * kDsHcSplitG * kDsHcMixVals * 4) : nullptr;
+    void* d_conf_out = read_conf ? buf("ds_xcol_dot", (size_t)B * 4) : nullptr;
+    auto mix = [&](void* hcur, void* fn_, void* scale_, void* base_, void* pre_, void* post_, void* comb_) {
+        if (hc_split_ && B > 0 && B <= kDsHcSplitMaxRows) {
+            rt_->launch(K("dsv41_hc_mix_split_p1"), kDsHcSplitG, (uint32_t)B, 1, 256, 1, 1,
+                        hcur, fn_, hc_part, hcH, (int)kDsHcSplitG);
+            rt_->launch(K("dsv41_hc_mix_split_p2"), (uint32_t)B, 1, 1, 32, 1, 1,
+                        hc_part, scale_, base_, pre_, post_, comb_, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, (int)kDsHcSplitG);
+        } else {
+            rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)B, 1, 1, 256, 1, 1,
+                        hcur, fn_, scale_, base_, pre_, post_, comb_, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);
+        }
+    };
     auto run_block = [&](int anchor_tok, int blk) {
         const int pos_blk = pos_next + blk * B;
         const int n_win = std::min(win, pos_blk);
@@ -5789,16 +5863,14 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
                     tok_row, dspark_.d_noise_row, h, pm, d_iw, H, n_win, win, nw);
         for (int m = 0; m < c.dspark_n_layers; ++m) {
             Layer& y = dspark_.layers[(size_t)m];
-            rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)B, 1, 1, 256, 1, 1, h, y.hc_attn_fn, y.hc_attn_scale, y.hc_attn_base,
-                       pre_a, post_a, comb_a, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);
+            mix(h, y.hc_attn_fn, y.hc_attn_scale, y.hc_attn_base, pre_a, post_a, comb_a);
             rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, h, pm, xa, H);
             rmsnorm(xa, y.attn_norm, xn, B, H);
             dspark_attention(y, xn, sub, B, pos_blk, d_iw, nw, chain.on ? chain_lin(d_chain_kv, m, blk * B) : nullptr);
             rt_->launch(K("dsv41_hc_post"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, sub, h, post_a, comb_a, h2, H);
             std::swap(h, h2);
 
-            rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)B, 1, 1, 256, 1, 1, h, y.hc_ffn_fn, y.hc_ffn_scale, y.hc_ffn_base,
-                       pm_next, post_f, comb_f, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);
+            mix(h, y.hc_ffn_fn, y.hc_ffn_scale, y.hc_ffn_base, pm_next, post_f, comb_f);
             rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, h, pre_a, xa, H);
             rmsnorm(xa, y.ffn_norm, xn, B, H);
             moe(y, -1, xn, sub, B, DsExecPhase::Draft);
@@ -5810,6 +5882,13 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
         const auto th0 = pclock::now();
         rt_->launch(K("dsv41_hc_pre"), (uint32_t)(H / 16), (uint32_t)B, 1, 16, 1, 1, h, pm, x_col, H);
         rmsnorm(x_col, dspark_.out_norm, x_nrm, B, H);
+        if (read_conf) {
+            // Confidence head H slice: one float per draft row on the GPU (no 50 KiB x_col D2H, no sync here).
+            dspark_.x_part_h.resize((size_t)B);
+            rt_->launch(K("dsv41_conf_dot_rows"), (uint32_t)B, 1u, 1u, 1u, 1u, 1u,
+                        x_col, dspark_.d_conf_w, d_conf_out, B, H);
+            rt_->d2h(dspark_.x_part_h.data(), d_conf_out, (size_t)B * 4);
+        }
         if (head_exl3_.w_pack != nullptr) {
             exl3_linear_raw(x_nrm, head_exl3_.w_pack, head_exl3_.suh, head_exl3_.svh, lg, B, V, H, head_exl3_.bits2, true);
         } else {
@@ -5818,12 +5897,8 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
         if (!markov_gpu) {
             base_logits.resize((size_t)B * V);
             rt_->d2h(base_logits.data(), lg, base_logits.size() * 4);
+            rt_->sync();   // the CPU Markov reference path needs base_logits (and x_part_h) on the host
         }
-        if (read_conf) {
-            dspark_.x_col_h.resize((size_t)B * H);
-            rt_->d2h(dspark_.x_col_h.data(), x_col, dspark_.x_col_h.size() * 2);
-        }
-        if (!markov_gpu || read_conf) rt_->sync();
         t_head += pms(th0);
     };
 
@@ -5850,27 +5925,22 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
     auto draft_rows = [&](int gi0, int n_rows) {
         const auto tk0 = pclock::now();
         bool ok = true;
+        auto conf_logit = [&](int row) {
+            // Exact DSparkConfidenceHead: dot(conf_w, [x_col[row], markov_embed[row]]). The H slice comes from the
+            // GPU kernel queued in run_block; the small Markov slice is added here on the host.
+            double dot = (double)dspark_.x_part_h[(size_t)row];
+            for (int j = 0; j < mr; ++j) {
+                const uint32_t u = (uint32_t)mk_emb_h[(size_t)j] << 16;
+                float fv;
+                std::memcpy(&fv, &u, 4);
+                dot += (double)fv * (double)dspark_.conf_w[(size_t)(H + j)];
+            }
+            return dot;
+        };
         for (int i = 0; i < n_rows; ++i) {
             const int gi = gi0 + i;
             read_tensor_row_bf16(dspark_.markov_w1_tv, prev_tok, mr, mk_emb_h);
-            if (read_conf && (gate.reads(gi) || chain_conf)) {
-                // Exact DSparkConfidenceHead: sigmoid(dot(conf_w, [x_col[i], markov_embed[i]]))
-                double dot = 0.0;
-                const uint16_t* xr = dspark_.x_col_h.data() + (size_t)i * H;
-                for (int j = 0; j < H; ++j) {
-                    const uint32_t u = (uint32_t)xr[j] << 16;
-                    float fv;
-                    std::memcpy(&fv, &u, 4);
-                    dot += (double)fv * (double)dspark_.conf_w[(size_t)j];
-                }
-                for (int j = 0; j < mr; ++j) {
-                    const uint32_t u = (uint32_t)mk_emb_h[(size_t)j] << 16;
-                    float fv;
-                    std::memcpy(&fv, &u, 4);
-                    dot += (double)fv * (double)dspark_.conf_w[(size_t)(H + j)];
-                }
-                if (!gate.admit(gi, dot)) { ok = false; break; }
-            }
+            const bool need_gate = read_conf && (gate.reads(gi) || chain_conf);
             int dtok = 0;
             rt_->h2d(d_mk_emb, mk_emb_h, (size_t)mr * 2);
             if (markov_gpu) {
@@ -5883,7 +5953,8 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
                             d_tk_pv, d_tk_pi, d_tk_ov, d_tk_oi, n_chunks, kTop);
                 rt_->d2h(vals, d_tk_ov, sizeof(vals));
                 rt_->d2h(idxs, d_tk_oi, sizeof(idxs));
-                rt_->sync();
+                rt_->sync();   // also completes the confidence dot D2H queued by run_block
+                if (need_gate && !gate.admit(gi, conf_logit(i))) { ok = false; break; }
                 if (greedy) {
                     dtok = std::isfinite(vals[0]) ? idxs[0] : 0;
                 } else {
@@ -5897,6 +5968,7 @@ void DeepseekV41Model::dspark_propose(int next_tok, int n_acc, int acc_start_pos
                 }
             } else {
                 // Reference path (XE_DSV41_MARKOV_CPU=1): full-vocab bias to the host, exact top-64 on the CPU.
+                if (need_gate && !gate.admit(gi, conf_logit(i))) { ok = false; break; }
                 bf16_linear(d_mk_emb, dspark_.markov_w2, d_mk_bias, 1, V, mr, true);
                 rt_->d2h(mk_bias_h.data(), d_mk_bias, (size_t)V * 4);
                 rt_->sync();
