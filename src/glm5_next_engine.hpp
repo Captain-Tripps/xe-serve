@@ -21,7 +21,7 @@ struct Glm5NextOptions {
     std::string kernel_dir = "kernels";
     int device = 0;
     int max_seq_len = 4096;
-    int expert_vram_slots = 384;       // global routed-expert slab slots across all MoE layers
+    int expert_vram_slots = 0;         // 0 = auto-size fixed VRAM slab to fill free VRAM; >0 = explicit slot cap
     uint64_t expert_host_bytes = 16ULL << 30; // warm host tier; 0 disables it
     bool host_tier_disabled = false;
     int io_threads = 4;
