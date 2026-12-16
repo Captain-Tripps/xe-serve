@@ -3,16 +3,19 @@
 
 // CPU tests for the DeepSeek-V4.1 coalesced Engram I/O and async cross-layer expert prefetcher.
 //  C1  split FP8 (payload + scale) and combined LM4 coalescing: bit-exact scatter, dedup, out-of-order rows,
-//      telemetry, plan ordering, buffered and O_DIRECT (when the filesystem allows it), 512-byte alignment
+//      telemetry (backend, useful vs submitted bytes), payload and scale extents in the same read batch, plan
+//      ordering, buffered and O_DIRECT (when the filesystem allows it), 512-byte alignment
 //  C2  merge boundaries: max_merge_gap, max_span_bytes, dedup, out-of-order mapping, split vs combined streams
 //  C3  realistic 49K-token Zipfian Engram trace: measured IOPS/byte reduction and sorted extent order
-//  P1  async expert prefetcher: bit-exact single-extent and multi-extent raw buffers, zero-copy take_ready,
-//      double-buffered layer lookahead, release/release_layer, plan merging and ascending file-offset task order
-//  P2  validation failures, async I/O error propagation, staging byte cap and budget backpressure
+//  P1  async expert prefetcher: bit-exact single-extent and multi-extent leases, claim / acquire_pinned_lease /
+//      release_lease, layer lookahead, plan merging, consumption windows, caller-owned arena
+//  P2  validation failures, async I/O error propagation, rolling staging credits (a layer 16x the pool, claims that
+//      miss, units larger than the pool, backpressure between layers), credit pool and lease ledger
 //  P3  cancel()/drain()/destructor safety under concurrency and early teardown
 
 #include "../src/dsv41_engram_coalesce.hpp"
 #include "../src/dsv41_async_expert_prefetch.hpp"
+#include "../src/dsv41_prefill_lease.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -494,8 +497,8 @@ static PrefetchFixture make_prefetch_fixture(const fs::path& root) {
     fx.f0 = open_pair(fx.p0);
     fx.f1 = open_pair(fx.p1);
 
-    // Layer 0: 8 adjacent single-extent experts (merge into one run), 4 separated single experts (separate runs),
-    // 2 multi-part experts, and 1 single expert with trailing padding.
+    // Layer 0: 8 adjacent single-extent experts (merge into one run), 4 separated single experts, 2 multi-part
+    // experts with gaps between the parts, and 1 expert with padding after its only extent.
     for (int e = 0; e < 8; ++e) {
         Dsv41ColdExpert x;
         x.expert_id = e;
@@ -527,7 +530,7 @@ static PrefetchFixture make_prefetch_fixture(const fs::path& root) {
         fx.layer0.push_back(x);
     }
 
-    // Layer 1: 6 adjacent single experts in shard1, 1 multi-part expert.
+    // Layer 1: 6 adjacent single experts in shard1, 1 multi-part expert whose first part starts after a gap.
     for (int e = 0; e < 6; ++e) {
         Dsv41ColdExpert x;
         x.expert_id = 100 + e;
@@ -538,13 +541,31 @@ static PrefetchFixture make_prefetch_fixture(const fs::path& root) {
     {
         Dsv41ColdExpert x;
         x.expert_id = 106;
-        x.raw_bytes = 3072;
-        x.extents.push_back({0, 0x70000, 512, 0});
-        x.extents.push_back({1, 0x90000, 1024, 512});
-        x.extents.push_back({0, 0x71001, 1024, 2048});
+        x.raw_bytes = 3072 + 64;
+        x.extents.push_back({0, 0x70000, 512, 64});
+        x.extents.push_back({1, 0x90000, 1024, 576});
+        x.extents.push_back({0, 0x71001, 1024, 2112});
         fx.layer1.push_back(x);
     }
     return fx;
+}
+
+// Claims, leases, checks and (optionally) releases every expert of `experts`. Returns the number leased.
+static size_t lease_all(Dsv41AsyncExpertPrefetcher& pf, int layer, const std::vector<Dsv41ColdExpert>& experts,
+                        const PrefetchFixture& fx, bool release, const char* tag) {
+    size_t leased = 0;
+    for (const auto& e : experts) {
+        if (!pf.claim(layer, e.expert_id)) continue;
+        const Dsv41PinnedLease lease = pf.acquire_pinned_lease(layer, e.expert_id);
+        CHECK((bool)lease && lease.bytes == e.raw_bytes && lease.layer == layer && lease.expert_id == e.expert_id,
+              "%s: bad lease for expert %d", tag, e.expert_id);
+        if (!lease) continue;
+        const auto exp = expected_raw(e, fx.shard0, fx.shard1);
+        CHECK(std::memcmp(lease.ptr, exp.data(), exp.size()) == 0, "%s: expert %d raw mismatch", tag, e.expert_id);
+        ++leased;
+        if (release) pf.release_lease(lease);
+    }
+    return leased;
 }
 
 static void test_prefetch_plan_and_basic(PrefetchFixture& fx) {
@@ -561,128 +582,198 @@ static void test_prefetch_plan_and_basic(PrefetchFixture& fx) {
 
     const Dsv41PrefetchPlan plan = dsv41_plan_expert_prefetch(cfg, fdd, fdb, fx.layer0);
     CHECK(plan.experts.size() == fx.layer0.size(), "plan experts size");
-    // Experts 0..7 merge with expert 8 (gap 0xF000 <= 64 KiB), experts 9..11 stay separate, and expert 14 is a
-    // separate shard-1 run: 5 runs + 2 multi-part experts = 7 merged reads from 19 raw extents.
-    CHECK(plan.runs.size() == 5, "layer0 runs %zu (expected 5)", plan.runs.size());
-    CHECK(plan.merged_reads == 7, "layer0 merged_reads %llu (expected 7)", (unsigned long long)plan.merged_reads);
+    // Experts 0..7 merge with expert 8 (gap 0xF000 <= 64 KiB) and experts 9..11 stay separate: 4 runs. Experts 12
+    // and 13 are multi-part and expert 14 has padding after its extent: 3 multi-extent units. 19 raw extents.
+    CHECK(plan.n_runs == 4, "layer0 runs %llu (expected 4)", (unsigned long long)plan.n_runs);
+    CHECK(plan.units.size() == 7 && plan.merged_reads == 7, "layer0 merged_reads %llu (expected 7)",
+          (unsigned long long)plan.merged_reads);
     CHECK(plan.raw_extent_reads == 19, "layer0 raw_extent_reads %llu", (unsigned long long)plan.raw_extent_reads);
-    CHECK(plan.tasks.size() >= plan.merged_reads, "tasks");
-    bool asc = true;
-    for (size_t i = 1; i < plan.tasks.size(); ++i) {
-        const auto& a = plan.tasks[i - 1];
-        const auto& b = plan.tasks[i];
-        if (a.file_idx > b.file_idx) asc = false;
-        if (a.file_idx == b.file_idx && a.off > b.off) asc = false;
+    auto first_key = [&](const Dsv41PrefetchPlan::Unit& u) {
+        const auto& t = plan.tasks[u.task_begin];
+        return std::pair<uint32_t, uint64_t>{t.file_idx, t.off};
+    };
+    bool asc = true, covered = true;
+    size_t bytes = 0, n_tasks = 0;
+    std::vector<int> seen(fx.layer0.size(), 0);
+    for (size_t ui = 0; ui < plan.units.size(); ++ui) {
+        const auto& u = plan.units[ui];
+        if (ui > 0 && first_key(plan.units[ui - 1]) > first_key(u)) asc = false;
+        for (uint32_t ti = u.task_begin + 1; ti < u.task_end; ++ti) {
+            const auto& a = plan.tasks[ti - 1];
+            const auto& b = plan.tasks[ti];
+            if (a.file_idx > b.file_idx || (a.file_idx == b.file_idx && a.off > b.off)) asc = false;
+        }
+        CHECK(u.bytes > 0 && u.bytes % cfg.align_bytes == 0, "unit %zu bytes %zu", ui, u.bytes);
+        bytes += u.bytes;
+        n_tasks += u.task_end - u.task_begin;
+        for (uint32_t ei : u.experts) {
+            ++seen[ei];
+            if (plan.experts[ei].unit != ui) covered = false;
+            if (plan.experts[ei].ptr_off + fx.layer0[ei].raw_bytes > u.bytes) covered = false;
+        }
     }
-    CHECK(asc, "plan tasks not ascending by (file_idx, off)");
+    for (int c : seen) covered = covered && c == 1;
+    CHECK(asc, "units and their tasks must ascend by (file_idx, off)");
+    CHECK(covered, "every expert must sit in exactly one unit, inside its block");
+    CHECK(bytes == plan.total_buffer_bytes && n_tasks == plan.tasks.size(), "plan totals");
     std::printf("[P1] prefetch plan: raw_extents=%llu -> merged_reads=%llu -> tasks=%zu (ascending=%d)\n",
                 (unsigned long long)plan.raw_extent_reads, (unsigned long long)plan.merged_reads,
                 plan.tasks.size(), (int)asc);
 
+    // Consumption windows: experts handed in descending file order, 4 per window. Each window keeps its own experts
+    // (the consumer needs window 0 first) and orders only them by file offset.
+    {
+        std::vector<Dsv41ColdExpert> rev(fx.layer0.begin(), fx.layer0.begin() + 12);
+        std::reverse(rev.begin(), rev.end());
+        Dsv41PrefetchConfig wcfg = cfg;
+        wcfg.wave_experts = 4;
+        const Dsv41PrefetchPlan wp = dsv41_plan_expert_prefetch(wcfg, fdd, fdb, rev);
+        bool ok = true;
+        uint32_t last_window = 0;
+        for (size_t ui = 0; ui < wp.units.size(); ++ui) {
+            const auto& u = wp.units[ui];
+            if (u.window < last_window) ok = false;
+            if (ui > 0 && wp.units[ui - 1].window == u.window &&
+                wp.tasks[wp.units[ui - 1].task_begin].off > wp.tasks[u.task_begin].off)
+                ok = false;
+            last_window = u.window;
+            for (uint32_t ei : u.experts)
+                if (ei / 4 != u.window) ok = false;
+        }
+        CHECK(ok && last_window == 2, "windowed plan: units must follow the consumption windows");
+        // Window 0 holds input experts 0..3 = fixture experts 11, 10, 9, 8: three lone runs and no merge across windows.
+        CHECK(wp.units.size() >= 3 && wp.units[0].window == 0 && wp.units[0].experts.size() == 1,
+              "window 0 must not merge with later windows");
+    }
+
     for (int mode = 0; mode < 2; ++mode) {
-        cfg.use_io_uring = mode != 0;
-        Dsv41AsyncExpertPrefetcher pf(fdd, fdb, cfg);
+        Dsv41PrefetchConfig mcfg = cfg;
+        mcfg.wave_experts = mode == 0 ? 0 : 4;
+        Dsv41AsyncExpertPrefetcher pf(fdd, fdb, mcfg);
         pf.prefetch_layer(0, fx.layer0);
         pf.prefetch_layer(1, fx.layer1);
         CHECK(pf.has_layer(0) && pf.has_layer(1), "layers not active");
         pf.drain();
 
-        // Take experts in a shuffled order and check bit-exact raw buffers and zero-copy identity.
+        // Lease experts in a shuffled order, hold them all, then release: bit-exact raw buffers and stable pointers.
         std::vector<int> order(fx.layer0.size());
         std::iota(order.begin(), order.end(), 0);
         std::mt19937 rng(4242u + (uint32_t)mode);
         std::shuffle(order.begin(), order.end(), rng);
+        std::vector<Dsv41PinnedLease> held;
         for (int idx : order) {
             const auto& e = fx.layer0[(size_t)idx];
             const auto exp = expected_raw(e, fx.shard0, fx.shard1);
-            const uint8_t* p = pf.take_ready(0, e.expert_id);
-            CHECK(p != nullptr, "null ready pointer");
-            CHECK(std::memcmp(p, exp.data(), exp.size()) == 0, "layer0 expert %d raw mismatch", e.expert_id);
-            CHECK(pf.take_ready(0, e.expert_id) == p, "take_ready must return the same zero-copy pointer");
-            pf.release(0, e.expert_id);
+            CHECK(pf.claim(0, e.expert_id), "claim of a read expert must succeed");
+            const Dsv41PinnedLease lease = pf.acquire_pinned_lease(0, e.expert_id);
+            CHECK((bool)lease && lease.bytes == e.raw_bytes, "null lease");
+            CHECK(std::memcmp(lease.ptr, exp.data(), exp.size()) == 0, "layer0 expert %d raw mismatch", e.expert_id);
+            CHECK(pf.acquire_pinned_lease(0, e.expert_id).ptr == lease.ptr, "a second acquire must return the same pointer");
+            held.push_back(lease);
         }
+        for (const auto& lease : held) pf.release_lease(lease);
+        for (const auto& lease : held) pf.release_lease(lease);   // idempotent
+        CHECK(!pf.claim(0, fx.layer0[0].expert_id), "a released expert cannot be claimed again");
+        CHECK(!pf.acquire_pinned_lease(0, fx.layer0[0].expert_id), "a released expert has no lease");
         pf.release_layer(0);
-        for (const auto& e : fx.layer1) {
-            const auto exp = expected_raw(e, fx.shard0, fx.shard1);
-            const uint8_t* p = pf.take_ready(1, e.expert_id);
-            CHECK(std::memcmp(p, exp.data(), exp.size()) == 0, "layer1 expert %d raw mismatch", e.expert_id);
-        }
-        pf.release_layer(1);
+        CHECK(lease_all(pf, 1, fx.layer1, fx, /*release=*/false, "layer1") == fx.layer1.size(), "layer1 leases");
+        pf.release_layer(1);   // frees leases that were never returned
         CHECK(!pf.has_layer(0) && !pf.has_layer(1), "released layers still active");
+        CHECK(!pf.claim(1, 100) && !pf.acquire_pinned_lease(1, 100), "a released layer has no experts");
         const Dsv41PrefetchStats st = pf.stats();
-        CHECK(st.layers_queued == 2 && st.layers_completed == 2, "prefetch layer stats");
+        CHECK(st.layers_queued == 2, "prefetch layer stats");
         CHECK(st.experts_requested == fx.layer0.size() + fx.layer1.size(), "experts_requested");
         CHECK(st.experts_ready == fx.layer0.size() + fx.layer1.size(), "experts_ready");
-        CHECK(st.staging_bytes_peak <= cfg.max_staging_bytes, "staging peak %llu > cap",
+        CHECK(st.experts_leased == fx.layer0.size() + fx.layer1.size() && st.experts_skipped == 0, "experts_leased");
+        CHECK(st.staging_bytes_peak <= mcfg.max_staging_bytes, "staging peak %llu > cap",
               (unsigned long long)st.staging_bytes_peak);
-        std::printf("  [P1] uring=%d direct=%d: layers=%llu experts=%llu io=%.2fms wait=%.2fms peak=%llu B\n",
-                    (int)pf.io_uring_active(), (int)(fx.f0.direct >= 0 && fx.f1.direct >= 0),
-                    (unsigned long long)st.layers_completed, (unsigned long long)st.experts_ready, st.io_ms,
-                    st.wait_ms, (unsigned long long)st.staging_bytes_peak);
+        std::printf("  [P1] wave_experts=%zu direct=%d: experts=%llu tasks=%llu io=%.2fms wait=%.2fms peak=%llu B\n",
+                    mcfg.wave_experts, (int)(fx.f0.direct >= 0 && fx.f1.direct >= 0),
+                    (unsigned long long)st.experts_ready, (unsigned long long)st.read_tasks, st.io_ms, st.wait_ms,
+                    (unsigned long long)st.staging_bytes_peak);
     }
 
-    // Blocking take_ready immediately after prefetch_layer (no drain).
+    // Blocking acquire immediately after prefetch_layer (no drain).
     {
-        cfg.use_io_uring = false;
         Dsv41AsyncExpertPrefetcher pf(fdd, fdb, cfg);
         pf.prefetch_layer(0, fx.layer0);
         const auto& last = fx.layer0.back();
         const auto exp = expected_raw(last, fx.shard0, fx.shard1);
-        const uint8_t* p = pf.take_ready(0, last.expert_id);
-        CHECK(std::memcmp(p, exp.data(), exp.size()) == 0, "blocking take_ready mismatch");
+        const Dsv41PinnedLease lease = pf.acquire_pinned_lease(0, last.expert_id);
+        CHECK((bool)lease && std::memcmp(lease.ptr, exp.data(), exp.size()) == 0, "blocking acquire mismatch");
         pf.release_layer(0);
     }
 
     // Buffered-only descriptors (no O_DIRECT fds).
     {
         std::vector<int> no_direct(fdd.size(), -1);
-        cfg.use_io_uring = false;
         Dsv41AsyncExpertPrefetcher pf(no_direct, fdb, cfg);
         pf.prefetch_layer(0, fx.layer0);
-        pf.drain();
-        for (const auto& e : fx.layer0) {
-            const auto exp = expected_raw(e, fx.shard0, fx.shard1);
-            const uint8_t* p = pf.take_ready(0, e.expert_id);
-            CHECK(std::memcmp(p, exp.data(), exp.size()) == 0, "buffered expert %d mismatch", e.expert_id);
-        }
+        CHECK(lease_all(pf, 0, fx.layer0, fx, /*release=*/true, "buffered") == fx.layer0.size(), "buffered leases");
         pf.release_layer(0);
     }
 
-    // Custom (pinned-style) staging allocator path: every allocation is aligned and freed exactly once.
+    // Caller-owned arena (the model passes pinned Level Zero host memory): every lease points into it, so an upload
+    // reads the staged bytes in place.
     {
-        std::atomic<size_t> live{0}, allocs{0}, frees{0}, max_live{0};
-        Dsv41PrefetchConfig ccfg = cfg;
-        ccfg.use_io_uring = false;
-        ccfg.alloc_host = [&](size_t bytes, size_t align) -> uint8_t* {
-            void* p = nullptr;
-            if (::posix_memalign(&p, align, bytes) != 0) return nullptr;
-            const size_t now = live.fetch_add(bytes) + bytes;
-            allocs.fetch_add(1);
-            size_t prev = max_live.load();
-            while (now > prev && !max_live.compare_exchange_weak(prev, now)) {}
-            return static_cast<uint8_t*>(p);
-        };
-        ccfg.free_host = [&](uint8_t* p, size_t bytes) {
-            live.fetch_sub(bytes);
-            frees.fetch_add(1);
-            std::free(p);
-        };
-        Dsv41AsyncExpertPrefetcher pf(fdd, fdb, ccfg);
-        pf.prefetch_layer(0, fx.layer0);
-        pf.drain();
-        for (const auto& e : fx.layer0) {
-            const auto exp = expected_raw(e, fx.shard0, fx.shard1);
-            const uint8_t* p = pf.take_ready(0, e.expert_id);
-            CHECK(std::memcmp(p, exp.data(), exp.size()) == 0, "custom-alloc expert %d mismatch", e.expert_id);
+        Dsv41AlignedBuffer arena;
+        arena.reset(1u << 20, 4096);
+        std::memset(arena.data(), 0xA5, arena.size());
+        Dsv41PrefetchConfig acfg = cfg;
+        acfg.max_staging_bytes = arena.size();
+        acfg.arena = arena.data();
+        {
+            Dsv41AsyncExpertPrefetcher pf(fdd, fdb, acfg);
+            pf.prefetch_layer(0, fx.layer0);
+            bool inside = true;
+            for (const auto& e : fx.layer0) {
+                const Dsv41PinnedLease lease = pf.acquire_pinned_lease(0, e.expert_id);
+                const auto exp = expected_raw(e, fx.shard0, fx.shard1);
+                CHECK((bool)lease && std::memcmp(lease.ptr, exp.data(), exp.size()) == 0, "arena expert %d mismatch",
+                      e.expert_id);
+                inside = inside && lease.ptr >= arena.data() && lease.ptr + lease.bytes <= arena.data() + arena.size();
+                pf.release_lease(lease);
+            }
+            CHECK(inside, "leases must point into the caller's arena");
+            CHECK(pf.stats().staging_bytes_peak <= arena.size(), "arena peak");
         }
-        pf.release_layer(0);
-        CHECK(allocs.load() > 0 && allocs.load() == frees.load(), "custom allocator allocs=%zu frees=%zu",
-              allocs.load(), frees.load());
-        CHECK(live.load() == 0, "custom allocator live bytes %zu", live.load());
-        CHECK(max_live.load() <= ccfg.max_staging_bytes, "custom allocator peak %zu", max_live.load());
-        std::printf("  [P1] custom allocator: allocs=%zu frees=%zu peak=%zu B\n", allocs.load(), frees.load(),
-                    max_live.load());
+        Dsv41PrefetchConfig bad = acfg;
+        bad.arena = arena.data() + 1;
+        bool threw = false;
+        try { dsv41_validate_prefetch_config(bad); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw, "a misaligned arena must be refused");
     }
+}
+
+static void test_staging_credits() {
+    Dsv41StagingCredits c(64);
+    size_t a = 99, b = 99, d = 99, e = 99;
+    CHECK(c.take(16, a) && a == 0 && c.take(16, b) && b == 16 && c.take(32, d) && d == 32, "first-fit offsets");
+    CHECK(c.used() == 64 && !c.take(1, e), "pool exhausted");
+    c.give(b, 16);
+    CHECK(c.used() == 48 && !c.take(32, e), "a 16-byte hole cannot serve 32 bytes");
+    c.give(a, 16);   // coalesces with the hole after it
+    CHECK(c.take(32, e) && e == 0, "adjacent free blocks must coalesce");
+    c.give(d, 32);
+    c.give(e, 32);
+    CHECK(c.used() == 0 && c.take(64, e) && e == 0, "a fully released pool is one block again");
+    bool threw = false;
+    try { c.give(0, 64); c.give(0, 64); } catch (const std::logic_error&) { threw = true; }
+    CHECK(threw, "a double release must throw");
+    CHECK(!Dsv41StagingCredits(64).take(0, e), "zero bytes take no credits");
+}
+
+// 48 experts of 64 KiB, each its own read unit, spaced 128 KiB apart in shard 0.
+static std::vector<Dsv41ColdExpert> rolling_layer() {
+    std::vector<Dsv41ColdExpert> v;
+    for (int e = 0; e < 48; ++e) {
+        Dsv41ColdExpert x;
+        x.expert_id = e;
+        x.raw_bytes = 64u << 10;
+        x.extents.push_back({0, 0x800 + (uint64_t)e * (128u << 10), 64u << 10, 0});
+        v.push_back(x);
+    }
+    return v;
 }
 
 static void test_prefetch_validation_and_errors(PrefetchFixture& fx) {
@@ -691,7 +782,6 @@ static void test_prefetch_validation_and_errors(PrefetchFixture& fx) {
     Dsv41PrefetchConfig cfg;
     cfg.io_threads = 2;
     cfg.max_staging_bytes = 64u << 20;
-    cfg.use_io_uring = false;
     auto throws_invalid = [](auto&& fn) {
         try { fn(); } catch (const std::invalid_argument&) { return true; } catch (...) { return false; }
         return false;
@@ -708,8 +798,8 @@ static void test_prefetch_validation_and_errors(PrefetchFixture& fx) {
     bad.max_single_read_bytes = 1000;
     CHECK(throws_invalid([&] { dsv41_validate_prefetch_config(bad); }), "max_single_read_bytes unaligned");
     bad = cfg;
-    bad.alloc_host = [](size_t, size_t) -> uint8_t* { return nullptr; };
-    CHECK(throws_invalid([&] { dsv41_validate_prefetch_config(bad); }), "alloc_host without free_host");
+    bad.max_staging_bytes = 4097;
+    CHECK(throws_invalid([&] { dsv41_validate_prefetch_config(bad); }), "max_staging_bytes unaligned");
 
     // Duplicate expert id.
     std::vector<Dsv41ColdExpert> dup = fx.layer0;
@@ -751,13 +841,79 @@ static void test_prefetch_validation_and_errors(PrefetchFixture& fx) {
         CHECK(throws_invalid([&] { dsv41_plan_expert_prefetch(cfg, bad_fi, bad_fi, v); }), "file_idx out of range");
     }
 
-    // Cap validation: a layer larger than max_staging_bytes must fail synchronously.
-    Dsv41PrefetchConfig small_cap = cfg;
-    small_cap.max_staging_bytes = 4096;
-    Dsv41AsyncExpertPrefetcher pf(fdd, fdb, small_cap);
-    CHECK(throws_runtime([&] { pf.prefetch_layer(0, fx.layer0); }), "layer over cap must throw");
-    CHECK(throws_runtime([&] { pf.take_ready(99, 0); }), "unknown layer take_ready");
-    pf.cancel();
+    // A unit larger than the whole pool is dropped, not an error: the caller reads those experts itself.
+    {
+        Dsv41PrefetchConfig small_cap = cfg;
+        small_cap.max_staging_bytes = 4096;
+        Dsv41AsyncExpertPrefetcher pf(fdd, fdb, small_cap);
+        pf.prefetch_layer(0, fx.layer0);
+        size_t claimed = 0;
+        for (const auto& e : fx.layer0) claimed += pf.claim(0, e.expert_id) ? 1 : 0;
+        CHECK(claimed == 0, "units over the pool must not be claimable (%zu claimed)", claimed);
+        CHECK(pf.stats().experts_skipped == fx.layer0.size() && pf.stats().read_tasks == 0, "oversized units skipped");
+        CHECK(!pf.claim(99, 0) && !pf.acquire_pinned_lease(99, 0), "an unknown layer has no experts");
+        CHECK(!pf.claim(0, 9999) && !pf.acquire_pinned_lease(0, 9999), "an unknown expert has no lease");
+        pf.cancel();
+        CHECK(throws_runtime([&] { pf.prefetch_layer(1, fx.layer1); }), "no layer after cancel");
+    }
+
+    // Rolling credits: the layer needs 12x the pool. A whole-layer reservation could never start it; here the reader
+    // takes credits per unit and the consumer returns them per lease, so every expert is prefetched and the pool is
+    // never exceeded.
+    {
+        const std::vector<Dsv41ColdExpert> layer = rolling_layer();
+        Dsv41PrefetchConfig rcfg = cfg;
+        rcfg.io_threads = 3;
+        rcfg.max_merge_gap = 0;
+        const Dsv41PrefetchPlan rp = dsv41_plan_expert_prefetch(rcfg, fdd, fdb, layer);
+        CHECK(rp.units.size() == layer.size(), "rolling fixture: one unit per expert (%zu)", rp.units.size());
+        rcfg.max_staging_bytes = 4 * rp.max_unit_bytes;
+        CHECK(rp.total_buffer_bytes == 12 * rcfg.max_staging_bytes, "rolling fixture: layer must be 12x the pool");
+        {
+            Dsv41AsyncExpertPrefetcher pf(fdd, fdb, rcfg);
+            pf.prefetch_layer(0, layer);
+            // In consumption order every claim hits: a release admits the next unit before it returns.
+            CHECK(lease_all(pf, 0, layer, fx, /*release=*/true, "rolling") == layer.size(), "rolling leases");
+            const Dsv41PrefetchStats st = pf.stats();
+            CHECK(st.experts_leased == layer.size() && st.experts_skipped == 0, "rolling: leased %llu skipped %llu",
+                  (unsigned long long)st.experts_leased, (unsigned long long)st.experts_skipped);
+            CHECK(st.staging_bytes_peak == rcfg.max_staging_bytes, "rolling peak %llu (pool %zu)",
+                  (unsigned long long)st.staging_bytes_peak, rcfg.max_staging_bytes);
+            CHECK(st.actual_read_bytes == rp.actual_read_bytes, "rolling: every unit was read");
+            pf.release_layer(0);
+            std::printf("[P2] rolling credits: %zu experts, layer %zu B through a %zu B pool, peak %llu B\n",
+                        layer.size(), rp.total_buffer_bytes, rcfg.max_staging_bytes,
+                        (unsigned long long)st.staging_bytes_peak);
+        }
+        // A claim that misses: the consumer jumps ahead of the reader. The expert is dropped from the plan, never
+        // blocks the consumer, and the experts around it still arrive.
+        {
+            Dsv41AsyncExpertPrefetcher pf(fdd, fdb, rcfg);
+            pf.prefetch_layer(0, layer);
+            CHECK(!pf.claim(0, layer[10].expert_id), "an expert whose read has not started cannot be claimed");
+            CHECK(!pf.acquire_pinned_lease(0, layer[10].expert_id), "a dropped expert has no lease");
+            CHECK(lease_all(pf, 0, layer, fx, /*release=*/true, "claim miss") == layer.size() - 1, "claim miss leases");
+            const Dsv41PrefetchStats st = pf.stats();
+            CHECK(st.experts_skipped == 1 && st.actual_read_bytes < rp.actual_read_bytes, "a dropped expert is not read");
+            pf.release_layer(0);
+        }
+        // Held leases keep their credits: with the pool full of unreleased leases nothing else is admitted, and the
+        // consumer is told so at once instead of waiting.
+        {
+            Dsv41AsyncExpertPrefetcher pf(fdd, fdb, rcfg);
+            pf.prefetch_layer(0, layer);
+            std::vector<Dsv41PinnedLease> held;
+            for (int i = 0; i < 4; ++i) held.push_back(pf.acquire_pinned_lease(0, layer[(size_t)i].expert_id));
+            pf.drain();
+            CHECK(pf.stats().experts_ready == 4, "a full pool admits nothing more (%llu ready)",
+                  (unsigned long long)pf.stats().experts_ready);
+            pf.release_lease(held[2]);   // out of order: its block goes to expert 4
+            const Dsv41PinnedLease next = pf.acquire_pinned_lease(0, layer[4].expert_id);
+            CHECK((bool)next && next.ptr == held[2].ptr, "a released block must be reused by the next unit");
+            CHECK(!pf.claim(0, layer[5].expert_id), "no credits: the next expert is not admitted");
+            pf.release_layer(0);
+        }
+    }
 
     // Async I/O error: extent runs past EOF.
     const fs::path tiny = fs::temp_directory_path() / "xe_test_dsv41_io_coalesce_prefetch" / "tiny.bin";
@@ -769,23 +925,21 @@ static void test_prefetch_validation_and_errors(PrefetchFixture& fx) {
     ecfg.max_staging_bytes = 1u << 20;
     Dsv41AsyncExpertPrefetcher epf(tdd, tdb, ecfg);
     epf.prefetch_layer(0, bad_experts);
-    CHECK(throws_runtime([&] { epf.take_ready(0, 7); }), "short read must propagate");
+    CHECK(throws_runtime([&] { (void)epf.acquire_pinned_lease(0, 7); }), "short read must propagate");
+    CHECK(!epf.claim(0, 7), "a failed layer has nothing to claim");
     epf.release_layer(0);
 
-    // Budget backpressure: two layers that only fit one at a time; releasing the first unblocks the second.
+    // Backpressure between layers: the pool holds layer 0 exactly, so layer 1 starts only when layer 0 lets go.
     const Dsv41PrefetchPlan p0 = dsv41_plan_expert_prefetch(cfg, fdd, fdb, fx.layer0);
     Dsv41PrefetchConfig bcfg2 = cfg;
     bcfg2.max_staging_bytes = p0.total_buffer_bytes;
     Dsv41AsyncExpertPrefetcher bpf(fdd, fdb, bcfg2);
     bpf.prefetch_layer(0, fx.layer0);
     bpf.prefetch_layer(1, fx.layer1);
-    bpf.release_layer(0);
     bpf.drain();
-    for (const auto& e : fx.layer1) {
-        const auto exp = expected_raw(e, fx.shard0, fx.shard1);
-        const uint8_t* p = bpf.take_ready(1, e.expert_id);
-        CHECK(std::memcmp(p, exp.data(), exp.size()) == 0, "backpressure layer1 mismatch");
-    }
+    CHECK(bpf.stats().experts_ready == fx.layer0.size(), "layer 1 must wait for credits");
+    bpf.release_layer(0);
+    CHECK(lease_all(bpf, 1, fx.layer1, fx, /*release=*/true, "backpressure") == fx.layer1.size(), "backpressure leases");
     bpf.release_layer(1);
     CHECK(bpf.stats().staging_bytes_peak <= bcfg2.max_staging_bytes, "backpressure peak");
 
@@ -794,8 +948,49 @@ static void test_prefetch_validation_and_errors(PrefetchFixture& fx) {
     lcfg.max_layers = 1;
     Dsv41AsyncExpertPrefetcher lpf(fdd, fdb, lcfg);
     lpf.prefetch_layer(0, fx.layer0);
+    CHECK(throws_runtime([&] { lpf.prefetch_layer(0, fx.layer0); }), "a layer cannot be queued twice");
     CHECK(throws_runtime([&] { lpf.prefetch_layer(1, fx.layer1); }), "max_layers exceeded");
     lpf.cancel();
+}
+
+// The ledger keeps a lease until the caller reports that the upload event of its lane was waited for.
+static void test_prefill_lease_ledger(PrefetchFixture& fx) {
+    std::vector<int> fdd = {fx.f0.direct, fx.f1.direct};
+    std::vector<int> fdb = {fx.f0.buffered, fx.f1.buffered};
+    const std::vector<Dsv41ColdExpert> layer = rolling_layer();
+    Dsv41PrefetchConfig cfg;
+    cfg.io_threads = 2;
+    cfg.max_merge_gap = 0;
+    cfg.max_staging_bytes = 4 * dsv41_plan_expert_prefetch(cfg, fdd, fdb, layer).max_unit_bytes;
+    Dsv41AsyncExpertPrefetcher pf(fdd, fdb, cfg);
+    pf.prefetch_layer(0, layer);
+    Dsv41PrefillLeases leases;
+    CHECK(!leases.pending(0) && !leases.pending(1) && leases.held() == 0, "an empty ledger");
+    leases.retire(nullptr, 0);   // nothing held: no prefetcher needed
+    // Chunk A (experts 0, 1) uploads on lane 0, chunk B (experts 2, 3) on lane 1.
+    for (int i = 0; i < 4; ++i) {
+        CHECK(pf.claim(0, layer[(size_t)i].expert_id), "ledger: claim %d", i);
+        const uint8_t* src = leases.acquire(pf, 0, layer[(size_t)i].expert_id, i / 2);
+        const auto exp = expected_raw(layer[(size_t)i], fx.shard0, fx.shard1);
+        CHECK(src != nullptr && std::memcmp(src, exp.data(), exp.size()) == 0, "ledger: upload source %d", i);
+    }
+    CHECK(leases.pending(0) && leases.pending(1) && leases.held() == 4, "ledger holds both lanes");
+    pf.drain();
+    CHECK(!pf.claim(0, layer[4].expert_id), "held leases keep their credits: expert 4 is not admitted");
+    // Lane 0's event was waited for: only its two leases go back, and their blocks admit experts 5 and 6.
+    leases.retire(&pf, 0);
+    CHECK(!leases.pending(0) && leases.pending(1) && leases.held() == 2, "retire touches one lane");
+    CHECK(pf.claim(0, layer[5].expert_id) && pf.claim(0, layer[6].expert_id), "retired credits admit the next units");
+    CHECK(!pf.claim(0, layer[7].expert_id), "lane 1 still holds its credits");
+    bool threw = false;
+    try { (void)leases.acquire(pf, 0, layer[7].expert_id, 0); } catch (const std::logic_error&) { threw = true; }
+    CHECK(threw, "the ledger refuses an expert that was not claimed");
+    threw = false;
+    try { leases.retire(nullptr, 1); } catch (const std::logic_error&) { threw = true; }
+    CHECK(threw && leases.pending(1), "held leases cannot be retired without the prefetcher");
+    pf.cancel();        // error path: the prefetcher takes every block back
+    leases.forget();
+    CHECK(leases.held() == 0, "forget drops the ledger");
 }
 
 static void test_prefetch_cancel_and_teardown(PrefetchFixture& fx) {
@@ -807,37 +1002,66 @@ static void test_prefetch_cancel_and_teardown(PrefetchFixture& fx) {
     cfg.max_layers = 2;
 
     for (int mode = 0; mode < 2; ++mode) {
-        cfg.use_io_uring = mode != 0;
         Dsv41AsyncExpertPrefetcher pf(fdd, fdb, cfg);
         pf.prefetch_layer(0, fx.layer0);
         std::atomic<int> waiter_result{0};
         std::thread waiter([&] {
             try {
-                const uint8_t* p = pf.take_ready(0, fx.layer0.back().expert_id);
-                waiter_result.store(p != nullptr ? 1 : 2);
+                const Dsv41PinnedLease lease = pf.acquire_pinned_lease(0, fx.layer0.back().expert_id);
+                waiter_result.store(lease ? 1 : 2);
             } catch (const std::exception&) {
                 waiter_result.store(3);
             }
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (mode == 1) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         pf.cancel();
         waiter.join();
         CHECK(waiter_result.load() == 1 || waiter_result.load() == 3, "waiter result %d", waiter_result.load());
         bool threw = false;
         try {
-            (void)pf.take_ready(0, fx.layer0.front().expert_id);
+            (void)pf.acquire_pinned_lease(0, fx.layer0.front().expert_id);
         } catch (const std::exception&) {
             threw = true;
         }
-        CHECK(threw, "take_ready after cancel must throw");
+        CHECK(threw, "acquire after cancel must throw");
+        CHECK(!pf.claim(0, fx.layer0.front().expert_id), "claim after cancel must miss");
         pf.release_layer(0);
         pf.cancel();   // idempotent
+        pf.drain();
+    }
+
+    // A consumer thread races release_layer: every lease it gets before the release holds the right bytes, and after
+    // the release it sees a cancellation or an empty lease, never a hang.
+    for (int i = 0; i < 40; ++i) {
+        Dsv41AsyncExpertPrefetcher pf(fdd, fdb, cfg);
+        pf.prefetch_layer(0, fx.layer0);
+        std::atomic<int> bad{0}, got{0};
+        std::atomic<bool> released{false};
+        std::thread consumer([&] {
+            try {
+                for (const auto& e : fx.layer0) {
+                    const Dsv41PinnedLease lease = pf.acquire_pinned_lease(0, e.expert_id);
+                    if (!lease) continue;
+                    const auto exp = expected_raw(e, fx.shard0, fx.shard1);
+                    // A lease is void once its layer is released; nothing else is queued, so the bytes stay put.
+                    if (std::memcmp(lease.ptr, exp.data(), exp.size()) != 0 && !released.load()) bad.fetch_add(1);
+                    got.fetch_add(1);
+                    pf.release_lease(lease);
+                }
+            } catch (const std::runtime_error&) {
+            }
+        });
+        if (i % 4 == 0) consumer.join();   // every fourth round: the consumer finishes first
+        released.store(true);
+        pf.release_layer(0);
+        if (consumer.joinable()) consumer.join();
+        CHECK(bad.load() == 0, "consumer saw %d wrong buffers", bad.load());
+        if (i % 4 == 0) CHECK(got.load() == (int)fx.layer0.size(), "an undisturbed consumer leases every expert (%d)", got.load());
     }
 
     // Destroying the prefetcher while a large layer is still in flight must join cleanly and promptly.
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < 10; ++i) {
-        cfg.use_io_uring = (i % 2) != 0;
         Dsv41AsyncExpertPrefetcher pf(fdd, fdb, cfg);
         pf.prefetch_layer(0, fx.layer0);
         if (i % 2) pf.prefetch_layer(1, fx.layer1);
@@ -904,7 +1128,9 @@ int main() {
         test_coalesce_zipf_trace(root);
         PrefetchFixture fx = make_prefetch_fixture(root);
         test_prefetch_plan_and_basic(fx);
+        test_staging_credits();
         test_prefetch_validation_and_errors(fx);
+        test_prefill_lease_ledger(fx);
         test_prefetch_cancel_and_teardown(fx);
         test_sequential_order_benchmark(root);
     } catch (const std::exception& e) {

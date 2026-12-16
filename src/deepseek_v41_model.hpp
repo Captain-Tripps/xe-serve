@@ -19,7 +19,7 @@
 // expert, misses come from a pinned host tier (LRU of whole experts) and then from the checkpoint (pread, O_DIRECT
 // where possible). A layer whose routed experts exceed the pool runs in waves of at most `slots` experts.
 #include "deepseek_v41_engram.hpp"
-#include "dsv41_async_expert_prefetch.hpp"
+#include "dsv41_prefill_lease.hpp"
 #include "dsv41_moe_prefill_plan.hpp"
 #include "dsv41_exl3_group.hpp"
 #include "dsv41_sa_split.hpp"
@@ -714,11 +714,16 @@ private:
     int hot_layers_ = 0;          // backbone layers of this stage + DSpark layers (when loaded)
     int hot_backbone_layers_ = 0;
     int hot_experts_ = 0;         // profile row width: max(backbone E, DSpark E)
-    // Cross-layer async NVMe expert prefetcher during prefill (src/dsv41_async_expert_prefetch.hpp).
+    // Cross-layer async NVMe expert prefetcher during prefill (src/dsv41_async_expert_prefetch.hpp). It reads into
+    // pf_arena_ (imported pinned host memory), and the cold path uploads from that arena through pf_leases_.
     bool async_prefetch_ = true;
     Dsv41PrefetchConfig pf_cfg_;
     std::unique_ptr<Dsv41AsyncExpertPrefetcher> prefetcher_;
+    Dsv41PrefillLeases pf_leases_;
+    uint8_t* pf_arena_ = nullptr;
     void ensure_prefetcher();
+    void retire_prefetch_leases();
+    void free_prefetch_arena();
     void prefetch_layer_for_prefill(int layer);
     void release_prefetch_layer(int layer);
     void release_all_prefetches();

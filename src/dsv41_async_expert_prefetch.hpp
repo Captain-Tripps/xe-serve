@@ -5,34 +5,42 @@
 // DeepSeek-V4.1 cross-layer async NVMe expert prefetcher (CPU-only, header-only).
 //
 // During a prefill sweep every layer activates nearly all of its routed experts, so layer l+1's cold experts are known
-// before layer l finishes computing. This prefetcher takes a layer's cold expert descriptors, sorts all of their file
-// extents ascending by (file_idx, file_off), merges adjacent extents into multi-MB sequential runs (gap <=
-// max_merge_gap, aligned span <= max_span_bytes), and reads them on a background thread pool into a bounded aligned
-// staging ring. The main GPU thread keeps computing layer l and later calls take_ready(layer, expert_id) for a
-// zero-copy pointer into the already-read raw buffer (blocking only while that expert is still in flight).
+// before layer l finishes computing. This prefetcher takes a layer's cold expert descriptors in the order the caller
+// will consume them, merges adjacent file extents into multi-MB sequential runs (gap <= max_merge_gap, aligned span
+// <= max_span_bytes), and reads them on a pool of pread workers into one staging arena.
 //
-// Staging memory is strictly bounded by `max_staging_bytes` (default 1.5 GiB): a layer whose plan exceeds the cap is
-// rejected synchronously, and when two layers are active the scheduler waits for released staging bytes before
-// allocating the next layer. Lifecycle: prefetch_layer() -> take_ready() -> release()/release_layer(), with cancel()
-// and drain() for aborts and shutdown. Descriptors mirror Exl3ExpertMeta/StageEntry:
+// Staging is a rolling credit pool, not a per-layer reservation. Each read unit (one merged run, or one multi-extent
+// expert) takes its bytes from the arena when it is admitted and returns them when its last expert is released, so
+// the reader never waits for a whole layer to fit: it keeps reading as fast as the consumer releases. Units are
+// admitted strictly in plan order (consumption windows first, ascending file offset inside a window), and a layer is
+// admitted before the next one.
+//
+// The consumer never waits on a read that has not been admitted, so a full arena cannot deadlock it:
+//   claim(layer, expert)                 true when the read is admitted (in flight or done); false drops the expert
+//                                        from the plan and the caller reads it itself.
+//   acquire_pinned_lease(layer, expert)  blocks only while that read is in flight; the lease points straight into the
+//                                        arena (pinned Level Zero host memory when the caller supplies the arena), so
+//                                        an upload needs no host copy.
+//   release_lease(lease)                 returns the credits; call it once the upload has completed.
+//   release_layer(layer)                 frees whatever the layer still holds (experts the router never touched).
+// Descriptors mirror Exl3ExpertMeta/StageEntry:
 //   contiguous expert: 1 extent { file_idx, file_off = ext_file_off, bytes = ext_bytes, dst_off = 0 }, raw_bytes =
-//                       ext_bytes; take_ready returns a pointer whose part offsets equal Exl3ExpertMeta::raw_off.
+//                       ext_bytes; the lease pointer's part offsets equal Exl3ExpertMeta::raw_off.
 //   split expert:      one extent per part { file_idx, file_off = tensor file_off, bytes = tensor nbytes,
-//                       dst_off = packed part offset }, raw_bytes = packed total; take_ready returns the packed buffer.
-// The raw I/O backend is shared with dsv41_engram_coalesce.hpp (io_uring when the kernel exposes it, else a parallel
-// pread worker pool).
+//                       dst_off = packed part offset }, raw_bytes = packed total; the lease is the packed buffer, with
+//                       zeros between the parts.
 
 #include "dsv41_engram_coalesce.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <deque>
-#include <functional>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -53,69 +61,129 @@ struct Dsv41ExpertExtent {
 
 struct Dsv41ColdExpert {
     int expert_id = 0;
-    size_t raw_bytes = 0;    // bytes exposed by take_ready(layer, expert_id)
+    size_t raw_bytes = 0;    // bytes exposed by the expert's lease
     std::vector<Dsv41ExpertExtent> extents;
 };
 
 struct Dsv41PrefetchConfig {
     int io_threads = 12;
-    size_t max_staging_bytes = 1536ull << 20;  // hard cap on all live staging buffers
+    size_t max_staging_bytes = 1536ull << 20;  // the credit pool: hard cap on all live staging bytes
     uint32_t align_bytes = 4096;
     uint64_t max_merge_gap = 64ull << 10;
     uint64_t max_span_bytes = 16ull << 20;     // merged sequential read cap (0 = unlimited)
     size_t max_single_read_bytes = 4ull << 20; // stripe cap per read task (0 = one read per run)
-    bool use_io_uring = true;
     int max_layers = 2;                        // current + one lookahead layer
     bool drop_cache = true;                    // buffered fallback: posix_fadvise(DONTNEED)
-    // Optional custom staging allocator (e.g. pinned Level Zero host memory). It must return align_bytes-aligned
-    // memory and stay valid until free_host is called. Leave both empty to use posix_memalign/free.
-    std::function<uint8_t*(size_t bytes, size_t align)> alloc_host;
-    std::function<void(uint8_t* ptr, size_t bytes)> free_host;
+    // Consumption window: the caller hands experts in the order it will consume them, and reads are ordered by file
+    // offset only inside each window of this many experts. 0 = one window (the whole layer in file order).
+    size_t wave_experts = 0;
+    // Optional caller-owned arena of max_staging_bytes bytes, aligned to align_bytes, that outlives the prefetcher.
+    // Pinned Level Zero host memory makes every lease a zero-copy upload source. nullptr: the prefetcher allocates.
+    uint8_t* arena = nullptr;
 };
 
 inline void dsv41_validate_prefetch_config(const Dsv41PrefetchConfig& c) {
     if (c.io_threads < 1) throw std::invalid_argument("Dsv41PrefetchConfig: io_threads must be >= 1");
     if (!dsv41_is_pow2(c.align_bytes) || c.align_bytes < 512)
         throw std::invalid_argument("Dsv41PrefetchConfig: align_bytes must be a power of two >= 512");
-    if (c.max_staging_bytes == 0)
-        throw std::invalid_argument("Dsv41PrefetchConfig: max_staging_bytes must be > 0");
+    if (c.max_staging_bytes == 0 || (c.max_staging_bytes % c.align_bytes) != 0)
+        throw std::invalid_argument("Dsv41PrefetchConfig: max_staging_bytes must be a multiple of align_bytes > 0");
     if (c.max_layers < 1) throw std::invalid_argument("Dsv41PrefetchConfig: max_layers must be >= 1");
     if (c.max_single_read_bytes != 0 &&
         (c.max_single_read_bytes < c.align_bytes || (c.max_single_read_bytes % c.align_bytes) != 0))
         throw std::invalid_argument("Dsv41PrefetchConfig: max_single_read_bytes must be 0 or a multiple of align_bytes");
     if (c.max_span_bytes != 0 && c.max_span_bytes < c.align_bytes)
         throw std::invalid_argument("Dsv41PrefetchConfig: max_span_bytes must be 0 or >= align_bytes");
-    if ((bool)c.alloc_host != (bool)c.free_host)
-        throw std::invalid_argument("Dsv41PrefetchConfig: alloc_host and free_host must be set together");
+    if (c.arena != nullptr && (reinterpret_cast<uintptr_t>(c.arena) % c.align_bytes) != 0)
+        throw std::invalid_argument("Dsv41PrefetchConfig: arena must be aligned to align_bytes");
 }
 
 struct Dsv41PrefetchStats {
     uint64_t layers_queued = 0;
-    uint64_t layers_completed = 0;
     uint64_t experts_requested = 0;
-    uint64_t experts_ready = 0;
+    uint64_t experts_ready = 0;      // experts whose read finished
+    uint64_t experts_leased = 0;     // experts handed out through acquire_pinned_lease
+    uint64_t experts_skipped = 0;    // experts dropped before admission (failed claim, or a unit larger than the pool)
     uint64_t raw_extent_reads = 0;   // extents before merging
-    uint64_t merged_reads = 0;       // merged runs + unmerged multi-part extents
-    uint64_t read_tasks = 0;         // actual read tasks (runs split by max_single_read_bytes)
+    uint64_t merged_reads = 0;       // planned merged runs + multi-extent experts
+    uint64_t read_tasks = 0;         // read tasks issued (admitted units only)
     uint64_t raw_bytes = 0;          // sum of raw_bytes of queued experts
-    uint64_t actual_read_bytes = 0;  // aligned bytes issued
+    uint64_t actual_read_bytes = 0;  // aligned bytes issued (admitted units only)
     uint64_t staging_bytes_peak = 0;
-    double io_ms = 0.0;
-    double wait_ms = 0.0;
-    bool io_uring = false;
+    double io_ms = 0.0;              // read time summed over the workers
+    double wait_ms = 0.0;            // time the consumer spent blocked in acquire_pinned_lease
 };
 
+// A read-only view of one prefetched expert inside the staging arena. Valid until release_lease / release_layer.
+struct Dsv41PinnedLease {
+    const uint8_t* ptr = nullptr;
+    size_t bytes = 0;
+    int layer = -1;
+    int expert_id = -1;
+    explicit operator bool() const noexcept { return ptr != nullptr; }
+};
+
+// First-fit byte credits over [0, capacity) with coalescing frees. Blocks are released out of order (the consumer's
+// order is not the read order), so a ring would stall behind one unreleased block.
+class Dsv41StagingCredits {
+public:
+    explicit Dsv41StagingCredits(size_t capacity = 0) { reset(capacity); }
+    void reset(size_t capacity) {
+        free_.clear();
+        capacity_ = capacity;
+        used_ = 0;
+        if (capacity > 0) free_.emplace(size_t{0}, capacity);
+    }
+    size_t capacity() const noexcept { return capacity_; }
+    size_t used() const noexcept { return used_; }
+    // Takes `bytes` contiguous credits; false when no free block is large enough.
+    bool take(size_t bytes, size_t& off) {
+        if (bytes == 0) return false;
+        for (auto it = free_.begin(); it != free_.end(); ++it) {
+            if (it->second < bytes) continue;
+            off = it->first;
+            const size_t rest = it->second - bytes;
+            free_.erase(it);
+            if (rest > 0) free_.emplace(off + bytes, rest);
+            used_ += bytes;
+            return true;
+        }
+        return false;
+    }
+    void give(size_t off, size_t bytes) {
+        if (bytes == 0) return;
+        if (off > capacity_ || bytes > capacity_ - off || bytes > used_)
+            throw std::logic_error("Dsv41StagingCredits: block outside the pool");
+        const size_t given = bytes;
+        auto next = free_.lower_bound(off);
+        if (next != free_.end() && next->first < off + bytes)
+            throw std::logic_error("Dsv41StagingCredits: block is already free");
+        if (next != free_.begin()) {
+            auto prev = std::prev(next);
+            if (prev->first + prev->second > off) throw std::logic_error("Dsv41StagingCredits: block is already free");
+            if (prev->first + prev->second == off) {
+                off = prev->first;
+                bytes += prev->second;
+                free_.erase(prev);
+            }
+        }
+        if (next != free_.end() && next->first == off + bytes) {
+            bytes += next->second;
+            free_.erase(next);
+        }
+        free_.emplace(off, bytes);
+        used_ -= given;
+    }
+
+private:
+    std::map<size_t, size_t> free_;   // offset -> length
+    size_t capacity_ = 0;
+    size_t used_ = 0;
+};
+
+// One layer's reads. `units` is the admission order; each unit owns one staging block and the tasks
+// [task_begin, task_end) (ascending file offset), and delivers `experts` (indices into the input list).
 struct Dsv41PrefetchPlan {
-    struct BufferSpec {
-        size_t bytes = 0;
-        uint32_t refs = 0;   // experts sharing this buffer (run buffers > 1)
-    };
-    struct Run {
-        uint32_t buffer_idx = 0;
-        uint32_t file_idx = 0;
-        uint32_t remaining_tasks = 0;
-        std::vector<uint32_t> experts;
-    };
     struct Task {
         int fd = -1;
         int fd_buf = -1;
@@ -124,29 +192,34 @@ struct Dsv41PrefetchPlan {
         uint64_t off = 0;
         size_t len = 0;
         size_t need = 0;
-        uint32_t buffer_idx = 0;
-        size_t buffer_off = 0;
-        int32_t run_idx = -1;             // >= 0: single-extent run task
-        uint32_t expert_idx = UINT32_MAX; // multi-extent task
-        uint32_t slot_buffer_idx = UINT32_MAX;
-        size_t copy_dst_off = 0;
-        size_t copy_src_off = 0;
-        size_t copy_bytes = 0;
         uint32_t file_idx = 0;
+        size_t unit_off = 0;      // read destination inside the unit's staging block
+        // Multi-extent expert only (copy_bytes > 0): after the read, copy [unit_off + copy_src_off, + copy_bytes) to
+        // unit offset copy_dst_off and zero pad_lo bytes before / pad_hi bytes after the copied part.
+        size_t copy_src_off = 0;
+        size_t copy_dst_off = 0;
+        size_t copy_bytes = 0;
+        size_t pad_lo = 0;
+        size_t pad_hi = 0;
+    };
+    struct Unit {
+        size_t bytes = 0;         // staging credits (multiple of align_bytes)
+        uint32_t task_begin = 0;
+        uint32_t task_end = 0;
+        uint32_t window = 0;
+        bool run = false;         // merged single-extent run (false: one multi-extent expert)
+        std::vector<uint32_t> experts;
     };
     struct Expert {
-        uint32_t buffer_idx = 0;       // single: run buffer; multi: slot buffer
-        size_t ptr_off = 0;            // offset of the raw pointer inside buffer_idx
-        uint32_t remaining_tasks = 0;  // multi only
-        uint32_t slot_buffer_idx = UINT32_MAX;
-        bool multi = false;
-        std::vector<uint32_t> buffer_refs;   // buffers this expert holds (freed on release)
+        uint32_t unit = 0;
+        size_t ptr_off = 0;       // offset of the raw pointer inside the unit's staging block
     };
-    std::vector<BufferSpec> buffers;
-    std::vector<Run> runs;
+    std::vector<Unit> units;
     std::vector<Task> tasks;
     std::vector<Expert> experts;
     size_t total_buffer_bytes = 0;
+    size_t max_unit_bytes = 0;
+    uint64_t n_runs = 0;
     uint64_t raw_extent_reads = 0;
     uint64_t merged_reads = 0;
     uint64_t raw_bytes = 0;
@@ -167,21 +240,16 @@ inline Dsv41PrefetchPlan dsv41_plan_expert_prefetch(const Dsv41PrefetchConfig& c
     auto fdb_of = [&](uint32_t fi) -> int {
         return fi < fds_buffered.size() ? fds_buffered[fi] : -1;
     };
+    auto first_extent = [&](uint32_t ei) {
+        std::pair<uint32_t, uint64_t> k{UINT32_MAX, UINT64_MAX};
+        for (const Dsv41ExpertExtent& x : experts[ei].extents)
+            k = std::min(k, std::pair<uint32_t, uint64_t>{x.file_idx, x.file_off});
+        return k;
+    };
 
     std::unordered_map<int, uint32_t> seen_ids;
     seen_ids.reserve(experts.size() * 2);
-    struct SingleRec {
-        uint32_t file_idx;
-        uint64_t file_off;
-        size_t bytes;
-        size_t raw_bytes;
-        uint32_t expert_idx;
-    };
-    std::vector<SingleRec> singles;
-    std::vector<uint32_t> multis;
-    singles.reserve(experts.size());
-    multis.reserve(experts.size());
-
+    std::vector<uint8_t> is_single(experts.size(), 0);
     for (size_t ei = 0; ei < experts.size(); ++ei) {
         const Dsv41ColdExpert& e = experts[ei];
         if (!seen_ids.emplace(e.expert_id, (uint32_t)ei).second)
@@ -215,91 +283,30 @@ inline Dsv41PrefetchPlan dsv41_plan_expert_prefetch(const Dsv41PrefetchConfig& c
                 throw std::invalid_argument("Dsv41PrefetchPlan: expert " + std::to_string(e.expert_id) +
                                             " has overlapping destination extents");
         }
-        const bool single = e.extents.size() == 1 && e.extents[0].dst_off == 0 && e.raw_bytes >= e.extents[0].bytes;
-        if (single) {
-            const auto& x = e.extents[0];
-            singles.push_back({x.file_idx, x.file_off, x.bytes, e.raw_bytes, (uint32_t)ei});
-        } else {
-            multis.push_back((uint32_t)ei);
-        }
+        // A run exposes the file bytes in place, so only an expert that is exactly one extent can ride in one. An
+        // expert with padding after its extent takes the multi-extent path, which zeroes the padding.
+        is_single[ei] = e.extents.size() == 1 && e.extents[0].dst_off == 0 && e.raw_bytes == e.extents[0].bytes;
     }
-
-    std::sort(singles.begin(), singles.end(), [](const SingleRec& a, const SingleRec& b) {
-        if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
-        if (a.file_off != b.file_off) return a.file_off < b.file_off;
-        return a.expert_idx < b.expert_idx;
-    });
 
     struct RunAcc {
         uint32_t file_idx = 0;
         uint64_t start = 0, end = 0;
         std::vector<uint32_t> experts;
     };
-    std::vector<RunAcc> run_accs;
-    for (const SingleRec& r : singles) {
-        if (run_accs.empty() || run_accs.back().file_idx != r.file_idx) {
-            RunAcc a;
-            a.file_idx = r.file_idx;
-            a.start = r.file_off;
-            a.end = r.file_off + r.bytes;
-            a.experts.push_back(r.expert_idx);
-            run_accs.push_back(std::move(a));
-            continue;
-        }
-        RunAcc& cur = run_accs.back();
-        if (r.file_off < cur.end)
-            throw std::invalid_argument("Dsv41PrefetchPlan: overlapping expert extents in file_idx " +
-                                        std::to_string(r.file_idx));
-        const uint64_t gap = r.file_off - cur.end;
-        const uint64_t new_end = r.file_off + r.bytes;
-        const uint64_t span = dsv41_align_up_u64(new_end, align) - dsv41_align_down_u64(cur.start, align);
-        if (gap <= cfg.max_merge_gap && (cfg.max_span_bytes == 0 || span <= cfg.max_span_bytes)) {
-            cur.end = new_end;
-            cur.experts.push_back(r.expert_idx);
-        } else {
-            RunAcc a;
-            a.file_idx = r.file_idx;
-            a.start = r.file_off;
-            a.end = new_end;
-            a.experts.push_back(r.expert_idx);
-            run_accs.push_back(std::move(a));
-        }
-    }
-
-    auto push_buffer = [&](size_t bytes, uint32_t refs) -> uint32_t {
-        Dsv41PrefetchPlan::BufferSpec bs;
-        bs.bytes = bytes;
-        bs.refs = refs;
-        const uint32_t idx = (uint32_t)plan.buffers.size();
-        plan.buffers.push_back(bs);
-        return idx;
-    };
-
-    for (const RunAcc& a : run_accs) {
+    auto add_run = [&](const RunAcc& a, uint32_t window) {
         const uint64_t read_start = dsv41_align_down_u64(a.start, align);
         const uint64_t read_end = dsv41_align_up_u64(a.end, align);
         const size_t read_len = (size_t)(read_end - read_start);
-        size_t buf_bytes = read_len;
+        Dsv41PrefetchPlan::Unit u;
+        u.bytes = read_len;
+        u.window = window;
+        u.run = true;
+        u.experts = a.experts;
+        u.task_begin = (uint32_t)plan.tasks.size();
+        const uint32_t ui = (uint32_t)plan.units.size();
         for (uint32_t ei : a.experts) {
-            const auto& x = experts[ei].extents[0];
-            const size_t ptr_off = (size_t)(x.file_off - read_start);
-            const size_t need = ptr_off + std::max(x.bytes, experts[ei].raw_bytes);
-            if (need > buf_bytes) buf_bytes = need;
-        }
-        buf_bytes = (size_t)dsv41_align_up_u64(buf_bytes, align);
-        const uint32_t buf_idx = push_buffer(buf_bytes, (uint32_t)a.experts.size());
-        const uint32_t run_idx = (uint32_t)plan.runs.size();
-        Dsv41PrefetchPlan::Run run;
-        run.buffer_idx = buf_idx;
-        run.file_idx = a.file_idx;
-        run.experts = a.experts;
-        plan.runs.push_back(std::move(run));
-        for (uint32_t ei : a.experts) {
-            const auto& x = experts[ei].extents[0];
-            plan.experts[ei].buffer_idx = buf_idx;
-            plan.experts[ei].ptr_off = (size_t)(x.file_off - read_start);
-            plan.experts[ei].multi = false;
-            plan.experts[ei].buffer_refs.push_back(buf_idx);
+            plan.experts[ei].unit = ui;
+            plan.experts[ei].ptr_off = (size_t)(experts[ei].extents[0].file_off - read_start);
         }
         const int fdd = fdd_of(a.file_idx);
         const int fdb = fdb_of(a.file_idx);
@@ -311,92 +318,130 @@ inline Dsv41PrefetchPlan dsv41_plan_expert_prefetch(const Dsv41PrefetchConfig& c
             const size_t need = (size_t)std::min<uint64_t>(chunk_len, a.end - off);
             Dsv41PrefetchPlan::Task t;
             t.direct = fdd >= 0;
-            if (fdd >= 0) {
-                t.fd = fdd;
-                t.fd_buf = fdb;
-                t.align = (uint32_t)align;
-                t.off = off;
-                t.len = chunk_len;
-                t.need = need;
-            } else {
-                t.fd = fdb;
-                t.fd_buf = -1;
-                t.align = (uint32_t)align;
-                t.off = off;
-                t.len = need;
-                t.need = need;
-            }
-            t.buffer_idx = buf_idx;
-            t.buffer_off = soff;
-            t.run_idx = (int32_t)run_idx;
+            t.fd = fdd >= 0 ? fdd : fdb;
+            t.fd_buf = fdd >= 0 ? fdb : -1;
+            t.align = (uint32_t)align;
+            t.off = off;
+            t.len = fdd >= 0 ? chunk_len : need;
+            t.need = need;
             t.file_idx = a.file_idx;
+            t.unit_off = soff;
             plan.tasks.push_back(t);
-            ++plan.runs[(size_t)run_idx].remaining_tasks;
         }
-    }
-
-    for (uint32_t ei : multis) {
+        u.task_end = (uint32_t)plan.tasks.size();
+        plan.units.push_back(std::move(u));
+        ++plan.n_runs;
+    };
+    // Multi-extent expert: block = [packed raw buffer | one aligned bounce per extent].
+    auto add_multi = [&](uint32_t ei, uint32_t window) {
         const Dsv41ColdExpert& e = experts[ei];
-        const size_t slot_bytes = (size_t)dsv41_align_up_u64(e.raw_bytes, align);
-        const uint32_t slot_idx = push_buffer(slot_bytes, 1);
-        plan.experts[ei].buffer_idx = slot_idx;
+        std::vector<uint32_t> order(e.extents.size());
+        for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(),
+                  [&](uint32_t a, uint32_t b) { return e.extents[a].dst_off < e.extents[b].dst_off; });
+        Dsv41PrefetchPlan::Unit u;
+        u.window = window;
+        u.experts.push_back(ei);
+        u.task_begin = (uint32_t)plan.tasks.size();
+        plan.experts[ei].unit = (uint32_t)plan.units.size();
         plan.experts[ei].ptr_off = 0;
-        plan.experts[ei].multi = true;
-        plan.experts[ei].slot_buffer_idx = slot_idx;
-        plan.experts[ei].buffer_refs.push_back(slot_idx);
-        for (const Dsv41ExpertExtent& x : e.extents) {
+        size_t pos = (size_t)dsv41_align_up_u64(e.raw_bytes, align);
+        for (size_t oi = 0; oi < order.size(); ++oi) {
+            const Dsv41ExpertExtent& x = e.extents[order[oi]];
             const int fdd = fdd_of(x.file_idx);
             const int fdb = fdb_of(x.file_idx);
-            const size_t skew = (size_t)(x.file_off % align);
-            const uint64_t aligned_off = dsv41_align_down_u64(x.file_off, align);
-            const size_t aligned_len = (size_t)dsv41_align_up_u64(skew + x.bytes, align);
-            const size_t bounce_bytes = fdd >= 0 ? aligned_len : x.bytes;
-            const uint32_t bounce_idx = push_buffer(bounce_bytes, 1);
-            plan.experts[ei].buffer_refs.push_back(bounce_idx);
+            const size_t skew = fdd >= 0 ? (size_t)(x.file_off % align) : 0;
+            const size_t io_len = fdd >= 0 ? (size_t)dsv41_align_up_u64(skew + x.bytes, align) : x.bytes;
+            const size_t next_dst = oi + 1 < order.size() ? e.extents[order[oi + 1]].dst_off : e.raw_bytes;
             Dsv41PrefetchPlan::Task t;
             t.direct = fdd >= 0;
-            if (fdd >= 0) {
-                t.fd = fdd;
-                t.fd_buf = fdb;
-                t.align = (uint32_t)align;
-                t.off = aligned_off;
-                t.len = aligned_len;
-                t.need = skew + x.bytes;
-                t.copy_src_off = skew;
-            } else {
-                t.fd = fdb;
-                t.fd_buf = -1;
-                t.align = (uint32_t)align;
-                t.off = x.file_off;
-                t.len = x.bytes;
-                t.need = x.bytes;
-                t.copy_src_off = 0;
-            }
-            t.buffer_idx = bounce_idx;
-            t.buffer_off = 0;
-            t.run_idx = -1;
-            t.expert_idx = ei;
-            t.slot_buffer_idx = slot_idx;
+            t.fd = fdd >= 0 ? fdd : fdb;
+            t.fd_buf = fdd >= 0 ? fdb : -1;
+            t.align = (uint32_t)align;
+            t.off = x.file_off - skew;
+            t.len = io_len;
+            t.need = skew + x.bytes;
+            t.file_idx = x.file_idx;
+            t.unit_off = pos;
+            t.copy_src_off = skew;
             t.copy_dst_off = x.dst_off;
             t.copy_bytes = x.bytes;
-            t.file_idx = x.file_idx;
+            t.pad_lo = oi == 0 ? x.dst_off : 0;
+            t.pad_hi = next_dst - (x.dst_off + x.bytes);
             plan.tasks.push_back(t);
-            ++plan.experts[ei].remaining_tasks;
+            pos += (size_t)dsv41_align_up_u64(io_len, align);
+        }
+        u.bytes = pos;
+        u.task_end = (uint32_t)plan.tasks.size();
+        std::sort(plan.tasks.begin() + u.task_begin, plan.tasks.end(),
+                  [](const Dsv41PrefetchPlan::Task& a, const Dsv41PrefetchPlan::Task& b) {
+                      return a.file_idx != b.file_idx ? a.file_idx < b.file_idx : a.off < b.off;
+                  });
+        plan.units.push_back(std::move(u));
+    };
+
+    const size_t window_len = cfg.wave_experts != 0 ? cfg.wave_experts : std::max<size_t>(experts.size(), 1);
+    std::vector<uint32_t> ids;
+    std::vector<RunAcc> runs;
+    struct UnitRef {
+        std::pair<uint32_t, uint64_t> key;   // lowest (file_idx, file_off) of the unit
+        bool multi = false;
+        uint32_t idx = 0;                    // runs[] index, or the expert index of a multi-extent expert
+    };
+    std::vector<UnitRef> refs;
+    for (size_t w0 = 0, window = 0; w0 < experts.size(); w0 += window_len, ++window) {
+        const size_t w1 = std::min(experts.size(), w0 + window_len);
+        ids.clear();
+        runs.clear();
+        refs.clear();
+        for (size_t ei = w0; ei < w1; ++ei) {
+            if (is_single[ei]) ids.push_back((uint32_t)ei);
+            else refs.push_back({first_extent((uint32_t)ei), true, (uint32_t)ei});
+        }
+        std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) {
+            const auto ka = first_extent(a), kb = first_extent(b);
+            return ka != kb ? ka < kb : a < b;
+        });
+        for (uint32_t ei : ids) {
+            const Dsv41ExpertExtent& x = experts[ei].extents[0];
+            const uint64_t new_end = x.file_off + x.bytes;
+            if (!runs.empty() && runs.back().file_idx == x.file_idx) {
+                RunAcc& cur = runs.back();
+                if (x.file_off < cur.end)
+                    throw std::invalid_argument("Dsv41PrefetchPlan: overlapping expert extents in file_idx " +
+                                                std::to_string(x.file_idx));
+                const uint64_t span = dsv41_align_up_u64(new_end, align) - dsv41_align_down_u64(cur.start, align);
+                if (x.file_off - cur.end <= cfg.max_merge_gap &&
+                    (cfg.max_span_bytes == 0 || span <= cfg.max_span_bytes)) {
+                    cur.end = new_end;
+                    cur.experts.push_back(ei);
+                    continue;
+                }
+            }
+            RunAcc a;
+            a.file_idx = x.file_idx;
+            a.start = x.file_off;
+            a.end = new_end;
+            a.experts.push_back(ei);
+            runs.push_back(std::move(a));
+        }
+        for (size_t ri = 0; ri < runs.size(); ++ri) refs.push_back({{runs[ri].file_idx, runs[ri].start}, false, (uint32_t)ri});
+        // The window's units in file order, runs and multi-extent experts alike.
+        std::sort(refs.begin(), refs.end(), [](const UnitRef& a, const UnitRef& b) {
+            return a.key != b.key ? a.key < b.key : a.idx < b.idx;
+        });
+        for (const UnitRef& r : refs) {
+            if (r.multi) add_multi(r.idx, (uint32_t)window);
+            else add_run(runs[r.idx], (uint32_t)window);
         }
     }
 
-    std::sort(plan.tasks.begin(), plan.tasks.end(), [](const Dsv41PrefetchPlan::Task& a,
-                                                       const Dsv41PrefetchPlan::Task& b) {
-        if (a.file_idx != b.file_idx) return a.file_idx < b.file_idx;
-        if (a.off != b.off) return a.off < b.off;
-        if (a.buffer_idx != b.buffer_idx) return a.buffer_idx < b.buffer_idx;
-        return a.buffer_off < b.buffer_off;
-    });
-
-    for (const auto& b : plan.buffers) plan.total_buffer_bytes += b.bytes;
-    plan.merged_reads = (uint64_t)plan.runs.size() + (uint64_t)multis.size();
-    for (const auto& t : plan.tasks)
-        plan.actual_read_bytes += (uint64_t)(t.direct ? t.len : t.need);
+    for (const auto& u : plan.units) {
+        plan.total_buffer_bytes += u.bytes;
+        plan.max_unit_bytes = std::max(plan.max_unit_bytes, u.bytes);
+    }
+    plan.merged_reads = (uint64_t)plan.units.size();
+    for (const auto& t : plan.tasks) plan.actual_read_bytes += (uint64_t)t.len;
     return plan;
 }
 
@@ -404,33 +449,37 @@ class Dsv41AsyncExpertPrefetcher {
 public:
     Dsv41AsyncExpertPrefetcher(std::vector<int> fds_direct, std::vector<int> fds_buffered,
                                Dsv41PrefetchConfig cfg = {})
-        : cfg_(cfg),
-          fds_direct_(std::move(fds_direct)),
-          fds_buffered_(std::move(fds_buffered)),
-          executor_(std::max(1, cfg.io_threads), cfg.use_io_uring) {
+        : cfg_(cfg), fds_direct_(std::move(fds_direct)), fds_buffered_(std::move(fds_buffered)) {
         dsv41_validate_prefetch_config(cfg_);
-        stats_.io_uring = executor_.io_uring_active();
-        scheduler_ = std::thread([this] { scheduler_loop(); });
+        if (cfg_.arena != nullptr) {
+            arena_ = cfg_.arena;
+        } else {
+            own_arena_.reset(cfg_.max_staging_bytes, cfg_.align_bytes);   // untouched pages cost no RAM
+            arena_ = own_arena_.data();
+        }
+        credits_.reset(cfg_.max_staging_bytes);
+        workers_.reserve((size_t)cfg_.io_threads);
+        for (int i = 0; i < cfg_.io_threads; ++i) workers_.emplace_back([this] { worker_loop(); });
     }
     ~Dsv41AsyncExpertPrefetcher() {
         cancel();
-        if (scheduler_.joinable()) scheduler_.join();
+        {
+            std::lock_guard<std::mutex> g(m_);
+            stop_ = true;
+        }
+        work_cv_.notify_all();
+        for (auto& t : workers_)
+            if (t.joinable()) t.join();
     }
     Dsv41AsyncExpertPrefetcher(const Dsv41AsyncExpertPrefetcher&) = delete;
     Dsv41AsyncExpertPrefetcher& operator=(const Dsv41AsyncExpertPrefetcher&) = delete;
 
-    bool io_uring_active() const noexcept { return executor_.io_uring_active(); }
-
-    // Queues a layer's cold experts and returns immediately. Validates descriptors and the staging cap synchronously.
+    // Queues a layer's cold experts (in the order they will be consumed) and returns immediately. Reads start as
+    // staging credits allow. An expert whose read unit is larger than the whole pool is dropped (claim returns false).
     void prefetch_layer(int layer, const std::vector<Dsv41ColdExpert>& experts) {
         Dsv41PrefetchPlan plan = dsv41_plan_expert_prefetch(cfg_, fds_direct_, fds_buffered_, experts);
-        if (plan.total_buffer_bytes > cfg_.max_staging_bytes)
-            throw std::runtime_error("Dsv41AsyncExpertPrefetcher: layer " + std::to_string(layer) + " needs " +
-                                     std::to_string(plan.total_buffer_bytes) + " staging bytes > cap " +
-                                     std::to_string(cfg_.max_staging_bytes));
         std::lock_guard<std::mutex> g(m_);
-        if (cancelled_ || cancel_flag_.load(std::memory_order_relaxed))
-            throw std::runtime_error("Dsv41AsyncExpertPrefetcher: cancelled");
+        if (cancelled_) throw std::runtime_error("Dsv41AsyncExpertPrefetcher: cancelled");
         if (layers_.find(layer) != layers_.end())
             throw std::runtime_error("Dsv41AsyncExpertPrefetcher: layer " + std::to_string(layer) +
                                      " is already active");
@@ -440,183 +489,127 @@ public:
         auto ls = std::make_shared<LayerState>();
         ls->layer = layer;
         ls->plan = std::move(plan);
-        ls->ready.assign(experts.size(), 0);
-        ls->released.assign(experts.size(), 0);
-        ls->raw_ptrs.assign(experts.size(), nullptr);
-        ls->run_remaining.resize(ls->plan.runs.size());
-        for (size_t i = 0; i < ls->plan.runs.size(); ++i) ls->run_remaining[i] = ls->plan.runs[i].remaining_tasks;
-        ls->remaining_tasks.resize(ls->plan.experts.size());
-        for (size_t i = 0; i < ls->plan.experts.size(); ++i)
-            ls->remaining_tasks[i] = ls->plan.experts[i].remaining_tasks;
-        ls->buffer_refs.resize(ls->plan.buffers.size());
-        ls->buffer_sizes.resize(ls->plan.buffers.size());
-        for (size_t i = 0; i < ls->plan.buffers.size(); ++i) {
-            ls->buffer_refs[i] = ls->plan.buffers[i].refs;
-            ls->buffer_sizes[i] = ls->plan.buffers[i].bytes;
-        }
-        ls->single_extent_bytes.assign(experts.size(), 0);
-        ls->single_raw_bytes.assign(experts.size(), 0);
+        ls->state.assign(experts.size(), ExpertState::Pending);
+        ls->raw_bytes.resize(experts.size());
+        ls->id_to_index.reserve(experts.size() * 2);
         for (size_t i = 0; i < experts.size(); ++i) {
-            if (!ls->plan.experts[i].multi) {
-                ls->single_extent_bytes[i] = experts[i].extents[0].bytes;
-                ls->single_raw_bytes[i] = experts[i].raw_bytes;
+            ls->raw_bytes[i] = experts[i].raw_bytes;
+            ls->id_to_index.emplace(experts[i].expert_id, (uint32_t)i);
+        }
+        ls->units.resize(ls->plan.units.size());
+        for (size_t ui = 0; ui < ls->plan.units.size(); ++ui) {
+            const auto& pu = ls->plan.units[ui];
+            ls->units[ui].live = (uint32_t)pu.experts.size();
+            if (pu.bytes > cfg_.max_staging_bytes) {
+                for (uint32_t ei : pu.experts) ls->state[ei] = ExpertState::Skipped;
+                ls->units[ui].live = 0;
+                stats_.experts_skipped += pu.experts.size();
             }
         }
-        ls->id_to_index.reserve(experts.size() * 2);
-        for (size_t i = 0; i < experts.size(); ++i) ls->id_to_index.emplace(experts[i].expert_id, (uint32_t)i);
         layers_.emplace(layer, ls);
         queue_.push_back(ls);
         ++stats_.layers_queued;
         stats_.experts_requested += experts.size();
         stats_.raw_extent_reads += ls->plan.raw_extent_reads;
         stats_.merged_reads += ls->plan.merged_reads;
-        stats_.read_tasks += ls->plan.tasks.size();
         stats_.raw_bytes += ls->plan.raw_bytes;
-        stats_.actual_read_bytes += ls->plan.actual_read_bytes;
-        cv_.notify_all();
+        admit_locked();
     }
 
-    // Zero-copy pointer to the expert's raw buffer; blocks only while that expert is still in flight.
-    const uint8_t* take_ready(int layer, int expert_id) {
+    // Non-blocking. true: the expert's read is admitted and acquire_pinned_lease will deliver it. false: the expert
+    // is unknown, or its read has not started; it is dropped from the plan and the caller reads it itself.
+    bool claim(int layer, int expert_id) {
+        std::lock_guard<std::mutex> g(m_);
+        LayerState* L = nullptr;
+        uint32_t ei = 0;
+        if (!find_locked(layer, expert_id, L, ei) || L->cancelled || L->failed) return false;
+        return claim_locked(*L, ei);
+    }
+
+    // Blocks only while the expert's read is in flight. An empty lease means the expert is not prefetched (see claim).
+    // Throws when the read failed or the prefetcher was cancelled.
+    Dsv41PinnedLease acquire_pinned_lease(int layer, int expert_id) {
         std::unique_lock<std::mutex> lk(m_);
-        const auto t0 = std::chrono::steady_clock::now();
         auto it = layers_.find(layer);
-        if (it == layers_.end())
-            throw std::runtime_error("Dsv41AsyncExpertPrefetcher: layer " + std::to_string(layer) +
-                                     " is not active");
+        if (it == layers_.end()) return {};
         std::shared_ptr<LayerState> L = it->second;
         auto eit = L->id_to_index.find(expert_id);
-        if (eit == L->id_to_index.end())
-            throw std::runtime_error("Dsv41AsyncExpertPrefetcher: expert " + std::to_string(expert_id) +
-                                     " is not part of layer " + std::to_string(layer));
+        if (eit == L->id_to_index.end()) return {};
         const uint32_t ei = eit->second;
-        cv_.wait(lk, [&] {
-            return L->ready[ei] || L->failed || L->cancelled || cancelled_;
-        });
-        const double waited =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        stats_.wait_ms += waited;
-        if (cancelled_ || L->cancelled)
-            throw std::runtime_error("Dsv41AsyncExpertPrefetcher: cancelled");
+        if (!L->cancelled && !L->failed && !cancelled_ && !claim_locked(*L, ei)) return {};
+        const auto t0 = std::chrono::steady_clock::now();
+        cv_.wait(lk, [&] { return L->state[ei] != ExpertState::Reading || L->failed || L->cancelled || cancelled_; });
+        stats_.wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (cancelled_ || L->cancelled) throw std::runtime_error("Dsv41AsyncExpertPrefetcher: cancelled");
         if (L->failed)
             throw std::runtime_error(L->error.empty() ? "Dsv41AsyncExpertPrefetcher: I/O failed" : L->error);
-        if (L->released[ei])
-            throw std::runtime_error("Dsv41AsyncExpertPrefetcher: expert " + std::to_string(expert_id) +
-                                     " of layer " + std::to_string(layer) + " was released");
-        if (L->raw_ptrs[ei] == nullptr)
-            throw std::runtime_error("Dsv41AsyncExpertPrefetcher: expert " + std::to_string(expert_id) +
-                                     " has no buffer");
-        return L->raw_ptrs[ei];
+        if (L->state[ei] != ExpertState::Ready && L->state[ei] != ExpertState::Leased) return {};
+        if (L->state[ei] == ExpertState::Ready) {
+            L->state[ei] = ExpertState::Leased;
+            ++stats_.experts_leased;
+        }
+        const auto& pe = L->plan.experts[ei];
+        Dsv41PinnedLease lease;
+        lease.ptr = arena_ + L->units[pe.unit].arena_off + pe.ptr_off;
+        lease.bytes = L->raw_bytes[ei];
+        lease.layer = layer;
+        lease.expert_id = expert_id;
+        return lease;
     }
 
-    // Frees one expert's staging buffer once the caller is done with the pointer from take_ready.
-    void release(int layer, int expert_id) {
+    // Returns the lease's staging credits. A lease of a layer that was already released is a no-op.
+    void release_lease(const Dsv41PinnedLease& lease) {
+        if (!lease) return;
         std::lock_guard<std::mutex> g(m_);
-        auto it = layers_.find(layer);
-        if (it == layers_.end())
-            throw std::runtime_error("Dsv41AsyncExpertPrefetcher: layer " + std::to_string(layer) +
-                                     " is not active");
-        LayerState& L = *it->second;
-        auto eit = L.id_to_index.find(expert_id);
-        if (eit == L.id_to_index.end())
-            throw std::runtime_error("Dsv41AsyncExpertPrefetcher: expert " + std::to_string(expert_id) +
-                                     " is not part of layer " + std::to_string(layer));
-        const uint32_t ei = eit->second;
-        if (L.released[ei]) return;
-        if (!L.ready[ei] && !L.failed && !L.cancelled)
-            throw std::logic_error("Dsv41AsyncExpertPrefetcher: release before take_ready for expert " +
-                                   std::to_string(expert_id));
-        L.released[ei] = 1;
-        L.raw_ptrs[ei] = nullptr;
-        for (uint32_t bi : L.plan.experts[ei].buffer_refs) {
-            if (bi >= L.buffer_refs.size()) continue;
-            if (L.buffer_refs[bi] > 0) --L.buffer_refs[bi];
-            if (L.buffer_refs[bi] == 0 && L.buffers[bi].ptr != nullptr) {
-                const size_t sz = L.buffer_sizes[bi];
-                if (budget_used_ >= sz) budget_used_ -= sz;
-                else budget_used_ = 0;
-                if (L.budget_charged >= sz) L.budget_charged -= sz;
-                else L.budget_charged = 0;
-                free_staging(L.buffers[bi].ptr, L.buffers[bi].bytes);
-                L.buffers[bi].ptr = nullptr;
-            }
-        }
+        LayerState* L = nullptr;
+        uint32_t ei = 0;
+        if (!find_locked(lease.layer, lease.expert_id, L, ei) || L->state[ei] != ExpertState::Leased) return;
+        L->state[ei] = ExpertState::Released;
+        UnitState& us = L->units[L->plan.experts[ei].unit];
+        if (us.live > 0) --us.live;
+        if (us.live == 0) free_unit_locked(*L, L->plan.experts[ei].unit);
+        admit_locked();
         cv_.notify_all();
     }
 
-    // Frees all staging buffers of a layer and removes it (idempotent). Waits for an in-flight read of that layer.
+    // Frees everything a layer still holds and removes it (idempotent). Waits for that layer's in-flight reads.
     void release_layer(int layer) {
-        std::shared_ptr<LayerState> L;
-        {
-            std::unique_lock<std::mutex> lk(m_);
-            auto it = layers_.find(layer);
-            if (it == layers_.end()) return;
-            L = it->second;
-            if (L->processing) {
-                L->cancelled = true;
-                L->abort_flag.store(true, std::memory_order_release);
-                cv_.notify_all();
-                cv_.wait(lk, [&] { return !L->processing || scheduler_exited_; });
-            }
-            L->cancelled = true;
-            L->abort_flag.store(true, std::memory_order_release);
-            free_layer_buffers_locked(*L);
-            layers_.erase(it);
-            for (auto qit = queue_.begin(); qit != queue_.end(); ++qit) {
-                if (qit->get() == L.get()) {
-                    queue_.erase(qit);
-                    break;
-                }
-            }
-        }
+        std::unique_lock<std::mutex> lk(m_);
+        auto it = layers_.find(layer);
+        if (it == layers_.end()) return;
+        std::shared_ptr<LayerState> L = it->second;
+        kill_layer_locked(*L);
+        cv_.notify_all();
+        cv_.wait(lk, [&] { return L->inflight == 0; });
+        free_layer_locked(*L);
+        layers_.erase(layer);
+        queue_.erase(std::remove(queue_.begin(), queue_.end(), L), queue_.end());
+        admit_locked();
         cv_.notify_all();
     }
 
-    // Aborts all queued/in-flight work, unblocks waiters, and frees staging buffers. Idempotent.
+    // Aborts all queued and in-flight work, unblocks waiters and frees all staging. Idempotent; the prefetcher takes
+    // no further layers afterwards.
     void cancel() {
-        {
-            std::lock_guard<std::mutex> g(m_);
-            cancelled_ = true;
-            cancel_flag_.store(true, std::memory_order_release);
-            for (auto& kv : layers_) kv.second->abort_flag.store(true, std::memory_order_release);
-        }
+        std::unique_lock<std::mutex> lk(m_);
+        cancelled_ = true;
+        for (auto& kv : layers_) kill_layer_locked(*kv.second);
         cv_.notify_all();
-        {
-            std::unique_lock<std::mutex> lk(m_);
-            cv_.wait(lk, [&] { return scheduler_exited_; });
-        }
-        {
-            std::lock_guard<std::mutex> g(m_);
-            for (auto& kv : layers_) {
-                LayerState& L = *kv.second;
-                L.cancelled = true;
-                L.abort_flag.store(true, std::memory_order_release);
-                free_layer_buffers_locked(L);
-            }
-            queue_.clear();
-        }
+        cv_.wait(lk, [&] { return inflight_ == 0; });
+        for (auto& kv : layers_) free_layer_locked(*kv.second);
+        queue_.clear();
         cv_.notify_all();
     }
 
-    // Waits until all queued layers have finished reading (or the scheduler exited after cancel()).
+    // Waits until every admitted read has finished. Units still waiting for staging credits stay queued.
     void drain() {
         std::unique_lock<std::mutex> lk(m_);
-        cv_.wait(lk, [&] {
-            if (cancelled_ || scheduler_exited_) return scheduler_exited_;
-            return queue_.empty() && !scheduler_busy_;
-        });
+        cv_.wait(lk, [&] { return tasks_.empty() && inflight_ == 0; });
     }
 
     bool has_layer(int layer) const {
         std::lock_guard<std::mutex> g(m_);
         return layers_.find(layer) != layers_.end();
-    }
-
-    bool has_expert(int layer, int expert_id) const {
-        std::lock_guard<std::mutex> g(m_);
-        auto it = layers_.find(layer);
-        if (it == layers_.end()) return false;
-        return it->second->id_to_index.find(expert_id) != it->second->id_to_index.end();
     }
 
     Dsv41PrefetchStats stats() const {
@@ -625,257 +618,196 @@ public:
     }
 
 private:
+    enum class ExpertState : uint8_t { Pending, Reading, Ready, Leased, Released, Skipped };
+    static constexpr size_t kNoBlock = SIZE_MAX;
+    struct UnitState {
+        size_t arena_off = kNoBlock;   // staging block while admitted
+        uint32_t tasks_left = 0;
+        uint32_t live = 0;             // experts not yet released or skipped
+    };
     struct LayerState {
         int layer = -1;
         Dsv41PrefetchPlan plan;
         std::unordered_map<int, uint32_t> id_to_index;
-        std::vector<uint8_t> ready;
-        std::vector<uint8_t> released;
-        std::vector<const uint8_t*> raw_ptrs;
-        struct StagingBuffer {
-            uint8_t* ptr = nullptr;
-            size_t bytes = 0;
-        };
-        std::vector<StagingBuffer> buffers;
-        std::vector<uint32_t> buffer_refs;
-        std::vector<size_t> buffer_sizes;
-        std::vector<uint32_t> run_remaining;
-        std::vector<uint32_t> remaining_tasks;
-        std::vector<size_t> single_extent_bytes;
-        std::vector<size_t> single_raw_bytes;
-        size_t budget_charged = 0;
-        bool processing = false;
-        bool completed = false;
+        std::vector<ExpertState> state;
+        std::vector<size_t> raw_bytes;
+        std::vector<UnitState> units;
+        size_t next_unit = 0;          // first unit not yet considered for admission
+        uint32_t inflight = 0;         // tasks a worker is reading
         bool failed = false;
         bool cancelled = false;
-        std::atomic<bool> abort_flag{false};
         std::string error;
     };
+    struct QueuedTask {
+        std::shared_ptr<LayerState> layer;
+        uint32_t task = 0;
+        uint32_t unit = 0;
+    };
 
-    uint8_t* alloc_staging(size_t bytes) {
-        if (bytes == 0) return nullptr;
-        if (cfg_.alloc_host) {
-            uint8_t* p = cfg_.alloc_host(bytes, cfg_.align_bytes);
-            if (p == nullptr) throw std::bad_alloc();
-            if ((reinterpret_cast<uintptr_t>(p) % cfg_.align_bytes) != 0) {
-                cfg_.free_host(p, bytes);
-                throw std::runtime_error("Dsv41AsyncExpertPrefetcher: staging allocator returned misaligned memory");
-            }
-            return p;
-        }
-        void* p = nullptr;
-        if (::posix_memalign(&p, cfg_.align_bytes, bytes) != 0) throw std::bad_alloc();
-        return static_cast<uint8_t*>(p);
+    bool find_locked(int layer, int expert_id, LayerState*& L, uint32_t& ei) {
+        auto it = layers_.find(layer);
+        if (it == layers_.end()) return false;
+        auto eit = it->second->id_to_index.find(expert_id);
+        if (eit == it->second->id_to_index.end()) return false;
+        L = it->second.get();
+        ei = eit->second;
+        return true;
     }
 
-    void free_staging(uint8_t* p, size_t bytes) noexcept {
-        if (p == nullptr) return;
-        if (cfg_.free_host) cfg_.free_host(p, bytes);
-        else std::free(p);
+    bool claim_locked(LayerState& L, uint32_t ei) {
+        switch (L.state[ei]) {
+            case ExpertState::Reading:
+            case ExpertState::Ready:
+            case ExpertState::Leased:
+                return true;
+            case ExpertState::Pending: {
+                L.state[ei] = ExpertState::Skipped;
+                UnitState& us = L.units[L.plan.experts[ei].unit];
+                if (us.live > 0) --us.live;
+                ++stats_.experts_skipped;
+                admit_locked();   // a unit with no expert left no longer holds the head of the queue
+                return false;
+            }
+            default:
+                return false;
+        }
     }
 
-    void free_layer_buffers_locked(LayerState& L) {
-        for (size_t i = 0; i < L.buffers.size(); ++i) {
-            if (L.buffers[i].ptr != nullptr) {
-                const size_t sz = L.buffer_sizes[i];
-                if (budget_used_ >= sz) budget_used_ -= sz;
-                else budget_used_ = 0;
-                if (L.budget_charged >= sz) L.budget_charged -= sz;
-                else L.budget_charged = 0;
-                free_staging(L.buffers[i].ptr, L.buffers[i].bytes);
-                L.buffers[i].ptr = nullptr;
-            }
-            if (i < L.buffer_refs.size()) L.buffer_refs[i] = 0;
-        }
-        if (L.budget_charged > 0) {
-            if (budget_used_ >= L.budget_charged) budget_used_ -= L.budget_charged;
-            else budget_used_ = 0;
-            L.budget_charged = 0;
-        }
-        for (auto& p : L.raw_ptrs) p = nullptr;
-    }
-
-    void scheduler_loop() {
-        for (;;) {
-            std::shared_ptr<LayerState> L;
-            {
-                std::unique_lock<std::mutex> lk(m_);
-                cv_.wait(lk, [&] { return cancelled_ || !queue_.empty(); });
-                if (cancelled_) break;
-                L = queue_.front();
-                queue_.pop_front();
-                if (L->cancelled || layers_.find(L->layer) == layers_.end()) continue;
-                L->processing = true;
-                scheduler_busy_ = true;
-            }
-            process_layer(L);
-            {
-                std::lock_guard<std::mutex> g(m_);
-                L->processing = false;
-                scheduler_busy_ = false;
-            }
-            cv_.notify_all();
-        }
-        {
-            std::lock_guard<std::mutex> g(m_);
-            scheduler_busy_ = false;
-            scheduler_exited_ = true;
-        }
-        cv_.notify_all();
-    }
-
-    void process_layer(const std::shared_ptr<LayerState>& L) {
-        {
-            std::unique_lock<std::mutex> lk(m_);
-            cv_.wait(lk, [&] {
-                return cancelled_ || cancel_flag_.load(std::memory_order_relaxed) || L->cancelled ||
-                       layers_.find(L->layer) == layers_.end() ||
-                       budget_used_ + L->plan.total_buffer_bytes <= cfg_.max_staging_bytes;
-            });
-            if (cancelled_ || cancel_flag_.load(std::memory_order_relaxed) || L->cancelled ||
-                layers_.find(L->layer) == layers_.end()) {
-                L->cancelled = true;
-                cv_.notify_all();
-                return;
-            }
-            budget_used_ += L->plan.total_buffer_bytes;
-            L->budget_charged += L->plan.total_buffer_bytes;
-            if (budget_used_ > stats_.staging_bytes_peak) stats_.staging_bytes_peak = budget_used_;
-        }
-        try {
-            L->buffers.resize(L->plan.buffers.size());
-            for (size_t i = 0; i < L->plan.buffers.size(); ++i) {
-                L->buffers[i].bytes = L->plan.buffers[i].bytes;
-                L->buffers[i].ptr = alloc_staging(L->buffers[i].bytes);
-            }
-            for (size_t ei = 0; ei < L->plan.experts.size(); ++ei) {
-                const auto& pe = L->plan.experts[ei];
-                if (pe.multi) {
-                    uint8_t* slot = L->buffers[pe.buffer_idx].ptr;
-                    std::memset(slot, 0, L->buffer_sizes[pe.buffer_idx]);
+    // Admits units in plan order, oldest layer first, while the head unit fits the free staging credits.
+    void admit_locked() {
+        if (cancelled_) return;
+        bool pushed = false;
+        for (const std::shared_ptr<LayerState>& L : queue_) {
+            if (L->cancelled || L->failed) continue;
+            while (L->next_unit < L->units.size()) {
+                const uint32_t ui = (uint32_t)L->next_unit;
+                const auto& pu = L->plan.units[ui];
+                UnitState& us = L->units[ui];
+                if (us.live == 0) {
+                    ++L->next_unit;
+                    continue;
                 }
-            }
-            for (size_t ei = 0; ei < L->single_extent_bytes.size(); ++ei) {
-                const size_t raw = L->single_raw_bytes[ei];
-                const size_t disk = L->single_extent_bytes[ei];
-                if (raw > disk) {
-                    const auto& pe = L->plan.experts[ei];
-                    uint8_t* p = L->buffers[pe.buffer_idx].ptr + pe.ptr_off;
-                    std::memset(p + disk, 0, raw - disk);
-                }
-            }
-            {
-                std::lock_guard<std::mutex> g(m_);
-                for (size_t ei = 0; ei < L->plan.experts.size(); ++ei) {
-                    const auto& pe = L->plan.experts[ei];
-                    L->raw_ptrs[ei] = L->buffers[pe.buffer_idx].ptr + pe.ptr_off;
-                }
-                if (L->cancelled || layers_.find(L->layer) == layers_.end()) {
-                    free_layer_buffers_locked(*L);
+                size_t off = 0;
+                if (!credits_.take(pu.bytes, off)) {
+                    if (pushed) work_cv_.notify_all();
                     return;
                 }
+                us.arena_off = off;
+                us.tasks_left = pu.task_end - pu.task_begin;
+                for (uint32_t ei : pu.experts)
+                    if (L->state[ei] == ExpertState::Pending) L->state[ei] = ExpertState::Reading;
+                for (uint32_t ti = pu.task_begin; ti < pu.task_end; ++ti) {
+                    tasks_.push_back({L, ti, ui});
+                    stats_.actual_read_bytes += (uint64_t)L->plan.tasks[ti].len;
+                }
+                stats_.read_tasks += us.tasks_left;
+                stats_.staging_bytes_peak = std::max<uint64_t>(stats_.staging_bytes_peak, credits_.used());
+                pushed = true;
+                ++L->next_unit;
             }
-        } catch (const std::exception& ex) {
-            std::lock_guard<std::mutex> g(m_);
-            free_layer_buffers_locked(*L);
-            L->failed = true;
-            L->error = std::string("Dsv41AsyncExpertPrefetcher: staging allocation failed: ") + ex.what();
-            cv_.notify_all();
-            return;
         }
+        if (pushed) work_cv_.notify_all();
+    }
 
-        std::vector<Dsv41ReadTask> tasks(L->plan.tasks.size());
-        for (size_t i = 0; i < tasks.size(); ++i) {
-            const auto& pt = L->plan.tasks[i];
-            Dsv41ReadTask& t = tasks[i];
-            t.fd = pt.fd;
-            t.fd_buf = pt.fd_buf;
-            t.direct = pt.direct;
-            t.align = pt.align;
-            t.off = pt.off;
-            t.len = pt.len;
-            t.need = pt.need;
-            t.dst = L->buffers[pt.buffer_idx].ptr + pt.buffer_off;
-            t.drop_cache = cfg_.drop_cache;
-        }
-        auto on_done = [this, L](size_t ti) {
-            const auto& pt = L->plan.tasks[ti];
-            if (pt.run_idx >= 0) {
-                std::lock_guard<std::mutex> g(m_);
-                if (L->cancelled || L->failed) return;
-                uint32_t& rem = L->run_remaining[(size_t)pt.run_idx];
-                if (rem > 0) --rem;
-                if (rem == 0) {
-                    for (uint32_t ei : L->plan.runs[(size_t)pt.run_idx].experts) {
-                        if (!L->ready[ei]) {
-                            L->ready[ei] = 1;
-                            ++stats_.experts_ready;
-                        }
+    void free_unit_locked(LayerState& L, uint32_t ui) {
+        UnitState& us = L.units[ui];
+        if (us.arena_off == kNoBlock) return;
+        credits_.give(us.arena_off, L.plan.units[ui].bytes);
+        us.arena_off = kNoBlock;
+    }
+
+    // Stops a layer: no further admission, its queued tasks are dropped. In-flight reads finish on their own.
+    void kill_layer_locked(LayerState& L) {
+        L.cancelled = true;
+        tasks_.erase(std::remove_if(tasks_.begin(), tasks_.end(),
+                                    [&](const QueuedTask& q) { return q.layer.get() == &L; }),
+                     tasks_.end());
+    }
+
+    // Only once the layer has no read in flight: a freed block is handed to the next unit at once.
+    void free_layer_locked(LayerState& L) {
+        for (uint32_t ui = 0; ui < (uint32_t)L.units.size(); ++ui) free_unit_locked(L, ui);
+    }
+
+    void worker_loop() {
+        std::unique_lock<std::mutex> lk(m_);
+        for (;;) {
+            work_cv_.wait(lk, [&] { return stop_ || !tasks_.empty(); });
+            if (stop_) return;
+            QueuedTask q = std::move(tasks_.front());
+            tasks_.pop_front();
+            LayerState& L = *q.layer;
+            if (L.failed) continue;   // its consumer gets the error; the remaining reads are not needed
+            const Dsv41PrefetchPlan::Task& pt = L.plan.tasks[q.task];
+            uint8_t* const block = arena_ + L.units[q.unit].arena_off;
+            ++L.inflight;
+            ++inflight_;
+            lk.unlock();
+            std::string err;
+            const auto t0 = std::chrono::steady_clock::now();
+            try {
+                Dsv41ReadTask t;
+                t.fd = pt.fd;
+                t.fd_buf = pt.fd_buf;
+                t.direct = pt.direct;
+                t.align = pt.align;
+                t.off = pt.off;
+                t.len = pt.len;
+                t.need = pt.need;
+                t.dst = block + pt.unit_off;
+                t.drop_cache = cfg_.drop_cache;
+                dsv41_read_task(t);
+                if (pt.copy_bytes != 0) {
+                    uint8_t* dst = block + pt.copy_dst_off;
+                    std::memcpy(dst, block + pt.unit_off + pt.copy_src_off, pt.copy_bytes);
+                    if (pt.pad_lo != 0) std::memset(dst - pt.pad_lo, 0, pt.pad_lo);
+                    if (pt.pad_hi != 0) std::memset(dst + pt.copy_bytes, 0, pt.pad_hi);
+                }
+            } catch (const std::exception& ex) {
+                err = ex.what();
+                if (err.empty()) err = "Dsv41AsyncExpertPrefetcher: I/O failed";
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            lk.lock();
+            --L.inflight;
+            --inflight_;
+            stats_.io_ms += ms;
+            if (!err.empty()) {
+                if (!L.failed) {
+                    L.failed = true;
+                    L.error = err;
+                }
+            } else if (!L.cancelled && !L.failed) {
+                UnitState& us = L.units[q.unit];
+                if (us.tasks_left > 0 && --us.tasks_left == 0) {
+                    for (uint32_t ei : L.plan.units[q.unit].experts) {
+                        if (L.state[ei] != ExpertState::Reading) continue;
+                        L.state[ei] = ExpertState::Ready;
+                        ++stats_.experts_ready;
                     }
-                    cv_.notify_all();
-                }
-            } else if (pt.expert_idx != UINT32_MAX) {
-                const uint8_t* src = L->buffers[pt.buffer_idx].ptr + pt.copy_src_off;
-                uint8_t* dst = L->buffers[pt.slot_buffer_idx].ptr + pt.copy_dst_off;
-                if (pt.copy_bytes != 0) std::memcpy(dst, src, pt.copy_bytes);
-                std::lock_guard<std::mutex> g(m_);
-                if (L->cancelled || L->failed) return;
-                uint32_t& rem = L->remaining_tasks[pt.expert_idx];
-                if (rem > 0) --rem;
-                if (rem == 0 && !L->ready[pt.expert_idx]) {
-                    L->ready[pt.expert_idx] = 1;
-                    ++stats_.experts_ready;
-                    cv_.notify_all();
                 }
             }
-        };
-        const auto t0 = std::chrono::steady_clock::now();
-        std::string err;
-        bool was_cancelled = false;
-        try {
-            executor_.run(tasks, on_done, &L->abort_flag);
-            if (cancel_flag_.load(std::memory_order_relaxed) || L->cancelled ||
-                L->abort_flag.load(std::memory_order_relaxed))
-                was_cancelled = true;
-        } catch (const std::exception& ex) {
-            err = ex.what();
+            cv_.notify_all();
         }
-        const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::lock_guard<std::mutex> g(m_);
-        stats_.io_ms += elapsed;
-        if (was_cancelled || L->cancelled) {
-            L->cancelled = true;
-        } else if (!err.empty()) {
-            L->failed = true;
-            L->error = err;
-        } else {
-            for (size_t ei = 0; ei < L->ready.size(); ++ei) {
-                if (!L->ready[ei]) {
-                    L->ready[ei] = 1;
-                    ++stats_.experts_ready;
-                }
-            }
-            L->completed = true;
-            ++stats_.layers_completed;
-        }
-        cv_.notify_all();
     }
 
     Dsv41PrefetchConfig cfg_;
     std::vector<int> fds_direct_;
     std::vector<int> fds_buffered_;
-    Dsv41IoExecutor executor_;
+    Dsv41AlignedBuffer own_arena_;
+    uint8_t* arena_ = nullptr;
     mutable std::mutex m_;
-    std::condition_variable cv_;
+    std::condition_variable cv_;        // consumers: expert state, in-flight counts
+    std::condition_variable work_cv_;   // workers: tasks_, stop_
+    Dsv41StagingCredits credits_;
+    std::deque<QueuedTask> tasks_;
     std::deque<std::shared_ptr<LayerState>> queue_;
     std::unordered_map<int, std::shared_ptr<LayerState>> layers_;
-    std::atomic<bool> cancel_flag_{false};
+    uint32_t inflight_ = 0;
     bool cancelled_ = false;
-    bool scheduler_busy_ = false;
-    bool scheduler_exited_ = false;
-    size_t budget_used_ = 0;
+    bool stop_ = false;
     Dsv41PrefetchStats stats_;
-    std::thread scheduler_;
+    std::vector<std::thread> workers_;
 };
 
 }  // namespace xe2
