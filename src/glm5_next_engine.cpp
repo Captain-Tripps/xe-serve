@@ -3,6 +3,7 @@
 
 #include "glm5_next_engine.hpp"
 
+#include "glm5_cold_read_pool.hpp"
 #include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
 #include "exl3_dense_dec_sk.hpp"
@@ -15,20 +16,24 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <limits>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <numeric>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace xe2 {
 namespace {
@@ -678,8 +683,20 @@ struct Glm5NextModel::Impl {
     uint64_t expert_slab_bytes = 0;
     void* d_demote_stage = nullptr;
     uint64_t d_demote_stage_bytes = 0;
+    // Cold-expert raw staging on the device. With the copy engine there are kRawLanes lanes: BCS uploads the next
+    // chunk into one lane while the CCS repack of the other lane may still be reading. Each lane carries a CCS
+    // "repack done" event (copy_event(kEvRawLane + lane)); BCS waits on it before overwriting the lane.
+    static constexpr int kRawLanes = 2;
+    static constexpr uint32_t kEvRawLane = 0;     // copy events 0..kRawLanes-1
+    static constexpr uint32_t kEvStreamBase = 2;  // copy events 2.. : (ready, free) pair per streamed prefill wave
     void* d_raw_stage = nullptr;
-    uint64_t d_raw_stage_bytes = 0;
+    uint64_t d_raw_stage_bytes = 0;      // all lanes
+    uint64_t d_raw_lane_bytes = 0;       // one lane
+    bool raw_lane_armed_[kRawLanes] = {false, false};
+    int raw_lane_next_ = 0;
+    uint32_t stream_ev_waves_cap_ = 0;   // streamed-wave (ready, free) event pairs created at init
+    uint32_t stream_ev_used_ = 0;        // streaming-wave events signalled by the previous grouped prefill call
+    std::unique_ptr<ColdReadPool> cold_pool_;
     uint8_t* h_raw_stage = nullptr;
     uint64_t h_raw_stage_bytes = 0;
     bool h_raw_stage_imported = false;
@@ -1105,7 +1122,10 @@ struct Glm5NextModel::Impl {
         slab_off_d_svh = off; off += d_svh;
         slab_slot_stride = align256(off);
 
-        use_bcs = rt.init_copy_engine(6);
+        // Events: raw-stage lanes, then a (ready, free) pair for every wave of one streamed grouped prefill call.
+        const uint32_t max_stream_waves = (uint32_t)((cfg.routed_experts + kStreamBankSlots - 1) / kStreamBankSlots);
+        use_bcs = rt.init_copy_engine(kEvStreamBase + 2u * max_stream_waves);
+        stream_ev_waves_cap_ = max_stream_waves;
         gpu_repack_ok = exl3 && (H % 128 == 0) && (I % 128 == 0) && k_.exl3_repack_expert != nullptr;
 
         const int total_stage_experts = sparse_layers * cfg.routed_experts;
@@ -1113,7 +1133,8 @@ struct Glm5NextModel::Impl {
 
         // Pre-allocate small VRAM staging buffers before auto-sizing the main expert slab.
         if (gpu_repack_ok) {
-            d_raw_stage_bytes = (uint64_t)stage_cap_slots * slab_slot_stride;
+            d_raw_lane_bytes = (uint64_t)stage_cap_slots * slab_slot_stride;
+            d_raw_stage_bytes = d_raw_lane_bytes * (uint64_t)(use_bcs ? kRawLanes : 1);
             d_raw_stage = rt.alloc_device((size_t)d_raw_stage_bytes, 4096);
         }
         if (use_bcs && !opt.host_tier_disabled && opt.expert_host_bytes >= slab_slot_stride) {
@@ -1498,38 +1519,33 @@ struct Glm5NextModel::Impl {
                     const int e = batch[miss_idx[cold_pos[c0]]];
                     metas[0] = read_cold_expert_into(layer, e, h_raw_stage, gpu_repack_ok, std::max(1, opt.io_threads));
                 } else {
-                    const size_t n_thr = std::min<size_t>(cn, (size_t)std::max(1, std::min(8, opt.io_threads * 2)));
-                    std::atomic<size_t> next{0};
-                    std::mutex err_mu;
-                    std::exception_ptr first_err;
-                    std::vector<std::thread> workers;
-                    workers.reserve(n_thr);
-                    for (size_t t = 0; t < n_thr; ++t) {
-                        workers.emplace_back([&]() {
-                            for (;;) {
-                                const size_t local = next.fetch_add(1, std::memory_order_relaxed);
-                                if (local >= cn) break;
-                                try {
-                                    const int e = batch[miss_idx[cold_pos[c0 + local]]];
-                                    metas[local] = read_cold_expert_into(
-                                        layer, e, h_raw_stage + (uint64_t)local * slab_slot_stride, gpu_repack_ok, 1);
-                                } catch (...) {
-                                    std::lock_guard<std::mutex> lk(err_mu);
-                                    if (!first_err) first_err = std::current_exception();
-                                    break;
-                                }
-                            }
-                        });
+                    if (!cold_pool_) {
+                        cold_pool_ = std::make_unique<ColdReadPool>((size_t)std::max(1, std::min(8, opt.io_threads * 2)));
                     }
-                    for (auto& w : workers) w.join();
-                    if (first_err) std::rethrow_exception(first_err);
+                    cold_pool_->run(cn, [&](size_t local) {
+                        const int e = batch[miss_idx[cold_pos[c0 + local]]];
+                        metas[local] = read_cold_expert_into(
+                            layer, e, h_raw_stage + (uint64_t)local * slab_slot_stride, gpu_repack_ok, 1);
+                    });
                 }
 
                 if (gpu_repack_ok) {
-                    uint8_t* raw_dev = static_cast<uint8_t*>(d_raw_stage);
+                    // Lane rotation: the upload below may only overwrite a lane after the CCS repack that last read
+                    // it has finished. That repack signals copy_event(kEvRawLane + lane); BCS stalls on it on the
+                    // device, so no host wait is needed for the hazard.
+                    const int lane = use_bcs ? raw_lane_next_ : 0;
+                    if (use_bcs) raw_lane_next_ = (raw_lane_next_ + 1) % kRawLanes;
+                    uint8_t* raw_dev = static_cast<uint8_t*>(d_raw_stage) + (uint64_t)lane * d_raw_lane_bytes;
+                    ze_event_handle_t lane_ev = use_bcs ? rt.copy_event(kEvRawLane + (uint32_t)lane) : nullptr;
                     if (use_bcs) {
+                        if (raw_lane_armed_[lane]) rt.bcs_wait(lane_ev);
                         rt.h2d_bcs(raw_dev, h_raw_stage, (size_t)((uint64_t)cn * slab_slot_stride), nullptr);
-                        rt.sync_bcs();
+                        rt.sync_bcs();  // the host staging buffer is reused by the next chunk's reads
+                        if (raw_lane_armed_[lane]) {
+                            // The upload ran after the BCS wait, so the wait has passed and the old signal is done.
+                            rt.event_host_reset(lane_ev);
+                            raw_lane_armed_[lane] = false;
+                        }
                     } else {
                         rt.h2d(raw_dev, h_raw_stage, (size_t)((uint64_t)cn * slab_slot_stride));
                     }
@@ -1542,7 +1558,13 @@ struct Glm5NextModel::Impl {
                                   dev_base + (uint64_t)s * slab_slot_stride,
                                   metas[local].rp);
                     }
-                    if (!use_bcs) { rt.sync(); gpu_synced_epoch = gpu_dispatch_epoch; }
+                    if (use_bcs) {
+                        rt.ccs_barrier_signal(lane_ev);
+                        raw_lane_armed_[lane] = true;
+                    } else {
+                        rt.sync();
+                        gpu_synced_epoch = gpu_dispatch_epoch;
+                    }
                 } else {
                     for (size_t local = 0; local < cn; ++local) {
                         const size_t mi = cold_pos[c0 + local];
@@ -2516,8 +2538,19 @@ struct Glm5NextModel::Impl {
             }
         }
 
-        ze_event_handle_t ev[2] = {rt.copy_event(2), rt.copy_event(3)};
-        bool ev_armed[2] = {false, false};
+        // Streamed waves run on pure device dependencies (no host wait until the next layer's router sync):
+        //   BCS: wait(bank_free[bank]) -> upload the wave's experts -> signal(ready[w])
+        //   CCS: wait(ready[w]) -> grouped compute -> signal(free[w])  (this is the next upload's bank_free)
+        // Every streamed wave owns one (ready, free) event pair, so nothing is reset while the call is in flight.
+        // The previous call's events are reset here: sparse_mlp ran a host sync on the router barrier before
+        // reaching this path, and CCS is in order, so every wait and signal of that call has completed.
+        for (uint32_t i = 0; i < stream_ev_used_; ++i) rt.event_host_reset(rt.copy_event(kEvStreamBase + i));
+        stream_ev_used_ = 0;
+        auto ev_ready = [&](int w) { return rt.copy_event(kEvStreamBase + 2u * (uint32_t)w); };
+        auto ev_free = [&](int w) { return rt.copy_event(kEvStreamBase + 2u * (uint32_t)w + 1u); };
+        need(!streaming || (uint32_t)n_waves <= stream_ev_waves_cap_,
+             "grouped prefill needs more copy events than the runtime created");
+        ze_event_handle_t bank_free_ev[2] = {nullptr, nullptr};  // CCS-signalled once the bank's last streamed wave computed
 
         auto prepare_wave_meta = [&](int w) {
             const int w0 = w * wave_max;
@@ -2595,48 +2628,36 @@ struct Glm5NextModel::Impl {
             }
             pre_wave_stream_[(size_t)w] = stream_h2d_slots_.empty() ? 0 : 1;
             if (!stream_h2d_slots_.empty()) {
-                if (ev_armed[bank]) {
-                    rt.event_host_sync(ev[bank]);
-                    rt.event_host_reset(ev[bank]);
-                    ev_armed[bank] = false;
-                }
                 if (bcs_demote_live) finish_bcs_demote();
+                // The bank's previous streamed wave must have finished computing before its slots are overwritten.
+                if (bank_free_ev[bank]) rt.bcs_wait(bank_free_ev[bank]);
                 uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
                 for (size_t i = 0; i < stream_h2d_slots_.size(); ++i) {
                     const int vs = stream_h2d_slots_[i];
                     const int hs = stream_h2d_hosts_[i];
+                    const bool last = (i + 1 == stream_h2d_slots_.size());
                     rt.h2d_bcs(dev_base + (uint64_t)vs * slab_slot_stride, host_slot_ptr(hs),
-                               (size_t)slab_slot_stride, nullptr);
+                               (size_t)slab_slot_stride, last ? ev_ready(w) : nullptr);
                 }
+                stream_ev_used_ = std::max(stream_ev_used_, 2u * (uint32_t)(w + 1));
             }
         };
 
         prepare_wave_meta(0);
         for (int w = 0; w < n_waves; ++w) {
-            if (pre_wave_stream_[(size_t)w]) {
-                rt.sync_bcs();
-                bcs_demote_live = false;
-            }
+            if (pre_wave_stream_[(size_t)w]) rt.ccs_wait(ev_ready(w));  // device-side: uploads landed
             const int b0i = pre_wave_b0_[(size_t)w], b1i = pre_wave_b1_[(size_t)w];
             for (int bi = b0i; bi < b1i; ++bi) {
                 dsv41_moe_prefill_block(rt, kp, es, b, pre_plan_.blocks[(size_t)bi], pre_tbs_[(size_t)bi], io);
             }
             if (pre_wave_stream_[(size_t)w]) {
-                const int bank = w & 1;
-                rt.ccs_barrier_signal(ev[bank]);
-                ev_armed[bank] = true;
+                rt.ccs_barrier_signal(ev_free(w));
+                bank_free_ev[w & 1] = ev_free(w);
             }
             if (w + 1 < n_waves) prepare_wave_meta(w + 1);
         }
         rt.launch(k_.moe_finish_bf16, (uint32_t)((H + 15) / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
                   moe_acc, x4, out, M, H);
-        for (int bi = 0; bi < 2; ++bi) {
-            if (ev_armed[bi]) {
-                rt.event_host_sync(ev[bi]);
-                rt.event_host_reset(ev[bi]);
-                ev_armed[bi] = false;
-            }
-        }
         return true;
     }
 
