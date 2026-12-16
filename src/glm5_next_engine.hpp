@@ -9,6 +9,7 @@
 #include "glm5_next_model.hpp"
 #include "l0_runtime.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -33,7 +34,9 @@ struct Glm5NextOptions {
 
 struct Glm5StageState {
     int start_pos = 0;
-    std::vector<uint16_t> h;            // [S,hc*H] BF16 stream state
+    std::vector<uint16_t> h;            // [S,hc*H] BF16 stream state (fallback when no pinned buffer is supplied)
+    uint16_t* h_pinned = nullptr;       // optional pinned host staging buffer owned by the caller
+    size_t h_pinned_elems = 0;
 };
 
 struct Glm5ValidateReport {
@@ -49,7 +52,7 @@ public:
     // weight-streaming reads across the memory-bound GEMMs (the dominant prefill cost). All row-parallel
     // kernels tile arbitrarily in M; the KDA recurrence iterates rows serially in order inside the kernel,
     // so results are chunk-size independent by construction.
-    static constexpr int kMaxPrefill = 512;
+    static constexpr int kMaxPrefill = 2048;
 
     Glm5NextModel(const std::string& model_dir, const Glm5NextOptions& opt);
     Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const Glm5NextOptions& opt);
@@ -99,6 +102,7 @@ struct Glm5NextPipelineOptions {
 class Glm5NextPipeline {
 public:
     explicit Glm5NextPipeline(const std::string& model_dir, const Glm5NextPipelineOptions& opt);
+    ~Glm5NextPipeline();
     Glm5NextPipeline(const Glm5NextPipeline&) = delete;
     Glm5NextPipeline& operator=(const Glm5NextPipeline&) = delete;
 
@@ -116,9 +120,16 @@ public:
     std::string tier_stats() const;
 
 private:
+    void ensure_decode_pinned(size_t elems);
+    void ensure_prefill_pinned(size_t slots, size_t elems);
+    void release_pinned();
     std::vector<std::unique_ptr<L0Runtime>> runtimes_;
     std::vector<std::unique_ptr<Glm5NextModel>> stages_;
     Glm5NextPipelineOptions opt_;
+    std::vector<void*> pinned_ring_;
+    size_t pinned_ring_elems_ = 0;
+    void* decode_pinned_ = nullptr;
+    size_t decode_pinned_elems_ = 0;
 };
 
 } // namespace xe2

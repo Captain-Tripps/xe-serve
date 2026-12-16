@@ -3,19 +3,24 @@
 
 #include "glm5_next_engine.hpp"
 
+#include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
+#include "vram_reserve.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -124,14 +129,21 @@ struct G5Linear {
 struct Exl3Kernels {
     ze_module_handle_t mod = nullptr;
     ze_module_handle_t mod128 = nullptr;
+    ze_module_handle_t dp_mod = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> dec{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> pre_f16{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> pre_i8{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> lmhead_dec{};
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> moe_dec_slab{};
+    std::array<ze_kernel_handle_t, kExl3NumI8Bitrates> moe_pre_i8{};
+    std::array<ze_kernel_handle_t, kExl3NumI8Bitrates> dp_strip{};
     ze_kernel_handle_t input_had128 = nullptr;
     ze_kernel_handle_t in_i8 = nullptr;
     ze_kernel_handle_t moe_rot_slab = nullptr;
+    ze_kernel_handle_t moe_actq = nullptr;
+    ze_kernel_handle_t moe_dec_b3 = nullptr;
+    ze_kernel_handle_t dp_gemm_grp = nullptr;
+    bool dp_strip_ok = false;
     Exl3DecSk sk;
 
     void load(L0Runtime& rt, const std::string& kernel_dir) {
@@ -150,6 +162,33 @@ struct Exl3Kernels {
         input_had128 = rt.get_kernel(mod128, "exl3_input_had128_bf16");
         in_i8 = rt.try_get_kernel(mod128, "exl3_input_had128_actq_g128");
         moe_rot_slab = rt.try_get_kernel(mod128, "exl3_moe_input_had128_slab_bf16");
+        moe_actq = rt.try_get_kernel(mod128, "exl3_moe_input_had128_actq_slab_g128");
+        moe_dec_b3 = rt.try_get_kernel(mod128, "exl3_mul1_moe_dec_slab_b3");
+        static constexpr const char* kI8Bits[kExl3NumI8Bitrates] = {"b4", "b5", "b6", "b7", "b8", "b10"};
+        for (size_t i = 0; i < kExl3NumI8Bitrates; ++i) {
+            const std::string nm = std::string("exl3_mul1_moe_pre_i8_slab_") + kI8Bits[i];
+            moe_pre_i8[i] = rt.try_get_kernel(mod, nm);
+        }
+        const bool has_dp = std::filesystem::exists(kernel_dir + "/exl3_dense_prefill_l2.spv") ||
+                            (!rt.arch_tag_.empty() &&
+                             std::filesystem::exists(kernel_dir + "/exl3_dense_prefill_l2_" + rt.arch_tag_ + ".bin"));
+        if (has_dp) {
+            try {
+                dp_mod = rt.load_module(kernel_dir, "exl3_dense_prefill_l2",
+                                        "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
+                dp_strip_ok = true;
+                for (size_t i = 0; i < kExl3NumI8Bitrates; ++i) {
+                    const std::string nm = std::string("exl3_dp_strip_i8_slab_") + kI8Bits[i];
+                    dp_strip[i] = rt.try_get_kernel(dp_mod, nm);
+                    if (!dp_strip[i]) dp_strip_ok = false;
+                }
+                dp_gemm_grp = rt.try_get_kernel(dp_mod, "exl3_dp_gemm_i8_grp");
+                if (!dp_gemm_grp) dp_strip_ok = false;
+            } catch (const std::exception&) {
+                dp_strip_ok = false;
+                dp_mod = nullptr;
+            }
+        }
         sk = exl3_dec_sk_load(rt, mod128);
     }
 };
@@ -393,10 +432,16 @@ struct Glm5NextModel::Impl {
     std::vector<SparseState> sparse_state;
     int snapshot_pos = -1;
 
-    // Fixed scratch for M <= kMaxVerify.
+    // Scratch arena: small decode/verify footprint at init; grown on the first wide prefill so the
+    // expert slab is sized without it (the runtime reserve covers the one-time growth).
+    static constexpr int kSmallRows = 31;
+    static constexpr int kIxTileRows = 64;
+    int scratch_rows_ = 0;
+    bool scratch_has_grouped_ = false;
+    bool defer_prefill_scratch_ = false;
+    std::vector<std::pair<void*, size_t>> scratch_allocs_;
     void* ids = nullptr;
     void* positions = nullptr;
-    std::vector<int32_t> pos_host_;
     void* x_hc = nullptr;
     void* x_hc2 = nullptr;
     void* x1 = nullptr;
@@ -424,7 +469,29 @@ struct Glm5NextModel::Impl {
     size_t exl3_a_elems = 0;
     void* sink_neg = nullptr;
     void* logits_dev = nullptr;
+    void* lmhead_tmp = nullptr;
+    size_t lmhead_tmp_elems = 0;
     size_t ix_score_elems = 0;
+    // Pinned host staging for async uploads without host syncs.
+    void* ids_host = nullptr;
+    void* pos_host_pinned = nullptr;
+    void* route_ids_h = nullptr;
+    void* route_w_h = nullptr;
+    void* logits_host = nullptr;
+    size_t logits_host_elems = 0;
+    // Router completion event pair.
+    ze_event_pool_handle_t router_pool = nullptr;
+    ze_event_handle_t router_ev = nullptr;
+    ze_event_handle_t router_ev_spare = nullptr;
+    bool router_ev_armed = false;
+    // Optional split-KV sparse attention (used when the kernel pack provides it).
+    ze_kernel_handle_t sparse_attn_k = nullptr;
+    ze_kernel_handle_t sa_split_k = nullptr;
+    ze_kernel_handle_t sa_split_s2 = nullptr;
+    void* sa_mid_o = nullptr;
+    void* sa_mid_ml = nullptr;
+    size_t sa_mid_o_bytes = 0;
+    size_t sa_mid_ml_bytes = 0;
 
     // Embedding / final head.
     void* embed = nullptr;
@@ -490,10 +557,10 @@ struct Glm5NextModel::Impl {
     bool bcs_demote_live = false;
     bool gpu_repack_ok = false;
 
-    // Batched slab MoE scratch (covers M <= kMaxPrefill=512, P <= 4096).
-    static constexpr int kMaxBatchedP = 4096;
-    static constexpr int kStreamBankSlots = 8;
+    // Batched slab MoE scratch (covers M <= kSmallRows) and grouped prefill scratch (bounded by block limits).
+    static constexpr int kStreamBankSlots = 16;
     int stream_slots = 0; // Tail streaming slots [slab_cap_slots .. slab_cap_slots + stream_slots) for zero-D2H prefill!
+    int batched_p_cap_ = 0;
     void* moe_a_g = nullptr;
     void* moe_a_u = nullptr;
     void* moe_gp = nullptr;
@@ -511,6 +578,49 @@ struct Glm5NextModel::Impl {
     int32_t* h_moe_slot = nullptr;
     int32_t* h_moe_grp = nullptr;
     void* h_moe_meta = nullptr;
+    // Grouped prefill MoE device buffers and host metadata.
+    void* pre_q8 = nullptr;
+    void* pre_sx = nullptr;
+    void* pre_xh = nullptr;
+    void* pre_gp = nullptr;
+    void* pre_up = nullptr;
+    void* pre_a8d = nullptr;
+    void* pre_sxd = nullptr;
+    void* pre_xhd = nullptr;
+    void* pre_a_g = nullptr;
+    void* pre_a_u = nullptr;
+    void* pre_a_d = nullptr;
+    void* pre_wq = nullptr;
+    size_t pre_wq_bytes = 0;
+    void* pre_tok = nullptr;
+    void* pre_pw = nullptr;
+    void* pre_ord = nullptr;
+    void* pre_tab = nullptr;
+    void* pre_tok_h = nullptr;
+    void* pre_pw_h = nullptr;
+    void* pre_ord_h = nullptr;
+    void* pre_tab_h = nullptr;
+    size_t pre_tab_cap = 0;
+    // Reusable host scratch for flat expert grouping (no per-layer heap churn).
+    std::vector<int> moe_cnt_, moe_off_, moe_cur_, moe_flat_, moe_first_;
+    std::vector<int> moe_uniq_, moe_hit_, moe_miss_, moe_ordered_;
+    std::vector<int> moe_hit_slots_, moe_stream_slots_, moe_miss_slots_;
+    std::vector<int> moe_stream_hosts_;
+    std::vector<int> moe_pair_pos_, moe_tok_ord_pos_;
+    std::vector<int> pre_slot_of_, pre_mark_;
+    std::vector<int32_t> pre_old_tok_, pre_old_ord_, pre_tab_vec_;
+    std::vector<float> pre_old_pw_;
+    std::vector<Dsv41MoeBlockTables> pre_tbs_;
+    Dsv41MoePlan pre_plan_;
+    std::unordered_set<uint64_t> hit_keys_;
+    std::vector<int> stream_h2d_slots_, stream_h2d_hosts_;
+    std::vector<int> pre_wave_b0_, pre_wave_b1_, pre_wave_bank_;
+    std::vector<uint8_t> pre_wave_stream_;
+    bool exl3_prefill_i8_ = true;
+    bool grouped_prefill_ok_ = false;
+    // Expert bitrate cache (per layer, lazy).
+    std::vector<std::array<int, 3>> expert_bits_flat_;
+    std::vector<uint8_t> expert_bits_built_;
 
     uint64_t slab_slot_stride = 0;
     uint64_t slab_off_g_w = 0, slab_off_g_aux = 0, slab_off_g_svh = 0;
@@ -552,6 +662,34 @@ struct Glm5NextModel::Impl {
         }
         if (use_bcs) rt.sync_bcs();
         rt.sync();
+        if (router_pool) {
+            if (router_ev) zeEventDestroy(router_ev);
+            if (router_ev_spare) zeEventDestroy(router_ev_spare);
+            zeEventPoolDestroy(router_pool);
+            router_pool = nullptr;
+            router_ev = nullptr;
+            router_ev_spare = nullptr;
+        }
+        auto free_host_buf = [&](void*& p) {
+            if (p) { rt.free_host(p); p = nullptr; }
+        };
+        free_host_buf(ids_host);
+        free_host_buf(pos_host_pinned);
+        free_host_buf(route_ids_h);
+        free_host_buf(route_w_h);
+        free_host_buf(logits_host);
+        free_host_buf(pre_tok_h);
+        free_host_buf(pre_pw_h);
+        free_host_buf(pre_ord_h);
+        free_host_buf(pre_tab_h);
+        if (pre_wq) { rt.free_device(pre_wq, pre_wq_bytes); pre_wq = nullptr; pre_wq_bytes = 0; }
+        if (sa_mid_o) { rt.free_device(sa_mid_o, sa_mid_o_bytes); sa_mid_o = nullptr; sa_mid_o_bytes = 0; }
+        if (sa_mid_ml) { rt.free_device(sa_mid_ml, sa_mid_ml_bytes); sa_mid_ml = nullptr; sa_mid_ml_bytes = 0; }
+        if (lmhead_tmp) { rt.free_device(lmhead_tmp, lmhead_tmp_elems * 2); lmhead_tmp = nullptr; lmhead_tmp_elems = 0; }
+        for (auto& p : scratch_allocs_) {
+            if (p.first) rt.free_device(p.first, p.second);
+        }
+        scratch_allocs_.clear();
         if (h_moe_meta) { rt.free_host(h_moe_meta); h_moe_meta = nullptr; }
         if (h_raw_stage) {
             if (h_raw_stage_imported) rt.free_imported_host(h_raw_stage, (size_t)h_raw_stage_bytes);
@@ -619,15 +757,13 @@ struct Glm5NextModel::Impl {
                         exl3_dense_dec_launch(rt, exk.sk, exk.lmhead_dec[(size_t)slot], l.bits2, exl3_a, l.pack, l.svh,
                                               yr, rows, l.N, l.K, 1, true);
                     } else {
-                        const size_t tmp_bytes = (size_t)rows * (size_t)l.N * 2;
-                        void* tmp = rt.alloc_device(tmp_bytes, 64);
+                        need((size_t)rows * (size_t)l.N <= lmhead_tmp_elems,
+                             "EXL3 fp32 output scratch overflow N=" + std::to_string(l.N));
                         exl3_dense_dec_launch(rt, exk.sk, exk.dec[(size_t)slot], l.bits2, exl3_a, l.pack, l.svh,
-                                              tmp, rows, l.N, l.K, 1, false);
+                                              lmhead_tmp, rows, l.N, l.K, 1, false);
                         const int tot = rows * l.N;
                         rt.launch(KD("dsv41_bf16_to_f32"), (uint32_t)((tot + 255) / 256), 1u, 1u, 256u, 1u, 1u,
-                                  tmp, yr, tot);
-                        rt.sync();
-                        rt.free_device(tmp, tmp_bytes);
+                                  lmhead_tmp, yr, tot);
                     }
                 } else {
                     exl3_dense_dec_launch(rt, exk.sk, exk.dec[(size_t)slot], l.bits2, exl3_a, l.pack, l.svh, yr,
@@ -732,9 +868,10 @@ struct Glm5NextModel::Impl {
                                             std::max<uint64_t>(16ULL, avail / slab_slot_stride));
         }
         slots = std::max(1, std::min(slots, total_stage_experts));
-        // Reserve 16 tail streaming slots (2x8 double-buffered) inside expert_slab when offloaded,
-        // enabling zero-D2H, non-thrashing prefill streaming from host_chunks over BCS!
-        stream_slots = (exl3 && use_bcs && !opt.host_tier_disabled && slots < total_stage_experts && slots > 32)
+        // Reserve 32 tail streaming slots (2x16 double-buffered) inside expert_slab when offloaded,
+        // enabling zero-D2H, non-thrashing prefill streaming from host_chunks over BCS.
+        stream_slots = (exl3 && use_bcs && !opt.host_tier_disabled && slots < total_stage_experts &&
+                        slots > 3 * kStreamBankSlots)
                            ? (2 * kStreamBankSlots)
                            : 0;
         if (stream_slots > 0) slots -= stream_slots;
@@ -983,7 +1120,8 @@ struct Glm5NextModel::Impl {
     // Batch-prepare all experts in `batch` (size <= slab_cap_slots):
     // Exclusive VRAM slab + zero-copy Host RAM slab + GPU dsv41_exl3_repack_expert + BCS async overlap.
     void prepare_expert_batch(int layer, const std::vector<int>& batch, std::vector<int>& out_slots,
-                              const std::unordered_set<uint64_t>* extra_pinned = nullptr) {
+                              const std::unordered_set<uint64_t>* extra_pinned = nullptr,
+                              const std::vector<int>* extra_busy_host = nullptr) {
         out_slots.assign(batch.size(), -1);
         std::unordered_set<uint64_t> pinned;
         pinned.reserve(batch.size() * 2 + (extra_pinned ? extra_pinned->size() : 0));
@@ -1010,6 +1148,7 @@ struct Glm5NextModel::Impl {
         std::vector<HostHitInfo> ram_hits;
         std::vector<size_t> cold_pos;
         std::unordered_set<int> busy_host_slots;
+        if (extra_busy_host) busy_host_slots.insert(extra_busy_host->begin(), extra_busy_host->end());
         for (size_t mi = 0; mi < miss_idx.size(); ++mi) {
             const int e = batch[miss_idx[mi]];
             const uint64_t key = expert_key(layer, e, cfg.routed_experts);
@@ -1256,77 +1395,271 @@ struct Glm5NextModel::Impl {
         lw.mlp.router_bias = upload_f32_tensor(rt, st.get(p + "gate.e_score_correction_bias"));
     }
 
-    void alloc_scratch() {
-        const int M = kMaxPrefill;
-        const int H = cfg.hidden;
-        const int qd = cfg.linear_qkv_dim();
-        ids = rt.alloc_device(M * sizeof(int), 64);
-        positions = rt.alloc_device(M * sizeof(int), 64);
-        x_hc = rt.alloc_device((size_t)M * kHc * H * 2, 64);
-        x_hc2 = rt.alloc_device((size_t)M * kHc * H * 2, 64);
-        x1 = rt.alloc_device((size_t)M * H * 2, 64);
-        x2 = rt.alloc_device((size_t)M * H * 2, 64);
-        x3 = rt.alloc_device((size_t)M * H * 2, 64);
-        x4 = rt.alloc_device((size_t)M * H * 2, 64);
-        hc_pre = rt.alloc_device((size_t)M * kHc * 4, 64);
-        hc_post = rt.alloc_device((size_t)M * kHc * 4, 64);
-        hc_comb = rt.alloc_device((size_t)M * kHc * kHc * 4, 64);
-        const size_t max_rows = (size_t)M * std::max({3 * qd, Hh() * 512, cfg.dense_intermediate,
-                                                      cfg.moe_intermediate, cfg.index_heads * cfg.index_head_dim,
-                                                      cfg.attention_heads * cfg.qk_head_dim});
-        big1 = rt.alloc_device(max_rows * 2, 64);
-        big2 = rt.alloc_device(max_rows * 2, 64);
-        big3 = rt.alloc_device(max_rows * 2, 64);
-        route_logits = rt.alloc_device((size_t)M * cfg.routed_experts * 4, 64);
-        route_ids = rt.alloc_device((size_t)M * cfg.experts_per_token * 4, 64);
-        route_w = rt.alloc_device((size_t)M * cfg.experts_per_token * 4, 64);
-        moe_acc = rt.alloc_device((size_t)M * H * 4, 64);
-        const int kg = cfg.index_topk / cfg.index_kpool;
-        topk_groups = rt.alloc_device((size_t)M * kg * 4, 64);
-        topk_phys = rt.alloc_device((size_t)M * (kg * cfg.index_kpool + cfg.index_kpool - 1) * 4, 64);
-        static constexpr int kIxTileRows = 64;
-        ix_score_elems = (size_t)kIxTileRows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2);
-        ix_score = rt.alloc_device(ix_score_elems * 4, 64);
-        gate_f32 = rt.alloc_device((size_t)M * cfg.index_head_dim * 4, 64);
+    size_t prefill_tab_cap(int max_rows) const {
+        const size_t P = (size_t)max_rows * (size_t)cfg.experts_per_token;
+        return 16 * P + (size_t)max_rows * ((P + 127) / 128 + 4) + 65536;
+    }
+
+    void alloc_host_scratch() {
+        auto A = [&](size_t bytes, void*& p) {
+            p = rt.alloc_host(std::max<size_t>(bytes, 64), 64);
+        };
+        const size_t Pmax = (size_t)kMaxPrefill * (size_t)cfg.experts_per_token;
+        A((size_t)kMaxPrefill * 4, ids_host);
+        A((size_t)kMaxPrefill * 4, pos_host_pinned);
+        A(Pmax * 4, route_ids_h);
+        A(Pmax * 4, route_w_h);
+        A(Pmax * 4, pre_tok_h);
+        A(Pmax * 4, pre_pw_h);
+        A(Pmax * 4, pre_ord_h);
+        pre_tab_cap = prefill_tab_cap(kMaxPrefill);
+        A(pre_tab_cap * 4, pre_tab_h);
+        batched_p_cap_ = std::max(1, kSmallRows * cfg.experts_per_token);
+        A((size_t)batched_p_cap_ * 7 * 4, h_moe_meta);
+        auto* hm = static_cast<int32_t*>(h_moe_meta);
+        h_moe_tok  = hm;
+        h_moe_pw   = reinterpret_cast<float*>(hm + batched_p_cap_);
+        h_moe_ord  = hm + 2 * batched_p_cap_;
+        h_moe_slot = hm + 3 * batched_p_cap_;
+        h_moe_grp  = hm + 4 * batched_p_cap_;
+        logits_host_elems = (size_t)kMaxVerify * (size_t)cfg.vocab;
+        A(logits_host_elems * 4, logits_host);
+    }
+
+    void alloc_constant_scratch() {
         sink_neg = rt.alloc_device((size_t)cfg.attention_heads * 4, 64);
         std::vector<float> neg((size_t)cfg.attention_heads, -std::numeric_limits<float>::infinity());
         rt.h2d(sink_neg, neg.data(), neg.size() * 4);
         rt.sync();
+        if (le == cfg.layers) logits_dev = rt.alloc_device((size_t)kMaxVerify * cfg.vocab * 4, 64);
+        lmhead_tmp_elems = (size_t)kMaxVerify * (size_t)cfg.vocab;
+        lmhead_tmp = rt.alloc_device(lmhead_tmp_elems * 2, 64);
+        const size_t Pmax = (size_t)kMaxPrefill * (size_t)cfg.experts_per_token;
+        pre_tok = rt.alloc_device(Pmax * 4, 64);
+        pre_pw = rt.alloc_device(Pmax * 4, 64);
+        pre_ord = rt.alloc_device(Pmax * 4, 64);
+        pre_tab = rt.alloc_device(pre_tab_cap * 4, 64);
+        sparse_attn_k = rt.try_get_kernel(mod_ds128, "dsv41_sparse_attn");
+        static const char* kSplitName = "dsv41_sparse_attn_split";
+        static const char* kSplitS2Name = "dsv41_sparse_attn_split_s2";
+        sa_split_k = rt.try_get_kernel(mod_ds128, std::string(kSplitName));
+        sa_split_s2 = rt.try_get_kernel(mod_ds128, std::string(kSplitS2Name));
+        if (sa_split_k && sa_split_s2) {
+            const int nc = cfg.index_topk + cfg.index_kpool - 1;
+            const int max_seg = std::max(1, (nc + 127) / 128);
+            sa_mid_o_bytes = (size_t)kMaxVerify * (size_t)cfg.attention_heads * (size_t)max_seg *
+                             (size_t)cfg.kv_lora_rank * 4;
+            sa_mid_ml_bytes = (size_t)kMaxVerify * (size_t)cfg.attention_heads * (size_t)max_seg * 2 * 4;
+            sa_mid_o = rt.alloc_device(sa_mid_o_bytes, 64);
+            sa_mid_ml = rt.alloc_device(sa_mid_ml_bytes, 64);
+        }
+        if (!rt.create_host_event_pair(router_pool, router_ev, router_ev_spare)) {
+            router_pool = nullptr;
+            router_ev = nullptr;
+            router_ev_spare = nullptr;
+        }
+    }
+
+    std::vector<size_t> scratch_sizes(int M, bool grouped) const {
+        const int H = cfg.hidden;
+        const int qd = cfg.linear_qkv_dim();
+        const int topk = cfg.experts_per_token;
+        const int kg = cfg.index_topk / cfg.index_kpool;
+        const int ix_rows = std::min(kIxTileRows, std::max(1, M));
+        const int max_exl3_k = std::max({cfg.hidden, cfg.dense_intermediate, cfg.moe_intermediate,
+                                         cfg.q_lora_rank, cfg.kv_lora_rank, cfg.linear_qkv_dim(),
+                                         cfg.attention_heads * cfg.v_head_dim,
+                                         cfg.attention_heads * cfg.qk_head_dim});
+        const int big1_elems = std::max({3 * qd, cfg.attention_heads * cfg.qk_head_dim,
+                                         cfg.attention_heads * 512, cfg.dense_intermediate,
+                                         cfg.moe_intermediate, qd, cfg.linear_head_dim});
+        const int big2_elems = std::max({3 * qd, cfg.attention_heads * cfg.v_head_dim,
+                                         cfg.dense_intermediate, cfg.moe_intermediate,
+                                         cfg.index_heads * cfg.index_head_dim, qd});
+        const int big3_elems = std::max({3 * qd, cfg.attention_heads * 512,
+                                         cfg.dense_intermediate, cfg.moe_intermediate, qd,
+                                         cfg.attention_heads * cfg.v_head_dim});
+        std::vector<size_t> s;
+        s.reserve(48);
+        auto push = [&](size_t b) { s.push_back(std::max<size_t>(b, 64)); };
+        push((size_t)M * 4);                          // ids
+        push((size_t)M * 4);                          // positions
+        push((size_t)M * kHc * H * 2);                // x_hc
+        push((size_t)M * kHc * H * 2);                // x_hc2
+        push((size_t)M * H * 2);                      // x1
+        push((size_t)M * H * 2);                      // x2
+        push((size_t)M * H * 2);                      // x3
+        push((size_t)M * H * 2);                      // x4
+        push((size_t)M * kHc * 4);                    // hc_pre
+        push((size_t)M * kHc * 4);                    // hc_post
+        push((size_t)M * kHc * kHc * 4);              // hc_comb
+        push((size_t)M * big1_elems * 2);             // big1
+        push((size_t)M * big2_elems * 2);             // big2
+        push((size_t)M * big3_elems * 2);             // big3
+        push((size_t)M * cfg.routed_experts * 4);     // route_logits
+        push((size_t)M * topk * 4);                   // route_ids
+        push((size_t)M * topk * 4);                   // route_w
+        push((size_t)M * H * 4);                      // moe_acc
+        push((size_t)M * kg * 4);                     // topk_groups
+        push((size_t)M * (kg * cfg.index_kpool + cfg.index_kpool - 1) * 4); // topk_phys
+        push((size_t)ix_rows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2) * 4); // ix_score
+        push((size_t)M * cfg.index_head_dim * 4);     // gate_f32
+        push((size_t)M * max_exl3_k * 2);             // exl3_a
+        if (exl3 && (max_exl3_k % 128 == 0)) {
+            const size_t n_blk = (size_t)(max_exl3_k / 128);
+            push((size_t)M * max_exl3_k);             // exl3_xi8
+            push((size_t)M * n_blk * 4);              // exl3_sx
+            push((size_t)M * n_blk * 4);              // exl3_xhat
+        }
+        if (exl3 && (H % 128 == 0) && (cfg.moe_intermediate % 128 == 0)) {
+            const size_t P = (size_t)batched_p_cap_;
+            const size_t I = (size_t)cfg.moe_intermediate;
+            push(P * (size_t)H * 2);                  // moe_a_g
+            push(P * (size_t)H * 2);                  // moe_a_u
+            push(P * I * 2);                          // moe_gp
+            push(P * I * 2);                          // moe_up
+            push(P * I * 2);                          // moe_a_d
+            push(P * (size_t)H * 2);                  // moe_yp
+            push(P * 4);                              // moe_tok
+            push(P * 4);                              // moe_pw
+            push(P * 4);                              // moe_ord
+            push(P * 4);                              // moe_pslot
+            push(P * 3 * 4);                          // moe_grp
+        }
+        if (grouped) {
+            Dsv41MoePlan dummy;
+            dummy.max_np = 4096;
+            dummy.max_dec = 512;
+            dummy.max_q = 4096;
+            dummy.max_items = 0;
+            const Dsv41MoeScratchSizes z = dsv41_moe_scratch_sizes(dummy, H, cfg.moe_intermediate);
+            push(z.q8); push(z.sx); push(z.xh);
+            push(z.gp); push(z.up); push(z.a8d); push(z.sxd); push(z.xhd);
+            push(z.a_g); push(z.a_u); push(z.a_d);
+        }
+        return s;
+    }
+
+    size_t scratch_total_bytes(int M, bool grouped) const {
+        const auto s = scratch_sizes(M, grouped);
+        size_t total = 0;
+        for (size_t b : s) total += b;
+        return total;
+    }
+
+    void alloc_scratch_arena(int M, bool grouped, std::vector<std::pair<void*, size_t>>& out) {
+        const auto sizes = scratch_sizes(M, grouped);
+        size_t si = 0;
+        auto A = [&]() -> void* {
+            const size_t b = sizes[si++];
+            void* p = rt.alloc_device(b, 64);
+            out.push_back({p, b});
+            return p;
+        };
+        exl3_xi8 = exl3_sx = exl3_xhat = nullptr;
+        moe_a_g = moe_a_u = moe_gp = moe_up = moe_a_d = moe_yp = nullptr;
+        moe_tok = moe_pw = moe_ord = moe_pslot = moe_grp = nullptr;
+        pre_q8 = pre_sx = pre_xh = pre_gp = pre_up = pre_a8d = pre_sxd = pre_xhd = nullptr;
+        pre_a_g = pre_a_u = pre_a_d = nullptr;
+        ids = A();
+        positions = A();
+        x_hc = A();
+        x_hc2 = A();
+        x1 = A();
+        x2 = A();
+        x3 = A();
+        x4 = A();
+        hc_pre = A();
+        hc_post = A();
+        hc_comb = A();
+        big1 = A();
+        big2 = A();
+        big3 = A();
+        route_logits = A();
+        route_ids = A();
+        route_w = A();
+        moe_acc = A();
+        topk_groups = A();
+        topk_phys = A();
+        ix_score = A();
+        gate_f32 = A();
+        exl3_a = A();
         const int max_exl3_k = std::max({cfg.hidden, cfg.dense_intermediate, cfg.moe_intermediate,
                                          cfg.q_lora_rank, cfg.kv_lora_rank, cfg.linear_qkv_dim(),
                                          cfg.attention_heads * cfg.v_head_dim,
                                          cfg.attention_heads * cfg.qk_head_dim});
         exl3_a_elems = (size_t)M * (size_t)max_exl3_k;
-        exl3_a = rt.alloc_device(exl3_a_elems * 2, 64);
         if (exl3 && (max_exl3_k % 128 == 0)) {
-            const size_t n_blk = (size_t)(max_exl3_k / 128);
-            exl3_xi8  = rt.alloc_device((size_t)M * (size_t)max_exl3_k, 64);
-            exl3_sx   = rt.alloc_device((size_t)M * n_blk * 4, 64);
-            exl3_xhat = rt.alloc_device((size_t)M * n_blk * 4, 64);
+            exl3_xi8 = A();
+            exl3_sx = A();
+            exl3_xhat = A();
         }
         if (exl3 && (cfg.hidden % 128 == 0) && (cfg.moe_intermediate % 128 == 0)) {
-            const size_t P = (size_t)kMaxBatchedP;
-            const size_t I = (size_t)cfg.moe_intermediate;
-            moe_a_g   = rt.alloc_device(P * (size_t)H * 2, 64);
-            moe_a_u   = rt.alloc_device(P * (size_t)H * 2, 64);
-            moe_gp    = rt.alloc_device(P * I * 2, 64);
-            moe_up    = rt.alloc_device(P * I * 2, 64);
-            moe_a_d   = rt.alloc_device(P * I * 2, 64);
-            moe_yp    = rt.alloc_device(P * (size_t)H * 2, 64);
-            moe_tok   = rt.alloc_device(P * 4, 64);
-            moe_pw    = rt.alloc_device(P * 4, 64);
-            moe_ord   = rt.alloc_device(P * 4, 64);
-            moe_pslot = rt.alloc_device(P * 4, 64);
-            moe_grp   = rt.alloc_device(P * 3 * 4, 64);
-            h_moe_meta = rt.alloc_host(P * 7 * 4, 64);
-            auto* hm = static_cast<int32_t*>(h_moe_meta);
-            h_moe_tok  = hm;
-            h_moe_pw   = reinterpret_cast<float*>(hm + P);
-            h_moe_ord  = hm + 2 * P;
-            h_moe_slot = hm + 3 * P;
-            h_moe_grp  = hm + 4 * P;
+            moe_a_g = A();
+            moe_a_u = A();
+            moe_gp = A();
+            moe_up = A();
+            moe_a_d = A();
+            moe_yp = A();
+            moe_tok = A();
+            moe_pw = A();
+            moe_ord = A();
+            moe_pslot = A();
+            moe_grp = A();
         }
-        if (le == cfg.layers) logits_dev = rt.alloc_device((size_t)kMaxVerify * cfg.vocab * 4, 64);
+        if (grouped) {
+            pre_q8 = A();
+            pre_sx = A();
+            pre_xh = A();
+            pre_gp = A();
+            pre_up = A();
+            pre_a8d = A();
+            pre_sxd = A();
+            pre_xhd = A();
+            pre_a_g = A();
+            pre_a_u = A();
+            pre_a_d = A();
+        }
+        const int kg = cfg.index_topk / cfg.index_kpool;
+        const int ix_rows = std::min(kIxTileRows, std::max(1, M));
+        ix_score_elems = (size_t)ix_rows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2);
+        need(si == sizes.size(), "internal scratch layout mismatch");
+        (void)kg;
+    }
+
+    void alloc_scratch() {
+        alloc_host_scratch();
+        alloc_constant_scratch();
+        const size_t max_need = scratch_total_bytes(kMaxPrefill, grouped_prefill_ok_);
+        const uint64_t init_reserve = opt.vram_reserve_bytes > 0 ? opt.vram_reserve_bytes : (2ULL << 30);
+        const uint64_t margin = vram_reserve_bytes();
+        defer_prefill_scratch_ = init_reserve >= max_need + margin + (64ULL << 20);
+        scratch_allocs_.clear();
+        if (defer_prefill_scratch_) {
+            alloc_scratch_arena(kSmallRows, false, scratch_allocs_);
+            scratch_rows_ = kSmallRows;
+            scratch_has_grouped_ = false;
+        } else {
+            alloc_scratch_arena(kMaxPrefill, grouped_prefill_ok_, scratch_allocs_);
+            scratch_rows_ = kMaxPrefill;
+            scratch_has_grouped_ = grouped_prefill_ok_;
+        }
+    }
+
+    void ensure_scratch_for(int M) {
+        need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
+        const bool want_grouped = (M > kSmallRows) && grouped_prefill_ok_;
+        if (scratch_rows_ >= M && (!want_grouped || scratch_has_grouped_)) return;
+        const int new_rows = std::max(M, kSmallRows);
+        const bool new_grouped = want_grouped || scratch_has_grouped_;
+        rt.sync();
+        for (auto& p : scratch_allocs_) {
+            if (p.first) rt.free_device(p.first, p.second);
+        }
+        scratch_allocs_.clear();
+        alloc_scratch_arena(new_rows, new_grouped, scratch_allocs_);
+        scratch_rows_ = new_rows;
+        scratch_has_grouped_ = new_grouped;
     }
 
     int Hh() const { return cfg.attention_heads; }
@@ -1362,8 +1695,33 @@ struct Glm5NextModel::Impl {
         mod_ds = rt.load_module(opt.kernel_dir, "deepseek_v41_ops");
         mod_ds128 = rt.load_module(opt.kernel_dir, "deepseek_v41_ops_decode128");
         if (exl3) exk.load(rt, opt.kernel_dir);
+        if (const char* pd = std::getenv("XE_EXL3_PREFILL_DTYPE")) {
+            if (pd[0] != '\0') {
+                const std::string v(pd);
+                if (v == "fp16") exl3_prefill_i8_ = false;
+                else if (v == "int8" || v == "auto") exl3_prefill_i8_ = true;
+                else throw std::runtime_error("Fail-closed: unsupported XE_EXL3_PREFILL_DTYPE='" + v + "' (expected auto|fp16|int8)");
+            }
+        } else if (const char* i8 = std::getenv("XE_EXL3_DENSE_I8")) {
+            exl3_prefill_i8_ = !(i8[0] == '0');
+        }
+        grouped_prefill_ok_ = false;
+        if (exl3 && (cfg.hidden % 128 == 0) && (cfg.moe_intermediate % 128 == 0) && exk.moe_actq &&
+            exk.moe_rot_slab && exk.moe_dec_b3 != nullptr) {
+            bool all_ok = true;
+            for (auto k : exk.moe_dec_slab) if (!k) all_ok = false;
+            for (auto k : exk.moe_pre_i8) if (!k) all_ok = false;
+            if (all_ok && rt.try_get_kernel(mod_ds, "dsv41_swiglu") != nullptr &&
+                rt.try_get_kernel(mod_ds, "dsv41_moe_accum_block_bf16") != nullptr &&
+                rt.try_get_kernel(mod_ds, "dsv41_moe_finish_bf16") != nullptr) {
+                grouped_prefill_ok_ = true;
+            }
+        }
         alloc_scratch();
         alloc_state();
+        const size_t E = (size_t)cfg.routed_experts;
+        expert_bits_flat_.assign((size_t)cfg.layers * E, {0, 0, 0});
+        expert_bits_built_.assign((size_t)cfg.layers, 0);
 
         io_stream_ = std::make_unique<SafetensorsStore::H2DStream>(rt);
         SafetensorsStore::H2DStream& stream = *io_stream_;
@@ -1492,95 +1850,410 @@ struct Glm5NextModel::Impl {
                   sb, slab_off_d_w, slab_off_d_svh, slab_off_d_w, slab_off_d_svh, H, I, 1);
     }
 
-    void sparse_mlp(int layer, const LayerW& lw, const void* x, void* out, int M) {
-        launch_router(x, route_logits, M, lw);
+    const std::array<int, 3>* layer_expert_bits(int layer) {
+        const int E = cfg.routed_experts;
+        if (!expert_bits_built_[(size_t)layer]) {
+            const std::string lp = "model.language_model.layers." + std::to_string(layer) + ".mlp.experts.";
+            for (int e = 0; e < E; ++e) {
+                const std::string ep = lp + std::to_string(e) + ".";
+                auto& b = expert_bits_flat_[(size_t)layer * (size_t)E + (size_t)e];
+                b[0] = (int)st.get(ep + "gate_proj.trellis").shape[2] / 8;
+                b[1] = (int)st.get(ep + "up_proj.trellis").shape[2] / 8;
+                b[2] = (int)st.get(ep + "down_proj.trellis").shape[2] / 8;
+            }
+            expert_bits_built_[(size_t)layer] = 1;
+        }
+        return &expert_bits_flat_[(size_t)layer * (size_t)E];
+    }
+
+    // Grouped routed-expert compute for wide prefill chunks (M >= 32): one INT8/Dec/strip launch sequence per block
+    // of pairs via src/dsv41_moe_prefill.hpp, with double-buffered BCS streaming of host-resident experts through the
+    // tail slab slots so steady-state prefill never demotes VRAM victims.
+    bool sparse_mlp_grouped(int layer, const void* x, void* out, int M, const int32_t* ids_h, const float* w_h) {
+        if (!grouped_prefill_ok_ || !scratch_has_grouped_ || !pre_q8) return false;
         const int topk = cfg.experts_per_token;
         const int P = M * topk;
-        std::vector<int> ids_h((size_t)P);
-        std::vector<float> w_h((size_t)P);
-        rt.d2h(ids_h.data(), route_ids, ids_h.size() * 4);
-        rt.d2h(w_h.data(), route_w, w_h.size() * 4);
-        rt.sync();
-        gpu_synced_epoch = gpu_dispatch_epoch;
+        const int E = cfg.routed_experts;
+        const int H = cfg.hidden, I = cfg.moe_intermediate;
+        if (P > (int)((size_t)kMaxPrefill * (size_t)topk)) return false;
 
-        // Shared expert runs on GPU while CPU plans waves & prepares any missed routed experts below.
-        shared_mlp(lw, x, x4, M);
+        // Flat counting sort: pairs in ascending expert order.
+        moe_cnt_.assign((size_t)E, 0);
+        moe_flat_.resize((size_t)P);
+        moe_tok_ord_pos_.resize((size_t)M);
+        moe_pair_pos_.resize((size_t)P);
+        for (int p = 0; p < P; ++p) {
+            const int e = ids_h[p];
+            need(e >= 0 && e < E, "router id outside expert range");
+            ++moe_cnt_[(size_t)e];
+        }
+        moe_off_.resize((size_t)E + 1);
+        moe_off_[0] = 0;
+        for (int e = 0; e < E; ++e) moe_off_[(size_t)e + 1] = moe_off_[(size_t)e] + moe_cnt_[(size_t)e];
+        moe_cur_.resize((size_t)E);
+        for (int e = 0; e < E; ++e) moe_cur_[(size_t)e] = moe_off_[(size_t)e];
+        for (int p = 0; p < P; ++p) moe_flat_[(size_t)moe_cur_[(size_t)ids_h[p]]++] = p;
+        moe_uniq_.clear();
+        for (int e = 0; e < E; ++e) if (moe_cnt_[(size_t)e] > 0) moe_uniq_.push_back(e);
+        const int n_exp = (int)moe_uniq_.size();
+        if (n_exp == 0) return false;
 
-        // DeepSeek-parity fast path (EXL3, M <= kMaxPrefill): 5-launch batched slab MoE + hit-first/miss-second wave overlap!
-        // Any expert group with > 16 rows in a prefill chunk is split into <= 16-row sub-groups for EXL3_DENSE_DEC_BODY.
-        const bool can_batched = exl3 && P <= kMaxBatchedP && moe_a_g != nullptr &&
-                                 exk.moe_rot_slab != nullptr && slab_cap_slots >= topk;
-        if (can_batched) {
-            struct PairRef { int e, tok, slot_k; float w; };
-            std::vector<PairRef> pairs;
-            pairs.reserve((size_t)P);
-            for (int m = 0; m < M; ++m) {
-                for (int k = 0; k < topk; ++k) {
-                    const int v = ids_h[(size_t)m * (size_t)topk + (size_t)k];
-                    need(v >= 0 && v < cfg.routed_experts, "router id outside expert range");
-                    pairs.push_back({v, m, k, w_h[(size_t)m * (size_t)topk + (size_t)k]});
+        const auto* ebits = layer_expert_bits(layer);
+        const std::array<int, 3> b0 = ebits[moe_uniq_[0]];
+        for (int e : moe_uniq_) {
+            const std::array<int, 3>& b = ebits[e];
+            if (b[0] != b0[0] || b[1] != b0[1] || b[2] != b0[2]) return false;
+        }
+        const int bits[3] = {b0[0], b0[1], b0[2]};
+
+        // Old pair numbering: sequential in ascending expert order.
+        moe_first_.resize((size_t)n_exp + 1);
+        pre_old_tok_.resize((size_t)P);
+        pre_old_pw_.resize((size_t)P);
+        pre_old_ord_.resize((size_t)P);
+        std::fill(moe_tok_ord_pos_.begin(), moe_tok_ord_pos_.begin() + M, 0);
+        int q = 0;
+        for (int i = 0; i < n_exp; ++i) {
+            const int e = moe_uniq_[(size_t)i];
+            moe_first_[(size_t)i] = q;
+            for (int idx = moe_off_[(size_t)e]; idx < moe_off_[(size_t)e + 1]; ++idx) {
+                const int p_orig = moe_flat_[(size_t)idx];
+                const int tok = p_orig / topk;
+                pre_old_tok_[(size_t)q] = tok;
+                pre_old_pw_[(size_t)q] = w_h[p_orig];
+                pre_old_ord_[(size_t)(tok * topk + moe_tok_ord_pos_[(size_t)tok]++)] = q;
+                ++q;
+            }
+        }
+        moe_first_[(size_t)n_exp] = q;
+        need(q == P, "grouped MoE pair count mismatch");
+
+        const bool streaming = (stream_slots >= 2 * kStreamBankSlots) && use_bcs &&
+                               (slab_cap_slots >= kStreamBankSlots);
+        const int wave_max = streaming ? kStreamBankSlots : std::max(1, std::min(slab_cap_slots, n_exp));
+        Dsv41Exl3PathCfg pcfg;
+        pcfg.strip_on = exk.dp_strip_ok && exl3_prefill_i8_;
+        pcfg.prefill_i8 = exl3_prefill_i8_;
+        Dsv41MoeLimits lim{4096, 512, 8};
+        pre_plan_ = Dsv41MoePlan{};
+        if (!dsv41_moe_plan(moe_first_, wave_max, H, I, bits, pcfg, lim, pre_plan_)) return false;
+        if (pre_plan_.max_items > 0) {
+            const size_t need_bytes = (size_t)lim.max_strip_items * (size_t)H * (size_t)I;
+            if (!pre_wq) {
+                pre_wq = rt.alloc_device(need_bytes, 64);
+                pre_wq_bytes = need_bytes;
+            }
+        }
+
+        int32_t* nt = static_cast<int32_t*>(pre_tok_h);
+        float* np = static_cast<float*>(pre_pw_h);
+        int32_t* no = static_cast<int32_t*>(pre_ord_h);
+        for (int p = 0; p < P; ++p) {
+            const int dst = pre_plan_.perm[(size_t)p];
+            nt[dst] = pre_old_tok_[(size_t)p];
+            np[dst] = pre_old_pw_[(size_t)p];
+        }
+        for (int i = 0; i < P; ++i) no[i] = pre_plan_.perm[(size_t)pre_old_ord_[(size_t)i]];
+        rt.h2d(pre_tok, nt, (size_t)P * 4);
+        rt.h2d(pre_pw, np, (size_t)P * 4);
+        rt.h2d(pre_ord, no, (size_t)P * 4);
+
+        Dsv41MoePrefillKernels kp;
+        kp.actq = exk.moe_actq;
+        kp.rot = exk.moe_rot_slab;
+        kp.dec_b3 = exk.moe_dec_b3;
+        kp.dec = exk.moe_dec_slab;
+        kp.pre_i8 = exk.moe_pre_i8;
+        kp.strip = exk.dp_strip;
+        kp.gemm = exk.dp_gemm_grp;
+        kp.swiglu = KD("dsv41_swiglu");
+        kp.accum = KD("dsv41_moe_accum_block_bf16");
+        Dsv41ExpertSlab es;
+        es.slab = expert_slab;
+        es.slot_bytes = slab_slot_stride;
+        es.off = {slab_off_g_w, slab_off_g_aux, slab_off_g_svh,
+                  slab_off_u_w, slab_off_u_aux, slab_off_u_svh,
+                  slab_off_d_w, slab_off_d_aux, slab_off_d_svh};
+        es.bits2 = {bits[0], bits[1], bits[2]};
+        Dsv41MoePrefillBufs b;
+        b.sz = dsv41_moe_scratch_sizes(pre_plan_, H, I);
+        b.q8 = static_cast<uint8_t*>(pre_q8);
+        b.sx = static_cast<uint8_t*>(pre_sx);
+        b.xh = static_cast<uint8_t*>(pre_xh);
+        b.gp = pre_gp;
+        b.up = pre_up;
+        b.a8d = pre_a8d;
+        b.sxd = pre_sxd;
+        b.xhd = pre_xhd;
+        b.a_g = pre_a_g;
+        b.a_u = pre_a_u;
+        b.a_d = pre_a_d;
+        b.wq = pre_wq;
+        need(b.sz.q8 <= (size_t)4096 * (size_t)H * 2 + 256, "grouped q8 scratch overflow");
+        Dsv41MoeBlockIo io;
+        io.x = x;
+        io.d_tok = pre_tok;
+        io.d_pw = pre_pw;
+        io.d_ord = pre_ord;
+        io.d_tab = pre_tab;
+        io.acc = moe_acc;
+        io.H = H;
+        io.I = I;
+        io.top_k = topk;
+        io.swiglu_limit = cfg.swiglu_limit;
+
+        rt.memset_zero(moe_acc, (size_t)M * (size_t)H * 4);
+        pre_slot_of_.resize((size_t)n_exp);
+        pre_mark_.assign((size_t)M, -1);
+        pre_tab_vec_.clear();
+        pre_tbs_.resize(pre_plan_.blocks.size());
+
+        const int n_waves = (n_exp + wave_max - 1) / wave_max;
+        pre_wave_b0_.assign((size_t)n_waves, 0);
+        pre_wave_b1_.assign((size_t)n_waves, 0);
+        pre_wave_bank_.assign((size_t)n_waves, 0);
+        pre_wave_stream_.assign((size_t)n_waves, 0);
+        {
+            int bi = 0;
+            for (int w = 0; w < n_waves; ++w) {
+                pre_wave_b0_[(size_t)w] = bi;
+                while (bi < (int)pre_plan_.blocks.size() && pre_plan_.blocks[(size_t)bi].wave == w) ++bi;
+                pre_wave_b1_[(size_t)w] = bi;
+                pre_wave_bank_[(size_t)w] = w & 1;
+            }
+        }
+
+        ze_event_handle_t ev[2] = {rt.copy_event(2), rt.copy_event(3)};
+        bool ev_armed[2] = {false, false};
+
+        auto prepare_wave_meta = [&](int w) {
+            const int w0 = w * wave_max;
+            const int w1 = std::min(n_exp, w0 + wave_max);
+            ++gpu_dispatch_epoch;
+            moe_miss_.clear();
+            hit_keys_.clear();
+            stream_h2d_hosts_.clear();
+            for (int i = w0; i < w1; ++i) {
+                const int e = moe_uniq_[(size_t)i];
+                const uint64_t key = expert_key(layer, e, E);
+                auto dit = dev_slot_map.find(key);
+                if (dit != dev_slot_map.end()) {
+                    hit_keys_.insert(key);
+                } else if (streaming && host_slot_map.find(key) != host_slot_map.end()) {
+                    stream_h2d_hosts_.push_back(host_slot_map.at(key));
+                } else {
+                    moe_miss_.push_back(e);
                 }
             }
-            // Partition unique experts into:
-            //   1) hit_e: VRAM-resident (Wave 0 -> runs immediately on CCS!)
-            //   2) stream_ram_e (on prefill M >= 32 when stream_slots >= 16): already clean in host_chunks ->
-            //      streams through 2x8 double-buffered tail slots over BCS with ZERO D2H and ZERO VRAM thrashing!
-            //   3) miss_e: cold NVMe misses (or decode RAM misses that promote into the persistent VRAM slab).
-            std::vector<int> hit_e, stream_ram_e, miss_e;
-            std::unordered_map<int, std::vector<PairRef>> by_e;
-            by_e.reserve((size_t)P * 2);
-            for (const auto& pr : pairs) by_e[pr.e].push_back(pr);
-            std::vector<int> uniq;
-            uniq.reserve(by_e.size());
-            for (const auto& kv : by_e) uniq.push_back(kv.first);
-            std::sort(uniq.begin(), uniq.end());
-            const bool use_prefill_stream = (M >= 32) && (stream_slots >= 2 * kStreamBankSlots) && use_bcs;
-            for (int e : uniq) {
-                const uint64_t key = expert_key(layer, e, cfg.routed_experts);
-                if (dev_slot_map.find(key) != dev_slot_map.end()) hit_e.push_back(e);
-                else if (use_prefill_stream && host_slot_map.find(key) != host_slot_map.end()) stream_ram_e.push_back(e);
-                else miss_e.push_back(e);
+            if (!moe_miss_.empty()) {
+                prepare_expert_batch(layer, moe_miss_, moe_miss_slots_, &hit_keys_, &stream_h2d_hosts_);
+                if (bcs_demote_live) finish_bcs_demote();
             }
+            stream_h2d_slots_.clear();
+            stream_h2d_hosts_.clear();
+            const int bank = w & 1;
+            int host_idx = 0;
+            for (int i = w0; i < w1; ++i) {
+                const int e = moe_uniq_[(size_t)i];
+                const uint64_t key = expert_key(layer, e, E);
+                int slot = -1;
+                auto dit = dev_slot_map.find(key);
+                if (dit != dev_slot_map.end()) {
+                    slot = dit->second;
+                    slab_slots[(size_t)slot].tick = ++expert_tick;
+                    slab_slots[(size_t)slot].last_use_epoch = gpu_dispatch_epoch;
+                    ++stat_vram_hits;
+                } else {
+                    auto hit = host_slot_map.find(key);
+                    need(streaming && hit != host_slot_map.end(),
+                         "grouped prefill expert missing after residency preparation");
+                    const int hs = hit->second;
+                    need(host_idx < kStreamBankSlots, "streaming wave exceeded bank capacity");
+                    slot = slab_cap_slots + bank * kStreamBankSlots + host_idx;
+                    const HostSlot& h = host_slots[(size_t)hs];
+                    SlabSlot& sl = slab_slots[(size_t)slot];
+                    sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = h.kind;
+                    sl.dev.g.bits2 = h.g_bits2;
+                    sl.dev.u.bits2 = h.u_bits2;
+                    sl.dev.d.bits2 = h.d_bits2;
+                    sl.key = key;
+                    sl.tick = ++expert_tick;
+                    sl.last_use_epoch = gpu_dispatch_epoch;
+                    sl.occupied = false;
+                    stream_h2d_slots_.push_back(slot);
+                    stream_h2d_hosts_.push_back(hs);
+                    ++host_idx;
+                    ++stat_host_hits;
+                }
+                pre_slot_of_[(size_t)i] = slot;
+            }
+            const int b0i = pre_wave_b0_[(size_t)w], b1i = pre_wave_b1_[(size_t)w];
+            const size_t tab_before = pre_tab_vec_.size();
+            for (int bi = b0i; bi < b1i; ++bi) {
+                pre_tbs_[(size_t)bi] = dsv41_moe_block_tables(pre_plan_, bi, pre_slot_of_, nt, pre_mark_, pre_tab_vec_);
+            }
+            const size_t tab_after = pre_tab_vec_.size();
+            need(tab_after <= pre_tab_cap, "grouped prefill block table overflow");
+            if (tab_after > tab_before) {
+                std::memcpy(static_cast<int32_t*>(pre_tab_h) + tab_before, pre_tab_vec_.data() + tab_before,
+                            (tab_after - tab_before) * 4);
+                rt.h2d((uint8_t*)pre_tab + tab_before * 4, static_cast<int32_t*>(pre_tab_h) + tab_before,
+                       (tab_after - tab_before) * 4);
+            }
+            pre_wave_stream_[(size_t)w] = stream_h2d_slots_.empty() ? 0 : 1;
+            if (!stream_h2d_slots_.empty()) {
+                if (ev_armed[bank]) {
+                    rt.event_host_sync(ev[bank]);
+                    rt.event_host_reset(ev[bank]);
+                    ev_armed[bank] = false;
+                }
+                if (bcs_demote_live) finish_bcs_demote();
+                uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
+                for (size_t i = 0; i < stream_h2d_slots_.size(); ++i) {
+                    const int vs = stream_h2d_slots_[i];
+                    const int hs = stream_h2d_hosts_[i];
+                    rt.h2d_bcs(dev_base + (uint64_t)vs * slab_slot_stride, host_slot_ptr(hs),
+                               (size_t)slab_slot_stride, nullptr);
+                }
+            }
+        };
 
-            if ((int)(hit_e.size() + miss_e.size()) <= slab_cap_slots) {
-                std::vector<int> ordered;
-                ordered.reserve(uniq.size());
-                ordered.insert(ordered.end(), hit_e.begin(), hit_e.end());
-                ordered.insert(ordered.end(), stream_ram_e.begin(), stream_ram_e.end());
-                ordered.insert(ordered.end(), miss_e.begin(), miss_e.end());
+        prepare_wave_meta(0);
+        for (int w = 0; w < n_waves; ++w) {
+            if (pre_wave_stream_[(size_t)w]) {
+                rt.sync_bcs();
+                bcs_demote_live = false;
+            }
+            const int b0i = pre_wave_b0_[(size_t)w], b1i = pre_wave_b1_[(size_t)w];
+            for (int bi = b0i; bi < b1i; ++bi) {
+                dsv41_moe_prefill_block(rt, kp, es, b, pre_plan_.blocks[(size_t)bi], pre_tbs_[(size_t)bi], io);
+            }
+            if (pre_wave_stream_[(size_t)w]) {
+                const int bank = w & 1;
+                rt.ccs_barrier_signal(ev[bank]);
+                ev_armed[bank] = true;
+            }
+            if (w + 1 < n_waves) prepare_wave_meta(w + 1);
+        }
+        rt.launch(KD("dsv41_moe_finish_bf16"), (uint32_t)((H + 15) / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
+                  moe_acc, x4, out, M, H);
+        for (int bi = 0; bi < 2; ++bi) {
+            if (ev_armed[bi]) {
+                rt.event_host_sync(ev[bi]);
+                rt.event_host_reset(ev[bi]);
+                ev_armed[bi] = false;
+            }
+        }
+        return true;
+    }
 
-                std::vector<int> first(ordered.size() + 1, 0);
-                // Map (tok, expert_id) -> pair index for deterministic ascending-expert combine order.
-                std::vector<std::vector<std::pair<int, int>>> tok_pairs((size_t)M);
+    void sparse_mlp(int layer, const LayerW& lw, const void* x, void* out, int M) {
+        const int topk = cfg.experts_per_token;
+        const int P = M * topk;
+        const int E = cfg.routed_experts;
+        launch_router(x, route_logits, M, lw);
+        auto* ids_p = static_cast<int32_t*>(route_ids_h);
+        auto* w_p = static_cast<float*>(route_w_h);
+        rt.d2h(ids_p, route_ids, (size_t)P * 4);
+        rt.d2h(w_p, route_w, (size_t)P * 4);
+        const bool router_async = router_ev != nullptr;
+        if (router_async) {
+            if (router_ev_armed) {
+                rt.sync();
+                rt.event_host_reset(router_ev);
+                router_ev_armed = false;
+            }
+            rt.ccs_barrier_signal(router_ev);
+            router_ev_armed = true;
+        }
+        // Shared expert runs on CCS immediately after the router barrier while the host wakes and plans experts.
+        shared_mlp(lw, x, x4, M);
+        if (router_async) {
+            rt.event_host_sync(router_ev);
+            rt.event_host_reset(router_ev);
+            router_ev_armed = false;
+        } else {
+            rt.sync();
+        }
+        gpu_synced_epoch = gpu_dispatch_epoch;
+        for (int p = 0; p < P; ++p) {
+            need(ids_p[p] >= 0 && ids_p[p] < E, "router id outside expert range");
+        }
+
+        const bool can_batched = exl3 && M <= kSmallRows && P <= batched_p_cap_ && moe_a_g != nullptr &&
+                                 exk.moe_rot_slab != nullptr && slab_cap_slots >= topk;
+        if (can_batched) {
+            moe_cnt_.assign((size_t)E, 0);
+            moe_flat_.resize((size_t)P);
+            moe_pair_pos_.resize((size_t)P);
+            moe_tok_ord_pos_.resize((size_t)M);
+            for (int p = 0; p < P; ++p) ++moe_cnt_[(size_t)ids_p[p]];
+            moe_off_.resize((size_t)E + 1);
+            moe_off_[0] = 0;
+            for (int e = 0; e < E; ++e) moe_off_[(size_t)e + 1] = moe_off_[(size_t)e] + moe_cnt_[(size_t)e];
+            moe_cur_.resize((size_t)E);
+            for (int e = 0; e < E; ++e) moe_cur_[(size_t)e] = moe_off_[(size_t)e];
+            for (int p = 0; p < P; ++p) moe_flat_[(size_t)moe_cur_[(size_t)ids_p[p]]++] = p;
+            moe_uniq_.clear();
+            for (int e = 0; e < E; ++e) if (moe_cnt_[(size_t)e] > 0) moe_uniq_.push_back(e);
+
+            moe_hit_.clear();
+            moe_miss_.clear();
+            moe_stream_slots_.clear();
+            moe_stream_hosts_.clear();
+            const bool can_stream = (stream_slots > 0) && use_bcs;
+            for (int e : moe_uniq_) {
+                const uint64_t key = expert_key(layer, e, E);
+                if (dev_slot_map.find(key) != dev_slot_map.end()) {
+                    moe_hit_.push_back(e);
+                } else {
+                    auto hit = can_stream ? host_slot_map.find(key) : host_slot_map.end();
+                    if (hit != host_slot_map.end() && (int)moe_stream_hosts_.size() < stream_slots) {
+                        moe_stream_slots_.push_back(e);
+                        moe_stream_hosts_.push_back(hit->second);
+                    } else {
+                        moe_miss_.push_back(e);
+                    }
+                }
+            }
+            if ((int)(moe_hit_.size() + moe_stream_slots_.size() + moe_miss_.size()) <= slab_cap_slots + stream_slots) {
+                moe_ordered_.clear();
+                moe_ordered_.insert(moe_ordered_.end(), moe_hit_.begin(), moe_hit_.end());
+                moe_ordered_.insert(moe_ordered_.end(), moe_stream_slots_.begin(), moe_stream_slots_.end());
+                moe_ordered_.insert(moe_ordered_.end(), moe_miss_.begin(), moe_miss_.end());
+                moe_first_.resize(moe_ordered_.size() + 1);
                 int p_cur = 0;
-                for (size_t ei = 0; ei < ordered.size(); ++ei) {
-                    first[ei] = p_cur;
-                    const int e = ordered[ei];
-                    for (const auto& pr : by_e[e]) {
-                        h_moe_tok[p_cur] = pr.tok;
-                        h_moe_pw[p_cur] = pr.w;
-                        tok_pairs[(size_t)pr.tok].push_back({e, p_cur});
+                for (size_t ei = 0; ei < moe_ordered_.size(); ++ei) {
+                    moe_first_[ei] = p_cur;
+                    const int e = moe_ordered_[ei];
+                    for (int idx = moe_off_[(size_t)e]; idx < moe_off_[(size_t)e + 1]; ++idx) {
+                        const int p_orig = moe_flat_[(size_t)idx];
+                        h_moe_tok[p_cur] = p_orig / topk;
+                        h_moe_pw[p_cur] = w_p[p_orig];
+                        moe_pair_pos_[(size_t)p_orig] = p_cur;
                         ++p_cur;
                     }
                 }
-                first[ordered.size()] = p_cur;
-                for (int m = 0; m < M; ++m) {
-                    auto& tp = tok_pairs[(size_t)m];
-                    std::sort(tp.begin(), tp.end());
-                    for (int k = 0; k < topk; ++k) h_moe_ord[m * topk + k] = tp[(size_t)k].second;
+                moe_first_[moe_ordered_.size()] = p_cur;
+                std::fill(moe_tok_ord_pos_.begin(), moe_tok_ord_pos_.begin() + M, 0);
+                for (int e : moe_uniq_) {
+                    for (int idx = moe_off_[(size_t)e]; idx < moe_off_[(size_t)e + 1]; ++idx) {
+                        const int p_orig = moe_flat_[(size_t)idx];
+                        const int tok = p_orig / topk;
+                        h_moe_ord[tok * topk + moe_tok_ord_pos_[(size_t)tok]++] = moe_pair_pos_[(size_t)p_orig];
+                    }
                 }
                 rt.h2d(moe_tok, h_moe_tok, (size_t)P * 4);
                 rt.h2d(moe_pw, h_moe_pw, (size_t)P * 4);
                 rt.h2d(moe_ord, h_moe_ord, (size_t)P * 4);
 
                 ++gpu_dispatch_epoch;
-                std::unordered_set<uint64_t> hit_keys;
-                hit_keys.reserve(hit_e.size() * 2);
+                hit_keys_.clear();
                 int grp_cursor = 0;
                 auto run_wave_slots = [&](size_t w0, size_t w1, const std::vector<int>& wslots) {
                     if (w0 == w1) return;
                     const int n_exp = (int)(w1 - w0);
-                    const int pa = first[w0], np = first[w1] - pa;
+                    const int pa = moe_first_[w0], np = moe_first_[w1] - pa;
                     const int g0 = grp_cursor;
                     bool uniform = true;
                     const DevExpert& d0 = slab_slots[(size_t)wslots[0]].dev;
@@ -1589,7 +2262,7 @@ struct Glm5NextModel::Impl {
                         const int s = wslots[(size_t)i];
                         const DevExpert& de = slab_slots[(size_t)s].dev;
                         if (de.g.bits2 != bg || de.u.bits2 != bu || de.d.bits2 != bd) uniform = false;
-                        const int a = first[w0 + (size_t)i], b = first[w0 + (size_t)i + 1];
+                        const int a = moe_first_[w0 + (size_t)i], b = moe_first_[w0 + (size_t)i + 1];
                         for (int p = a; p < b; ++p) h_moe_slot[p] = s;
                         for (int sub = a; sub < b; sub += 16) {
                             h_moe_grp[grp_cursor * 3 + 0] = s;
@@ -1604,7 +2277,7 @@ struct Glm5NextModel::Impl {
                     } else {
                         int gi = g0;
                         for (int i = 0; i < n_exp; ++i) {
-                            const int a = first[w0 + (size_t)i], b = first[w0 + (size_t)i + 1];
+                            const int a = moe_first_[w0 + (size_t)i], b = moe_first_[w0 + (size_t)i + 1];
                             const int sg = (b - a + 15) / 16;
                             const DevExpert& de = slab_slots[(size_t)wslots[(size_t)i]].dev;
                             launch_batched_exl3_moe_wave(x, a, b - a, gi, sg, de.g.bits2, de.u.bits2, de.d.bits2);
@@ -1612,132 +2285,87 @@ struct Glm5NextModel::Impl {
                         }
                     }
                 };
-
-                // Kick off streaming wave 0 H2D on BCS BEFORE Wave 0 computes on CCS -> overlaps PCIe with VRAM hits!
-                uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
-                const size_t n_stream = stream_ram_e.size();
-                const size_t n_swaves = (n_stream + (size_t)kStreamBankSlots - 1) / (size_t)kStreamBankSlots;
-                auto queue_stream_h2d = [&](size_t sw) {
-                    const int bank = (int)(sw & 1);
-                    const size_t s0 = sw * (size_t)kStreamBankSlots;
-                    const size_t s1 = std::min(n_stream, s0 + (size_t)kStreamBankSlots);
-                    for (size_t i = s0; i < s1; ++i) {
-                        const int e = stream_ram_e[i];
-                        const uint64_t key = expert_key(layer, e, cfg.routed_experts);
-                        const int hs = host_slot_map.at(key);
+                // Host-resident experts stream through the tail slab slots over BCS while Wave 0 computes on CCS:
+                // no promotion into the persistent slab and no victim demotion (cuts decode PCIe traffic ~2x).
+                if (!moe_stream_hosts_.empty()) {
+                    uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
+                    for (size_t i = 0; i < moe_stream_hosts_.size(); ++i) {
+                        const int hs = moe_stream_hosts_[i];
+                        const int vs = slab_cap_slots + (int)i;
                         const HostSlot& h = host_slots[(size_t)hs];
-                        const int vs = slab_cap_slots + bank * kStreamBankSlots + (int)(i - s0);
                         SlabSlot& sl = slab_slots[(size_t)vs];
                         sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = h.kind;
-                        sl.dev.g.bits2 = h.g_bits2; sl.dev.u.bits2 = h.u_bits2; sl.dev.d.bits2 = h.d_bits2;
+                        sl.dev.g.bits2 = h.g_bits2;
+                        sl.dev.u.bits2 = h.u_bits2;
+                        sl.dev.d.bits2 = h.d_bits2;
+                        host_slots[(size_t)hs].tick = ++expert_tick;
+                        moe_stream_slots_[i] = vs;
                         rt.h2d_bcs(dev_base + (uint64_t)vs * slab_slot_stride, host_slot_ptr(hs),
                                    (size_t)slab_slot_stride, nullptr);
                         ++stat_host_hits;
                     }
-                };
-                if (n_swaves > 0) {
-                    finish_bcs_demote();
-                    queue_stream_h2d(0);
                 }
-
-                // Wave 0: VRAM hits launch IMMEDIATELY on CCS (in parallel with streaming wave 0 H2D!).
-                if (!hit_e.empty()) {
-                    std::vector<int> hit_slots(hit_e.size(), -1);
-                    for (size_t i = 0; i < hit_e.size(); ++i) {
-                        const uint64_t key = expert_key(layer, hit_e[i], cfg.routed_experts);
-                        hit_keys.insert(key);
+                if (!moe_hit_.empty()) {
+                    moe_hit_slots_.resize(moe_hit_.size());
+                    for (size_t i = 0; i < moe_hit_.size(); ++i) {
+                        const uint64_t key = expert_key(layer, moe_hit_[i], E);
+                        hit_keys_.insert(key);
                         const int s = dev_slot_map.at(key);
                         slab_slots[(size_t)s].tick = ++expert_tick;
                         slab_slots[(size_t)s].last_use_epoch = gpu_dispatch_epoch;
-                        hit_slots[i] = s;
+                        moe_hit_slots_[i] = s;
                         ++stat_vram_hits;
                     }
-                    run_wave_slots(0, hit_e.size(), hit_slots);
+                    run_wave_slots(0, moe_hit_.size(), moe_hit_slots_);
                 }
-
-                // Double-buffered zero-D2H prefill streaming waves from host_chunks -> 2x8 tail slots!
-                if (n_swaves > 0) {
-                    const auto ts0 = std::chrono::steady_clock::now();
-                    ze_event_handle_t ev_ccs[2] = {rt.copy_event(2), rt.copy_event(3)};
-                    bool ev_armed[2] = {false, false};
-                    for (size_t sw = 0; sw < n_swaves; ++sw) {
-                        const int bank = (int)(sw & 1);
-                        const size_t s0 = sw * (size_t)kStreamBankSlots;
-                        const size_t s1 = std::min(n_stream, s0 + (size_t)kStreamBankSlots);
-                        rt.sync_bcs();
-                        std::vector<int> sslots(s1 - s0);
-                        for (size_t i = s0; i < s1; ++i) {
-                            sslots[i - s0] = slab_cap_slots + bank * kStreamBankSlots + (int)(i - s0);
-                        }
-                        run_wave_slots(hit_e.size() + s0, hit_e.size() + s1, sslots);
-                        rt.ccs_barrier_signal(ev_ccs[bank]);
-                        ev_armed[bank] = true;
-                        if (sw + 1 < n_swaves) {
-                            const int nbank = (int)((sw + 1) & 1);
-                            if (ev_armed[nbank]) {
-                                rt.event_host_sync(ev_ccs[nbank]);
-                                rt.event_host_reset(ev_ccs[nbank]);
-                                ev_armed[nbank] = false;
-                            }
-                            queue_stream_h2d(sw + 1);
-                        }
-                    }
-                    for (int b = 0; b < 2; ++b) {
-                        if (ev_armed[b]) {
-                            rt.event_host_sync(ev_ccs[b]);
-                            rt.event_host_reset(ev_ccs[b]);
-                        }
-                    }
-                    gpu_synced_epoch = gpu_dispatch_epoch;
-                    const auto ts1 = std::chrono::steady_clock::now();
-                    stat_h2d_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+                if (!moe_stream_hosts_.empty()) {
+                    rt.sync_bcs();
+                    bcs_demote_live = false;
+                    run_wave_slots(moe_hit_.size(), moe_hit_.size() + moe_stream_hosts_.size(), moe_stream_slots_);
                 }
-
-                // Remaining cold/decode misses promote through persistent VRAM+RAM slab as usual.
-                if (!miss_e.empty()) {
-                    std::vector<int> miss_slots;
-                    prepare_expert_batch(layer, miss_e, miss_slots, &hit_keys);
-                    run_wave_slots(hit_e.size() + n_stream, ordered.size(), miss_slots);
+                if (!moe_miss_.empty()) {
+                    prepare_expert_batch(layer, moe_miss_, moe_miss_slots_, &hit_keys_);
+                    run_wave_slots(moe_hit_.size() + moe_stream_hosts_.size(), moe_ordered_.size(), moe_miss_slots_);
                 }
-
                 rt.launch(KD128("dsv41_moe_combine"), (uint32_t)(cfg.hidden / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
                           moe_yp, moe_ord, x4, out, cfg.hidden, topk);
                 return;
             }
         }
 
-        // General path (FP8, prefill M > 16, or tiny slab_cap_slots).
+        if (M > kSmallRows && sparse_mlp_grouped(layer, x, out, M, ids_p, w_p)) return;
+
+        // General path (FP8, tiny slab_cap_slots, or unsupported mixed expert layouts).
         rt.memset_zero(moe_acc, (size_t)M * cfg.hidden * 4);
-        std::vector<int> unique;
-        unique.reserve(ids_h.size());
+        moe_uniq_.clear();
+        moe_uniq_.reserve((size_t)P);
         std::vector<std::vector<int>> rows_by_expert;
-        if (M > 1) rows_by_expert.resize((size_t)cfg.routed_experts);
+        if (M > 1) rows_by_expert.resize((size_t)E);
         for (int m = 0; m < M; ++m) {
             for (int k = 0; k < topk; ++k) {
-                const int v = ids_h[(size_t)m * (size_t)topk + (size_t)k];
-                need(v >= 0 && v < cfg.routed_experts, "router id outside expert range");
-                unique.push_back(v);
+                const int v = ids_p[(size_t)m * (size_t)topk + (size_t)k];
+                moe_uniq_.push_back(v);
                 if (M > 1) {
                     auto& rv = rows_by_expert[(size_t)v];
                     if (rv.empty() || rv.back() != m) rv.push_back(m);
                 }
             }
         }
-        std::sort(unique.begin(), unique.end());
-        unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
-        need(!unique.empty(), "router selected no experts");
+        std::sort(moe_uniq_.begin(), moe_uniq_.end());
+        moe_uniq_.erase(std::unique(moe_uniq_.begin(), moe_uniq_.end()), moe_uniq_.end());
+        need(!moe_uniq_.empty(), "router selected no experts");
 
         const size_t row_bytes = (size_t)cfg.hidden * 2;
         const size_t max_batch = (size_t)std::max(1, slab_cap_slots);
-        std::vector<int> batch, slots;
-        for (size_t i0 = 0; i0 < unique.size(); i0 += max_batch) {
-            const size_t i1 = std::min(unique.size(), i0 + max_batch);
-            batch.assign(unique.begin() + (ptrdiff_t)i0, unique.begin() + (ptrdiff_t)i1);
+        moe_ordered_.clear();
+        for (size_t i0 = 0; i0 < moe_uniq_.size(); i0 += max_batch) {
+            const size_t i1 = std::min(moe_uniq_.size(), i0 + max_batch);
+            moe_ordered_.assign(moe_uniq_.begin() + (ptrdiff_t)i0, moe_uniq_.begin() + (ptrdiff_t)i1);
             ++gpu_dispatch_epoch;
-            prepare_expert_batch(layer, batch, slots);
-            for (size_t bi = 0; bi < batch.size(); ++bi) {
-                const int e = batch[bi];
-                const DevExpert& ep = slab_slots[(size_t)slots[bi]].dev;
+            prepare_expert_batch(layer, moe_ordered_, moe_miss_slots_);
+            for (size_t bi = 0; bi < moe_ordered_.size(); ++bi) {
+                const int e = moe_ordered_[bi];
+                const DevExpert& ep = slab_slots[(size_t)moe_miss_slots_[bi]].dev;
                 if (M == 1) {
                     expert_forward(ep, x, big1, 1);
                 } else {
@@ -1775,7 +2403,7 @@ struct Glm5NextModel::Impl {
         auto& stt = kda_state[(size_t)layer];
         launch_linear(lw.kda.qkv, x, big1, M);   // raw fused q|k|v [M,C]
         // positions for this pass were uploaded once in forward_impl (identical across layers).
-        // big2 receives both the convolved stream and then the low-rank forget stream. raw_save is big3.
+        // big2 holds the convolved stream (used directly by the recurrence), big3 the raw save rows.
         rt.launch(M <= 16 ? KG128("glm5_kda_conv_silu_bf16") : KG("glm5_kda_conv_silu_bf16"),
                   (uint32_t)((C + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                   big1, stt.conv_ring, lw.kda.conv, big2, big3, positions, C, C);
@@ -1783,25 +2411,21 @@ struct Glm5NextModel::Impl {
                   (uint32_t)((C + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                   big3, stt.conv_ring, C, M, pos);
 
-        // qkv_conv must survive while f/g projections reuse other big buffers. Copy it to x4-sized scratch;
-        // x4 is [M,H] only and too small, so use big1 (the raw input is no longer needed after conv).
-        rt.d2d(big1, big2, (size_t)M * C * 2);
-
-        launch_linear(lw.kda.f_a, x, big2, M);
-        launch_linear(lw.kda.f_b, big2, big3, M);  // a_in [M,qd]
+        launch_linear(lw.kda.f_a, x, big1, M);     // low-rank forget projection input
+        launch_linear(lw.kda.f_b, big1, big3, M);  // a_in [M,qd]
         // x2/x3 are [M,H]; b is tiny but the linear output stride is exact and independent.
         launch_linear(lw.kda.b, x, x2, M);
         rt.launch(M <= 16 ? KG128("glm5_kda_step_f32") : KG("glm5_kda_step_f32"),
                   (uint32_t)cfg.linear_num_heads, 16u, 1u, 128u, 1u, 1u,
-                  big1, big3, x2, lw.kda.a_log, lw.kda.dt_bias, stt.state, big2,
+                  big2, big3, x2, lw.kda.a_log, lw.kda.dt_bias, stt.state, big1,
                   M, cfg.linear_num_heads, cfg.linear_lower_bound, 1, 1);
 
         launch_linear(lw.kda.g_a, x, x2, M);
         launch_linear(lw.kda.g_b, x2, big3, M);    // gate [M,qd]
         rt.launch(M <= 16 ? KG128("glm5_kda_norm_gate_bf16") : KG("glm5_kda_norm_gate_bf16"),
                   (uint32_t)cfg.linear_num_heads, (uint32_t)M, 1u, 16u, 1u, 1u,
-                  big2, big3, lw.kda.o_norm, big1, cfg.linear_num_heads, cfg.rms_norm_eps);
-        launch_linear(lw.kda.o, big1, out, M);
+                  big1, big3, lw.kda.o_norm, big2, cfg.linear_num_heads, cfg.rms_norm_eps);
+        launch_linear(lw.kda.o, big2, out, M);
     }
 
     static float bf16_to_float(uint16_t v) {
@@ -1902,9 +2526,19 @@ struct Glm5NextModel::Impl {
                   big1, lw.sparse.kv_b, big3, Hh);
         const int nc = kg * cfg.index_kpool + cfg.index_kpool - 1;
         const float scale = 1.0f / std::sqrt((float)cfg.qk_head_dim);
-        rt.launch(rt.get_kernel(mod_ds128, "dsv41_sparse_attn"), (uint32_t)((Hh + 15) / 16), (uint32_t)M, 1u,
-                  256u, 1u, 1u, big3, stt.kv, stt.kv, sink_neg, topk_phys, topk_phys,
-                  big1, Hh, opt.max_seq_len, 0, nc, scale);
+        if (M <= kMaxVerify && Dlat == 512 && sa_split_k && sa_split_s2 && sa_mid_o && sa_mid_ml) {
+            const int nseg = std::max(1, (nc + 127) / 128);
+            rt.launch(sa_split_k, (uint32_t)((Hh + 15) / 16), (uint32_t)M, (uint32_t)nseg, 256u, 1u, 1u,
+                      big3, stt.kv, stt.kv, topk_phys, topk_phys, sa_mid_o, sa_mid_ml,
+                      Hh, opt.max_seq_len, 0, nc, nseg, scale);
+            rt.launch(sa_split_s2, (uint32_t)Hh, (uint32_t)M, 1u, 128u, 1u, 1u,
+                      sa_mid_o, sa_mid_ml, sink_neg, big1, Hh, nseg);
+        } else {
+            rt.launch(sparse_attn_k ? sparse_attn_k : rt.get_kernel(mod_ds128, "dsv41_sparse_attn"),
+                      (uint32_t)((Hh + 15) / 16), (uint32_t)M, 1u,
+                      256u, 1u, 1u, big3, stt.kv, stt.kv, sink_neg, topk_phys, topk_phys,
+                      big1, Hh, opt.max_seq_len, 0, nc, scale);
+        }
         rt.launch(M <= 16 ? KG128("glm5_mla_vproj_bf16") : KG("glm5_mla_vproj_bf16"),
                   1u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
                   big1, lw.sparse.kv_b, big2, Hh);
@@ -1918,7 +2552,7 @@ struct Glm5NextModel::Impl {
         if (cfg.is_linear_attention(layer)) kda_forward(layer, lw, x2, x3, M, pos);
         else sparse_forward(layer, lw, x2, x3, M, pos);
         hc_expand(x3, x_hc, x_hc2, M);
-        rt.d2d(x_hc, x_hc2, (size_t)M * kHc * cfg.hidden * 2);
+        std::swap(x_hc, x_hc2);
 
         hc_mix(lw.ffn_hc, x_hc, M);
         hc_collapse(x1, M);
@@ -1926,7 +2560,7 @@ struct Glm5NextModel::Impl {
         if (cfg.is_sparse_mlp(layer)) sparse_mlp(layer, lw, x2, x3, M);
         else dense_mlp(lw, x2, x3, M);
         hc_expand(x3, x_hc, x_hc2, M);
-        rt.d2d(x_hc, x_hc2, (size_t)M * kHc * cfg.hidden * 2);
+        std::swap(x_hc, x_hc2);
     }
 
     int finish_logits(int M, std::vector<float>* logits, bool all_logits) {
@@ -1937,14 +2571,14 @@ struct Glm5NextModel::Impl {
                       x_hc_last, x1, cfg.hidden, kHc);
             rmsnorm(x1, final_norm, x2, 1, cfg.hidden);
             launch_linear(lm_head, x2, logits_dev, 1, true);
-            std::vector<float> host((size_t)cfg.vocab);
-            rt.d2h(host.data(), logits_dev, host.size() * 4);
+            auto* host = static_cast<float*>(logits_host);
+            rt.d2h(host, logits_dev, (size_t)cfg.vocab * 4);
             rt.sync();
-            if (logits) *logits = host;
+            if (logits) logits->assign(host, host + cfg.vocab);
             int best = 0;
             float bv = -std::numeric_limits<float>::infinity();
             for (int i = 0; i < cfg.vocab; ++i) {
-                if (host[(size_t)i] > bv) { bv = host[(size_t)i]; best = i; }
+                if (host[i] > bv) { bv = host[i]; best = i; }
             }
             return best;
         }
@@ -1953,14 +2587,13 @@ struct Glm5NextModel::Impl {
                   x_hc, x1, cfg.hidden, kHc);
         rmsnorm(x1, final_norm, x2, M, cfg.hidden);
         launch_linear(lm_head, x2, logits_dev, M, true);
-        std::vector<float> host((size_t)M * (size_t)cfg.vocab);
-        rt.d2h(host.data(), logits_dev, host.size() * 4);
+        const size_t n_logits = (size_t)M * (size_t)cfg.vocab;
+        need(n_logits <= logits_host_elems, "logits host scratch overflow");
+        auto* host = static_cast<float*>(logits_host);
+        rt.d2h(host, logits_dev, n_logits * 4);
         rt.sync();
-        if (logits) {
-            logits->resize(host.size());
-            std::memcpy(logits->data(), host.data(), host.size() * 4);
-        }
-        const float* last = host.data() + ((size_t)M - 1) * (size_t)cfg.vocab;
+        if (logits) logits->assign(host, host + n_logits);
+        const float* last = host + ((size_t)M - 1) * (size_t)cfg.vocab;
         int best = 0;
         float bv = -std::numeric_limits<float>::infinity();
         for (int i = 0; i < cfg.vocab; ++i) {
@@ -1974,26 +2607,36 @@ struct Glm5NextModel::Impl {
         const int M = (int)tokens.size();
         need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
         need(start_pos >= 0 && start_pos + M <= opt.max_seq_len, "forward outside max_seq");
+        ensure_scratch_for(M);
+        const size_t hidden_elems = (size_t)M * kHc * (size_t)cfg.hidden;
         if (lb == 0) {
-            rt.h2d(ids, tokens.data(), tokens.size() * 4);
-            rt.sync();
+            auto* ih = static_cast<int32_t*>(ids_host);
+            std::memcpy(ih, tokens.data(), tokens.size() * 4);
+            rt.h2d(ids, ih, tokens.size() * 4);
             rt.launch(KD("dsv41_embed_expand"), (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                       ids, embed, x_hc, cfg.hidden);
         } else {
-            need(io && io->h.size() == (size_t)M * kHc * cfg.hidden, "pipeline stage input has wrong hidden size");
-            rt.h2d(x_hc, io->h.data(), io->h.size() * 2);
-            rt.sync();
+            if (io && io->h_pinned && io->h_pinned_elems >= hidden_elems) {
+                rt.h2d(x_hc, io->h_pinned, hidden_elems * 2);
+            } else {
+                need(io && io->h.size() == hidden_elems, "pipeline stage input has wrong hidden size");
+                rt.h2d(x_hc, io->h.data(), io->h.size() * 2);
+                rt.sync();
+            }
         }
-        pos_host_.resize((size_t)M);
-        std::iota(pos_host_.begin(), pos_host_.end(), start_pos);
-        rt.h2d(positions, pos_host_.data(), pos_host_.size() * 4);
-        rt.sync();
+        auto* ph = static_cast<int32_t*>(pos_host_pinned);
+        for (int i = 0; i < M; ++i) ph[i] = start_pos + i;
+        rt.h2d(positions, ph, (size_t)M * 4);
         for (int l = lb; l < le; ++l) layer_forward(l, layers[(size_t)l], M, start_pos);
         if (le != cfg.layers) {
             need(io, "non-final pipeline stage needs an output state");
             io->start_pos = start_pos;
-            io->h.resize((size_t)M * kHc * cfg.hidden);
-            rt.d2h(io->h.data(), x_hc, io->h.size() * 2);
+            if (io->h_pinned && io->h_pinned_elems >= hidden_elems) {
+                rt.d2h(io->h_pinned, x_hc, hidden_elems * 2);
+            } else {
+                io->h.resize(hidden_elems);
+                rt.d2h(io->h.data(), x_hc, hidden_elems * 2);
+            }
             rt.sync();
             return -1;
         }
@@ -2053,7 +2696,7 @@ Glm5NextModel::Glm5NextModel(L0Runtime& rt, const std::string& model_dir, const 
     impl_->reset_state();
 }
 
-Glm5NextModel::~Glm5NextModel() = default;
+Glm5NextModel::~Glm5NextModel() { impl_.reset(); }
 
 Glm5ValidateReport Glm5NextModel::validate(const std::string& model_dir) {
     Glm5ValidateReport out;
@@ -2131,7 +2774,8 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
     const Glm5NextConfig cfg = Glm5NextConfig::from_file(model_dir + "/config.json");
     cfg.validate();
     for (int stage = 0; stage < pp; ++stage) {
-        runtimes_.push_back(std::make_unique<L0Runtime>(devs[(size_t)stage]));
+        runtimes_.push_back(std::make_unique<L0Runtime>(devs[(size_t)stage],
+                                                         stage == 0 ? nullptr : runtimes_.front()->context_));
         runtimes_.back()->force_spirv_ = opt.force_spirv;
         Glm5NextOptions mo = opt.model;
         mo.device = devs[(size_t)stage];
@@ -2144,12 +2788,65 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
     }
 }
 
+void Glm5NextPipeline::ensure_decode_pinned(size_t elems) {
+    if (decode_pinned_ && decode_pinned_elems_ >= elems) return;
+    if (decode_pinned_) {
+        runtimes_.front()->free_host(decode_pinned_);
+        decode_pinned_ = nullptr;
+        decode_pinned_elems_ = 0;
+    }
+    if (elems == 0) return;
+    decode_pinned_ = runtimes_.front()->alloc_host(elems * 2, 64);
+    decode_pinned_elems_ = elems;
+}
+
+void Glm5NextPipeline::ensure_prefill_pinned(size_t slots, size_t elems) {
+    if (pinned_ring_.size() >= slots && pinned_ring_elems_ >= elems) return;
+    for (void* p : pinned_ring_) {
+        if (p) runtimes_.front()->free_host(p);
+    }
+    pinned_ring_.clear();
+    pinned_ring_elems_ = 0;
+    if (slots == 0 || elems == 0) return;
+    pinned_ring_.reserve(slots);
+    for (size_t i = 0; i < slots; ++i) pinned_ring_.push_back(runtimes_.front()->alloc_host(elems * 2, 64));
+    pinned_ring_elems_ = elems;
+}
+
+void Glm5NextPipeline::release_pinned() {
+    if (!runtimes_.empty()) {
+        for (void* p : pinned_ring_) {
+            if (p) runtimes_.front()->free_host(p);
+        }
+        if (decode_pinned_) runtimes_.front()->free_host(decode_pinned_);
+    }
+    pinned_ring_.clear();
+    pinned_ring_elems_ = 0;
+    decode_pinned_ = nullptr;
+    decode_pinned_elems_ = 0;
+}
+
+Glm5NextPipeline::~Glm5NextPipeline() {
+    for (auto& r : runtimes_) {
+        try { r->sync(); } catch (...) {}
+    }
+    release_pinned();
+    stages_.clear();
+    while (!runtimes_.empty()) runtimes_.pop_back();   // runtimes_[0] owns the shared context
+}
+
 const Glm5NextConfig& Glm5NextPipeline::config() const { return stages_.front()->config(); }
 int Glm5NextPipeline::max_seq_len() const { return stages_.front()->max_seq_len(); }
 
 int Glm5NextPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits,
                               bool all_logits) {
     Glm5StageState io;
+    if (stages_.size() > 1) {
+        const size_t elems = (size_t)tokens.size() * kHc * (size_t)config().hidden;
+        ensure_decode_pinned(elems);
+        io.h_pinned = static_cast<uint16_t*>(decode_pinned_);
+        io.h_pinned_elems = decode_pinned_elems_;
+    }
     int tok = -1;
     for (size_t i = 0; i < stages_.size(); ++i) {
         tok = stages_[i]->forward_stage(tokens, pos, &io, logits, all_logits);
@@ -2160,16 +2857,58 @@ int Glm5NextPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::
 int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std::vector<float>* logits,
                               bool, const std::function<bool()>& abort_fn) {
     if (prompt.empty()) throw std::runtime_error("glm5_next: empty prompt");
-    int pos = 0;
-    int tok = -1;
+    const int n_prompt = (int)prompt.size();
     const int step = (chunk <= 0) ? Glm5NextModel::kMaxPrefill : std::min(chunk, Glm5NextModel::kMaxPrefill);
-    while (pos < (int)prompt.size()) {
+    const int depth = num_stages();
+    int tok = -1;
+    if (depth <= 1) {
+        int pos = 0;
+        while (pos < n_prompt) {
+            if (abort_fn && abort_fn()) return -1;
+            const int n = std::min(step, n_prompt - pos);
+            std::vector<int32_t> part(prompt.begin() + pos, prompt.begin() + pos + n);
+            const bool last = pos + n == n_prompt;
+            tok = forward(part, pos, last ? logits : nullptr, false);
+            pos += n;
+        }
+        return tok;
+    }
+    const int chunks = 1 + (n_prompt - 1) / step;
+    const size_t ring_size = (size_t)std::min(depth, chunks);
+    const size_t hidden_elems = (size_t)step * kHc * (size_t)config().hidden;
+    ensure_prefill_pinned(ring_size, hidden_elems);
+    struct Chunk {
+        std::vector<int32_t> tokens;
+        Glm5StageState io;
+    };
+    std::vector<Chunk> ring(ring_size);
+    for (size_t i = 0; i < ring.size(); ++i) {
+        ring[i].io.h_pinned = static_cast<uint16_t*>(pinned_ring_[i]);
+        ring[i].io.h_pinned_elems = pinned_ring_elems_;
+    }
+    for (int tick = 0; tick < chunks + depth - 1; ++tick) {
         if (abort_fn && abort_fn()) return -1;
-        const int n = std::min(step, (int)prompt.size() - pos);
-        std::vector<int32_t> part(prompt.begin() + pos, prompt.begin() + pos + n);
-        const bool last = pos + n == (int)prompt.size();
-        tok = forward(part, pos, last ? logits : nullptr, false);
-        pos += n;
+        const int first = std::max(0, tick - chunks + 1);
+        const int last = std::min(tick, depth - 1);
+        auto run = [&, tick](int stage) {
+            const int chunk_idx = tick - stage;
+            const int pos = chunk_idx * step;
+            Chunk& slot = ring[(size_t)chunk_idx % ring.size()];
+            if (stage == 0) {
+                const int n = std::min(step, n_prompt - pos);
+                slot.tokens.assign(prompt.begin() + pos, prompt.begin() + pos + n);
+            }
+            const bool output = stage == depth - 1 && chunk_idx == chunks - 1;
+            return stages_[(size_t)stage]->forward_stage(slot.tokens, pos, &slot.io,
+                                                         output ? logits : nullptr, false);
+        };
+        std::vector<std::future<int>> pending;
+        pending.reserve((size_t)(last - first));
+        for (int stage = first; stage < last; ++stage) {
+            pending.push_back(std::async(std::launch::async, run, stage));
+        }
+        tok = run(last);
+        for (auto& job : pending) job.get();
     }
     return tok;
 }
