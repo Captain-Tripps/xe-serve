@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
@@ -90,11 +91,26 @@ static int open_or_throw(const std::string& path, int flags, bool allow_fail) {
     return fd;
 }
 
+// O_DIRECT alignment of one open file: probe a 512 B aligned read at offset 0 (the logical sector of 512e and 4Kn
+// devices) and keep the 4 KiB default when the file system refuses it. Any probe that does not return 512 B keeps
+// 4096, so a read never relies on an alignment the file system has not accepted.
+static size_t probe_direct_align(int fd) {
+    if (fd < 0) return kMoeIoAlign;
+    void* buf = nullptr;
+    if (posix_memalign(&buf, kMoeIoAlign, 512) != 0) return kMoeIoAlign;
+    ssize_t n = -1;
+    do { n = ::pread(fd, buf, 512, 0); } while (n < 0 && errno == EINTR);
+    std::free(buf);
+    return n == 512 ? 512 : kMoeIoAlign;
+}
+
 DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores, const std::vector<std::string>& dirs,
                              const std::vector<int>& layers, const std::vector<int64_t>& rows_per_layer,
-                             DsEngramFormat fmt, size_t cache_rows, int threads)
+                             DsEngramFormat fmt, size_t cache_rows, int threads, size_t direct_align)
     : cap_(std::max<size_t>(cache_rows, 1024)) {
     if (layers.size() != rows_per_layer.size()) throw std::invalid_argument("Engram: layer / row count mismatch");
+    if (direct_align != 0 && direct_align != 512 && direct_align != kMoeIoAlign)
+        throw std::invalid_argument("Engram: direct_align must be 0 (probe), 512 or 4096");
     for (size_t i = 0; i < layers.size(); ++i) {
         const int L = layers[i];
         const std::string wn = "layers." + std::to_string(L) + ".engram.embed.weight";
@@ -146,6 +162,8 @@ DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores,
             owned_fds_.push_back(t.sfd_buf);
             t.sfd_dir = open_or_throw(sp, O_RDONLY | O_DIRECT, true);
             if (t.sfd_dir >= 0) owned_fds_.push_back(t.sfd_dir);
+            t.align_w = direct_align ? direct_align : probe_direct_align(t.fd_dir);
+            t.align_s = direct_align ? direct_align : probe_direct_align(t.sfd_dir);
             direct_ = direct_ && t.fd_dir >= 0 && t.sfd_dir >= 0;
         } else {
             if (!have_lm4) throw std::runtime_error("Fail-closed: --engram-format lm4 but " + ds_engram_lm4_filename(L) + " is in none of the searched directories");
@@ -163,6 +181,7 @@ DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores,
             t.where = lm4;
             t.fd_dir = open_or_throw(lm4, O_RDONLY | O_DIRECT, true);
             if (t.fd_dir >= 0) owned_fds_.push_back(t.fd_dir);
+            t.align_w = direct_align ? direct_align : probe_direct_align(t.fd_dir);
             direct_ = direct_ && t.fd_dir >= 0;
         }
         tables_.push_back(t);
@@ -210,16 +229,16 @@ uint32_t DsEngramStore::take_slot() {
     return (uint32_t)best;
 }
 
-static MoePreadPool::Job row_job(int fd_dir, int fd_buf, uint64_t off, size_t need, uint8_t* dst) {
+static MoePreadPool::Job row_job(int fd_dir, int fd_buf, uint64_t off, size_t need, uint8_t* dst, size_t align) {
     MoePreadPool::Job j;
     if (fd_dir >= 0) {
-        const uint64_t a = off & ~(uint64_t)(kMoeIoAlign - 1);
+        const DsEngramDirectSpan sp = ds_engram_direct_span(off, need, align);
         j.fd = fd_dir;
         j.fd_buf = fd_buf;
         j.direct = true;
-        j.off = a;
-        j.skew = (size_t)(off - a);
-        j.len = moe_align_up(j.skew + need);
+        j.off = sp.off;
+        j.skew = sp.skew;
+        j.len = sp.len;
         j.dst = nullptr;
         j.copy_to = dst - j.skew;
     } else {
@@ -275,10 +294,12 @@ void DsEngramStore::fetch(int li, const int64_t* rows, size_t n, uint8_t* codes,
         ++misses_;
         uint8_t* dst = cache_.data() + (size_t)s * kSlot;   // [payload][8 scales]
         if (t.fmt == DsEngramFormat::Lm4) {
-            jobs.push_back(row_job(t.fd_dir, t.fd_buf, t.w_off + (uint64_t)r * (pb + kScaleBytes), pb + kScaleBytes, dst));
+            jobs.push_back(row_job(t.fd_dir, t.fd_buf, t.w_off + (uint64_t)r * (pb + kScaleBytes), pb + kScaleBytes, dst,
+                                   t.align_w));
         } else {
-            jobs.push_back(row_job(t.fd_dir, t.fd_buf, t.w_off + (uint64_t)r * pb, pb, dst));
-            jobs.push_back(row_job(t.sfd_dir, t.sfd_buf, t.s_off + (uint64_t)r * kScaleBytes, kScaleBytes, dst + pb));
+            jobs.push_back(row_job(t.fd_dir, t.fd_buf, t.w_off + (uint64_t)r * pb, pb, dst, t.align_w));
+            jobs.push_back(row_job(t.sfd_dir, t.sfd_buf, t.s_off + (uint64_t)r * kScaleBytes, kScaleBytes, dst + pb,
+                                   t.align_s));
         }
         fill.push_back({i, s});
     }

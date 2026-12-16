@@ -468,6 +468,78 @@ kernel void dsv41_hc_mix_sinkhorn(const global ushort* x, const global float* fn
     if (get_sub_group_id() == 0) dsv41_sinkhorn_sg(mixes, hc_scale, hc_base, pre, post, comb, t, D, norm_eps, hc_eps, iters);
 }
 
+// Split-D mHC mixes for calls of <= 3 rows: G = 16 work-groups of 256 work-items (16 sub-groups each) per token
+// replace the single work-group of dsv41_hc_mix_sinkhorn, so 256 sub-groups run on 16 Xe2 cores instead of 16 on one.
+// Work-group g owns the 16 residue classes i % 256 in [16 g, 16 g + 15]: lane r of sub-group sg accumulates the 1 / 16
+// slice of the 25 dot products (j = sg and, when sg <= 8, j = sg + 16) in the same increasing-i order as lane
+// 16 g + r of dsv41_hc_mix_sinkhorn and reduces its 16 lanes with the same sub_group_reduce_add. Stage 2 adds the 16
+// partials of each value in ascending g order, then runs the same Sinkhorn, so pre, post and comb are unchanged bit
+// for bit while the FP32 matrix is read by 16 cores in parallel. G must be 16 (the 16 sub-groups cover 256 lanes).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_hc_mix_split_p1(const global ushort* x, const global float* fn, global float* partials,
+                                  const int D, const int G) {
+    const int g = get_group_id(0);
+    const int t = get_group_id(1);
+    const int sg = get_sub_group_id();
+    const int r = get_sub_group_local_id();
+    const int j0 = sg;
+    const int j1 = sg + 16;
+    const int base = g * 16 + r;
+    const global ushort* xr = x + (size_t)t * D;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (j1 <= MIX) {
+        if (j1 == MIX) {
+            #pragma unroll 4
+            for (int i = base; i < D; i += 256) {
+                const float v = bf2f(xr[i]);
+                acc0 += v * fn[(size_t)j0 * D + i];
+                acc1 += v * v;
+            }
+        } else {
+            #pragma unroll 4
+            for (int i = base; i < D; i += 256) {
+                const float v = bf2f(xr[i]);
+                acc0 += v * fn[(size_t)j0 * D + i];
+                acc1 += v * fn[(size_t)j1 * D + i];
+            }
+        }
+        const float s0 = sub_group_reduce_add(acc0);
+        const float s1 = sub_group_reduce_add(acc1);
+        if (r == 0) {
+            global float* out = partials + ((size_t)t * G + g) * (MIX + 1);
+            out[j0] = s0;
+            out[j1] = s1;
+        }
+    } else {
+        #pragma unroll 4
+        for (int i = base; i < D; i += 256) {
+            const float v = bf2f(xr[i]);
+            acc0 += v * fn[(size_t)j0 * D + i];
+        }
+        const float s0 = sub_group_reduce_add(acc0);
+        if (r == 0) partials[((size_t)t * G + g) * (MIX + 1) + j0] = s0;
+    }
+}
+
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_hc_mix_split_p2(const global float* partials, const global float* hc_scale,
+                                  const global float* hc_base, global float* pre, global float* post,
+                                  global float* comb, const int D, const float norm_eps, const float hc_eps,
+                                  const int iters, const int G) {
+    const int t = get_group_id(0);
+    const int lid = get_local_id(0);
+    local float mixes[MIX + 1];
+    if (lid <= MIX) {
+        float s = 0.0f;
+        for (int g = 0; g < G; ++g) s += partials[((size_t)t * G + g) * (MIX + 1) + lid];
+        mixes[lid] = s;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (get_sub_group_id() == 0) dsv41_sinkhorn_sg(mixes, hc_scale, hc_base, pre, post, comb, t, D, norm_eps, hc_eps, iters);
+}
+
 // Share each FP32 matrix load across four tokens, preserving the one-token
 // accumulation and subgroup reduction order.
 __attribute__((reqd_work_group_size(256, 1, 1)))

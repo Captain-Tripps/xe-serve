@@ -1219,6 +1219,16 @@ void DeepseekV41Model::init(const std::string& model_dir) {
             k_sa_split_ = rt_->get_kernel(mod_128_, "dsv41_sparse_attn_split");
             k_sa_split_s2_ = rt_->get_kernel(mod_128_, "dsv41_sparse_attn_split_s2");
         }
+        if (const char* e = std::getenv("XE_DSV41_HC_SPLIT"); e && e[0] != '\0') {
+            const std::string es(e);
+            if (es != "0" && es != "1") throw std::runtime_error("Fail-closed: XE_DSV41_HC_SPLIT must be 0 or 1 (got '" + es + "')");
+            hc_split_ = es == "1";
+        }
+        if (hc_split_) {
+            const bool p1 = rt_->try_get_kernel(mod_, "dsv41_hc_mix_split_p1") != nullptr;
+            const bool p2 = rt_->try_get_kernel(mod_, "dsv41_hc_mix_split_p2") != nullptr;
+            hc_split_ = p1 && p2;
+        }
         if (cfg_.is_exl3) load_exl3_kernels();
         use_bcs_ = rt_->init_copy_engine(7);
         {
@@ -4586,6 +4596,10 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     void* xa = buf("x_a", n_in * H * 2);
     void* xn = buf("x_n", n_in * H * 2);
     void* sub = buf("x_sub", n_in * H * 2);
+    // Split-D mHC partials [S, 16, 25] FP32 for the <= 3-row split path (fixed 3-row size, 4.8 KiB).
+    constexpr uint32_t kHcSplitG = 16;
+    constexpr int kHcMixVals = 25;   // 24 mix weights + the norm square (MIX + 1 in the kernel)
+    void* hc_part = hc_split_ ? buf("hc_split", (size_t)3 * kHcSplitG * kHcMixVals * 4) : nullptr;
 
     void* d_mean_pm = nullptr;
     void* d_mean_tmp = nullptr;
@@ -4696,10 +4710,15 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
         // attention sub-block
         auto th0 = pclock::now();
         auto mix = [&](void* fn, void* scale, void* base, void* pre, void* post, void* comb) {
-            if (Sq >= 1024)
+            if (Sq >= 4)
                 rt_->launch(K("dsv41_hc_mix_sinkhorn_x4"), (uint32_t)((Sq + 3) / 4), 1, 1, 256, 1, 1,
                             h_q, fn, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, Sq);
-            else
+            else if (hc_split_ && Sq > 0) {
+                rt_->launch(K("dsv41_hc_mix_split_p1"), kHcSplitG, (uint32_t)Sq, 1, 256, 1, 1,
+                            h_q, fn, hc_part, hcH, (int)kHcSplitG);
+                rt_->launch(K("dsv41_hc_mix_split_p2"), (uint32_t)Sq, 1, 1, 32, 1, 1,
+                            hc_part, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn, (int)kHcSplitG);
+            } else
                 rt_->launch(K("dsv41_hc_mix_sinkhorn"), (uint32_t)Sq, 1, 1, 256, 1, 1,
                             h_q, fn, scale, base, pre, post, comb, hcH, c.norm_eps, c.hc_eps, c.sinkhorn);
         };

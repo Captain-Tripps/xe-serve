@@ -485,6 +485,10 @@ private:
     bool sa_split_ = true;
     ze_kernel_handle_t k_sa_split_ = nullptr;      // dsv41_sparse_attn_split (128-GRF build)
     ze_kernel_handle_t k_sa_split_s2_ = nullptr;   // dsv41_sparse_attn_split_s2
+    // Split-D mHC mixes for calls of <= 3 rows (dsv41_hc_mix_split_p1 / _p2; XE_DSV41_HC_SPLIT=0 keeps
+    // dsv41_hc_mix_sinkhorn). The split keeps the reference lane and sub-group reduction order, so pre, post and comb
+    // are bit-identical.
+    bool hc_split_ = true;
     ze_module_handle_t mod_exl3_ = nullptr;
     ze_module_handle_t mod_exl3_128_ = nullptr;
     ze_kernel_handle_t k_exl3_in_f16_ = nullptr;

@@ -167,15 +167,16 @@ TARGETS = [
      )),
     # DeepSeek-V4.1-Flash: one source, two GRF budgets; every kernel must be spill-free in both builds.
     # Kernel counts include Intel_Symbol_Table_Void_Program for the math builtins.
-    # 49 = 48 kernels + Intel_Symbol_Table_Void_Program (includes DSpark fused Markov/init/r4 + MoE SwiGLU+rot + 1-launch repack
-    # + split-KV sparse attention dsv41_sparse_attn_split / dsv41_sparse_attn_split_s2).
+    # 51 = 49 kernels + Intel_Symbol_Table_Void_Program (includes DSpark fused Markov/init/r4 + MoE SwiGLU+rot + 1-launch repack
+    # + split-KV sparse attention dsv41_sparse_attn_split / dsv41_sparse_attn_split_s2 + split-D mHC mixes
+    # dsv41_hc_mix_split_p1 / dsv41_hc_mix_split_p2).
     ("deepseek_v41_ops", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     49, True, None),
+     51, True, None),
     # One 8-head group per subgroup on the narrower register file.
     ("deepseek_v41_ops_decode128", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DDSV41_GRF128",
-     49, False, ("dsv41_",)),
+     51, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
