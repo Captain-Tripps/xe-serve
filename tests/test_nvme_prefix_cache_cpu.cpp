@@ -10,6 +10,7 @@
 #include "../src/qwen4_nvme_prefix_cache.hpp"
 #include "../src/qwen4_pd_protocol.hpp" // both headers share xe_crc32c: including both must not collide
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -751,6 +752,125 @@ static void test_cli_and_env_validation() {
     CHECK(cli_value("prefix-cache-nvme-gb") == CliValue::Integer);
 }
 
+// ---------------------------------------------------------------------------
+// 7. CRC32C exactness: check vector, unaligned/random sizes vs scalar reference,
+//    incremental chaining, and SSE4.2 dispatch/fallback equality.
+// ---------------------------------------------------------------------------
+static uint32_t crc32c_scalar_ref(const uint8_t* data, size_t len, uint32_t init = 0) {
+    static const std::array<uint32_t, 256> tbl = []() {
+        std::array<uint32_t, 256> out{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b) c = (c & 1u) ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
+            out[i] = c;
+        }
+        return out;
+    }();
+    uint32_t c = ~init;
+    for (size_t i = 0; i < len; ++i) c = tbl[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
+    return ~c;
+}
+
+static void test_crc32c_exactness() {
+    const uint8_t check_vec[9] = {'1','2','3','4','5','6','7','8','9'};
+    CHECK(xe_crc32c(check_vec, 9) == 0xE3069283u);
+    CHECK(xe_crc32c(check_vec, 9, 0x12345678u) == crc32c_scalar_ref(check_vec, 9, 0x12345678u));
+    CHECK(xe_crc32c(std::span<const uint8_t>(check_vec, 9)) == 0xE3069283u);
+
+    // Empty input is identity on init, including null pointer with zero length.
+    CHECK(xe_crc32c(nullptr, 0) == 0u);
+    CHECK(xe_crc32c(nullptr, 0, 0xDEADBEEFu) == 0xDEADBEEFu);
+    CHECK(xe_crc32c(std::span<const uint8_t>{}) == 0u);
+    CHECK(xe_crc32c(std::span<const uint8_t>{}, 0xCAFEBABEu) == 0xCAFEBABEu);
+
+    const bool hw = crc32c_detail::sse42_available();
+    std::printf("  CRC32C dispatch: %s\n", hw ? "SSE4.2 hardware" : "slice-by-16 software");
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    CHECK(hw == (__builtin_cpu_supports("sse4.2") != 0));
+    if (__builtin_cpu_supports("sse4.2")) CHECK(hw); // this host must take the SSE4.2 path
+#else
+    CHECK(!hw);
+#endif
+
+    const size_t lengths[] = {
+        0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33,
+        63, 64, 65, 95, 96, 97, 127, 128, 129, 255, 256, 257, 511, 512, 513,
+        1023, 1024, 1025, 4095, 4096, 4097, 65535, 65536, 65537};
+    const size_t offsets[] = {0, 1, 3, 7, 8, 9, 15, 16, 17, 31};
+    size_t case_idx = 0;
+    bool all_match_ref = true;
+    bool all_hw_eq_sw = true;
+    bool all_init_match = true;
+    for (size_t len : lengths) {
+        for (size_t off : offsets) {
+            auto buf = pattern_bytes(len + 32, 0xC0FFEEu + static_cast<uint32_t>(case_idx++));
+            const uint8_t* p = buf.data() + off;
+            const uint32_t ref = crc32c_scalar_ref(p, len);
+            const uint32_t got = xe_crc32c(p, len);
+            const uint32_t sw = crc32c_detail::crc32c_software(p, len);
+            if (got != ref) all_match_ref = false;
+            if (sw != ref) all_match_ref = false;
+            if (got != sw) all_hw_eq_sw = false;
+            const uint32_t init = 0x9E3779B9u ^ static_cast<uint32_t>(case_idx * 2654435761u);
+            if (xe_crc32c(p, len, init) != crc32c_scalar_ref(p, len, init) ||
+                crc32c_detail::crc32c_software(p, len, init) != crc32c_scalar_ref(p, len, init)) {
+                all_init_match = false;
+            }
+        }
+    }
+    CHECK(all_match_ref);
+    CHECK(all_hw_eq_sw);
+    CHECK(all_init_match);
+
+    // Random sizes/offsets and 1 MiB multi-block span (exercises 32-byte unroll + 16-byte fallback).
+    uint32_t rng = 0x13579BDFu;
+    bool all_random_match = true;
+    for (int i = 0; i < 200; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        const size_t len = rng % 4097u;
+        rng = rng * 1664525u + 1013904223u;
+        const size_t off = rng % 32u;
+        auto buf = pattern_bytes(len + off, 0x51ED270Bu + static_cast<uint32_t>(i));
+        const uint8_t* p = buf.data() + off;
+        const uint32_t ref = crc32c_scalar_ref(p, len);
+        if (xe_crc32c(p, len) != ref ||
+            crc32c_detail::crc32c_software(p, len) != ref ||
+            xe_crc32c(std::span<const uint8_t>(p, len)) != ref) {
+            all_random_match = false;
+        }
+    }
+    CHECK(all_random_match);
+
+    auto big = pattern_bytes((1u << 20) + 37u, 0xA5A5F00Du);
+    CHECK(xe_crc32c(big.data(), big.size()) == crc32c_scalar_ref(big.data(), big.size()));
+    CHECK(crc32c_detail::crc32c_software(big.data(), big.size()) ==
+          crc32c_scalar_ref(big.data(), big.size()));
+
+    // Incremental chaining (including zero-length chunks) must equal one-shot.
+    const size_t chunk_pattern[] = {0, 1, 1, 2, 3, 5, 8, 13, 16, 31, 64, 127, 256, 511, 1024, 4096};
+    bool incremental_ok = true;
+    for (size_t len : {size_t{1}, size_t{15}, size_t{16}, size_t{31}, size_t{32}, size_t{33},
+                       size_t{511}, size_t{10000}, size_t{200003}}) {
+        auto buf = pattern_bytes(len + 7, 0x31415926u + static_cast<uint32_t>(len));
+        const uint8_t* p = buf.data() + 3;
+        for (uint32_t init : {0u, 0x89ABCDEFu}) {
+            uint32_t crc = init;
+            size_t pos = 0, ci = 0;
+            while (pos < len) {
+                size_t take = chunk_pattern[ci++ % std::size(chunk_pattern)];
+                if (take > len - pos) take = len - pos;
+                crc = xe_crc32c(p + pos, take, crc);
+                pos += take;
+            }
+            if (crc != crc32c_scalar_ref(p, len, init)) incremental_ok = false;
+        }
+        // One-shot span with nonzero seed equals scalar reference.
+        if (xe_crc32c(std::span<const uint8_t>(p, len), 0x77777777u) !=
+            crc32c_scalar_ref(p, len, 0x77777777u)) incremental_ok = false;
+    }
+    CHECK(incremental_ok);
+}
+
 int main() {
     SECTION("Round-trip XEP3 spill & reload (BF16, INT8, k8v4, GDN BF16 S_state, restart)",
             test_round_trip_all_formats);
@@ -764,6 +884,8 @@ int main() {
             test_lru_quota_and_tmp_cleanup);
     SECTION("Strict CLI & env validation (--prefix-cache-nvme-dir / --prefix-cache-nvme-gb)",
             test_cli_and_env_validation);
+    SECTION("CRC32C exactness: check vector, unaligned/random sizes, incremental chain, SSE4.2 fallback equality",
+            test_crc32c_exactness);
 
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;

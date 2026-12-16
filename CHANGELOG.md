@@ -6,6 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added
+- **XEP3 prefix-cache CRC32C acceleration (`src/crc32c.hpp`):** `xe_crc32c` now dispatches at runtime to x86-64 SSE4.2 `crc32` instructions (32-byte unrolled) with a portable slice-by-16 table fallback and immutable `constexpr` tables; both paths match the scalar reference on the check vector, unaligned and random sizes, and incremental chaining. CPU microbench `0.56 -> 11.55 GB/s` (`~20.6x`) on SSE4.2; on Arc A770M, 15K-token NVMe prefix restore TTFT `857.7 -> 434.5 ms` (restore overhead `~640 -> 216 ms`), 45-58K Tier-3 restore `2643 -> 1669 ms` / `1779 -> 848 ms`, and parallel 3-subagent workloads `7.49 -> 7.08 s` (A) / `8.61 -> 7.44 s` (C) with exact output hashes. Tests: CRC32C exactness suite in `tests/test_nvme_prefix_cache_cpu.cpp`.
+
+---
+
 ## [0.15.0] - 2026-12-15
 
 > **Native EXL3 on all seven engines (incl. DeepSeek-V4.1-Flash 748B/763B) + native DeepSeek DSML tool calling + Glimpse v1 drafter + `xe-serve launcher` Web UI + O11y-1 Flash + context compaction signals, new kernel pack required.** `v0.15.0` needs `xe-serve-kernels-v0.15.0.tar.gz`, SHA-256 `3a5bae0fa52f925b40afb34d8e6af26b38f257ddabcde42064ac0357b42819ee`: `93` required files (`31` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 32nd module `qwen3_verify_shared_kv` is optional, `96` files total in the pack). All `32` modules build with `0 B` spill on `bmg_g21` and `bmg_g31` and pass the load-time `spillMemSize == 0` gate. Upgrade steps: [`docs/AGENT-UPGRADE-v0.15.0.md`](docs/AGENT-UPGRADE-v0.15.0.md). XeBit checkpoints keep working. Every figure below uses real model-card sampling unless it says `ndiff`; `VRAM-cap sim on B70` marks capped runs.
