@@ -5715,12 +5715,41 @@ uint64_t ds_host_mem_available_bytes() {
     throw std::runtime_error("deepseek_v41: cannot read MemAvailable from /proc/meminfo");
 }
 
-DsPipelinePlan ds_plan_pipeline(const DsPipelinePlanInput& in, int pp) {
+void ds_yoco_check_stages(const DeepseekV41Config& c, const DsYocoOptions& o, const std::vector<int>& begin,
+                          const std::vector<int>& end, int max_seq) {
+    if (begin.size() != end.size() || begin.empty()) throw std::runtime_error("deepseek_v41: bad stage layout");
+    const std::vector<int> from = ds_yoco_layer_from(c, max_seq, o);
+    if (from.empty()) return;
+    for (const int chunk : {max_seq, (max_seq + 1) / 2}) {
+        for (int pos = 0; pos < max_seq; pos += chunk) {
+            const int S = std::min(chunk, max_seq - pos);
+            int prev_out = 0;
+            for (size_t k = 0; k < begin.size(); ++k) {
+                const DsYocoStageRows r = ds_yoco_stage_rows(c, from, begin[k], end[k], pos, S);
+                if (k > 0 && r.in != prev_out)
+                    throw std::runtime_error("Fail-closed: deepseek_v41 stage starting at layer " + std::to_string(begin[k]) +
+                                             " reads from row " + std::to_string(r.in) + " but the stage before it hands over from row " +
+                                             std::to_string(prev_out) + " under the YOCO row plan");
+                prev_out = r.out;
+            }
+        }
+    }
+}
+
+DsPipelinePlan ds_plan_pipeline(const DsPipelinePlanInput& in, int pp, int split) {
     const int L = (int)in.layer_bytes.size(), D = (int)in.device_cap.size();
     if (L < 1 || (int)in.layer_dense.size() != L) throw std::runtime_error("deepseek_v41 pipeline: bad layer sizes");
     if (D < 1) throw std::runtime_error("deepseek_v41 pipeline: no device");
     if (pp < 0 || pp > D) throw std::runtime_error("deepseek_v41 pipeline: --pp " + std::to_string(pp) + " but " + std::to_string(D) + " device(s)");
     if (pp > L) throw std::runtime_error("deepseek_v41 pipeline: more stages than layers");
+    if (split != 0) {
+        if (split < 1 || split > L - 1)
+            throw std::runtime_error("Fail-closed: XE_DSV41_PP_SPLIT must be a layer in [1, " + std::to_string(L - 1) + "] (got " +
+                                     std::to_string(split) + ")");
+        if (pp != 0 && pp != 2)
+            throw std::runtime_error("Fail-closed: XE_DSV41_PP_SPLIT cuts a two-stage pipeline, but --pp is " + std::to_string(pp));
+        if (D < 2) throw std::runtime_error("Fail-closed: XE_DSV41_PP_SPLIT needs two devices, but " + std::to_string(D) + " is visible");
+    }
     auto build = [&](int N) {
         DsPipelinePlan p;
         p.stages = N;
@@ -5743,6 +5772,7 @@ DsPipelinePlan ds_plan_pipeline(const DsPipelinePlanInput& in, int pp) {
             const int b = l;
             const int max_end = L - (N - 1 - k);
             if (k == N - 1) l = L;
+            else if (split != 0) l = split;   // a forced cut always builds two stages
             else {
                 do { acc += (double)in.layer_bytes[(size_t)l]; ++l; }
                 while (l < max_end && acc + 0.5 * (double)in.layer_bytes[(size_t)l] <= share * total);
@@ -5768,6 +5798,7 @@ DsPipelinePlan ds_plan_pipeline(const DsPipelinePlanInput& in, int pp) {
         }
         return p;
     };
+    if (split != 0) return build(2);
     if (pp > 0) return build(pp);
     for (int N = 1; N <= std::min(D, L); ++N) {
         uint64_t cap = 0, all = in.first_extra + in.last_extra;
@@ -6035,7 +6066,13 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
         const uint64_t tot = rt->total_vram_bytes_;
         in.device_cap.push_back(tot > planning_reserve ? tot - planning_reserve : 0);
     }
-    plan_ = ds_plan_pipeline(in, opt.pp);
+    pp_split_ = dsv41_parse_env_int("XE_DSV41_PP_SPLIT", std::getenv("XE_DSV41_PP_SPLIT"), 0, 1, L - 1);
+    plan_ = ds_plan_pipeline(in, opt.pp, pp_split_);
+    if (pp_split_ > 0) {
+        ds_yoco_check_stages(cfg, yoco_, plan_.begin, plan_.end, opt.model.max_seq_len);
+        std::fprintf(stderr, "[dsv41-pp] XE_DSV41_PP_SPLIT=%d: stage 0 runs layers 0-%d, stage 1 layers %d-%d\n", pp_split_,
+                     pp_split_ - 1, pp_split_, L - 1);
+    }
     rts_.resize((size_t)plan_.stages);   // devices beyond the plan are released
 
     // host budget for the expert host tiers, shared by the stages that offload, by their missing bytes

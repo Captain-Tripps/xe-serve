@@ -821,7 +821,15 @@ struct DsPipelinePlan {
 };
 // pp > 0: exactly pp stages on the first pp devices. pp == 0 (auto): the fewest leading devices whose combined
 // capacity holds everything resident, else every device. Throws when a stage cannot hold its dense weights.
-DsPipelinePlan ds_plan_pipeline(const DsPipelinePlanInput& in, int pp);
+// split > 0 (XE_DSV41_PP_SPLIT): two stages, layers [0, split) and [split, L), in place of the capacity-share cut.
+// Fails closed unless 1 <= split <= L - 1, pp is 0 or 2 and two devices exist; the dense-weight check still applies.
+DsPipelinePlan ds_plan_pipeline(const DsPipelinePlanInput& in, int pp, int split = 0);
+// Dry run of the YOCO row plan on the stages [begin[k], end[k]) for a prompt of max_seq tokens, prefilled whole and in
+// two chunks: ds_yoco_stage_rows() for every stage and call, plus the hand-off rule the engine checks (a stage reads
+// from the row the stage before it hands over). Throws the same fail-closed errors a prefill would, before any weight
+// is loaded. No effect when the options skip no row.
+void ds_yoco_check_stages(const DeepseekV41Config& c, const DsYocoOptions& o, const std::vector<int>& begin,
+                          const std::vector<int>& end, int max_seq);
 
 // Largest prefill chunk (rows per forward call). Every kernel and host offset stays below 2^31 elements at this size
 // (H = 5120, hc = 4: h rows * hc * H = 1.01e9 at 49152).
@@ -868,7 +876,11 @@ public:
     const DeepseekV41Config& config() const { return stages_.front()->config(); }
     int max_seq_len() const { return stages_.front()->max_seq_len(); }
     // Rows the decoder layers run in the next prefill() (fails closed like the option at construction).
-    void set_yoco(const DsYocoOptions& o) { ds_yoco_check(config(), o); yoco_ = o; }
+    void set_yoco(const DsYocoOptions& o) {
+        ds_yoco_check(config(), o);
+        if (pp_split_ > 0) ds_yoco_check_stages(config(), o, plan_.begin, plan_.end, max_seq_len());
+        yoco_ = o;
+    }
     int num_stages() const { return (int)stages_.size(); }
     DeepseekV41Model& stage(int i) { return *stages_.at((size_t)i); }
     const DsPipelinePlan& plan() const { return plan_; }
@@ -888,6 +900,9 @@ private:
     std::vector<std::unique_ptr<DeepseekV41Model>> stages_;
     std::vector<int> stage_dev_;
     DsPipelinePlan plan_;
+    // XE_DSV41_PP_SPLIT: first layer of stage 1 of a two-stage pipeline (0: the planner's capacity-share cut). Opt-in,
+    // to move layers between two cards whose stages see different expert miss rates.
+    int pp_split_ = 0;
     DsYocoOptions yoco_;
     DsStageState io_;
     // XE_DSV41_DEC_STATS: 0 off, 1 one "[dsv41-dec-stats]" line per generation (at the next prefill and at teardown)
