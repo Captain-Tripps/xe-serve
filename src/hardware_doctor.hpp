@@ -309,19 +309,13 @@ struct GpuSysInfo {
 };
 
 inline std::string battlemage_arch(uint32_t device) {
-    switch (device) {
-        case 0xE20Bu:
-        case 0xE20Cu:
-        case 0xE211u:
-        case 0xE212u:
-            return "bmg_g21";
-        case 0xE220u:
-        case 0xE221u:
-        case 0xE222u:
-            return "bmg_g31";
-        default:
-            return {};
-    }
+    // Match L0Runtime device-ID classification (src/l0_runtime.cpp):
+    //   0xE20x / 0xE21x -> bmg_g21 (Arc B570 / B580 / Pro B50 / Pro B60)
+    //   0xE22x          -> bmg_g31 (Arc Pro B65 / B65 Super / Pro B70, incl. 0xE223)
+    const uint32_t masked = device & 0xFFF0u;
+    if (masked == 0xE200u || masked == 0xE210u) return "bmg_g21";
+    if (masked == 0xE220u) return "bmg_g31";
+    return {};
 }
 
 inline std::vector<GpuSysInfo> scan_intel_gpus(const std::string& sys_root) {

@@ -382,8 +382,18 @@ static void test_human_badges() {
     check(colored.find("\x1b[33mWARN\x1b[0m") != std::string::npos, "TTY color WARN badge when enabled");
 }
 
+static void test_battlemage_pci_ids() {
+    check(battlemage_arch(0xE202u) == "bmg_g21", "0xE202 classified as bmg_g21");
+    check(battlemage_arch(0xE20Bu) == "bmg_g21", "0xE20B classified as bmg_g21");
+    check(battlemage_arch(0xE211u) == "bmg_g21", "0xE211 classified as bmg_g21");
+    check(battlemage_arch(0xE220u) == "bmg_g31", "0xE220 classified as bmg_g31");
+    check(battlemage_arch(0xE223u) == "bmg_g31", "0xE223 (Arc Pro B70) classified as bmg_g31");
+    check(battlemage_arch(0x56A0u).empty(), "Alchemist 0x56A0 not classified as Battlemage");
+}
+
 int main() {
     test_sha256_vector();
+    test_battlemage_pci_ids();
     test_healthy_dual_b70_nvme();
     test_trap_b580_fixture();
     test_kernel_sha_mismatch();
