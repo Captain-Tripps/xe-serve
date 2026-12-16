@@ -1559,6 +1559,11 @@ void DeepseekV41Model::ep_allreduce_routed(void* acc, int S) {
     if (ep_size_ <= 1 || S <= 0) return;
     if (!ep_peer_) throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 AllReduce without peer coordinator");
     const int H = cfg_.H;
+    if (ep_peer_->p2p) {
+        // Align both CPU workers after their independent NVMe/RAM residency work so neither GPU enters the P2P
+        // spin-wait while the peer is still stalled on cold NVMe pread().
+        ep_peer_->host_barrier(2);
+    }
     if (!ep_peer_->p2p) {
         // Host-USM staging fallback when the two devices cannot reach each other's memory. Both worker threads write
         // their own pinned host tile, synchronize, add the peer tile in rank order, and upload the sum.

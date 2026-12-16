@@ -2641,7 +2641,7 @@ kernel void dsv41_ep2_ar_small_f32(
         int bail = 0;
         uint spins = 0u;
         while ((int)(atomic_load_explicit(&mf[peer], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
-            if (++spins > 2097152u) { sync[16] = 1u; bail = 1; break; }
+            if (++spins > 0x3FFFFFFFu) { sync[16] = 1u; bail = 1; break; }
         }
         bail_slm = bail;
     }
@@ -2681,7 +2681,7 @@ kernel void dsv41_ep2_barrier_peer(
     volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
     uint spins = 0u;
     while ((int)(atomic_load_explicit(&mf[peer], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
-        if (++spins > 2097152u) { sync[16] = 1u; return; }
+        if (++spins > 0x3FFFFFFFu) { sync[16] = 1u; return; }
     }
 }
 
