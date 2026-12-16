@@ -38,6 +38,8 @@
 #include "sampler.hpp"
 #include "checkpoint_inspect.hpp"
 #include "deepseek_v41_model.hpp"
+#include "glm5_next_engine.hpp"
+#include "glm5_spec.hpp"
 #include "cli_config.hpp"
 #include "env_num.hpp"
 #include "cli_repl.hpp"
@@ -6463,6 +6465,127 @@ static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const st
         [] {});
 }
 
+// GLM-5.3-Flash session. The engine is batch-1 like DeepSeek-V4.1. After the prefill the decode is the exact
+// speculative driver of src/glm5_spec.hpp: SoloSpec's echo memory and the layer-45 draft block propose, one target
+// pass verifies, and every emitted token is the one serial decoding would emit (ndiff = 0, same sampler stream).
+// Requests with a grammar, a thinking budget or logprobs take the plain serial loop.
+static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
+                            const std::vector<int>& prompt,
+                            int max_tokens,
+                            int prefill_chunk,
+                            bool stop_on_eos,
+                            const std::set<int>& eos_ids,
+                            const xe2::SamplingParams& sp,
+                            const std::string& dump_logits_path,
+                            const xe2::Glm5SpecPlan& spec_plan,
+                            const SessionIO& io = {}) {
+    auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
+    const int vocab = pipe.config().vocab;
+    const int max_seq = pipe.max_seq_len();
+    const int n_prompt = (int)prompt.size();
+    if (n_prompt < 1 || n_prompt >= max_seq) {
+        throw std::runtime_error("glm5_next: prompt must be 1.." + std::to_string(max_seq - 1) + " tokens");
+    }
+    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
+    const bool want_logits = do_sample || !dump_logits_path.empty();
+    // One plan per process; a request that selects tokens some other way than one argmax / one sampler draw per row
+    // takes the serial loop.
+    xe2::Glm5SpecPlan plan = spec_plan;
+    const bool spec_on = plan.needs_rollback() &&
+                         xe2::glm5_spec_request_ok(io.structured != nullptr, (bool)io.thinking_budget, sp.reports_logprobs());
+    if (!spec_on) {
+        plan.mode = xe2::Glm5SoloMode::Off;
+        plan.solo_k = 0;
+        plan.mtp_k = 0;
+    }
+    xe2::Sampler sampler(sp, prompt);
+    std::vector<float> logits;
+    auto t0 = std::chrono::steady_clock::now();
+    int tok = pipe.prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), prefill_chunk,
+                           want_logits ? &logits : nullptr, /*capture_mtp=*/plan.mtp_k > 0,
+                           [&]() { return io.should_abort(); });
+    if (tok < 0 && io.should_abort()) return 0;
+    const int first_argmax = tok;
+    tok = budgeted_token(io, [&] {
+        return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
+                         : tok;
+    });
+    const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!dump_logits_path.empty()) {
+        std::ofstream ofs(dump_logits_path, std::ios::binary);
+        if (!ofs) throw std::runtime_error("Cannot open --dump-logits file: " + dump_logits_path);
+        ofs.write(reinterpret_cast<const char*>(logits.data()), (size_t)vocab * sizeof(float));
+        if (!io.quiet) std::printf("[dump] Wrote %d FP32 logits to %s\n", vocab, dump_logits_path.c_str());
+    }
+    if (!io.quiet) {
+        std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n", sp.temperature, sp.top_p,
+                    sp.top_k, (unsigned long long)sp.seed, do_sample ? "sampled" : "greedy");
+        std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n", n_prompt, prefill_ms,
+                    n_prompt * 1000.0 / std::max(0.001, prefill_ms), tok);
+    }
+    std::vector<int> gen{tok};
+    bool hit_eos = false;
+    emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
+    int pos = n_prompt;
+    auto t1 = std::chrono::steady_clock::now();
+    int steps = 0;
+    xe2::Glm5SpecStats spec_stats;
+    if (spec_on) {
+        struct Target {
+            xe2::Glm5NextPipeline& p;
+            int forward(const std::vector<int32_t>& t, int at, std::vector<float>* l, bool all) { return p.forward(t, at, l, all); }
+            void rollback(int keep) { p.rollback(keep); }
+        } target{pipe};
+        xe2::Glm5SpecConfig cfg;
+        cfg.plan = plan;
+        cfg.max_tokens = max_tokens;
+        cfg.max_seq = max_seq;
+        cfg.vocab = vocab;
+        cfg.greedy = !do_sample;
+        cfg.eos = &eos_ids;
+        cfg.abort = [&]() { return io.should_abort(); };
+        auto pick = [&](const float* row) { return sampler.sample_one(row, vocab, sp); };
+        auto emit = [&](int t, bool& hit) { emit_token_if_cb(io, t, hit, is_eos(t), stop_on_eos, nullptr); };
+        if (plan.mtp_k > 0) spec_stats = xe2::glm5_spec_decode(target, pipe, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
+        else {
+            xe2::Glm5NoMtp no_mtp;
+            spec_stats = xe2::glm5_spec_decode(target, no_mtp, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
+        }
+        steps = (int)spec_stats.steps();
+    } else {
+        while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
+            if (io.should_abort()) { hit_eos = true; break; }
+            tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
+            tok = budgeted_token(io, [&] {
+                return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
+                                 : tok;
+            });
+            ++pos;
+            ++steps;
+            gen.push_back(tok);
+            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
+        }
+    }
+    const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    const int gen_after_first = (int)gen.size() - 1;
+    const double tok_s = gen_after_first > 0 && dec_ms > 0.0 ? gen_after_first * 1000.0 / dec_ms : 0.0;
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, (int)spec_stats.drafted, (int)spec_stats.accepted,
+               0, (int)spec_stats.rounds);
+    if (!io.quiet) {
+        std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s\n", gen_after_first, steps, dec_ms, tok_s);
+        if (spec_on) {
+            const std::string summary = xe2::glm5_spec_summary(plan, spec_stats, plan.mtp_k > 0 ? pipe.mtp_stats() : std::string());
+            std::fputs(summary.c_str(), stdout);
+        }
+        if (io.print_tokens) {
+            std::printf("[tokens]");
+            for (int t : gen) std::printf(" %d", t);
+            std::printf("\n");
+        }
+    }
+    return 0;
+}
+
 // DeepSeek-V4.1-Flash: prefills the prompt from position 0, then decodes across pipeline stages
 // (with native DSpark mtp.0..2 speculative decoding when dspark_k > 0 and weights are loaded).
 static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
@@ -6809,7 +6932,7 @@ static void print_usage() {
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
-        "           [--dspark N (Inkling-2 1..7; DeepSeek-V4.1 0..15)] [--suffix-draft 1..15] [--prefill-chunk N (DeepSeek-V4.1 up to 49152; Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark N (Inkling-2 1..7; DeepSeek-V4.1 0..15)] [--suffix-draft 1..15] [--prefill-chunk N (DeepSeek-V4.1 up to 49152; GLM-5.3 up to 32768; Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -7143,6 +7266,11 @@ static int run_main(int argc, char** original_argv) {
     bool set_dflash_k = false;
     std::string ngram_table_path;
     int mtp_k = 0;
+    bool mtp_k_set = false;           // --mtp-k was given (glm5_next: 0 turns the draft block off)
+    std::string mtp_weights_arg;      // --mtp-weights <dir>
+    bool solospec_flag = false;       // --solospec (glm5_next)
+    bool solospec_k_set = false;
+    int solospec_k = 0;
     std::string mtp_model_dir;
     std::string served_model_name;
     std::string host = "127.0.0.1";
@@ -7427,10 +7555,13 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--ngram-table") ngram_table_path = next_val(a, i);
         else if (a == "--ngram-residency") setenv("XE_NGRAM_RESIDENCY", next_val(a, i).c_str(), 1);
         else if (a == "--ngram-cache-mb") setenv("XE_NGRAM_CACHE_MB", next_val(a, i).c_str(), 1);
-        else if (a == "--mtp-k") mtp_k = parse_int(a, next_val(a, i));
+        else if (a == "--mtp-k") { mtp_k = parse_int(a, next_val(a, i)); mtp_k_set = true; }
+        else if (a == "--solospec") solospec_flag = true;
+        else if (a == "--solospec-k") { solospec_k = parse_int(a, next_val(a, i)); solospec_k_set = true; }
         else if (a == "--mtp-model") mtp_model_dir = next_val(a, i);
         else if (a == "--mtp-weights") {
             std::string mp = next_val(a, i);
+            mtp_weights_arg = mp;
             setenv("XE_MTP_WEIGHTS", mp.c_str(), 1);
         }
         else if (a == "--lora") {
@@ -7777,6 +7908,7 @@ static int run_main(int argc, char** original_argv) {
                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text" || qwen4_dense_type);
     const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4"); // --tp, --max-concurrent, --dflash
     const bool dsv41_type = (model_type == "deepseek_v41" || model_type == "deepseek_v41_text");
+    const bool glm5_type = (model_type == "glm5_next" || model_type == "glm5_next_text");
     if (ep_size > 1) {
         if (!dsv41_type) {
             throw std::runtime_error("Fail-closed: --ep 2 is supported on DeepSeek-V4.1 only (got model_type=" + model_type + ")");
@@ -7795,15 +7927,36 @@ static int run_main(int argc, char** original_argv) {
         }
         (void)xe2::dsv41_ep_validate(ep_size, pp_auto ? 2 : pp_size, tp_size, ep_nd, ep_explicit);
     }
-    if (!dsv41_type && (!engram_dirs.empty() || engram_format_arg != "auto" || expert_vram_slots != -1 || moe_cache_bias > 0.0f || moe_host_off)) {
-        throw std::runtime_error("--engram-dir / --engram-format / --expert-vram-slots / --moe-cache-bias / --moe-host-gb off are DeepSeek-V4.1 only (got model_type=" + model_type + ")");
+    if (!dsv41_type && !glm5_type && (!engram_dirs.empty() || engram_format_arg != "auto" || expert_vram_slots != -1 || moe_cache_bias > 0.0f || moe_host_off)) {
+        throw std::runtime_error("--engram-dir / --engram-format / --expert-vram-slots / --moe-cache-bias / --moe-host-gb off are DeepSeek-V4.1/GLM-5.3 only (got model_type=" + model_type + ")");
+    }
+    if (glm5_type && (!engram_dirs.empty() || engram_format_arg != "auto" || moe_cache_bias > 0.0f)) {
+        throw std::runtime_error("--engram-dir / --engram-format / --moe-cache-bias are DeepSeek-V4.1 only");
     }
     if (!dsv41_type && (!yoco_keep_arg.empty() || !yoco_mode_arg.empty())) {
         throw std::runtime_error("--yoco-prefill-keep / --yoco-prefill-mode are DeepSeek-V4.1 only (got model_type=" + model_type + ")");
     }
-    if (!dsv41_type && prefill_chunk > 8192) {
-        throw std::runtime_error("--prefill-chunk must be in 0..8192 (0 = auto); only DeepSeek-V4.1 accepts up to " +
-                                 std::to_string(xe2::kDsPrefillMaxChunk));
+    if (glm5_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
+        throw std::runtime_error("glm5_next supports --pp N|auto, batch 1, no --tp / --pp-split / --moe-cache-slots / --dflash / --loop");
+    }
+    if (!glm5_type && (solospec_flag || solospec_k_set)) {
+        throw std::runtime_error("--solospec / --solospec-k are supported on glm5_next only (got model_type=" + model_type + ")");
+    }
+    if (glm5_type && mtp_k_set && (mtp_k < 0 || mtp_k > xe2::kGlm5MtpMaxK)) {
+        throw std::runtime_error("--mtp-k must be in 0.." + std::to_string(xe2::kGlm5MtpMaxK) + " on glm5_next (got " + std::to_string(mtp_k) + ")");
+    }
+    if (glm5_type && !mtp_weights_arg.empty() && xe2::env_flag_on("XE_NO_MTP")) {
+        throw std::runtime_error("--mtp-weights and --no-mtp cannot be combined");
+    }
+    if (glm5_type && mtp_k_set && mtp_k > 0 && xe2::env_flag_on("XE_NO_MTP")) {
+        throw std::runtime_error("--mtp-k > 0 and --no-mtp cannot be combined");
+    }
+    if (glm5_type && prefill_chunk > 32768) {
+        throw std::runtime_error("--prefill-chunk must be in 0..32768 on GLM-5.3 (got " + std::to_string(prefill_chunk) + ")");
+    }
+    if (!dsv41_type && !glm5_type && prefill_chunk > 8192) {
+        throw std::runtime_error("--prefill-chunk must be in 0..8192 (0 = auto); DeepSeek-V4.1 accepts up to " +
+                                 std::to_string(xe2::kDsPrefillMaxChunk) + " and GLM-5.3 up to 32768");
     }
     if (dsv41_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
         throw std::runtime_error("deepseek_v41 supports --pp N|auto (not --tp / --pp-split) and --dspark 0..15, batch 1, no --moe-cache-slots / --dflash / --loop");
@@ -7879,8 +8032,8 @@ static int run_main(int argc, char** original_argv) {
         if (!moe_host_arg.empty() && moe_host_arg != "auto") {
             throw std::runtime_error("--moe-host-gb is Qwen4 MoE only; Gemma-4 does not use the Qwen4 host expert tier");
         }
-    } else if (!qwen4_moe_type && !dsv41_type && moe_cache.host_gb >= 0.0) {
-        throw std::runtime_error("--moe-host-gb is Qwen4 MoE / DeepSeek-V4.1 only (got model_type=" + model_type + ")");
+    } else if (!qwen4_moe_type && !dsv41_type && !glm5_type && moe_cache.host_gb >= 0.0) {
+        throw std::runtime_error("--moe-host-gb is Qwen4 MoE / DeepSeek-V4.1 / GLM-5.3 only (got model_type=" + model_type + ")");
     }
     if (max_concurrent > 1 && !qwen4_full_type) {
         throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe only (got model_type=" +
@@ -8074,8 +8227,8 @@ static int run_main(int argc, char** original_argv) {
     }
     const char* mtp_weights_cli = std::getenv("XE_MTP_WEIGHTS");
     if (mtp_weights_cli && mtp_weights_cli[0] != '\0') {
-        if (!qwen4_moe_type && !qwen3_hybrid_type) {
-            std::fprintf(stderr, "Error: --mtp-weights is only supported on Qwen4 MoE and Qwen3.5/Qwen3.8 hybrid (got model_type=%s)\n", model_type.c_str());
+        if (!qwen4_moe_type && !qwen3_hybrid_type && !glm5_type) {
+            std::fprintf(stderr, "Error: --mtp-weights is only supported on Qwen4 MoE, Qwen3.5/Qwen3.8 hybrid and GLM-5.3 (got model_type=%s)\n", model_type.c_str());
             return 1;
         }
         if (xe2::env_flag_on("XE_NO_MTP")) {
@@ -8086,7 +8239,7 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --mtp-weights and --dflash/--dflash2 cannot be combined\n");
             return 1;
         }
-        if (pp_size > 1) {
+        if (pp_size > 1 && !glm5_type) {  // GLM-5.3 loads the block on its last pipeline stage
             std::fprintf(stderr, "Error: --mtp-weights cannot combine with --pp > 1\n");
             return 1;
         }
@@ -8650,6 +8803,98 @@ static int run_main(int argc, char** original_argv) {
         finish_cli_io(dec);
         return rc;
     }
+    if (glm5_type) {
+        xe2::Glm5NextPipelineOptions po;
+        po.force_spirv = force_spirv;
+        if (pp_auto || (!pp_set && !device_set && devices_csv.empty())) po.pp = 0;
+        else po.pp = pp_size;
+        if (devices_csv == "all") {
+            const int nd = (int)xe2::L0Runtime::probe_devices().size();
+            for (int d = 0; d < nd; ++d) po.devices.push_back(d);
+        } else if (!devices_csv.empty()) {
+            po.devices = split_csv(devices_csv, "--devices");
+        } else if (po.pp == 1) {
+            po.devices = {device_idx};
+        } else {
+            // glm5_next --pp auto/2 means pipeline parallelism over visible cards by default (unlike --tp).
+            const int nd = (int)xe2::L0Runtime::probe_devices().size();
+            for (int d = 0; d < nd; ++d) po.devices.push_back(d);
+            if (po.devices.empty()) po.devices = {device_idx};
+        }
+        po.host_tier_disabled = moe_host_off;
+        if (!moe_host_off && moe_cache.host_gb > 0.0) po.host_budget_bytes = (uint64_t)(moe_cache.host_gb * 1073741824.0);
+        po.model.kernel_dir = kernel_dir;
+        po.model.max_seq_len = max_seq;
+        if (expert_vram_slots > 0) po.model.expert_vram_slots = expert_vram_slots;
+        po.model.host_tier_disabled = moe_host_off;
+        if (!vram_reserve_arg.empty() || std::getenv("XE_VRAM_RESERVE_MB") != nullptr) {
+            po.model.vram_reserve_bytes = xe2::vram_reserve_bytes();
+        }
+        // One speculation plan for the process, resolved before the weights load: the draft block is present with a
+        // --mtp-weights sidecar or when the checkpoint keeps layer 45, and the rollback snapshots are allocated at load.
+        // A request with a grammar, a thinking budget or logprobs still decodes serially.
+        const xe2::Glm5NextConfig glm5_cfg = xe2::Glm5NextConfig::from_file(model_dir + "/config.json");
+        const bool glm5_no_mtp = xe2::env_flag_on("XE_NO_MTP");
+        xe2::Glm5SpecCli glm5_cli;
+        glm5_cli.solospec = solospec_flag;
+        glm5_cli.solospec_k_set = solospec_k_set;
+        glm5_cli.solospec_k = solospec_k;
+        glm5_cli.mtp_k_set = mtp_k_set || glm5_no_mtp;  // --no-mtp is --mtp-k 0
+        glm5_cli.mtp_k = glm5_no_mtp ? 0 : mtp_k;
+        glm5_cli.have_block = !mtp_weights_arg.empty() || glm5_cfg.has_mtp();
+        const xe2::Glm5SpecPlan glm5_plan = xe2::glm5_resolve_spec_plan(
+            glm5_cli, std::getenv("XE_GLM5_SOLOSPEC"), std::getenv("XE_GLM5_SOLOSPEC_K"),
+            std::getenv("XE_GLM5_SOLOSPEC_ADAPTIVE_K"));
+        po.model.rollback = glm5_plan.needs_rollback();
+        po.model.mtp_weights_dir = mtp_weights_arg;
+        po.model.mtp_disable = glm5_no_mtp;  // --no-mtp: do not spend VRAM/host RAM on a bundled layer 45
+        xe2::Glm5NextPipeline pipe(model_dir, po);
+        if (glm5_plan.mtp_k > 0 && !pipe.has_mtp()) {
+            throw std::runtime_error("glm5_next: --mtp-k " + std::to_string(glm5_plan.mtp_k) +
+                                     " needs the layer-45 draft block, but the pipeline loaded none (pass --mtp-weights <sidecar_dir>)");
+        }
+        std::printf("[glm5_next] %s | %s\n", pipe.describe().c_str(), glm5_plan.describe().c_str());
+        if (serve_mode) {
+            HttpServerConfig hc;
+            hc.host = host;
+            hc.port = port;
+            hc.cors_origin = cors_origin;
+            hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
+            hc.model_family = model_type;
+            hc.device_name = "pipeline x" + std::to_string(pipe.num_stages());
+            hc.max_seq = pipe.max_seq_len();
+            hc.default_max_tokens = default_max_tokens;
+            hc.compact_threshold = compact_threshold;
+            hc.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
+            hc.sse_keep_alive_interval = sse_keep_alive_interval;
+            hc.header_timeout_seconds = header_timeout_s;
+            hc.keep_alive_idle_seconds = keep_alive_timeout_s;
+            hc.request_timeout_seconds = request_timeout_s;
+            hc.default_sampling = sp;
+            hc.model_card_top_k = model_card_top_k;
+            hc.default_thinking = enable_thinking;
+            hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+            hc.default_thinking_token_budget = thinking_token_budget;
+            hc.thinking_budget_enforced = true;
+            hc.api_key = api_key;
+            hc.idle_exit_seconds = idle_exit_seconds;
+            hc.version = XE_SERVE_VERSION;
+            return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                GenerateStats st;
+                SessionIO io = make_server_io(req, std::move(cb), st);
+                run_glm5_session(pipe, req.prompt_ids, req.max_tokens, prefill_chunk, req.stop_on_eos,
+                                 eos_ids, req.sampling, "", glm5_plan, io);
+                return st;
+            });
+        }
+        Tokenizer::StreamDecoder* dec = nullptr;
+        SessionIO io = make_cli_io(dec);
+        int rc = run_glm5_session(pipe, prompt, max_tokens, prefill_chunk, stop_on_eos, eos_ids, sp,
+                                  dump_logits_path, glm5_plan, io);
+        finish_cli_io(dec);
+        return rc;
+    }
+
     auto join_csv = [](const std::vector<int>& v) {
         std::string out;
         for (size_t i = 0; i < v.size(); ++i) out += (i ? "," : "") + std::to_string(v[i]);

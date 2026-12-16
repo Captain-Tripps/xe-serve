@@ -243,6 +243,7 @@ namespace detail {
 constexpr double kQ417Gib = 17.19, kQ365Gib = 15.33, kQ317Gib = 13.40;
 constexpr double kPleLm4Gib = 9.54, kPleInt8Gib = 19.37;
 constexpr double kDsEngramGib = 189.0, kDs225Gib = 148.0, kDs29Gib = 199.0;
+constexpr double kGlm53Exl3Gib = 96.74;
 constexpr double kDs225DiskNeed = 340.0, kDs29DiskNeed = 390.0;
 
 inline std::string fmt_gib(double v) {
@@ -515,6 +516,47 @@ inline Recipe make_deepseek_recipe(const HardwareState& hw, bool bpw29) {
     return r;
 }
 
+inline Recipe make_glm53_recipe(const HardwareState& hw) {
+    using namespace detail;
+    Recipe r;
+    r.family = "glm5_next";
+    r.id = "glm53-flash-exl3-25";
+    r.name = "GLM-5.3-Flash EXL3 2.5 bpw";
+    r.model_subdir = "GLM-5.3-Flash-EXL3-2.5bpw";
+    r.downloads.push_back({"model", "GLM-5.3-Flash EXL3 2.5 bpw (mul1)",
+                           "Mia-AiLab/GLM-5.3-Flash-EXL3-2.5bpw", "", {}, {}, r.model_subdir, kGlm53Exl3Gib, false});
+    r.disk_gb = kGlm53Exl3Gib;
+    r.speed_hint = "Not yet measured on Arc (new native glm5_next engine)";
+    r.provenance = "Fit-derived";
+    const double total_vram = hw.per_gpu_vram_gb * hw.gpus;
+    // Keep ordinary desktop/system pressure out of the expert tier. GLM-5.3 is much smaller than
+    // DeepSeek-V4.1 but still benefits from every spare GiB because cold experts stream over PCIe.
+    const int host_gb = std::max(8, std::min(static_cast<int>(std::floor(hw.host_ram_gb - 20.0)), 80));
+    r.defaults.moe_host_gb = host_gb;
+    r.defaults.max_seq = hw.gpus >= 2 ? 65536 : 32768;
+    if (hw.gpus >= 2) {
+        r.defaults.pp = "auto";
+        r.fixed_args = {"--pp", "auto", "--devices", "all"};
+    }
+    r.vram_gb = total_vram;
+    r.ram_gb = host_gb;
+    r.subtitle = "GLM-5.3 hybrid KDA/DSA MoE · no Engram sidecar · 3-tier VRAM/RAM/NVMe experts";
+    r.notes.push_back("Native engine is new: use a small prompt first and keep cold experts on local NVMe.");
+    r.notes.push_back("This EXL3 upload has no layer-45 MTP tensors, so serial target decoding is used.");
+    r.fits = total_vram >= 28.0 && hw.host_ram_gb >= 48.0;
+    r.fit_note = r.fits
+        ? "VRAM: backbone + hot experts · " + std::to_string(host_gb) + " GiB RAM: warm experts · NVMe: cold experts."
+        : "Needs >= 32 GB VRAM-class Arc (B65/B70) and >= 48 GB host RAM for practical expert streaming.";
+    if (hw.storage.disk_free_gb > 0.0 && hw.storage.disk_free_gb < kGlm53Exl3Gib + 8.0) {
+        r.fits = false;
+        r.fit_note += " Not enough free disk for the 96.74 GiB checkpoint plus runtime slack.";
+    }
+    r.storage_warning = storage_warning_for(hw.storage, true);
+    r.recommended = false;
+    r.badge = r.fits ? "Huge hybrid MoE" : "Needs more memory";
+    return r;
+}
+
 inline Recipe make_gemma_recipe(const HardwareState& hw) {
     Recipe r;
     r.id = "gemma4-12b-exl3";
@@ -643,6 +685,7 @@ inline std::vector<Recipe> build_catalog(const HardwareState& hw, const std::str
     std::vector<Recipe> out = build_qwen4_recipes(hw, card);
     out.push_back(make_deepseek_recipe(hw, false));
     out.push_back(make_deepseek_recipe(hw, true));
+    out.push_back(make_glm53_recipe(hw));
     out.push_back(make_gemma_recipe(hw));
     out.push_back(make_qwen38_recipe(hw));
     out.push_back(make_llama_recipe(hw));

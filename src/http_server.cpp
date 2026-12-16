@@ -509,6 +509,7 @@ enum class ToolFormat {
     Gemma,        // <|tool_call>call:name{...}<tool_call|>
     GemmaLegacy,  // <|call>call:name{...}<call|>
     DeepSeekDsml, // <｜DSML｜ calls><｜DSML｜ invoke name="..."><｜DSML｜ parameter ...>...</｜DSML｜ calls>
+    Glm,          // <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>
 };
 
 constexpr std::string_view kDsml = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
@@ -518,6 +519,7 @@ ToolFormat tool_format_for(const std::string& model_family, const Tokenizer& tok
         return tok.token_to_id("<|tool_call>") < 0 && tok.token_to_id("<|call>") >= 0 ? ToolFormat::GemmaLegacy
                                                                                        : ToolFormat::Gemma;
     if (model_family == "deepseek_v41" || model_family == "deepseek_v41_text") return ToolFormat::DeepSeekDsml;
+    if (model_family == "glm5_next" || model_family == "glm5_next_text") return ToolFormat::Glm;
     return ToolFormat::Qwen;
 }
 
@@ -525,6 +527,9 @@ bool is_tool_tag_token(const std::string& raw, ToolFormat fmt) {
     switch (fmt) {
         case ToolFormat::Qwen: return raw == "<tool_call>" || raw == "</tool_call>";
         case ToolFormat::DeepSeekDsml: return raw == kDsml;
+        case ToolFormat::Glm:
+            return raw == "<tool_call>" || raw == "</tool_call>" || raw == "<arg_key>" || raw == "</arg_key>" ||
+                   raw == "<arg_value>" || raw == "</arg_value>";
         case ToolFormat::Gemma:
         case ToolFormat::GemmaLegacy:
             return raw == "<|tool_call>" || raw == "<tool_call|>" || raw == "<|call>" || raw == "<call|>" ||
@@ -593,7 +598,7 @@ std::string schema_type_of_prop(const JsonVal& prop) {
     return "";
 }
 
-JsonVal coerce_tool_param_value(const std::string& raw, const std::string& declared_type) {
+JsonVal coerce_tool_param_value(const std::string& raw, const std::string& declared_type, bool preserve_nested_order = false) {
     JsonVal str_val;
     str_val.type = JsonVal::String;
     str_val.str = raw;
@@ -619,7 +624,7 @@ JsonVal coerce_tool_param_value(const std::string& raw, const std::string& decla
         if (declared_type == "null" && (trimmed == "null" || trimmed == "None")) {
             return JsonVal{};
         }
-        if (JsonParser::try_parse_strict(trimmed, parsed)) {
+        if (JsonParser::try_parse_strict(trimmed, parsed, false, preserve_nested_order ? JsonParser::Order::All : JsonParser::Order::None)) {
             if ((declared_type == "integer" || declared_type == "number") && parsed.type == JsonVal::Number) return parsed;
             if (declared_type == "boolean" && parsed.type == JsonVal::Bool) return parsed;
             if (declared_type == "array" && parsed.type == JsonVal::Array) return parsed;
@@ -636,7 +641,7 @@ JsonVal coerce_tool_param_value(const std::string& raw, const std::string& decla
     char c0 = trimmed[0];
     if (c0 == '{' || c0 == '[' || c0 == '-' || (c0 >= '0' && c0 <= '9')) {
         JsonVal parsed;
-        if (JsonParser::try_parse_strict(trimmed, parsed) && parsed.type != JsonVal::String) {
+        if (JsonParser::try_parse_strict(trimmed, parsed, false, preserve_nested_order ? JsonParser::Order::All : JsonParser::Order::None) && parsed.type != JsonVal::String) {
             return parsed;
         }
     }
@@ -721,6 +726,48 @@ bool parse_tool_call_body(const std::string& body,
         return true;
     }
     return false;
+}
+
+// GLM-5.3 XML body: the function name as bare text, then alternating <arg_key>/<arg_value> pairs.
+// String parameters are written raw by the template; non-strings are JSON. The schema decides when both parse.
+bool parse_glm_tool_call_body(const std::string& body,
+                              const std::unordered_map<std::string, ToolParamSchema>& schemas,
+                              ParsedToolCall& out) {
+    const size_t first_key = body.find("<arg_key>");
+    const std::string name = ascii_trim(body.substr(0, first_key));
+    if (name.empty() || name.find('<') != std::string::npos) return false;
+    const auto sit = schemas.find(name);
+    JsonVal args;
+    args.type = JsonVal::Object;
+    size_t cur = first_key;
+    while (cur != std::string::npos) {
+        if (cur != first_key && cur != body.find("<arg_key>", cur)) return false;
+        const size_t key_open = cur;
+        if (body.compare(key_open, 9, "<arg_key>") != 0) return false;
+        const size_t key_close = body.find("</arg_key>", key_open + 9);
+        if (key_close == std::string::npos) return false;
+        const std::string key = body.substr(key_open + 9, key_close - (key_open + 9));
+        if (key.empty()) return false;
+        const size_t val_open = key_close + 10;
+        if (body.compare(val_open, 11, "<arg_value>") != 0) return false;
+        const size_t val_close = body.find("</arg_value>", val_open + 11);
+        if (val_close == std::string::npos) return false;
+        const std::string raw = body.substr(val_open + 11, val_close - (val_open + 11));
+        std::string declared;
+        if (sit != schemas.end()) {
+            const auto pit = sit->second.param_types.find(key);
+            if (pit != sit->second.param_types.end()) declared = pit->second;
+        }
+        if (!args.obj.count(key)) args.key_order.push_back(key);
+        args.obj[key] = coerce_tool_param_value(raw, declared, true);
+        cur = val_close + 12;
+        if (cur == body.size()) break;
+        if (body.compare(cur, 9, "<arg_key>") != 0) return false;
+    }
+    if (first_key == std::string::npos && !is_all_ascii_ws(body.substr(name.size()))) return false;
+    out.name = name;
+    out.arguments_json = json_stringify_ordered(args);
+    return true;
 }
 
 // DeepSeek DSML tags: "<｜DSML｜" (or "</｜DSML｜"), optional spaces, a tag name, then '>' or, with `attrs`,
@@ -852,7 +899,7 @@ public:
             push_dsml(out);
             return out;
         }
-        const bool gemma = format_ != ToolFormat::Qwen;
+        const bool gemma = format_ == ToolFormat::Gemma || format_ == ToolFormat::GemmaLegacy;
 
         while (true) {
             if (!in_call_) {
@@ -889,7 +936,8 @@ public:
                     ParsedToolCall tc;
                     const bool valid = gemma
                         ? xe2::parse_gemma_tool_call(body, tc.name, tc.arguments_json) && schemas_.contains(tc.name)
-                        : parse_tool_call_body(body, schemas_, tc);
+                        : format_ == ToolFormat::Glm ? parse_glm_tool_call_body(body, schemas_, tc)
+                                                     : parse_tool_call_body(body, schemas_, tc);
                     if (valid) {
                         tc.index = next_index_++;
                         tc.id = make_tool_call_id();
@@ -1973,7 +2021,9 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     greq.thinking_close_id = rsplit.end_tag().empty() ? -1 : tok.token_to_id(rsplit.end_tag());
     // Tool requests: a tool call that starts before </think> also ends the reasoning block (#48).
     greq.thinking_tool_call_id =
-        (p.tools_enabled && rsplit.start_tag() == "<think>" && tool_format_for(cfg.model_family, tok) == ToolFormat::Qwen)
+        (p.tools_enabled && rsplit.start_tag() == "<think>" &&
+         (tool_format_for(cfg.model_family, tok) == ToolFormat::Qwen ||
+          tool_format_for(cfg.model_family, tok) == ToolFormat::Glm))
             ? tok.token_to_id("<tool_call>") : -1;
     if (!request_thinking_budget(tok, cfg.model_family, prompt_reasoning, req_think_budget, cfg.thinking_budget_enforced,
                                  greq.thinking_budget, e.message, greq.thinking_tool_call_id)) return false;
@@ -2234,15 +2284,20 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     // O11y-1 Flash: the template knows low, medium (its default) and xhigh; "high" renders as xhigh.
     const bool is_o11y = tok.is_o11y_flash_template() &&
                          (cfg.model_family == "qwen3_5" || cfg.model_family == "qwen3_5_text" || cfg.model_family == "qwen3_next");
+    const bool is_glm5 = cfg.model_family == "glm5_next" || cfg.model_family == "glm5_next_text";
     const std::string efforts_json = !reasoning ? "[]"
+        : is_glm5      ? "[\"off\",\"low\",\"high\",\"max\"]"
         : multi_effort ? "[\"off\",\"low\",\"high\",\"xhigh\"]"
         : is_o11y      ? "[\"off\",\"low\",\"medium\",\"high\",\"xhigh\"]"
                        : "[\"off\",\"high\"]";
     const ThinkEffort eff_def = (!reasoning || !cfg.default_thinking) ? ThinkEffort::Off : cfg.default_reasoning_effort;
-    // Without an explicit --reasoning-effort the O11y template renders its medium default.
+    // Without an explicit --reasoning-effort the O11y template renders its medium default; GLM renders Max.
     const std::string eff_def_name = (is_o11y && eff_def != ThinkEffort::Off &&
                                       (!cfg.default_effort_explicit || cfg.default_effort_medium))
-                                         ? std::string("medium") : think_effort_name(eff_def);
+                                         ? std::string("medium")
+                                     : (is_glm5 && eff_def == ThinkEffort::XHigh) ||
+                                       (is_glm5 && eff_def != ThinkEffort::Off && !cfg.default_effort_explicit)
+                                         ? std::string("max") : think_effort_name(eff_def);
     const ContextBudget cb = compute_context_budget(cfg);
     char ctbuf[24];
     std::snprintf(ctbuf, sizeof(ctbuf), "%.2f", cb.compact_threshold);

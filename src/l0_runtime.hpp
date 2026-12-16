@@ -381,7 +381,11 @@ public:
         // Skip redundant zeKernelSetGroupSize calls across ~1,900 launches/step (group size is per kernel handle).
         auto gs = group_size_cache_.find(k);
         if (gs == group_size_cache_.end() || gs->second[0] != lx || gs->second[1] != ly || gs->second[2] != lz) {
-            ze_check(zeKernelSetGroupSize(k, lx, ly, lz), "zeKernelSetGroupSize");
+            auto it = kernel_names_.find(k);
+            const std::string what = std::string("zeKernelSetGroupSize ") +
+                (it != kernel_names_.end() ? it->second : "?") + " local " + std::to_string(lx) + "," +
+                std::to_string(ly) + "," + std::to_string(lz);
+            ze_check(zeKernelSetGroupSize(k, lx, ly, lz), what.c_str());
             group_size_cache_[k] = {lx, ly, lz};
         }
         uint32_t idx = 0;

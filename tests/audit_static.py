@@ -222,7 +222,6 @@ def check_privacy():
         r"\bopus(?:\s|_|-)?5(?:\.\d+)?\b"
         r"|\bsonnet(?:\s|_|-)?5(?:\.\d+)?\b"
         r"|\bswe(?:\s|_|-)?2(?:\.\d+)?\b"
-        r"|\bglm(?:\s|_|-)?5(?:\.\d+)?\b"
         r"|\bgemini(?:\s|_|-)?4(?:\.\d+)?\b"
         r"|\bdevin\b"
         r"|\bt3(?:\s|_|-)?code\b",

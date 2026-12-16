@@ -79,6 +79,7 @@ inline bool parse_think_effort_str(const std::string& raw, ThinkEffort& out) {
 inline std::string canonical_model_family(const std::string& model_type) {
     if (model_type == "gemma4_text" || model_type == "gemma4_unified" || model_type == "gemma4_unified_text") return "gemma4";
     if (model_type == "deepseek_v41_text") return "deepseek_v41";
+    if (model_type == "glm5_next_text") return "glm5_next";
     return model_type;
 }
 
@@ -108,6 +109,7 @@ class Tokenizer {
 public:
     enum class Mode {
         ByteLevelQwen2,
+        ByteLevelGpt2,
         ByteLevelO200k,
         ByteLevelDeepseek,
         MetaspaceFirst,
