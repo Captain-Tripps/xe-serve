@@ -12,8 +12,12 @@
 // Explicit 1 forces inclusive; explicit 0 forces exclusive.
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace xe2 {
 
@@ -55,5 +59,121 @@ struct Glm5HostTierPolicy {
     // A VRAM eviction needs a D2H demotion only when the victim has no host copy yet.
     bool demote_on_evict(bool victim_has_host_copy) const { return !victim_has_host_copy; }
 };
+
+// Fail-closed 0/1 environment switches (empty/unset keeps the default).
+inline int glm5_parse_binary_switch(const char* name, const char* v, int dflt) {
+    if (v == nullptr || v[0] == '\0') return dflt;
+    const std::string s(v);
+    if (s == "0") return 0;
+    if (s == "1") return 1;
+    throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + s + "')");
+}
+
+// XE_GLM5_SWAP_V2: transactional exclusive VRAM<->host swap (default on; 0 = legacy rollback).
+inline int glm5_parse_swap_v2(const char* v) {
+    return glm5_parse_binary_switch("XE_GLM5_SWAP_V2", v, 1);
+}
+
+// XE_GLM5_COLD_PIPE: double-buffered pinned host cold-read staging (default on; 0 = legacy rollback).
+inline int glm5_parse_cold_pipe(const char* v) {
+    return glm5_parse_binary_switch("XE_GLM5_COLD_PIPE", v, 1);
+}
+
+// Host-tier capacity in slots. Exclusive mode keeps the reserve headroom allowed by --moe-host-gb
+// (up to `loan_reserve_cap` extra slots) so scratch-loan demotions land in RAM without evicting a
+// resident expert.
+inline int glm5_host_cap_slots(bool inclusive, int total_stage_experts, int vram_slots,
+                               uint64_t host_budget_slots, int loan_reserve_cap = 512) {
+    const int base = glm5_host_need_slots(inclusive, total_stage_experts, vram_slots);
+    int want = base;
+    if (!inclusive && loan_reserve_cap > 0) {
+        const uint64_t base_u = (uint64_t)std::max(0, base);
+        const uint64_t headroom = host_budget_slots > base_u ? host_budget_slots - base_u : 0;
+        want = base + (int)std::min<uint64_t>((uint64_t)loan_reserve_cap, headroom);
+    }
+    return (int)std::min<uint64_t>((uint64_t)std::max(0, want), host_budget_slots);
+}
+
+inline int glm5_loan_reserve_slots(bool inclusive, int total_stage_experts, int vram_slots,
+                                   uint64_t host_budget_slots, int loan_reserve_cap = 512) {
+    if (inclusive) return 0;
+    const int base = glm5_host_need_slots(inclusive, total_stage_experts, vram_slots);
+    return glm5_host_cap_slots(inclusive, total_stage_experts, vram_slots, host_budget_slots, loan_reserve_cap) - base;
+}
+
+// First-ever load of an expert key is compulsory; any later reload is a repeat cold read.
+inline bool glm5_classify_cold_read(std::unordered_set<uint64_t>& ever_resident, uint64_t key) {
+    return ever_resident.insert(key).second;
+}
+
+// Slots to rehydrate back into VRAM after a prefill loan is released: hottest eligible host slots.
+template <class TickOf, class Eligible>
+inline std::vector<int> glm5_hottest_slots(int cap, int limit, TickOf&& tick_of, Eligible&& eligible) {
+    std::vector<int> out;
+    if (limit <= 0) return out;
+    std::vector<std::pair<uint64_t, int>> ranked;
+    ranked.reserve((size_t)std::max(0, cap));
+    for (int s = 0; s < cap; ++s) {
+        if (!eligible(s)) continue;
+        ranked.emplace_back(tick_of(s), s);
+    }
+    std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    });
+    const int n = std::min(limit, (int)ranked.size());
+    out.reserve((size_t)n);
+    for (int i = 0; i < n; ++i) out.push_back(ranked[(size_t)i].second);
+    return out;
+}
+
+// Free slots always win over any occupied victim: a genuinely free, non-busy slot is selected first
+// across the entire capacity (never a 64-probe shortcut), then the LRU unprotected victim. Returns
+// slot -1 when every slot is protected/busy so the caller fails closed instead of silently overwriting.
+struct Glm5SlotPick {
+    int slot = -1;
+    bool evicts = false;
+};
+
+template <class BusyOf, class OccupiedOf, class TickOf>
+inline Glm5SlotPick glm5_choose_slot(int cap, int cursor, BusyOf&& busy, OccupiedOf&& occupied, TickOf&& tick) {
+    Glm5SlotPick out;
+    if (cap <= 0) return out;
+    for (int p = 0; p < cap; ++p) {
+        const int s = (cursor + p) % cap;
+        if (busy(s)) continue;
+        if (!occupied(s)) {
+            out.slot = s;
+            out.evicts = false;
+            return out;
+        }
+    }
+    uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+    int best = -1;
+    for (int p = 0; p < cap; ++p) {
+        const int s = (cursor + p) % cap;
+        if (busy(s) || !occupied(s)) continue;
+        const uint64_t t = tick(s);
+        if (t < best_tick) {
+            best_tick = t;
+            best = s;
+        }
+    }
+    if (best >= 0) {
+        out.slot = best;
+        out.evicts = true;
+    }
+    return out;
+}
+
+// Adaptive indexer score tiling: wider tiles amortize key reads; very deep compressed histories
+// use narrower row tiles to keep the score scratch hot. Never exceeds the fixed kIxTileRows (64).
+inline int glm5_adaptive_indexer_rows(int M, int compressed_rows) {
+    if (M <= 0) return 1;
+    int tile = 64;
+    if (compressed_rows > 32768) tile = 16;
+    else if (compressed_rows > 8192) tile = 32;
+    return std::max(1, std::min(M, tile));
+}
 
 } // namespace xe2

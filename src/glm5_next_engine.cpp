@@ -748,6 +748,9 @@ struct Glm5NextModel::Impl {
     std::unique_ptr<SafetensorsStore::H2DStream> io_stream_;
     std::unordered_map<uint64_t, int> host_slot_map;
     std::unordered_set<int> host_inflight_;   // host slots read by in-flight BCS uploads
+    std::unordered_set<int> host_pop_inflight_; // host slots with async cold-population D2H in flight
+    std::unordered_set<uint64_t> ever_resident_; // every expert key ever loaded (compulsory vs repeat)
+    bool cold_pop_live_ = false;
     Glm5HostTierMode host_tier_mode_ = Glm5HostTierMode::Auto;
     Glm5HostTierPolicy host_tier_;
     std::vector<HostSlot> host_slots;
@@ -842,6 +845,15 @@ struct Glm5NextModel::Impl {
     static constexpr uint32_t kEvStreamDecode = 3;// decode host-resident streaming wave
     static constexpr uint32_t kEvMtpHost = 4;     // layer-45 draft block host expert upload
     static constexpr uint32_t kEvStreamBase = 5;  // copy events 5.. : (ready, free) pair per streamed prefill wave
+    uint32_t cold_ev_base_ = 0;                   // ring of cold-pipe upload/repack events after stream events
+    uint32_t cold_ev_count_ = 0;
+    int cold_ev_next_ = 0;
+    ze_event_handle_t cold_lane_repack_ev_[2] = {nullptr, nullptr};
+    ze_event_handle_t cold_host_lane_up_ev_[2] = {nullptr, nullptr};
+    uint32_t ev_swap_a_ = 0;                      // A-host-ready event for transactional exclusive swaps
+    bool swap_a_ev_armed_ = false;
+    bool swap_v2_ = true;                         // XE_GLM5_SWAP_V2
+    bool cold_pipe_ = true;                       // XE_GLM5_COLD_PIPE
     bool host_promote_ev_armed_ = false;
     bool stream_decode_ev_armed_ = false;
     bool mtp_host_ev_armed_ = false;
@@ -856,6 +868,8 @@ struct Glm5NextModel::Impl {
     uint8_t* h_raw_stage = nullptr;
     uint64_t h_raw_stage_bytes = 0;
     bool h_raw_stage_imported = false;
+    int h_raw_lanes_ = 1;
+    uint64_t h_raw_lane_bytes_ = 0;
     int stage_cap_slots = 0;
     bool use_bcs = false;
     bool bcs_demote_live = false;
@@ -942,6 +956,8 @@ struct Glm5NextModel::Impl {
     uint64_t dev_expert_bytes = 0;
     uint64_t expert_tick = 0;
     uint64_t stat_vram_hits = 0, stat_host_hits = 0, stat_cold_reads = 0, stat_evictions = 0;
+    uint64_t stat_compulsory_cold = 0, stat_repeat_cold = 0;
+    uint64_t stat_swaps = 0, stat_vram_displacements = 0, stat_host_displacements = 0, stat_loan_evictions = 0;
     double stat_cold_ms = 0.0, stat_h2d_ms = 0.0;
     bool log_stats = false;
 
@@ -1047,6 +1063,8 @@ struct Glm5NextModel::Impl {
         }
         host_tier_mode_ = glm5_parse_inclusive_host_mode(std::getenv("XE_GLM5_INCLUSIVE_HOST"));
         host_tier_ = Glm5HostTierPolicy(host_tier_mode_ == Glm5HostTierMode::Inclusive);
+        swap_v2_ = glm5_parse_swap_v2(std::getenv("XE_GLM5_SWAP_V2")) != 0;
+        cold_pipe_ = glm5_parse_cold_pipe(std::getenv("XE_GLM5_COLD_PIPE")) != 0;
         mtp_norm_mode_ = glm5_mtp_parse_norm_mode(std::getenv("XE_GLM5_MTP_NORM"));
         mtp_norm_target_ = glm5_mtp_norm_target(mtp_norm_mode_);
         mtp_norm_recurrent_ = glm5_mtp_norm_recurrent(mtp_norm_mode_);
@@ -1054,18 +1072,24 @@ struct Glm5NextModel::Impl {
 
     ~Impl() {
         if (prof_) print_phase_profile();
-        if (log_stats && (stat_vram_hits || stat_host_hits || stat_cold_reads)) {
+        if (log_stats && (stat_vram_hits || stat_host_hits || stat_cold_reads || host_slot_map.size())) {
             const uint64_t total = stat_vram_hits + stat_host_hits + stat_cold_reads;
             std::fprintf(stderr,
                          "[glm5_next] stage=[%d,%d) expert stats: total=%llu vram_hits=%llu (%.1f%%) "
-                         "host_hits=%llu (%.1f%%) cold_reads=%llu (%.1f%%) evictions=%llu | "
-                         "cold_io=%.1f ms h2d_sync=%.1f ms | bcs=%s gpu_repack=%s\n",
+                         "host_hits=%llu (%.1f%%) cold_reads=%llu (%.1f%%) compulsory_cold=%llu repeat_cold=%llu "
+                         "swaps=%llu vram_displacements=%llu host_displacements=%llu loan_evictions=%llu "
+                         "evictions=%llu | cold_io=%.1f ms h2d_sync=%.1f ms | bcs=%s gpu_repack=%s "
+                         "swap_v2=%s cold_pipe=%s\n",
                          lb, le, (unsigned long long)total,
                          (unsigned long long)stat_vram_hits, total ? 100.0 * stat_vram_hits / total : 0.0,
                          (unsigned long long)stat_host_hits, total ? 100.0 * stat_host_hits / total : 0.0,
                          (unsigned long long)stat_cold_reads, total ? 100.0 * stat_cold_reads / total : 0.0,
+                         (unsigned long long)stat_compulsory_cold, (unsigned long long)stat_repeat_cold,
+                         (unsigned long long)stat_swaps, (unsigned long long)stat_vram_displacements,
+                         (unsigned long long)stat_host_displacements, (unsigned long long)stat_loan_evictions,
                          (unsigned long long)stat_evictions, stat_cold_ms, stat_h2d_ms,
-                         use_bcs ? "on" : "off", gpu_repack_ok ? "on" : "off");
+                         use_bcs ? "on" : "off", gpu_repack_ok ? "on" : "off",
+                         swap_v2_ ? "on" : "off", cold_pipe_ ? "on" : "off");
         }
         if (use_bcs) rt.sync_bcs();
         rt.sync();
@@ -1534,11 +1558,17 @@ struct Glm5NextModel::Impl {
         slab_off_d_svh = off; off += d_svh;
         slab_slot_stride = align256(off);
 
-        // Events: raw-stage lanes, then a (ready, free) pair for every wave of one streamed grouped prefill call.
+        // Events: raw-stage lanes, then a (ready, free) pair for every wave of one streamed grouped prefill call,
+        // then the cold-pipe event ring and the transactional swap A-host-ready event.
         const uint32_t max_stream_waves = (uint32_t)((owned_per_layer + kStreamBankSlots - 1) / kStreamBankSlots);
-        use_bcs = rt.init_copy_engine(kEvStreamBase + 2u * max_stream_waves);
+        cold_ev_base_ = kEvStreamBase + 2u * max_stream_waves;
+        cold_ev_count_ = 256u;
+        cold_ev_next_ = 0;
+        ev_swap_a_ = cold_ev_base_ + cold_ev_count_;
+        use_bcs = rt.init_copy_engine(ev_swap_a_ + 1u);
         stream_ev_waves_cap_ = max_stream_waves;
         gpu_repack_ok = exl3 && (H % 128 == 0) && (I % 128 == 0) && k_.exl3_repack_expert != nullptr;
+        h_raw_lanes_ = (cold_pipe_ && use_bcs && gpu_repack_ok) ? 2 : 1;
 
         // --ep 2: each rank owns e % 2 == rank_per_rank experts per sparse layer (144 of 288), so both the VRAM slab
         // and the host tier are sized for the local shard with zero expert duplication across ranks.
@@ -1595,7 +1625,8 @@ struct Glm5NextModel::Impl {
         }
         dev_slot_map.reserve((size_t)slots * 2);
 
-        h_raw_stage_bytes = (uint64_t)stage_cap_slots * slab_slot_stride;
+        h_raw_lane_bytes_ = (uint64_t)stage_cap_slots * slab_slot_stride;
+        h_raw_stage_bytes = h_raw_lane_bytes_ * (uint64_t)h_raw_lanes_;
         h_raw_stage = static_cast<uint8_t*>(rt.alloc_imported_host((size_t)h_raw_stage_bytes));
         h_raw_stage_imported = (h_raw_stage != nullptr);
         if (!h_raw_stage) h_raw_stage = static_cast<uint8_t*>(rt.alloc_host((size_t)h_raw_stage_bytes, 4096));
@@ -1605,9 +1636,14 @@ struct Glm5NextModel::Impl {
             (!opt.host_tier_disabled && slab_slot_stride > 0) ? (opt.expert_host_bytes / slab_slot_stride) : 0ULL;
         host_tier_ = Glm5HostTierPolicy(
             glm5_resolve_inclusive_host(host_tier_mode_, host_budget_slots, (uint64_t)total_stage_experts));
+        int reserve_slots = 0;
         if (!opt.host_tier_disabled && opt.expert_host_bytes >= slab_slot_stride && slots < total_stage_experts) {
-            const int need_host = glm5_host_need_slots(host_tier_.inclusive, total_stage_experts, slots);
+            const int need_host = glm5_host_cap_slots(host_tier_.inclusive, total_stage_experts, slots,
+                                                      host_budget_slots, /*loan_reserve_cap=*/512);
             host_cap_slots = (int)std::min<uint64_t>((uint64_t)need_host, host_budget_slots);
+            reserve_slots = glm5_loan_reserve_slots(host_tier_.inclusive, total_stage_experts, slots,
+                                                    host_budget_slots, /*loan_reserve_cap=*/512);
+            ever_resident_.reserve((size_t)total_stage_experts * 2);
             if (host_cap_slots > 0) {
                 host_slab_bytes = (uint64_t)host_cap_slots * slab_slot_stride;
                 for (int done = 0; done < host_cap_slots; done += kHostChunkSlots) {
@@ -1620,12 +1656,15 @@ struct Glm5NextModel::Impl {
         }
         std::fprintf(stderr,
                      "[glm5_next] stage=[%d,%d) VRAM slab: %d/%d slots (%.2f GiB, %.2f MiB/slot) | "
-                     "host_slab: %d slots (%.2f GiB, %zu pinned chunks, %s) | bcs=%s gpu_repack=%s\n",
+                     "host_slab: %d slots (%.2f GiB, %zu pinned chunks, %s, loan_reserve=%d) | bcs=%s gpu_repack=%s "
+                     "swap_v2=%s cold_pipe=%s(%d host lanes)\n",
                      lb, le, slots, total_stage_experts, (double)expert_slab_bytes / (double)GiB,
                      (double)slab_slot_stride / (1024.0 * 1024.0),
                      host_cap_slots, (double)host_slab_bytes / (double)GiB, host_chunks.size(),
                      host_tier_.inclusive ? "inclusive" : "exclusive",
-                     use_bcs ? "on" : "off", gpu_repack_ok ? "on" : "off");
+                     reserve_slots,
+                     use_bcs ? "on" : "off", gpu_repack_ok ? "on" : "off",
+                     swap_v2_ ? "on" : "off", cold_pipe_ ? "on" : "off", h_raw_lanes_);
     }
 
     // Thread-safe cold expert read straight into a staging slot (raw trellis for GPU repack, or CPU-packed fallback).
@@ -1682,52 +1721,83 @@ struct Glm5NextModel::Impl {
         return meta;
     }
 
-    int alloc_host_slot(const std::unordered_set<int>& busy_host_slots) {
-        auto is_busy = [&](int s) { return busy_host_slots.count(s) || host_inflight_.count(s); };
-        while (host_free_cursor < host_cap_slots && is_busy(host_free_cursor)) ++host_free_cursor;
-        if (host_free_cursor < host_cap_slots) {
-            return host_free_cursor++;
-        }
-        const int n = host_cap_slots;
-        auto pick = [&]() {
-            const int probe = std::min(n, 64);
-            int best = -1;
-            uint64_t best_tick = UINT64_MAX;
-            for (int p = 0; p < probe; ++p) {
-                const int s = (host_clock_hand + p) % n;
-                if (is_busy(s)) continue;
-                const HostSlot& hs = host_slots[(size_t)s];
-                if (!hs.occupied) { best = s; break; }
-                if (hs.tick < best_tick) { best_tick = hs.tick; best = s; }
-            }
-            if (best < 0) {
-                for (int s = 0; s < n; ++s) {
-                    if (is_busy(s)) continue;
-                    const HostSlot& hs = host_slots[(size_t)s];
-                    if (!hs.occupied) { best = s; break; }
-                    if (hs.tick < best_tick) { best_tick = hs.tick; best = s; }
-                }
-            }
-            return best;
-        };
-        int best = pick();
-        if (best < 0 && !host_inflight_.empty()) {
-            if (use_bcs) rt.sync_bcs();
+    ze_event_handle_t alloc_cold_ev() {
+        if (!use_bcs || cold_ev_count_ == 0) return nullptr;
+        if (cold_ev_next_ >= (int)cold_ev_count_) {
+            // Ring wrap: drain both queues, then all ring events are idle and can be reset.
+            rt.sync();
+            rt.sync_bcs();
+            for (uint32_t i = 0; i < cold_ev_count_; ++i) rt.event_host_reset(rt.copy_event(cold_ev_base_ + i));
+            cold_ev_next_ = 0;
+            cold_lane_repack_ev_[0] = cold_lane_repack_ev_[1] = nullptr;
+            cold_host_lane_up_ev_[0] = cold_host_lane_up_ev_[1] = nullptr;
             host_inflight_.clear();
+            host_pop_inflight_.clear();
+            cold_pop_live_ = false;
             bcs_demote_live = false;
-            best = pick();
+            if (swap_a_ev_armed_) {
+                rt.event_host_reset(rt.copy_event(ev_swap_a_));
+                swap_a_ev_armed_ = false;
+            }
         }
-        if (best < 0) best = host_clock_hand % n;
-        host_clock_hand = (best + 1) % n;
-        HostSlot& vs = host_slots[(size_t)best];
+        return rt.copy_event(cold_ev_base_ + (uint32_t)cold_ev_next_++);
+    }
+
+    int alloc_host_slot(const std::unordered_set<int>& busy_host_slots) {
+        auto is_busy = [&](int s) {
+            return busy_host_slots.count(s) || host_inflight_.count(s) || host_pop_inflight_.count(s);
+        };
+        auto pick = [&]() {
+            return glm5_choose_slot(host_cap_slots, host_free_cursor, is_busy,
+                                    [&](int s) { return host_slots[(size_t)s].occupied; },
+                                    [&](int s) { return host_slots[(size_t)s].tick; });
+        };
+        Glm5SlotPick p = pick();
+        if (p.slot < 0 && (host_inflight_.size() || host_pop_inflight_.size() || cold_pop_live_ || bcs_demote_live)) {
+            if (use_bcs) {
+                rt.sync_bcs();
+                host_inflight_.clear();
+                host_pop_inflight_.clear();
+                cold_pop_live_ = false;
+                bcs_demote_live = false;
+                if (swap_a_ev_armed_) {
+                    rt.event_host_reset(rt.copy_event(ev_swap_a_));
+                    swap_a_ev_armed_ = false;
+                }
+            } else {
+                host_inflight_.clear();
+                host_pop_inflight_.clear();
+                cold_pop_live_ = false;
+            }
+            p = pick();
+        }
+        if (p.slot < 0) {
+            throw std::runtime_error("Fail-closed glm5_next: no free or evictable host expert slot (all slots busy/protected)");
+        }
+        host_free_cursor = (p.slot + 1) % std::max(1, host_cap_slots);
+        host_clock_hand = host_free_cursor;
+        HostSlot& vs = host_slots[(size_t)p.slot];
         if (vs.occupied) {
             host_slot_map.erase(vs.key);
             host_bytes -= slab_slot_stride;
             vs.occupied = false;
             ++stat_evictions;
+            ++stat_host_displacements;
         }
         vs.dec_hits = 0;
-        return best;
+        return p.slot;
+    }
+
+    // Allocate a genuinely free host slot without evicting any resident (or -1 when none is free).
+    int alloc_host_free_slot_only(const std::unordered_set<int>& busy_host_slots) {
+        for (int p = 0; p < host_cap_slots; ++p) {
+            const int s = (host_free_cursor + p) % host_cap_slots;
+            if (busy_host_slots.count(s) || host_inflight_.count(s) || host_pop_inflight_.count(s)) continue;
+            if (host_slots[(size_t)s].occupied) continue;
+            host_free_cursor = (s + 1) % std::max(1, host_cap_slots);
+            return s;
+        }
+        return -1;
     }
 
     struct DemoteVictim {
@@ -1737,51 +1807,57 @@ struct Glm5NextModel::Impl {
         int g_bits2 = 0, u_bits2 = 0, d_bits2 = 0;
     };
 
-    int alloc_slab_slot(const std::unordered_set<uint64_t>& pinned_keys, bool& need_drain_before_write,
-                        std::vector<DemoteVictim>& demote_list) {
+    int alloc_slab_slot(const std::unordered_set<uint64_t>& pinned_keys,
+                        const std::unordered_set<int>& reserved_slots, bool& need_drain_before_write,
+                        DemoteVictim* victim_out) {
         const int cap = slab_cap_slots - loan_slots_;
         if (cap <= 0) throw std::runtime_error("Fail-closed glm5_next: expert slab fully lent to prefill scratch");
-        if (slab_free_cursor < cap) {
-            return slab_free_cursor++;
+        const auto busy = [&](int s) {
+            return reserved_slots.count(s) || pinned_keys.count(slab_slots[(size_t)s].key) != 0;
+        };
+        const auto occupied = [&](int s) { return slab_slots[(size_t)s].occupied; };
+        const auto tick = [&](int s) { return slab_slots[(size_t)s].tick; };
+        const Glm5SlotPick p = glm5_choose_slot(cap, slab_free_cursor, busy, occupied, tick);
+        if (p.slot < 0) {
+            throw std::runtime_error("Fail-closed glm5_next: all VRAM expert slab slots are protected; cannot allocate");
         }
-        const int n = cap;
-        const int probe = std::min(n, 64);
-        int best = -1;
-        uint64_t best_tick = UINT64_MAX;
-        for (int p = 0; p < probe; ++p) {
-            const int s = (slab_clock_hand + p) % n;
-            const SlabSlot& sl = slab_slots[(size_t)s];
-            if (pinned_keys.count(sl.key)) continue;
-            if (sl.tick < best_tick) { best_tick = sl.tick; best = s; }
-        }
-        if (best < 0) {
-            for (int s = 0; s < n; ++s) {
-                const SlabSlot& sl = slab_slots[(size_t)s];
-                if (pinned_keys.count(sl.key)) continue;
-                if (sl.tick < best_tick) { best_tick = sl.tick; best = s; }
-            }
-        }
-        if (best < 0) best = slab_clock_hand % n;
-        slab_clock_hand = (best + 1) % n;
-        SlabSlot& vs = slab_slots[(size_t)best];
+        if (victim_out) *victim_out = DemoteVictim{};
+        slab_free_cursor = (p.slot + 1) % cap;
+        slab_clock_hand = slab_free_cursor;
+        SlabSlot& vs = slab_slots[(size_t)p.slot];
         if (vs.occupied) {
             if (vs.last_use_epoch > gpu_synced_epoch) need_drain_before_write = true;
-            if (host_cap_slots > 0 && host_tier_.demote_on_evict(host_slot_map.find(vs.key) != host_slot_map.end())) {
-                demote_list.push_back({best, vs.key, vs.dev.g.kind, vs.dev.g.bits2, vs.dev.u.bits2, vs.dev.d.bits2});
+            if (victim_out) {
+                victim_out->slot = p.slot;
+                victim_out->key = vs.key;
+                victim_out->kind = vs.dev.g.kind;
+                victim_out->g_bits2 = vs.dev.g.bits2;
+                victim_out->u_bits2 = vs.dev.u.bits2;
+                victim_out->d_bits2 = vs.dev.d.bits2;
             }
             dev_slot_map.erase(vs.key);
             dev_expert_bytes -= vs.dev.bytes;
             vs.occupied = false;
+            vs.key = UINT64_MAX;
+            vs.tick = 0;
+            vs.last_use_epoch = 0;
             ++stat_evictions;
+            ++stat_vram_displacements;
         }
-        return best;
+        return p.slot;
     }
 
     void finish_bcs_demote() {
-        if (bcs_demote_live) {
-            rt.sync_bcs();
+        if (bcs_demote_live || cold_pop_live_) {
+            if (use_bcs) rt.sync_bcs();
             host_inflight_.clear();
+            host_pop_inflight_.clear();
+            cold_pop_live_ = false;
             bcs_demote_live = false;
+            if (swap_a_ev_armed_) {
+                if (use_bcs) rt.event_host_reset(rt.copy_event(ev_swap_a_));
+                swap_a_ev_armed_ = false;
+            }
         }
     }
 
@@ -1799,56 +1875,6 @@ struct Glm5NextModel::Impl {
             reset(kEvMtpHost, mtp_host_ev_armed_);
         }
         host_inflight_.clear();
-    }
-
-    // Queue victim demotions from VRAM -> host_slab (via d_demote_stage on BCS when available, else synchronous d2h).
-    // Returns true if background d2h_bcs transfers were left in flight (`bcs_demote_live = true`).
-    void demote_victims(const std::vector<DemoteVictim>& demote_list, const std::unordered_set<int>& busy_host_slots,
-                        bool defer_bcs_d2h, std::vector<std::pair<int, int>>& out_deferred_d2h) {
-        if (demote_list.empty() || host_cap_slots == 0) return;
-        finish_bcs_demote();
-        uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
-        const bool can_stage = use_bcs && d_demote_stage != nullptr && (int)demote_list.size() <= stage_cap_slots;
-        if (can_stage) {
-            uint8_t* stg_base = static_cast<uint8_t*>(d_demote_stage);
-            for (size_t di = 0; di < demote_list.size(); ++di) {
-                rt.copy_bcs(stg_base + (uint64_t)di * slab_slot_stride,
-                            dev_base + (uint64_t)demote_list[di].slot * slab_slot_stride,
-                            (size_t)slab_slot_stride, nullptr);
-            }
-            for (size_t di = 0; di < demote_list.size(); ++di) {
-                const DemoteVictim& dv = demote_list[di];
-                const int hs = alloc_host_slot(busy_host_slots);
-                HostSlot& h = host_slots[(size_t)hs];
-                h.key = dv.key; h.tick = ++expert_tick; h.occupied = true; h.dec_hits = 0;
-                h.kind = dv.kind; h.g_bits2 = dv.g_bits2; h.u_bits2 = dv.u_bits2; h.d_bits2 = dv.d_bits2;
-                host_slot_map[dv.key] = hs;
-                host_bytes += slab_slot_stride;
-                if (defer_bcs_d2h) {
-                    out_deferred_d2h.push_back({(int)di, hs});
-                } else {
-                    rt.d2h_bcs(host_slot_ptr(hs),
-                               stg_base + (uint64_t)di * slab_slot_stride,
-                               (size_t)slab_slot_stride, nullptr);
-                    bcs_demote_live = true;
-                }
-            }
-            return;
-        }
-        // Fallback when demote_list > stage_cap_slots or BCS unavailable: direct zero-copy D2H into host_slab.
-        for (const DemoteVictim& dv : demote_list) {
-            const int hs = alloc_host_slot(busy_host_slots);
-            HostSlot& h = host_slots[(size_t)hs];
-            h.key = dv.key; h.tick = ++expert_tick; h.occupied = true; h.dec_hits = 0;
-            h.kind = dv.kind; h.g_bits2 = dv.g_bits2; h.u_bits2 = dv.u_bits2; h.d_bits2 = dv.d_bits2;
-            host_slot_map[dv.key] = hs;
-            host_bytes += slab_slot_stride;
-            rt.d2h(host_slot_ptr(hs),
-                   dev_base + (uint64_t)dv.slot * slab_slot_stride,
-                   (size_t)slab_slot_stride);
-        }
-        rt.sync();
-        gpu_synced_epoch = gpu_dispatch_epoch;
     }
 
     // Batch-prepare all experts in `batch` (size <= slab_cap_slots):
@@ -1880,6 +1906,7 @@ struct Glm5NextModel::Impl {
         // Classify misses into Host-RAM hits (zero-copy!) and Cold NVMe reads.
         struct HostHitInfo { size_t mi; int hslot; G5Linear::Kind kind; int g_b2, u_b2, d_b2; };
         std::vector<HostHitInfo> ram_hits;
+        std::vector<int> ram_hit_at_miss(miss_idx.size(), -1);
         std::vector<size_t> cold_pos;
         std::unordered_set<int> busy_host_slots;
         if (extra_busy_host) busy_host_slots.insert(extra_busy_host->begin(), extra_busy_host->end());
@@ -1890,26 +1917,51 @@ struct Glm5NextModel::Impl {
             if (hit != host_slot_map.end()) {
                 const int hs = hit->second;
                 const HostSlot& h = host_slots[(size_t)hs];
+                ram_hit_at_miss[mi] = (int)ram_hits.size();
                 ram_hits.push_back({mi, hs, h.kind, h.g_bits2, h.u_bits2, h.d_bits2});
                 busy_host_slots.insert(hs);
                 host_slots[(size_t)hs].tick = ++expert_tick;
-                if (host_tier_.erase_host_on_promote()) {
-                    host_slot_map.erase(hit);
-                    host_slots[(size_t)hs].occupied = false;
-                    host_slots[(size_t)hs].dec_hits = 0;
-                    host_bytes -= slab_slot_stride;
-                }
                 ++stat_host_hits;
             } else {
                 cold_pos.push_back(mi);
             }
         }
 
+        // Allocate VRAM slots for every miss. Occupied victims are recorded before any metadata changes;
+        // in transactional swap mode a victim of a RAM-hit promotion is paired with that hit's host slot.
+        struct SwapPair {
+            int vram_slot = -1;
+            int host_slot = -1;
+            int ram_idx = -1;
+            size_t mi = 0;
+            DemoteVictim victim;
+        };
         std::vector<int> miss_slots(miss_idx.size(), -1);
-        std::vector<DemoteVictim> demote_list;
+        std::vector<DemoteVictim> normal_demotes;
+        std::vector<SwapPair> swap_pairs;
+        std::vector<char> ram_paired(ram_hits.size(), 0);
         bool need_drain = false;
+        std::unordered_set<int> reserved_slots;
+        const bool transactional_swap = swap_v2_ && use_bcs && host_tier_.erase_host_on_promote() &&
+                                        host_cap_slots > 0 && d_demote_stage != nullptr;
         for (size_t mi = 0; mi < miss_idx.size(); ++mi) {
-            miss_slots[mi] = alloc_slab_slot(pinned, need_drain, demote_list);
+            DemoteVictim victim;
+            const int s = alloc_slab_slot(pinned, reserved_slots, need_drain, &victim);
+            reserved_slots.insert(s);
+            miss_slots[mi] = s;
+            const bool had_victim = victim.slot >= 0;
+            if (had_victim) {
+                const int ram_idx = ram_hit_at_miss[mi];
+                if (transactional_swap && ram_idx >= 0) {
+                    const HostHitInfo& rh = ram_hits[(size_t)ram_idx];
+                    swap_pairs.push_back({s, rh.hslot, ram_idx, mi, victim});
+                    ram_paired[(size_t)ram_idx] = 1;
+                    ++stat_swaps;
+                } else if (host_cap_slots > 0 &&
+                           host_tier_.demote_on_evict(host_slot_map.find(victim.key) != host_slot_map.end())) {
+                    normal_demotes.push_back(victim);
+                }
+            }
         }
         if (need_drain) {
             rt.sync();
@@ -1917,63 +1969,215 @@ struct Glm5NextModel::Impl {
             reset_bcs_events_after_sync();
         }
 
+        // Exclusive promotions erase the promoted key's host mapping. With SWAP_V2 the host slot of a
+        // displacement-paired promotion is immediately reassigned to the displaced VRAM victim A (zero capacity
+        // loss); otherwise it becomes free once its upload completes.
+        for (size_t ri = 0; ri < ram_hits.size(); ++ri) {
+            if (!host_tier_.erase_host_on_promote()) continue;
+            const HostHitInfo& rh = ram_hits[ri];
+            const uint64_t key = expert_key(layer, batch[miss_idx[rh.mi]], cfg.routed_experts);
+            if (ram_paired[ri]) continue;
+            auto hit = host_slot_map.find(key);
+            need(hit != host_slot_map.end() && hit->second == rh.hslot, "exclusive host promotion mapping mismatch");
+            host_slot_map.erase(hit);
+            HostSlot& h = host_slots[(size_t)rh.hslot];
+            h.occupied = false;
+            h.dec_hits = 0;
+            host_bytes -= slab_slot_stride;
+        }
+        for (const SwapPair& sp : swap_pairs) {
+            const HostHitInfo& rh = ram_hits[(size_t)sp.ram_idx];
+            const uint64_t bkey = expert_key(layer, batch[miss_idx[rh.mi]], cfg.routed_experts);
+            auto hit = host_slot_map.find(bkey);
+            need(hit != host_slot_map.end() && hit->second == sp.host_slot, "swap host mapping mismatch");
+            host_slot_map.erase(hit);
+            HostSlot& h = host_slots[(size_t)sp.host_slot];
+            h.key = sp.victim.key;
+            h.tick = ++expert_tick;
+            h.occupied = true;
+            h.dec_hits = 0;
+            h.kind = sp.victim.kind;
+            h.g_bits2 = sp.victim.g_bits2;
+            h.u_bits2 = sp.victim.u_bits2;
+            h.d_bits2 = sp.victim.d_bits2;
+            host_slot_map[sp.victim.key] = sp.host_slot;
+            host_inflight_.insert(sp.host_slot);
+        }
+
+        // Assign host destinations for non-paired victim demotions.
+        std::vector<int> normal_dest(normal_demotes.size(), -1);
+        for (size_t i = 0; i < normal_demotes.size(); ++i) {
+            const DemoteVictim& dv = normal_demotes[i];
+            const int hs = alloc_host_slot(busy_host_slots);
+            HostSlot& h = host_slots[(size_t)hs];
+            h.key = dv.key;
+            h.tick = ++expert_tick;
+            h.occupied = true;
+            h.dec_hits = 0;
+            h.kind = dv.kind;
+            h.g_bits2 = dv.g_bits2;
+            h.u_bits2 = dv.u_bits2;
+            h.d_bits2 = dv.d_bits2;
+            host_slot_map[dv.key] = hs;
+            host_bytes += slab_slot_stride;
+            normal_dest[i] = hs;
+        }
+
         uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
         const auto th0 = std::chrono::steady_clock::now();
-        std::vector<std::pair<int, int>> deferred_d2h;
-        demote_victims(demote_list, busy_host_slots, /*defer_bcs_d2h=*/true, deferred_d2h);
 
-        // 1) Zero-copy RAM hits -> VRAM directly from host_slab (no CPU memcpy!). BCS copies are waited
-        // device-side (ccs_wait), so the host never blocks; the host slot stays mapped when inclusive.
-        if (!ram_hits.empty()) {
+        // 1) Demotions + RAM-hit promotions. In-order BCS per victim chunk (<= stage_cap_slots):
+        //    copy_bcs(A: VRAM -> stage), h2d_bcs(B: host hb -> VRAM), d2h_bcs(A: stage -> hb).
+        //    A swap therefore reuses B's vacated host slot with zero capacity loss; CCS waits on the
+        //    B-ready promote event before compute, while hb stays busy until A-host-ready.
+        if (use_bcs) {
             finish_bcs_demote();
-            if (use_bcs && host_promote_ev_armed_) {
+            if (!ram_hits.empty() && host_promote_ev_armed_) {
                 rt.sync();
                 gpu_synced_epoch = gpu_dispatch_epoch;
                 reset_bcs_events_after_sync();
             }
-            ze_event_handle_t promote_ev = use_bcs ? rt.copy_event(kEvHostPromote) : nullptr;
+            ze_event_handle_t promote_ev = rt.copy_event(kEvHostPromote);
+            size_t ram_h2d_left = ram_hits.size();
+            size_t swap_d2h_left = swap_pairs.size();
+            ze_event_handle_t swap_a_ev = swap_d2h_left > 0 ? rt.copy_event(ev_swap_a_) : nullptr;
+            auto enqueue_ram_h2d = [&](const HostHitInfo& rh, int slot) {
+                const bool last = (--ram_h2d_left == 0);
+                rt.h2d_bcs(dev_base + (uint64_t)slot * slab_slot_stride, host_slot_ptr(rh.hslot),
+                           (size_t)slab_slot_stride, last ? promote_ev : nullptr);
+                host_inflight_.insert(rh.hslot);
+            };
+            struct VictimMove { int vram_slot; int dest_host; int ram_idx; };
+            std::vector<VictimMove> moves;
+            moves.reserve(swap_pairs.size() + normal_demotes.size());
+            for (const SwapPair& sp : swap_pairs) moves.push_back({sp.vram_slot, sp.host_slot, sp.ram_idx});
+            for (size_t i = 0; i < normal_demotes.size(); ++i) {
+                moves.push_back({normal_demotes[i].slot, normal_dest[i], -1});
+            }
+            const size_t stage_cap = (size_t)std::max(1, stage_cap_slots);
+            uint8_t* stg_base = static_cast<uint8_t*>(d_demote_stage);
+            bool used_bcs_stage = d_demote_stage != nullptr;
+            if (used_bcs_stage && !moves.empty()) {
+                for (size_t m0 = 0; m0 < moves.size(); m0 += stage_cap) {
+                    const size_t m1 = std::min(moves.size(), m0 + stage_cap);
+                    const size_t mn = m1 - m0;
+                    for (size_t i = 0; i < mn; ++i) {
+                        rt.copy_bcs(stg_base + (uint64_t)i * slab_slot_stride,
+                                    dev_base + (uint64_t)moves[m0 + i].vram_slot * slab_slot_stride,
+                                    (size_t)slab_slot_stride, nullptr);
+                    }
+                    for (size_t i = 0; i < mn; ++i) {
+                        const VictimMove& mv = moves[m0 + i];
+                        if (mv.ram_idx >= 0) enqueue_ram_h2d(ram_hits[(size_t)mv.ram_idx], mv.vram_slot);
+                    }
+                    for (size_t i = 0; i < mn; ++i) {
+                        const VictimMove& mv = moves[m0 + i];
+                        const bool is_swap = mv.ram_idx >= 0;
+                        ze_event_handle_t sig = nullptr;
+                        if (is_swap) {
+                            const bool last = (--swap_d2h_left == 0);
+                            if (last) {
+                                sig = swap_a_ev;
+                                swap_a_ev_armed_ = true;
+                            }
+                            host_inflight_.insert(mv.dest_host);
+                        }
+                        rt.d2h_bcs(host_slot_ptr(mv.dest_host), stg_base + (uint64_t)i * slab_slot_stride,
+                                   (size_t)slab_slot_stride, sig);
+                    }
+                }
+            } else if (!moves.empty()) {
+                for (const VictimMove& mv : moves) {
+                    const bool is_swap = mv.ram_idx >= 0;
+                    if (is_swap) enqueue_ram_h2d(ram_hits[(size_t)mv.ram_idx], mv.vram_slot);
+                    if (is_swap) {
+                        const bool last = (--swap_d2h_left == 0);
+                        if (last) {
+                            rt.d2h_bcs(host_slot_ptr(mv.dest_host),
+                                       dev_base + (uint64_t)mv.vram_slot * slab_slot_stride,
+                                       (size_t)slab_slot_stride, swap_a_ev);
+                            swap_a_ev_armed_ = true;
+                        } else {
+                            rt.d2h_bcs(host_slot_ptr(mv.dest_host),
+                                       dev_base + (uint64_t)mv.vram_slot * slab_slot_stride,
+                                       (size_t)slab_slot_stride, nullptr);
+                        }
+                        host_inflight_.insert(mv.dest_host);
+                    } else {
+                        rt.d2h_bcs(host_slot_ptr(mv.dest_host),
+                                   dev_base + (uint64_t)mv.vram_slot * slab_slot_stride,
+                                   (size_t)slab_slot_stride, nullptr);
+                    }
+                }
+                bcs_demote_live = true;
+            }
+            if (used_bcs_stage && !moves.empty()) bcs_demote_live = true;
+            // Unpaired RAM hits upload into free VRAM slots after the victim chunks.
             for (size_t ri = 0; ri < ram_hits.size(); ++ri) {
-                const auto& rh = ram_hits[ri];
+                if (ram_paired[ri]) continue;
+                const HostHitInfo& rh = ram_hits[ri];
+                enqueue_ram_h2d(rh, miss_slots[rh.mi]);
+            }
+            // Slab metadata for every RAM hit now that victim metadata was captured.
+            for (size_t ri = 0; ri < ram_hits.size(); ++ri) {
+                const HostHitInfo& rh = ram_hits[ri];
                 const int e = batch[miss_idx[rh.mi]];
                 const uint64_t key = expert_key(layer, e, cfg.routed_experts);
                 const int s = miss_slots[rh.mi];
-                const uint8_t* hsrc = host_slot_ptr(rh.hslot);
-                const bool last = (ri + 1 == ram_hits.size());
-                if (use_bcs) {
-                    rt.h2d_bcs(dev_base + (uint64_t)s * slab_slot_stride, hsrc, (size_t)slab_slot_stride,
-                               last ? promote_ev : nullptr);
-                    host_inflight_.insert(rh.hslot);
-                } else {
-                    rt.h2d(dev_base + (uint64_t)s * slab_slot_stride, hsrc, (size_t)slab_slot_stride);
-                }
                 SlabSlot& sl = slab_slots[(size_t)s];
                 sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = rh.kind;
-                sl.dev.g.bits2 = rh.g_b2; sl.dev.u.bits2 = rh.u_b2; sl.dev.d.bits2 = rh.d_b2;
+                sl.dev.g.bits2 = rh.g_b2;
+                sl.dev.u.bits2 = rh.u_b2;
+                sl.dev.d.bits2 = rh.d_b2;
                 sl.dev.bytes = slab_slot_stride;
-                sl.key = key; sl.tick = ++expert_tick; sl.last_use_epoch = gpu_dispatch_epoch; sl.occupied = true;
+                sl.key = key;
+                sl.tick = ++expert_tick;
+                sl.last_use_epoch = gpu_dispatch_epoch;
+                sl.occupied = true;
                 dev_slot_map[key] = s;
                 dev_expert_bytes += sl.dev.bytes;
                 out_slots[miss_idx[rh.mi]] = s;
             }
-            if (use_bcs) {
+            if (!ram_hits.empty()) {
                 rt.ccs_wait(promote_ev);
                 host_promote_ev_armed_ = true;
-            } else {
+            }
+        } else {
+            // No copy engine: synchronous fallback (transactional swap disabled).
+            for (size_t i = 0; i < normal_demotes.size(); ++i) {
+                const DemoteVictim& dv = normal_demotes[i];
+                rt.d2h(host_slot_ptr(normal_dest[i]),
+                       dev_base + (uint64_t)dv.slot * slab_slot_stride, (size_t)slab_slot_stride);
+            }
+            if (!normal_demotes.empty()) {
+                rt.sync();
+                gpu_synced_epoch = gpu_dispatch_epoch;
+            }
+            for (size_t ri = 0; ri < ram_hits.size(); ++ri) {
+                const HostHitInfo& rh = ram_hits[ri];
+                const int e = batch[miss_idx[rh.mi]];
+                const uint64_t key = expert_key(layer, e, cfg.routed_experts);
+                const int s = miss_slots[rh.mi];
+                rt.h2d(dev_base + (uint64_t)s * slab_slot_stride, host_slot_ptr(rh.hslot), (size_t)slab_slot_stride);
+                SlabSlot& sl = slab_slots[(size_t)s];
+                sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = rh.kind;
+                sl.dev.g.bits2 = rh.g_b2;
+                sl.dev.u.bits2 = rh.u_b2;
+                sl.dev.d.bits2 = rh.d_b2;
+                sl.dev.bytes = slab_slot_stride;
+                sl.key = key;
+                sl.tick = ++expert_tick;
+                sl.last_use_epoch = gpu_dispatch_epoch;
+                sl.occupied = true;
+                dev_slot_map[key] = s;
+                dev_expert_bytes += sl.dev.bytes;
+                out_slots[miss_idx[rh.mi]] = s;
+            }
+            if (!ram_hits.empty()) {
                 rt.sync();
                 gpu_synced_epoch = gpu_dispatch_epoch;
                 host_inflight_.clear();
             }
-        }
-
-        // Queue deferred background d2h_bcs for evicted victims now that VRAM slots are copied to d_demote_stage.
-        if (!deferred_d2h.empty()) {
-            uint8_t* stg_base = static_cast<uint8_t*>(d_demote_stage);
-            for (const auto& [di, hs] : deferred_d2h) {
-                rt.d2h_bcs(host_slot_ptr(hs),
-                           stg_base + (uint64_t)di * slab_slot_stride,
-                           (size_t)slab_slot_stride, nullptr);
-            }
-            bcs_demote_live = true;
         }
         const auto th1 = std::chrono::steady_clock::now();
         stat_h2d_ms += std::chrono::duration<double, std::milli>(th1 - th0).count();
@@ -1983,13 +2187,25 @@ struct Glm5NextModel::Impl {
             const auto tc0 = std::chrono::steady_clock::now();
             const size_t chunk_cap = (size_t)std::max(1, stage_cap_slots);
             ze_kernel_handle_t k_repack = gpu_repack_ok ? k_.exl3_repack_expert : nullptr;
-            for (size_t c0 = 0; c0 < cold_pos.size(); c0 += chunk_cap) {
+            const bool pipelined = cold_pipe_ && use_bcs && gpu_repack_ok && k_repack != nullptr && h_raw_lanes_ == 2;
+            const bool host_populate = host_cap_slots > 0 && !opt.host_tier_disabled;
+            struct PopCand { int dev_slot; int host_slot; };
+            std::vector<PopCand> pop_cands;
+            ze_event_handle_t last_repack_ev = nullptr;
+            int chunk_idx = 0;
+            for (size_t c0 = 0; c0 < cold_pos.size(); c0 += chunk_cap, ++chunk_idx) {
                 const size_t c1 = std::min(cold_pos.size(), c0 + chunk_cap);
                 const size_t cn = c1 - c0;
+                const int hlane = pipelined ? (chunk_idx & 1) : 0;
+                uint8_t* hstage = h_raw_stage + (uint64_t)hlane * h_raw_lane_bytes_;
+                if (pipelined && cold_host_lane_up_ev_[hlane] != nullptr) {
+                    // The previous BCS upload from this pinned host lane must have read it before the CPU reuses it.
+                    rt.event_host_sync(cold_host_lane_up_ev_[hlane]);
+                }
                 std::vector<RawColdMeta> metas(cn);
                 if (cn == 1) {
                     const int e = batch[miss_idx[cold_pos[c0]]];
-                    metas[0] = read_cold_expert_into(layer, e, h_raw_stage, gpu_repack_ok, std::max(1, opt.io_threads));
+                    metas[0] = read_cold_expert_into(layer, e, hstage, gpu_repack_ok, std::max(1, opt.io_threads));
                 } else {
                     if (!cold_pool_) {
                         cold_pool_ = std::make_unique<ColdReadPool>((size_t)std::max(1, std::min(8, opt.io_threads * 2)));
@@ -1997,54 +2213,83 @@ struct Glm5NextModel::Impl {
                     cold_pool_->run(cn, [&](size_t local) {
                         const int e = batch[miss_idx[cold_pos[c0 + local]]];
                         metas[local] = read_cold_expert_into(
-                            layer, e, h_raw_stage + (uint64_t)local * slab_slot_stride, gpu_repack_ok, 1);
+                            layer, e, hstage + (uint64_t)local * slab_slot_stride, gpu_repack_ok, 1);
                     });
                 }
 
                 if (gpu_repack_ok) {
-                    // Lane rotation: the upload below may only overwrite a lane after the CCS repack that last read
-                    // it has finished. That repack signals copy_event(kEvRawLane + lane); BCS stalls on it on the
-                    // device, so no host wait is needed for the hazard.
-                    const int lane = use_bcs ? raw_lane_next_ : 0;
-                    if (use_bcs) raw_lane_next_ = (raw_lane_next_ + 1) % kRawLanes;
-                    uint8_t* raw_dev = static_cast<uint8_t*>(d_raw_stage) + (uint64_t)lane * d_raw_lane_bytes;
-                    ze_event_handle_t lane_ev = use_bcs ? rt.copy_event(kEvRawLane + (uint32_t)lane) : nullptr;
-                    if (use_bcs) {
-                        if (raw_lane_armed_[lane]) rt.bcs_wait(lane_ev);
-                        rt.h2d_bcs(raw_dev, h_raw_stage, (size_t)((uint64_t)cn * slab_slot_stride), nullptr);
-                        rt.sync_bcs();  // the host staging buffer is reused by the next chunk's reads
-                        host_inflight_.clear();
-                        bcs_demote_live = false;
-                        if (raw_lane_armed_[lane]) {
-                            // The upload ran after the BCS wait, so the wait has passed and the old signal is done.
-                            rt.event_host_reset(lane_ev);
-                            raw_lane_armed_[lane] = false;
+                    if (pipelined) {
+                        // Double-buffered pinned host staging + device raw lanes: BCS uploads chunk i while the
+                        // CCS repack of chunk i-1 runs and the host reads chunk i+1 into the other host lane.
+                        const int dlane = chunk_idx & 1;
+                        uint8_t* raw_dev = static_cast<uint8_t*>(d_raw_stage) + (uint64_t)dlane * d_raw_lane_bytes;
+                        ze_event_handle_t up_ev = alloc_cold_ev();
+                        ze_event_handle_t rep_ev = alloc_cold_ev();
+                        if (cold_lane_repack_ev_[dlane] != nullptr) rt.bcs_wait(cold_lane_repack_ev_[dlane]);
+                        rt.h2d_bcs(raw_dev, hstage, (size_t)((uint64_t)cn * slab_slot_stride), up_ev);
+                        rt.ccs_wait(up_ev);
+                        cold_host_lane_up_ev_[hlane] = up_ev;
+                        for (size_t local = 0; local < cn; ++local) {
+                            const size_t mi = cold_pos[c0 + local];
+                            const int s = miss_slots[mi];
+                            const uint32_t ng = dsv41_repack_groups(metas[local].rp);
+                            rt.launch(k_repack, ng, 1u, 1u, 256u, 1u, 1u,
+                                      raw_dev + (uint64_t)local * slab_slot_stride,
+                                      dev_base + (uint64_t)s * slab_slot_stride,
+                                      metas[local].rp);
                         }
+                        rt.ccs_barrier_signal(rep_ev);
+                        cold_lane_repack_ev_[dlane] = rep_ev;
+                        last_repack_ev = rep_ev;
                     } else {
-                        rt.h2d(raw_dev, h_raw_stage, (size_t)((uint64_t)cn * slab_slot_stride));
-                    }
-                    for (size_t local = 0; local < cn; ++local) {
-                        const size_t mi = cold_pos[c0 + local];
-                        const int s = miss_slots[mi];
-                        const uint32_t ng = dsv41_repack_groups(metas[local].rp);
-                        rt.launch(k_repack, ng, 1u, 1u, 256u, 1u, 1u,
-                                  raw_dev + (uint64_t)local * slab_slot_stride,
-                                  dev_base + (uint64_t)s * slab_slot_stride,
-                                  metas[local].rp);
-                    }
-                    if (use_bcs) {
-                        rt.ccs_barrier_signal(lane_ev);
-                        raw_lane_armed_[lane] = true;
-                    } else {
-                        rt.sync();
-                        gpu_synced_epoch = gpu_dispatch_epoch;
+                        // Legacy single-host-staging path (XE_GLM5_COLD_PIPE=0) or non-pipelined fallback.
+                        const int lane = use_bcs ? raw_lane_next_ : 0;
+                        if (use_bcs) raw_lane_next_ = (raw_lane_next_ + 1) % kRawLanes;
+                        uint8_t* raw_dev = static_cast<uint8_t*>(d_raw_stage) + (uint64_t)lane * d_raw_lane_bytes;
+                        ze_event_handle_t lane_ev = use_bcs ? rt.copy_event(kEvRawLane + (uint32_t)lane) : nullptr;
+                        if (use_bcs) {
+                            if (raw_lane_armed_[lane]) rt.bcs_wait(lane_ev);
+                            rt.h2d_bcs(raw_dev, hstage, (size_t)((uint64_t)cn * slab_slot_stride), nullptr);
+                            rt.sync_bcs();  // the host staging buffer is reused by the next chunk's reads
+                            host_inflight_.clear();
+                            host_pop_inflight_.clear();
+                            cold_pop_live_ = false;
+                            bcs_demote_live = false;
+                            if (swap_a_ev_armed_) {
+                                rt.event_host_reset(rt.copy_event(ev_swap_a_));
+                                swap_a_ev_armed_ = false;
+                            }
+                            if (raw_lane_armed_[lane]) {
+                                rt.event_host_reset(lane_ev);
+                                raw_lane_armed_[lane] = false;
+                            }
+                        } else {
+                            rt.h2d(raw_dev, hstage, (size_t)((uint64_t)cn * slab_slot_stride));
+                        }
+                        for (size_t local = 0; local < cn; ++local) {
+                            const size_t mi = cold_pos[c0 + local];
+                            const int s = miss_slots[mi];
+                            const uint32_t ng = dsv41_repack_groups(metas[local].rp);
+                            rt.launch(k_repack, ng, 1u, 1u, 256u, 1u, 1u,
+                                      raw_dev + (uint64_t)local * slab_slot_stride,
+                                      dev_base + (uint64_t)s * slab_slot_stride,
+                                      metas[local].rp);
+                        }
+                        if (use_bcs) {
+                            rt.ccs_barrier_signal(lane_ev);
+                            raw_lane_armed_[lane] = true;
+                            last_repack_ev = lane_ev;
+                        } else {
+                            rt.sync();
+                            gpu_synced_epoch = gpu_dispatch_epoch;
+                        }
                     }
                 } else {
                     for (size_t local = 0; local < cn; ++local) {
                         const size_t mi = cold_pos[c0 + local];
                         const int s = miss_slots[mi];
                         rt.h2d(dev_base + (uint64_t)s * slab_slot_stride,
-                               h_raw_stage + (uint64_t)local * slab_slot_stride, (size_t)slab_slot_stride);
+                               hstage + (uint64_t)local * slab_slot_stride, (size_t)slab_slot_stride);
                     }
                     rt.sync();
                     gpu_synced_epoch = gpu_dispatch_epoch;
@@ -2055,6 +2300,9 @@ struct Glm5NextModel::Impl {
                     const int e = batch[miss_idx[mi]];
                     const uint64_t key = expert_key(layer, e, cfg.routed_experts);
                     const int s = miss_slots[mi];
+                    const bool compulsory = glm5_classify_cold_read(ever_resident_, key);
+                    if (compulsory) ++stat_compulsory_cold;
+                    else ++stat_repeat_cold;
                     SlabSlot& sl = slab_slots[(size_t)s];
                     sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = metas[local].kind;
                     sl.dev.g.bits2 = metas[local].g_bits2;
@@ -2065,6 +2313,58 @@ struct Glm5NextModel::Impl {
                     dev_slot_map[key] = s;
                     dev_expert_bytes += sl.dev.bytes;
                     out_slots[miss_idx[mi]] = s;
+                    // Prefill cold-stream host population: cache the freshly loaded expert into a genuinely
+                    // free host slot (never evicting a resident) so later prefills/decode hit RAM instead of NVMe.
+                    if (host_populate && host_slot_map.find(key) == host_slot_map.end()) {
+                        const int hs = alloc_host_free_slot_only(busy_host_slots);
+                        if (hs >= 0) {
+                            HostSlot& h = host_slots[(size_t)hs];
+                            h.key = key; h.tick = ++expert_tick; h.occupied = true; h.dec_hits = 0;
+                            h.kind = metas[local].kind;
+                            h.g_bits2 = metas[local].g_bits2;
+                            h.u_bits2 = metas[local].u_bits2;
+                            h.d_bits2 = metas[local].d_bits2;
+                            host_slot_map[key] = hs;
+                            host_bytes += slab_slot_stride;
+                            if (gpu_repack_ok) {
+                                host_pop_inflight_.insert(hs);
+                                cold_pop_live_ = true;
+                                pop_cands.push_back({s, hs});
+                            } else {
+                                std::memcpy(host_slot_ptr(hs), hstage + (uint64_t)local * slab_slot_stride,
+                                            (size_t)slab_slot_stride);
+                            }
+                        }
+                    }
+                }
+            }
+            if (!pop_cands.empty()) {
+                if (pipelined) {
+                    need(last_repack_ev != nullptr, "cold host population without a repack barrier");
+                    rt.bcs_wait(last_repack_ev);
+                    for (const PopCand& pc : pop_cands) {
+                        rt.d2h_bcs(host_slot_ptr(pc.host_slot),
+                                   dev_base + (uint64_t)pc.dev_slot * slab_slot_stride,
+                                   (size_t)slab_slot_stride, nullptr);
+                    }
+                    cold_pop_live_ = true;
+                } else if (use_bcs && last_repack_ev != nullptr) {
+                    rt.bcs_wait(last_repack_ev);
+                    for (const PopCand& pc : pop_cands) {
+                        rt.d2h_bcs(host_slot_ptr(pc.host_slot),
+                                   dev_base + (uint64_t)pc.dev_slot * slab_slot_stride,
+                                   (size_t)slab_slot_stride, nullptr);
+                    }
+                    cold_pop_live_ = true;
+                } else {
+                    for (const PopCand& pc : pop_cands) {
+                        rt.d2h(host_slot_ptr(pc.host_slot),
+                               dev_base + (uint64_t)pc.dev_slot * slab_slot_stride,
+                               (size_t)slab_slot_stride);
+                    }
+                    rt.sync();
+                    host_pop_inflight_.clear();
+                    cold_pop_live_ = false;
                 }
             }
             const auto tc1 = std::chrono::steady_clock::now();
@@ -2645,6 +2945,7 @@ struct Glm5NextModel::Impl {
             dev_slot_map.erase(key);
             dev_expert_bytes -= sl.dev.bytes;
             ++stat_evictions;
+            ++stat_loan_evictions;
             sl.occupied = false;
             sl.key = UINT64_MAX;
             sl.tick = 0;
@@ -2655,6 +2956,80 @@ struct Glm5NextModel::Impl {
         loan_base_ = base + (uint64_t)slot0 * slab_slot_stride;
         loan_cap_ = (size_t)n_slots * (size_t)slab_slot_stride;
         loan_used_ = 0;
+    }
+
+    // Prefill-loan rehydration: after a scratch loan releases VRAM slab slots, pull the hottest RAM-tier
+    // experts back into the freed VRAM slots over BCS (exclusive mode drops the host copy, keeping the
+    // VRAM union RAM residency intact).
+    void rehydrate_after_loan(int freed_slots) {
+        if (freed_slots <= 0 || host_cap_slots <= 0 || slab_slot_stride == 0) return;
+        std::vector<int> target_slots;
+        const int slot0 = std::max(0, slab_cap_slots - freed_slots);
+        for (int s = slot0; s < slab_cap_slots; ++s) {
+            if (!slab_slots[(size_t)s].occupied) target_slots.push_back(s);
+        }
+        if (target_slots.empty()) return;
+        auto eligible = [&](int hs) {
+            const HostSlot& h = host_slots[(size_t)hs];
+            if (!h.occupied || h.key == UINT64_MAX) return false;
+            if (host_inflight_.count(hs) || host_pop_inflight_.count(hs)) return false;
+            return dev_slot_map.find(h.key) == dev_slot_map.end();
+        };
+        const std::vector<int> cands = glm5_hottest_slots(
+            host_cap_slots, (int)target_slots.size(),
+            [&](int hs) { return host_slots[(size_t)hs].tick; }, eligible);
+        if (cands.empty()) return;
+        if (use_bcs) {
+            finish_bcs_demote();
+            if (host_promote_ev_armed_) {
+                rt.sync();
+                gpu_synced_epoch = gpu_dispatch_epoch;
+                reset_bcs_events_after_sync();
+            }
+        }
+        uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
+        ze_event_handle_t promote_ev = use_bcs ? rt.copy_event(kEvHostPromote) : nullptr;
+        for (size_t i = 0; i < cands.size(); ++i) {
+            const int hs = cands[i];
+            HostSlot& h = host_slots[(size_t)hs];
+            const uint64_t key = h.key;
+            const int vs = target_slots[i];
+            const bool last = (i + 1 == cands.size());
+            if (use_bcs) {
+                rt.h2d_bcs(dev_base + (uint64_t)vs * slab_slot_stride, host_slot_ptr(hs),
+                           (size_t)slab_slot_stride, last ? promote_ev : nullptr);
+                host_inflight_.insert(hs);
+            } else {
+                rt.h2d(dev_base + (uint64_t)vs * slab_slot_stride, host_slot_ptr(hs), (size_t)slab_slot_stride);
+            }
+            SlabSlot& sl = slab_slots[(size_t)vs];
+            sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = h.kind;
+            sl.dev.g.bits2 = h.g_bits2;
+            sl.dev.u.bits2 = h.u_bits2;
+            sl.dev.d.bits2 = h.d_bits2;
+            sl.dev.bytes = slab_slot_stride;
+            sl.key = key;
+            sl.tick = ++expert_tick;
+            sl.last_use_epoch = gpu_dispatch_epoch;
+            sl.occupied = true;
+            dev_slot_map[key] = vs;
+            dev_expert_bytes += sl.dev.bytes;
+            if (host_tier_.erase_host_on_promote()) {
+                auto hit = host_slot_map.find(key);
+                if (hit != host_slot_map.end() && hit->second == hs) host_slot_map.erase(hit);
+                h.occupied = false;
+                h.dec_hits = 0;
+                host_bytes -= slab_slot_stride;
+            }
+        }
+        if (use_bcs) {
+            rt.ccs_wait(promote_ev);
+            host_promote_ev_armed_ = true;
+        } else {
+            rt.sync();
+            gpu_synced_epoch = gpu_dispatch_epoch;
+            host_inflight_.clear();
+        }
     }
 
     void alloc_scratch() {
@@ -2692,10 +3067,12 @@ struct Glm5NextModel::Impl {
 
     void end_prefill_loan() {
         if (loan_slots_ == 0 && scratch_rows_ <= kSmallRows && !scratch_has_grouped_) return;
+        const int freed_loan = loan_slots_;
         free_scratch_and_loan();
         alloc_scratch_arena(kSmallRows, false, scratch_allocs_, std::numeric_limits<size_t>::max());
         scratch_rows_ = kSmallRows;
         scratch_has_grouped_ = false;
+        if (freed_loan > 0) rehydrate_after_loan(freed_loan);
     }
 
     // ---- pipeline hand-off over P2P ------------------------------------------------------------------------------
@@ -3022,10 +3399,18 @@ struct Glm5NextModel::Impl {
         init_expert_slab();
     }
 
+    void hc_presplit(const HcW& w) {
+        if (!hc_xmx_enable_ || !k_.hc_fn_split || !hc_fn_hi || !hc_fn_lo) return;
+        const int D = kHc * cfg.hidden;
+        rt.launch(k_.hc_fn_split, (uint32_t)((32 * D + 255) / 256), 1u, 1u, 256u, 1u, 1u,
+                  w.fn, hc_fn_hi, hc_fn_lo, (2 + kHc) * kHc, D);
+    }
+
     // Hyper-connection mix of M rows of the residual stream `x`. The per-token tables (hc_pre, hc_post, hc_comb)
     // span the whole chunk and are indexed by token row, so tab0 is the first row of `x` inside the chunk: the FFN
     // tables of every strip of a wide chunk stay valid until the chunk-wide expert pass has run.
-    void hc_mix(const HcW& w, const void* x, int M, int tab0 = 0) {
+    // `fn_presplit`: the wide-chunk caller split the layer's immutable fn matrix once before its strip loop.
+    void hc_mix(const HcW& w, const void* x, int M, int tab0 = 0, bool fn_presplit = false) {
         float* pre = static_cast<float*>(hc_pre) + (size_t)tab0 * kHc;
         float* post = static_cast<float*>(hc_post) + (size_t)tab0 * kHc;
         float* comb = static_cast<float*>(hc_comb) + (size_t)tab0 * kHc * kHc;
@@ -3046,10 +3431,12 @@ struct Glm5NextModel::Impl {
         } else if (hc_xmx_enable_ && M >= 32 && k_.hc_fn_split && k_.hc_mix_xmx && k_.hc_sinkhorn &&
                    hc_fn_hi && hc_mixes && hc_sq) {
             // Batched mHC mix on XMX: [M, D] x [D, 24] with the FP32 mix matrix split to BF16 hi / lo (the split
-            // kernel reads 1.5 MiB once per call), then the same Sinkhorn epilogue per token. x rows are D wide.
+            // kernel reads 1.5 MiB once per layer when hoisted out of the strip loop, or once per call otherwise).
+            // x rows are D wide.
             const int D = kHc * cfg.hidden;
-            rt.launch(k_.hc_fn_split, (uint32_t)((32 * D + 255) / 256), 1u, 1u, 256u, 1u, 1u,
-                      w.fn, hc_fn_hi, hc_fn_lo, (2 + kHc) * kHc, D);
+            if (!fn_presplit) {
+                hc_presplit(w);
+            }
             rt.launch(k_.hc_mix_xmx, (uint32_t)((M + 127) / 128), 1u, 1u, 128u, 1u, 1u,
                       x, hc_fn_hi, hc_fn_lo, hc_mixes, hc_sq, D, M);
             rt.launch(k_.hc_sinkhorn, (uint32_t)((M + 127) / 128), 1u, 1u, 128u, 1u, 1u,
@@ -3426,11 +3813,13 @@ struct Glm5NextModel::Impl {
             moe_miss_.clear();
             pre_wave_hits_[(size_t)w].clear();
             stream_h2d_hosts_.clear();
+            std::vector<int> pre_hit_slot((size_t)(w1 - w0), -1);
             for (int i = w0; i < w1; ++i) {
                 const int e = moe_uniq_[(size_t)i];
                 const uint64_t key = expert_key(layer, e, E);
                 auto dit = dev_slot_map.find(key);
                 if (dit != dev_slot_map.end()) {
+                    pre_hit_slot[(size_t)(i - w0)] = dit->second;
                     pre_wave_hits_[(size_t)w].push_back(key);   // pinned since the call started
                 } else if (streaming && host_slot_map.find(key) != host_slot_map.end()) {
                     stream_h2d_hosts_.push_back(host_slot_map.at(key));
@@ -3455,7 +3844,9 @@ struct Glm5NextModel::Impl {
                     slot = dit->second;
                     slab_slots[(size_t)slot].tick = ++expert_tick;
                     slab_slots[(size_t)slot].last_use_epoch = gpu_dispatch_epoch;
-                    ++stat_vram_hits;
+                    // Honest pre-lookup counter: only experts that were already in VRAM before this
+                    // wave's residency preparation count as VRAM hits (a cold load is a cold read).
+                    if (pre_hit_slot[(size_t)(i - w0)] >= 0) ++stat_vram_hits;
                 } else {
                     auto hit = host_slot_map.find(key);
                     need(streaming && hit != host_slot_map.end(),
@@ -4067,8 +4458,9 @@ struct Glm5NextModel::Impl {
         if (Tc > 0) {
             const int iw = cfg.index_heads * cfg.index_head_dim;
             const bool has_xmx_indexer = k_.ix_q_tiles != nullptr && k_.indexer_score_xmx != nullptr && ix_qt != nullptr;
-            for (int r0 = 0; r0 < M; r0 += 64) {
-                const int rows = std::min(64, M - r0);
+            const int ix_tile = glm5_adaptive_indexer_rows(M, Tc);
+            for (int r0 = 0; r0 < M; r0 += ix_tile) {
+                const int rows = std::min(ix_tile, M - r0);
                 need((size_t)rows * (size_t)Tc <= ix_score_elems, "indexer score scratch overflow");
                 const int c_row = causal + r0;
                 if (rows >= 8 && has_xmx_indexer) {
@@ -4193,10 +4585,12 @@ struct Glm5NextModel::Impl {
         auto for_each_strip = [&](auto&& fn) {
             for (int s0 = 0; s0 < M; s0 += kLayerStripRows) fn(s0, std::min(kLayerStripRows, M - s0));
         };
+        const bool presplit = hc_xmx_enable_ && k_.hc_fn_split && hc_fn_hi && hc_fn_lo;
+        if (presplit) hc_presplit(lw.attn_hc);
         for_each_strip([&](int s0, int rows) {
             uint8_t* res = (uint8_t*)x_hc + (size_t)s0 * row_hc;
             prof_begin(M);
-            hc_mix(lw.attn_hc, res, rows, s0);
+            hc_mix(lw.attn_hc, res, rows, s0, presplit);
             hc_collapse(x1, rows, s0, res);
             rmsnorm(x1, lw.input_norm, x2, rows, H);
             prof_end(kPhHcNorm, M);
@@ -4211,10 +4605,11 @@ struct Glm5NextModel::Impl {
             hc_expand(x3, res, res, rows, s0);
             prof_end(kPhHcNorm, M);
         });
+        if (presplit) hc_presplit(lw.ffn_hc);
         for_each_strip([&](int s0, int rows) {
             uint8_t* res = (uint8_t*)x_hc + (size_t)s0 * row_hc;
             prof_begin(M);
-            hc_mix(lw.ffn_hc, res, rows, s0);
+            hc_mix(lw.ffn_hc, res, rows, s0, presplit);
             hc_collapse(x1, rows, s0, res);
             rmsnorm(x1, lw.post_norm, (uint8_t*)x2 + (size_t)s0 * row_h, rows, H);
             prof_end(kPhHcNorm, M);
@@ -4642,6 +5037,117 @@ struct Glm5NextModel::Impl {
         }
     }
 
+    // Grouped 5-launch EXL3 routed MoE for the layer-45 draft block: when all E experts are resident in
+    // mdev_ (slots == E) and the batch is EXL3 with M <= 16, run the batched slab kernels over the
+    // preloaded mdev_ slab instead of downloading router weights and looping 24+ expert_forward launches.
+    bool mtp_try_grouped_exl3(const int32_t* ids_p, const float* w_p, const void* x, void* out, int M) {
+        if (!mtp_exl3_ || !exl3 || ep_layer()) return false;
+        const int topk = cfg.experts_per_token;
+        const int P = M * topk;
+        const int E = cfg.routed_experts;
+        const int H = cfg.hidden, I = cfg.moe_intermediate;
+        if (M < 1 || M > 16 || mdev_slots_ != E) return false;
+        if (P > batched_p_cap_ || !moe_a_g || !moe_a_u || !moe_gp || !moe_up || !moe_a_d ||
+            !moe_yp || !moe_tok || !moe_pw || !moe_ord || !moe_pslot || !moe_grp) {
+            return false;
+        }
+        if (!exk.moe_rot_slab || !k_.moe_swiglu_rot_slab || !k_.moe_combine) return false;
+        int first_e = -1;
+        int bg = 0, bu = 0, bd = 0;
+        struct PairEnt { int e; int p; };
+        std::vector<PairEnt> order;
+        order.reserve((size_t)P);
+        for (int p = 0; p < P; ++p) {
+            const int e = ids_p[p];
+            if (e < 0 || e >= E) return false;
+            if (mdev_expert_slot_[(size_t)e] < 0) return false;
+            const MtpExpertMeta& mm = mmeta_[(size_t)e];
+            if (first_e < 0) {
+                first_e = e;
+                bg = mm.g_bits2; bu = mm.u_bits2; bd = mm.d_bits2;
+            } else if (mm.g_bits2 != bg || mm.u_bits2 != bu || mm.d_bits2 != bd) {
+                return false;  // mixed bitrates: keep the per-expert fallback
+            }
+            order.push_back({e, p});
+        }
+        if (first_e < 0) return false;
+        const int ig = exl3_bits2_index(bg), iu = exl3_bits2_index(bu), id = exl3_bits2_index(bd);
+        if (ig < 0 || iu < 0 || id < 0 || !exk.moe_dec_slab[(size_t)ig] ||
+            !exk.moe_dec_slab[(size_t)iu] || !exk.moe_dec_slab[(size_t)id]) {
+            return false;
+        }
+        std::sort(order.begin(), order.end(), [](const PairEnt& a, const PairEnt& b) {
+            if (a.e != b.e) return a.e < b.e;
+            return a.p < b.p;
+        });
+        int ng = 0;
+        int prev_e = -1;
+        int group_start = 0;
+        for (int p = 0; p < P; ++p) {
+            const int e = order[(size_t)p].e;
+            const int orig = order[(size_t)p].p;
+            h_moe_tok[p] = orig / topk;
+            h_moe_pw[p] = w_p[orig];
+            h_moe_ord[orig] = p;
+            h_moe_slot[p] = mdev_expert_slot_[(size_t)e];
+            if (e != prev_e) {
+                if (prev_e >= 0) {
+                    const int slot = mdev_expert_slot_[(size_t)prev_e];
+                    ++mtp_stat_hits_;
+                    for (int sub = group_start; sub < p; sub += 16) {
+                        h_moe_grp[(size_t)ng * 3 + 0] = slot;
+                        h_moe_grp[(size_t)ng * 3 + 1] = sub;
+                        h_moe_grp[(size_t)ng * 3 + 2] = std::min(16, p - sub);
+                        ++ng;
+                    }
+                }
+                prev_e = e;
+                group_start = p;
+            }
+        }
+        if (prev_e >= 0) {
+            const int slot = mdev_expert_slot_[(size_t)prev_e];
+            ++mtp_stat_hits_;
+            for (int sub = group_start; sub < P; sub += 16) {
+                h_moe_grp[(size_t)ng * 3 + 0] = slot;
+                h_moe_grp[(size_t)ng * 3 + 1] = sub;
+                h_moe_grp[(size_t)ng * 3 + 2] = std::min(16, P - sub);
+                ++ng;
+            }
+        }
+        rt.h2d(moe_tok, h_moe_tok, (size_t)P * 4);
+        rt.h2d(moe_pw, h_moe_pw, (size_t)P * 4);
+        rt.h2d(moe_ord, h_moe_ord, (size_t)P * 4);
+        rt.h2d(moe_pslot, h_moe_slot, (size_t)P * 4);
+        rt.h2d(moe_grp, h_moe_grp, (size_t)ng * 3 * 4);
+        const uint64_t sb = mfmt_.stride;
+        uint8_t* base = static_cast<uint8_t*>(mdev_);
+        rt.launch(exk.moe_rot_slab, (uint32_t)(H / 128), (uint32_t)P, 2u, 16u, 1u, 1u,
+                  x, (uint8_t*)moe_tok, moe_pslot, base, moe_a_g, moe_a_u,
+                  sb, mfmt_.off_g_aux, mfmt_.off_u_aux, P, H);
+        if (bg == bu) {
+            rt.launch(exk.moe_dec_slab[(size_t)ig], (uint32_t)((I + 127) / 128), (uint32_t)ng, 2u, 512u, 1u, 1u,
+                      moe_a_g, moe_a_u, base, moe_grp, moe_gp, moe_up,
+                      sb, mfmt_.off_g_w, mfmt_.off_g_svh, mfmt_.off_u_w, mfmt_.off_u_svh, I, H, 1);
+        } else {
+            rt.launch(exk.moe_dec_slab[(size_t)ig], (uint32_t)((I + 127) / 128), (uint32_t)ng, 1u, 512u, 1u, 1u,
+                      moe_a_g, moe_a_g, base, moe_grp, moe_gp, moe_gp,
+                      sb, mfmt_.off_g_w, mfmt_.off_g_svh, mfmt_.off_g_w, mfmt_.off_g_svh, I, H, 1);
+            rt.launch(exk.moe_dec_slab[(size_t)iu], (uint32_t)((I + 127) / 128), (uint32_t)ng, 1u, 512u, 1u, 1u,
+                      moe_a_u, moe_a_u, base, moe_grp, moe_up, moe_up,
+                      sb, mfmt_.off_u_w, mfmt_.off_u_svh, mfmt_.off_u_w, mfmt_.off_u_svh, I, H, 1);
+        }
+        rt.launch(k_.moe_swiglu_rot_slab, (uint32_t)(I / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
+                  moe_gp, moe_up, moe_pw, moe_pslot, base, moe_a_d,
+                  sb, mfmt_.off_d_aux, P, I, cfg.swiglu_limit, 1);
+        rt.launch(exk.moe_dec_slab[(size_t)id], (uint32_t)((H + 127) / 128), (uint32_t)ng, 1u, 512u, 1u, 1u,
+                  moe_a_d, moe_a_d, base, moe_grp, moe_yp, moe_yp,
+                  sb, mfmt_.off_d_w, mfmt_.off_d_svh, mfmt_.off_d_w, mfmt_.off_d_svh, H, I, 1);
+        rt.launch(k_.moe_combine, (uint32_t)(cfg.hidden / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
+                  moe_yp, moe_ord, x4, out, cfg.hidden, topk);
+        return true;
+    }
+
     // The block's MoE: sigmoid router, shared expert and the routed experts, one expert at a time over the rows that
     // selected it (same accumulation order as the backbone's general path).
     void mtp_sparse_mlp(const LayerW& lw, const void* x, void* out, int M) {
@@ -4658,6 +5164,7 @@ struct Glm5NextModel::Impl {
         rt.sync();
         reset_bcs_events_after_sync();
         for (int p = 0; p < P; ++p) need(ids_p[p] >= 0 && ids_p[p] < E, "draft-block router id outside expert range");
+        if (mtp_try_grouped_exl3(ids_p, w_p, x, out, M)) return;
         (void)w_p;
         rt.memset_zero(moe_acc, (size_t)M * H * 4);
         std::vector<std::vector<int>> rows_by_expert((size_t)E);
@@ -5177,6 +5684,12 @@ std::string Glm5NextModel::tier_stats() const {
            " host=" + std::to_string(impl_->host_slot_map.size()) +
            " host_hits=" + std::to_string(impl_->stat_host_hits) +
            " cold_reads=" + std::to_string(impl_->stat_cold_reads) +
+           " compulsory_cold=" + std::to_string(impl_->stat_compulsory_cold) +
+           " repeat_cold=" + std::to_string(impl_->stat_repeat_cold) +
+           " swaps=" + std::to_string(impl_->stat_swaps) +
+           " vram_displacements=" + std::to_string(impl_->stat_vram_displacements) +
+           " host_displacements=" + std::to_string(impl_->stat_host_displacements) +
+           " loan_evictions=" + std::to_string(impl_->stat_loan_evictions) +
            " evictions=" + std::to_string(impl_->stat_evictions) +
            " device_bytes=" + std::to_string(impl_->dev_expert_bytes) +
            " host_bytes=" + std::to_string(impl_->host_bytes);
