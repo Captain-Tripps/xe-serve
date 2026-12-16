@@ -376,6 +376,7 @@ struct Glm5NextModel::Impl {
     // Fixed scratch for M <= kMaxVerify.
     void* ids = nullptr;
     void* positions = nullptr;
+    std::vector<int32_t> pos_host_;
     void* x_hc = nullptr;
     void* x_hc2 = nullptr;
     void* x1 = nullptr;
@@ -905,10 +906,7 @@ struct Glm5NextModel::Impl {
         const int C = 3 * qd;
         auto& stt = kda_state[(size_t)layer];
         launch_linear(lw.kda.qkv, x, big1, M);   // raw fused q|k|v [M,C]
-        std::vector<int> pos_h((size_t)M);
-        std::iota(pos_h.begin(), pos_h.end(), pos);
-        rt.h2d(positions, pos_h.data(), pos_h.size() * 4);
-        rt.sync();
+        // positions for this pass were uploaded once in forward_impl (identical across layers).
         // big2 receives both the convolved stream and then the low-rank forget stream. raw_save is big3.
         rt.launch(KG("glm5_kda_conv_silu_bf16"), (uint32_t)((C + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                   big1, stt.conv_ring, lw.kda.conv, big2, big3, positions, C, C);
@@ -1087,6 +1085,10 @@ struct Glm5NextModel::Impl {
             rt.h2d(x_hc, io->h.data(), io->h.size() * 2);
             rt.sync();
         }
+        pos_host_.resize((size_t)M);
+        std::iota(pos_host_.begin(), pos_host_.end(), start_pos);
+        rt.h2d(positions, pos_host_.data(), pos_host_.size() * 4);
+        rt.sync();
         for (int l = lb; l < le; ++l) layer_forward(l, layers[(size_t)l], M, start_pos);
         if (le != cfg.layers) {
             need(io, "non-final pipeline stage needs an output state");
