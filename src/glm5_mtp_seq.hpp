@@ -35,8 +35,43 @@ namespace xe2 {
 inline constexpr int kGlm5MtpMaxK = 4;             // most drafts one proposal produces (--mtp-k 1..4)
 inline constexpr int kGlm5MtpDefaultK = 2;         // --mtp-weights without --mtp-k
 inline constexpr int kGlm5MtpBatchRows = 16;       // rows of one layer-45 call (the exact verify row bound)
-inline constexpr int kGlm5MtpDefaultContext = 64;  // prompt positions the block follows (XE_GLM5_MTP_CONTEXT)
+inline constexpr int kGlm5MtpDefaultContext = 512; // prompt positions the block follows (XE_GLM5_MTP_CTX)
 inline constexpr int kGlm5MtpMaxContext = 1024;
+
+// The block's indexer compresses groups of 4 rows keyed by absolute position % 4, so the local window base
+// must be a multiple of 4: local_pos % 4 == abs_pos % 4 for every row.
+inline int glm5_mtp_align_base(int base) { return base <= 0 ? 0 : (base & ~3); }
+
+// XE_GLM5_MTP_NORM=0|1|2|3 (default 3):
+//   0 legacy: pre-final_norm target hidden, raw block output fed back
+//   1 target final_norm(hc_mean(x_hc)) only
+//   2 recurrent shared_head.norm(block output) chaining only
+//   3 both (upstream GLM5Next MTP)
+inline int glm5_mtp_parse_norm_mode(const char* v) {
+    if (v == nullptr || v[0] == '\0') return 3;
+    if (v[1] == '\0' && v[0] >= '0' && v[0] <= '3') return v[0] - '0';
+    throw std::invalid_argument("Fail-closed: XE_GLM5_MTP_NORM must be 0, 1, 2 or 3 (got '" + std::string(v) + "')");
+}
+inline bool glm5_mtp_norm_target(int mode) { return mode == 1 || mode == 3; }
+inline bool glm5_mtp_norm_recurrent(int mode) { return mode == 2 || mode == 3; }
+
+// XE_GLM5_MTP_CTX / XE_GLM5_MTP_CONTEXT value parser (strict decimal integer in 1..kGlm5MtpMaxContext).
+inline int glm5_mtp_parse_context(const char* v, int dflt) {
+    if (v == nullptr || v[0] == '\0') return dflt;
+    const std::string s(v);
+    bool digits = true;
+    for (char c : s) digits = digits && c >= '0' && c <= '9';
+    if (!digits || s.size() > 9) {
+        throw std::invalid_argument("Fail-closed: XE_GLM5_MTP_CTX must be an integer in 1.." +
+                                    std::to_string(kGlm5MtpMaxContext) + " (got '" + s + "')");
+    }
+    const int x = std::stoi(s);
+    if (x < 1 || x > kGlm5MtpMaxContext) {
+        throw std::invalid_argument("Fail-closed: XE_GLM5_MTP_CTX must be an integer in 1.." +
+                                    std::to_string(kGlm5MtpMaxContext) + " (got '" + s + "')");
+    }
+    return x;
+}
 
 class Glm5MtpSeq {
 public:
@@ -73,8 +108,9 @@ public:
     int context() const { return context_; }
     int batch_rows() const { return batch_; }
     // Forward rows the ring keeps. The newest verify block may hold up to `batch` rows the target later rejects, and
-    // they sit in the ring too, so the guaranteed history is ring_rows() - batch_rows() = context positions.
-    int ring_rows() const { return context_ + batch_; }
+    // they sit in the ring too, so the guaranteed history is ring_rows() - batch_rows() = context + 3 positions:
+    // three extra rows cover rounding the window base down to a multiple of 4.
+    int ring_rows() const { return context_ + batch_ + 3; }
 
     bool active() const { return active_; }
     int base() const { return base_; }
@@ -90,7 +126,7 @@ public:
     void begin(int n_prompt) {
         if (n_prompt < 1) throw std::invalid_argument("glm5 mtp: empty prompt");
         active_ = true;
-        base_ = std::max(0, n_prompt - context_);
+        base_ = glm5_mtp_align_base(std::max(0, n_prompt - context_));
         committed_ = 0;
     }
 
@@ -125,7 +161,7 @@ public:
         if (first > pos) throw std::logic_error("glm5 mtp: committed rows run ahead of the stream");
         if (pos - first > context_) {
             plan.restart = true;
-            plan.base = pos - context_;
+            plan.base = glm5_mtp_align_base(pos - context_);
             first = plan.base;
         }
         plan.committed = pos - plan.base;

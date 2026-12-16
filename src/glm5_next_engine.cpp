@@ -4,6 +4,7 @@
 #include "glm5_next_engine.hpp"
 
 #include "glm5_cold_read_pool.hpp"
+#include "glm5_host_tier.hpp"
 #include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
 #include "exl3_dense_dec_sk.hpp"
@@ -724,6 +725,9 @@ struct Glm5NextModel::Impl {
     };
     std::unique_ptr<SafetensorsStore::H2DStream> io_stream_;
     std::unordered_map<uint64_t, int> host_slot_map;
+    std::unordered_set<int> host_inflight_;   // host slots read by in-flight BCS uploads
+    Glm5HostTierMode host_tier_mode_ = Glm5HostTierMode::Auto;
+    Glm5HostTierPolicy host_tier_;
     std::vector<HostSlot> host_slots;
     static constexpr int kHostChunkSlots = 256;
     std::vector<uint8_t*> host_chunks;
@@ -757,6 +761,9 @@ struct Glm5NextModel::Impl {
     bool mtp_on_ = false;
     bool mtp_capture_ = false;
     bool mtp_exl3_ = false;                 // shared + routed experts of the block are EXL3 (bundled block of an EXL3 checkpoint)
+    int mtp_norm_mode_ = 3;                 // XE_GLM5_MTP_NORM=0..3
+    bool mtp_norm_target_ = true;
+    bool mtp_norm_recurrent_ = true;
     SafetensorsStore mtp_st_;               // sidecar tensors (unused when the block is bundled in the main checkpoint)
     const SafetensorsStore* mst_ = nullptr;
     Glm5MtpSeq mtp_seq_;
@@ -773,6 +780,8 @@ struct Glm5NextModel::Impl {
     void* mtp_x2_ = nullptr;                // [kMtpRows, H] after attention residual
     void* mtp_hout_ = nullptr;              // [kMtpRows, H] block output
     void* mtp_hlast_ = nullptr;             // [H] block output of the last committed row
+    void* mtp_hprev_ = nullptr;             // [H] shared_head.norm of the previous speculative step
+    void* mtp_cap_tmp_ = nullptr;           // [ring_rows, H] hc_mean scratch for target final_norm capture
     void* mtp_emb_host_ = nullptr;          // pinned [kMtpRows, H]
     void* mtp_tail_k_bak_ = nullptr;        // indexer tail snapshot around the speculative steps
     void* mtp_tail_g_bak_ = nullptr;
@@ -807,7 +816,13 @@ struct Glm5NextModel::Impl {
     // "repack done" event (copy_event(kEvRawLane + lane)); BCS waits on it before overwriting the lane.
     static constexpr int kRawLanes = 2;
     static constexpr uint32_t kEvRawLane = 0;     // copy events 0..kRawLanes-1
-    static constexpr uint32_t kEvStreamBase = 2;  // copy events 2.. : (ready, free) pair per streamed prefill wave
+    static constexpr uint32_t kEvHostPromote = 2; // host RAM -> VRAM promote batch
+    static constexpr uint32_t kEvStreamDecode = 3;// decode host-resident streaming wave
+    static constexpr uint32_t kEvMtpHost = 4;     // layer-45 draft block host expert upload
+    static constexpr uint32_t kEvStreamBase = 5;  // copy events 5.. : (ready, free) pair per streamed prefill wave
+    bool host_promote_ev_armed_ = false;
+    bool stream_decode_ev_armed_ = false;
+    bool mtp_host_ev_armed_ = false;
     void* d_raw_stage = nullptr;
     uint64_t d_raw_stage_bytes = 0;      // all lanes
     uint64_t d_raw_lane_bytes = 0;       // one lane
@@ -982,6 +997,11 @@ struct Glm5NextModel::Impl {
                 else throw std::runtime_error("Fail-closed: XE_GLM5_DECODE_PROMOTE must be 0, 1, or 2 (got '" + v + "')");
             }
         }
+        host_tier_mode_ = glm5_parse_inclusive_host_mode(std::getenv("XE_GLM5_INCLUSIVE_HOST"));
+        host_tier_ = Glm5HostTierPolicy(host_tier_mode_ == Glm5HostTierMode::Inclusive);
+        mtp_norm_mode_ = glm5_mtp_parse_norm_mode(std::getenv("XE_GLM5_MTP_NORM"));
+        mtp_norm_target_ = glm5_mtp_norm_target(mtp_norm_mode_);
+        mtp_norm_recurrent_ = glm5_mtp_norm_recurrent(mtp_norm_mode_);
     }
 
     ~Impl() {
@@ -1152,7 +1172,7 @@ struct Glm5NextModel::Impl {
         } else if (l.kind == G5Linear::Kind::FP8) {
             need(!out_f32, "FP8 linear helper currently outputs BF16");
             rt.launch(M <= 16 ? k_.fp8_linear_small : k_.fp8_linear,
-                      (uint32_t)l.N * 16u, (uint32_t)M, 1u, 16u, 1u, 1u, x, l.w, l.scales, y, M, l.N, l.K, 0);
+                      (uint32_t)l.N, (uint32_t)M, 1u, 16u, 1u, 1u, x, l.w, l.scales, y, M, l.N, l.K, 0);
         } else if (l.kind == G5Linear::Kind::EXL3) {
             const int slot = exl3_bits2_index(l.bits2);
             need(slot >= 0, "missing EXL3 decode kernel bits2=" + std::to_string(l.bits2));
@@ -1371,9 +1391,13 @@ struct Glm5NextModel::Impl {
         if (!h_raw_stage) h_raw_stage = static_cast<uint8_t*>(rt.alloc_host((size_t)h_raw_stage_bytes, 4096));
 
         // Zero-copy chunked pinned Host RAM expert tier (256-slot <=2 GiB chunks via alloc_host, matching DeepSeek-V4.1!).
+        const uint64_t host_budget_slots =
+            (!opt.host_tier_disabled && slab_slot_stride > 0) ? (opt.expert_host_bytes / slab_slot_stride) : 0ULL;
+        host_tier_ = Glm5HostTierPolicy(
+            glm5_resolve_inclusive_host(host_tier_mode_, host_budget_slots, (uint64_t)total_stage_experts));
         if (!opt.host_tier_disabled && opt.expert_host_bytes >= slab_slot_stride && slots < total_stage_experts) {
-            const int need_host = total_stage_experts - slots;
-            host_cap_slots = (int)std::min<uint64_t>((uint64_t)need_host, opt.expert_host_bytes / slab_slot_stride);
+            const int need_host = glm5_host_need_slots(host_tier_.inclusive, total_stage_experts, slots);
+            host_cap_slots = (int)std::min<uint64_t>((uint64_t)need_host, host_budget_slots);
             if (host_cap_slots > 0) {
                 host_slab_bytes = (uint64_t)host_cap_slots * slab_slot_stride;
                 for (int done = 0; done < host_cap_slots; done += kHostChunkSlots) {
@@ -1386,10 +1410,11 @@ struct Glm5NextModel::Impl {
         }
         std::fprintf(stderr,
                      "[glm5_next] stage=[%d,%d) VRAM slab: %d/%d slots (%.2f GiB, %.2f MiB/slot) | "
-                     "host_slab: %d slots (%.2f GiB, %zu pinned chunks) | bcs=%s gpu_repack=%s\n",
+                     "host_slab: %d slots (%.2f GiB, %zu pinned chunks, %s) | bcs=%s gpu_repack=%s\n",
                      lb, le, slots, total_stage_experts, (double)expert_slab_bytes / (double)GiB,
                      (double)slab_slot_stride / (1024.0 * 1024.0),
                      host_cap_slots, (double)host_slab_bytes / (double)GiB, host_chunks.size(),
+                     host_tier_.inclusive ? "inclusive" : "exclusive",
                      use_bcs ? "on" : "off", gpu_repack_ok ? "on" : "off");
     }
 
@@ -1448,27 +1473,39 @@ struct Glm5NextModel::Impl {
     }
 
     int alloc_host_slot(const std::unordered_set<int>& busy_host_slots) {
+        auto is_busy = [&](int s) { return busy_host_slots.count(s) || host_inflight_.count(s); };
+        while (host_free_cursor < host_cap_slots && is_busy(host_free_cursor)) ++host_free_cursor;
         if (host_free_cursor < host_cap_slots) {
             return host_free_cursor++;
         }
         const int n = host_cap_slots;
-        const int probe = std::min(n, 64);
-        int best = -1;
-        uint64_t best_tick = UINT64_MAX;
-        for (int p = 0; p < probe; ++p) {
-            const int s = (host_clock_hand + p) % n;
-            if (busy_host_slots.count(s)) continue;
-            const HostSlot& hs = host_slots[(size_t)s];
-            if (!hs.occupied) { best = s; break; }
-            if (hs.tick < best_tick) { best_tick = hs.tick; best = s; }
-        }
-        if (best < 0) {
-            for (int s = 0; s < n; ++s) {
-                if (busy_host_slots.count(s)) continue;
+        auto pick = [&]() {
+            const int probe = std::min(n, 64);
+            int best = -1;
+            uint64_t best_tick = UINT64_MAX;
+            for (int p = 0; p < probe; ++p) {
+                const int s = (host_clock_hand + p) % n;
+                if (is_busy(s)) continue;
                 const HostSlot& hs = host_slots[(size_t)s];
                 if (!hs.occupied) { best = s; break; }
                 if (hs.tick < best_tick) { best_tick = hs.tick; best = s; }
             }
+            if (best < 0) {
+                for (int s = 0; s < n; ++s) {
+                    if (is_busy(s)) continue;
+                    const HostSlot& hs = host_slots[(size_t)s];
+                    if (!hs.occupied) { best = s; break; }
+                    if (hs.tick < best_tick) { best_tick = hs.tick; best = s; }
+                }
+            }
+            return best;
+        };
+        int best = pick();
+        if (best < 0 && !host_inflight_.empty()) {
+            if (use_bcs) rt.sync_bcs();
+            host_inflight_.clear();
+            bcs_demote_live = false;
+            best = pick();
         }
         if (best < 0) best = host_clock_hand % n;
         host_clock_hand = (best + 1) % n;
@@ -1519,7 +1556,7 @@ struct Glm5NextModel::Impl {
         SlabSlot& vs = slab_slots[(size_t)best];
         if (vs.occupied) {
             if (vs.last_use_epoch > gpu_synced_epoch) need_drain_before_write = true;
-            if (host_cap_slots > 0 && host_slot_map.find(vs.key) == host_slot_map.end()) {
+            if (host_cap_slots > 0 && host_tier_.demote_on_evict(host_slot_map.find(vs.key) != host_slot_map.end())) {
                 demote_list.push_back({best, vs.key, vs.dev.g.kind, vs.dev.g.bits2, vs.dev.u.bits2, vs.dev.d.bits2});
             }
             dev_slot_map.erase(vs.key);
@@ -1533,8 +1570,25 @@ struct Glm5NextModel::Impl {
     void finish_bcs_demote() {
         if (bcs_demote_live) {
             rt.sync_bcs();
+            host_inflight_.clear();
             bcs_demote_live = false;
         }
+    }
+
+    // Call only after a host sync of CCS (all earlier device-side waits have passed) or a full BCS drain:
+    // the copy events are idle and every host slot an in-flight BCS upload read is safe to reuse.
+    void reset_bcs_events_after_sync() {
+        if (use_bcs) {
+            auto reset = [&](uint32_t idx, bool& armed) {
+                if (!armed) return;
+                rt.event_host_reset(rt.copy_event(idx));
+                armed = false;
+            };
+            reset(kEvHostPromote, host_promote_ev_armed_);
+            reset(kEvStreamDecode, stream_decode_ev_armed_);
+            reset(kEvMtpHost, mtp_host_ev_armed_);
+        }
+        host_inflight_.clear();
     }
 
     // Queue victim demotions from VRAM -> host_slab (via d_demote_stage on BCS when available, else synchronous d2h).
@@ -1628,10 +1682,13 @@ struct Glm5NextModel::Impl {
                 const HostSlot& h = host_slots[(size_t)hs];
                 ram_hits.push_back({mi, hs, h.kind, h.g_bits2, h.u_bits2, h.d_bits2});
                 busy_host_slots.insert(hs);
-                host_slot_map.erase(hit);
-                host_slots[(size_t)hs].occupied = false;
-                host_slots[(size_t)hs].dec_hits = 0;
-                host_bytes -= slab_slot_stride;
+                host_slots[(size_t)hs].tick = ++expert_tick;
+                if (host_tier_.erase_host_on_promote()) {
+                    host_slot_map.erase(hit);
+                    host_slots[(size_t)hs].occupied = false;
+                    host_slots[(size_t)hs].dec_hits = 0;
+                    host_bytes -= slab_slot_stride;
+                }
                 ++stat_host_hits;
             } else {
                 cold_pos.push_back(mi);
@@ -1647,6 +1704,7 @@ struct Glm5NextModel::Impl {
         if (need_drain) {
             rt.sync();
             gpu_synced_epoch = gpu_dispatch_epoch;
+            reset_bcs_events_after_sync();
         }
 
         uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
@@ -1654,16 +1712,30 @@ struct Glm5NextModel::Impl {
         std::vector<std::pair<int, int>> deferred_d2h;
         demote_victims(demote_list, busy_host_slots, /*defer_bcs_d2h=*/true, deferred_d2h);
 
-        // 1) Zero-copy RAM hits -> VRAM directly from host_slab (no CPU memcpy!).
+        // 1) Zero-copy RAM hits -> VRAM directly from host_slab (no CPU memcpy!). BCS copies are waited
+        // device-side (ccs_wait), so the host never blocks; the host slot stays mapped when inclusive.
         if (!ram_hits.empty()) {
             finish_bcs_demote();
-            for (const auto& rh : ram_hits) {
+            if (use_bcs && host_promote_ev_armed_) {
+                rt.sync();
+                gpu_synced_epoch = gpu_dispatch_epoch;
+                reset_bcs_events_after_sync();
+            }
+            ze_event_handle_t promote_ev = use_bcs ? rt.copy_event(kEvHostPromote) : nullptr;
+            for (size_t ri = 0; ri < ram_hits.size(); ++ri) {
+                const auto& rh = ram_hits[ri];
                 const int e = batch[miss_idx[rh.mi]];
                 const uint64_t key = expert_key(layer, e, cfg.routed_experts);
                 const int s = miss_slots[rh.mi];
                 const uint8_t* hsrc = host_slot_ptr(rh.hslot);
-                if (use_bcs) rt.h2d_bcs(dev_base + (uint64_t)s * slab_slot_stride, hsrc, (size_t)slab_slot_stride, nullptr);
-                else rt.h2d(dev_base + (uint64_t)s * slab_slot_stride, hsrc, (size_t)slab_slot_stride);
+                const bool last = (ri + 1 == ram_hits.size());
+                if (use_bcs) {
+                    rt.h2d_bcs(dev_base + (uint64_t)s * slab_slot_stride, hsrc, (size_t)slab_slot_stride,
+                               last ? promote_ev : nullptr);
+                    host_inflight_.insert(rh.hslot);
+                } else {
+                    rt.h2d(dev_base + (uint64_t)s * slab_slot_stride, hsrc, (size_t)slab_slot_stride);
+                }
                 SlabSlot& sl = slab_slots[(size_t)s];
                 sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = rh.kind;
                 sl.dev.g.bits2 = rh.g_b2; sl.dev.u.bits2 = rh.u_b2; sl.dev.d.bits2 = rh.d_b2;
@@ -1673,8 +1745,14 @@ struct Glm5NextModel::Impl {
                 dev_expert_bytes += sl.dev.bytes;
                 out_slots[miss_idx[rh.mi]] = s;
             }
-            if (use_bcs) rt.sync_bcs();
-            else { rt.sync(); gpu_synced_epoch = gpu_dispatch_epoch; }
+            if (use_bcs) {
+                rt.ccs_wait(promote_ev);
+                host_promote_ev_armed_ = true;
+            } else {
+                rt.sync();
+                gpu_synced_epoch = gpu_dispatch_epoch;
+                host_inflight_.clear();
+            }
         }
 
         // Queue deferred background d2h_bcs for evicted victims now that VRAM slots are copied to d_demote_stage.
@@ -1725,6 +1803,8 @@ struct Glm5NextModel::Impl {
                         if (raw_lane_armed_[lane]) rt.bcs_wait(lane_ev);
                         rt.h2d_bcs(raw_dev, h_raw_stage, (size_t)((uint64_t)cn * slab_slot_stride), nullptr);
                         rt.sync_bcs();  // the host staging buffer is reused by the next chunk's reads
+                        host_inflight_.clear();
+                        bcs_demote_live = false;
                         if (raw_lane_armed_[lane]) {
                             // The upload ran after the BCS wait, so the wait has passed and the old signal is done.
                             rt.event_host_reset(lane_ev);
@@ -2333,7 +2413,7 @@ struct Glm5NextModel::Impl {
             SlabSlot& sl = slab_slots[(size_t)s];
             if (!sl.occupied) continue;
             const uint64_t key = sl.key;
-            if (host_cap_slots > 0 && host_slot_map.find(key) == host_slot_map.end()) {
+            if (host_cap_slots > 0 && host_tier_.demote_on_evict(host_slot_map.find(key) != host_slot_map.end())) {
                 const int hs = alloc_host_slot(no_busy);
                 HostSlot& h = host_slots[(size_t)hs];
                 h.key = key;
@@ -2565,7 +2645,7 @@ struct Glm5NextModel::Impl {
                     s.raw_bak = rt.alloc_device((size_t)kMaxVerify * C * 2, 64);
                     s.qkv_conv_bak = rt.alloc_device((size_t)kMaxVerify * C * 2, 64);
                     s.a_in_bak = rt.alloc_device((size_t)kMaxVerify * (size_t)qd * 2, 64);
-                    s.b_in_bak = rt.alloc_device((size_t)kMaxVerify * (size_t)cfg.hidden * 2, 64);
+                    s.b_in_bak = rt.alloc_device((size_t)kMaxVerify * (size_t)cfg.linear_num_heads * 2, 64);
                 }
             } else {
                 auto& s = sparse_state[(size_t)l];
@@ -3148,6 +3228,7 @@ struct Glm5NextModel::Impl {
                     const bool last = (i + 1 == stream_h2d_slots_.size());
                     rt.h2d_bcs(dev_base + (uint64_t)vs * slab_slot_stride, host_slot_ptr(hs),
                                (size_t)slab_slot_stride, last ? ev_ready(w) : nullptr);
+                    host_inflight_.insert(hs);
                 }
                 stream_ev_used_ = std::max(stream_ev_used_, 2u * (uint32_t)(w + 1));
             }
@@ -3211,6 +3292,7 @@ struct Glm5NextModel::Impl {
             rt.sync();
         }
         gpu_synced_epoch = gpu_dispatch_epoch;
+        reset_bcs_events_after_sync();
         for (int p = 0; p < P; ++p) {
             need(ids_p[p] >= 0 && ids_p[p] < E, "router id outside expert range");
         }
@@ -3330,6 +3412,7 @@ struct Glm5NextModel::Impl {
                 };
                 // Host-resident experts stream through the tail slab slots over BCS while Wave 0 computes on CCS:
                 // no promotion into the persistent slab and no victim demotion (cuts decode PCIe traffic ~2x).
+                ze_event_handle_t stream_ev = use_bcs ? rt.copy_event(kEvStreamDecode) : nullptr;
                 if (!moe_stream_hosts_.empty()) {
                     uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
                     for (size_t i = 0; i < moe_stream_hosts_.size(); ++i) {
@@ -3343,8 +3426,10 @@ struct Glm5NextModel::Impl {
                         sl.dev.d.bits2 = h.d_bits2;
                         host_slots[(size_t)hs].tick = ++expert_tick;
                         moe_stream_slots_[i] = vs;
+                        const bool last = (i + 1 == moe_stream_hosts_.size());
                         rt.h2d_bcs(dev_base + (uint64_t)vs * slab_slot_stride, host_slot_ptr(hs),
-                                   (size_t)slab_slot_stride, nullptr);
+                                   (size_t)slab_slot_stride, last ? stream_ev : nullptr);
+                        host_inflight_.insert(hs);
                         ++stat_host_hits;
                     }
                 }
@@ -3362,8 +3447,8 @@ struct Glm5NextModel::Impl {
                     run_wave_slots(0, moe_hit_.size(), moe_hit_slots_);
                 }
                 if (!moe_stream_hosts_.empty()) {
-                    rt.sync_bcs();
-                    bcs_demote_live = false;
+                    rt.ccs_wait(stream_ev);
+                    stream_decode_ev_armed_ = true;
                     run_wave_slots(moe_hit_.size(), moe_hit_.size() + moe_stream_hosts_.size(), moe_stream_slots_);
                 }
                 if (!moe_miss_.empty()) {
@@ -3515,7 +3600,7 @@ struct Glm5NextModel::Impl {
         if (rollback_snapshot_this_call_) rt.d2d(stt.a_in_bak, big3, (size_t)M * (size_t)qd * 2);
         // x1 is dead after the input rmsnorm: it is the [M,H] projection scratch. x is the live normalized input and is never written.
         launch_linear(lw.kda.b, x, x1, M);
-        if (rollback_snapshot_this_call_) rt.d2d(stt.b_in_bak, x1, (size_t)M * (size_t)cfg.hidden * 2);
+        if (rollback_snapshot_this_call_) rt.d2d(stt.b_in_bak, x1, (size_t)M * (size_t)cfg.linear_num_heads * 2);
         if (kda_prep_enable_ && k_.kda_prep_small && k_.kda_prep &&
             k_.kda_step_prepped_small && k_.kda_step_prepped &&
             kda_qhat && kda_khat && kda_decay && kda_beta) {
@@ -3734,7 +3819,7 @@ struct Glm5NextModel::Impl {
                       128u, 1u, 1u, big1, lw.sparse.kv_b, big2, M, Hh);
         } else {
             rt.launch(M <= 16 ? k_.mla_vproj_small : k_.mla_vproj,
-                      1u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
+                      16u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
                       big1, lw.sparse.kv_b, big2, Hh);
         }
         launch_linear(lw.sparse.o, big2, out, M);
@@ -3987,8 +4072,16 @@ struct Glm5NextModel::Impl {
         f.off_d_svh = off; off += d_svh;
         f.stride = align256(off);
 
-        // VRAM LRU cache.
-        const uint64_t vram_mb = (uint64_t)mtp_env_int("XE_GLM5_MTP_VRAM_MB", opt.mtp_vram_mb, 64, 65536);
+        // VRAM LRU cache. When an EXL3 draft block fits 100% resident in <= 3 GiB (e.g. 2.12 GiB at 2.5 bpw)
+        // and the caller kept the default 1536 MiB budget without an explicit env override, auto-expand so all
+        // routed experts sit in VRAM with zero PCIe misses.
+        const char* env_vram = std::getenv("XE_GLM5_MTP_VRAM_MB");
+        const bool explicit_vram = (env_vram && env_vram[0] != '\0') || opt.mtp_vram_mb != 1536;
+        uint64_t vram_mb = (uint64_t)mtp_env_int("XE_GLM5_MTP_VRAM_MB", opt.mtp_vram_mb, 64, 65536);
+        if (f.exl3 && !explicit_vram) {
+            const uint64_t full_mb = ((uint64_t)E * f.stride + (1ULL << 20) - 1ULL) >> 20;
+            if (full_mb <= 3072ULL && full_mb > vram_mb) vram_mb = full_mb;
+        }
         int slots = (int)std::min<uint64_t>((uint64_t)E, (vram_mb << 20) / f.stride);
         slots = std::max(slots, std::min(E, std::max(cfg.experts_per_token, 1)));
         mdev_slots_ = slots;
@@ -4014,24 +4107,53 @@ struct Glm5NextModel::Impl {
             }
         }
 
-        // Pinned host images: every expert unless XE_GLM5_MTP_HOST_GB (or the option) caps them; the rest are read
-        // from the checkpoint on demand through one staging buffer.
-        const double host_gb = mtp_env_gb("XE_GLM5_MTP_HOST_GB",
-                                          opt.mtp_host_bytes ? (double)opt.mtp_host_bytes / (double)GiB : 0.0);
-        const uint64_t host_cap = host_gb > 0.0 ? (uint64_t)(host_gb * (double)GiB) : (uint64_t)E * f.stride;
-        mhost_n_ = (int)std::min<uint64_t>((uint64_t)E, host_cap / f.stride);
-        mhost_chunk_experts_ = (int)std::max<uint64_t>(1, (1ULL << 31) / f.stride);
-        for (int done = 0; done < mhost_n_; done += mhost_chunk_experts_) {
-            const int n = std::min(mhost_chunk_experts_, mhost_n_ - done);
-            mhost_chunks_.push_back(static_cast<uint8_t*>(rt.alloc_host((size_t)n * (size_t)f.stride, 4096)));
-        }
+        // When all E experts fit resident in VRAM, preload them straight into mdev_ and skip the permanent
+        // pinned host copies (saves up to 6.75 GiB of pinned RAM on FP8 sidecars and avoids TTM OOM).
         mcold_stage_ = static_cast<uint8_t*>(rt.alloc_host((size_t)f.stride, 4096));
-        if (mhost_n_ > 0) {
+        if (slots == E) {
+            mhost_n_ = 0;
+            const int batch = std::max(1, std::min(8, E));
+            uint8_t* tmp = static_cast<uint8_t*>(rt.alloc_host((size_t)batch * (size_t)f.stride, 4096));
             ColdReadPool pool((size_t)std::max(1, std::min(8, opt.io_threads * 2)));
-            pool.run((size_t)mhost_n_, [&](size_t e) {
-                mtp_build_expert_image((int)e, mtp_host_ptr((int)e), 1);
-            });
-            if (mst_ != &st) mst_->drop_pages();  // the sidecar is only a staging source once the images are pinned
+            for (int e0 = 0; e0 < E; e0 += batch) {
+                const int n = std::min(batch, E - e0);
+                pool.run((size_t)n, [&](size_t i) {
+                    mtp_build_expert_image(e0 + (int)i, tmp + (uint64_t)i * f.stride, 1);
+                });
+                rt.h2d(static_cast<uint8_t*>(mdev_) + (uint64_t)e0 * f.stride, tmp, (size_t)((uint64_t)n * f.stride));
+                rt.sync();
+                for (int i = 0; i < n; ++i) {
+                    const int e = e0 + i;
+                    DevExpert& de = mdev_exp_[(size_t)e];
+                    de.g.bits2 = mmeta_[(size_t)e].g_bits2;
+                    de.u.bits2 = mmeta_[(size_t)e].u_bits2;
+                    de.d.bits2 = mmeta_[(size_t)e].d_bits2;
+                    mdev_slot_expert_[(size_t)e] = e;
+                    mdev_expert_slot_[(size_t)e] = e;
+                    mdev_tick_[(size_t)e] = ++mdev_clock_;
+                }
+            }
+            rt.free_host(tmp);
+            if (mst_ != &st) mst_->drop_pages();
+        } else {
+            // Pinned host images: every expert unless XE_GLM5_MTP_HOST_GB (or the option) caps them; the rest are
+            // read from the checkpoint on demand through one staging buffer.
+            const double host_gb = mtp_env_gb("XE_GLM5_MTP_HOST_GB",
+                                              opt.mtp_host_bytes ? (double)opt.mtp_host_bytes / (double)GiB : 0.0);
+            const uint64_t host_cap = host_gb > 0.0 ? (uint64_t)(host_gb * (double)GiB) : (uint64_t)E * f.stride;
+            mhost_n_ = (int)std::min<uint64_t>((uint64_t)E, host_cap / f.stride);
+            mhost_chunk_experts_ = (int)std::max<uint64_t>(1, (1ULL << 31) / f.stride);
+            for (int done = 0; done < mhost_n_; done += mhost_chunk_experts_) {
+                const int n = std::min(mhost_chunk_experts_, mhost_n_ - done);
+                mhost_chunks_.push_back(static_cast<uint8_t*>(rt.alloc_host((size_t)n * (size_t)f.stride, 4096)));
+            }
+            if (mhost_n_ > 0) {
+                ColdReadPool pool((size_t)std::max(1, std::min(8, opt.io_threads * 2)));
+                pool.run((size_t)mhost_n_, [&](size_t e) {
+                    mtp_build_expert_image((int)e, mtp_host_ptr((int)e), 1);
+                });
+                if (mst_ != &st) mst_->drop_pages();  // the sidecar is only a staging source once the images are pinned
+            }
         }
         std::fprintf(stderr,
                      "[glm5_next] layer-%d draft block: %s experts, %d/%d VRAM slots (%.2f GiB, %.1f MiB/slot) | "
@@ -4051,7 +4173,6 @@ struct Glm5NextModel::Impl {
         if (!bundled && !sidecar) return;
         need(!(bundled && sidecar), "an --mtp-weights sidecar cannot be combined with a checkpoint that keeps layer " +
                                         std::to_string(cfg.layers));
-        mtp_exl3_ = bundled && exl3;
         if (sidecar) {
             mtp_st_.open_dir(opt.mtp_weights_dir);
             mst_ = &mtp_st_;
@@ -4061,16 +4182,25 @@ struct Glm5NextModel::Impl {
         const SafetensorsStore& ms = *mst_;
         const int H = cfg.hidden;
         const std::string lp = "model.language_model.layers." + std::to_string(cfg.layers) + ".";
-        mtp_seq_ = Glm5MtpSeq(mtp_env_int("XE_GLM5_MTP_CONTEXT", opt.mtp_context, 1, kGlm5MtpMaxContext), kMtpRows);
+        mtp_exl3_ = ms.has(lp + "mlp.experts.0.gate_proj.trellis");
+        const bool mtp_attn_exl3 = ms.has(lp + "self_attn.q_a_proj.trellis");
+        const bool mtp_shared_exl3 = ms.has(lp + "mlp.shared_experts.gate_proj.trellis");
+        int mtp_ctx = opt.mtp_context;
+        if (const char* ctx_v = std::getenv("XE_GLM5_MTP_CTX"); ctx_v && ctx_v[0] != '\0') {
+            mtp_ctx = glm5_mtp_parse_context(ctx_v, mtp_ctx);
+        } else {
+            mtp_ctx = mtp_env_int("XE_GLM5_MTP_CONTEXT", opt.mtp_context, 1, kGlm5MtpMaxContext);
+        }
+        mtp_seq_ = Glm5MtpSeq(mtp_ctx, kMtpRows);
         mtp_eh_ = load_bf16_linear(rt, ms, lp + "eh_proj", H, 2 * H, &stream);
         mtp_enorm_ = upload_bf16_tensor(rt, ms.get(lp + "enorm.weight"));
         mtp_hnorm_ = upload_bf16_tensor(rt, ms.get(lp + "hnorm.weight"));
         mtp_head_norm_ = upload_bf16_tensor(rt, ms.get(lp + "shared_head.norm.weight"));
         mtp_lw_.input_norm = upload_bf16_tensor(rt, ms.get(lp + "input_layernorm.weight"));
         mtp_lw_.post_norm = upload_bf16_tensor(rt, ms.get(lp + "post_attention_layernorm.weight"));
-        load_sparse_from(ms, /*exl3=*/false, mtp_lw_, lp, stream);
+        load_sparse_from(ms, mtp_attn_exl3, mtp_lw_, lp, stream);
         // Shared experts + router; the routed experts are cached separately (mtp_init_experts).
-        load_mlp_from(ms, mtp_exl3_, mtp_lw_, lp, /*sparse=*/true, stream);
+        load_mlp_from(ms, mtp_shared_exl3, mtp_lw_, lp, /*sparse=*/true, stream);
         mtp_init_experts(lp);
 
         // Per-block state: MLA latent rows, compressed indexer keys and their staging tail (same shapes as a backbone
@@ -4095,6 +4225,8 @@ struct Glm5NextModel::Impl {
         mtp_x2_ = rt.alloc_device((size_t)kMtpRows * H * 2, 64);
         mtp_hout_ = rt.alloc_device((size_t)kMtpRows * H * 2, 64);
         mtp_hlast_ = rt.alloc_device((size_t)H * 2, 64);
+        mtp_hprev_ = rt.alloc_device((size_t)H * 2, 64);
+        mtp_cap_tmp_ = rt.alloc_device(R * (size_t)H * 2, 64);
         mtp_emb_host_ = rt.alloc_host((size_t)kMtpRows * H * 2, 64);
         rt.sync();
         mtp_on_ = true;
@@ -4131,6 +4263,17 @@ struct Glm5NextModel::Impl {
                 ++mtp_stat_hits_;
             }
         }
+        int host_uploads = 0;
+        for (size_t i = 0; i < batch.size(); ++i) {
+            if (slots_out[i] < 0 && batch[i] < mhost_n_) ++host_uploads;
+        }
+        const bool host_bcs = host_uploads > 0 && use_bcs && rt.has_copy_engine();
+        if (host_bcs && mtp_host_ev_armed_) {
+            rt.sync();
+            reset_bcs_events_after_sync();
+        }
+        ze_event_handle_t host_ev = host_bcs ? rt.copy_event(kEvMtpHost) : nullptr;
+        int host_remaining = host_uploads;
         for (size_t i = 0; i < batch.size(); ++i) {
             if (slots_out[i] >= 0) continue;
             int victim = -1;
@@ -4146,7 +4289,12 @@ struct Glm5NextModel::Impl {
             const int e = batch[i];
             uint8_t* dst = static_cast<uint8_t*>(mdev_) + (uint64_t)victim * mfmt_.stride;
             if (e < mhost_n_) {
-                rt.h2d(dst, mtp_host_ptr(e), (size_t)mfmt_.stride);
+                if (host_bcs) {
+                    const bool last = (--host_remaining == 0);
+                    rt.h2d_bcs(dst, mtp_host_ptr(e), (size_t)mfmt_.stride, last ? host_ev : nullptr);
+                } else {
+                    rt.h2d(dst, mtp_host_ptr(e), (size_t)mfmt_.stride);
+                }
                 ++mtp_stat_host_;
             } else {
                 rt.sync();  // the staging buffer is reused
@@ -4165,6 +4313,10 @@ struct Glm5NextModel::Impl {
             pinned[(size_t)victim] = 1;
             slots_out[i] = victim;
         }
+        if (host_bcs) {
+            rt.ccs_wait(host_ev);
+            mtp_host_ev_armed_ = true;
+        }
     }
 
     // The block's MoE: sigmoid router, shared expert and the routed experts, one expert at a time over the rows that
@@ -4181,6 +4333,7 @@ struct Glm5NextModel::Impl {
         rt.d2h(w_p, route_w, (size_t)P * 4);
         shared_mlp(lw, x, x4, M);
         rt.sync();
+        reset_bcs_events_after_sync();
         for (int p = 0; p < P; ++p) need(ids_p[p] >= 0 && ids_p[p] < E, "draft-block router id outside expert range");
         (void)w_p;
         rt.memset_zero(moe_acc, (size_t)M * H * 4);
@@ -4291,17 +4444,25 @@ struct Glm5NextModel::Impl {
         mtp_reset_indexer_state();
     }
 
-    // Copy the collapsed (mHC-mean) pre-norm hidden state of the newest rows into the ring. Runs after the last layer
-    // of a forward on the final stage; the rows are exactly the ones lm_head reads.
+    // Copy the collapsed (mHC-mean) hidden state of the newest rows into the ring. Runs after the last layer
+    // of a forward on the final stage; the rows are exactly the ones lm_head reads. With XE_GLM5_MTP_NORM=1|3
+    // the target hidden state is final_norm(hc_mean(x_hc)), matching upstream GLM5Next MTP.
     void mtp_capture(int M, int start_pos) {
         if (!mtp_on_ || !mtp_capture_ || !mtp_seq_.active()) return;
         Glm5MtpSeq::Seg seg[2];
         const int n = mtp_seq_.plan_capture(start_pos, M, seg);
         const int H = cfg.hidden;
         for (int i = 0; i < n; ++i) {
-            rt.launch(k_.hc_mean, (uint32_t)((H + 255) / 256), (uint32_t)seg[i].n, 1u, 256u, 1u, 1u,
-                      (const uint8_t*)x_hc + (size_t)seg[i].row * kHc * (size_t)H * 2,
-                      (uint8_t*)mtp_ring_ + (size_t)seg[i].slot * (size_t)H * 2, H, kHc);
+            const uint8_t* src = (const uint8_t*)x_hc + (size_t)seg[i].row * kHc * (size_t)H * 2;
+            uint8_t* dst = (uint8_t*)mtp_ring_ + (size_t)seg[i].slot * (size_t)H * 2;
+            if (mtp_norm_target_) {
+                rt.launch(k_.hc_mean, (uint32_t)((H + 255) / 256), (uint32_t)seg[i].n, 1u, 256u, 1u, 1u,
+                          src, mtp_cap_tmp_, H, kHc);
+                mtp_rmsnorm_strided(mtp_cap_tmp_, final_norm, dst, seg[i].n, H, H, H);
+            } else {
+                rt.launch(k_.hc_mean, (uint32_t)((H + 255) / 256), (uint32_t)seg[i].n, 1u, 256u, 1u, 1u,
+                          src, dst, H, kHc);
+            }
         }
     }
 
@@ -4356,13 +4517,22 @@ struct Glm5NextModel::Impl {
             rt.d2d(mtp_tail_k_bak_, s.stage_k, tail_rows * D * 2);
             rt.d2d(mtp_tail_g_bak_, s.stage_g, tail_rows * D * 4);
             const void* h_prev = mtp_hlast_;
+            if (mtp_norm_recurrent_) {
+                mtp_rmsnorm_strided(mtp_hlast_, mtp_head_norm_, mtp_hprev_, 1, H, H, H);
+                h_prev = mtp_hprev_;
+            }
             int32_t tok = d1;
             const int local0 = pos - plan.base;
             for (int step = 2; step <= k; ++step) {
                 mtp_run_rows(&tok, h_prev, 1, local0 + step - 2);
                 ++mtp_stat_steps_;
                 tok = mtp_argmax(mtp_hout_);
-                h_prev = mtp_hout_;
+                if (mtp_norm_recurrent_ && step < k) {
+                    mtp_rmsnorm_strided(mtp_hout_, mtp_head_norm_, mtp_hprev_, 1, H, H, H);
+                    h_prev = mtp_hprev_;
+                } else {
+                    h_prev = mtp_hout_;
+                }
                 out.push_back(tok);
                 ++produced;
             }

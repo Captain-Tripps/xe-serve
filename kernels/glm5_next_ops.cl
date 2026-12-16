@@ -629,23 +629,34 @@ kernel void glm5_mla_qback_bf16(
 
 // Project per-head latent attention output to value space: v[h,i] = sum_j lat[h,j] * wv[h,i,j].
 // wv is the v rows of kv_b_proj, laid out [H,256,512] row-major in the checkpoint.
-// Correctness-first scalar kernel: one work-item per (row, head, value dim).
+// One 16-lane subgroup per (row, head, value dim) reduces along the contiguous K=512 axis; each lane reads
+// two adjacent BF16 (64 contiguous bytes per subgroup per step) and sub_group_reduce_add folds the lanes.
+// Grid (16, H, M), local 256 (16 subgroups per work-group, i = group_id(0)*16 + sub_group_id()).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
 kernel void glm5_mla_vproj_bf16(
     global const ushort* restrict lat, // [M,H*512]
     global const ushort* restrict wv,  // [H,256,512]
     global ushort* restrict out,       // [M,H*256]
     const int H
 ) {
-    const int i = (int)get_global_id(0);
+    const int i = (int)get_group_id(0) * 16 + (int)get_sub_group_id();
+    if (i >= 256) return;
+    const int lane = (int)get_sub_group_local_id();
     const int h = (int)get_group_id(1);
     const int m = (int)get_group_id(2);
-    if (i >= 256) return;
+    global const ushort* latrow = lat + ((long)m * H + h) * 512;
+    global const ushort* wrow = wv + ((long)h * 512 + 256 + i) * 512;
     float acc = 0.0f;
-    for (int j = 0; j < 512; ++j) {
-        acc = fma(g5_bf2f(lat[((long)m * H + h) * 512 + j]),
-                  g5_bf2f(wv[((long)h * 512 + 256 + i) * 512 + j]), acc);
+    #pragma unroll
+    for (int k = lane * 2; k < 512; k += 32) {
+        const ushort2 lv = vload2(0, latrow + k);
+        const ushort2 wv2 = vload2(0, wrow + k);
+        acc = fma(g5_bf2f(lv.s0), g5_bf2f(wv2.s0), acc);
+        acc = fma(g5_bf2f(lv.s1), g5_bf2f(wv2.s1), acc);
     }
-    out[((long)m * H + h) * 256 + i] = g5_f2bf(acc);
+    acc = sub_group_reduce_add(acc);
+    if (lane == 0) out[((long)m * H + h) * 256 + i] = g5_f2bf(acc);
 }
 
 // Batched BF16 XMX back-projection: same math as glm5_mla_qback_bf16, tiled 32 rows x 128 columns per
