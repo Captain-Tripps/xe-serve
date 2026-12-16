@@ -857,6 +857,8 @@ struct Glm5NextModel::Impl {
     bool swap_a_ev_armed_ = false;
     bool swap_v2_ = true;                         // XE_GLM5_SWAP_V2
     bool cold_pipe_ = true;                       // XE_GLM5_COLD_PIPE
+    bool cold_stream_ = true;                     // XE_GLM5_COLD_STREAM (zero-Belady grouped prefill cold tail-streaming)
+    int cold_pipe_lane_ = 0;
     bool host_promote_ev_armed_ = false;
     bool stream_decode_ev_armed_ = false;
     bool mtp_host_ev_armed_ = false;
@@ -935,8 +937,9 @@ struct Glm5NextModel::Impl {
     Dsv41MoePlan pre_plan_;
     std::unordered_set<uint64_t> hit_keys_;
     std::vector<int> stream_h2d_slots_, stream_h2d_hosts_;
+    std::vector<int> wave_cold_e_, wave_cold_slots_;
     std::vector<int> pre_wave_b0_, pre_wave_b1_, pre_wave_bank_;
-    std::vector<uint8_t> pre_wave_stream_;
+    std::vector<uint8_t> pre_wave_stream_, pre_wave_uses_bank_;
     std::vector<std::vector<uint64_t>> pre_wave_hits_;
     bool exl3_prefill_i8_ = true;
     bool grouped_prefill_ok_ = false;
@@ -1068,6 +1071,7 @@ struct Glm5NextModel::Impl {
         host_tier_ = Glm5HostTierPolicy(host_tier_mode_ == Glm5HostTierMode::Inclusive);
         swap_v2_ = glm5_parse_swap_v2(std::getenv("XE_GLM5_SWAP_V2")) != 0;
         cold_pipe_ = glm5_parse_cold_pipe(std::getenv("XE_GLM5_COLD_PIPE")) != 0;
+        cold_stream_ = glm5_parse_cold_stream(std::getenv("XE_GLM5_COLD_STREAM")) != 0;
         mtp_norm_mode_ = glm5_mtp_parse_norm_mode(std::getenv("XE_GLM5_MTP_NORM"));
         mtp_norm_target_ = glm5_mtp_norm_target(mtp_norm_mode_);
         mtp_norm_recurrent_ = glm5_mtp_norm_recurrent(mtp_norm_mode_);
@@ -1738,25 +1742,29 @@ struct Glm5NextModel::Impl {
         return meta;
     }
 
+    void ensure_cold_ev_room(int need_n) {
+        if (!use_bcs || cold_ev_count_ == 0) return;
+        if (cold_ev_next_ + need_n <= (int)cold_ev_count_) return;
+        // Ring wrap: drain both queues, then all ring events are idle and can be reset safely before a chunk begins.
+        rt.sync();
+        rt.sync_bcs();
+        for (uint32_t i = 0; i < cold_ev_count_; ++i) rt.event_host_reset(rt.copy_event(cold_ev_base_ + i));
+        cold_ev_next_ = 0;
+        cold_lane_repack_ev_[0] = cold_lane_repack_ev_[1] = nullptr;
+        cold_host_lane_up_ev_[0] = cold_host_lane_up_ev_[1] = nullptr;
+        host_inflight_.clear();
+        host_pop_inflight_.clear();
+        cold_pop_live_ = false;
+        bcs_demote_live = false;
+        if (swap_a_ev_armed_) {
+            rt.event_host_reset(rt.copy_event(ev_swap_a_));
+            swap_a_ev_armed_ = false;
+        }
+    }
+
     ze_event_handle_t alloc_cold_ev() {
         if (!use_bcs || cold_ev_count_ == 0) return nullptr;
-        if (cold_ev_next_ >= (int)cold_ev_count_) {
-            // Ring wrap: drain both queues, then all ring events are idle and can be reset.
-            rt.sync();
-            rt.sync_bcs();
-            for (uint32_t i = 0; i < cold_ev_count_; ++i) rt.event_host_reset(rt.copy_event(cold_ev_base_ + i));
-            cold_ev_next_ = 0;
-            cold_lane_repack_ev_[0] = cold_lane_repack_ev_[1] = nullptr;
-            cold_host_lane_up_ev_[0] = cold_host_lane_up_ev_[1] = nullptr;
-            host_inflight_.clear();
-            host_pop_inflight_.clear();
-            cold_pop_live_ = false;
-            bcs_demote_live = false;
-            if (swap_a_ev_armed_) {
-                rt.event_host_reset(rt.copy_event(ev_swap_a_));
-                swap_a_ev_armed_ = false;
-            }
-        }
+        ensure_cold_ev_room(1);
         return rt.copy_event(cold_ev_base_ + (uint32_t)cold_ev_next_++);
     }
 
@@ -2212,11 +2220,10 @@ struct Glm5NextModel::Impl {
             struct PopCand { int dev_slot; int host_slot; };
             std::vector<PopCand> pop_cands;
             ze_event_handle_t last_repack_ev = nullptr;
-            int chunk_idx = 0;
-            for (size_t c0 = 0; c0 < cold_pos.size(); c0 += chunk_cap, ++chunk_idx) {
+            for (size_t c0 = 0; c0 < cold_pos.size(); c0 += chunk_cap) {
                 const size_t c1 = std::min(cold_pos.size(), c0 + chunk_cap);
                 const size_t cn = c1 - c0;
-                const int hlane = pipelined ? (chunk_idx & 1) : 0;
+                const int hlane = pipelined ? (cold_pipe_lane_++ & 1) : 0;
                 uint8_t* hstage = h_raw_stage + (uint64_t)hlane * h_raw_lane_bytes_;
                 if (pipelined && cold_host_lane_up_ev_[hlane] != nullptr) {
                     // The previous BCS upload from this pinned host lane must have read it before the CPU reuses it.
@@ -2241,7 +2248,8 @@ struct Glm5NextModel::Impl {
                     if (pipelined) {
                         // Double-buffered pinned host staging + device raw lanes: BCS uploads chunk i while the
                         // CCS repack of chunk i-1 runs and the host reads chunk i+1 into the other host lane.
-                        const int dlane = chunk_idx & 1;
+                        const int dlane = hlane;
+                        ensure_cold_ev_room(2);
                         uint8_t* raw_dev = static_cast<uint8_t*>(d_raw_stage) + (uint64_t)dlane * d_raw_lane_bytes;
                         ze_event_handle_t up_ev = alloc_cold_ev();
                         ze_event_handle_t rep_ev = alloc_cold_ev();
@@ -2391,6 +2399,187 @@ struct Glm5NextModel::Impl {
             stat_cold_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
             stat_cold_reads += cold_pos.size();
         }
+    }
+
+    // Zero-Belady grouped-prefill cold tail-streaming: reads cold EXL3 experts from disk and repacks them
+    // straight into the wave's tail streaming slots [slab_cap_slots + bank*16 ..) without evicting a single
+    // persistent VRAM or host RAM slot. If genuinely free host RAM slots remain (initial warmup), copies the
+    // repacked expert into a free host slot over BCS (zero evictions, zero duplicates with persistent VRAM).
+    void stream_cold_experts_into_tail_bank(int layer, const std::vector<int>& cold_e,
+                                            const std::vector<int>& tail_slots,
+                                            const std::vector<int>& busy_host) {
+        if (cold_e.empty()) return;
+        need(cold_e.size() == tail_slots.size(), "cold tail-stream size mismatch");
+        need(gpu_repack_ok && k_.exl3_repack_expert != nullptr, "cold tail-streaming requires GPU EXL3 repack");
+        const auto tc0 = std::chrono::steady_clock::now();
+        const size_t chunk_cap = (size_t)std::max(1, stage_cap_slots);
+        uint8_t* dev_base = static_cast<uint8_t*>(expert_slab);
+        ze_kernel_handle_t k_repack = k_.exl3_repack_expert;
+        const bool pipelined = cold_pipe_ && use_bcs && h_raw_lanes_ == 2;
+        const bool can_free_host_pop = host_cap_slots > 0 && !opt.host_tier_disabled;
+        std::unordered_set<int> busy_host_set(busy_host.begin(), busy_host.end());
+        struct PopCand { int dev_slot; int host_slot; };
+        std::vector<PopCand> pop_cands;
+
+        for (size_t c0 = 0; c0 < cold_e.size(); c0 += chunk_cap) {
+            const size_t c1 = std::min(cold_e.size(), c0 + chunk_cap);
+            const size_t cn = c1 - c0;
+            const int lane = pipelined ? (cold_pipe_lane_++ & 1) : 0;
+            uint8_t* hstage = h_raw_stage + (uint64_t)lane * h_raw_lane_bytes_;
+            if (pipelined && cold_host_lane_up_ev_[lane] != nullptr) {
+                rt.event_host_sync(cold_host_lane_up_ev_[lane]);
+            }
+            std::vector<RawColdMeta> metas(cn);
+            if (cn == 1) {
+                metas[0] = read_cold_expert_into(layer, cold_e[c0], hstage, true, std::max(1, opt.io_threads));
+            } else {
+                if (!cold_pool_) {
+                    cold_pool_ = std::make_unique<ColdReadPool>((size_t)std::max(1, std::min(8, opt.io_threads * 2)));
+                }
+                cold_pool_->run(cn, [&](size_t local) {
+                    metas[local] = read_cold_expert_into(
+                        layer, cold_e[c0 + local], hstage + (uint64_t)local * slab_slot_stride, true, 1);
+                });
+            }
+
+            // Decide free-host-slot population before allocating events so ensure_cold_ev_room never wraps mid-chunk.
+            pop_cands.clear();
+            for (size_t local = 0; local < cn; ++local) {
+                const int e = cold_e[c0 + local];
+                const int vs = tail_slots[c0 + local];
+                const uint64_t key = expert_key(layer, e, cfg.routed_experts);
+                const bool compulsory = glm5_classify_cold_read(ever_resident_, key);
+                if (compulsory) ++stat_compulsory_cold;
+                else ++stat_repeat_cold;
+                SlabSlot& sl = slab_slots[(size_t)vs];
+                sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = metas[local].kind;
+                sl.dev.g.bits2 = metas[local].g_bits2;
+                sl.dev.u.bits2 = metas[local].u_bits2;
+                sl.dev.d.bits2 = metas[local].d_bits2;
+                sl.key = key;
+                sl.tick = ++expert_tick;
+                sl.last_use_epoch = gpu_dispatch_epoch;
+                sl.occupied = false;
+                if (can_free_host_pop && host_slot_map.find(key) == host_slot_map.end() &&
+                    dev_slot_map.find(key) == dev_slot_map.end()) {
+                    const int hs = alloc_host_free_slot_only(busy_host_set);
+                    if (hs >= 0) {
+                        HostSlot& h = host_slots[(size_t)hs];
+                        h.key = key;
+                        h.tick = ++expert_tick;
+                        h.occupied = true;
+                        h.dec_hits = 0;
+                        h.kind = metas[local].kind;
+                        h.g_bits2 = metas[local].g_bits2;
+                        h.u_bits2 = metas[local].u_bits2;
+                        h.d_bits2 = metas[local].d_bits2;
+                        host_slot_map[key] = hs;
+                        host_bytes += slab_slot_stride;
+                        busy_host_set.insert(hs);
+                        host_pop_inflight_.insert(hs);
+                        cold_pop_live_ = true;
+                        pop_cands.push_back({vs, hs});
+                    }
+                }
+            }
+
+            if (pipelined) {
+                ensure_cold_ev_room(pop_cands.empty() ? 2 : 3);
+                uint8_t* raw_dev = static_cast<uint8_t*>(d_raw_stage) + (uint64_t)lane * d_raw_lane_bytes;
+                ze_event_handle_t up_ev = alloc_cold_ev();
+                ze_event_handle_t rep_ev = alloc_cold_ev();
+                ze_event_handle_t pop_ev = pop_cands.empty() ? nullptr : alloc_cold_ev();
+                if (cold_lane_repack_ev_[lane] != nullptr) rt.bcs_wait(cold_lane_repack_ev_[lane]);
+                rt.h2d_bcs(raw_dev, hstage, (size_t)((uint64_t)cn * slab_slot_stride), up_ev);
+                cold_host_lane_up_ev_[lane] = up_ev;
+                rt.ccs_wait(up_ev);
+                for (size_t local = 0; local < cn; ++local) {
+                    const int vs = tail_slots[c0 + local];
+                    const uint32_t ng = dsv41_repack_groups(metas[local].rp);
+                    rt.launch(k_repack, ng, 1u, 1u, 256u, 1u, 1u,
+                              raw_dev + (uint64_t)local * slab_slot_stride,
+                              dev_base + (uint64_t)vs * slab_slot_stride,
+                              metas[local].rp);
+                }
+                rt.ccs_barrier_signal(rep_ev);
+                cold_lane_repack_ev_[lane] = rep_ev;
+                if (!pop_cands.empty()) {
+                    // Copy freshly repacked tail slots into genuinely free host RAM slots; CCS waits on pop_ev
+                    // so the tail bank cannot be overwritten on a later wave before BCS finishes reading it.
+                    rt.bcs_wait(rep_ev);
+                    for (size_t i = 0; i < pop_cands.size(); ++i) {
+                        const bool last = (i + 1 == pop_cands.size());
+                        rt.d2h_bcs(host_slot_ptr(pop_cands[i].host_slot),
+                                   dev_base + (uint64_t)pop_cands[i].dev_slot * slab_slot_stride,
+                                   (size_t)slab_slot_stride, last ? pop_ev : nullptr);
+                    }
+                    rt.ccs_wait(pop_ev);
+                }
+            } else {
+                const int rlane = use_bcs ? raw_lane_next_ : 0;
+                if (use_bcs) raw_lane_next_ = (raw_lane_next_ + 1) % kRawLanes;
+                uint8_t* raw_dev = static_cast<uint8_t*>(d_raw_stage) + (uint64_t)rlane * d_raw_lane_bytes;
+                ze_event_handle_t lane_ev = use_bcs ? rt.copy_event(kEvRawLane + (uint32_t)rlane) : nullptr;
+                if (use_bcs) {
+                    if (raw_lane_armed_[rlane]) rt.bcs_wait(lane_ev);
+                    rt.h2d_bcs(raw_dev, hstage, (size_t)((uint64_t)cn * slab_slot_stride), nullptr);
+                    rt.sync_bcs();
+                    host_inflight_.clear();
+                    host_pop_inflight_.clear();
+                    cold_pop_live_ = false;
+                    bcs_demote_live = false;
+                    if (swap_a_ev_armed_) {
+                        rt.event_host_reset(rt.copy_event(ev_swap_a_));
+                        swap_a_ev_armed_ = false;
+                    }
+                    if (raw_lane_armed_[rlane]) {
+                        rt.event_host_reset(lane_ev);
+                        raw_lane_armed_[rlane] = false;
+                    }
+                } else {
+                    rt.h2d(raw_dev, hstage, (size_t)((uint64_t)cn * slab_slot_stride));
+                }
+                for (size_t local = 0; local < cn; ++local) {
+                    const int vs = tail_slots[c0 + local];
+                    const uint32_t ng = dsv41_repack_groups(metas[local].rp);
+                    rt.launch(k_repack, ng, 1u, 1u, 256u, 1u, 1u,
+                              raw_dev + (uint64_t)local * slab_slot_stride,
+                              dev_base + (uint64_t)vs * slab_slot_stride,
+                              metas[local].rp);
+                }
+                if (use_bcs) {
+                    rt.ccs_barrier_signal(lane_ev);
+                    raw_lane_armed_[rlane] = true;
+                    if (!pop_cands.empty()) {
+                        rt.bcs_wait(lane_ev);
+                        for (const PopCand& pc : pop_cands) {
+                            rt.d2h_bcs(host_slot_ptr(pc.host_slot),
+                                       dev_base + (uint64_t)pc.dev_slot * slab_slot_stride,
+                                       (size_t)slab_slot_stride, nullptr);
+                        }
+                        rt.sync_bcs();
+                        host_pop_inflight_.clear();
+                        cold_pop_live_ = false;
+                    }
+                } else {
+                    rt.sync();
+                    gpu_synced_epoch = gpu_dispatch_epoch;
+                    for (const PopCand& pc : pop_cands) {
+                        rt.d2h(host_slot_ptr(pc.host_slot),
+                               dev_base + (uint64_t)pc.dev_slot * slab_slot_stride,
+                               (size_t)slab_slot_stride);
+                    }
+                    if (!pop_cands.empty()) {
+                        rt.sync();
+                        host_pop_inflight_.clear();
+                        cold_pop_live_ = false;
+                    }
+                }
+            }
+        }
+        const auto tc1 = std::chrono::steady_clock::now();
+        stat_cold_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
+        stat_cold_reads += cold_e.size();
     }
 
     void* load_norm(const std::string& name) {
@@ -3812,6 +4001,7 @@ struct Glm5NextModel::Impl {
         pre_wave_b1_.assign((size_t)n_waves, 0);
         pre_wave_bank_.assign((size_t)n_waves, 0);
         pre_wave_stream_.assign((size_t)n_waves, 0);
+        pre_wave_uses_bank_.assign((size_t)n_waves, 0);
         pre_wave_hits_.assign((size_t)n_waves, {});
         {
             int bi = 0;
@@ -3836,15 +4026,19 @@ struct Glm5NextModel::Impl {
         need(!streaming || (uint32_t)n_waves <= stream_ev_waves_cap_,
              "grouped prefill needs more copy events than the runtime created");
         ze_event_handle_t bank_free_ev[2] = {nullptr, nullptr};  // CCS-signalled once the bank's last streamed wave computed
+        const bool can_cold_stream = cold_stream_ && streaming && gpu_repack_ok && k_.exl3_repack_expert != nullptr;
 
         auto prepare_wave_meta = [&](int w) {
             const int w0 = w * wave_max;
             const int w1 = std::min(n_exp, w0 + wave_max);
             ++gpu_dispatch_epoch;
             moe_miss_.clear();
+            wave_cold_e_.clear();
+            wave_cold_slots_.clear();
             pre_wave_hits_[(size_t)w].clear();
             stream_h2d_hosts_.clear();
             std::vector<int> pre_hit_slot((size_t)(w1 - w0), -1);
+            std::vector<int> wave_cold_raw;
             for (int i = w0; i < w1; ++i) {
                 const int e = moe_uniq_[(size_t)i];
                 const uint64_t key = expert_key(layer, e, E);
@@ -3855,8 +4049,13 @@ struct Glm5NextModel::Impl {
                 } else if (streaming && host_slot_map.find(key) != host_slot_map.end()) {
                     stream_h2d_hosts_.push_back(host_slot_map.at(key));
                 } else {
-                    moe_miss_.push_back(e);
+                    wave_cold_raw.push_back(e);
                 }
+            }
+            if (!wave_cold_raw.empty()) {
+                const int free_vram = std::max(0, (slab_cap_slots - loan_slots_) - (int)dev_slot_map.size());
+                const Glm5ColdSplit split = glm5_grouped_cold_split((int)wave_cold_raw.size(), free_vram, can_cold_stream);
+                for (int ci = 0; ci < split.fill_free_vram; ++ci) moe_miss_.push_back(wave_cold_raw[(size_t)ci]);
             }
             if (!moe_miss_.empty()) {
                 prepare_expert_batch(layer, moe_miss_, moe_miss_slots_, &hit_keys_, &stream_h2d_hosts_);
@@ -3880,27 +4079,37 @@ struct Glm5NextModel::Impl {
                     if (pre_hit_slot[(size_t)(i - w0)] >= 0) ++stat_vram_hits;
                 } else {
                     auto hit = host_slot_map.find(key);
-                    need(streaming && hit != host_slot_map.end(),
-                         "grouped prefill expert missing after residency preparation");
-                    const int hs = hit->second;
-                    need(host_idx < kStreamBankSlots, "streaming wave exceeded bank capacity");
-                    slot = slab_cap_slots + bank * kStreamBankSlots + host_idx;
-                    const HostSlot& h = host_slots[(size_t)hs];
-                    SlabSlot& sl = slab_slots[(size_t)slot];
-                    sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = h.kind;
-                    sl.dev.g.bits2 = h.g_bits2;
-                    sl.dev.u.bits2 = h.u_bits2;
-                    sl.dev.d.bits2 = h.d_bits2;
-                    sl.key = key;
-                    sl.tick = ++expert_tick;
-                    sl.last_use_epoch = gpu_dispatch_epoch;
-                    sl.occupied = false;
-                    stream_h2d_slots_.push_back(slot);
-                    stream_h2d_hosts_.push_back(hs);
-                    ++host_idx;
-                    ++stat_host_hits;
+                    if (streaming && hit != host_slot_map.end()) {
+                        const int hs = hit->second;
+                        need(host_idx < kStreamBankSlots, "streaming wave exceeded bank capacity");
+                        slot = slab_cap_slots + bank * kStreamBankSlots + host_idx;
+                        const HostSlot& h = host_slots[(size_t)hs];
+                        SlabSlot& sl = slab_slots[(size_t)slot];
+                        sl.dev.g.kind = sl.dev.u.kind = sl.dev.d.kind = h.kind;
+                        sl.dev.g.bits2 = h.g_bits2;
+                        sl.dev.u.bits2 = h.u_bits2;
+                        sl.dev.d.bits2 = h.d_bits2;
+                        sl.key = key;
+                        sl.tick = ++expert_tick;
+                        sl.last_use_epoch = gpu_dispatch_epoch;
+                        sl.occupied = false;
+                        stream_h2d_slots_.push_back(slot);
+                        stream_h2d_hosts_.push_back(hs);
+                        ++host_idx;
+                        ++stat_host_hits;
+                    } else {
+                        need(can_cold_stream, "grouped prefill expert missing after residency preparation");
+                        need(host_idx < kStreamBankSlots, "cold streaming wave exceeded bank capacity");
+                        slot = slab_cap_slots + bank * kStreamBankSlots + host_idx;
+                        wave_cold_e_.push_back(e);
+                        wave_cold_slots_.push_back(slot);
+                        ++host_idx;
+                    }
                 }
                 pre_slot_of_[(size_t)i] = slot;
+            }
+            if (!wave_cold_e_.empty()) {
+                stream_cold_experts_into_tail_bank(layer, wave_cold_e_, wave_cold_slots_, stream_h2d_hosts_);
             }
             const int b0i = pre_wave_b0_[(size_t)w], b1i = pre_wave_b1_[(size_t)w];
             const size_t tab_before = pre_tab_vec_.size();
@@ -3916,6 +4125,7 @@ struct Glm5NextModel::Impl {
                        (tab_after - tab_before) * 4);
             }
             pre_wave_stream_[(size_t)w] = stream_h2d_slots_.empty() ? 0 : 1;
+            pre_wave_uses_bank_[(size_t)w] = (!stream_h2d_slots_.empty() || !wave_cold_slots_.empty()) ? 1 : 0;
             if (!stream_h2d_slots_.empty()) {
                 if (bcs_demote_live) finish_bcs_demote();
                 // The bank's previous streamed wave must have finished computing before its slots are overwritten.
@@ -3929,6 +4139,8 @@ struct Glm5NextModel::Impl {
                                (size_t)slab_slot_stride, last ? ev_ready(w) : nullptr);
                     host_inflight_.insert(hs);
                 }
+            }
+            if (pre_wave_uses_bank_[(size_t)w]) {
                 stream_ev_used_ = std::max(stream_ev_used_, 2u * (uint32_t)(w + 1));
             }
         };
@@ -3947,7 +4159,7 @@ struct Glm5NextModel::Impl {
             for (int bi = b0i; bi < b1i; ++bi) {
                 dsv41_moe_prefill_block(rt, kp, es, b, pre_plan_.blocks[(size_t)bi], pre_tbs_[(size_t)bi], io);
             }
-            if (pre_wave_stream_[(size_t)w]) {
+            if (pre_wave_uses_bank_[(size_t)w]) {
                 rt.ccs_barrier_signal(ev_free(w));
                 bank_free_ev[w & 1] = ev_free(w);
             }

@@ -672,10 +672,14 @@ void test_source_contracts() {
                 "silent all-slots-protected fallback removed");
         require(eng.find("h_raw_lanes_ = (cold_pipe_ && use_bcs && gpu_repack_ok) ? 2 : 1;") != std::string::npos &&
                     eng.find("h_raw_stage_bytes = h_raw_lane_bytes_ * (uint64_t)h_raw_lanes_;") != std::string::npos &&
-                    eng.find("const int hlane = pipelined ? (chunk_idx & 1) : 0;") != std::string::npos &&
+                    eng.find("const int hlane = pipelined ? (cold_pipe_lane_++ & 1) : 0;") != std::string::npos &&
                     eng.find("cold_host_lane_up_ev_[hlane]") != std::string::npos &&
                     eng.find("alloc_cold_ev()") != std::string::npos,
                 "double-buffered pinned host cold-read staging (2 host lanes + BCS upload events)");
+        require(eng.find("glm5_grouped_cold_split(") != std::string::npos &&
+                    eng.find("stream_cold_experts_into_tail_bank(") != std::string::npos &&
+                    eng.find("ensure_cold_ev_room(") != std::string::npos,
+                "grouped prefill cold tail-streaming avoids persistent VRAM/RAM Belady evictions");
         require(eng.find("rt.d2h_bcs(host_slot_ptr(pc.host_slot)") != std::string::npos &&
                     eng.find("alloc_host_free_slot_only(busy_host_slots)") != std::string::npos &&
                     eng.find("host_pop_inflight_") != std::string::npos,
@@ -865,6 +869,104 @@ void test_fp8_linear_block_read_oracle() {
     run_case(2, 135, 200, false);
 }
 
+void test_zero_belady_cold_tail_streaming() {
+    // XE_GLM5_COLD_STREAM fail-closed parsing
+    require(glm5_parse_cold_stream(nullptr) == 1, "XE_GLM5_COLD_STREAM default is 1");
+    require(glm5_parse_cold_stream("") == 1, "XE_GLM5_COLD_STREAM empty is 1");
+    require(glm5_parse_cold_stream("0") == 0, "XE_GLM5_COLD_STREAM=0 disables cold tail streaming");
+    require(glm5_parse_cold_stream("1") == 1, "XE_GLM5_COLD_STREAM=1 enables cold tail streaming");
+    for (const char* bad : {"2", "auto", "-1", "yes"}) {
+        bool threw = false;
+        try {
+            (void)glm5_parse_cold_stream(bad);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        require(threw, (std::string("XE_GLM5_COLD_STREAM=") + bad + " fails closed").c_str());
+    }
+
+    // Split helper: fill genuinely free persistent VRAM first, stream the remainder through the tail bank.
+    {
+        const Glm5ColdSplit s0 = glm5_grouped_cold_split(10, 4, true);
+        require(s0.fill_free_vram == 4 && s0.tail_stream == 6, "cold split fills free VRAM then tail-streams");
+        const Glm5ColdSplit s1 = glm5_grouped_cold_split(10, 0, true);
+        require(s1.fill_free_vram == 0 && s1.tail_stream == 10, "when VRAM is full all cold misses tail-stream");
+        const Glm5ColdSplit s2 = glm5_grouped_cold_split(10, 0, false);
+        require(s2.fill_free_vram == 10 && s2.tail_stream == 0, "disabled cold stream routes all misses to VRAM");
+    }
+
+    // Belady cascade elimination simulation: total_experts=100, VRAM_during_loan=45, RAM=45 -> 90 resident, 10 shortfall.
+    // Over 3 full sequential sweeps:
+    //   - Legacy eviction causes a full LRU Belady cascade (100 repeat cold reads on sweeps 2 and 3).
+    //   - Cold tail-streaming pins the 90 resident experts and only streams the 10 missing experts (0 displacements).
+    auto run_sweeps = [&](bool cold_stream) -> std::pair<int, int> {
+        const int E = 100, vcap = 45, hcap = 45;
+        std::vector<int> vkey((size_t)vcap, -1), hkey((size_t)hcap, -1);
+        std::vector<uint64_t> vtick((size_t)vcap, 0), htick((size_t)hcap, 0);
+        std::unordered_map<int, int> vmap, hmap;
+        uint64_t clk = 0;
+        int repeat_cold_after_s1 = 0;
+        int displacements_after_s1 = 0;
+        for (int sw = 0; sw < 3; ++sw) {
+            for (int e = 0; e < E; ++e) {
+                auto vit = vmap.find(e);
+                if (vit != vmap.end()) {
+                    vtick[(size_t)vit->second] = ++clk;
+                    continue;
+                }
+                if (hmap.find(e) != hmap.end()) {
+                    htick[(size_t)hmap[e]] = ++clk;
+                    continue;  // streamed from RAM via tail bank (no eviction)
+                }
+                if (sw > 0) ++repeat_cold_after_s1;
+                const int free_vram = std::max(0, vcap - (int)vmap.size());
+                const Glm5ColdSplit sp = glm5_grouped_cold_split(1, free_vram, cold_stream);
+                if (sp.fill_free_vram == 1) {
+                    const auto vp = glm5_choose_slot(
+                        vcap, 0, [](int) { return false; },
+                        [&](int s) { return vkey[(size_t)s] >= 0; },
+                        [&](int s) { return vtick[(size_t)s]; });
+                    if (vp.evicts) {
+                        if (sw > 0) ++displacements_after_s1;
+                        const int vic = vkey[(size_t)vp.slot];
+                        vmap.erase(vic);
+                        const auto hp = glm5_choose_slot(
+                            hcap, 0, [](int) { return false; },
+                            [&](int s) { return hkey[(size_t)s] >= 0; },
+                            [&](int s) { return htick[(size_t)s]; });
+                        if (hp.evicts) {
+                            hmap.erase(hkey[(size_t)hp.slot]);
+                            if (sw > 0) ++displacements_after_s1;
+                        }
+                        hkey[(size_t)hp.slot] = vic;
+                        htick[(size_t)hp.slot] = ++clk;
+                        hmap[vic] = hp.slot;
+                    }
+                    vkey[(size_t)vp.slot] = e;
+                    vtick[(size_t)vp.slot] = ++clk;
+                    vmap[e] = vp.slot;
+                } else {
+                    // Tail-stream cold miss: populate a genuinely free host slot if any exists, never evict!
+                    for (int s = 0; s < hcap; ++s) {
+                        if (hkey[(size_t)s] < 0) {
+                            hkey[(size_t)s] = e;
+                            htick[(size_t)s] = ++clk;
+                            hmap[e] = s;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return {repeat_cold_after_s1, displacements_after_s1};
+    };
+    const auto [legacy_cold, legacy_disp] = run_sweeps(false);
+    const auto [stream_cold, stream_disp] = run_sweeps(true);
+    require(legacy_cold == 200 && legacy_disp > 0, "legacy sweep suffers full Belady cascade (200 repeat cold reads)");
+    require(stream_cold == 20 && stream_disp == 0,
+            "cold tail-streaming cuts repeat cold reads 10x (20 vs 200) with 0 displacements");
+}
+
 } // namespace
 
 int main() {
@@ -884,6 +986,8 @@ int main() {
     test_free_slot_priority_over_64_slots();
     std::printf("[glm5_warroom_cpu] loan reserve, rehydration and compulsory/repeat cold accounting\n");
     test_loan_reserve_rehydration_and_cold_accounting();
+    std::printf("[glm5_warroom_cpu] zero-Belady grouped cold tail-streaming\n");
+    test_zero_belady_cold_tail_streaming();
     std::printf("[glm5_warroom_cpu] FP8 8-subgroup block_read2 kernel oracle\n");
     test_fp8_linear_block_read_oracle();
     std::printf("[glm5_warroom_cpu] source contracts (FP8 grid, b_in_bak, BCS, vproj, argmax, hc_split)\n");

@@ -79,6 +79,34 @@ inline int glm5_parse_cold_pipe(const char* v) {
     return glm5_parse_binary_switch("XE_GLM5_COLD_PIPE", v, 1);
 }
 
+// XE_GLM5_COLD_STREAM: stream grouped-prefill cold misses directly through the tail streaming bank
+// once persistent VRAM is full (0 VRAM evictions, 0 host evictions, eliminating Belady cascade
+// thrashing during wide prefills when VRAM_during_loan + RAM < total_stage_experts). Default on;
+// 0 restores the legacy prepare_expert_batch() eviction path.
+inline int glm5_parse_cold_stream(const char* v) {
+    return glm5_parse_binary_switch("XE_GLM5_COLD_STREAM", v, 1);
+}
+
+struct Glm5ColdSplit {
+    int fill_free_vram = 0;
+    int tail_stream = 0;
+};
+
+// Decide how many cold misses in a grouped prefill wave should populate genuinely free persistent
+// VRAM slots vs stream directly through the tail bank without evicting any resident VRAM/RAM slot.
+inline Glm5ColdSplit glm5_grouped_cold_split(int cold_count, int free_vram_slots, bool cold_stream_enabled) {
+    Glm5ColdSplit out;
+    if (cold_count <= 0) return out;
+    if (!cold_stream_enabled) {
+        out.fill_free_vram = cold_count;
+        return out;
+    }
+    const int avail = std::max(0, free_vram_slots);
+    out.fill_free_vram = std::min(cold_count, avail);
+    out.tail_stream = cold_count - out.fill_free_vram;
+    return out;
+}
+
 // Host-tier capacity in slots. Exclusive mode keeps the reserve headroom allowed by --moe-host-gb
 // (up to `loan_reserve_cap` extra slots) so scratch-loan demotions land in RAM without evicting a
 // resident expert.
