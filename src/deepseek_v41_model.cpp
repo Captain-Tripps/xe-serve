@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -48,6 +49,15 @@ static Dsv41Repack3 make_repack3(const std::array<size_t, 9>& raw_off, const std
         }
     }
     return d;
+}
+
+static bool ds_parse_env_flag(const char* name, bool def) {
+    const char* e = std::getenv(name);
+    if (!e || !*e) return def;
+    const std::string es(e);
+    if (es == "0") return false;
+    if (es == "1") return true;
+    throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + es + "')");
 }
 
 // ------------------------------------------------------------------------------------------------------------
@@ -250,6 +260,7 @@ std::string DeepseekV41Model::validate(const std::string& model_dir, const Deeps
 
 DeepseekV41Model::~DeepseekV41Model() {
     try { save_hot_profile(); } catch (...) {}
+    prefetcher_.reset();
     pool_.reset();
     if (rt_) {
         try {
@@ -671,7 +682,9 @@ std::vector<int> ds_pack_expert_slots(const std::vector<DsPoolDemand>& pools, ui
 // (a MoE wave never needs more slots than that), and a loan takes at most kLoanSlabShare of the stage's slab.
 DeepseekV41Model::LoanPool DeepseekV41Model::loan_pool() const {
     // Prefill streams every layer's experts through the slab once, so slots beyond one layer's worth are idle during
-    // a chunk; lend up to 85% of the slab (by_wave still keeps one full layer's slots). The loan is sized to need.
+    // a chunk; lend up to 85% of the slab (by_wave still keeps one full layer's slots). begin_prefill_loan() still
+    // loans only the exact slot count prefill_loan_need_bytes() asks for, and evicts the coldest contiguous window
+    // with warm experts demoted to the host tier so the decode working set survives.
     constexpr double kLoanSlabShare = 0.85;
     uint64_t slab_bytes = 0;
     for (const auto& ep : expert_pools_) slab_bytes += (uint64_t)ep.vram_slots * ep.slot_bytes;
@@ -770,18 +783,53 @@ void DeepseekV41Model::begin_prefill_loan(int rows, bool chunked, int ctx_end) {
         throw std::runtime_error(msg);
     }
     if (n <= 0) return;
-    const int slot0 = ep.vram_slots - n;
-    // Evict the tail slots (demote to a free host slot when there is one) and hold them out of the cache.
-    for (int s = slot0; s < ep.vram_slots; ++s) {
+    ++epoch_;
+    const auto& ftab = ep.vram_idx->freq_table();
+    // Pick the contiguous window of n slots with the lowest total LFU weight, so the hottest decode slots stay in
+    // VRAM (ties prefer the tail, where warm_start_hot_profile placed the lower-ranked experts).
+    int slot0 = ep.vram_slots - n;
+    if (n < ep.vram_slots) {
+        uint64_t cost = 0;
+        for (int s = 0; s < n; ++s) {
+            const int k = ep.vram_idx->key_of(s);
+            if (k >= 0) cost += ftab[(size_t)k];
+        }
+        uint64_t best = cost;
+        int best_s0 = 0;
+        for (int s0 = 1; s0 + n <= ep.vram_slots; ++s0) {
+            const int kout = ep.vram_idx->key_of(s0 - 1);
+            if (kout >= 0) cost -= ftab[(size_t)kout];
+            const int kin = ep.vram_idx->key_of(s0 + n - 1);
+            if (kin >= 0) cost += ftab[(size_t)kin];
+            if (cost <= best) {
+                best = cost;
+                best_s0 = s0;
+            }
+        }
+        slot0 = best_s0;
+    }
+    // Evict the chosen slots, demoting warm experts to a free or strictly colder host slot instead of discarding them
+    // so the decode working set survives the prefill loan, and hold the slots out of the cache.
+    for (int s = slot0; s < slot0 + n; ++s) {
         const int key = ep.vram_idx->key_of(s);
         if (key >= 0) {
             ep.vram_idx->evict_key(key);
-            const int hs = (ep.host_idx && ep.host_idx->lookup(key) < 0) ? ep.host_idx->take_free() : -1;
-            if (hs >= 0) {
-                ep.host_idx->assign(hs, key);
-                rt_->d2h(ep.host_chunks[(size_t)hs / 256] + (size_t)(hs % 256) * ep.slot_bytes,
-                         (const uint8_t*)ep.slab + (size_t)s * ep.slot_bytes, ep.slot_bytes);
-                ++tc_.host_demotes;
+            if (ep.host_idx && ep.host_idx->lookup(key) < 0) {
+                int hs = ep.host_idx->take_free();
+                if (hs < 0) {
+                    const uint16_t ev_freq = ftab[(size_t)key];
+                    if (ev_freq > 0) {
+                        const uint16_t max_vf = (uint16_t)(ev_freq - 1);
+                        hs = ep.host_idx->take_victim_lfu(epoch_, 4096, nullptr, &ftab, max_vf);
+                    }
+                }
+                if (hs >= 0) {
+                    ep.host_idx->assign(hs, key);
+                    ep.host_idx->pin(hs, epoch_);
+                    rt_->d2h(ep.host_chunks[(size_t)hs / 256] + (size_t)(hs % 256) * ep.slot_bytes,
+                             (const uint8_t*)ep.slab + (size_t)s * ep.slot_bytes, ep.slot_bytes);
+                    ++tc_.host_demotes;
+                }
             }
         }
         ep.vram_idx->acquire_hold(s);
@@ -1174,6 +1222,7 @@ void DeepseekV41Model::load_exl3_kernels() {
 
 void DeepseekV41Model::init(const std::string& model_dir) {
     cfg_ = DeepseekV41Config::from_file(model_dir + "/config.json");
+    async_prefetch_ = ds_parse_env_flag("XE_DSV41_ASYNC_PREFETCH", true);
     if (opt_.max_seq_len < 16) throw std::runtime_error("deepseek_v41: max_seq_len too small");
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const int r = cfg_.compress_ratios[(size_t)l];
@@ -1483,6 +1532,7 @@ void DeepseekV41Model::load_weights() {
     for (int l = lb_; l < le_; ++l) {
         Layer& y = L_[(size_t)l];
         const std::string p = "layers." + std::to_string(l) + ".";
+        y.layer_id = l;
         y.ratio = c.compress_ratios[(size_t)l];
         y.kv_src = c.is_kv_src(l);
         y.idx_src = c.is_idx_src(l);
@@ -1652,6 +1702,7 @@ void DeepseekV41Model::load_dspark_weights() {
     for (int m = 0; m < c.dspark_n_layers; ++m) {
         Layer& y = dspark_.layers[(size_t)m];
         const std::string p = "mtp." + std::to_string(m) + ".";
+        y.layer_id = 64 + m;
         y.ratio = 0;
         y.attn_norm = upload_tensor_bf16_or_f16(p + "attn_norm.weight", {H});
         y.ffn_norm = upload_tensor_bf16_or_f16(p + "ffn_norm.weight", {H});
@@ -1977,17 +2028,26 @@ void DeepseekV41Model::setup_experts() {
     }
     pool_ = std::make_unique<MoePreadPool>(std::max(1, opt_.io_threads));
     if (!opt_.moe_hot_profile.empty() && le_ > lb_) {
+        hot_backbone_layers_ = le_ - lb_;
+        const int mtp_layers = dspark_.loaded ? (int)dspark_.layers.size() : 0;
+        hot_layers_ = hot_backbone_layers_ + mtp_layers;
+        hot_experts_ = std::max(c.E, dspark_.loaded ? c.dspark_E : 0);
         std::vector<std::string> sigs;
-        sigs.reserve((size_t)(le_ - lb_));
+        sigs.reserve((size_t)hot_layers_);
         for (int l = lb_; l < le_; ++l) {
             const auto& y = L_[(size_t)l];
             const size_t sb = y.pool_id >= 0 ? expert_pools_[(size_t)y.pool_id].slot_bytes : 0;
             sigs.push_back("L" + std::to_string(l) + ":" + std::to_string((int)y.expert_fmt) + ":" + std::to_string(sb));
         }
-        const uint64_t mh = moe_hot_profile_identity(model_dir_, lb_, le_, c.E, c.top_k, sigs);
+        for (int m = 0; m < mtp_layers; ++m) {
+            const Layer& y = dspark_.layers[(size_t)m];
+            const size_t sb = y.pool_id >= 0 ? expert_pools_[(size_t)y.pool_id].slot_bytes : 0;
+            sigs.push_back("M" + std::to_string(m) + ":" + std::to_string((int)y.expert_fmt) + ":" + std::to_string(sb));
+        }
+        const uint64_t mh = moe_hot_profile_identity(model_dir_, lb_, le_, hot_experts_, c.top_k, sigs);
         hot_profile_path_ = opt_.moe_hot_profile;
-        auto loaded = MoeHotProfile::load(hot_profile_path_, mh, le_ - lb_, c.E);
-        hot_profile_ = std::make_unique<MoeHotProfile>(loaded ? std::move(*loaded) : MoeHotProfile(mh, le_ - lb_, c.E));
+        auto loaded = MoeHotProfile::load(hot_profile_path_, mh, hot_layers_, hot_experts_);
+        hot_profile_ = std::make_unique<MoeHotProfile>(loaded ? std::move(*loaded) : MoeHotProfile(mh, hot_layers_, hot_experts_));
         if (hot_profile_->pairs() > 0) warm_start_hot_profile();
     }
 }
@@ -2005,25 +2065,33 @@ void DeepseekV41Model::warm_start_hot_profile() {
     if (ranked.empty()) return;
     const auto t0 = std::chrono::steady_clock::now();
 
-    const uint32_t max_cnt = std::max<uint32_t>(1u, hot_profile_->count(ranked.front() / c.E, ranked.front() % c.E));
-    struct WarmItem { int layer; int expert; int pool_key; };
+    const int hot_E = hot_experts_ > 0 ? hot_experts_ : c.E;
+    const uint32_t max_cnt = std::max<uint32_t>(1u, hot_profile_->count(ranked.front() / hot_E, ranked.front() % hot_E));
+    struct WarmItem { const Layer* y; int expert; int pool_key; };
     std::vector<std::vector<WarmItem>> per_pool(expert_pools_.size());
     size_t seeded = 0;
     for (int32_t rk : ranked) {
-        const int loc_l = rk / c.E;
-        const int e = rk % c.E;
-        const int l = lb_ + loc_l;
-        if (l < lb_ || l >= le_) continue;
-        const Layer& y = L_[(size_t)l];
-        if (y.pool_id < 0) continue;
-        ExpertPool& ep = expert_pools_[(size_t)y.pool_id];
+        const int loc_l = rk / hot_E;
+        const int e = rk % hot_E;
+        const Layer* y = nullptr;
+        if (loc_l < hot_backbone_layers_) {
+            const int l = lb_ + loc_l;
+            if (l < lb_ || l >= le_) continue;
+            y = &L_[(size_t)l];
+        } else {
+            const int m = loc_l - hot_backbone_layers_;
+            if (m < 0 || m >= (int)dspark_.layers.size()) continue;
+            y = &dspark_.layers[(size_t)m];
+        }
+        if (e >= y->n_experts || y->pool_id < 0) continue;
+        ExpertPool& ep = expert_pools_[(size_t)y->pool_id];
         if (!ep.vram_idx) continue;
-        const int pkey = y.pool_key_base + e;
+        const int pkey = y->pool_key_base + e;
         const uint32_t cnt = hot_profile_->count(loc_l, e);
         const uint16_t sf = std::max<uint16_t>(1u, (uint16_t)std::min<uint64_t>(64u, ((uint64_t)cnt * 64u + max_cnt - 1u) / max_cnt));
         ep.vram_idx->seed_freq(pkey, sf);
         ++seeded;
-        if (ep.fmt == Layer::ExpertFmt::Exl3) per_pool[(size_t)y.pool_id].push_back({l, e, pkey});
+        if (ep.fmt == Layer::ExpertFmt::Exl3) per_pool[(size_t)y->pool_id].push_back({y, e, pkey});
     }
 
     size_t n_vram_loaded = 0, n_host_loaded = 0;
@@ -2051,7 +2119,7 @@ void DeepseekV41Model::warm_start_hot_profile() {
                 size_t h_cur = 0, d_cur = 0;
                 for (size_t bi = 0; bi < nb; ++bi) {
                     const WarmItem& wi = items[begin_idx + off + bi];
-                    const Layer& y = L_[(size_t)wi.layer];
+                    const Layer& y = *wi.y;
                     const auto& parts = y.experts[(size_t)wi.expert];
                     Entry en{};
                     en.y = &y; en.expert = wi.expert; en.pkey = wi.pool_key;
@@ -2131,6 +2199,104 @@ void DeepseekV41Model::warm_start_hot_profile() {
                  lb_, le_, n_vram_loaded, n_host_loaded, seeded, secs);
 }
 
+void DeepseekV41Model::ensure_prefetcher() {
+    if (prefetcher_ || !async_prefetch_ || dry_ || !exl3_ || shard_fd_buf_.empty()) return;
+    bool any_offload = false;
+    for (const auto& ep : expert_pools_) if (ep.vram_idx) { any_offload = true; break; }
+    if (!any_offload) return;
+    pf_cfg_ = Dsv41PrefetchConfig{};
+    pf_cfg_.io_threads = std::max(1, opt_.io_threads);
+    pf_cfg_.max_staging_bytes = 1536ull << 20;
+    pf_cfg_.use_io_uring = true;
+    prefetcher_ = std::make_unique<Dsv41AsyncExpertPrefetcher>(shard_fd_dir_, shard_fd_buf_, pf_cfg_);
+}
+
+void DeepseekV41Model::prefetch_layer_for_prefill(int layer) {
+    if (!prefetcher_ || layer < lb_ || layer >= le_) return;
+    Layer& y = L_[(size_t)layer];
+    if (y.pool_id < 0 || y.expert_fmt != Layer::ExpertFmt::Exl3 || y.n_experts <= 0) return;
+    ExpertPool& ep = expert_pools_[(size_t)y.pool_id];
+    if (!ep.vram_idx || prefetcher_->has_layer(layer)) return;
+    std::vector<Dsv41ColdExpert> cold;
+    cold.reserve((size_t)y.n_experts);
+    for (int e = 0; e < y.n_experts; ++e) {
+        const int key = y.pool_key_base + e;
+        if (ep.vram_idx->lookup(key) >= 0) continue;
+        if (ep.host_idx && ep.host_idx->lookup(key) >= 0) continue;
+        const auto& em = y.exl3_meta[(size_t)e];
+        const auto& parts = y.experts[(size_t)e];
+        Dsv41ColdExpert ce;
+        ce.expert_id = e;
+        if (em.contiguous) {
+            ce.raw_bytes = em.ext_bytes;
+            ce.extents.push_back({em.ext_file_idx, em.ext_file_off, em.ext_bytes, 0});
+        } else {
+            size_t cur = 0;
+            for (int q = 0; q < 9; ++q) {
+                const TensorView* tv = parts[(size_t)q];
+                if (!tv) continue;
+                ce.extents.push_back({tv->file_idx, tv->file_off, tv->nbytes, cur});
+                cur = (cur + tv->nbytes + 255) / 256 * 256;
+            }
+            ce.raw_bytes = cur;
+        }
+        if (ce.raw_bytes == 0 || ce.extents.empty()) continue;
+        cold.push_back(std::move(ce));
+    }
+    if (cold.empty()) return;
+    auto first_ext = [](const Dsv41ColdExpert& ce) {
+        uint32_t fi = UINT32_MAX;
+        uint64_t off = UINT64_MAX;
+        for (const auto& x : ce.extents) {
+            if (x.file_idx < fi || (x.file_idx == fi && x.file_off < off)) { fi = x.file_idx; off = x.file_off; }
+        }
+        return std::pair<uint32_t, uint64_t>{fi, off};
+    };
+    std::sort(cold.begin(), cold.end(), [&](const Dsv41ColdExpert& a, const Dsv41ColdExpert& b) {
+        const auto ka = first_ext(a), kb = first_ext(b);
+        if (ka != kb) return ka < kb;
+        return a.expert_id < b.expert_id;
+    });
+    auto total_for = [&](size_t cnt) -> uint64_t {
+        if (cnt == 0) return 0;
+        std::vector<Dsv41ColdExpert> sub(cold.begin(), cold.begin() + (long)cnt);
+        return dsv41_plan_expert_prefetch(pf_cfg_, shard_fd_dir_, shard_fd_buf_, sub).total_buffer_bytes;
+    };
+    const uint64_t cap = pf_cfg_.max_staging_bytes;
+    size_t take = cold.size();
+    if (total_for(take) > cap) {
+        size_t lo = 0, hi = take;
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo + 1) / 2;
+            if (total_for(mid) <= cap) lo = mid;
+            else hi = mid - 1;
+        }
+        take = lo;
+        while (take > 0 && total_for(take) > cap) --take;
+    }
+    if (take == 0) return;
+    std::vector<Dsv41ColdExpert> sub(cold.begin(), cold.begin() + (long)take);
+    prefetcher_->prefetch_layer(layer, sub);
+    ++tc_.prefetch_layers;
+    tc_.prefetch_experts += take;
+}
+
+void DeepseekV41Model::release_prefetch_layer(int layer) {
+    if (prefetcher_ && prefetcher_->has_layer(layer)) prefetcher_->release_layer(layer);
+}
+
+void DeepseekV41Model::release_all_prefetches() {
+    if (!prefetcher_) return;
+    for (int l = lb_; l < le_; ++l) prefetcher_->release_layer(l);
+    prefetcher_->drain();
+}
+
+void DeepseekV41Model::abort_prefetches() {
+    if (!prefetcher_) return;
+    prefetcher_->cancel();
+    prefetcher_.reset();
+}
+
 void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts, std::vector<int>& slots,
                                        DsExecPhase phase, bool sync_wave, const std::function<void(size_t)>& ready_prefix,
                                        bool new_epoch) {
@@ -2143,6 +2309,8 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
         return;
     }
     const bool is_prefill = (phase == DsExecPhase::Prefill);
+    const int pf_layer = (is_prefill && prefetcher_ && y.layer_id >= 0 && y.layer_id < cfg_.n_layers &&
+                          prefetcher_->has_layer(y.layer_id)) ? y.layer_id : -1;
     // Decode revisits a small working set across many layers. Keep that history through several sweeps
     // and sample more candidates on misses. Prefill never ages that history.
     constexpr uint64_t kDecodeDecay = 32768;
@@ -2183,7 +2351,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
         try {
             struct DemoteItem { int vs; int hs; };
             struct PromoteItem { int vs; int hs; size_t bytes; };
-            struct ColdExpert { int expert; int vs; size_t wave_index; };
+            struct ColdExpert { int expert; int vs; size_t wave_index; bool pf = false; };
             std::vector<DemoteItem> demotes;
             bool staged_demotes = false;
             std::vector<PromoteItem> promotes;
@@ -2268,7 +2436,8 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                     const size_t copy_bytes = std::min(ep.slot_bytes, moe_align_up(y.exl3_meta[(size_t)experts[i]].total_bytes));
                     promotes.push_back({vs, hs_hit, copy_bytes});
                 } else {
-                    cold.push_back({experts[i], vs, i});
+                    const bool pf = pf_layer >= 0 && prefetcher_->has_expert(pf_layer, experts[i]);
+                    cold.push_back({experts[i], vs, i, pf});
                     for (const TensorView* tv : y.experts[(size_t)experts[i]]) if (tv) tc_.ckpt_bytes += tv->nbytes;
                     ++tc_.ckpt_read;
                 }
@@ -2343,6 +2512,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                     size_t dev_off;
                     size_t raw_bytes;
                     std::array<size_t, 9> part_off;
+                    bool pf = false;
                 };
                 struct ChunkPlan {
                     std::vector<StageEntry> entries;
@@ -2365,6 +2535,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                         StageEntry se{};
                         se.expert = ce.expert;
                         se.vs = ce.vs;
+                        se.pf = ce.pf;
                         size_t skew = 0;
                         if (em.contiguous) {
                             se.raw_bytes = em.ext_bytes;
@@ -2410,12 +2581,13 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                     sample_read = is_prefill && zero_bounce && opt_.io_threads >= 8 && entries.size() == kChunkExperts &&
                         std::all_of(entries.begin(), entries.end(), [&](const StageEntry& se) {
                             const auto& em = y.exl3_meta[(size_t)se.expert];
-                            return em.contiguous && em.ext_bytes >= MoeReadPolicy::default_stripe &&
+                            return !se.pf && em.contiguous && em.ext_bytes >= MoeReadPolicy::default_stripe &&
                                    shard_fd_dir_[em.ext_file_idx] >= 0;
                         });
                     const size_t stripe = sample_read ? ep.read_policy.stripe() : MoeReadPolicy::default_stripe;
                     jobs.reserve(plans[ch].dev_bytes / stripe + 2 * entries.size());
                     for (const auto& se : plans[ch].entries) {
+                        if (se.pf) continue;
                         const auto& em = y.exl3_meta[(size_t)se.expert];
                         if (em.contiguous) {
                             const int fdd = shard_fd_dir_[em.ext_file_idx];
@@ -2531,6 +2703,13 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
 
                     const auto& entries = plans[ch].entries;
                     const auto t_h2d0 = std::chrono::steady_clock::now();
+                    for (const auto& se : entries) {
+                        if (!se.pf) continue;
+                        const uint8_t* p = prefetcher_->take_ready(pf_layer, se.expert);
+                        std::memcpy(h_exl3_stage_[lane] + se.host_off, p, se.raw_bytes);
+                        prefetcher_->release(pf_layer, se.expert);
+                        ++tc_.prefetch_hits;
+                    }
                     if (use_bcs_) {
                         // BCS is in-order: prior demotes/promotes complete before ev_h2d is signalled.
                         ze_event_handle_t ev_h2d = rt_->copy_event((size_t)(1 + lane));
@@ -3409,8 +3588,14 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         if (e < 0 || e >= E) throw std::runtime_error("deepseek_v41: router produced an invalid expert id");
         ++moe_cnt_[(size_t)e];
     }
-    if (hot_profile_ && phase != DsExecPhase::Prefill && l_dbg >= lb_ && l_dbg < le_) {
-        hot_profile_->record(l_dbg - lb_, h_router_idx_, P);
+    int hot_layer = -1;
+    if (l_dbg >= lb_ && l_dbg < le_) {
+        hot_layer = l_dbg - lb_;
+    } else if (y.layer_id >= 64 && y.layer_id - 64 < (int)dspark_.layers.size()) {
+        hot_layer = hot_backbone_layers_ + (y.layer_id - 64);
+    }
+    if (hot_profile_ && phase != DsExecPhase::Prefill && hot_layer >= 0 && hot_layer < hot_layers_) {
+        hot_profile_->record(hot_layer, h_router_idx_, P);
         hot_profile_dirty_ = true;
         if (++hot_profile_records_ >= 4096u) {
             hot_profile_records_ = 0;
@@ -4661,6 +4846,24 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     std::vector<uint16_t> tap(opt_.capture_taps ? (size_t)hcH : 0);
     int cur = row_in;        // first row of the call the stream buffers still hold
     bool ran_all = true;     // every layer of this stage ran at least the last row of the call
+    struct PrefetchScope {
+        DeepseekV41Model* m = nullptr;
+        bool active = false;
+        ~PrefetchScope() {
+            if (!active) return;
+            try {
+                if (std::uncaught_exceptions() > 0) m->abort_prefetches();
+                else m->release_all_prefetches();
+            } catch (...) {}
+        }
+    } pf_scope;
+    if (phase == DsExecPhase::Prefill && S >= 64 && async_prefetch_ && exl3_ && !dry_) {
+        ensure_prefetcher();
+        if (prefetcher_) {
+            pf_scope.m = this;
+            pf_scope.active = true;
+        }
+    }
     for (int l = lb_; l < le_; ++l) {
         Layer& y = L_[(size_t)l];
         // Queries are rows [rq, S). A kv-source layer also projects the rows [rx, rq) before them into its compressed KV
@@ -4668,6 +4871,7 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
         const DsYocoStageRows::Layer& lr = rows.layers[(size_t)(l - lb_)];
         const int rq = lr.q, rx = lr.x;
         if (rx >= S) { ran_all = false; break; }
+        if (pf_scope.active && l + 1 < le_) prefetch_layer_for_prefill(l + 1);
         const int Sx = S - rx, Sq = S - rq;
         const size_t ox = (size_t)(rx - row_in), oq = (size_t)(rq - row_in);
         void* const h_q = (uint8_t*)h + oq * hcH * 2;
@@ -4750,6 +4954,7 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
         if (dbg) dbg_row(lk + ".ffn.in_last", xn_q, Sq - 1, H);
         if (dbg && l == 1) dbg_row(lk + ".ffn.in_full", xn_q, 0, Sq * H);
         moe(y, l, xn_q, sub_q, Sq, phase);
+        if (pf_scope.active) release_prefetch_layer(l);
         th0 = pclock::now();
         if (dbg) dbg_row(lk + ".ffn.out_last", sub_q, Sq - 1, H);
         if (dbg && l == 1) dbg_row(lk + ".ffn.out_full", sub_q, 0, Sq * H);
@@ -5318,10 +5523,11 @@ std::string DeepseekV41Model::describe() const {
 }
 
 std::string DeepseekV41Model::tier_stats() const {
-    char b[704];
+    char b[1024];
     const uint64_t total = rt_ ? (uint64_t)rt_->total_vram_bytes_ : 0;
     std::snprintf(b, sizeof(b), "vram_hit=%llu host_hit=%llu ckpt_read=%llu (%.1f MiB, nvme=%.1fms repack=%.1fms h2d=%.1fms) demotes=%llu prefill_bypass=%llu waves=%llu "
                   "prefill_loans=%llu (max %llu slots, scratch peak %.0f / est %.0f MiB) vram after setup +%.0f MiB peak (min free %.0f MiB) "
+                  "prefetch=%llu layers/%llu experts/%llu hits "
                   "engram_rows hit=%llu (l3_hit=%llu) miss=%llu prep_reuse=%llu",
                   (unsigned long long)tc_.vram_hit, (unsigned long long)tc_.host_hit, (unsigned long long)tc_.ckpt_read,
                   tc_.ckpt_bytes / 1048576.0, tc_.nvme_ms, tc_.repack_ms, tc_.h2d_ms,
@@ -5329,6 +5535,8 @@ std::string DeepseekV41Model::tier_stats() const {
                   (unsigned long long)tc_.waves, (unsigned long long)tc_.loans, (unsigned long long)tc_.loan_slots_max,
                   tc_.loan_peak_bytes / 1048576.0, tc_.loan_est_bytes / 1048576.0,
                   vram_growth_peak_bytes() / 1048576.0, (total > vram_hwm_ ? total - vram_hwm_ : 0) / 1048576.0,
+                  (unsigned long long)tc_.prefetch_layers, (unsigned long long)tc_.prefetch_experts,
+                  (unsigned long long)tc_.prefetch_hits,
                   (unsigned long long)(estore_ ? estore_->hits() : 0),
                   (unsigned long long)(estore_ ? estore_->l3_hits() : 0),
                   (unsigned long long)(estore_ ? estore_->misses() : 0), (unsigned long long)tc_.prep_reuse);

@@ -554,10 +554,12 @@ public:
             L = it->second;
             if (L->processing) {
                 L->cancelled = true;
+                L->abort_flag.store(true, std::memory_order_release);
                 cv_.notify_all();
                 cv_.wait(lk, [&] { return !L->processing || scheduler_exited_; });
             }
             L->cancelled = true;
+            L->abort_flag.store(true, std::memory_order_release);
             free_layer_buffers_locked(*L);
             layers_.erase(it);
             for (auto qit = queue_.begin(); qit != queue_.end(); ++qit) {
@@ -576,6 +578,7 @@ public:
             std::lock_guard<std::mutex> g(m_);
             cancelled_ = true;
             cancel_flag_.store(true, std::memory_order_release);
+            for (auto& kv : layers_) kv.second->abort_flag.store(true, std::memory_order_release);
         }
         cv_.notify_all();
         {
@@ -587,6 +590,7 @@ public:
             for (auto& kv : layers_) {
                 LayerState& L = *kv.second;
                 L.cancelled = true;
+                L.abort_flag.store(true, std::memory_order_release);
                 free_layer_buffers_locked(L);
             }
             queue_.clear();
@@ -606,6 +610,13 @@ public:
     bool has_layer(int layer) const {
         std::lock_guard<std::mutex> g(m_);
         return layers_.find(layer) != layers_.end();
+    }
+
+    bool has_expert(int layer, int expert_id) const {
+        std::lock_guard<std::mutex> g(m_);
+        auto it = layers_.find(layer);
+        if (it == layers_.end()) return false;
+        return it->second->id_to_index.find(expert_id) != it->second->id_to_index.end();
     }
 
     Dsv41PrefetchStats stats() const {
@@ -637,6 +648,7 @@ private:
         bool completed = false;
         bool failed = false;
         bool cancelled = false;
+        std::atomic<bool> abort_flag{false};
         std::string error;
     };
 
@@ -821,8 +833,10 @@ private:
         std::string err;
         bool was_cancelled = false;
         try {
-            executor_.run(tasks, on_done, &cancel_flag_);
-            if (cancel_flag_.load(std::memory_order_relaxed) || L->cancelled) was_cancelled = true;
+            executor_.run(tasks, on_done, &L->abort_flag);
+            if (cancel_flag_.load(std::memory_order_relaxed) || L->cancelled ||
+                L->abort_flag.load(std::memory_order_relaxed))
+                was_cancelled = true;
         } catch (const std::exception& ex) {
             err = ex.what();
         }

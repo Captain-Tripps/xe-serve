@@ -31,6 +31,8 @@
 
 namespace xe2 {
 
+class Dsv41EngramCoalescer;
+
 struct DsEngramHash {
     int n_layers = 0;            // engram layers
     int max_ngram = 0;           // 4: orders 2..4
@@ -135,7 +137,8 @@ public:
     DsEngramStore& operator=(const DsEngramStore&) = delete;
 
     // Gather rows of engram layer `li` into codes [n, payload(li)] and scales [n, 8].
-    void fetch(int li, const int64_t* rows, size_t n, uint8_t* codes, uint8_t* scales);
+    // n_tokens_hint: tokens represented by `rows` (a prefill batch when >= 32); -1 derives it from n.
+    void fetch(int li, const int64_t* rows, size_t n, uint8_t* codes, uint8_t* scales, int n_tokens_hint = -1);
     const Table& table(int li) const { return tables_.at((size_t)li); }
     std::string describe() const;
     uint64_t hits() const { return hits_; }
@@ -160,7 +163,9 @@ private:
     uint64_t clock_ = 0, hits_ = 0, l3_hits_ = 0, misses_ = 0;
     size_t next_free_ = 0;
     bool direct_ = true;
+    bool coalesce_ = true;
     std::unique_ptr<MoePreadPool> pool_;
+    std::vector<std::unique_ptr<Dsv41EngramCoalescer>> coalescers_;
     uint32_t take_slot();
 };
 

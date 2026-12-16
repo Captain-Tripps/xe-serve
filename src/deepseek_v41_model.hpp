@@ -19,6 +19,7 @@
 // expert, misses come from a pinned host tier (LRU of whole experts) and then from the checkpoint (pread, O_DIRECT
 // where possible). A layer whose routed experts exceed the pool runs in waves of at most `slots` experts.
 #include "deepseek_v41_engram.hpp"
+#include "dsv41_async_expert_prefetch.hpp"
 #include "dsv41_moe_prefill_plan.hpp"
 #include "dsv41_exl3_group.hpp"
 #include "dsv41_sa_split.hpp"
@@ -361,6 +362,7 @@ private:
     struct Layer {
         enum class ExpertFmt { Fp4, XeBit3, Exl3 };
         ExpertFmt expert_fmt = ExpertFmt::Fp4;
+        int layer_id = -1;        // backbone layer index, or 64 + DSpark layer index
         int ratio = 0;
         bool kv_src = false, idx_src = false, owns_k = false, cand_src = false, uses_cand = false;
         int engram = -1;
@@ -607,6 +609,7 @@ private:
         uint64_t vram_hit = 0, host_hit = 0, ckpt_read = 0, ckpt_bytes = 0, waves = 0;
         uint64_t host_demotes = 0, prefill_bypass = 0;
         uint64_t loans = 0, loan_slots_max = 0, loan_peak_bytes = 0, loan_est_bytes = 0;
+        uint64_t prefetch_layers = 0, prefetch_experts = 0, prefetch_hits = 0;
         double nvme_ms = 0.0, repack_ms = 0.0, h2d_ms = 0.0;
         uint64_t prep_reuse = 0;   // EXL3 input rotations skipped (DsLin::suh_as_pair)
     } tc_;
@@ -700,6 +703,18 @@ private:
     std::string hot_profile_path_;
     uint64_t hot_profile_records_ = 0;
     bool hot_profile_dirty_ = false;
+    int hot_layers_ = 0;          // backbone layers of this stage + DSpark layers (when loaded)
+    int hot_backbone_layers_ = 0;
+    int hot_experts_ = 0;         // profile row width: max(backbone E, DSpark E)
+    // Cross-layer async NVMe expert prefetcher during prefill (src/dsv41_async_expert_prefetch.hpp).
+    bool async_prefetch_ = true;
+    Dsv41PrefetchConfig pf_cfg_;
+    std::unique_ptr<Dsv41AsyncExpertPrefetcher> prefetcher_;
+    void ensure_prefetcher();
+    void prefetch_layer_for_prefill(int layer);
+    void release_prefetch_layer(int layer);
+    void release_all_prefetches();
+    void abort_prefetches();
     void build_rope_tables();
     // Kernel and scratch lookups run ~100 times per layer: both key a front cache by the address of the name literal
     // (no std::string built and hashed per call); the by-name maps behind them keep one entry per name.
