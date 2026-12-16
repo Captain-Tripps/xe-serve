@@ -6563,6 +6563,8 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
                 echo->commit(prev);
                 echo->set_carry(-1);
             }
+            acc_start_prev = pos;
+            n_acc_prev = 1;
             ++pos;
             gen.push_back(tok);
             emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
