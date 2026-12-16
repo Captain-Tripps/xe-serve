@@ -3508,6 +3508,7 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
     reset();
     const int n_prompt = (int)prompt.size();
     int step = (chunk <= 0) ? Glm5NextModel::kMaxPrefill : std::min(chunk, Glm5NextModel::kMaxPrefill);
+    step = std::min(step, n_prompt);
     const int depth = num_stages();
     auto fits_all = [&](int rows) {
         for (auto& s : stages_) if (!s->can_prepare_prefill_rows(rows)) return false;
