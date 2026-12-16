@@ -97,6 +97,25 @@ Use this matrix when bringing up a new large MoE to see **what is 100% shared** 
 
 `11.97 KiB/tok` total MLA latent + compressed indexer KV across `11` sparse layers -> a full `1M` context fits in **`11.97 GiB` BF16** on `2× B70`.
 
+### 3.4 Prefill and decode receipts on `2× Arc Pro B70` (real sampling `T = 1.0, P = 0.95`)
+
+| Model | Metric | Before | After | Delta | Lever |
+|---|---|---:|---:|---:|---|
+| `DeepSeek-V4.1-Flash 1214 2.5bpw` | `45.4K` prefill | `822 tok/s` | **`1,426.4 tok/s`** | **`+73.5%`** | `--yoco-prefill-keep 128 --yoco-prefill-mode exact` (flag from the YOCO prefill truncation change; confirm with `xe-serve serve --help`) |
+| `DeepSeek-V4.1-Flash 1214 2.5bpw` | warm decode at `47.3K` | `14.18 tok/s` | **`15.85 tok/s`** | `+11.8%` | Split-KV sparse attention (`dsv41_sparse_attn_split` + `_s2`) |
+| `GLM-5.3-Flash 318B 2.5bpw` | pure serial decode | `0.88 tok/s` | **`15.20 tok/s`** | **`17.3×`** | exclusive 3-tier slab + BCS demotion + GPU repack + 5-launch batched decode + hit-first waves |
+| `GLM-5.3-Flash 318B 2.5bpw` | `32K` prefill | `14.8 tok/s` | **`719.5 tok/s`** | **`48.6×`** | auto-chunk fix (`chunk <= 0` -> `kMaxPrefill`), scratch assert, zero-D2H `2×8` tail, last-row `lm_head` |
+
+Same hardware, same sampling. The `0.88` and `14.8` baselines are the first working builds, so the multipliers describe the bring-up path, not a tuned competitor.
+
+### 3.5 Verified gotchas from the same bring-up
+
+- **Attention-input aliasing:** before reusing a scratch buffer as an attention input, assert it does not alias a buffer still in flight in the same layer (fail closed). The failure is valid-looking wrong output.
+- **YOCO is a real CLI flag:** `--yoco-prefill-keep N` (`0` = every layer runs every prompt token) plus `--yoco-prefill-mode exact|compact`. Use `exact` for receipts.
+- **Prefetch reservation:** a whole-layer reservation holds the next layer's slots until the layer ends; a rolling credit returns slots as experts are consumed. Benchmark both and name which one produced a number.
+- **Host-wait trap:** a trace with `1,554` host waits in a BCS -> CPU -> CCS chain serialised the queues. Use device-side events between engines; synchronise on the host only where the CPU must read the data.
+- **NVMe roofline law:** miss-bound decode `tok/s <= read_GB_s / cold_GB_per_token`, with `2.4 GB/s` (Gen3 x4) vs `6.5 GB/s` (Gen4 x4). Check the drive link before tuning kernels.
+
 ## 4. Next-Step Architectural Checklist (Not Yet Benchmarked)
 
 These are the next verified-architecture levers. Treat them as a **checklist to implement and benchmark**, not as shipped receipts:
@@ -117,3 +136,34 @@ Always run with tier telemetry enabled (e.g. `XE_GLM5_STATS=1`, `XE_DSV41_PROF=1
    - BF16 projections at `M < 8` use **`dsv41_bf16_linear_r4`**,
    - sparse attention uses **Split-KV `dsv41_sparse_attn_split`**.
 5. **Prefill slow?** Verify `M > 16` runs active rows only (or `dsv41_moe_prefill.hpp` grouped INT8 XMX), `chunk <= 0` maps to `kMaxPrefill` (never clamped to `1`), `(size_t)M * l.K <= scratch_elems` holds fail-closed, `lm_head` runs last-row-only, and `exl3_mul1_dense_pre_f16` / L2-Strip triggers at `M >= 16`.
+
+## 6. Giant-MoE hardware selection matrix (GPU VRAM × host RAM × CPU ISA × NVMe)
+
+Run `xe-serve doctor --model <model-dir>` first: it prints the detected CPU ISA, physical cores, L3, host memory bandwidth tier, NVMe link generation and drive fullness, then the exact command for this machine. Add `--json` for an agent (`hardware`, `cpu_cold`, `recommendation` objects). Evidence labels: **measured** (a receipt above), **fit-derived** (arithmetic from sizes, not run), **inferred**.
+
+### 6.1 Fit matrix: what to run
+
+| GPU VRAM (total) | Host RAM | Model and quant | Flags (`xe-serve serve --model <model-dir> ...`) | Evidence |
+|---|---:|---|---|---|
+| `2×` 32 GB | `64 GB` | `GLM-5.3-Flash 318B` EXL3 `2.5bpw` (`97 GiB`) | `--pp auto --devices all --moe-host-gb 40` | **measured** `15.20 tok/s` serial, `719.5 tok/s` `32K` prefill with a `37.35 GiB` pinned host tier (`97.1%` resident); the exact flag value is fit-derived |
+| `2×` 32 GB | `64–128 GB` | `DeepSeek-V4.1-Flash 1214` EXL3 `2.5bpw` (`171.4 GiB` + `189 GiB` Engram) | `--engram-dir <engram-dir> --pp auto --devices all --moe-host-gb <RAM-24> --max-seq 131072 --dspark 5 --compact-threshold 0.85` | **measured** `15.85 tok/s` warm decode, `1,426.4 tok/s` `45.4K` prefill with `--yoco-prefill-keep 128 --yoco-prefill-mode exact` |
+| `2×` 32 GB | `128 GB` | `DeepSeek-V4.1-Flash 1214` EXL3 `2.9bpw` (`199 GiB`) | same, `--moe-host-gb 96` | fit-derived |
+| `1×` 32 GB | `64 GB` | `DeepSeek-V4.1-Flash 1214` EXL3 `2.5bpw` | `--engram-dir <engram-dir> --moe-host-gb 36 --max-seq 65536 --dspark 5 --moe-hot-profile <profile-path>` | fit-derived (see `deepseek/v41-flash.md`) |
+| `4×` 32 GB | `128–256 GB` | `DeepSeek-V4.1-Flash 1214` EXL3 `2.9bpw` or high-residency `2.5bpw` | `--pp auto --devices all --moe-host-gb <RAM-24>` | fit-derived |
+| `≤ 24 GB` single card | any | not practical for a `100B+` MoE | run `Qwen4-35B-A3B` EXL3 instead (Quick Card Picker in `AGENTS.md`) | n/a |
+
+`--moe-host-gb = Total RAM GiB - 24 GiB` on every row; never above `Total - 24` on a machine that also runs a desktop.
+
+### 6.2 Host-path modifiers: CPU and NVMe
+
+| Host fact | Effect | Command change |
+|---|---|---|
+| `AVX2+FMA`, `<= 16` physical cores | CPU decodes about `0.6 GB/s` per core (`~5 GB/s` at 8 cores) vs about `15 GB/s` PCIe BCS | none: `--moe-cpu-cold auto` keeps PCIe BCS |
+| `AVX2+FMA` or `AVX-512`, `>= 32` physical cores and measured read bandwidth `>= 40 GB/s` | CPU reaches `20–60 GB/s`, at least `1.25×` BCS | `--moe-cpu-cold auto` turns it on where the engine supports the format (Qwen4 today; DeepSeek/GLM once the engine calls the EXL3 CPU-cold module) |
+| `AVX-512` | the shipped CPU-cold kernels are AVX2; AVX-512 hosts run that path | none |
+| No `AVX2+FMA` (scalar) | about `0.12 GB/s` per core | none: stays on PCIe |
+| NVMe Gen4 x4 | cold-expert reads about `6.5 GB/s` | none |
+| NVMe Gen3 x4 or a drive `> 90%` full, offload `> 100 GiB` | cold reads about `2.4 GB/s`: miss-bound decode `tok/s <= 2.4 / cold_GB_per_token` | raise `--moe-host-gb`, pick a smaller bpw, or move the models to Gen4 |
+| SATA SSD / HDD | several times slower than NVMe | smaller bpw, resident model, or move the models |
+
+The policy is deterministic and names no CPU model: `src/hardware_policy.hpp` decides from ISA, physical cores, measured memory bandwidth and the GPU's PCIe link. It reports the chosen policy, the reason, the rejected alternative and whether the model format supports CPU-cold; `--moe-cpu-cold on` on an unsupported format fails closed.

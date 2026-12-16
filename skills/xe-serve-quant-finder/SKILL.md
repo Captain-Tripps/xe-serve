@@ -55,6 +55,21 @@ Rank a checkpoint only after compatibility passes:
 | 16 GB RAM PC | any supported small card | NVMe | Small Qwen4 + LM4 PLE; do not attempt DeepSeek. |
 | SATA SSD only | any | SATA | Prefer smaller quants and resident models; cold expert/Engram misses are several times slower than NVMe. |
 
+### Let the machine pick: `xe-serve doctor`
+
+Before reading the table, run the host through the doctor. It detects GPU count, arch and VRAM, PCIe link, CPU ISA and physical cores, L3, host RAM and cgroup budget, memory bandwidth tier, and the NVMe link generation and fullness of the models drive.
+
+```bash
+xe-serve doctor --model <model-dir> --models-dir <models-dir> --json
+```
+
+Read `recommendation.command` (copy-paste `xe-serve serve ...`) and `cpu_cold` (`policy`, `reason`, `format_support`, `rejected[]`). Rules the output follows:
+
+1. **`--moe-cpu-cold`:** `auto` keeps PCIe BCS unless the estimated CPU rate is at least `1.25x` the BCS rate (about `15 GB/s` on a Gen5 x16 Pro B70) and the format supports CPU-cold. An 8-core AVX2 host measures about `5 GB/s`, so it stays on PCIe; a many-core host at `20–60 GB/s` turns it on. `on` fails closed for unsupported formats (FP8, MXFP4, dense, EXL3 `bits2` outside the engine set, engines that do not call the module). Never claim CPU-cold when `format_support` is `no`.
+2. **NVMe:** Gen3 x4 reads about `2.4 GB/s`, Gen4 x4 about `6.5 GB/s`; with `>100 GiB` of expert offload, or a drive more than `90%` full, the doctor warns. Miss-bound decode is `tok/s <= read_GB_s / cold_GB_per_token`.
+3. **Giant MoE:** pick the row from the matrix in `skills/xe-serve-model-playbooks/large-moe-shared.md` section 6 (GPU VRAM x host RAM x CPU ISA x NVMe), then confirm with `tools/xe_check_hf_quant.py`.
+4. **Labels:** a command from the doctor is a fit, not a benchmark; cite a receipt only when the matrix row says `measured`.
+
 ## High-value public checkpoints
 
 ### DeepSeek-V4.1-Flash `1214`

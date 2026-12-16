@@ -6,6 +6,7 @@
 // Every Linux input root is injectable, so the complete diagnostic matrix is CPU-testable
 // against synthetic sysfs/procfs/dev fixtures without root, a GPU, or Level Zero.
 
+#include "hardware_policy.hpp"
 #include "json_mini.hpp"
 #include "version.hpp"
 
@@ -18,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -46,7 +48,18 @@ struct Check {
     std::string fix;
 };
 
+// Hardware facts, the --moe-cpu-cold decision and the recommended launch command (see hardware_policy.hpp).
+struct PolicyReport {
+    hwpolicy::Topology topology;
+    hwpolicy::ModelProfile model;
+    bool model_known = false;          // false: the default Qwen4-35B-A3B EXL3 pick was assumed
+    hwpolicy::Decision cpu_cold;
+    hwpolicy::Recommendation recommendation;
+    std::string storage_advice;        // empty when nothing to say
+};
+
 struct Report {
+    PolicyReport policy;
     std::vector<Check> checks;
     int pass_count = 0;
     int warn_count = 0;
@@ -68,11 +81,15 @@ using LevelZeroProbe = std::function<int()>;          // visible Level-Zero GPU 
 using StorageFreeProbe = std::function<uint64_t(const std::string&)>; // bytes available at a path
 using ODirectProbe = std::function<bool(const std::string&, std::string&)>;
 using AccessProbe = std::function<bool(const std::string&)>; // read+write access to one device node
+using StorageTotalProbe = std::function<uint64_t(const std::string&)>; // total bytes of the filesystem at a path
+using HostReadProbe = std::function<double(int)>;             // measured host read GB/s with N threads, 0 = unavailable
 
 struct Options {
     FsRoots roots;
     std::string kernel_dir;
     std::string models_dir;
+    std::string model_dir;                  // optional checkpoint dir: model type, format and size drive the policy
+    std::string cpu_cold_request = "auto";  // --moe-cpu-cold auto|on|off
     bool json = false;
     bool color = false;
     EnvLookup env_lookup;
@@ -82,6 +99,8 @@ struct Options {
     StorageFreeProbe storage_free_probe;
     ODirectProbe odirect_probe;
     AccessProbe access_probe;
+    StorageTotalProbe storage_total_probe;
+    HostReadProbe host_read_probe;
 };
 
 inline uint64_t default_memlock_probe() {
@@ -496,21 +515,39 @@ inline std::string base_block_name(std::string name) {
     return name;
 }
 
-inline std::string classify_block_device(const std::string& source, const std::string& sys_root, int depth = 0) {
-    if (source.empty() || depth > 8) return "unknown";
-    std::string disk = base_block_name(fs::path(source).filename().string());
+// Follows device-mapper/md slaves down to the first physical disk name (e.g. "nvme0n1"); empty when unknown.
+inline std::string resolve_base_disk(const std::string& source, const std::string& sys_root, int depth = 0) {
+    if (source.empty() || depth > 8) return {};
+    const std::string disk = base_block_name(fs::path(source).filename().string());
     std::error_code ec;
     const fs::path slaves = fs::path(sys_root) / "block" / disk / "slaves";
     if (fs::is_directory(slaves, ec)) {
         for (const auto& e : fs::directory_iterator(slaves, ec)) {
-            return classify_block_device("/dev/" + e.path().filename().string(), sys_root, depth + 1);
+            return resolve_base_disk("/dev/" + e.path().filename().string(), sys_root, depth + 1);
         }
     }
+    return disk;
+}
+
+inline std::string classify_block_device(const std::string& source, const std::string& sys_root) {
+    const std::string disk = resolve_base_disk(source, sys_root);
+    if (disk.empty()) return "unknown";
     if (disk.rfind("nvme", 0) == 0) return "nvme";
     const std::string rot = read_trimmed(fs::path(sys_root) / "block" / disk / "queue" / "rotational");
     if (rot == "0") return "ssd";
     if (rot == "1") return "hdd";
     return "unknown";
+}
+
+// PCIe link of the NVMe controller behind a block device: /sys/block/<disk>/device/device/current_link_*.
+inline void read_nvme_link(const std::string& source, const std::string& sys_root, int& gen, int& width) {
+    gen = 0;
+    width = 0;
+    const std::string disk = resolve_base_disk(source, sys_root);
+    if (disk.rfind("nvme", 0) != 0) return;
+    const fs::path pci = fs::path(sys_root) / "block" / disk / "device" / "device";
+    gen = hwpolicy::pcie_gen_from_gt_s(parse_link_speed(read_trimmed(pci / "current_link_speed")));
+    width = parse_link_width(read_trimmed(pci / "current_link_width"));
 }
 
 struct Meminfo {
@@ -602,6 +639,87 @@ inline bool probe_odirect(const fs::path& dir, std::string& error) {
 }
 
 // ---- report collection --------------------------------------------------------------------------------
+
+// ---- hardware policy inputs ----------------------------------------------------------------------------
+
+inline hwpolicy::GpuTopology gpu_topology(const std::vector<GpuSysInfo>& gpus) {
+    hwpolicy::GpuTopology t;
+    for (const auto& g : gpus) {
+        if (!g.battlemage) continue;
+        uint64_t vram = read_u64_file(g.device_path / "mem_info_vram_total");
+        if (vram == 0) vram = read_u64_file(g.card_path / "mem_info_vram_total");
+        if (t.count == 0) {
+            t.arch = g.arch;
+            t.pcie_gt_s = parse_link_speed(read_trimmed(g.device_path / "current_link_speed"));
+            t.pcie_width = parse_link_width(read_trimmed(g.device_path / "current_link_width"));
+        }
+        ++t.count;
+        if (vram > 0 && (t.vram_bytes == 0 || vram < t.vram_bytes)) t.vram_bytes = vram;
+    }
+    t.bcs_copy_engine = t.count > 0;   // every Xe2 part has the blitter copy engine
+    return t;
+}
+
+// Reads model type, format and checkpoint size. `known` is false when no usable config.json exists.
+inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const hwpolicy::GpuTopology& gpu, bool& known) {
+    hwpolicy::ModelProfile m;
+    known = false;
+    std::error_code ec;
+    std::ifstream cf(fs::path(dir) / "config.json");
+    std::stringstream buf;
+    buf << cf.rdbuf();
+    JsonVal cfg;
+    if (!cf || !JsonParser::try_parse_strict(buf.str(), cfg) || cfg.type != JsonVal::Object) return m;
+    auto str_of = [](const JsonVal& v, const char* k) -> std::string {
+        return v.has(k) && v.at(k).type == JsonVal::String ? v.at(k).as_str() : std::string();
+    };
+    m.model_type = str_of(cfg, "model_type");
+    if (m.model_type.empty() && cfg.has("text_config") && cfg.at("text_config").type == JsonVal::Object) {
+        m.model_type = str_of(cfg.at("text_config"), "model_type");
+    }
+    if (m.model_type.empty()) return m;
+    known = true;
+
+    std::string quant;
+    std::ifstream qf(fs::path(dir) / "quantization_config.json");
+    if (qf) {
+        std::stringstream qb;
+        qb << qf.rdbuf();
+        JsonVal q;
+        if (JsonParser::try_parse_strict(qb.str(), q) && q.type == JsonVal::Object) quant = str_of(q, "quant_method");
+    }
+    const hwpolicy::Engine eng = hwpolicy::engine_from_model_type(m.model_type);
+    if (quant == "exl3") m.format = hwpolicy::ModelFormat::Exl3Mul1;
+    else if (quant == "fp8") m.format = hwpolicy::ModelFormat::Fp8;
+    else if (quant == "mxfp4") m.format = hwpolicy::ModelFormat::Mxfp4;
+    else if (eng == hwpolicy::Engine::Qwen4Moe) m.format = hwpolicy::ModelFormat::XeBit;   // non-EXL3 Qwen4 checkpoints are XeBit
+    m.moe = eng != hwpolicy::Engine::Other || cfg.has("num_experts") || cfg.has("n_routed_experts") || cfg.has("num_local_experts");
+
+    for (const auto& ent : fs::directory_iterator(dir, ec)) {
+        if (ent.path().extension() == ".safetensors") m.weights_bytes += fs::file_size(ent.path(), ec);
+    }
+    const uint64_t vram_total = gpu.vram_bytes * static_cast<uint64_t>(std::max(0, gpu.count));
+    const uint64_t usable = vram_total / 100ULL * 85ULL;   // keep ~15% of VRAM for KV, scratch and activations
+    if (m.moe && vram_total > 0 && m.weights_bytes > usable) {
+        m.expert_offload = true;
+        m.cold_expert_bytes = m.weights_bytes - usable;
+    }
+    return m;
+}
+
+// Host topology for `serve --moe-cpu-cold auto`: CPU, memory and GPU facts from real /proc and /sys.
+// The bandwidth probe runs only when `measure` is set, which the caller does when auto needs it.
+inline hwpolicy::Topology detect_host_topology(bool measure_bandwidth, const std::string& sys_root = "/sys",
+                                               const std::string& proc_root = "/proc") {
+    hwpolicy::Topology t;
+    t.cpu = hwpolicy::detect_cpu(proc_root, sys_root);
+    t.mem = hwpolicy::detect_host_memory(proc_root, sys_root);
+    t.gpu = gpu_topology(scan_intel_gpus(sys_root));
+    if (measure_bandwidth && t.cpu.isa != hwpolicy::CpuIsa::Scalar && t.mem.budget > (3ULL << 30)) {
+        t.measured_host_read_gbps = hwpolicy::measure_host_read_gbps(std::min(hwpolicy::cpu_cold_workers(t.cpu), 16));
+    }
+    return t;
+}
 
 inline Report collect_report(const Options& input_opts) {
     Options opt = input_opts;
@@ -905,6 +1023,7 @@ inline Report collect_report(const Options& input_opts) {
     }
 
     // Model storage tier, free space, and O_DIRECT capability.
+    hwpolicy::StorageInfo storage_info;
     if (!opt.models_dir.empty()) {
         const fs::path anc = existing_ancestor(opt.models_dir);
         if (anc.empty()) {
@@ -922,6 +1041,16 @@ inline Report collect_report(const Options& input_opts) {
             }
             const std::string source = mount_source_for_path(opt.models_dir, proc + "/mounts");
             const std::string kind = classify_block_device(source, sys);
+            storage_info.kind = kind == "nvme" ? hwpolicy::StorageKind::Nvme : kind == "ssd" ? hwpolicy::StorageKind::Ssd
+                              : kind == "hdd" ? hwpolicy::StorageKind::Hdd : hwpolicy::StorageKind::Unknown;
+            storage_info.free_gib = free_gib;
+            read_nvme_link(source, sys, storage_info.nvme_gen, storage_info.nvme_width);
+            if (opt.storage_total_probe) {
+                const double total = static_cast<double>(opt.storage_total_probe(anc.string()));
+                if (total > 0.0) storage_info.used_fraction = std::max(0.0, 1.0 - free_gib * 1073741824.0 / total);
+            } else if (!opt.storage_free_probe && vfs.f_blocks > 0) {
+                storage_info.used_fraction = 1.0 - static_cast<double>(vfs.f_bavail) / static_cast<double>(vfs.f_blocks);
+            }
             std::ostringstream detail;
             detail << "Backing device " << (source.empty() ? "unknown" : source) << " classified as " << kind
                    << "; free space " << std::fixed << std::setprecision(1) << free_gib << " GiB.";
@@ -1069,11 +1198,203 @@ inline Report collect_report(const Options& input_opts) {
         }
     }
 
+    // Hardware policy: CPU, host memory tier, storage link, --moe-cpu-cold decision, recommended command.
+    {
+        hwpolicy::Topology& topo = r.policy.topology;
+        topo.cpu = hwpolicy::detect_cpu(proc, sys);
+        topo.mem = hwpolicy::detect_host_memory(proc, sys);
+        topo.gpu = gpu_topology(gpus);
+        topo.storage = storage_info;
+
+        std::ostringstream cpu_line;
+        cpu_line << hwpolicy::cpu_isa_name(topo.cpu.isa) << ", " << hwpolicy::cpu_cold_workers(topo.cpu) << " physical cores"
+                 << " (" << topo.cpu.logical_cores << " threads)";
+        if (topo.cpu.l3_bytes) cpu_line << ", L3 " << (topo.cpu.l3_bytes >> 20) << " MiB";
+        if (topo.cpu.logical_cores == 0) {
+            add_check(r, "cpu.isa", "cpu", Status::Pass, "CPU details are not visible",
+                      proc + "/cpuinfo is missing or unreadable; --moe-cpu-cold auto keeps PCIe BCS.");
+        } else if (topo.cpu.isa == hwpolicy::CpuIsa::Scalar) {
+            add_check(r, "cpu.isa", "cpu", Status::Warn, "CPU has no AVX2+FMA (" + cpu_line.str() + ")",
+                      "CPU-cold expert decode needs AVX2+FMA to beat PCIe; cold experts stay on PCIe BCS.",
+                      "Run on an AVX2-or-newer x86-64 host to use --moe-cpu-cold.");
+        } else {
+            add_check(r, "cpu.isa", "cpu", Status::Pass, "CPU: " + cpu_line.str(),
+                      std::string("CPU-cold kernels run the ") + hwpolicy::cpu_isa_name(hwpolicy::cpu_cold_kernel_isa(topo.cpu.isa)) + " path.");
+        }
+
+        if (topo.cpu.logical_cores > 0 && topo.cpu.isa != hwpolicy::CpuIsa::Scalar && topo.mem.budget > (3ULL << 30)) {
+            HostReadProbe probe = opt.host_read_probe ? opt.host_read_probe : HostReadProbe([](int n) { return hwpolicy::measure_host_read_gbps(n); });
+            topo.measured_host_read_gbps = probe(std::min(hwpolicy::cpu_cold_workers(topo.cpu), 16));
+        }
+        if (topo.measured_host_read_gbps > 0.0) {
+            add_check(r, "host.memory_tier", "memory", Status::Pass,
+                      "Host memory reads at " + hwpolicy::fmt1(topo.measured_host_read_gbps) + " GB/s (" +
+                          hwpolicy::host_memory_tier_name(topo.measured_host_read_gbps) + ")",
+                      "Measured with a short streaming read; bounds how fast the CPU can serve cold experts."
+                      + (topo.mem.cgroup_limit ? " cgroup limit " + fmt_gib(topo.mem.cgroup_limit, 1) + " caps the usable budget at " + fmt_gib(topo.mem.budget, 1) + "." : std::string()));
+        }
+
+        bool profile_known = false;
+        hwpolicy::ModelProfile profile;
+        if (!opt.model_dir.empty()) {
+            profile = load_model_profile(opt.model_dir, topo.gpu, profile_known);
+            if (!profile_known) {
+                add_check(r, "model.profile", "policy", Status::Warn, "Model directory has no readable config.json model_type",
+                          opt.model_dir + "; the default Qwen4-35B-A3B EXL3 pick is assumed.",
+                          "Pass --model <dir> with a Hugging Face style config.json.");
+            }
+        }
+        if (!profile_known) {
+            profile = hwpolicy::ModelProfile{};
+            profile.model_type = "qwen4_moe";
+            profile.format = hwpolicy::ModelFormat::Exl3Mul1;
+            profile.moe = true;
+            profile.weights_bytes = 18457868329ULL;   // Qwen4-35B-A3B EXL3 4.17, 17.19 GiB
+            const uint64_t vram_total = topo.gpu.vram_bytes * static_cast<uint64_t>(std::max(0, topo.gpu.count));
+            const uint64_t usable = vram_total / 100ULL * 85ULL;
+            if (vram_total > 0 && profile.weights_bytes > usable) {
+                profile.expert_offload = true;
+                profile.cold_expert_bytes = profile.weights_bytes - usable;
+            }
+        }
+        r.policy.model = profile;
+        r.policy.model_known = profile_known;
+
+        hwpolicy::CpuColdRequest req = hwpolicy::CpuColdRequest::Auto;
+        (void)hwpolicy::parse_cpu_cold_request(opt.cpu_cold_request, req);
+        r.policy.cpu_cold = hwpolicy::resolve_cpu_cold(req, topo, profile);
+        const hwpolicy::Decision& dec = r.policy.cpu_cold;
+        {
+            std::ostringstream d;
+            d << dec.reason << " Format support: " << hwpolicy::support_name(dec.format.support) << " (" << dec.format.reason << ").";
+            for (const auto& a : dec.rejected) d << " Rejected " << a.policy << ": " << a.rejected_because << ".";
+            if (dec.error) {
+                add_check(r, "cpu_cold.policy", "policy", Status::Fail, "--moe-cpu-cold on cannot run on this model/hardware",
+                          d.str(), "Use --moe-cpu-cold auto (keeps PCIe BCS) or off.");
+            } else {
+                add_check(r, "cpu_cold.policy", "policy", Status::Pass,
+                          std::string("--moe-cpu-cold ") + hwpolicy::cpu_cold_request_name(req) + " -> " + dec.policy +
+                              (profile_known ? "" : " (default Qwen4-35B-A3B EXL3 assumed)"),
+                          d.str());
+            }
+        }
+
+        const double offload_gib = static_cast<double>(profile.cold_expert_bytes) / 1073741824.0;
+        if (storage_info.kind == hwpolicy::StorageKind::Nvme && storage_info.nvme_gen > 0) {
+            const double roof = hwpolicy::nvme_read_roof_gbps(storage_info.nvme_gen, storage_info.nvme_width);
+            const std::string link = "PCIe Gen" + std::to_string(storage_info.nvme_gen) + " x" + std::to_string(storage_info.nvme_width);
+            if (storage_info.nvme_gen <= 3 && offload_gib > 100.0) {
+                add_check(r, "storage.nvme_link", "storage", Status::Warn,
+                          "Models NVMe link is " + link + " (about " + hwpolicy::fmt1(roof) + " GB/s reads)",
+                          "This model offloads about " + std::to_string(static_cast<int>(offload_gib)) +
+                              " GiB of experts, so cold-expert misses are NVMe-bound; a Gen4 drive reads about 6.5 GB/s.",
+                          "Move the models directory to a Gen4 NVMe drive, or raise --moe-host-gb to keep more experts in RAM.");
+            } else {
+                add_check(r, "storage.nvme_link", "storage", Status::Pass,
+                          "Models NVMe link is " + link + " (about " + hwpolicy::fmt1(roof) + " GB/s reads)",
+                          "Read roofline for cold-expert misses.");
+            }
+        }
+        if (storage_info.used_fraction > 0.0) {
+            const int pct = static_cast<int>(std::lround(storage_info.used_fraction * 100.0));
+            if (storage_info.used_fraction > 0.90 && offload_gib > 100.0) {
+                add_check(r, "storage.fullness", "storage", Status::Warn,
+                          "Models filesystem is " + std::to_string(pct) + "% full",
+                          "A nearly full SSD slows sustained random reads, and this model offloads about " +
+                              std::to_string(static_cast<int>(offload_gib)) + " GiB of experts.",
+                          "Free space until the drive is below 90% used, then rerun `xe-serve doctor --models-dir '" + opt.models_dir + "'`.");
+            } else {
+                add_check(r, "storage.fullness", "storage", Status::Pass,
+                          "Models filesystem is " + std::to_string(pct) + "% full", "Enough headroom for sustained reads.");
+            }
+        }
+
+        if (topo.gpu.count > 0) {
+            r.policy.recommendation = hwpolicy::recommend(topo, profile, dec);
+            const hwpolicy::Recommendation& rec = r.policy.recommendation;
+            std::ostringstream d;
+            d << rec.command;
+            for (const auto& n : rec.notes) d << " Note: " << n;
+            add_check(r, "recommend.command", "recommend", Status::Pass,
+                      "Recommended: " + rec.model + " " + rec.quant + " on " + std::to_string(topo.gpu.count) + "x " + topo.gpu.arch +
+                          " " + std::to_string(hwpolicy::gib(topo.gpu.vram_bytes)) + " GiB, " +
+                          std::to_string(hwpolicy::gib(topo.mem.total)) + " GiB RAM",
+                      d.str());
+        }
+    }
+
     r.exit_code = r.fail_count > 0 ? 1 : 0;
     return r;
 }
 
 // ---- output --------------------------------------------------------------------------------------------
+
+inline std::string jnum(double v) {
+    char b[48];
+    std::snprintf(b, sizeof(b), "%.2f", v);
+    return b;
+}
+
+inline std::string json_str_array(const std::vector<std::string>& v) {
+    std::string out = "[";
+    for (size_t i = 0; i < v.size(); ++i) out += (i ? ", " : "") + json_escape(v[i]);
+    return out + "]";
+}
+
+// Additive objects next to the v1 checks: hardware facts, the --moe-cpu-cold decision, the launch command.
+inline std::string policy_json(const PolicyReport& p) {
+    const hwpolicy::Topology& t = p.topology;
+    const hwpolicy::Decision& d = p.cpu_cold;
+    const hwpolicy::Recommendation& rec = p.recommendation;
+    auto gib_d = [](uint64_t b) { return jnum(static_cast<double>(b) / 1073741824.0); };
+    std::string o;
+    o += "  \"hardware\": {\n";
+    o += "    \"cpu\": {\"isa\": " + json_escape(hwpolicy::cpu_isa_name(t.cpu.isa)) +
+         ", \"cpu_cold_kernel_isa\": " + json_escape(hwpolicy::cpu_isa_name(hwpolicy::cpu_cold_kernel_isa(t.cpu.isa))) +
+         ", \"logical_cores\": " + std::to_string(t.cpu.logical_cores) +
+         ", \"physical_cores\": " + std::to_string(t.cpu.physical_cores) +
+         ", \"l3_mib\": " + std::to_string(t.cpu.l3_bytes >> 20) + "},\n";
+    o += "    \"memory\": {\"total_gib\": " + gib_d(t.mem.total) + ", \"available_gib\": " + gib_d(t.mem.available) +
+         ", \"cgroup_limit_gib\": " + gib_d(t.mem.cgroup_limit) + ", \"budget_gib\": " + gib_d(t.mem.budget) +
+         ", \"measured_read_gbps\": " + jnum(t.measured_host_read_gbps) +
+         ", \"tier\": " + json_escape(hwpolicy::host_memory_tier_name(t.measured_host_read_gbps)) + "},\n";
+    o += "    \"gpu\": {\"count\": " + std::to_string(t.gpu.count) + ", \"arch\": " + json_escape(t.gpu.arch) +
+         ", \"vram_gib\": " + gib_d(t.gpu.vram_bytes) +
+         ", \"pcie_gen\": " + std::to_string(hwpolicy::pcie_gen_from_gt_s(t.gpu.pcie_gt_s)) +
+         ", \"pcie_width\": " + std::to_string(t.gpu.pcie_width) +
+         ", \"pcie_bcs_gbps\": " + jnum(hwpolicy::pcie_bcs_gbps(t.gpu)) +
+         ", \"bcs_copy_engine\": " + (t.gpu.bcs_copy_engine ? "true" : "false") +
+         ", \"p2p\": " + (t.gpu.p2p_verified ? "\"verified\"" : "\"unverified\"") + "},\n";
+    o += "    \"storage\": {\"kind\": " + json_escape(hwpolicy::storage_kind_name(t.storage.kind)) +
+         ", \"nvme_gen\": " + std::to_string(t.storage.nvme_gen) + ", \"nvme_width\": " + std::to_string(t.storage.nvme_width) +
+         ", \"read_roof_gbps\": " + jnum(hwpolicy::nvme_read_roof_gbps(t.storage.nvme_gen, t.storage.nvme_width)) +
+         ", \"used_percent\": " + jnum(t.storage.used_fraction * 100.0) + ", \"free_gib\": " + jnum(t.storage.free_gib) + "}\n";
+    o += "  },\n";
+    o += "  \"model\": {\"known\": " + std::string(p.model_known ? "true" : "false") +
+         ", \"model_type\": " + json_escape(p.model.model_type) +
+         ", \"format\": " + json_escape(hwpolicy::model_format_name(p.model.format)) +
+         ", \"weights_gib\": " + gib_d(p.model.weights_bytes) +
+         ", \"cold_expert_gib\": " + gib_d(p.model.cold_expert_bytes) + "},\n";
+    o += "  \"cpu_cold\": {\"requested\": " + json_escape(hwpolicy::cpu_cold_request_name(d.requested)) +
+         ", \"enabled\": " + (d.enabled ? "true" : "false") +
+         ", \"error\": " + (d.error ? "true" : "false") +
+         ", \"policy\": " + json_escape(d.policy) +
+         ", \"reason\": " + json_escape(d.reason) +
+         ", \"env\": " + json_escape(d.env_value) +
+         ", \"format_support\": " + json_escape(hwpolicy::support_name(d.format.support)) +
+         ", \"format_reason\": " + json_escape(d.format.reason) +
+         ", \"cpu_gbps\": " + jnum(d.cpu_gbps) + ", \"pcie_bcs_gbps\": " + jnum(d.pcie_bcs_gbps) +
+         ", \"bandwidth_source\": " + json_escape(d.bandwidth_source) + ", \"rejected\": [";
+    for (size_t i = 0; i < d.rejected.size(); ++i) {
+        o += std::string(i ? ", " : "") + "{\"policy\": " + json_escape(d.rejected[i].policy) +
+             ", \"because\": " + json_escape(d.rejected[i].rejected_because) + "}";
+    }
+    o += "]},\n";
+    o += "  \"recommendation\": {\"profile\": " + json_escape(rec.profile) + ", \"model\": " + json_escape(rec.model) +
+         ", \"quant\": " + json_escape(rec.quant) + ", \"command\": " + json_escape(rec.command) +
+         ", \"notes\": " + json_str_array(rec.notes) + "},\n";
+    return o;
+}
 
 inline std::string report_json(const Report& r) {
     std::string out;
@@ -1085,6 +1406,7 @@ inline std::string report_json(const Report& r) {
            ", \"warn\": " + std::to_string(r.warn_count) +
            ", \"fail\": " + std::to_string(r.fail_count) +
            ", \"exit_code\": " + std::to_string(r.exit_code) + "},\n";
+    out += policy_json(r.policy);
     out += "  \"checks\": [\n";
     for (size_t i = 0; i < r.checks.size(); ++i) {
         const Check& c = r.checks[i];
@@ -1110,17 +1432,25 @@ inline std::string report_human(const Report& r, bool color) {
     };
     std::string out;
     out += "xe-serve doctor " XE_SERVE_VERSION " — Intel Arc Battlemage setup diagnostics\n\n";
-    std::string last_category;
+    std::vector<std::string> categories;
     for (const Check& c : r.checks) {
-        if (c.category != last_category) {
-            if (!last_category.empty()) out.push_back('\n');
-            out += c.category;
-            out += "\n";
-            last_category = c.category;
+        if (std::find(categories.begin(), categories.end(), c.category) == categories.end()) categories.push_back(c.category);
+    }
+    bool first = true;
+    for (const std::string& cat : categories) {
+        if (!first) out.push_back('\n');
+        first = false;
+        out += cat;
+        out += "\n";
+        for (const Check& c : r.checks) {
+            if (c.category != cat) continue;
+            out += "  [" + badge(c.status) + "] " + c.summary + "\n";
+            if (!c.detail.empty()) out += "       " + c.detail + "\n";
+            if (!c.fix.empty() && c.status != Status::Pass) out += "       fix: " + c.fix + "\n";
         }
-        out += "  [" + badge(c.status) + "] " + c.summary + "\n";
-        if (!c.detail.empty()) out += "       " + c.detail + "\n";
-        if (!c.fix.empty() && c.status != Status::Pass) out += "       fix: " + c.fix + "\n";
+    }
+    if (!r.policy.recommendation.command.empty()) {
+        out += "\nrecommended command:\n  " + r.policy.recommendation.command + "\n";
     }
     out += "\nsummary: " + std::to_string(r.pass_count) + " pass, " +
            std::to_string(r.warn_count) + " warn, " + std::to_string(r.fail_count) +
@@ -1129,12 +1459,15 @@ inline std::string report_human(const Report& r, bool color) {
 }
 
 inline std::string usage() {
-    return "Usage: xe-serve doctor [--json] [--kernels <dir>] [--models-dir <dir>] [--no-color]\n"
+    return "Usage: xe-serve doctor [--json] [--kernels <dir>] [--models-dir <dir>] [--model <dir>]\n"
+           "                       [--moe-cpu-cold auto|on|off] [--no-color]\n"
            "\n"
            "Diagnoses Intel Arc Battlemage Linux setup pitfalls: xe/i915 driver binding,\n"
            "render-node permissions, displays attached to the inference GPU (#29), PCIe link\n"
            "and Resizable BAR, power/thermal caps, host RAM/mmap/memlock hazards, model-disk\n"
-           "tier/free space/O_DIRECT, and the 93-file xe-serve kernel pack.\n"
+           "tier/free space/O_DIRECT, and the 93-file xe-serve kernel pack. It also reports CPU ISA,\n"
+           "cores, L3, host memory bandwidth, NVMe link generation, the --moe-cpu-cold decision and the\n"
+           "recommended launch command for this GPU x RAM x CPU (--model <dir> tailors it to a checkpoint).\n"
            "Exit code is 1 when any check fails, otherwise 0 (warnings included).\n";
 }
 
@@ -1188,6 +1521,16 @@ inline int run_doctor_subcommand(int argc, char** argv, const LevelZeroProbe& le
             } else if (a == "--models-dir") {
                 if (i + 1 >= argc) throw std::runtime_error("Missing value for --models-dir");
                 opt.models_dir = argv[++i];
+            } else if (a == "--model") {
+                if (i + 1 >= argc) throw std::runtime_error("Missing value for --model");
+                opt.model_dir = argv[++i];
+            } else if (a == "--moe-cpu-cold") {
+                if (i + 1 >= argc) throw std::runtime_error("Missing value for --moe-cpu-cold");
+                opt.cpu_cold_request = argv[++i];
+                hwpolicy::CpuColdRequest parsed;
+                if (!hwpolicy::parse_cpu_cold_request(opt.cpu_cold_request, parsed)) {
+                    throw std::runtime_error("--moe-cpu-cold must be auto, on, or off (got '" + opt.cpu_cold_request + "')");
+                }
             } else {
                 throw std::runtime_error("Unknown option for doctor: " + a);
             }

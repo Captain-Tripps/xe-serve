@@ -8,7 +8,7 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 |---|---|
 | `xe-serve --help` / `--version` / `--list-devices` | Usage, version, visible Level-Zero GPUs |
 | `xe-serve quickstart` | Detect GPU + RAM, print exact download and launch commands |
-| `xe-serve doctor` | Diagnose Arc Battlemage Linux setup pitfalls (`--json --kernels <dir> --models-dir <dir> --no-color`) |
+| `xe-serve doctor` | Diagnose Arc Battlemage Linux setup pitfalls and print the recommended launch command (`--json --kernels <dir> --models-dir <dir> --model <dir> --moe-cpu-cold auto\|on\|off --no-color`) |
 | `xe-serve launcher` / `ui` | Embedded zero-dep Web UI & process manager (`--host 127.0.0.1 --port 8080 --serve-port 8000 --models-dir ~/models --api-key <key> --open`) |
 | `xe-serve inspect <dir> [--verify-sha256] [--json]` | Audit a checkpoint (counts EXL3 `.trellis` groups; fails closed on legacy or non-`mul1` files) |
 | `xe-serve [serve] --model <dir>` | One generation, or the HTTP server (`serve` = `--serve`) |
@@ -22,16 +22,32 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 
 ## Hardware and setup diagnostics
 
-`xe-serve doctor` is a zero-dependency host audit for the Linux pitfalls that most often break or slow Arc Battlemage serving. It checks the `xe`/`i915` DRM binding, `/dev/dri/renderD*` permissions and render/video groups, displays connected to the inference GPU (issue `#29`), PCIe link speed/width, Resizable BAR aperture, power-cap and thermal telemetry, Level-Zero device visibility, host RAM/swap, `vm.max_map_count`, `RLIMIT_MEMLOCK`, model-disk tier/free space/`O_DIRECT`, and the required 93-file kernel pack. Every warning or failure carries a one-line remediation or verification command.
+`xe-serve doctor` is a zero-dependency host audit for the Linux pitfalls that most often break or slow Arc Battlemage serving. It checks the `xe`/`i915` DRM binding, `/dev/dri/renderD*` permissions and render/video groups, displays connected to the inference GPU (issue `#29`), PCIe link speed/width, Resizable BAR aperture, power-cap and thermal telemetry, Level-Zero device visibility, host RAM/swap, `vm.max_map_count`, `RLIMIT_MEMLOCK`, model-disk tier/free space/`O_DIRECT`, CPU ISA, physical cores and L3, host memory read bandwidth, NVMe link generation and drive fullness, and the required 93-file kernel pack. It ends with the `--moe-cpu-cold` decision and the exact `xe-serve serve` command for your GPU x RAM x CPU. Every warning or failure carries a one-line remediation or verification command.
 
 | Option | Default | Notes |
 |---|---|---|
 | `--json` | off | Emit strict machine-readable `xe-serve.doctor.v1` JSON |
 | `--kernels <dir>` | auto | Kernel-pack directory to audit |
 | `--models-dir <dir>` | off | Also classify model storage (`NVMe`/SATA/HDD), free space, and non-destructive `O_DIRECT` capability |
+| `--model <dir>` | off | Read `model_type`, quant format and checkpoint size so the policy and command fit that model (default assumed: Qwen4-35B-A3B EXL3) |
+| `--moe-cpu-cold <auto\|on\|off>` | `auto` | Which CPU-cold decision to report; invalid values exit `1`. `on` on an unsupported format is a `FAIL` |
 | `--no-color` | off | Disable ANSI badges; `NO_COLOR` is respected too |
 
 Exit code is `1` when any check is `FAIL`, otherwise `0` (`PASS`-only or warnings). Human output uses TTY-aware color badges.
+
+`--json` adds four objects next to the `checks` array (schema stays `xe-serve.doctor.v1`): `hardware` (`cpu`, `memory`, `gpu`, `storage`), `model`, `cpu_cold` (`requested`, `enabled`, `policy`, `reason`, `format_support`, `cpu_gbps`, `pcie_bcs_gbps`, `rejected[]`) and `recommendation` (`profile`, `model`, `quant`, `command`, `notes[]`). An agent reads `recommendation.command` and runs it.
+
+### `--moe-cpu-cold` decision rule
+
+`serve --moe-cpu-cold <auto|on|off>` (or `XE_MOE_CPU_COLD=auto|on|off`, or the `--config` key `moe_cpu_cold`) decides whether cold RAM-resident experts run on the CPU or move over PCIe. The rule uses no CPU model name:
+
+| Mode | Behavior |
+|---|---|
+| `off` | PCIe BCS moves every cold expert |
+| `auto` | CPU only when `cpu_GB_s >= 1.25 x pcie_bcs_GB_s`, the format supports it and cold experts fit the RAM budget; otherwise PCIe BCS, with the reason printed |
+| `on` | CPU-cold forced; exits with an error for dense models, unsupported formats (FP8, MXFP4, EXL3 `bits2` outside the engine set), engines without the path, or no cold experts (Qwen4 needs `--moe-cache-slots`) |
+
+Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the shipped kernels are AVX2 and scalar, so AVX-512 hosts run the AVX2 path), capped at `0.8x` the measured host read bandwidth; PCIe BCS is `min(0.8 x link, 15 GB/s)`. An 8-core AVX2 host measures about `5 GB/s` against `15 GB/s`, so `auto` keeps PCIe there; a many-core host at `20–60 GB/s` turns CPU-cold on. Without the flag, `XE_MOE_CPU_COLD=0|1|fast` behaves as before (default off).
 
 ## Model, devices, topology
 
@@ -65,6 +81,7 @@ Exit code is `1` when any check is `FAIL`, otherwise `0` (`PASS`-only or warning
 | `--moe-cache-slots <N\|auto\|off>` | `off` | Routed-expert cache: Qwen4 `5..512` (per-layer `64..512`), Gemma-4 `16..128`; excludes `--tp > 1` |
 | `--moe-cache-policy <global\|per-layer\|rrip>` | `global` | Qwen4 only |
 | `--moe-host-gb <GiB\|auto\|off>` | `auto` | Pinned host expert tier (`off` disables persistent host tier on DeepSeek-V4.1-Flash). EXL3 `4.17` Qwen4 needs `16` for a full mirror |
+| `--moe-cpu-cold <auto\|on\|off>` | not set (`XE_MOE_CPU_COLD`, else off) | Run cold RAM-resident experts on the CPU instead of PCIe: see the decision rule under `xe-serve doctor`. Fails closed on unsupported formats |
 | `--moe-hot-profile <file>` | auto-created | Persists your hottest experts across runs |
 | `--expert-vram-slots <N>`, `--engram-dir <dir>`, `--engram-format <auto\|fp8\|lm4>`, `--moe-cache-bias <0..1>` | auto, none, `auto`, `0.0` | DeepSeek-V4.1-Flash only: per-stage routed-expert VRAM slots, extra Engram directories (`ngram_embedding.safetensors` auto-discovered), Engram table format, and opt-in near-tie cache-conditional routing (`0.0` = off / exact `ndiff = 0`) |
 | `--ngram-table <file>` | in `--model` | Qwen4 PLE table (`LM4` `9.54 GiB`, `INT8` `19.37 GiB`, `BF16` `38.15 GiB`) |
@@ -173,7 +190,7 @@ Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-h
 | `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: Qwen4 recurrent state `60 → 30 MiB/slot` |
 | `XE_API_KEY`, `XE_SERVE_API_KEY`; `XE_NO_UPDATE_CHECK`, `XE_SERVE_NO_UPDATE_CHECK`; `XE_COMPACT_THRESHOLD` | Auth key when `--api-key` is absent (`XE_API_KEY` wins); opt out of update checks (`DO_NOT_TRACK`, `CI` too); soft compaction threshold (`--compact-threshold`) |
 | `XE_VRAM_RESERVE_MB`, `XE_VRAM_CAP_GIB`, `XE_MOE_CACHE_SLOTS`, `XE_MOE_CACHE_POLICY`, `XE_MOE_HOST_GB`, `XE_NGRAM_RESIDENCY`, `XE_NGRAM_CACHE_MB` | Alternatives to the matching flags (prefer the flags) |
-| `XE_MOE_CPU_COLD` | `0` off, `1` safe, `fast`: hybrid CPU+GPU cold experts (outside `ndiff = 0`) |
+| `XE_MOE_CPU_COLD` | `0` off, `1` safe, `fast`: hybrid CPU+GPU cold experts (outside `ndiff = 0`). `auto`, `on`, `off` are resolved by the hardware policy before the engine starts (same as `--moe-cpu-cold`) |
 | `XE_DFLASH_BATCH_PROPOSE`, `XE_MTP_BATCH_DRAFT` | Batched multi-slot drafting (default on) |
 | `XE_PERF_MTP_CACHE_ONLY` | Qwen4, `0` (default) or `1`. For large text prompt chunks with resident experts on one GPU, populate MTP KV and index state and skip unused attention and expert outputs. Drafting still runs the full layer. |
 | `XE_PERF_PLE_HINT` | Qwen4, `0` (default) or `1`. On one GPU, let the multi-slot scheduler overlap next-chunk n-gram reads with unsliced prefill for a sole active text request with resident experts. Reuse requires matching token IDs and up to two preceding tokens. Can be used with or without MTP. |
