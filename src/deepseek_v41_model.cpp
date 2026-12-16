@@ -2818,9 +2818,9 @@ void DeepseekV41Model::rope(void* x, const void* table, int n_rows, int row_stri
 // Two classes, chosen by the row count of the whole forward call:
 //   <= kMaxVerify rows (decode, verify, DSpark blocks): split-KV (src/dsv41_sa_split.hpp). Every 128-index segment of
 //     a row has its own work-groups and a second kernel merges the segment partials, so a 1-row call of 640 indices
-//     runs on 320 sub-groups instead of 64. On B70, pools 4K-128K, key rows in cache (tests/test_dsv41_attn_kernels_gpu.cpp,
-//     split-KV table) the two launches are 4.3-4.6x faster than dsv41_sparse_attn at 1 row, 2.5-2.6x at 6 rows and
-//     1.15-1.25x at 16 rows. XE_DSV41_SA_SPLIT=0 moves this class to dsv41_sparse_attn.
+//     runs on 320 sub-groups instead of 64. On B70, pools 4K-128K (tests/test_dsv41_attn_kernels_gpu.cpp,
+//     split-KV table) the two launches are 4.4-4.7x faster than dsv41_sparse_attn at 1 row, 2.8-3.1x at 6 rows and
+//     1.3-1.4x at 16 rows; with a fresh index list per launch 4.4-4.6x, 2.8-3.0x and 1.3-1.4x. XE_DSV41_SA_SPLIT=0 moves this class to dsv41_sparse_attn.
 //   more rows (prefill): dsv41_sparse_attn, one work-group per (row, 16 heads). Its 128-GRF build matches the 256-GRF
 //     build (32 heads) bit for bit. On B70, pools 4K-128K (tests/test_dsv41_attn_kernels_gpu.cpp, sparse_attn
 //     crossover) it is 0.97-1.19x at 64 rows and 1.03x at 512 rows.

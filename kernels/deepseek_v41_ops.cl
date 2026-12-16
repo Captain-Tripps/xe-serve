@@ -1927,10 +1927,10 @@ kernel void dsv41_sparse_attn(const global ushort* q, const global ushort* kv_a,
 // With more segments only the softmax merge differs: each segment has its own max, and stage 2 adds them in order.
 //
 // Stage 1 scores with the keys as the DPAS A operand. Sub-group sg owns 8 keys of the tile and all 16 * SA_NG heads
-// (one head per lane), so a key row is read with four 256-byte block reads after one prefetch of the whole row,
-// where dsv41_sparse_attn gathers 16 rows per load. Each score is the same DPAS chain over the 32 16-dim slices: the
+// (one head per lane), so a key row is read with four 256-byte block reads, where dsv41_sparse_attn gathers 16 rows
+// per load (on B70 the gathered form of this kernel is 1.4x slower at 1 row and slower than dsv41_sparse_attn at 16).
+// A prefetch of the whole key row before the reads was measured too: no gain at 1 row, 10% slower at 6 and 16 rows. Each score is the same DPAS chain over the 32 16-dim slices: the
 // two operands swap roles, the products and their order stay. Steps 2 and 3 repeat dsv41_sparse_attn.
-// Key rows are 1 KiB at a 64-byte aligned base (the prefetch reads the row as 16 lines of 64 bytes).
 // The engine dispatches the 128-GRF build (SA_NG = 1, 16 heads per stage 1 work-group): on B70 it is 1.2x faster than
 // the 32-head build at 1 row and within 5% of it at 6 rows (tests/test_dsv41_attn_kernels_gpu.cpp).
 // ------------------------------------------------------------------------------------------------------------
@@ -2002,7 +2002,6 @@ kernel void dsv41_sparse_attn_split(const global ushort* q, const global ushort*
             id[r] = sa_index(iw, ic, nw, topk, base + k0 + r);
             // An empty index (-1) reads row 0 of kv_a, which always holds a finite cached row; its score becomes -inf.
             kr[r] = sa_row(kv_a, kv_b, n_a, max(id[r], 0));
-            intel_sub_group_2d_block_prefetch_16b_16r16x2c((global void*)kr[r], 64, 16, 64, (int2)(0, 0));
         }
         float8 sc[SA_NG];
         #pragma unroll
