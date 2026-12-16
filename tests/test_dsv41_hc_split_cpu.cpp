@@ -444,8 +444,8 @@ void test_kernel_abi() {
               "K1: %s is not declared with %s", w.name, w.wg);
     }
     CHECK(src.find("const int sref = (G == 32) ? (g >> 1) : g;") != std::string::npos, "K1: stage 1 subgroup split changed");
-    CHECK(src.find("const int half = (G == 32) ? (g & 1) : 0;") != std::string::npos, "K1: stage 1 half split changed");
-    CHECK(src.find("const int base = sref * 16 + half * 8 + r;") != std::string::npos, "K1: stage 1 lane base changed");
+    CHECK(src.find("const int half_idx = (G == 32) ? (g & 1) : 0;") != std::string::npos, "K1: stage 1 half split changed");
+    CHECK(src.find("const int base = sref * 16 + half_idx * 8 + r;") != std::string::npos, "K1: stage 1 lane base changed");
     CHECK(src.find("const int j1 = sg + 16;") != std::string::npos, "K1: stage 1 sub-group value split changed");
     CHECK(src.find("i += 256") != std::string::npos, "K1: stage 1 column stride changed");
     const size_t p2 = src.find("kernel void dsv41_hc_mix_split_p2(");
