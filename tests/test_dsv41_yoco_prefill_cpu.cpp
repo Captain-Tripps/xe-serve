@@ -7,6 +7,7 @@
 //
 // The engine takes every row decision from four functions, and this test drives exactly those:
 //   ds_yoco_resolve / ds_yoco_check   flags and environment, fail closed
+//   ds_yoco_bind                      "auto" -> the model's sliding window
 //   ds_yoco_boundary                  first decoder layer
 //   ds_yoco_layer_from                first prompt position each layer runs
 //   ds_yoco_stage_rows                rows of one prefill call on one pipeline stage
@@ -158,23 +159,53 @@ static void t1_boundary() {
 static void t2_options() {
     std::printf("T2 options\n");
     const DeepseekV41Config c = released();
-    DsYocoOptions o = ds_yoco_resolve(std::nullopt, nullptr, "", nullptr);
-    CHECK(o.keep == kDsYocoKeepDefault && o.mode == DsYocoMode::Exact, "default: keep %d, exact", o.keep);
+    DsYocoOptions o = ds_yoco_resolve("", nullptr, "", nullptr);
+    CHECK(o.keep == kDsYocoKeepDefault && o.mode == DsYocoMode::Exact && !o.auto_keep, "default: keep %d, exact", o.keep);
     CHECK(kDsYocoKeepDefault == 0, "nothing set: every layer runs every prompt token (keep %d)", kDsYocoKeepDefault);
     CHECK(!throws([&] { ds_yoco_check(c, o); }), "the default must pass the window check");
-    o = ds_yoco_resolve(std::nullopt, "256", "", "compact");
+    o = ds_yoco_resolve("", "256", "", "compact");
     CHECK(o.keep == 256 && o.mode == DsYocoMode::Compact, "environment: keep %d", o.keep);
-    o = ds_yoco_resolve(0, "256", "exact", "compact");
+    o = ds_yoco_resolve("0", "256", "exact", "compact");
     CHECK(o.keep == 0 && o.mode == DsYocoMode::Exact, "a flag wins over its variable");
-    o = ds_yoco_resolve(std::nullopt, "0", "", "");
+    o = ds_yoco_resolve("140", nullptr, "", nullptr);
+    CHECK(o.keep == 140 && !o.auto_keep, "flag: keep %d", o.keep);
+    o = ds_yoco_resolve("", "0", "", "");
     CHECK(o.keep == 0, "XE_DSV41_YOCO_KEEP=0 turns truncation off");
-    o = ds_yoco_resolve(std::nullopt, "", "", "");
+    o = ds_yoco_resolve("", "", "", "");
     CHECK(o.keep == kDsYocoKeepDefault, "an empty variable is unset");
-    for (const char* bad : {"abc", "12x", "-1", " 140", "1e3", "99999999999"})
-        CHECK(throws([&] { ds_yoco_resolve(std::nullopt, bad, "", nullptr); }), "XE_DSV41_YOCO_KEEP='%s' must fail closed", bad);
-    CHECK(throws([&] { ds_yoco_resolve(-1, nullptr, "", nullptr); }), "a negative flag must fail closed");
-    CHECK(throws([&] { ds_yoco_resolve(std::nullopt, nullptr, "mask", nullptr); }), "an unknown mode must fail closed");
-    CHECK(throws([&] { ds_yoco_resolve(std::nullopt, nullptr, "", "Compact"); }), "modes are lower case");
+    for (const char* bad : {"abc", "12x", "-1", " 140", "1e3", "99999999999", "Auto", "auto "}) {
+        CHECK(throws([&] { ds_yoco_resolve("", bad, "", nullptr); }), "XE_DSV41_YOCO_KEEP='%s' must fail closed", bad);
+        CHECK(throws([&] { ds_yoco_resolve(bad, nullptr, "", nullptr); }), "--yoco-prefill-keep '%s' must fail closed", bad);
+    }
+    CHECK(throws([&] { ds_yoco_resolve("", nullptr, "mask", nullptr); }), "an unknown mode must fail closed");
+    CHECK(throws([&] { ds_yoco_resolve("", nullptr, "", "Compact"); }), "modes are lower case");
+
+    // "auto": the one-word opt-in. It stays unset until ds_yoco_bind() reads the model's sliding window, and the
+    // default (nothing set) stays 0.
+    for (int from_env = 0; from_env < 2; ++from_env) {
+        o = from_env ? ds_yoco_resolve("", "auto", "", nullptr) : ds_yoco_resolve("auto", "0", "", nullptr);
+        CHECK(o.auto_keep && o.mode == DsYocoMode::Exact, "auto (%s): exact mode, keep unset", from_env ? "variable" : "flag");
+        CHECK(throws([&] { ds_yoco_check(c, o); }), "an unbound auto must fail closed");
+        CHECK(throws([&] { ds_yoco_layer_from(c, 4096, o); }), "a row plan from an unbound auto must fail closed");
+        const DsYocoOptions b = ds_yoco_bind(c, o);
+        CHECK(b.keep == c.window && !b.auto_keep && b.mode == DsYocoMode::Exact, "auto binds to the sliding window (%d)", b.keep);
+        CHECK(ds_yoco_layer_from(c, 32768, b) == ds_yoco_layer_from(c, 32768, opt(c.window, DsYocoMode::Exact)),
+              "auto runs the rows of exact keep = sliding_window");
+        CHECK(ds_yoco_layer_from(c, c.window, b).empty(), "auto: a prompt no longer than the window runs every row");
+    }
+    o = ds_yoco_bind(c, ds_yoco_resolve("auto", nullptr, "compact", nullptr));
+    CHECK(o.keep == c.window && o.mode == DsYocoMode::Compact, "auto keeps an explicit mode");
+    o = ds_yoco_bind(c, ds_yoco_resolve("0", "auto", "", nullptr));
+    CHECK(o.keep == 0 && !o.auto_keep, "--yoco-prefill-keep 0 wins over XE_DSV41_YOCO_KEEP=auto");
+    CHECK(ds_yoco_bind(c, opt(256, DsYocoMode::Exact)).keep == 256, "bind leaves a number alone");
+    CHECK(throws([&] { ds_yoco_bind(c, opt(64, DsYocoMode::Exact)); }), "bind checks keep against the window");
+    {
+        // No decoder layer (an Engram layer after the last kv-source layer): auto binds, and nothing is truncated.
+        DeepseekV41Config w = released();
+        w.engram_layers.push_back(39);
+        CHECK(ds_yoco_layer_from(w, 32768, ds_yoco_bind(w, ds_yoco_resolve("auto", nullptr, "", nullptr))).empty(),
+              "auto on a layout with no decoder layer runs every row");
+    }
 
     CHECK(!throws([&] { ds_yoco_check(c, opt(0, DsYocoMode::Exact)); }), "keep 0 is valid");
     CHECK(!throws([&] { ds_yoco_check(c, opt(128, DsYocoMode::Compact)); }), "keep == sliding_window is valid");

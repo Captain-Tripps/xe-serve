@@ -5654,24 +5654,35 @@ DsConfGate ds_conf_gate(bool offloading, const char* step_env, const char* cum_e
     return g;
 }
 
-DsYocoOptions ds_yoco_resolve(const std::optional<int>& keep_flag, const char* keep_env, const std::string& mode_flag,
+DsYocoOptions ds_yoco_resolve(const std::string& keep_flag, const char* keep_env, const std::string& mode_flag,
                               const char* mode_env) {
     DsYocoOptions o;
     o.keep = kDsYocoKeepDefault;
-    if (keep_flag) {
-        o.keep = *keep_flag;
-    } else if (keep_env && *keep_env) {
+    const bool from_flag = !keep_flag.empty();
+    const std::string keep = from_flag ? keep_flag : std::string(keep_env ? keep_env : "");
+    if (keep == "auto") {
+        o.auto_keep = true;
+    } else if (!keep.empty()) {
         char* end = nullptr;
-        const long v = std::strtol(keep_env, &end, 10);
-        if (*keep_env < '0' || *keep_env > '9' || *end != '\0' || v > INT32_MAX)   // digits only
-            throw std::runtime_error(std::string("Fail-closed: XE_DSV41_YOCO_KEEP must be a whole number >= 0, got '") + keep_env + "'");
+        const long v = std::strtol(keep.c_str(), &end, 10);
+        if (keep[0] < '0' || keep[0] > '9' || *end != '\0' || v > INT32_MAX)   // digits only
+            throw std::runtime_error(std::string("Fail-closed: ") + (from_flag ? "--yoco-prefill-keep" : "XE_DSV41_YOCO_KEEP") +
+                                     " must be a whole number >= 0 or auto, got '" + keep + "'");
         o.keep = (int)v;
     }
-    if (o.keep < 0) throw std::runtime_error("Fail-closed: --yoco-prefill-keep must be >= 0, got " + std::to_string(o.keep));
     const std::string mode = !mode_flag.empty() ? mode_flag : std::string(mode_env ? mode_env : "");
     if (mode == "compact") o.mode = DsYocoMode::Compact;
     else if (!mode.empty() && mode != "exact")
         throw std::runtime_error("Fail-closed: --yoco-prefill-mode / XE_DSV41_YOCO_MODE must be exact or compact, got '" + mode + "'");
+    return o;
+}
+
+DsYocoOptions ds_yoco_bind(const DeepseekV41Config& c, DsYocoOptions o) {
+    if (o.auto_keep) {
+        o.keep = c.window;
+        o.auto_keep = false;
+    }
+    ds_yoco_check(c, o);
     return o;
 }
 
@@ -5684,6 +5695,7 @@ int ds_yoco_boundary(const DeepseekV41Config& c) {
 }
 
 void ds_yoco_check(const DeepseekV41Config& c, const DsYocoOptions& o) {
+    if (o.auto_keep) throw std::runtime_error("Fail-closed: --yoco-prefill-keep auto was not bound to a model (ds_yoco_bind)");
     if (o.keep < 0 || (o.keep > 0 && o.keep < c.window))
         throw std::runtime_error("Fail-closed: --yoco-prefill-keep must be 0 (every layer runs every prompt token) or >= "
                                  "sliding_window (" + std::to_string(c.window) + "), got " + std::to_string(o.keep));
@@ -5752,8 +5764,7 @@ void DeepseekV41Pipeline::release() noexcept {
 DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const DeepseekV41PipelineOptions& opt) {
     try {
     const DeepseekV41Config cfg = DeepseekV41Config::from_file(model_dir + "/config.json");
-    ds_yoco_check(cfg, opt.yoco);
-    yoco_ = opt.yoco;
+    yoco_ = ds_yoco_bind(cfg, opt.yoco);
     std::vector<int> devs = opt.devices;
     if (devs.empty()) {
         const int nd = (int)L0Runtime::probe_devices().size();

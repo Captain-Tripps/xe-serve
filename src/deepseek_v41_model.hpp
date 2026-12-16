@@ -117,19 +117,27 @@ inline constexpr uint64_t kDsLoanKeepFreeBytes = 256ull << 20;
 //   Compact: every decoder layer runs the last keep tokens (DeepInfer compact mode). The window of a kept row stops
 //            at the first kept row, so layers after the first decoder layer read approximate keys.
 // keep == 0: every layer runs every prompt token.
+// keep "auto": the smallest valid keep, the model's sliding window (128 on the released checkpoints). In Exact mode
+// the result differs from a full prefill only by the rounding a different prefill chunk size already causes (a layer
+// that runs fewer rows can pick another kernel family for a row), never by which rows a token reads.
 enum class DsYocoMode { Exact, Compact };
 struct DsYocoOptions {
     int keep = 0;
     DsYocoMode mode = DsYocoMode::Exact;
+    bool auto_keep = false;   // keep is unset until ds_yoco_bind() reads the model's sliding window
 };
-// keep when neither the flag nor the variable is set: 0, every layer runs every prompt token. DeepInfer's V4.1 setting
+// keep when neither the flag nor the variable is set: 0, every layer runs every prompt token. Truncation stays
+// opt-in: it changes the logits by rounding, and "auto" is the one-word way to turn it on. DeepInfer's V4.1 setting
 // is 140 (sliding window 128 + 12).
 inline constexpr int kDsYocoKeepDefault = 0;
 // --yoco-prefill-keep / XE_DSV41_YOCO_KEEP and --yoco-prefill-mode / XE_DSV41_YOCO_MODE: a flag wins over its
-// variable, and kDsYocoKeepDefault / Exact apply when neither is set. Fails closed on a keep that is not a whole
-// number >= 0 and on an unknown mode. ds_yoco_check() then checks keep against the model's sliding window.
-DsYocoOptions ds_yoco_resolve(const std::optional<int>& keep_flag, const char* keep_env, const std::string& mode_flag,
+// variable (an empty string is unset), and kDsYocoKeepDefault / Exact apply when neither is set. keep is a whole
+// number >= 0 or "auto". Fails closed on anything else and on an unknown mode. ds_yoco_bind() then turns "auto" into
+// the model's sliding window and checks keep against it.
+DsYocoOptions ds_yoco_resolve(const std::string& keep_flag, const char* keep_env, const std::string& mode_flag,
                               const char* mode_env);
+// The options a model runs: auto_keep becomes keep = sliding_window, then ds_yoco_check().
+DsYocoOptions ds_yoco_bind(const DeepseekV41Config& c, DsYocoOptions o);
 // First decoder layer: the last kv-source layer (0 when no layer is one). n_layers, i.e. no decoder layer, when an
 // Engram layer sits at or after it.
 int ds_yoco_boundary(const DeepseekV41Config& c);
@@ -845,7 +853,7 @@ public:
     const DeepseekV41Config& config() const { return stages_.front()->config(); }
     int max_seq_len() const { return stages_.front()->max_seq_len(); }
     // Rows the decoder layers run in the next prefill() (fails closed like the option at construction).
-    void set_yoco(const DsYocoOptions& o) { ds_yoco_check(config(), o); yoco_ = o; }
+    void set_yoco(const DsYocoOptions& o) { yoco_ = ds_yoco_bind(config(), o); }
     int num_stages() const { return (int)stages_.size(); }
     DeepseekV41Model& stage(int i) { return *stages_.at((size_t)i); }
     const DsPipelinePlan& plan() const { return plan_; }
