@@ -1230,6 +1230,8 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     cfg_ = DeepseekV41Config::from_file(model_dir + "/config.json");
     async_prefetch_ = ds_parse_env_flag("XE_DSV41_ASYNC_PREFETCH", true);
     dec_promote_ = dsv41_parse_dec_promote(std::getenv("XE_DSV41_DEC_PROMOTE"));
+    dec_cold_promote_ = dsv41_parse_dec_cold_promote(std::getenv("XE_DSV41_DEC_COLD_PROMOTE"));
+    dec_host_tie_ = ds_parse_env_flag("XE_DSV41_DEC_HOST_TIE", true);
     if (opt_.max_seq_len < 16) throw std::runtime_error("deepseek_v41: max_seq_len too small");
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const int r = cfg_.compress_ratios[(size_t)l];
@@ -1286,7 +1288,7 @@ void DeepseekV41Model::init(const std::string& model_dir) {
             hc_split_ = p1 && p2;
         }
         if (cfg_.is_exl3) load_exl3_kernels();
-        use_bcs_ = rt_->init_copy_engine(7);
+        use_bcs_ = rt_->init_copy_engine(kCopyEvents);
         {
             const size_t R = (size_t)kMaxVerify, hc4 = (size_t)cfg_.hc * 4;
             h_call_cap_ = std::max<size_t>(call_stage_layout(R * 4, R * hc4, R * (size_t)cfg_.window * 4, R * hc4).bytes, 64u << 10);
@@ -1984,12 +1986,13 @@ void DeepseekV41Model::setup_experts() {
         int slots = packed_slots[pi];
         if (slots < 1) throw std::runtime_error("deepseek_v41: no VRAM left for routed experts");
         // Decode probation slots (src/dsv41_decode_residency.hpp): an offloading EXL3 pool with a host tier streams
-        // RAM-tier hits into them. A pool sized from free VRAM gives up persistent slots for them, so the slab keeps
-        // its size; a forced slot count keeps its persistent slots and adds them while the budget lasts.
+        // RAM-tier hits and checkpoint misses into them. A pool sized from free VRAM gives up persistent slots for
+        // them, so the slab keeps its size; a forced slot count keeps its persistent slots and adds them while the
+        // budget lasts.
         int n_prob = 0;
         if (ep.fmt == Layer::ExpertFmt::Exl3 && slots < ep.total_experts && host_slots_for(ep, slots, missing_packed) > 0) {
             const bool carve = opt_.expert_vram_slots < 0;
-            n_prob = dsv41_probation_slots(slots, carve, dec_promote_);
+            n_prob = dsv41_probation_slots(slots, carve, dec_promote_, dec_cold_promote_);
             if (carve) slots -= n_prob;
             else if ((uint64_t)n_prob * ep.slot_bytes > forced_left) n_prob = 0;
             else forced_left -= (uint64_t)n_prob * ep.slot_bytes;
@@ -2049,6 +2052,8 @@ void DeepseekV41Model::setup_experts() {
         }
         Dsv41DecodePolicy pol;
         pol.promote_min = dec_promote_;
+        pol.cold_promote_min = dec_cold_promote_;
+        pol.host_tie = dec_host_tie_;
         ep.dec.configure(ep.total_experts, ep.vram_slots, ep.host_idx ? ep.prob_slots : 0, pol);
     }
     for (size_t i = 0; i < st_.num_files(); ++i) {
@@ -2347,6 +2352,8 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
             d.l2_stream += t.host_stream - t0.host_stream;
             d.l2_prom += (t.host_hit - t0.host_hit) - (t.host_stream - t0.host_stream);
             d.nvme_cold += t.ckpt_read - t0.ckpt_read;
+            d.nvme_stream += t.cold_stream - t0.cold_stream;
+            d.nvme_to_ram += t.cold_saved - t0.cold_saved;
             d.demotes += t.host_demotes - t0.host_demotes;
             d.demote_skips += t.demote_skip - t0.demote_skip;
             d.prob_full += t.prob_full - t0.prob_full;
@@ -2389,6 +2396,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
         if (ep.vram_idx) ep.vram_idx->reset();
         if (ep.host_idx) ep.host_idx->reset();
         ep.dec.prob.reset();
+        cold_save_live_ = false;   // both lists are drained: the events may be reset
     };
 
     if (ep.fmt == Layer::ExpertFmt::Exl3) {
@@ -2403,6 +2411,8 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
             struct DemoteItem { int vs; int hs; };
             struct PromoteItem { int vs; int hs; size_t bytes; };
             struct ColdExpert { int expert; int vs; size_t wave_index; bool pf = false; };
+            struct SaveItem { int vs; int hs; size_t bytes; };   // streamed cold expert: probation slot -> host slot
+            std::vector<SaveItem> saves;
             std::vector<DemoteItem> demotes;
             bool staged_demotes = false;
             std::vector<PromoteItem> promotes;
@@ -2417,15 +2427,18 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
             if (sync_wave || !use_bcs_) rt_->sync();
 
             if (!is_prefill) {
-                // Decode, verify and draft: the planner of src/dsv41_decode_residency.hpp places every miss. A RAM-tier
-                // hit that earns no persistent slot streams into a probation slot: one RAM -> VRAM copy, no resident
-                // evicted and nothing demoted. `promotes` carries both kinds; they differ only in the slot.
+                // Decode, verify and draft: the planner of src/dsv41_decode_residency.hpp places every miss. A miss
+                // that earns no persistent slot streams into a probation slot: no resident evicted, nothing demoted.
+                // `promotes` and `cold` carry both kinds; they differ only in the slot. A streamed cold expert the
+                // host tier admits is copied probation -> RAM after its repack (`saves`).
                 std::vector<int>& keys = dec_keys_;
                 keys.resize(miss.size());
                 for (size_t mi = 0; mi < miss.size(); ++mi) keys[mi] = y.pool_key_base + experts[miss[mi]];
                 const Dsv41DecodeCounters n0 = ep.dec.n;
                 dsv41_plan_decode_misses(*ep.vram_idx, ep.host_idx.get(), ep.dec, keys.data(), keys.size(), epoch_, dec_plan_);
                 tc_.host_stream += ep.dec.n.stream - n0.stream;
+                tc_.cold_stream += ep.dec.n.cold_stream - n0.cold_stream;
+                tc_.cold_saved += ep.dec.n.cold_saved - n0.cold_saved;
                 tc_.demote_skip += ep.dec.n.demote_skip - n0.demote_skip;
                 tc_.prob_full += ep.dec.n.prob_full - n0.prob_full;
                 for (size_t mi = 0; mi < miss.size(); ++mi) {
@@ -2436,12 +2449,14 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                         demotes.push_back({pl.slot, pl.demote_to});
                         ++tc_.host_demotes;
                     }
-                    if (pl.src == Dsv41MissPlan::Src::Cold) {
+                    const size_t copy_bytes = std::min(ep.slot_bytes, moe_align_up(y.exl3_meta[(size_t)experts[i]].total_bytes));
+                    if (pl.cold()) {
                         cold.push_back({experts[i], pl.slot, i, false});
                         for (const TensorView* tv : y.experts[(size_t)experts[i]]) if (tv) tc_.ckpt_bytes += tv->nbytes;
                         ++tc_.ckpt_read;
+                        if (pl.src == Dsv41MissPlan::Src::ColdStream) ++prof_acc_.n_cold_stream;
+                        if (pl.save_to >= 0) saves.push_back({pl.slot, pl.save_to, copy_bytes});
                     } else {
-                        const size_t copy_bytes = std::min(ep.slot_bytes, moe_align_up(y.exl3_meta[(size_t)experts[i]].total_bytes));
                         promotes.push_back({pl.slot, pl.host_src, copy_bytes});
                         ++tc_.host_hit;
                         if (pl.src == Dsv41MissPlan::Src::HostStream) ++prof_acc_.n_stream;
@@ -2845,6 +2860,44 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                     rt_->sync();
                     prof_acc_.r_cold += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cold0).count();
                 }
+            }
+            if (!saves.empty()) {
+                // Streamed cold experts the host tier admitted: probation slot -> host slot, once the repack has
+                // written the slot. The copy engine waits for a barrier on the compute list (every repack of this
+                // call is queued before it), then copies while the compute list runs the wave. The probation slot
+                // is not rewritten before these copies end: the copy engine runs in order, so a later RAM -> VRAM
+                // stream into it follows them, and a later repack into it waits for its own raw upload, which the
+                // copy engine also runs after them.
+                const auto t_save0 = std::chrono::steady_clock::now();
+                prof_acc_.n_save += saves.size();
+                if (use_bcs_) {
+                    ze_event_handle_t ev_rp = rt_->copy_event(kEvColdRepack), ev_saved = rt_->copy_event(kEvColdSaved);
+                    // The events of the previous batch may be reset only once both lists are past them. The compute
+                    // list is (router wait, or the wave sync above). The copy engine is once its last copy has ended.
+                    if (cold_save_live_) {
+                        rt_->event_host_sync(ev_saved);
+                        cold_save_live_ = false;
+                    }
+                    rt_->event_host_reset(ev_rp);
+                    rt_->event_host_reset(ev_saved);
+                    rt_->ccs_barrier_signal(ev_rp);
+                    rt_->bcs_wait(ev_rp);
+                    for (size_t si = 0; si < saves.size(); ++si) {
+                        const auto& sv = saves[si];
+                        uint8_t* hdst = ep.host_chunks[(size_t)sv.hs / 256] + (size_t)(sv.hs % 256) * ep.slot_bytes;
+                        rt_->d2h_bcs(hdst, (const uint8_t*)ep.slab + (size_t)sv.vs * ep.slot_bytes, sv.bytes,
+                                     si + 1 == saves.size() ? ev_saved : nullptr);
+                    }
+                    cold_save_live_ = true;
+                    if (prof_) rt_->sync_bcs();
+                } else {
+                    for (const auto& sv : saves) {   // one in-order list: after the repacks
+                        uint8_t* hdst = ep.host_chunks[(size_t)sv.hs / 256] + (size_t)(sv.hs % 256) * ep.slot_bytes;
+                        rt_->d2h(hdst, (const uint8_t*)ep.slab + (size_t)sv.vs * ep.slot_bytes, sv.bytes);
+                    }
+                    if (prof_) rt_->sync();
+                }
+                if (prof_) prof_acc_.r_save += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_save0).count();
             }
             if (staged_demotes) {
                 // In-order copy engine: these run after this call's promotes and cold loads, and before any later
@@ -5091,9 +5144,10 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
                      (unsigned long long)(tc_.vram_hit - tcall_tc.vram_hit), (unsigned long long)(tc_.host_hit - tcall_tc.host_hit),
                      (unsigned long long)(tc_.ckpt_read - tcall_tc.ckpt_read));
         std::fprintf(stderr, "[dsv41-prof-resid] st=%d ph=%c S=%d pos=%d resid=%.2f | dem=%.2f + d2h=%.2f (%llu) prom=%.2f (%llu, %llu streamed) "
-                     "cold=%.2f (%llu)\n",
+                     "cold=%.2f (%llu, %llu streamed) save=%.2f (%llu)\n",
                      lb_ == 0 ? 0 : 1, "PDVX"[(int)phase], S, start_pos, a.resid, a.r_dem, a.r_dem2, (unsigned long long)a.n_dem,
-                     a.r_prom, (unsigned long long)a.n_prom, (unsigned long long)a.n_stream, a.r_cold, (unsigned long long)a.n_cold);
+                     a.r_prom, (unsigned long long)a.n_prom, (unsigned long long)a.n_stream, a.r_cold, (unsigned long long)a.n_cold,
+                     (unsigned long long)a.n_cold_stream, a.r_save, (unsigned long long)a.n_save);
         std::fprintf(stderr, "[dsv41-prof-attn] st=%d ph=%c S=%d pos=%d attn=%.2f | kv=%.2f cmp=%.2f qp=%.2f ixq=%.2f "
                      "ixs=%.2f ixt=%.2f sa=%.2f wo=%.2f\n",
                      lb_ == 0 ? 0 : 1, "PDVX"[(int)phase], S, start_pos, a.attn, a.a_kv, a.a_cmp, a.a_qp, a.a_ixq,
@@ -5617,7 +5671,8 @@ std::string DeepseekV41Model::describe() const {
     }
     char b[832];
     const std::string prob = tot_prob > 0 ? " + " + std::to_string(tot_prob) + " decode probation (promote>=" +
-                                                std::to_string(dec_promote_) + ")" : std::string();
+                                                std::to_string(dec_promote_) + ", cold>=" + std::to_string(dec_cold_promote_) +
+                                                ")" : std::string();
     std::snprintf(b, sizeof(b), "DeepSeek-V4.1 H=%d L=%d [%d,%d) heads=%dx%d E=%d top%d I=%d | experts: %d VRAM slots%s (%s, %s), host tier %d slots%s | %s",
                   c.H, c.n_layers, lb_, le_, c.n_heads, c.head_dim, c.E, c.top_k, c.inter, tot_vram, prob.c_str(), pdesc.c_str(),
                   any_off ? "LRU offload" : "all resident", tot_host,

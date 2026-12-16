@@ -614,6 +614,7 @@ private:
         uint64_t vram_hit = 0, host_hit = 0, ckpt_read = 0, ckpt_bytes = 0, waves = 0;
         uint64_t host_demotes = 0, prefill_bypass = 0;
         uint64_t host_stream = 0;                    // host_hit subset streamed into a probation slot
+        uint64_t cold_stream = 0, cold_saved = 0;    // ckpt_read subset repacked into a probation slot / then copied to RAM
         uint64_t demote_skip = 0, prob_full = 0;     // decode: displaced residents dropped / probation slots exhausted
         uint64_t loans = 0, loan_slots_max = 0, loan_peak_bytes = 0, loan_est_bytes = 0;
         uint64_t prefetch_layers = 0, prefetch_experts = 0, prefetch_hits = 0;
@@ -632,12 +633,21 @@ private:
         // ensure_resident() split (BCS drained after each group): demotes VRAM -> RAM (r_dem: the first copy, into
         // the VRAM staging when demotes are staged; r_dem2: the staged copies staging -> RAM), promotes RAM -> VRAM,
         // cold NVMe -> VRAM path; n_dem / n_prom / n_cold count the copies, n_stream the promotes into probation slots.
-        double r_dem = 0, r_dem2 = 0, r_prom = 0, r_cold = 0;
-        uint64_t n_dem = 0, n_prom = 0, n_cold = 0, n_stream = 0;
+        // r_save / n_save: streamed cold experts copied probation -> RAM; n_cold_stream: cold loads into probation slots.
+        double r_dem = 0, r_dem2 = 0, r_prom = 0, r_cold = 0, r_save = 0;
+        uint64_t n_dem = 0, n_prom = 0, n_cold = 0, n_stream = 0, n_cold_stream = 0, n_save = 0;
     };
     bool prof_ = false;
-    // XE_DSV41_DEC_PROMOTE (src/dsv41_decode_residency.hpp), read once at construction.
+    // XE_DSV41_DEC_PROMOTE, XE_DSV41_DEC_COLD_PROMOTE and XE_DSV41_DEC_HOST_TIE (src/dsv41_decode_residency.hpp), read
+    // once at construction.
     int dec_promote_ = kDsv41DecPromoteDefault;
+    int dec_cold_promote_ = kDsv41DecPromoteDefault;
+    bool dec_host_tie_ = true;
+    // Copy-engine events of the probation -> RAM copies of streamed cold experts (ensure_resident): the copy engine
+    // waits on kEvColdRepack, which the compute list signals after the repacks; the last copy signals kEvColdSaved.
+    // cold_save_live_: such a batch is queued and its events may not be reset before kEvColdSaved is signalled.
+    static constexpr uint32_t kEvColdRepack = 7, kEvColdSaved = 8, kCopyEvents = 9;
+    bool cold_save_live_ = false;
     DsDecodeStageStats dec_;
     std::vector<int> dec_keys_;               // ensure_resident: keys of the wave's misses (reused)
     std::vector<Dsv41MissPlan> dec_plan_;     // ensure_resident: their placement (reused)

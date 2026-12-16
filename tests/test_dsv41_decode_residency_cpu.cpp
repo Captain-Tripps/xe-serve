@@ -3,19 +3,21 @@
 
 // CPU tests for the DeepSeek-V4.1 decode expert residency planner (src/dsv41_decode_residency.hpp): where a routed
 // expert that is not in a persistent VRAM slot goes during decode, verify and draft calls.
-//  D1  XE_DSV41_DEC_PROMOTE / XE_DSV41_DEC_STATS parsing fails closed
-//  D2  probation slot counts: carved from an auto-sized pool, added to a forced one, none with PROMOTE=1
+//  D1  XE_DSV41_DEC_PROMOTE / XE_DSV41_DEC_COLD_PROMOTE / XE_DSV41_DEC_STATS parsing fails closed
+//  D2  probation slot counts: carved from an auto-sized pool, added to a forced one, none with both knobs at 1
 //  D3  probation slots are unique within an epoch and reused by the next one
 //  D4  a RAM-tier hit below the promote threshold streams: no resident evicted, nothing demoted, host copy kept
-//  D5  a RAM-tier hit takes a free persistent slot at any hit count
+//  D5  a miss takes a free persistent slot at any hit count
 //  D6  a hot RAM-tier hit takes a persistent slot only from a colder resident (N - 1 fewer hits); a tie streams
 //  D7  PROMOTE=0 never displaces a resident
-//  D8  PROMOTE=1 reproduces the planner it replaces, wave for wave
-//  D9  with every probation slot of the epoch taken, a hit falls back to a persistent slot
-//  D10 a cold miss takes a persistent slot; its displaced resident is demoted only over a host entry that is not hotter
-//  D11 an earlier miss of a wave never takes the host slot a later hit of the same wave still reads
-//  D12 4,000 routed waves: every expert's slot holds its own bytes under both copy orders the engine queues, the
-//      indexes stay consistent, and streaming removes demote copies without adding checkpoint reads
+//  D8  PROMOTE=1 with COLD_PROMOTE=1 reproduces the planner before probation slots, wave for wave
+//  D9  with every probation slot of the epoch taken, a miss falls back to a persistent slot
+//  D10 a cold miss streams into a probation slot: no resident evicted; it is saved to the host tier only over an entry
+//      that is not hotter; a cold expert that keeps coming back earns a persistent slot; COLD_PROMOTE=1 and =0
+//  D11 no host slot written by a wave is one a copy of the same wave still reads
+//  D12 4,000 routed waves per policy: every expert's slot holds its own bytes under both copy orders the engine queues,
+//      the indexes stay consistent, and against the old planner the default has more persistent-slot hits, fewer
+//      VRAM -> RAM copies and no more checkpoint reads than 5% over
 //  D13 decode-loop step accounting (steps, emitted tokens, drafted, accepted)
 //  D14 the stats line carries the documented fields
 
@@ -30,6 +32,7 @@
 #include <vector>
 
 using namespace xe2;
+using Src = Dsv41MissPlan::Src;
 
 static int g_pass = 0, g_fail = 0;
 #define CHECK(cond, ...)                                                                                          \
@@ -48,10 +51,12 @@ static bool throws(F&& f) {
 struct Pool {
     MoeHostTier vram, host;
     Dsv41DecodeResidency dec;
-    Pool(int keys, int vram_slots, int host_slots, int prob_slots, int promote_min)
+    Pool(int keys, int vram_slots, int host_slots, int prob_slots, int promote_min, int cold_promote_min = 2, bool host_tie = true)
         : vram(keys, vram_slots), host(keys, host_slots) {
         Dsv41DecodePolicy pol;
         pol.promote_min = promote_min;
+        pol.cold_promote_min = cold_promote_min;
+        pol.host_tie = host_tie;
         dec.configure(keys, vram_slots, prob_slots, pol);
     }
     // Makes `key` resident in a persistent slot / in the host tier without going through the planner. No slot is
@@ -59,6 +64,7 @@ struct Pool {
     static constexpr uint64_t kSeedEpoch = ~0ull;
     void seed_vram(int key) { vram.assign(vram.take_victim_lfu(kSeedEpoch), key); }
     void seed_host(int key) { host.assign(host.take_victim_lfu(kSeedEpoch), key); }
+    void hits(int key, int n) { for (int r = 0; r < n; ++r) vram.note_hit(key); }
     std::vector<Dsv41MissPlan> plan(const std::vector<int>& keys, uint64_t epoch) {
         std::vector<Dsv41MissPlan> out;
         dsv41_plan_decode_misses(vram, &host, dec, keys.data(), keys.size(), epoch, out);
@@ -71,8 +77,12 @@ static void test_env() {
     CHECK(dsv41_parse_dec_promote(nullptr) == 2, "unset is the default");
     CHECK(dsv41_parse_dec_promote("") == 2, "empty is the default");
     CHECK(dsv41_parse_dec_promote("0") == 0 && dsv41_parse_dec_promote("1") == 1 && dsv41_parse_dec_promote("16") == 16, "valid values");
-    for (const char* bad : {"17", "-1", "abc", "2x", " 2", "1.5"})
+    CHECK(dsv41_parse_dec_cold_promote(nullptr) == 2 && dsv41_parse_dec_cold_promote("0") == 0 && dsv41_parse_dec_cold_promote("16") == 16,
+          "cold promote: default and valid values");
+    for (const char* bad : {"17", "-1", "abc", "2x", " 2", "1.5"}) {
         CHECK(throws([&] { dsv41_parse_dec_promote(bad); }), "'%s' must fail closed", bad);
+        CHECK(throws([&] { dsv41_parse_dec_cold_promote(bad); }), "cold promote '%s' must fail closed", bad);
+    }
     CHECK(dsv41_parse_env_int("XE_DSV41_DEC_STATS", "2", 0, 0, 2) == 2, "stats level 2");
     CHECK(dsv41_parse_env_int("XE_DSV41_DEC_STATS", nullptr, 0, 0, 2) == 0, "stats default off");
     CHECK(throws([] { dsv41_parse_env_int("XE_DSV41_DEC_STATS", "3", 0, 0, 2); }), "stats level 3 must fail closed");
@@ -80,13 +90,15 @@ static void test_env() {
 
 static void test_slot_counts() {
     std::printf("[D2] probation slot counts\n");
-    CHECK(dsv41_probation_slots(4000, true, 2) == kDsv41DecProbSlots, "a large auto pool carves the full count");
-    CHECK(dsv41_probation_slots(64, true, 2) == 8, "an auto pool gives up at most one eighth");
-    CHECK(dsv41_probation_slots(7, true, 2) == 0, "a tiny auto pool keeps every persistent slot");
-    CHECK(dsv41_probation_slots(4, false, 2) == 2 && dsv41_probation_slots(12, false, 2) == 6, "a forced pool adds half");
-    CHECK(dsv41_probation_slots(64, false, 2) == kDsv41DecProbSlots, "a forced pool adds at most the full count");
-    CHECK(dsv41_probation_slots(4000, true, 1) == 0 && dsv41_probation_slots(64, false, 1) == 0, "PROMOTE=1 reserves none");
-    CHECK(dsv41_probation_slots(4000, true, 0) == kDsv41DecProbSlots, "PROMOTE=0 streams, so it reserves them");
+    CHECK(dsv41_probation_slots(4000, true, 2, 2) == kDsv41DecProbSlots, "a large auto pool carves the full count");
+    CHECK(dsv41_probation_slots(64, true, 2, 2) == 8, "an auto pool gives up at most one eighth");
+    CHECK(dsv41_probation_slots(7, true, 2, 2) == 0, "a tiny auto pool keeps every persistent slot");
+    CHECK(dsv41_probation_slots(4, false, 2, 2) == 2 && dsv41_probation_slots(12, false, 2, 2) == 6, "a forced pool adds half");
+    CHECK(dsv41_probation_slots(128, false, 2, 2) == kDsv41DecProbSlots, "a forced pool adds at most the full count");
+    CHECK(dsv41_probation_slots(4000, true, 1, 1) == 0 && dsv41_probation_slots(64, false, 1, 1) == 0, "both knobs at 1 reserve none");
+    CHECK(dsv41_probation_slots(4000, true, 1, 2) == kDsv41DecProbSlots && dsv41_probation_slots(4000, true, 2, 1) == kDsv41DecProbSlots,
+          "one streaming knob is enough to reserve them");
+    CHECK(dsv41_probation_slots(4000, true, 0, 0) == kDsv41DecProbSlots, "0 streams, so it reserves them");
 }
 
 static void test_probation_slots() {
@@ -110,9 +122,9 @@ static void test_stream_below_threshold() {
     for (int k = 0; k < 4; ++k) p.seed_vram(k);
     p.seed_host(10);
     const auto out = p.plan({10}, 1);
-    CHECK(out[0].src == Dsv41MissPlan::Src::HostStream, "first hit streams");
+    CHECK(out[0].src == Src::HostStream, "first hit streams");
     CHECK(out[0].slot == 4, "into the first probation slot (got %d)", out[0].slot);
-    CHECK(out[0].evicted_key == -1 && out[0].demote_to == -1, "no eviction, no demote");
+    CHECK(out[0].evicted_key == -1 && out[0].demote_to == -1 && out[0].save_to == -1, "no eviction, no demote, no save");
     for (int k = 0; k < 4; ++k) CHECK(p.vram.lookup(k) >= 0, "resident %d stays", k);
     CHECK(p.vram.lookup(10) < 0 && p.host.lookup(10) == out[0].host_src, "the expert keeps its host slot and takes no persistent one");
     CHECK(p.vram.hit_freq(10) == 1, "the hit is counted");
@@ -120,19 +132,22 @@ static void test_stream_below_threshold() {
 }
 
 static void test_free_slot() {
-    std::printf("[D5] RAM-tier hit takes a free persistent slot\n");
+    std::printf("[D5] a miss takes a free persistent slot\n");
     Pool p(64, 4, 8, 2, 2);
-    for (int k = 0; k < 3; ++k) p.seed_vram(k);   // one persistent slot stays free
+    for (int k = 0; k < 2; ++k) p.seed_vram(k);   // two persistent slots stay free
     p.seed_host(10);
-    const auto out = p.plan({10}, 1);
-    CHECK(out[0].src == Dsv41MissPlan::Src::HostPromote && out[0].slot < 4, "takes the free persistent slot");
-    CHECK(out[0].evicted_key == -1 && out[0].demote_to == -1, "nothing displaced");
+    const auto out = p.plan({10, 30}, 1);   // a RAM-tier hit and a cold miss
+    CHECK(out[0].src == Src::HostPromote && out[0].slot < 4, "the RAM-tier hit takes a free persistent slot");
+    CHECK(out[1].src == Src::ColdPromote && out[1].slot < 4 && out[1].slot != out[0].slot, "the cold miss takes the other one");
+    CHECK(out[0].evicted_key == -1 && out[1].evicted_key == -1 && out[0].demote_to == -1 && out[1].demote_to == -1, "nothing displaced");
     CHECK(p.vram.lookup(10) == out[0].slot && p.host.lookup(10) < 0, "exclusive: the host copy is released");
+    CHECK(p.vram.lookup(30) == out[1].slot && p.host.lookup(30) < 0 && out[1].save_to == -1, "the cold expert lives in VRAM only");
     CHECK(p.dec.prob.used(1) == 0, "no probation slot used");
-    Pool z(64, 4, 8, 2, 0);   // PROMOTE=0 also fills free slots
-    for (int k = 0; k < 3; ++k) z.seed_vram(k);
+    Pool z(64, 4, 8, 2, 0, 0);   // 0 also fills free slots
+    for (int k = 0; k < 2; ++k) z.seed_vram(k);
     z.seed_host(10);
-    CHECK(z.plan({10}, 1)[0].src == Dsv41MissPlan::Src::HostPromote, "PROMOTE=0 takes a free slot");
+    const auto oz = z.plan({10, 30}, 1);
+    CHECK(oz[0].src == Src::HostPromote && oz[1].src == Src::ColdPromote, "0 takes free slots");
 }
 
 static void test_promote_hot() {
@@ -140,11 +155,11 @@ static void test_promote_hot() {
     {
         Pool p(64, 4, 8, 2, 2);
         for (int k = 0; k < 4; ++k) p.seed_vram(k);
-        for (int k = 1; k < 4; ++k) for (int r = 0; r < 5; ++r) p.vram.note_hit(k);   // key 0 stays at 0 hits
+        for (int k = 1; k < 4; ++k) p.hits(k, 5);   // key 0 stays at 0 hits
         p.seed_host(10);
-        p.vram.note_hit(10);   // one earlier hit: this one is the second
+        p.hits(10, 1);   // one earlier hit: this one is the second
         const auto out = p.plan({10}, 1);
-        CHECK(out[0].src == Dsv41MissPlan::Src::HostPromote && out[0].evicted_key == 0, "second hit displaces the coldest resident (evicted %d)", out[0].evicted_key);
+        CHECK(out[0].src == Src::HostPromote && out[0].evicted_key == 0, "second hit displaces the coldest resident (evicted %d)", out[0].evicted_key);
         CHECK(out[0].demote_to >= 0 && p.host.lookup(0) == out[0].demote_to, "the displaced resident moves to the host tier");
         CHECK(out[0].demote_to != out[0].host_src, "not into the slot the promote still reads");
         CHECK(p.vram.lookup(10) == out[0].slot && p.host.lookup(10) < 0 && p.vram.lookup(0) < 0, "exclusive tiers");
@@ -152,21 +167,21 @@ static void test_promote_hot() {
     {
         Pool p(64, 4, 8, 2, 2);
         for (int k = 0; k < 4; ++k) p.seed_vram(k);
-        for (int k = 0; k < 4; ++k) for (int r = 0; r < 2; ++r) p.vram.note_hit(k);   // every resident at 2 hits
+        for (int k = 0; k < 4; ++k) p.hits(k, 2);   // every resident at 2 hits
         p.seed_host(10);
-        p.vram.note_hit(10);
+        p.hits(10, 1);
         const auto out = p.plan({10}, 1);   // second hit: 2 hits, no resident strictly below
-        CHECK(out[0].src == Dsv41MissPlan::Src::HostStream, "a tie streams");
+        CHECK(out[0].src == Src::HostStream, "a tie streams");
         const auto out2 = p.plan({10}, 2);  // third hit: 3 > 2
-        CHECK(out2[0].src == Dsv41MissPlan::Src::HostPromote && out2[0].evicted_key >= 0, "one more hit wins the slot");
+        CHECK(out2[0].src == Src::HostPromote && out2[0].evicted_key >= 0, "one more hit wins the slot");
     }
     {
         Pool p(64, 4, 8, 2, 4);   // PROMOTE=4: four hits, and three more than the resident it displaces
         for (int k = 0; k < 4; ++k) p.seed_vram(k);
-        for (int k = 0; k < 4; ++k) for (int r = 0; r < 2; ++r) p.vram.note_hit(k);   // every resident at 2 hits
+        for (int k = 0; k < 4; ++k) p.hits(k, 2);   // every resident at 2 hits
         p.seed_host(10);
-        for (int e = 1; e <= 4; ++e) CHECK(p.plan({10}, (uint64_t)e)[0].src == Dsv41MissPlan::Src::HostStream, "hit %d streams (margin 3 over 2 hits)", e);
-        CHECK(p.plan({10}, 5)[0].src == Dsv41MissPlan::Src::HostPromote, "the fifth hit (5 >= 2 + 3) takes a persistent slot");
+        for (int e = 1; e <= 4; ++e) CHECK(p.plan({10}, (uint64_t)e)[0].src == Src::HostStream, "hit %d streams (margin 3 over 2 hits)", e);
+        CHECK(p.plan({10}, 5)[0].src == Src::HostPromote, "the fifth hit (5 >= 2 + 3) takes a persistent slot");
     }
 }
 
@@ -177,7 +192,7 @@ static void test_promote_zero() {
     p.seed_host(10);
     for (int e = 1; e <= 20; ++e) {
         const auto out = p.plan({10}, (uint64_t)e);
-        CHECK(out[0].src == Dsv41MissPlan::Src::HostStream && out[0].evicted_key == -1, "hit %d streams", e);
+        CHECK(out[0].src == Src::HostStream && out[0].evicted_key == -1, "hit %d streams", e);
     }
     for (int k = 0; k < 4; ++k) CHECK(p.vram.lookup(k) >= 0, "resident %d stays", k);
 }
@@ -256,9 +271,9 @@ static std::vector<int> take_hits(MoeHostTier& vram, const std::vector<int>& wav
 }
 
 static void test_legacy_equivalence() {
-    std::printf("[D8] PROMOTE=1 equals the planner it replaces\n");
+    std::printf("[D8] PROMOTE=1 + COLD_PROMOTE=1 equals the planner before probation slots\n");
     const int layers = 6, E = 48, V = 40, H = 70;
-    Pool p(layers * E, V, H, 0, 1);
+    Pool p(layers * E, V, H, 0, 1, 1);
     MoeHostTier lv(layers * E, V), lh(layers * E, H);
     Workload w(layers, E, 3, 6, 0xD5E41ull);
     uint64_t epoch = 0;
@@ -276,13 +291,13 @@ static void test_legacy_equivalence() {
             for (size_t i = 0; i < a.size(); ++i) {
                 ++planned;
                 if (a[i].slot != b[i].slot || a[i].host_src != b[i].host_src || a[i].evicted_key != b[i].evicted || a[i].demote_to != b[i].demote_to) ++diff;
-                if (a[i].src == Dsv41MissPlan::Src::HostStream) ++diff;
+                if (a[i].src == Src::HostStream || a[i].src == Src::ColdStream || a[i].save_to >= 0) ++diff;
             }
         }
     }
     CHECK(planned > 2000, "the workload produced misses (%zu)", planned);
     CHECK(diff == 0, "%zu of %zu placements differ from the legacy planner", diff, planned);
-    CHECK(p.dec.n.stream == 0 && p.dec.n.demote_skip == 0, "PROMOTE=1 neither streams nor drops a displaced resident");
+    CHECK(p.dec.n.stream == 0 && p.dec.n.cold_stream == 0 && p.dec.n.demote_skip == 0, "it neither streams nor drops a displaced resident");
 }
 
 static void test_probation_exhausted() {
@@ -291,90 +306,159 @@ static void test_probation_exhausted() {
     for (int k = 0; k < 8; ++k) p.seed_vram(k);
     for (int k = 10; k < 14; ++k) p.seed_host(k);
     const auto out = p.plan({10, 11, 12, 13}, 1);
-    CHECK(out[0].src == Dsv41MissPlan::Src::HostStream && out[1].src == Dsv41MissPlan::Src::HostStream, "the first two stream");
+    CHECK(out[0].src == Src::HostStream && out[1].src == Src::HostStream, "the first two stream");
     CHECK(out[0].slot == 8 && out[1].slot == 9, "into distinct probation slots");
-    CHECK(out[2].src == Dsv41MissPlan::Src::HostPromote && out[3].src == Dsv41MissPlan::Src::HostPromote, "the rest take persistent slots");
+    CHECK(out[2].src == Src::HostPromote && out[3].src == Src::HostPromote, "the rest take persistent slots");
     CHECK(out[2].slot < 8 && out[3].slot < 8 && out[2].slot != out[3].slot, "distinct persistent slots");
     CHECK(p.dec.n.prob_full == 2, "counted (%llu)", (unsigned long long)p.dec.n.prob_full);
-    // Same epoch, second wave of a split: the probation slots stay taken.
-    p.seed_host(20);
-    const auto out2 = p.plan({20}, 1);
-    CHECK(out2[0].src == Dsv41MissPlan::Src::HostPromote, "no probation slot is handed out twice in one epoch");
-    // Next epoch: they are free again.
+    // Same epoch, second wave of a split: the probation slots stay taken, for a cold miss too.
+    const auto out2 = p.plan({40}, 1);
+    CHECK(out2[0].src == Src::ColdPromote && out2[0].slot < 8, "no probation slot is handed out twice in one epoch");
+    // Next epoch: they are free again, shared by both kinds of miss.
     p.seed_host(21);
-    const auto out3 = p.plan({21}, 2);
-    CHECK(out3[0].src == Dsv41MissPlan::Src::HostStream && out3[0].slot == 8, "the next epoch reuses them");
+    const auto out3 = p.plan({41, 21}, 2);
+    CHECK(out3[0].src == Src::ColdStream && out3[0].slot == 8, "the next epoch reuses them (cold)");
+    CHECK(out3[1].src == Src::HostStream && out3[1].slot == 9, "the next epoch reuses them (RAM-tier hit)");
 }
 
-static void test_cold_and_demote_filter() {
-    std::printf("[D10] cold miss and demote admission\n");
-    {
+static void test_cold() {
+    std::printf("[D10] cold miss placement and host admission\n");
+    {   // First hit, VRAM full: stream; the host tier holds colder entries, so the expert is saved there.
         Pool p(64, 2, 2, 2, 2);
         p.seed_vram(0); p.seed_vram(1);
         p.seed_host(5); p.seed_host(6);
-        for (int r = 0; r < 4; ++r) { p.vram.note_hit(5); p.vram.note_hit(6); }   // the host tier holds hotter experts
+        p.hits(0, 3); p.hits(1, 3);
         const auto out = p.plan({30}, 1);
-        CHECK(out[0].src == Dsv41MissPlan::Src::Cold && out[0].slot < 2, "a cold miss takes a persistent slot");
-        CHECK(out[0].evicted_key >= 0 && out[0].demote_to == -1, "the displaced resident is dropped: the host tier is hotter");
-        CHECK(p.host.lookup(5) >= 0 && p.host.lookup(6) >= 0, "the hotter host entries stay");
-        CHECK(p.dec.n.demote_skip == 1 && p.dec.n.cold == 1, "counters");
+        CHECK(out[0].src == Src::ColdStream && out[0].slot == 2, "a first-hit cold miss streams into a probation slot");
+        CHECK(out[0].evicted_key == -1 && out[0].demote_to == -1, "no resident evicted, nothing demoted");
+        CHECK(p.vram.lookup(0) >= 0 && p.vram.lookup(1) >= 0 && p.vram.lookup(30) < 0, "persistent VRAM untouched");
+        CHECK(out[0].save_to >= 0 && p.host.lookup(30) == out[0].save_to, "saved over a host entry that is not hotter");
+        CHECK(p.host.lookup(5) < 0 || p.host.lookup(6) < 0, "one cold host entry made room");
+        CHECK(p.dec.n.cold == 1 && p.dec.n.cold_stream == 1 && p.dec.n.cold_saved == 1 && p.dec.n.demote == 0, "counters");
+        // The repeat hit is a RAM-tier hit, not a second checkpoint read.
+        const auto again = p.plan({30}, 2);
+        CHECK(again[0].src == Src::HostStream || again[0].src == Src::HostPromote, "the repeat hit comes from RAM");
+        CHECK(p.dec.n.cold == 1, "no second checkpoint read");
     }
-    {
+    {   // The host tier holds only hotter entries: the expert is used once and dropped.
         Pool p(64, 2, 2, 2, 2);
         p.seed_vram(0); p.seed_vram(1);
         p.seed_host(5); p.seed_host(6);
-        for (int r = 0; r < 3; ++r) { p.vram.note_hit(0); p.vram.note_hit(1); }   // residents hotter than the host tier
+        p.hits(0, 3); p.hits(1, 3); p.hits(5, 4); p.hits(6, 4);
         const auto out = p.plan({30}, 1);
-        CHECK(out[0].src == Dsv41MissPlan::Src::Cold && out[0].demote_to >= 0, "the displaced resident replaces a colder host entry");
-        CHECK(p.host.lookup(out[0].evicted_key) == out[0].demote_to, "and is mapped there");
+        CHECK(out[0].src == Src::ColdStream && out[0].save_to == -1, "streamed, not saved: the host tier is hotter");
+        CHECK(p.host.lookup(5) >= 0 && p.host.lookup(6) >= 0 && p.host.lookup(30) < 0, "the hotter host entries stay");
+        CHECK(p.dec.n.cold_stream == 1 && p.dec.n.cold_saved == 0, "counters");
+        // It comes back: a second read, and now two hits beat the 0-hit... nothing: residents have 3, host has 4.
+        const auto again = p.plan({30}, 2);
+        CHECK(again[0].src == Src::ColdStream && p.dec.n.cold == 2, "a repeat is a second checkpoint read while everything else is hotter");
     }
-    {
-        Pool p(64, 2, 2, 2, 1);   // PROMOTE=1: no admission
+    {   // A cold expert that keeps coming back earns a persistent slot from a colder resident.
+        Pool p(64, 2, 2, 2, 2);
         p.seed_vram(0); p.seed_vram(1);
         p.seed_host(5); p.seed_host(6);
-        for (int r = 0; r < 4; ++r) { p.vram.note_hit(5); p.vram.note_hit(6); }
-        const auto out = p.plan({30}, 1);
-        CHECK(out[0].demote_to >= 0, "PROMOTE=1 always demotes");
+        p.hits(0, 1); p.hits(1, 3); p.hits(5, 4); p.hits(6, 4);
+        p.hits(30, 1);   // one earlier hit in the frequency table (the expert was dropped since)
+        const auto out = p.plan({30}, 1);   // second hit: 2 > 1
+        CHECK(out[0].src == Src::ColdPromote && out[0].evicted_key == 0, "the second hit displaces the 1-hit resident (evicted %d)", out[0].evicted_key);
+        CHECK(out[0].demote_to == -1 && p.dec.n.demote_skip == 1, "the displaced resident is dropped: the host tier is hotter");
     }
-    {
+    {   // Host admission of a displaced resident, as before: over an entry that is not hotter.
+        Pool p(64, 2, 2, 2, 2);
+        p.seed_vram(0); p.seed_vram(1);
+        p.seed_host(5); p.seed_host(6);
+        p.hits(0, 1); p.hits(1, 3);
+        p.hits(30, 1);
+        const auto out = p.plan({30}, 1);
+        CHECK(out[0].src == Src::ColdPromote && out[0].demote_to >= 0 && p.host.lookup(0) == out[0].demote_to, "the displaced resident replaces a colder host entry");
+    }
+    {   // XE_DSV41_DEC_HOST_TIE=0: an equally cold host entry is kept.
+        Pool tie(64, 2, 2, 2, 2, 2, true), strict(64, 2, 2, 2, 2, 2, false);
+        for (Pool* p : {&tie, &strict}) {
+            p->seed_vram(0); p->seed_vram(1);
+            p->seed_host(5); p->seed_host(6);
+            p->hits(0, 3); p->hits(1, 3); p->hits(5, 1); p->hits(6, 1);   // host entries at 1 hit, like the incoming expert
+        }
+        CHECK(tie.plan({30}, 1)[0].save_to >= 0, "tie on: an equally cold host entry is replaced");
+        CHECK(strict.plan({30}, 1)[0].save_to == -1, "tie off: it is kept");
+        Pool free_slot(64, 2, 3, 2, 2, 2, false);
+        free_slot.seed_vram(0); free_slot.seed_vram(1);
+        free_slot.seed_host(5); free_slot.seed_host(6);
+        free_slot.hits(5, 9); free_slot.hits(6, 9);
+        CHECK(free_slot.plan({30}, 1)[0].save_to >= 0, "a free host slot is always taken");
+    }
+    {   // COLD_PROMOTE=1: every cold miss takes a persistent slot (the placement of the previous release).
+        Pool p(64, 2, 2, 2, 2, 1);
+        p.seed_vram(0); p.seed_vram(1);
+        p.seed_host(5); p.seed_host(6);
+        p.hits(0, 3); p.hits(1, 3);
+        const auto out = p.plan({30}, 1);
+        CHECK(out[0].src == Src::ColdPromote && out[0].evicted_key >= 0 && out[0].save_to == -1, "COLD_PROMOTE=1 displaces a resident");
+        CHECK(out[0].demote_to >= 0, "and the resident moves to a colder host entry");
+        CHECK(p.dec.n.cold_stream == 0, "no cold stream");
+    }
+    {   // COLD_PROMOTE=0: a cold miss never displaces a resident, whatever its hit count.
+        Pool p(64, 2, 2, 2, 2, 0);
+        p.seed_vram(0); p.seed_vram(1);
+        p.seed_host(5); p.seed_host(6);
+        p.hits(30, 40);
+        const auto out = p.plan({30}, 1);
+        CHECK(out[0].src == Src::ColdStream && out[0].evicted_key == -1, "COLD_PROMOTE=0 streams a hot cold miss");
+        CHECK(p.vram.lookup(0) >= 0 && p.vram.lookup(1) >= 0, "residents stay");
+    }
+    {   // No host tier: stream and drop; with no probation slot left the miss takes a persistent slot or fails closed.
         MoeHostTier vram(64, 2);
         Dsv41DecodeResidency dec;
-        dec.configure(64, 2, 0, Dsv41DecodePolicy{});
+        dec.configure(64, 2, 1, Dsv41DecodePolicy{});
         vram.assign(vram.take_victim_lfu(Pool::kSeedEpoch), 0);
         vram.assign(vram.take_victim_lfu(Pool::kSeedEpoch), 1);
         std::vector<Dsv41MissPlan> out;
-        const int key = 30;
-        dsv41_plan_decode_misses(vram, nullptr, dec, &key, 1, 1, out);
-        CHECK(out[0].src == Dsv41MissPlan::Src::Cold && out[0].demote_to == -1 && dec.n.demote_skip == 1, "no host tier: displaced resident dropped");
-        const int k2[3] = {31, 32, 33};
-        CHECK(throws([&] { dsv41_plan_decode_misses(vram, nullptr, dec, k2, 3, 1, out); }), "every slot pinned by the wave fails closed");
+        const int k2[2] = {30, 31};
+        dsv41_plan_decode_misses(vram, nullptr, dec, k2, 2, 1, out);
+        CHECK(out[0].src == Src::ColdStream && out[0].save_to == -1, "no host tier: streamed, not saved");
+        CHECK(out[1].src == Src::ColdPromote && out[1].demote_to == -1 && dec.n.demote_skip == 1 && dec.n.prob_full == 1,
+              "probation exhausted: persistent slot, displaced resident dropped");
+        const int k3[2] = {32, 33};
+        CHECK(throws([&] { dsv41_plan_decode_misses(vram, nullptr, dec, k3, 2, 1, out); }), "every slot pinned by the wave fails closed");
     }
 }
 
-static void test_pending_hit_protection() {
-    std::printf("[D11] pending host hits survive earlier misses of the wave\n");
+static void test_host_slot_safety() {
+    std::printf("[D11] host slots written by a wave vs host slots it reads\n");
     for (int promote : {0, 1, 2}) {
-        Pool p(64, 2, 2, promote == 1 ? 0 : 2, promote);
-        p.seed_vram(0); p.seed_vram(1);
-        p.seed_host(5); p.seed_host(6);
-        for (int r = 0; r < 3; ++r) { p.vram.note_hit(0); p.vram.note_hit(1); }
-        // Cold miss first: its displaced resident wants a host slot while 6 (a later hit) still sits in one.
-        const auto out = p.plan({30, 6}, 1);
-        CHECK(out[1].src != Dsv41MissPlan::Src::Cold && out[1].host_src >= 0, "PROMOTE=%d: the later expert is still a host hit", promote);
-        CHECK(out[0].demote_to != out[1].host_src, "PROMOTE=%d: the demote does not overwrite the slot the hit reads", promote);
+        for (int cold : {0, 1, 2}) {
+            const int prob = (promote == 1 && cold == 1) ? 0 : 3;
+            Pool p(64, 4, 3, prob, promote, cold);
+            for (int k = 0; k < 4; ++k) { p.seed_vram(k); p.hits(k, 3); }
+            p.seed_host(5); p.seed_host(6); p.seed_host(7);
+            // Two cold misses first: each wants a host slot (its own save, or its displaced resident's demote) while 6
+            // and 7 (later hits of the wave) still sit in theirs.
+            const auto out = p.plan({30, 31, 6, 7}, 1);
+            std::set<int> reads, writes;
+            for (const auto& pl : out) {
+                if (pl.host_src >= 0) reads.insert(pl.host_src);
+                for (int w : {pl.demote_to, pl.save_to}) if (w >= 0) CHECK(writes.insert(w).second, "PROMOTE=%d COLD=%d: host slot %d written twice", promote, cold, w);
+            }
+            CHECK(reads.size() == 2, "PROMOTE=%d COLD=%d: both later experts are still host hits", promote, cold);
+            for (int w : writes) CHECK(reads.count(w) == 0, "PROMOTE=%d COLD=%d: host slot %d is written and read by one wave", promote, cold, w);
+        }
     }
 }
 
-// One pool with the bytes modelled: slab_content[slot] and host_content[slot] hold the key whose bytes are there.
+// One pool with the bytes modelled: slab[slot] and host[slot] hold the key whose bytes are there.
 struct ByteModel {
     Pool p;
     std::vector<int> slab, host;
-    uint64_t copies_h2d = 0, copies_d2h = 0, cold = 0, errors = 0;
-    ByteModel(int keys, int V, int H, int P, int promote) : p(keys, V, H, P, promote), slab((size_t)(V + P), -1), host((size_t)H, -1) {}
-    // Applies the wave's copies in the order ensure_resident() queues them. staged: demotes read the slab into staging
-    // first and write the host tier last; else each demote reads the slab and writes the host tier before any promote.
+    uint64_t l1_hits = 0, uses = 0, copies_h2d = 0, copies_d2h = 0, cold = 0, errors = 0;
+    ByteModel(int keys, int V, int H, int P, int promote, int cold_promote, bool tie)
+        : p(keys, V, H, P, promote, cold_promote, tie), slab((size_t)(V + P), -1), host((size_t)H, -1) {}
+    // Applies the wave's copies in the order ensure_resident() queues them: demotes (staged: the slab is read into
+    // staging now and the host tier is written last; else each demote reads the slab and writes the host tier at
+    // once), RAM -> VRAM copies, cold loads, saves of streamed cold experts, then the staged demotes' host writes.
     void run_wave(const std::vector<int>& wave, uint64_t epoch, bool staged) {
         const std::vector<int> miss = take_hits(p.vram, wave, epoch, p.dec.pol.decay);
+        uses += wave.size();
+        l1_hits += wave.size() - miss.size();
         const auto plan = p.plan(miss, epoch);
         std::vector<std::pair<int, int>> staging;   // (host slot, bytes)
         for (const auto& pl : plan) {
@@ -386,15 +470,21 @@ struct ByteModel {
         }
         for (size_t i = 0; i < plan.size(); ++i) {
             const auto& pl = plan[i];
-            if (pl.src == Dsv41MissPlan::Src::Cold) continue;
+            if (pl.cold()) continue;
             if (host[(size_t)pl.host_src] != miss[i]) ++errors;   // the copy reads the host slot now
             slab[(size_t)pl.slot] = host[(size_t)pl.host_src];
             ++copies_h2d;
         }
         for (size_t i = 0; i < plan.size(); ++i) {
-            if (plan[i].src != Dsv41MissPlan::Src::Cold) continue;
+            if (!plan[i].cold()) continue;
             slab[(size_t)plan[i].slot] = miss[i];
             ++cold;
+        }
+        for (size_t i = 0; i < plan.size(); ++i) {
+            if (plan[i].save_to < 0) continue;
+            if (plan[i].src != Src::ColdStream) ++errors;
+            host[(size_t)plan[i].save_to] = slab[(size_t)plan[i].slot];
+            ++copies_d2h;
         }
         for (const auto& st : staging) host[(size_t)st.first] = st.second;
         // Every expert of the wave: one slot, unique in the epoch, holding its bytes.
@@ -426,9 +516,9 @@ static void test_stress() {
     std::printf("[D12] routed-wave stress with modelled bytes\n");
     const int layers = 10, E = 64, keys = layers * E;
     const int V = 120, H = 200, P = 12;   // 320 of 640 experts fit in memory: the rest are checkpoint reads
-    struct Run { uint64_t d2h, h2d, cold, stream, errors; };
-    auto run = [&](int promote, bool staged) {
-        ByteModel m(keys, V, H, promote == 1 ? 0 : P, promote);
+    struct Run { uint64_t l1, uses, d2h, h2d, cold, stream, cold_stream, saved, errors; };
+    auto run = [&](int promote, int cold, bool tie, bool staged) {
+        ByteModel m(keys, V, H, (promote == 1 && cold == 1) ? 0 : P, promote, cold, tie);
         Workload w(layers, E, 3, 6, 0x5EEDull);
         uint64_t epoch = 0;
         for (int step = 0; step < 400; ++step) {
@@ -436,22 +526,39 @@ static void test_stress() {
             if (step % 50 == 49) m.check_global(keys);
         }
         m.check_global(keys);
-        return Run{m.copies_d2h, m.copies_h2d, m.cold, m.p.dec.n.stream, m.errors};
+        const auto& n = m.p.dec.n;
+        return Run{m.l1_hits, m.uses, m.copies_d2h, m.copies_h2d, m.cold, n.stream, n.cold_stream, n.cold_saved, m.errors};
     };
-    Run legacy{}, def{};
-    for (int promote : {1, 2, 0, 4}) {
+    struct Policy { int promote, cold; bool tie; const char* tag; };
+    const Policy policies[] = {
+        {1, 1, true, "PROMOTE=1 COLD=1 (before probation slots)"},
+        {2, 1, true, "PROMOTE=2 COLD=1 (previous release)"},
+        {2, 2, true, "PROMOTE=2 COLD=2 (default)"},
+        {2, 2, false, "PROMOTE=2 COLD=2 HOST_TIE=0"},
+        {2, 0, true, "PROMOTE=2 COLD=0"},
+        {8, 2, true, "PROMOTE=8 COLD=2"},
+        {0, 0, true, "PROMOTE=0 COLD=0"},
+    };
+    Run legacy{}, prev{}, def{};
+    std::printf("  %-44s %8s %9s %9s %9s %9s\n", "policy", "L1 hit", "RAM->VRAM", "VRAM->RAM", "ckpt read", "streamed");
+    for (const Policy& pol : policies) {
         for (bool staged : {false, true}) {
-            const Run r = run(promote, staged);
-            CHECK(r.errors == 0, "PROMOTE=%d %s: %llu byte or index errors", promote, staged ? "staged" : "unstaged", (unsigned long long)r.errors);
-            if (promote == 1 && staged) legacy = r;
-            if (promote == 2 && staged) def = r;
-            if (staged)
-                std::printf("  PROMOTE=%d: RAM->VRAM copies %llu (streamed %llu), VRAM->RAM copies %llu, checkpoint reads %llu\n", promote,
-                            (unsigned long long)r.h2d, (unsigned long long)r.stream, (unsigned long long)r.d2h, (unsigned long long)r.cold);
+            const Run r = run(pol.promote, pol.cold, pol.tie, staged);
+            CHECK(r.errors == 0, "%s %s: %llu byte or index errors", pol.tag, staged ? "staged" : "unstaged", (unsigned long long)r.errors);
+            if (!staged) continue;
+            if (pol.promote == 1 && pol.cold == 1) legacy = r;
+            if (pol.promote == 2 && pol.cold == 1) prev = r;
+            if (pol.promote == 2 && pol.cold == 2 && pol.tie) def = r;
+            std::printf("  %-44s %7.2f%% %9llu %9llu %9llu %9llu\n", pol.tag, 100.0 * (double)r.l1 / (double)r.uses,
+                        (unsigned long long)r.h2d, (unsigned long long)r.d2h, (unsigned long long)r.cold,
+                        (unsigned long long)(r.stream + r.cold_stream));
         }
     }
-    CHECK(def.stream > 0, "the default streams RAM-tier hits");
-    CHECK(def.d2h < legacy.d2h, "the default queues fewer VRAM->RAM copies (%llu vs %llu)", (unsigned long long)def.d2h, (unsigned long long)legacy.d2h);
+    CHECK(def.stream > 0 && def.cold_stream > 0 && def.saved > 0, "the default streams RAM-tier hits and cold misses and saves cold experts to RAM");
+    CHECK(def.l1 > legacy.l1 && def.l1 > prev.l1, "the default has more persistent-slot hits (%llu vs %llu before, %llu previous)",
+          (unsigned long long)def.l1, (unsigned long long)legacy.l1, (unsigned long long)prev.l1);
+    CHECK(def.d2h < prev.d2h && prev.d2h < legacy.d2h, "VRAM -> RAM copies fall with each step (%llu < %llu < %llu)",
+          (unsigned long long)def.d2h, (unsigned long long)prev.d2h, (unsigned long long)legacy.d2h);
     CHECK(def.cold <= legacy.cold + legacy.cold / 20, "the default adds no more than 5%% checkpoint reads (%llu vs %llu)",
           (unsigned long long)def.cold, (unsigned long long)legacy.cold);
 }
@@ -490,16 +597,18 @@ static void test_format() {
     s.begin_step(10, 3);
     s.commit(12);
     DsDecodeStageStats a, b;
-    a.l1_hits = 40; a.l2_stream = 3; a.l2_prom = 1; a.nvme_cold = 2; a.demotes = 2; a.resid_ms = 12.5;
+    a.l1_hits = 40; a.l2_stream = 3; a.l2_prom = 1; a.nvme_cold = 5; a.nvme_stream = 3; a.nvme_to_ram = 2; a.demotes = 2; a.resid_ms = 12.5;
     b.l1_hits = 50; b.l2_stream = 1; b.nvme_cold = 1; b.demote_skips = 1;
     const std::string line = dsv41_format_dec_stats(s, 250.0, {a, b});
     for (const char* f : {"steps=1", "emitted_tok=2", "avg_k=2.00", "acc_rate=0.500", "tok_per_step=2.00", "step_ms=250.00",
-                          "l1_hits=90", "l2_stream=4", "l2_prom=1", "nvme_cold=3", "demotes=2", "demote_skips=1", "st0: l1_hits=40", "st1: l1_hits=50"})
+                          "l1_hits=90", "l2_stream=4", "l2_prom=1", "nvme_cold=6", "nvme_stream=3", "nvme_prom=3", "nvme_to_ram=2",
+                          "demotes=2", "demote_skips=1", "st0: l1_hits=40", "st1: l1_hits=50"})
         CHECK(line.find(f) != std::string::npos, "missing '%s' in: %s", f, line.c_str());
     DsDecodeStageStats later = a;
-    later.l1_hits += 7; later.nvme_cold += 1; later.resid_ms += 1.5;
+    later.l1_hits += 7; later.nvme_cold += 2; later.nvme_stream += 1; later.nvme_to_ram += 1; later.resid_ms += 1.5;
     const DsDecodeStageStats d = later.since(a);
-    CHECK(d.l1_hits == 7 && d.nvme_cold == 1 && d.l2_stream == 0 && std::fabs(d.resid_ms - 1.5) < 1e-9, "since() is the difference");
+    CHECK(d.l1_hits == 7 && d.nvme_cold == 2 && d.nvme_stream == 1 && d.nvme_to_ram == 1 && d.l2_stream == 0 && std::fabs(d.resid_ms - 1.5) < 1e-9,
+          "since() is the difference");
     const std::string one = dsv41_format_dec_stats(s, 250.0, {a});
     CHECK(one.find("st0:") == std::string::npos, "a single stage prints no per-stage part");
 }
@@ -514,8 +623,8 @@ int main() {
     test_promote_zero();
     test_legacy_equivalence();
     test_probation_exhausted();
-    test_cold_and_demote_filter();
-    test_pending_hit_protection();
+    test_cold();
+    test_host_slot_safety();
     test_stress();
     test_steps();
     test_format();

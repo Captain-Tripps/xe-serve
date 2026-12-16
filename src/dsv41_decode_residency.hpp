@@ -11,22 +11,29 @@
 // the persistent ones that no index maps. A probation slot holds an expert for one epoch (one MoE wave group of one
 // layer), and the next epoch reuses it.
 //
-// Why: before this, every RAM-tier hit took a persistent slot. That evicted a resident, which then moved to the host
-// tier: one VRAM -> VRAM staging copy plus one VRAM -> RAM copy of a whole expert per hit, queued on the copy engine in
-// front of the next layer's loads. A hit that streams into a probation slot costs the RAM -> VRAM copy alone and keeps
-// its host copy.
+// Why: before this, every miss took a persistent slot. That evicted a resident, which then moved to the host tier: one
+// VRAM -> VRAM staging copy plus one VRAM -> RAM copy of a whole expert per miss, queued on the copy engine in front of
+// the next layer's loads. And an expert read once from the checkpoint pushed a resident out of VRAM.
+//   - A RAM-tier hit that streams into a probation slot costs the RAM -> VRAM copy alone and keeps its host copy.
+//   - A checkpoint (cold) miss that streams is repacked into a probation slot. No resident is evicted and nothing is
+//     staged. Its repacked bytes are then copied probation -> RAM when the host tier has a free slot or an entry that is
+//     not hotter, so a repeat hit is a RAM-tier hit instead of a second checkpoint read. With only hotter entries in the
+//     host tier the expert is dropped after the wave: one copy saved now, one more read if it comes back.
 //
-// XE_DSV41_DEC_PROMOTE (N):
-//   1        every RAM-tier hit takes a persistent slot, and a displaced resident always replaces the host tier's
-//            coldest entry (the behaviour before probation slots; none are reserved)
-//   2..16    default 2. A RAM-tier hit takes a persistent slot when one is free, or when the expert has N or more
-//            hits in the decayed frequency table and a scanned resident has at least N - 1 fewer (N = 2: strictly
-//            fewer). Otherwise it streams. A larger N swaps less: fewer demote copies, slower adoption of a newly
-//            hot expert.
-//   0        a RAM-tier hit only ever takes a free persistent slot; it never displaces a resident.
-// With N != 1 a displaced resident moves to the host tier only into a free slot or over an entry that is not hotter.
-// When every probation slot of the epoch is taken, the hit takes a persistent slot as with N = 1.
-// A checkpoint (cold) miss always takes a persistent slot: its bytes exist nowhere else in memory.
+// XE_DSV41_DEC_PROMOTE (N) for RAM-tier hits, XE_DSV41_DEC_COLD_PROMOTE (N) for checkpoint misses:
+//   1        the miss takes a persistent slot (the behaviour before probation slots)
+//   2..16    default 2. The miss takes a persistent slot when one is free, or when the expert has N or more hits in
+//            the decayed frequency table and a scanned resident has at least N - 1 fewer (N = 2: strictly fewer).
+//            Otherwise it streams. A larger N swaps less: fewer demote copies, slower adoption of a newly hot expert.
+//   0        the miss only ever takes a free persistent slot; it never displaces a resident.
+// The frequency table counts hits of every expert, resident or not, so a cold expert that keeps coming back earns its
+// slot like any other. With every probation slot of the epoch taken, a miss takes a persistent slot as with N = 1.
+// Probation slots are reserved unless both variables are 1.
+//
+// Host-tier admission (a displaced resident, or a streamed cold expert): a free slot, else the coldest scanned entry
+// when it is not hotter than the incoming expert. XE_DSV41_DEC_HOST_TIE=0 requires it to be strictly colder.
+// XE_DSV41_DEC_PROMOTE=1 turns the admission off for displaced residents: they always replace the coldest entry.
+// XE_DSV41_DEC_PROMOTE=1 with XE_DSV41_DEC_COLD_PROMOTE=1 is the planner before probation slots, wave for wave.
 #include "qwen4_moe_tiers.hpp"
 
 #include <algorithm>
@@ -41,9 +48,9 @@ namespace xe2 {
 
 inline constexpr int kDsv41DecPromoteDefault = 2;
 inline constexpr int kDsv41DecPromoteMax = 16;
-// Probation slots of a pool sized from free VRAM. A wave streams at most rows * top_k experts; the measured verify
-// step (3 rows) has under one RAM-tier hit per layer on average.
-inline constexpr int kDsv41DecProbSlots = 24;
+// Probation slots of a pool sized from free VRAM. A wave streams at most rows * top_k experts. Measured on 2x B70 at
+// 5 rows: 50 RAM-tier hits and 25 checkpoint misses over the 20 layers of a stage, under 4 misses per layer on average.
+inline constexpr int kDsv41DecProbSlots = 32;
 
 // Decimal digits giving a whole number in [lo, hi] (0 <= lo), or `def` when the variable is unset or empty. Fails
 // closed on anything else, including a sign or surrounding blanks.
@@ -61,12 +68,15 @@ inline int dsv41_parse_env_int(const char* name, const char* value, int def, int
 inline int dsv41_parse_dec_promote(const char* value) {
     return dsv41_parse_env_int("XE_DSV41_DEC_PROMOTE", value, kDsv41DecPromoteDefault, 0, kDsv41DecPromoteMax);
 }
+inline int dsv41_parse_dec_cold_promote(const char* value) {
+    return dsv41_parse_env_int("XE_DSV41_DEC_COLD_PROMOTE", value, kDsv41DecPromoteDefault, 0, kDsv41DecPromoteMax);
+}
 
 // Probation slots for a pool of `pool_slots` slab slots that offloads to a host tier.
 //   carve:  the pool was sized from free VRAM; the probation slots come out of pool_slots (at most one eighth).
 //   !carve: the slot count was forced; the probation slots are added on top (half the pool, at least one).
-inline int dsv41_probation_slots(int pool_slots, bool carve, int promote_min) {
-    if (promote_min == 1 || pool_slots < 2) return 0;
+inline int dsv41_probation_slots(int pool_slots, bool carve, int promote_min, int cold_promote_min) {
+    if ((promote_min == 1 && cold_promote_min == 1) || pool_slots < 2) return 0;
     if (carve) return std::min(kDsv41DecProbSlots, pool_slots / 8);
     return std::clamp(pool_slots / 2, 1, kDsv41DecProbSlots);
 }
@@ -99,27 +109,37 @@ private:
 };
 
 struct Dsv41DecodePolicy {
-    int promote_min = kDsv41DecPromoteDefault;   // XE_DSV41_DEC_PROMOTE
-    int scan = 256;                              // LRU window of the persistent-slot victim scan (host tier: 2 * scan)
-    uint64_t decay = 32768;                      // MoeHostTier::note_hit decay interval
+    int promote_min = kDsv41DecPromoteDefault;        // XE_DSV41_DEC_PROMOTE (RAM-tier hits)
+    int cold_promote_min = kDsv41DecPromoteDefault;   // XE_DSV41_DEC_COLD_PROMOTE (checkpoint misses)
+    bool host_tie = true;                             // XE_DSV41_DEC_HOST_TIE: an equally cold host entry is replaced
+    int scan = 256;                                   // LRU window of the persistent-slot victim scan (host tier: 2 * scan)
+    uint64_t decay = 32768;                           // MoeHostTier::note_hit decay interval
 };
 
 struct Dsv41MissPlan {
-    enum class Src : uint8_t { Cold, HostPromote, HostStream };
-    Src src = Src::Cold;
-    int slot = -1;          // slab slot the wave reads the expert from: persistent, or probation (HostStream)
+    //   ColdPromote   checkpoint read, repacked into a persistent slot
+    //   ColdStream    checkpoint read, repacked into a probation slot
+    //   HostPromote   RAM-tier hit copied into a persistent slot (its host slot is released)
+    //   HostStream    RAM-tier hit copied into a probation slot (it keeps its host slot)
+    enum class Src : uint8_t { ColdPromote, ColdStream, HostPromote, HostStream };
+    Src src = Src::ColdPromote;
+    int slot = -1;          // slab slot the wave reads the expert from: persistent, or probation (the Stream kinds)
     int host_src = -1;      // host slot that holds the expert's bytes (HostPromote, HostStream)
     int evicted_key = -1;   // resident displaced from `slot` (-1: the slot was free, or a probation slot)
-    int demote_to = -1;     // host slot the displaced resident's bytes move to (-1: no copy)
+    int demote_to = -1;     // host slot the displaced resident's bytes move to, read before `slot` is rewritten (-1: no copy)
+    int save_to = -1;       // ColdStream: host slot the repacked expert is copied to, after the repack (-1: no copy)
+    bool cold() const { return src == Src::ColdPromote || src == Src::ColdStream; }
 };
 
 struct Dsv41DecodeCounters {
     uint64_t stream = 0;        // RAM-tier hits streamed into a probation slot
     uint64_t promote = 0;       // RAM-tier hits that took a persistent slot
-    uint64_t cold = 0;          // checkpoint reads
+    uint64_t cold = 0;          // checkpoint reads, both kinds
+    uint64_t cold_stream = 0;   // checkpoint reads repacked into a probation slot
+    uint64_t cold_saved = 0;    // of those, copied to the host tier afterwards
     uint64_t demote = 0;        // displaced residents copied to the host tier
     uint64_t demote_skip = 0;   // displaced residents dropped: no host tier, or it holds only hotter experts
-    uint64_t prob_full = 0;     // RAM-tier hits that found every probation slot of the epoch taken
+    uint64_t prob_full = 0;     // misses that found every probation slot of the epoch taken
 };
 
 // Per-pool decode residency state.
@@ -144,11 +164,12 @@ struct Dsv41DecodeResidency {
 // (the caller resets its caches, as for any failed load).
 //   - Every pending host hit is pinned before any slot is taken, so an earlier miss of the wave cannot evict it.
 //   - Persistent slots taken here are pinned for `epoch`; a probation slot is unique within `epoch`.
-//   - A streamed expert keeps its host slot (touched, pinned for the epoch) and takes no persistent slot.
+//   - A streamed RAM-tier hit keeps its host slot (touched, pinned for the epoch) and takes no persistent slot.
+//   - A streamed cold expert is mapped to save_to in the host tier (pinned for the epoch) or to nothing.
+//   - A host slot written by this wave (demote_to, save_to) is never one a copy of this wave reads (host_src).
 inline void dsv41_plan_decode_misses(MoeHostTier& vram, MoeHostTier* host, Dsv41DecodeResidency& st, const int* keys,
                                      size_t n, uint64_t epoch, std::vector<Dsv41MissPlan>& out) {
     const Dsv41DecodePolicy& pol = st.pol;
-    const bool legacy = pol.promote_min == 1;
     out.assign(n, Dsv41MissPlan{});
     if (host) {
         for (size_t i = 0; i < n; ++i) {
@@ -159,25 +180,47 @@ inline void dsv41_plan_decode_misses(MoeHostTier& vram, MoeHostTier* host, Dsv41
             }
         }
     }
+    // Host slot for an expert with `f` hits: a free one, else the coldest scanned entry when it is not hotter (or, with
+    // host_tie off, strictly colder). -1: the host tier keeps what it has.
+    auto host_admit = [&](uint32_t f) {
+        if (!host) return -1;
+        if (pol.host_tie) return host->take_victim_lfu(epoch, 2 * pol.scan, nullptr, &vram.freq_table(), (uint16_t)f);
+        if (f == 0) return host->take_victim_lfu(epoch, 1, nullptr, &st.never_evict, 0u);   // free slots only
+        return host->take_victim_lfu(epoch, 2 * pol.scan, nullptr, &vram.freq_table(), (uint16_t)(f - 1u));
+    };
     for (size_t i = 0; i < n; ++i) {
         const int key = keys[i];
         Dsv41MissPlan& p = out[i];
         const int hs = p.host_src;
+        const int pmin = hs >= 0 ? pol.promote_min : pol.cold_promote_min;
         int vs = -1, ev = -1;
-        if (hs >= 0 && !legacy) {
+        if (pmin != 1) {
             const uint32_t f = std::min<uint32_t>(65000u, (uint32_t)vram.hit_freq(key) + 1u);   // counts this hit
-            if (pol.promote_min >= 2 && f >= (uint32_t)pol.promote_min)
-                vs = vram.take_victim_lfu(epoch, pol.scan, &ev, nullptr, (uint16_t)(f - (uint32_t)(pol.promote_min - 1)));
+            if (pmin >= 2 && f >= (uint32_t)pmin)
+                vs = vram.take_victim_lfu(epoch, pol.scan, &ev, nullptr, (uint16_t)(f - (uint32_t)(pmin - 1)));
             else
                 vs = vram.take_victim_lfu(epoch, 1, &ev, &st.never_evict, 0u);
             if (vs < 0) {
                 const int ps = st.prob.take(epoch);
                 if (ps >= 0) {
                     vram.note_hit(key, pol.decay);
-                    host->touch(hs);
-                    p.src = Dsv41MissPlan::Src::HostStream;
                     p.slot = ps;
-                    ++st.n.stream;
+                    if (hs >= 0) {
+                        host->touch(hs);
+                        p.src = Dsv41MissPlan::Src::HostStream;
+                        ++st.n.stream;
+                    } else {
+                        p.src = Dsv41MissPlan::Src::ColdStream;
+                        ++st.n.cold;
+                        ++st.n.cold_stream;
+                        const int hd = host_admit(f);
+                        if (hd >= 0) {
+                            host->assign(hd, key);
+                            host->pin(hd, epoch);
+                            p.save_to = hd;
+                            ++st.n.cold_saved;
+                        }
+                    }
                     continue;
                 }
                 ++st.n.prob_full;
@@ -195,16 +238,14 @@ inline void dsv41_plan_decode_misses(MoeHostTier& vram, MoeHostTier* host, Dsv41
             p.src = Dsv41MissPlan::Src::HostPromote;
             ++st.n.promote;
         } else {
-            p.src = Dsv41MissPlan::Src::Cold;
+            p.src = Dsv41MissPlan::Src::ColdPromote;
             ++st.n.cold;
         }
         if (ev < 0) continue;
         if (host && host->lookup(ev) >= 0) continue;   // the host tier already holds the displaced resident
         int hd = -1;
-        if (host) {
-            const uint16_t max_vf = legacy ? (uint16_t)65535u : vram.hit_freq(ev);
-            hd = host->take_victim_lfu(epoch, 2 * pol.scan, nullptr, &vram.freq_table(), max_vf);
-        }
+        if (host && pol.promote_min == 1) hd = host->take_victim_lfu(epoch, 2 * pol.scan, nullptr, &vram.freq_table(), 65535u);
+        else hd = host_admit(vram.hit_freq(ev));
         if (hd >= 0) {
             host->assign(hd, ev);
             host->pin(hd, epoch);
@@ -266,15 +307,18 @@ struct DsDecodeStageStats {
     uint64_t calls = 0, rows = 0;             // decode + verify stage calls and their rows
     uint64_t l1_hits = 0;                     // experts found in a persistent VRAM slot
     uint64_t l2_stream = 0, l2_prom = 0;      // RAM-tier hits: streamed into a probation slot / given a persistent slot
-    uint64_t nvme_cold = 0;                   // checkpoint reads
+    uint64_t nvme_cold = 0;                   // checkpoint reads (nvme_prom = nvme_cold - nvme_stream took a persistent slot)
+    uint64_t nvme_stream = 0;                 // of those, repacked into a probation slot
+    uint64_t nvme_to_ram = 0;                 // of the streamed ones, copied probation -> RAM afterwards
     uint64_t demotes = 0, demote_skips = 0;   // displaced residents copied to RAM / dropped
-    uint64_t prob_full = 0;                   // RAM-tier hits that found no free probation slot
+    uint64_t prob_full = 0;                   // misses that found no free probation slot
     double resid_ms = 0;                      // host time inside ensure_resident (planning, NVMe waits, queueing)
     double call_ms = 0;                       // host time of the stage calls
 
     DsDecodeStageStats& operator+=(const DsDecodeStageStats& o) {
         calls += o.calls; rows += o.rows; l1_hits += o.l1_hits; l2_stream += o.l2_stream; l2_prom += o.l2_prom;
-        nvme_cold += o.nvme_cold; demotes += o.demotes; demote_skips += o.demote_skips; prob_full += o.prob_full;
+        nvme_cold += o.nvme_cold; nvme_stream += o.nvme_stream; nvme_to_ram += o.nvme_to_ram;
+        demotes += o.demotes; demote_skips += o.demote_skips; prob_full += o.prob_full;
         resid_ms += o.resid_ms; call_ms += o.call_ms;
         return *this;
     }
@@ -282,21 +326,24 @@ struct DsDecodeStageStats {
     DsDecodeStageStats since(const DsDecodeStageStats& base) const {
         DsDecodeStageStats d = *this;
         d.calls -= base.calls; d.rows -= base.rows; d.l1_hits -= base.l1_hits; d.l2_stream -= base.l2_stream;
-        d.l2_prom -= base.l2_prom; d.nvme_cold -= base.nvme_cold; d.demotes -= base.demotes;
+        d.l2_prom -= base.l2_prom; d.nvme_cold -= base.nvme_cold; d.nvme_stream -= base.nvme_stream;
+        d.nvme_to_ram -= base.nvme_to_ram; d.demotes -= base.demotes;
         d.demote_skips -= base.demote_skips; d.prob_full -= base.prob_full;
         d.resid_ms -= base.resid_ms; d.call_ms -= base.call_ms;
         return d;
     }
 };
 
-// "l1_hits=.. l2_stream=.. l2_prom=.. nvme_cold=.. demotes=.. demote_skips=.. prob_full=.. resid_ms=.."
+// "l1_hits=.. l2_stream=.. l2_prom=.. nvme_cold=.. nvme_stream=.. nvme_prom=.. nvme_to_ram=.. demotes=.. demote_skips=..
+//  prob_full=.. resid_ms=.."
 inline std::string dsv41_format_stage_stats(const DsDecodeStageStats& d) {
-    char b[256];
-    std::snprintf(b, sizeof(b), "l1_hits=%llu l2_stream=%llu l2_prom=%llu nvme_cold=%llu demotes=%llu demote_skips=%llu "
-                  "prob_full=%llu resid_ms=%.1f",
+    char b[384];
+    std::snprintf(b, sizeof(b), "l1_hits=%llu l2_stream=%llu l2_prom=%llu nvme_cold=%llu nvme_stream=%llu nvme_prom=%llu "
+                  "nvme_to_ram=%llu demotes=%llu demote_skips=%llu prob_full=%llu resid_ms=%.1f",
                   (unsigned long long)d.l1_hits, (unsigned long long)d.l2_stream, (unsigned long long)d.l2_prom,
-                  (unsigned long long)d.nvme_cold, (unsigned long long)d.demotes, (unsigned long long)d.demote_skips,
-                  (unsigned long long)d.prob_full, d.resid_ms);
+                  (unsigned long long)d.nvme_cold, (unsigned long long)d.nvme_stream,
+                  (unsigned long long)(d.nvme_cold - d.nvme_stream), (unsigned long long)d.nvme_to_ram,
+                  (unsigned long long)d.demotes, (unsigned long long)d.demote_skips, (unsigned long long)d.prob_full, d.resid_ms);
     return b;
 }
 
