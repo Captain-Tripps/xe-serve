@@ -128,6 +128,12 @@ SUITES = [
     cpp("test_sampler_unit"),
     cpp("test_sampling_topk_need_cpu"),
     cpp("test_spec_sampling_dist_cpu"),
+    cpp("test_solospec_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
+    cpp("test_solospec_asan_cpu",
+        opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_glm5_spec_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
+    cpp("test_glm5_spec_asan_cpu",
+        opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_thinking_budget_cpu"),
     cpp("test_vram_reserve_cpu"),
     cpp("test_w3a8_unpack_cpu"),
@@ -212,6 +218,7 @@ SUITES = [
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_xe_census"),
     py("test_xe_release_bench"),
+    py("test_extract_glm5_mtp_sidecar"),
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy

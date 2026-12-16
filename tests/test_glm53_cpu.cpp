@@ -492,6 +492,81 @@ void test_attention_input_not_aliased() {
           "layer_forward passes the normalized x2 as attention input");
 }
 
+// Layer-45 draft block: reference math and the engine's wiring of it.
+void test_mtp_block_reference_and_wiring() {
+    const int H = 4, V = 3;
+    const float eps = 1e-6f;
+    const float emb[H] = {1.0f, 2.0f, 3.0f, 4.0f};
+    const float hid[H] = {-2.0f, 0.5f, 1.0f, 3.0f};
+    const float enorm[H] = {1.0f, 1.0f, 2.0f, 0.5f};
+    const float hnorm[H] = {0.5f, 1.5f, 1.0f, 1.0f};
+    float eh[H * 2 * H];
+    for (int i = 0; i < H * 2 * H; ++i) eh[i] = 0.1f * (float)((i * 5) % 11 - 5);
+    float out[H];
+    glm5_mtp_input_reference(emb, hid, enorm, hnorm, eh, H, eps, out);
+    // Hand computation of the same graph.
+    auto rms = [&](const float* x, const float* w, float* y) {
+        float ss = 0;
+        for (int i = 0; i < H; ++i) ss += x[i] * x[i];
+        const float r = 1.0f / std::sqrt(ss / (float)H + eps);
+        for (int i = 0; i < H; ++i) y[i] = w[i] * x[i] * r;
+    };
+    float cat[2 * H];
+    rms(emb, enorm, cat);
+    rms(hid, hnorm, cat + H);
+    for (int r = 0; r < H; ++r) {
+        float acc = 0;
+        for (int c = 0; c < 2 * H; ++c) acc += eh[r * 2 * H + c] * cat[c];
+        check(std::fabs(acc - out[r]) < 1e-5f, "MTP input stage: eh_proj(concat(enorm(emb), hnorm(h)))");
+    }
+    // Swapping the two halves of the concat changes the result: the order (embedding first) is part of the contract.
+    float swapped[H];
+    glm5_mtp_input_reference(hid, emb, hnorm, enorm, eh, H, eps, swapped);
+    bool differs = false;
+    for (int r = 0; r < H; ++r) differs = differs || std::fabs(swapped[r] - out[r]) > 1e-4f;
+    check(differs, "MTP input stage is not symmetric in (embedding, hidden)");
+    // Scaling the hidden state leaves the normalized half unchanged (RMSNorm invariance).
+    float h2[H];
+    for (int i = 0; i < H; ++i) h2[i] = 7.0f * hid[i];
+    float out2[H];
+    glm5_mtp_input_reference(emb, h2, enorm, hnorm, eh, H, eps, out2);
+    for (int r = 0; r < H; ++r) check(std::fabs(out[r] - out2[r]) < 1e-4f, "MTP input stage normalizes the hidden state");
+
+    const float head_w[H] = {1.0f, 0.5f, 2.0f, 1.0f};
+    float lm[V * H];
+    for (int i = 0; i < V * H; ++i) lm[i] = 0.25f * (float)(i % 5 - 2);
+    float logits[V];
+    glm5_mtp_head_reference(hid, head_w, lm, H, V, eps, logits);
+    float y[H];
+    rms(hid, head_w, y);
+    for (int v = 0; v < V; ++v) {
+        float acc = 0;
+        for (int i = 0; i < H; ++i) acc += lm[v * H + i] * y[i];
+        check(std::fabs(acc - logits[v]) < 1e-5f, "MTP head: lm_head(shared_head.norm(x))");
+    }
+
+    // The engine runs exactly that graph: enorm half first, hnorm half second, one eh_proj, plain residuals, then
+    // the shared head norm in front of the backbone's lm_head.
+    std::ifstream in("src/glm5_next_engine.cpp", std::ios::binary);
+    check((bool)in, "engine source readable from repo root");
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string src = ss.str();
+    const size_t run = src.find("void mtp_run_rows(");
+    check(run != std::string::npos, "engine has the draft-block row function");
+    const size_t e_at = src.find("mtp_rmsnorm_strided(mtp_emb_dev_, mtp_enorm_, mtp_cat_", run);
+    const size_t h_at = src.find("mtp_rmsnorm_strided(h_dev, mtp_hnorm_,", run);
+    const size_t eh_at = src.find("launch_linear(mtp_eh_, mtp_cat_, mtp_x_, M)", run);
+    const size_t at_at = src.find("sparse_forward(cfg.layers, mtp_lw_, x2, x3, M, local_pos)", run);
+    const size_t mlp_at = src.find("mtp_sparse_mlp(mtp_lw_, x2, x3, M)", run);
+    check(e_at != std::string::npos && h_at != std::string::npos && eh_at != std::string::npos &&
+              at_at != std::string::npos && mlp_at != std::string::npos,
+          "engine draft block has every stage");
+    check(e_at < h_at && h_at < eh_at && eh_at < at_at && at_at < mlp_at, "engine draft block stage order");
+    check(src.find("mtp_rmsnorm_strided(h_row, mtp_head_norm_, x2, 1, H, H, H)") != std::string::npos,
+          "engine applies shared_head.norm before lm_head");
+}
+
 } // namespace
 
 int main() {
@@ -503,6 +578,7 @@ int main() {
     test_memory_estimate();
     test_reference_oracles();
     test_attention_input_not_aliased();
+    test_mtp_block_reference_and_wiring();
     std::printf("test_glm53_cpu: %d passed, 0 failed\n", g_pass);
     return 0;
 }

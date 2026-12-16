@@ -105,6 +105,10 @@ Gemma-4 Assistant MTP is different: `src/gemma4_mtp.hpp` is a four-layer, single
 
 `SuffixDrafter` in `src/drafter.hpp` indexes exact committed-history n-grams (`min_n..max_n`) with FNV-1a hashes and then verifies exact token equality, so hash collisions cannot fabricate a match. It is useful for repetitive code, editing, and tool output and costs no VRAM. Respect the model-specific CLI caps (`--suffix-draft` up to 15 on Qwen4, lower on Inkling).
 
+## GLM-5.3-Flash: SoloSpec and layer-45 MTP
+
+`src/glm5_spec.hpp` holds the plan (`glm5_resolve_spec_plan`: `XE_GLM5_SOLOSPEC=auto|1|0`, `_K`, `_ADAPTIVE_K`, `--solospec[-k]`, `--mtp-k 0..4`; every malformed value fails closed) and the whole post-prefill decode loop (`glm5_spec_decode`, templated on the target, draft block, pick and emit callbacks so a mock runs it on the CPU). `src/glm5_mtp_seq.hpp` is the draft block's host bookkeeping (lazy commit, window, hidden-state ring). Rules: a draft is a function of committed history only; `pick` runs once per emitted token, in order, and never on a row after the first mismatch; only emitted tokens advance state and `rollback(keep_pos)` keeps `pos + emitted`; `solo.generated()` must equal the generated count each round; structured output, thinking budgets and logprobs take the serial loop; both drafters share the zero-accept back-off. Test with `tests/test_glm5_spec_cpu.cpp` (and its ASAN/UBSAN twin). Never publish speedups before a real-sampling run on the target hardware.
+
 ## CPU-first verification ladder
 
 Start with the smallest tests that exercise the exact helper you changed:
@@ -128,7 +132,8 @@ Relevant CPU/Python tests include:
 - `tests/test_qwen3_speculative_cpu.cpp` — Qwen3 hybrid speculative helpers;
 - `tests/test_structured_speculative_cpu.cpp`, `tests/test_agentic_turbo_cpu.cpp`, `tests/test_agentic_turbo_loop_cpu.cpp` — grammar-constrained speculative & Agentic Turbo forced-run parity;
 - `tests/test_thinking_budget_cpu.cpp` — speculative verify interaction with forced reasoning closes;
-- `tests/test_wave3_cpu.cpp` — adaptive-K stopping-rule bias controls (including `XE_ADAPTIVE_K_U`).
+- `tests/test_wave3_cpu.cpp` — adaptive-K stopping-rule bias controls (including `XE_ADAPTIVE_K_U`);
+- `tests/test_glm5_spec_cpu.cpp` — GLM-5.3 plan resolution, driver losslessness (greedy `ndiff = 0`, sampled one-draw-per-token), prose no-regression and the layer-45 draft-block protocol.
 
 Then climb to live evidence:
 

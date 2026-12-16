@@ -682,6 +682,67 @@ struct Glm5NextModel::Impl {
         return host_chunks[(size_t)(s / kHostChunkSlots)] + (uint64_t)(s % kHostChunkSlots) * slab_slot_stride;
     }
 
+    // ------------------------------------------------------------------------------------------------------------
+    // Layer-45 NextN draft block (last stage only; see src/glm5_mtp_seq.hpp for the position bookkeeping).
+    //   x_p = eh_proj(concat(enorm(embed(t_{p+1})), hnorm(h_p)));  x += attn(input_norm(x));  x += moe(post_norm(x))
+    //   draft token = argmax(lm_head(shared_head_norm(x)))
+    // The block has no mHC streams (plain residual). Attention is the standard sparse MLA block with its own KV and
+    // indexer state; the 288 routed experts live in a small VRAM LRU cache backed by pinned host images.
+    // ------------------------------------------------------------------------------------------------------------
+    static constexpr int kMtpRows = kGlm5MtpBatchRows;
+    struct MtpExpertFmt {
+        bool exl3 = false;
+        uint64_t off_g_w = 0, off_g_aux = 0, off_g_svh = 0;
+        uint64_t off_u_w = 0, off_u_aux = 0, off_u_svh = 0;
+        uint64_t off_d_w = 0, off_d_aux = 0, off_d_svh = 0;
+        uint64_t max_gu_w = 0, max_d_w = 0, max_gu_aux = 0, max_d_aux = 0;
+        uint64_t stride = 0;
+    };
+    struct MtpExpertMeta {
+        int g_bits2 = 0, u_bits2 = 0, d_bits2 = 0;
+    };
+    bool mtp_on_ = false;
+    bool mtp_capture_ = false;
+    bool mtp_exl3_ = false;                 // shared + routed experts of the block are EXL3 (bundled block of an EXL3 checkpoint)
+    SafetensorsStore mtp_st_;               // sidecar tensors (unused when the block is bundled in the main checkpoint)
+    const SafetensorsStore* mst_ = nullptr;
+    Glm5MtpSeq mtp_seq_;
+    LayerW mtp_lw_;
+    G5Linear mtp_eh_;
+    void* mtp_enorm_ = nullptr;
+    void* mtp_hnorm_ = nullptr;
+    void* mtp_head_norm_ = nullptr;
+    void* mtp_ring_ = nullptr;              // [ring_rows, H] BF16 collapsed backbone hidden states
+    void* mtp_hin_ = nullptr;               // [kMtpRows, H] gathered catch-up hidden states
+    void* mtp_emb_dev_ = nullptr;           // [kMtpRows, H]
+    void* mtp_cat_ = nullptr;               // [kMtpRows, 2H]
+    void* mtp_x_ = nullptr;                 // [kMtpRows, H] eh_proj output
+    void* mtp_x2_ = nullptr;                // [kMtpRows, H] after attention residual
+    void* mtp_hout_ = nullptr;              // [kMtpRows, H] block output
+    void* mtp_hlast_ = nullptr;             // [H] block output of the last committed row
+    void* mtp_emb_host_ = nullptr;          // pinned [kMtpRows, H]
+    void* mtp_tail_k_bak_ = nullptr;        // indexer tail snapshot around the speculative steps
+    void* mtp_tail_g_bak_ = nullptr;
+    int mtp_cache_pos_ = -1;                // proposal position whose first draft is cached (-1 = none)
+    int mtp_cache_d1_ = -1;
+    MtpExpertFmt mfmt_;
+    std::vector<MtpExpertMeta> mmeta_;
+    std::vector<uint8_t*> mhost_chunks_;
+    int mhost_chunk_experts_ = 1;
+    int mhost_n_ = 0;                       // experts with a pinned host image (the first mhost_n_)
+    uint8_t* mcold_stage_ = nullptr;        // pinned one-expert staging for experts without a host image
+    void* mdev_ = nullptr;
+    uint64_t mdev_bytes_ = 0;
+    int mdev_slots_ = 0;
+    std::vector<DevExpert> mdev_exp_;
+    std::vector<int> mdev_slot_expert_;     // slot -> expert (-1 free)
+    std::vector<int> mdev_expert_slot_;     // expert -> slot (-1 absent)
+    std::vector<uint64_t> mdev_tick_;
+    uint64_t mdev_clock_ = 0;
+    uint64_t mtp_stat_props_ = 0, mtp_stat_cached_ = 0, mtp_stat_rows_ = 0, mtp_stat_steps_ = 0;
+    uint64_t mtp_stat_hits_ = 0, mtp_stat_host_ = 0, mtp_stat_cold_ = 0, mtp_stat_restarts_ = 0;
+    double mtp_stat_ms_ = 0.0;
+
     std::unordered_map<uint64_t, int> dev_slot_map;
     std::vector<SlabSlot> slab_slots;
     void* expert_slab = nullptr;
@@ -846,12 +907,16 @@ struct Glm5NextModel::Impl {
                 else if (v != "0") throw std::runtime_error("Fail-closed: XE_GLM5_PROF must be 0 or 1 (got '" + v + "')");
             }
         }
+        // Speculative verify (SoloSpec, layer-45 MTP) needs rollback(): the session turns opt.rollback on whenever it
+        // speculates. XE_GLM5_SOLOSPEC=1 still forces the snapshots; auto and 0 leave the option alone.
+        rollback_enabled_ = opt.rollback;
         if (const char* rb = std::getenv("XE_GLM5_SOLOSPEC")) {
             if (rb[0] != '\0') {
                 const std::string v(rb);
                 if (v == "1") rollback_enabled_ = true;
-                else if (v == "0") rollback_enabled_ = false;
-                else throw std::runtime_error("Fail-closed: XE_GLM5_SOLOSPEC must be 0 or 1 (got '" + v + "')");
+                else if (v != "0" && v != "auto") {
+                    throw std::runtime_error("Fail-closed: XE_GLM5_SOLOSPEC must be auto, 0 or 1 (got '" + v + "')");
+                }
             }
         }
         if (const char* dp = std::getenv("XE_GLM5_DECODE_PROMOTE")) {
@@ -922,6 +987,7 @@ struct Glm5NextModel::Impl {
         if (d_raw_stage) { rt.free_device(d_raw_stage, (size_t)d_raw_stage_bytes); d_raw_stage = nullptr; }
         if (d_demote_stage) { rt.free_device(d_demote_stage, (size_t)d_demote_stage_bytes); d_demote_stage = nullptr; }
         if (expert_slab) { rt.free_device(expert_slab, (size_t)expert_slab_bytes); expert_slab = nullptr; }
+        free_mtp();
     }
 
     void load_kernels() {
@@ -1700,6 +1766,13 @@ struct Glm5NextModel::Impl {
     }
 
     void load_sparse(LayerW& lw, const std::string& lp, SafetensorsStore::H2DStream& stream) {
+        load_sparse_from(st, exl3, lw, lp, stream);
+    }
+
+    // `st` is shadowed on purpose: the layer-45 draft block reads its tensors from the sidecar store, and its
+    // attention projections are FP8 + BF16 whatever the backbone's quantization is (lin_exl3 = false).
+    void load_sparse_from(const SafetensorsStore& st, bool exl3, LayerW& lw, const std::string& lp,
+                          SafetensorsStore::H2DStream& stream) {
         const std::string p = lp + "self_attn";
         const int Hh = cfg.attention_heads;
         lw.sparse.q_a = load_linear(rt, st, p + ".q_a_proj", cfg.q_lora_rank, cfg.hidden, exl3, &stream, opt.io_threads);
@@ -1724,6 +1797,11 @@ struct Glm5NextModel::Impl {
     }
 
     void load_mlp(LayerW& lw, const std::string& lp, bool sparse, SafetensorsStore::H2DStream& stream) {
+        load_mlp_from(st, exl3, lw, lp, sparse, stream);
+    }
+
+    void load_mlp_from(const SafetensorsStore& st, bool exl3, LayerW& lw, const std::string& lp, bool sparse,
+                       SafetensorsStore::H2DStream& stream) {
         const std::string p = lp + "mlp.";
         if (!sparse) {
             lw.mlp.gate = load_linear(rt, st, p + "gate_proj", cfg.dense_intermediate, cfg.hidden, exl3, &stream, opt.io_threads);
@@ -2186,7 +2264,7 @@ struct Glm5NextModel::Impl {
     void alloc_state() {
         const int qd = cfg.linear_qkv_dim();
         kda_state.resize((size_t)cfg.layers);
-        sparse_state.resize((size_t)cfg.layers);
+        sparse_state.resize((size_t)cfg.layers + 1);   // the extra slot is the layer-45 draft block
         for (int l = lb; l < le; ++l) {
             if (cfg.is_linear_attention(l)) {
                 auto& s = kda_state[(size_t)l];
@@ -2328,6 +2406,8 @@ struct Glm5NextModel::Impl {
             load_mlp(lw, lp, cfg.is_sparse_mlp(l), stream);
         }
         rt.sync();
+        // The draft block's weights and caches are allocated before the expert slab auto-sizes itself on free VRAM.
+        load_mtp(stream);
         init_expert_slab();
     }
 
@@ -3315,6 +3395,523 @@ struct Glm5NextModel::Impl {
         return best;
     }
 
+    // ------------------------------------------------------------------------------------------------------------
+    // Layer-45 NextN draft block
+    // ------------------------------------------------------------------------------------------------------------
+    static int mtp_env_int(const char* name, int dflt, int lo, int hi) {
+        const char* v = std::getenv(name);
+        if (!v || v[0] == '\0') return dflt;
+        char* end = nullptr;
+        const long x = std::strtol(v, &end, 10);
+        if (end == v || *end != '\0' || x < lo || x > hi) {
+            throw std::runtime_error(std::string("Fail-closed: ") + name + " must be an integer in " +
+                                     std::to_string(lo) + ".." + std::to_string(hi) + " (got '" + v + "')");
+        }
+        return (int)x;
+    }
+    static double mtp_env_gb(const char* name, double dflt) {
+        const char* v = std::getenv(name);
+        if (!v || v[0] == '\0') return dflt;
+        char* end = nullptr;
+        const double x = std::strtod(v, &end);
+        if (end == v || *end != '\0' || !(x >= 0.0) || x > 4096.0) {
+            throw std::runtime_error(std::string("Fail-closed: ") + name + " must be a number of GiB in 0..4096 (got '" + v + "')");
+        }
+        return x;
+    }
+
+    // Slot image of one routed expert of the block: weights, aux (FP8 scale_inv | EXL3 suh) and, for EXL3, svh, in the
+    // layout mdev_exp_ points into. EXL3 trellises are packed to the decode super-tile layout on the CPU here.
+    void mtp_build_expert_image(int e, uint8_t* dst, int pack_threads) const {
+        const SafetensorsStore& ms = *mst_;
+        const std::string ep = "model.language_model.layers." + std::to_string(cfg.layers) + ".mlp.experts." +
+                               std::to_string(e) + ".";
+        const int H = cfg.hidden, I = cfg.moe_intermediate;
+        const MtpExpertFmt& f = mfmt_;
+        auto put = [&](const std::string& base, int N, int K, uint64_t off_w, uint64_t off_aux, uint64_t off_svh,
+                       uint64_t max_w, uint64_t max_aux) {
+            if (f.exl3) {
+                const TensorView& tt = ms.get(base + ".trellis");
+                const TensorView& tu = ms.get(base + ".suh");
+                const TensorView& tv = ms.get(base + ".svh");
+                need(tt.dtype == "I16" && tt.shape.size() == 3 && tt.shape[0] == K / 16 && tt.shape[1] == N / 16,
+                     "bad draft-block expert trellis " + base);
+                const int bits2 = (int)tt.shape[2] / 8;
+                need(exl3_valid_bits2(bits2), "unsupported draft-block expert bits2 at " + base);
+                const uint64_t words_bytes = exl3_supertile_words(K, N, bits2) * 4ULL;
+                need(words_bytes <= max_w && tu.nbytes <= max_aux && tv.nbytes == (size_t)N * 2,
+                     "draft-block expert exceeds its slot: " + base);
+                std::vector<uint32_t> pack;
+                exl3_pack_supertile(reinterpret_cast<const uint16_t*>(tt.data), K, N, bits2, pack, std::max(1, pack_threads));
+                need(pack.size() * 4 == words_bytes, "draft-block expert pack size mismatch: " + base);
+                std::memcpy(dst + off_w, pack.data(), pack.size() * 4);
+                std::memcpy(dst + off_aux, tu.data, tu.nbytes);
+                std::memcpy(dst + off_svh, tv.data, tv.nbytes);
+            } else {
+                const TensorView& tw = ms.get(base + ".weight");
+                const TensorView& ts = ms.get(base + ".weight_scale_inv");
+                need(tw.dtype == "F8_E4M3" && ts.dtype == "F32", "draft-block experts need e4m3 + scale_inv: " + base);
+                need(tw.nbytes <= max_w && ts.nbytes <= max_aux, "draft-block expert exceeds its slot: " + base);
+                std::memcpy(dst + off_w, tw.data, tw.nbytes);
+                std::memcpy(dst + off_aux, ts.data, ts.nbytes);
+            }
+        };
+        put(ep + "gate_proj", I, H, f.off_g_w, f.off_g_aux, f.off_g_svh, f.max_gu_w, f.max_gu_aux);
+        put(ep + "up_proj", I, H, f.off_u_w, f.off_u_aux, f.off_u_svh, f.max_gu_w, f.max_gu_aux);
+        put(ep + "down_proj", H, I, f.off_d_w, f.off_d_aux, f.off_d_svh, f.max_d_w, f.max_d_aux);
+    }
+
+    void mtp_init_experts(const std::string& lp) {
+        const SafetensorsStore& ms = *mst_;
+        const int H = cfg.hidden, I = cfg.moe_intermediate, E = cfg.routed_experts;
+        MtpExpertFmt& f = mfmt_;
+        f = MtpExpertFmt{};
+        f.exl3 = mtp_exl3_;
+        mmeta_.assign((size_t)E, MtpExpertMeta{});
+        for (int e = 0; e < E; ++e) {
+            const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
+            MtpExpertMeta& m = mmeta_[(size_t)e];
+            if (f.exl3) {
+                auto scan = [&](const std::string& p, int N, int K, uint64_t& mw, int& bits2) {
+                    const TensorView& tt = ms.get(p + ".trellis");
+                    need(tt.shape.size() == 3 && tt.shape[2] % 8 == 0, "bad draft-block expert trellis " + p);
+                    bits2 = (int)tt.shape[2] / 8;
+                    need(exl3_valid_bits2(bits2), "unsupported draft-block expert bits2 at " + p);
+                    mw = std::max<uint64_t>(mw, exl3_supertile_words(K, N, bits2) * 4ULL);
+                };
+                scan(ep + "gate_proj", I, H, f.max_gu_w, m.g_bits2);
+                scan(ep + "up_proj", I, H, f.max_gu_w, m.u_bits2);
+                scan(ep + "down_proj", H, I, f.max_d_w, m.d_bits2);
+                f.max_gu_aux = std::max<uint64_t>(f.max_gu_aux, (uint64_t)H * 2ULL);
+                f.max_d_aux = std::max<uint64_t>(f.max_d_aux, (uint64_t)I * 2ULL);
+            } else {
+                const TensorView& gw = ms.get(ep + "gate_proj.weight");
+                const TensorView& gs = ms.get(ep + "gate_proj.weight_scale_inv");
+                const TensorView& dw = ms.get(ep + "down_proj.weight");
+                const TensorView& ds = ms.get(ep + "down_proj.weight_scale_inv");
+                f.max_gu_w = std::max<uint64_t>(f.max_gu_w, gw.nbytes);
+                f.max_gu_aux = std::max<uint64_t>(f.max_gu_aux, gs.nbytes);
+                f.max_d_w = std::max<uint64_t>(f.max_d_w, dw.nbytes);
+                f.max_d_aux = std::max<uint64_t>(f.max_d_aux, ds.nbytes);
+            }
+        }
+        uint64_t off = 0;
+        const uint64_t gu_svh = f.exl3 ? align256((uint64_t)I * 2ULL) : 0;
+        const uint64_t d_svh = f.exl3 ? align256((uint64_t)H * 2ULL) : 0;
+        f.off_g_w = off;   off += align256(f.max_gu_w);
+        f.off_g_aux = off; off += align256(f.max_gu_aux);
+        f.off_g_svh = off; off += gu_svh;
+        f.off_u_w = off;   off += align256(f.max_gu_w);
+        f.off_u_aux = off; off += align256(f.max_gu_aux);
+        f.off_u_svh = off; off += gu_svh;
+        f.off_d_w = off;   off += align256(f.max_d_w);
+        f.off_d_aux = off; off += align256(f.max_d_aux);
+        f.off_d_svh = off; off += d_svh;
+        f.stride = align256(off);
+
+        // VRAM LRU cache.
+        const uint64_t vram_mb = (uint64_t)mtp_env_int("XE_GLM5_MTP_VRAM_MB", opt.mtp_vram_mb, 64, 65536);
+        int slots = (int)std::min<uint64_t>((uint64_t)E, (vram_mb << 20) / f.stride);
+        slots = std::max(slots, std::min(E, std::max(cfg.experts_per_token, 1)));
+        mdev_slots_ = slots;
+        mdev_bytes_ = (uint64_t)slots * f.stride;
+        mdev_ = rt.alloc_device((size_t)mdev_bytes_, 4096);
+        mdev_exp_.assign((size_t)slots, DevExpert{});
+        mdev_slot_expert_.assign((size_t)slots, -1);
+        mdev_expert_slot_.assign((size_t)E, -1);
+        mdev_tick_.assign((size_t)slots, 0);
+        for (int sl = 0; sl < slots; ++sl) {
+            uint8_t* sb = static_cast<uint8_t*>(mdev_) + (uint64_t)sl * f.stride;
+            DevExpert& de = mdev_exp_[(size_t)sl];
+            if (f.exl3) {
+                de.g.kind = de.u.kind = de.d.kind = G5Linear::Kind::EXL3;
+                de.g.N = I; de.g.K = H; de.g.pack = sb + f.off_g_w; de.g.suh = sb + f.off_g_aux; de.g.svh = sb + f.off_g_svh;
+                de.u.N = I; de.u.K = H; de.u.pack = sb + f.off_u_w; de.u.suh = sb + f.off_u_aux; de.u.svh = sb + f.off_u_svh;
+                de.d.N = H; de.d.K = I; de.d.pack = sb + f.off_d_w; de.d.suh = sb + f.off_d_aux; de.d.svh = sb + f.off_d_svh;
+            } else {
+                de.g.kind = de.u.kind = de.d.kind = G5Linear::Kind::FP8;
+                de.g.N = I; de.g.K = H; de.g.w = sb + f.off_g_w; de.g.scales = sb + f.off_g_aux;
+                de.u.N = I; de.u.K = H; de.u.w = sb + f.off_u_w; de.u.scales = sb + f.off_u_aux;
+                de.d.N = H; de.d.K = I; de.d.w = sb + f.off_d_w; de.d.scales = sb + f.off_d_aux;
+            }
+        }
+
+        // Pinned host images: every expert unless XE_GLM5_MTP_HOST_GB (or the option) caps them; the rest are read
+        // from the checkpoint on demand through one staging buffer.
+        const double host_gb = mtp_env_gb("XE_GLM5_MTP_HOST_GB",
+                                          opt.mtp_host_bytes ? (double)opt.mtp_host_bytes / (double)GiB : 0.0);
+        const uint64_t host_cap = host_gb > 0.0 ? (uint64_t)(host_gb * (double)GiB) : (uint64_t)E * f.stride;
+        mhost_n_ = (int)std::min<uint64_t>((uint64_t)E, host_cap / f.stride);
+        mhost_chunk_experts_ = (int)std::max<uint64_t>(1, (1ULL << 31) / f.stride);
+        for (int done = 0; done < mhost_n_; done += mhost_chunk_experts_) {
+            const int n = std::min(mhost_chunk_experts_, mhost_n_ - done);
+            mhost_chunks_.push_back(static_cast<uint8_t*>(rt.alloc_host((size_t)n * (size_t)f.stride, 4096)));
+        }
+        mcold_stage_ = static_cast<uint8_t*>(rt.alloc_host((size_t)f.stride, 4096));
+        if (mhost_n_ > 0) {
+            ColdReadPool pool((size_t)std::max(1, std::min(8, opt.io_threads * 2)));
+            pool.run((size_t)mhost_n_, [&](size_t e) {
+                mtp_build_expert_image((int)e, mtp_host_ptr((int)e), 1);
+            });
+            if (mst_ != &st) mst_->drop_pages();  // the sidecar is only a staging source once the images are pinned
+        }
+        std::fprintf(stderr,
+                     "[glm5_next] layer-%d draft block: %s experts, %d/%d VRAM slots (%.2f GiB, %.1f MiB/slot) | "
+                     "host images %d/%d (%.2f GiB)\n",
+                     cfg.layers, f.exl3 ? "EXL3" : "FP8", slots, E, (double)mdev_bytes_ / (double)GiB,
+                     (double)f.stride / (1024.0 * 1024.0), mhost_n_, E, (double)mhost_n_ * (double)f.stride / (double)GiB);
+    }
+
+    uint8_t* mtp_host_ptr(int e) const {
+        return mhost_chunks_[(size_t)(e / mhost_chunk_experts_)] + (uint64_t)(e % mhost_chunk_experts_) * mfmt_.stride;
+    }
+
+    void load_mtp(SafetensorsStore::H2DStream& stream) {
+        if (le != cfg.layers || opt.mtp_disable) return;
+        const bool bundled = cfg.has_mtp();
+        const bool sidecar = !opt.mtp_weights_dir.empty();
+        if (!bundled && !sidecar) return;
+        need(!(bundled && sidecar), "an --mtp-weights sidecar cannot be combined with a checkpoint that keeps layer " +
+                                        std::to_string(cfg.layers));
+        mtp_exl3_ = bundled && exl3;
+        if (sidecar) {
+            mtp_st_.open_dir(opt.mtp_weights_dir);
+            mst_ = &mtp_st_;
+        } else {
+            mst_ = &st;
+        }
+        const SafetensorsStore& ms = *mst_;
+        const int H = cfg.hidden;
+        const std::string lp = "model.language_model.layers." + std::to_string(cfg.layers) + ".";
+        mtp_seq_ = Glm5MtpSeq(mtp_env_int("XE_GLM5_MTP_CONTEXT", opt.mtp_context, 1, kGlm5MtpMaxContext), kMtpRows);
+        mtp_eh_ = load_bf16_linear(rt, ms, lp + "eh_proj", H, 2 * H, &stream);
+        mtp_enorm_ = upload_bf16_tensor(rt, ms.get(lp + "enorm.weight"));
+        mtp_hnorm_ = upload_bf16_tensor(rt, ms.get(lp + "hnorm.weight"));
+        mtp_head_norm_ = upload_bf16_tensor(rt, ms.get(lp + "shared_head.norm.weight"));
+        mtp_lw_.input_norm = upload_bf16_tensor(rt, ms.get(lp + "input_layernorm.weight"));
+        mtp_lw_.post_norm = upload_bf16_tensor(rt, ms.get(lp + "post_attention_layernorm.weight"));
+        load_sparse_from(ms, /*exl3=*/false, mtp_lw_, lp, stream);
+        // Shared experts + router; the routed experts are cached separately (mtp_init_experts).
+        load_mlp_from(ms, mtp_exl3_, mtp_lw_, lp, /*sparse=*/true, stream);
+        mtp_init_experts(lp);
+
+        // Per-block state: MLA latent rows, compressed indexer keys and their staging tail (same shapes as a backbone
+        // sparse layer). Rows are addressed by the block's own local position.
+        auto& s = sparse_state[(size_t)cfg.layers];
+        s.kv = rt.alloc_device((size_t)opt.max_seq_len * cfg.kv_lora_rank * 2, 64);
+        s.ix_keys = rt.alloc_device(((size_t)opt.max_seq_len / cfg.index_kpool + 2) * cfg.index_head_dim * 2, 64);
+        s.stage_k = rt.alloc_device((size_t)(cfg.index_kpool + kMaxPrefill) * cfg.index_head_dim * 2, 64);
+        s.stage_g = rt.alloc_device((size_t)(cfg.index_kpool + kMaxPrefill) * cfg.index_head_dim * 4, 64);
+        rt.memset_zero(s.kv, (size_t)opt.max_seq_len * cfg.kv_lora_rank * 2);
+        rt.memset_zero(s.ix_keys, ((size_t)opt.max_seq_len / cfg.index_kpool + 2) * cfg.index_head_dim * 2);
+        const size_t tail_rows = (size_t)std::max(1, cfg.index_kpool - 1);
+        mtp_tail_k_bak_ = rt.alloc_device(tail_rows * (size_t)cfg.index_head_dim * 2, 64);
+        mtp_tail_g_bak_ = rt.alloc_device(tail_rows * (size_t)cfg.index_head_dim * 4, 64);
+
+        const size_t R = (size_t)mtp_seq_.ring_rows();
+        mtp_ring_ = rt.alloc_device(R * (size_t)H * 2, 64);
+        mtp_hin_ = rt.alloc_device((size_t)kMtpRows * H * 2, 64);
+        mtp_emb_dev_ = rt.alloc_device((size_t)kMtpRows * H * 2, 64);
+        mtp_cat_ = rt.alloc_device((size_t)kMtpRows * 2 * H * 2, 64);
+        mtp_x_ = rt.alloc_device((size_t)kMtpRows * H * 2, 64);
+        mtp_x2_ = rt.alloc_device((size_t)kMtpRows * H * 2, 64);
+        mtp_hout_ = rt.alloc_device((size_t)kMtpRows * H * 2, 64);
+        mtp_hlast_ = rt.alloc_device((size_t)H * 2, 64);
+        mtp_emb_host_ = rt.alloc_host((size_t)kMtpRows * H * 2, 64);
+        rt.sync();
+        mtp_on_ = true;
+    }
+
+    void free_mtp() {
+        for (uint8_t* c : mhost_chunks_) {
+            if (c) rt.free_host(c);
+        }
+        mhost_chunks_.clear();
+        if (mcold_stage_) { rt.free_host(mcold_stage_); mcold_stage_ = nullptr; }
+        if (mtp_emb_host_) { rt.free_host(mtp_emb_host_); mtp_emb_host_ = nullptr; }
+        if (mdev_) { rt.free_device(mdev_, (size_t)mdev_bytes_); mdev_ = nullptr; }
+    }
+
+    void mtp_reset_indexer_state() {
+        auto& s = sparse_state[(size_t)cfg.layers];
+        s.compressed_rows = 0;
+        s.tail_len = 0;
+    }
+
+    // Residency of one wave of routed experts (<= mdev_slots_ distinct): VRAM hit, pinned host image, or a staged
+    // checkpoint read. All uploads are queued in order with the compute on the same list.
+    void mtp_ensure_experts(const std::vector<int>& batch, std::vector<int>& slots_out) {
+        need((int)batch.size() <= mdev_slots_, "draft-block expert wave exceeds the VRAM cache");
+        slots_out.assign(batch.size(), -1);
+        std::vector<char> pinned((size_t)mdev_slots_, 0);
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const int s = mdev_expert_slot_[(size_t)batch[i]];
+            if (s >= 0) {
+                slots_out[i] = s;
+                pinned[(size_t)s] = 1;
+                mdev_tick_[(size_t)s] = ++mdev_clock_;
+                ++mtp_stat_hits_;
+            }
+        }
+        for (size_t i = 0; i < batch.size(); ++i) {
+            if (slots_out[i] >= 0) continue;
+            int victim = -1;
+            uint64_t best = UINT64_MAX;
+            for (int s = 0; s < mdev_slots_; ++s) {
+                if (pinned[(size_t)s]) continue;
+                if (mdev_slot_expert_[(size_t)s] < 0) { victim = s; break; }
+                if (mdev_tick_[(size_t)s] < best) { best = mdev_tick_[(size_t)s]; victim = s; }
+            }
+            need(victim >= 0, "draft-block expert cache has no free slot");
+            const int old = mdev_slot_expert_[(size_t)victim];
+            if (old >= 0) mdev_expert_slot_[(size_t)old] = -1;
+            const int e = batch[i];
+            uint8_t* dst = static_cast<uint8_t*>(mdev_) + (uint64_t)victim * mfmt_.stride;
+            if (e < mhost_n_) {
+                rt.h2d(dst, mtp_host_ptr(e), (size_t)mfmt_.stride);
+                ++mtp_stat_host_;
+            } else {
+                rt.sync();  // the staging buffer is reused
+                mtp_build_expert_image(e, mcold_stage_, std::max(1, opt.io_threads));
+                rt.h2d(dst, mcold_stage_, (size_t)mfmt_.stride);
+                rt.sync();
+                ++mtp_stat_cold_;
+            }
+            DevExpert& de = mdev_exp_[(size_t)victim];
+            de.g.bits2 = mmeta_[(size_t)e].g_bits2;
+            de.u.bits2 = mmeta_[(size_t)e].u_bits2;
+            de.d.bits2 = mmeta_[(size_t)e].d_bits2;
+            mdev_slot_expert_[(size_t)victim] = e;
+            mdev_expert_slot_[(size_t)e] = victim;
+            mdev_tick_[(size_t)victim] = ++mdev_clock_;
+            pinned[(size_t)victim] = 1;
+            slots_out[i] = victim;
+        }
+    }
+
+    // The block's MoE: sigmoid router, shared expert and the routed experts, one expert at a time over the rows that
+    // selected it (same accumulation order as the backbone's general path).
+    void mtp_sparse_mlp(const LayerW& lw, const void* x, void* out, int M) {
+        const int topk = cfg.experts_per_token;
+        const int P = M * topk;
+        const int E = cfg.routed_experts;
+        const int H = cfg.hidden;
+        launch_router(x, route_logits, M, lw);
+        auto* ids_p = static_cast<int32_t*>(route_ids_h);
+        auto* w_p = static_cast<float*>(route_w_h);
+        rt.d2h(ids_p, route_ids, (size_t)P * 4);
+        rt.d2h(w_p, route_w, (size_t)P * 4);
+        shared_mlp(lw, x, x4, M);
+        rt.sync();
+        for (int p = 0; p < P; ++p) need(ids_p[p] >= 0 && ids_p[p] < E, "draft-block router id outside expert range");
+        (void)w_p;
+        rt.memset_zero(moe_acc, (size_t)M * H * 4);
+        std::vector<std::vector<int>> rows_by_expert((size_t)E);
+        std::vector<int> uniq;
+        for (int m = 0; m < M; ++m) {
+            for (int k = 0; k < topk; ++k) {
+                const int v = ids_p[(size_t)m * (size_t)topk + (size_t)k];
+                auto& rv = rows_by_expert[(size_t)v];
+                if (rv.empty()) uniq.push_back(v);
+                if (rv.empty() || rv.back() != m) rv.push_back(m);
+            }
+        }
+        std::sort(uniq.begin(), uniq.end());
+        const size_t row_bytes = (size_t)H * 2;
+        std::vector<int> wave, wave_slots;
+        for (size_t i0 = 0; i0 < uniq.size(); i0 += (size_t)mdev_slots_) {
+            const size_t i1 = std::min(uniq.size(), i0 + (size_t)mdev_slots_);
+            wave.assign(uniq.begin() + (ptrdiff_t)i0, uniq.begin() + (ptrdiff_t)i1);
+            mtp_ensure_experts(wave, wave_slots);
+            for (size_t bi = 0; bi < wave.size(); ++bi) {
+                const int e = wave[bi];
+                const DevExpert& ep = mdev_exp_[(size_t)wave_slots[bi]];
+                const auto& rv = rows_by_expert[(size_t)e];
+                const int ke = (int)rv.size();
+                if (ke == M) {
+                    expert_forward(ep, x, big1, M);
+                } else if (ke == 1) {
+                    const size_t off = (size_t)rv[0] * row_bytes;
+                    expert_forward(ep, (const uint8_t*)x + off, x3, 1);
+                    rt.d2d((uint8_t*)big1 + off, x3, row_bytes);
+                } else {
+                    for (int j = 0; j < ke; ++j) {
+                        rt.d2d((uint8_t*)x1 + (size_t)j * row_bytes, (const uint8_t*)x + (size_t)rv[(size_t)j] * row_bytes,
+                               row_bytes);
+                    }
+                    expert_forward(ep, x1, x3, ke);
+                    for (int j = 0; j < ke; ++j) {
+                        rt.d2d((uint8_t*)big1 + (size_t)rv[(size_t)j] * row_bytes, (const uint8_t*)x3 + (size_t)j * row_bytes,
+                               row_bytes);
+                    }
+                }
+                rt.launch(k_.moe_acc_expert, (uint32_t)((H + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                          moe_acc, big1, route_ids, route_w, e, topk, H);
+            }
+        }
+        rt.launch(k_.moe_finish_shared, (uint32_t)((M * H + 255) / 256), 1u, 1u, 256u, 1u, 1u, moe_acc, x4, out, M * H);
+    }
+
+    void mtp_rmsnorm_strided(const void* x, const void* w, void* y, int rows, int N, int x_stride, int y_stride) {
+        rt.launch(rows <= 16 ? k_.rmsnorm_small : k_.rmsnorm, (uint32_t)rows, 1u, 1u, 128u, 1u, 1u,
+                  x, w, y, N, x_stride, y_stride, cfg.rms_norm_eps);
+    }
+
+    // out = a + b (BF16, FP32 sum, one rounding): the residual add of the plain-residual draft block.
+    void mtp_residual_add(const void* a, const void* b, void* out, int M) {
+        const int n = M * cfg.hidden;
+        rt.launch(k_.bf16_to_f32, (uint32_t)((n + 255) / 256), 1u, 1u, 256u, 1u, 1u, a, moe_acc, n);
+        rt.launch(k_.moe_finish_shared, (uint32_t)((n + 255) / 256), 1u, 1u, 256u, 1u, 1u, moe_acc, b, out, n);
+    }
+
+    // One draft-block call over M rows. tokens[i] = t_{p+1}, h_dev row i = backbone (or drafted) hidden state at p,
+    // local_pos = the block's own position of row 0. The block output (pre shared_head norm) lands in mtp_hout_.
+    void mtp_run_rows(const int32_t* tokens, const void* h_dev, int M, int local_pos) {
+        const int H = cfg.hidden;
+        need(mtp_on_ && M >= 1 && M <= kMtpRows, "draft-block rows outside 1.." + std::to_string(kMtpRows));
+        need(local_pos >= 0 && local_pos + M <= opt.max_seq_len, "draft-block position outside max_seq");
+        const TensorView& emb = st.get("model.language_model.embed_tokens.weight");
+        auto* eh = static_cast<uint8_t*>(mtp_emb_host_);
+        for (int i = 0; i < M; ++i) {
+            need(tokens[i] >= 0 && tokens[i] < cfg.vocab, "draft-block token id outside the vocabulary");
+            std::memcpy(eh + (size_t)i * (size_t)H * 2, emb.data + (size_t)tokens[i] * (size_t)H * 2, (size_t)H * 2);
+        }
+        rt.h2d(mtp_emb_dev_, eh, (size_t)M * H * 2);
+        mtp_rmsnorm_strided(mtp_emb_dev_, mtp_enorm_, mtp_cat_, M, H, H, 2 * H);
+        mtp_rmsnorm_strided(h_dev, mtp_hnorm_, (uint8_t*)mtp_cat_ + (size_t)H * 2, M, H, H, 2 * H);
+        launch_linear(mtp_eh_, mtp_cat_, mtp_x_, M);
+        rmsnorm(mtp_x_, mtp_lw_.input_norm, x2, M, H);
+        rollback_snapshot_this_call_ = false;
+        sparse_forward(cfg.layers, mtp_lw_, x2, x3, M, local_pos);
+        mtp_residual_add(mtp_x_, x3, mtp_x2_, M);
+        rmsnorm(mtp_x2_, mtp_lw_.post_norm, x2, M, H);
+        mtp_sparse_mlp(mtp_lw_, x2, x3, M);
+        mtp_residual_add(mtp_x2_, x3, mtp_hout_, M);
+    }
+
+    // Greedy token of the block output row `h_row` (device [H] BF16): shared_head norm, then the backbone's lm_head.
+    int mtp_argmax(const void* h_row) {
+        const int H = cfg.hidden;
+        mtp_rmsnorm_strided(h_row, mtp_head_norm_, x2, 1, H, H, H);
+        launch_linear(lm_head, x2, logits_dev, 1, true);
+        auto* host = static_cast<float*>(logits_host);
+        rt.d2h(host, logits_dev, (size_t)cfg.vocab * 4);
+        rt.sync();
+        int best = 0;
+        float bv = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < cfg.vocab; ++i) {
+            if (host[i] > bv) { bv = host[i]; best = i; }
+        }
+        return best;
+    }
+
+    void mtp_begin(int n_prompt) {
+        if (!mtp_on_) return;
+        mtp_seq_.begin(n_prompt);
+        mtp_capture_ = true;
+        mtp_cache_pos_ = -1;
+        mtp_reset_indexer_state();
+    }
+
+    // Copy the collapsed (mHC-mean) pre-norm hidden state of the newest rows into the ring. Runs after the last layer
+    // of a forward on the final stage; the rows are exactly the ones lm_head reads.
+    void mtp_capture(int M, int start_pos) {
+        if (!mtp_on_ || !mtp_capture_ || !mtp_seq_.active()) return;
+        Glm5MtpSeq::Seg seg[2];
+        const int n = mtp_seq_.plan_capture(start_pos, M, seg);
+        const int H = cfg.hidden;
+        for (int i = 0; i < n; ++i) {
+            rt.launch(k_.hc_mean, (uint32_t)((H + 255) / 256), (uint32_t)seg[i].n, 1u, 256u, 1u, 1u,
+                      (const uint8_t*)x_hc + (size_t)seg[i].row * kHc * (size_t)H * 2,
+                      (uint8_t*)mtp_ring_ + (size_t)seg[i].slot * (size_t)H * 2, H, kHc);
+        }
+    }
+
+    int mtp_propose_impl(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out) {
+        need(mtp_on_, "draft block not loaded");
+        need(mtp_seq_.active(), "draft-block proposal needs prefill with capture_mtp=true on this sequence");
+        need(pos >= 1 && (int)hist.size() == pos + 1, "draft-block history must hold pos + 1 tokens");
+        k = std::min(std::clamp(k, 1, kGlm5MtpMaxK), opt.max_seq_len - pos - 1);
+        if (k < 1) return 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int H = cfg.hidden;
+        ++mtp_stat_props_;
+        const Glm5MtpSeq::Plan plan = mtp_seq_.plan_catchup(pos);
+        if (plan.restart) {
+            mtp_reset_indexer_state();
+            mtp_cache_pos_ = -1;
+            ++mtp_stat_restarts_;
+        }
+        int d1 = -1;
+        if (plan.cached) {
+            need(mtp_cache_pos_ == pos, "draft-block cached proposal is stale");
+            d1 = mtp_cache_d1_;
+            ++mtp_stat_cached_;
+        } else {
+            for (size_t bi = 0; bi < plan.batches.size(); ++bi) {
+                const Glm5MtpSeq::Batch& b = plan.batches[bi];
+                for (int si = 0; si < b.n_src; ++si) {
+                    const Glm5MtpSeq::Seg& g = b.src[si];
+                    rt.d2d((uint8_t*)mtp_hin_ + (size_t)g.row * (size_t)H * 2,
+                           (const uint8_t*)mtp_ring_ + (size_t)g.slot * (size_t)H * 2, (size_t)g.n * (size_t)H * 2);
+                }
+                mtp_run_rows(hist.data() + b.first_pos + 1, mtp_hin_, b.rows, b.local_pos);
+                mtp_stat_rows_ += (uint64_t)b.rows;
+            }
+            // The last catch-up row is the committed position pos - 1: its output predicts the token after hist[pos].
+            const uint8_t* last = (const uint8_t*)mtp_hout_ + (size_t)(plan.batches.back().rows - 1) * (size_t)H * 2;
+            rt.d2d(mtp_hlast_, last, (size_t)H * 2);
+            d1 = mtp_argmax(mtp_hlast_);
+            mtp_seq_.commit(plan);
+            mtp_cache_pos_ = pos;
+            mtp_cache_d1_ = d1;
+        }
+        out.push_back(d1);
+        int produced = 1;
+        if (k > 1) {
+            // Speculative steps write rows past the committed ones from drafted hidden states and advance the indexer's
+            // compression state; snapshot that state and restore it, so the next catch-up starts from the committed rows.
+            auto& s = sparse_state[(size_t)cfg.layers];
+            const int snap_tail = s.tail_len, snap_comp = s.compressed_rows;
+            const size_t tail_rows = (size_t)std::max(1, cfg.index_kpool - 1);
+            const size_t D = (size_t)cfg.index_head_dim;
+            rt.d2d(mtp_tail_k_bak_, s.stage_k, tail_rows * D * 2);
+            rt.d2d(mtp_tail_g_bak_, s.stage_g, tail_rows * D * 4);
+            const void* h_prev = mtp_hlast_;
+            int32_t tok = d1;
+            const int local0 = pos - plan.base;
+            for (int step = 2; step <= k; ++step) {
+                mtp_run_rows(&tok, h_prev, 1, local0 + step - 2);
+                ++mtp_stat_steps_;
+                tok = mtp_argmax(mtp_hout_);
+                h_prev = mtp_hout_;
+                out.push_back(tok);
+                ++produced;
+            }
+            rt.d2d(s.stage_k, mtp_tail_k_bak_, tail_rows * D * 2);
+            rt.d2d(s.stage_g, mtp_tail_g_bak_, tail_rows * D * 4);
+            s.tail_len = snap_tail;
+            s.compressed_rows = snap_comp;
+            rt.sync();
+        }
+        mtp_stat_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return produced;
+    }
+
+    std::string mtp_stats_string() const {
+        if (!mtp_on_) return "";
+        char buf[384];
+        std::snprintf(buf, sizeof(buf),
+                      "proposals=%llu cached=%llu catchup_rows=%llu spec_steps=%llu restarts=%llu "
+                      "expert_vram_hits=%llu host_uploads=%llu cold_reads=%llu mean_ms=%.2f",
+                      (unsigned long long)mtp_stat_props_, (unsigned long long)mtp_stat_cached_,
+                      (unsigned long long)mtp_stat_rows_, (unsigned long long)mtp_stat_steps_,
+                      (unsigned long long)mtp_stat_restarts_, (unsigned long long)mtp_stat_hits_,
+                      (unsigned long long)mtp_stat_host_, (unsigned long long)mtp_stat_cold_,
+                      mtp_stat_props_ ? mtp_stat_ms_ / (double)mtp_stat_props_ : 0.0);
+        return buf;
+    }
+
     int forward_impl(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
                      std::vector<float>* logits, bool all_logits) {
         const int M = (int)tokens.size();
@@ -3369,6 +3966,7 @@ struct Glm5NextModel::Impl {
             }
             return -1;
         }
+        mtp_capture(M, start_pos);
         const int tok = finish_logits(M, logits, all_logits);
         if (rollback_snapshot_this_call_) {
             snap_valid_ = true;
@@ -3379,7 +3977,7 @@ struct Glm5NextModel::Impl {
 
     void rollback_impl(int keep_pos) {
         if (!rollback_enabled_) {
-            throw std::runtime_error("Fail-closed glm5_next: rollback requires XE_GLM5_SOLOSPEC=1");
+            throw std::runtime_error("Fail-closed glm5_next: rollback needs the verify snapshots (Glm5NextOptions::rollback, or XE_GLM5_SOLOSPEC=1)");
         }
         if (!snap_valid_) {
             throw std::runtime_error("Fail-closed glm5_next: rollback without a verify snapshot");
@@ -3441,6 +4039,10 @@ struct Glm5NextModel::Impl {
     }
 
     void reset_state() {
+        mtp_seq_.reset();
+        mtp_capture_ = false;
+        mtp_cache_pos_ = -1;
+        if (mtp_on_) mtp_reset_indexer_state();
         const int qd = cfg.linear_qkv_dim();
         for (int l = lb; l < le; ++l) {
             if (cfg.is_linear_attention(l)) {
@@ -3544,6 +4146,16 @@ int Glm5NextModel::forward_stage(const std::vector<int32_t>& tokens, int start_p
 
 void Glm5NextModel::rollback(int keep_pos) { impl_->rollback_impl(keep_pos); }
 
+bool Glm5NextModel::has_mtp() const { return impl_->mtp_on_; }
+
+void Glm5NextModel::mtp_begin(int n_prompt) { impl_->mtp_begin(n_prompt); }
+
+int Glm5NextModel::mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts) {
+    return impl_->mtp_propose_impl(hist, pos, k, out_drafts);
+}
+
+std::string Glm5NextModel::mtp_stats() const { return impl_->mtp_stats_string(); }
+
 void Glm5NextModel::reset() { impl_->reset_state(); }
 
 void Glm5NextModel::prepare_prefill_rows(int rows) { impl_->ensure_scratch_for(rows); }
@@ -3602,6 +4214,16 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
         mo.layer_end = stage + 1 == pp ? cfg.layers : pp2_split;
         if (pp == 1) { mo.layer_begin = 0; mo.layer_end = cfg.layers; }
         stages_.push_back(std::make_unique<Glm5NextModel>(*runtimes_.back(), model_dir, mo));
+    }
+    // Community EXL3 repacks stripped layer 45. Tell the user how to get the draft block back (MIT-licensed upstream).
+    const char* quiet = std::getenv("XE_GLM5_NO_TIPS");
+    if (!has_mtp() && !cfg.has_mtp() && opt.model.mtp_weights_dir.empty() && !opt.model.mtp_disable && !(quiet && quiet[0] == '1')) {
+        std::fprintf(stderr,
+                     "[glm5_next] tip: no layer-%d draft block in this checkpoint. Unlock layer-45 MTP speculative decoding: "
+                     "python3 tools/extract_glm5_mtp_sidecar.py --out <dir>, then --mtp-weights <dir> --mtp-k 3 "
+                     "(zai-org/GLM-5.3-Flash is MIT licensed, so the extracted sidecar is redistributable; "
+                     "silence with XE_GLM5_NO_TIPS=1)\n",
+                     cfg.layers);
     }
 }
 
@@ -3671,10 +4293,20 @@ int Glm5NextPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::
     return tok;
 }
 
+bool Glm5NextPipeline::has_mtp() const { return !stages_.empty() && stages_.back()->has_mtp(); }
+
+int Glm5NextPipeline::mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts) {
+    if (!has_mtp()) throw std::runtime_error("Fail-closed glm5_next: no layer-45 draft block is loaded");
+    return stages_.back()->mtp_propose(hist, pos, k, out_drafts);
+}
+
+std::string Glm5NextPipeline::mtp_stats() const { return has_mtp() ? stages_.back()->mtp_stats() : std::string(); }
+
 int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std::vector<float>* logits,
-                              bool, const std::function<bool()>& abort_fn) {
+                              bool capture_mtp, const std::function<bool()>& abort_fn) {
     if (prompt.empty()) throw std::runtime_error("glm5_next: empty prompt");
     reset();
+    if (capture_mtp && has_mtp()) stages_.back()->mtp_begin((int)prompt.size());
     const int n_prompt = (int)prompt.size();
     int step = (chunk <= 0) ? Glm5NextModel::kMaxPrefill : std::min(chunk, Glm5NextModel::kMaxPrefill);
     step = std::min(step, n_prompt);
@@ -3767,6 +4399,7 @@ void Glm5NextPipeline::reset() {
 
 std::string Glm5NextPipeline::describe() const {
     std::string out = stages_.front()->describe() + " pp=" + std::to_string(num_stages());
+    if (has_mtp()) out += " mtp=layer" + std::to_string(config().layers);
     for (size_t i = 0; i < stages_.size(); ++i) {
         out += " | s" + std::to_string(i) + "=[" + std::to_string(stages_[i]->layer_begin()) + "," +
                std::to_string(stages_[i]->layer_end()) + ")";

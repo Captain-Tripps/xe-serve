@@ -39,6 +39,7 @@
 #include "checkpoint_inspect.hpp"
 #include "deepseek_v41_model.hpp"
 #include "glm5_next_engine.hpp"
+#include "glm5_spec.hpp"
 #include "cli_config.hpp"
 #include "env_num.hpp"
 #include "cli_repl.hpp"
@@ -6464,48 +6465,10 @@ static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const st
         [] {});
 }
 
-// Echo/suffix drafter used by the opt-in GLM-5.3 SoloSpec verify loop: finds the most recent matching
-// suffix of the history (windowed) and copies the tokens that followed it.
-static int glm5_solospec_propose(const std::vector<int>& hist, int max_k, std::vector<int>& out) {
-    out.clear();
-    const int n = (int)hist.size();
-    if (max_k <= 0 || n < 2) return 0;
-    const int window = 4096;
-    const int start = std::max(0, n - window);
-    const int max_order = std::min(8, n - 1);
-    int match_order = 0, match_pos = -1;
-    for (int order = max_order; order >= 1 && match_order == 0; --order) {
-        const int base = n - order;
-        for (int p = base - order; p >= start; --p) {
-            if (hist[(size_t)p] != hist[(size_t)base]) continue;
-            bool ok = true;
-            for (int j = 1; j < order; ++j) {
-                if (hist[(size_t)(p + j)] != hist[(size_t)(base + j)]) { ok = false; break; }
-            }
-            if (ok) { match_order = order; match_pos = p; break; }
-        }
-        if (match_order == 0) {
-            for (int p = base - 1; p >= start; --p) {
-                if (hist[(size_t)p] != hist[(size_t)base]) continue;
-                bool ok = true;
-                for (int j = 1; j < order; ++j) {
-                    if (hist[(size_t)(p + j)] != hist[(size_t)(base + j)]) { ok = false; break; }
-                }
-                if (ok) { match_order = order; match_pos = p; break; }
-            }
-        }
-    }
-    if (match_order == 0) return 0;
-    const int src = match_pos + match_order;
-    const int avail = n - src;
-    const int take = std::min({max_k, avail, 15});
-    for (int i = 0; i < take; ++i) out.push_back(hist[(size_t)(src + i)]);
-    return take;
-}
-
-// GLM-5.3-Flash serial pipeline session. The engine is batch-1 like DeepSeek-V4.1; self-speculative
-// MTP is fail-closed off in this correctness slice, so every decode row is a serial target-model step.
-// XE_GLM5_SOLOSPEC=1 enables the opt-in echo-memory suffix verifier (M = 1..16 exact rows).
+// GLM-5.3-Flash session. The engine is batch-1 like DeepSeek-V4.1. After the prefill the decode is the exact
+// speculative driver of src/glm5_spec.hpp: SoloSpec's echo memory and the layer-45 draft block propose, one target
+// pass verifies, and every emitted token is the one serial decoding would emit (ndiff = 0, same sampler stream).
+// Requests with a grammar, a thinking budget or logprobs take the plain serial loop.
 static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
                             const std::vector<int>& prompt,
                             int max_tokens,
@@ -6514,6 +6477,7 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
                             const std::set<int>& eos_ids,
                             const xe2::SamplingParams& sp,
                             const std::string& dump_logits_path,
+                            const xe2::Glm5SpecPlan& spec_plan,
                             const SessionIO& io = {}) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab;
@@ -6524,35 +6488,24 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
     }
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool want_logits = do_sample || !dump_logits_path.empty();
-    bool solo_on = false;
-    int solo_max_k = 4;
-    if (const char* e = std::getenv("XE_GLM5_SOLOSPEC")) {
-        if (e[0] != '\0') {
-            const std::string v(e);
-            if (v == "1") solo_on = true;
-            else if (v != "0") throw std::runtime_error("XE_GLM5_SOLOSPEC must be 0 or 1 (got '" + v + "')");
-        }
-    }
-    if (solo_on) {
-        if (const char* k = std::getenv("XE_GLM5_SOLOSPEC_K")) {
-            if (k[0] != '\0') {
-                char* end = nullptr;
-                const long val = std::strtol(k, &end, 10);
-                if (end == k || *end != '\0' || val < 1 || val > 15) {
-                    throw std::runtime_error("XE_GLM5_SOLOSPEC_K must be an integer in 1..15");
-                }
-                solo_max_k = (int)val;
-            }
-        }
-        if (io.structured || io.thinking_budget || sp.reports_logprobs()) solo_on = false;
+    // One plan per process; a request that selects tokens some other way than one argmax / one sampler draw per row
+    // takes the serial loop.
+    xe2::Glm5SpecPlan plan = spec_plan;
+    const bool spec_on = plan.needs_rollback() &&
+                         xe2::glm5_spec_request_ok(io.structured != nullptr, (bool)io.thinking_budget, sp.reports_logprobs());
+    if (!spec_on) {
+        plan.mode = xe2::Glm5SoloMode::Off;
+        plan.solo_k = 0;
+        plan.mtp_k = 0;
     }
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits;
     auto t0 = std::chrono::steady_clock::now();
     int tok = pipe.prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), prefill_chunk,
-                           want_logits ? &logits : nullptr, false,
+                           want_logits ? &logits : nullptr, /*capture_mtp=*/plan.mtp_k > 0,
                            [&]() { return io.should_abort(); });
     if (tok < 0 && io.should_abort()) return 0;
+    const int first_argmax = tok;
     tok = budgeted_token(io, [&] {
         return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
                          : tok;
@@ -6574,117 +6527,55 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
     bool hit_eos = false;
     emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
     int pos = n_prompt;
-    std::vector<int> hist;
-    if (solo_on) { hist = prompt; hist.push_back(tok); }
-    int solo_k_cur = solo_max_k;
-    int solo_serial_since = 0;
-    long long solo_rounds = 0, solo_drafted = 0, solo_accepted = 0;
     auto t1 = std::chrono::steady_clock::now();
     int steps = 0;
-    while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
-        if (io.should_abort()) { hit_eos = true; break; }
-        if (solo_on && solo_k_cur > 0 && (int)gen.size() < max_tokens) {
-            const int remaining = max_tokens - (int)gen.size();
-            const int cap = std::min({solo_k_cur, remaining - 1, max_seq - pos - 1, 15});
-            std::vector<int> drafts;
-            const int k = cap > 0 ? glm5_solospec_propose(hist, cap, drafts) : 0;
-            if (k > 0) {
-                std::vector<int32_t> vtoks((size_t)k + 1);
-                vtoks[0] = (int32_t)tok;
-                for (int d = 0; d < k; ++d) vtoks[(size_t)d + 1] = (int32_t)drafts[(size_t)d];
-                std::vector<float> vlogits;
-                pipe.forward(vtoks, pos, &vlogits, /*all_logits=*/true);
-                int n_acc = 0;
-                int bonus = -1;
-                bool accepted_eos = false;
-                for (int i = 0; i <= k; ++i) {
-                    const float* row = vlogits.data() + (size_t)i * (size_t)vocab;
-                    int sel = 0;
-                    if (do_sample) {
-                        sel = sampler.sample_one(row, vocab, sp);
-                    } else {
-                        float bv = -std::numeric_limits<float>::infinity();
-                        for (int v = 0; v < vocab; ++v) {
-                            if (row[v] > bv) { bv = row[v]; sel = v; }
-                        }
-                    }
-                    if (i < k && sel == drafts[(size_t)i]) {
-                        ++n_acc;
-                        if (is_eos(sel)) { accepted_eos = true; break; }
-                        continue;
-                    }
-                    bonus = sel;
-                    break;
-                }
-                int next_pos = pos;
-                int next_tok = tok;
-                bool emitted_any = false;
-                int last_draft_emitted = -1;
-                for (int d = 0; d < n_acc && (int)gen.size() < max_tokens; ++d) {
-                    const int t = drafts[(size_t)d];
-                    gen.push_back(t);
-                    hist.push_back(t);
-                    last_draft_emitted = d;
-                    next_pos = pos + 1 + d;
-                    next_tok = t;
-                    emitted_any = true;
-                    emit_token_if_cb(io, t, hit_eos, is_eos(t), stop_on_eos, nullptr);
-                    if (hit_eos) break;
-                }
-                if (!hit_eos && !accepted_eos && bonus >= 0 && (int)gen.size() < max_tokens) {
-                    gen.push_back(bonus);
-                    hist.push_back(bonus);
-                    next_pos = pos + n_acc + 1;
-                    next_tok = bonus;
-                    emitted_any = true;
-                    emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos, nullptr);
-                } else if (!emitted_any) {
-                    next_pos = pos;
-                    next_tok = tok;
-                }
-                (void)last_draft_emitted;
-                if (next_pos < pos + k + 1) pipe.rollback(next_pos);
-                pos = next_pos;
-                tok = next_tok;
-                ++steps;
-                ++solo_rounds;
-                solo_drafted += k;
-                solo_accepted += n_acc;
-                if (hit_eos) break;
-                if (n_acc == 0) {
-                    if (solo_k_cur > 1) --solo_k_cur;
-                    else { solo_k_cur = 0; solo_serial_since = 0; }
-                } else if (n_acc == k && solo_k_cur < solo_max_k) {
-                    ++solo_k_cur;
-                }
-                continue;
-            }
+    xe2::Glm5SpecStats spec_stats;
+    if (spec_on) {
+        struct Target {
+            xe2::Glm5NextPipeline& p;
+            int forward(const std::vector<int32_t>& t, int at, std::vector<float>* l, bool all) { return p.forward(t, at, l, all); }
+            void rollback(int keep) { p.rollback(keep); }
+        } target{pipe};
+        xe2::Glm5SpecConfig cfg;
+        cfg.plan = plan;
+        cfg.max_tokens = max_tokens;
+        cfg.max_seq = max_seq;
+        cfg.vocab = vocab;
+        cfg.greedy = !do_sample;
+        cfg.eos = &eos_ids;
+        cfg.abort = [&]() { return io.should_abort(); };
+        auto pick = [&](const float* row) { return sampler.sample_one(row, vocab, sp); };
+        auto emit = [&](int t, bool& hit) { emit_token_if_cb(io, t, hit, is_eos(t), stop_on_eos, nullptr); };
+        if (plan.mtp_k > 0) spec_stats = xe2::glm5_spec_decode(target, pipe, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
+        else {
+            xe2::Glm5NoMtp no_mtp;
+            spec_stats = xe2::glm5_spec_decode(target, no_mtp, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
         }
-        if (solo_on && solo_k_cur == 0 && ++solo_serial_since >= 8) {
-            solo_k_cur = std::min(2, solo_max_k);
-            solo_serial_since = 0;
+        steps = (int)spec_stats.steps();
+    } else {
+        while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
+            if (io.should_abort()) { hit_eos = true; break; }
+            tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
+            tok = budgeted_token(io, [&] {
+                return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
+                                 : tok;
+            });
+            ++pos;
+            ++steps;
+            gen.push_back(tok);
+            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
         }
-        tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
-        tok = budgeted_token(io, [&] {
-            return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
-                             : tok;
-        });
-        ++pos;
-        ++steps;
-        gen.push_back(tok);
-        if (solo_on) hist.push_back(tok);
-        emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
     }
     const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
     const int gen_after_first = (int)gen.size() - 1;
     const double tok_s = gen_after_first > 0 && dec_ms > 0.0 ? gen_after_first * 1000.0 / dec_ms : 0.0;
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, 0, 0, 0, 0);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, (int)spec_stats.drafted, (int)spec_stats.accepted,
+               0, (int)spec_stats.rounds);
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s\n", gen_after_first, steps, dec_ms, tok_s);
-        if (solo_on && solo_rounds > 0) {
-            std::printf("[solospec] rounds=%lld drafted=%lld accepted=%lld accept_rate=%.1f%%\n",
-                        solo_rounds, solo_drafted, solo_accepted,
-                        solo_drafted > 0 ? 100.0 * (double)solo_accepted / (double)solo_drafted : 0.0);
+        if (spec_on) {
+            const std::string summary = xe2::glm5_spec_summary(plan, spec_stats, plan.mtp_k > 0 ? pipe.mtp_stats() : std::string());
+            std::fputs(summary.c_str(), stdout);
         }
         if (io.print_tokens) {
             std::printf("[tokens]");
@@ -7280,6 +7171,11 @@ static int run_main(int argc, char** original_argv) {
     bool set_dflash_k = false;
     std::string ngram_table_path;
     int mtp_k = 0;
+    bool mtp_k_set = false;           // --mtp-k was given (glm5_next: 0 turns the draft block off)
+    std::string mtp_weights_arg;      // --mtp-weights <dir>
+    bool solospec_flag = false;       // --solospec (glm5_next)
+    bool solospec_k_set = false;
+    int solospec_k = 0;
     std::string mtp_model_dir;
     std::string served_model_name;
     std::string host = "127.0.0.1";
@@ -7557,10 +7453,13 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--ngram-table") ngram_table_path = next_val(a, i);
         else if (a == "--ngram-residency") setenv("XE_NGRAM_RESIDENCY", next_val(a, i).c_str(), 1);
         else if (a == "--ngram-cache-mb") setenv("XE_NGRAM_CACHE_MB", next_val(a, i).c_str(), 1);
-        else if (a == "--mtp-k") mtp_k = parse_int(a, next_val(a, i));
+        else if (a == "--mtp-k") { mtp_k = parse_int(a, next_val(a, i)); mtp_k_set = true; }
+        else if (a == "--solospec") solospec_flag = true;
+        else if (a == "--solospec-k") { solospec_k = parse_int(a, next_val(a, i)); solospec_k_set = true; }
         else if (a == "--mtp-model") mtp_model_dir = next_val(a, i);
         else if (a == "--mtp-weights") {
             std::string mp = next_val(a, i);
+            mtp_weights_arg = mp;
             setenv("XE_MTP_WEIGHTS", mp.c_str(), 1);
         }
         else if (a == "--lora") {
@@ -7915,6 +7814,18 @@ static int run_main(int argc, char** original_argv) {
     if (glm5_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
         throw std::runtime_error("glm5_next supports --pp N|auto, batch 1, no --tp / --pp-split / --moe-cache-slots / --dflash / --loop");
     }
+    if (!glm5_type && (solospec_flag || solospec_k_set)) {
+        throw std::runtime_error("--solospec / --solospec-k are supported on glm5_next only (got model_type=" + model_type + ")");
+    }
+    if (glm5_type && mtp_k_set && (mtp_k < 0 || mtp_k > xe2::kGlm5MtpMaxK)) {
+        throw std::runtime_error("--mtp-k must be in 0.." + std::to_string(xe2::kGlm5MtpMaxK) + " on glm5_next (got " + std::to_string(mtp_k) + ")");
+    }
+    if (glm5_type && !mtp_weights_arg.empty() && xe2::env_flag_on("XE_NO_MTP")) {
+        throw std::runtime_error("--mtp-weights and --no-mtp cannot be combined");
+    }
+    if (glm5_type && mtp_k_set && mtp_k > 0 && xe2::env_flag_on("XE_NO_MTP")) {
+        throw std::runtime_error("--mtp-k > 0 and --no-mtp cannot be combined");
+    }
     if (!dsv41_type && prefill_chunk > 8192) {
         throw std::runtime_error("--prefill-chunk must be in 0..8192 (0 = auto); only DeepSeek-V4.1 accepts up to 32768");
     }
@@ -8186,8 +8097,8 @@ static int run_main(int argc, char** original_argv) {
     }
     const char* mtp_weights_cli = std::getenv("XE_MTP_WEIGHTS");
     if (mtp_weights_cli && mtp_weights_cli[0] != '\0') {
-        if (!qwen4_moe_type && !qwen3_hybrid_type) {
-            std::fprintf(stderr, "Error: --mtp-weights is only supported on Qwen4 MoE and Qwen3.5/Qwen3.8 hybrid (got model_type=%s)\n", model_type.c_str());
+        if (!qwen4_moe_type && !qwen3_hybrid_type && !glm5_type) {
+            std::fprintf(stderr, "Error: --mtp-weights is only supported on Qwen4 MoE, Qwen3.5/Qwen3.8 hybrid and GLM-5.3 (got model_type=%s)\n", model_type.c_str());
             return 1;
         }
         if (xe2::env_flag_on("XE_NO_MTP")) {
@@ -8198,7 +8109,7 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --mtp-weights and --dflash/--dflash2 cannot be combined\n");
             return 1;
         }
-        if (pp_size > 1) {
+        if (pp_size > 1 && !glm5_type) {  // GLM-5.3 loads the block on its last pipeline stage
             std::fprintf(stderr, "Error: --mtp-weights cannot combine with --pp > 1\n");
             return 1;
         }
@@ -8780,9 +8691,30 @@ static int run_main(int argc, char** original_argv) {
         if (!vram_reserve_arg.empty() || std::getenv("XE_VRAM_RESERVE_MB") != nullptr) {
             po.model.vram_reserve_bytes = xe2::vram_reserve_bytes();
         }
+        // One speculation plan for the process, resolved before the weights load: the draft block is present with a
+        // --mtp-weights sidecar or when the checkpoint keeps layer 45, and the rollback snapshots are allocated at load.
+        // A request with a grammar, a thinking budget or logprobs still decodes serially.
+        const xe2::Glm5NextConfig glm5_cfg = xe2::Glm5NextConfig::from_file(model_dir + "/config.json");
+        const bool glm5_no_mtp = xe2::env_flag_on("XE_NO_MTP");
+        xe2::Glm5SpecCli glm5_cli;
+        glm5_cli.solospec = solospec_flag;
+        glm5_cli.solospec_k_set = solospec_k_set;
+        glm5_cli.solospec_k = solospec_k;
+        glm5_cli.mtp_k_set = mtp_k_set || glm5_no_mtp;  // --no-mtp is --mtp-k 0
+        glm5_cli.mtp_k = glm5_no_mtp ? 0 : mtp_k;
+        glm5_cli.have_block = !mtp_weights_arg.empty() || glm5_cfg.has_mtp();
+        const xe2::Glm5SpecPlan glm5_plan = xe2::glm5_resolve_spec_plan(
+            glm5_cli, std::getenv("XE_GLM5_SOLOSPEC"), std::getenv("XE_GLM5_SOLOSPEC_K"),
+            std::getenv("XE_GLM5_SOLOSPEC_ADAPTIVE_K"));
+        po.model.rollback = glm5_plan.needs_rollback();
+        po.model.mtp_weights_dir = mtp_weights_arg;
+        po.model.mtp_disable = glm5_no_mtp;  // --no-mtp: do not spend VRAM/host RAM on a bundled layer 45
         xe2::Glm5NextPipeline pipe(model_dir, po);
-        std::printf("[glm5_next] %s | serial target decode (MTP drafting is validation-only in this slice)\n",
-                    pipe.describe().c_str());
+        if (glm5_plan.mtp_k > 0 && !pipe.has_mtp()) {
+            throw std::runtime_error("glm5_next: --mtp-k " + std::to_string(glm5_plan.mtp_k) +
+                                     " needs the layer-45 draft block, but the pipeline loaded none (pass --mtp-weights <sidecar_dir>)");
+        }
+        std::printf("[glm5_next] %s | %s\n", pipe.describe().c_str(), glm5_plan.describe().c_str());
         if (serve_mode) {
             HttpServerConfig hc;
             hc.host = host;
@@ -8812,14 +8744,14 @@ static int run_main(int argc, char** original_argv) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
                 run_glm5_session(pipe, req.prompt_ids, req.max_tokens, prefill_chunk, req.stop_on_eos,
-                                 eos_ids, req.sampling, "", io);
+                                 eos_ids, req.sampling, "", glm5_plan, io);
                 return st;
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
         int rc = run_glm5_session(pipe, prompt, max_tokens, prefill_chunk, stop_on_eos, eos_ids, sp,
-                                  dump_logits_path, io);
+                                  dump_logits_path, glm5_plan, io);
         finish_cli_io(dec);
         return rc;
     }

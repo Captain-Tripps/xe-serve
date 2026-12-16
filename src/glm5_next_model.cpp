@@ -559,6 +559,40 @@ Glm5SchemaReport glm5_validate_mtp_sidecar(const Glm5NextConfig& cfg, const std:
     return report;
 }
 
+void glm5_mtp_input_reference(const float* emb, const float* h, const float* enorm_w, const float* hnorm_w,
+                              const float* eh_proj, int H, float eps, float* out) {
+    if (!emb || !h || !enorm_w || !hnorm_w || !eh_proj || !out || H <= 0) fail("invalid MTP input reference arguments");
+    std::vector<float> cat((size_t)2 * (size_t)H);
+    auto norm_into = [&](const float* x, const float* w, float* y) {
+        double ss = 0.0;
+        for (int i = 0; i < H; ++i) ss += (double)x[i] * x[i];
+        const float r = 1.0f / std::sqrt((float)(ss / (double)H) + eps);
+        for (int i = 0; i < H; ++i) y[i] = w[i] * (x[i] * r);
+    };
+    norm_into(emb, enorm_w, cat.data());        // the token embedding comes first
+    norm_into(h, hnorm_w, cat.data() + H);      // then the backbone hidden state
+    for (int r = 0; r < H; ++r) {
+        float acc = 0.0f;
+        for (int c = 0; c < 2 * H; ++c) acc += eh_proj[(size_t)r * (size_t)(2 * H) + (size_t)c] * cat[(size_t)c];
+        out[r] = acc;
+    }
+}
+
+void glm5_mtp_head_reference(const float* x, const float* head_norm_w, const float* lm_head, int H, int V, float eps,
+                             float* logits) {
+    if (!x || !head_norm_w || !lm_head || !logits || H <= 0 || V <= 0) fail("invalid MTP head reference arguments");
+    std::vector<float> y((size_t)H);
+    double ss = 0.0;
+    for (int i = 0; i < H; ++i) ss += (double)x[i] * x[i];
+    const float r = 1.0f / std::sqrt((float)(ss / (double)H) + eps);
+    for (int i = 0; i < H; ++i) y[(size_t)i] = head_norm_w[i] * (x[i] * r);
+    for (int v = 0; v < V; ++v) {
+        float acc = 0.0f;
+        for (int i = 0; i < H; ++i) acc += lm_head[(size_t)v * (size_t)H + (size_t)i] * y[(size_t)i];
+        logits[v] = acc;
+    }
+}
+
 void glm5_kda_step_reference(const float* q, const float* k, const float* v, const float* g,
                              float b_raw, float A_log, float lower_bound, int head_dim,
                              float* state, float* out) {

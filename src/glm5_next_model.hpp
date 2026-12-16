@@ -159,6 +159,16 @@ Glm5MemoryEstimate glm5_estimate_bf16_memory(const Glm5NextConfig& cfg);
 // CPU reference oracle used by the GPU-free suites. The functions mirror the rounding-independent
 // fp32 math of the Xe2 kernels; every input/output vector is fp32 and row-major.
 
+// Layer-N NextN draft block, CPU references (fp32; the Xe2 path rounds to BF16 between stages).
+// Input stage for position p: out[H] = eh_proj[H,2H] @ concat(rmsnorm(emb) * enorm_w, rmsnorm(h) * hnorm_w), where
+// emb is the embedding of the token that FOLLOWS position p and h the backbone's collapsed pre-norm hidden state of p.
+// rmsnorm(x) = x * rsqrt(mean(x^2) + eps); the weight multiplies afterwards, exactly as the dsv41 rmsnorm kernel.
+void glm5_mtp_input_reference(const float* emb, const float* h, const float* enorm_w, const float* hnorm_w,
+                              const float* eh_proj, int H, float eps, float* out);
+// Head: logits[V] = lm_head[V,H] @ (rmsnorm(x) * head_norm_w) -- shared_head.norm, then the backbone's lm_head.
+void glm5_mtp_head_reference(const float* x, const float* head_norm_w, const float* lm_head, int H, int V, float eps,
+                             float* logits);
+
 // One KDA recurrence step for one head. q/k/v/gate have head_dim elements; state is
 // [head_dim(value) rows, head_dim(key) cols]. beta uses sigmoid(b_raw), q/k are L2-normalized,
 // q is additionally scaled by 1/sqrt(head_dim), and the HF negative log-decay becomes exp(lower_bound*sigmoid(exp(A_log)*g)) (g must already include dt_bias).

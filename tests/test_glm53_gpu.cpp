@@ -11,6 +11,9 @@
 //   4. hot expert cache vs tiny host tier token/logit parity (3-tier residency path)
 //   5. 1-GPU vs 2-stage pipeline parity when two devices are visible
 //   6. EXL3 mul1 loader/decoder smoke and determinism
+//   7. speculative verify + rollback exactness (ndiff = 0 vs serial greedy) with oracle / always-wrong / half-right /
+//      layer-45 MTP drafts: the bundled FP8 block, an FP8 sidecar on the EXL3 backbone, a 1-row window that forces
+//      window restarts, and pp=2 when two devices are visible
 //
 // Build on a Level-Zero host:
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc -o /tmp/test_glm53_gpu tests/test_glm53_gpu.cpp
@@ -25,6 +28,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <cstring>
 #include <iostream>
@@ -107,6 +111,163 @@ static double max_abs_logits(const std::vector<float>& a, const std::vector<floa
     return d;
 }
 
+
+// ---- speculative verify / rollback / layer-45 draft block ------------------------------------------------------
+enum class DraftMode { Oracle, Wrong, Half, Mtp, MtpSparse };
+
+struct SpecOut {
+    std::vector<int> tokens;
+    int rounds = 0, drafted = 0, accepted = 0, serial_steps = 0;
+    std::string stats;
+    bool drafts_in_range = true;
+    bool cached_repeat_equal = true;
+};
+
+static int argmax_row(const float* r, int V) {
+    int best = 0;
+    float bv = -std::numeric_limits<float>::infinity();
+    for (int v = 0; v < V; ++v) {
+        if (r[v] > bv) { bv = r[v]; best = v; }
+    }
+    return best;
+}
+
+static const int kSpecTotal = 26;
+
+static std::vector<int> serial_tokens(const std::string& dir, const std::string& kernel_dir, int pp,
+                                      const std::vector<int>& devices) {
+    Glm5NextPipelineOptions po;
+    po.pp = pp;
+    po.devices = devices;
+    po.host_budget_bytes = 64ull << 20;
+    po.model.kernel_dir = kernel_dir;
+    po.model.max_seq_len = 256;
+    po.model.expert_vram_slots = 8;
+    Glm5NextPipeline pipe(dir, po);
+    std::vector<int32_t> prompt;
+    for (int i = 0; i < 37; ++i) prompt.push_back((17 + i * 11) % 499 + 1);
+    int tok = pipe.prefill(prompt, 7, nullptr);
+    std::vector<int> out{tok};
+    int pos = (int)prompt.size();
+    while ((int)out.size() < kSpecTotal) {
+        tok = pipe.forward({tok}, pos, nullptr);
+        ++pos;
+        out.push_back(tok);
+    }
+    return out;
+}
+
+static SpecOut run_spec(const std::string& dir, const std::string& kernel_dir, int pp, const std::vector<int>& devices,
+                        DraftMode mode, const std::vector<int>& serial, const std::string& sidecar, int k) {
+    Glm5NextPipelineOptions po;
+    po.pp = pp;
+    po.devices = devices;
+    po.host_budget_bytes = 64ull << 20;
+    po.model.kernel_dir = kernel_dir;
+    po.model.max_seq_len = 256;
+    po.model.expert_vram_slots = 8;
+    po.model.rollback = true;
+    po.model.mtp_weights_dir = sidecar;
+    Glm5NextPipeline pipe(dir, po);
+    const int V = pipe.config().vocab;
+    std::vector<int32_t> prompt;
+    for (int i = 0; i < 37; ++i) prompt.push_back((17 + i * 11) % 499 + 1);
+    SpecOut out;
+    int tok = pipe.prefill(prompt, 7, nullptr, /*capture_mtp=*/mode == DraftMode::Mtp || mode == DraftMode::MtpSparse);
+    out.tokens.push_back(tok);
+    std::vector<int32_t> hist = prompt;
+    hist.push_back(tok);
+    int pos = (int)prompt.size();
+    int round_no = 0;
+    while ((int)out.tokens.size() < kSpecTotal) {
+        const int gen = (int)out.tokens.size();
+        const int cap = std::min(k, kSpecTotal - gen - 1);
+        std::vector<int32_t> drafts;
+        if (cap > 0) {
+            auto oracle = [&](int i) { return (int32_t)serial[(size_t)(gen + i)]; };
+            auto wrong = [&](int i) { return (int32_t)((serial[(size_t)(gen + i)] + 1 + i) % V); };
+            if (mode == DraftMode::Oracle) {
+                for (int i = 0; i < cap; ++i) drafts.push_back(oracle(i));
+            } else if (mode == DraftMode::Wrong) {
+                for (int i = 0; i < cap; ++i) drafts.push_back(wrong(i));
+            } else if (mode == DraftMode::Half) {
+                for (int i = 0; i < cap; ++i) drafts.push_back(i < (cap + 1) / 2 ? oracle(i) : wrong(i));
+            } else if (mode == DraftMode::Mtp || (mode == DraftMode::MtpSparse && round_no % 4 == 0)) {
+                pipe.mtp_propose(hist, pos, cap, drafts);
+                for (int32_t d : drafts) out.drafts_in_range = out.drafts_in_range && d >= 0 && d < V;
+                if (round_no == 0) {
+                    // The same proposal again (nothing committed in between) takes the cached first row.
+                    std::vector<int32_t> again;
+                    pipe.mtp_propose(hist, pos, cap, again);
+                    out.cached_repeat_equal = out.cached_repeat_equal && again == drafts;
+                }
+            } else {
+                for (int i = 0; i < cap; ++i) drafts.push_back(wrong(i));
+            }
+        }
+        ++round_no;
+        if (drafts.empty()) {
+            tok = pipe.forward({tok}, pos, nullptr);
+            ++pos;
+            ++out.serial_steps;
+            out.tokens.push_back(tok);
+            hist.push_back(tok);
+            continue;
+        }
+        const int kk = (int)drafts.size();
+        std::vector<int32_t> vt;
+        vt.push_back(tok);
+        vt.insert(vt.end(), drafts.begin(), drafts.end());
+        std::vector<float> vl;
+        pipe.forward(vt, pos, &vl, true);
+        int n_acc = 0, bonus = -1;
+        for (int i = 0; i <= kk; ++i) {
+            const int sel = argmax_row(vl.data() + (size_t)i * (size_t)V, V);
+            if (i < kk && sel == drafts[(size_t)i]) { ++n_acc; continue; }
+            bonus = sel;
+            break;
+        }
+        for (int d = 0; d < n_acc; ++d) {
+            out.tokens.push_back(drafts[(size_t)d]);
+            hist.push_back(drafts[(size_t)d]);
+        }
+        out.tokens.push_back(bonus);
+        hist.push_back(bonus);
+        const int next_pos = pos + n_acc + 1;
+        if (next_pos < pos + kk + 1) pipe.rollback(next_pos);
+        pos = next_pos;
+        tok = bonus;
+        ++out.rounds;
+        out.drafted += kk;
+        out.accepted += n_acc;
+    }
+    out.tokens.resize((size_t)kSpecTotal);
+    out.stats = pipe.mtp_stats();
+    return out;
+}
+
+static void spec_checks(const char* label, const std::string& dir, const std::string& kernel_dir, int pp,
+                        const std::vector<int>& devices, const std::vector<int>& serial, const std::string& sidecar) {
+    struct Case { const char* name; DraftMode mode; int k; };
+    const Case cases[] = {{"oracle K=4", DraftMode::Oracle, 4}, {"wrong K=3", DraftMode::Wrong, 3},
+                          {"half K=4", DraftMode::Half, 4}, {"layer-45 MTP K=3", DraftMode::Mtp, 3},
+                          {"layer-45 MTP K=1", DraftMode::Mtp, 1}};
+    for (const Case& c : cases) {
+        const bool needs_block = c.mode == DraftMode::Mtp;
+        const SpecOut r = run_spec(dir, kernel_dir, pp, devices, c.mode, serial, needs_block ? sidecar : "", c.k);
+        const int nd = ndiff_tokens(serial, r.tokens);
+        CHECK(nd == 0, "%s %s: spec vs serial token ndiff=%d", label, c.name, nd);
+        std::printf("  %s %-18s ndiff=%d rounds=%d drafted=%d accepted=%d serial_steps=%d%s%s\n", label, c.name, nd,
+                    r.rounds, r.drafted, r.accepted, r.serial_steps, r.stats.empty() ? "" : " | ", r.stats.c_str());
+        if (c.mode == DraftMode::Oracle) CHECK(r.drafted > 0 && r.accepted == r.drafted, "%s oracle drafts all accepted", label);
+        if (c.mode == DraftMode::Wrong) CHECK(r.drafted > 0 && r.accepted == 0, "%s wrong drafts all rejected", label);
+        if (c.mode == DraftMode::Mtp) {
+            CHECK(r.drafts_in_range, "%s MTP drafts inside the vocabulary", label);
+            CHECK(r.cached_repeat_equal, "%s repeated proposal at the same position equals the first", label);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::fprintf(stderr, "usage: %s <kernel_dir> <fp8_fixture> [exl3_fixture]\n", argv[0]);
@@ -182,6 +343,28 @@ int main(int argc, char** argv) {
             std::printf("  exl3 tokens:");
             for (int t : x1.tokens) std::printf(" %d", t);
             std::printf("\n");
+        }
+
+
+        std::printf("[glm5_next gpu] speculative verify + rollback + layer-45 draft block\n");
+        {
+            const std::vector<int> serial = serial_tokens(fp8_dir, kernel_dir, 1, {0});
+            spec_checks("fp8-bundled", fp8_dir, kernel_dir, 1, {0}, serial, "");
+            // A 8-row window with a proposal only every fourth round: the gap outgrows the window, so the block restarts.
+            setenv("XE_GLM5_MTP_CONTEXT", "8", 1);
+            const SpecOut win = run_spec(fp8_dir, kernel_dir, 1, {0}, DraftMode::MtpSparse, serial, "", 3);
+            unsetenv("XE_GLM5_MTP_CONTEXT");
+            const int win_nd = ndiff_tokens(serial, win.tokens);
+            CHECK(win_nd == 0, "window-restart MTP run: token ndiff=%d", win_nd);
+            std::printf("  fp8-bundled window=8 sparse proposals ndiff=%d | %s\n", win_nd, win.stats.c_str());
+            if (!exl3_dir.empty()) {
+                const std::vector<int> xserial = serial_tokens(exl3_dir, kernel_dir, 1, {0});
+                // EXL3 backbone + FP8 sidecar: the official-checkpoint situation (community EXL3 repacks stripped layer N).
+                spec_checks("exl3+fp8-sidecar", exl3_dir, kernel_dir, 1, {0}, xserial, fp8_dir);
+            }
+            if (L0Runtime::probe_devices().size() >= 2) {
+                spec_checks("fp8-pp2", fp8_dir, kernel_dir, 2, {0, 1}, serial, "");
+            }
         }
 
         std::printf("[glm5_next gpu] prefill chunk timing (S=512)\n");

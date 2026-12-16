@@ -6,6 +6,7 @@
 // DeepseekV41Model/Pipeline so serve/CLI routing can treat glm5_next as another batch-1
 // hybrid-MoE pipeline family.
 
+#include "glm5_mtp_seq.hpp"
 #include "glm5_next_model.hpp"
 #include "l0_runtime.hpp"
 
@@ -30,8 +31,20 @@ struct Glm5NextOptions {
     int layer_end = -1;                 // half-open stage range; -1 = num_hidden_layers
     uint64_t vram_reserve_bytes = 0;
     // Optional official NextN draft-block sidecar for checkpoints that stripped layer N (empty = none). The
-    // sidecar is validated fail-closed at load; speculative drafting itself stays gated off in this slice.
+    // sidecar is validated fail-closed at load and, on the last pipeline stage, loaded as the layer-45 drafter
+    // (FP8 e4m3 [128,128] + BF16). A checkpoint whose config keeps layer N (num_nextn_predict_layers = 1) loads its
+    // own block with no sidecar.
     std::string mtp_weights_dir;
+    // Allocate the verify snapshots rollback() needs. Speculative verify (SoloSpec, layer-45 MTP) turns this on;
+    // XE_GLM5_SOLOSPEC=1 still forces it.
+    bool rollback = false;
+    // --no-mtp: skip loading the draft block even when the checkpoint bundles layer N or a sidecar is given.
+    bool mtp_disable = false;
+    // Layer-45 drafter budget (last stage only). The block follows the last `mtp_context` prompt positions, keeps a
+    // small VRAM cache of its 288 routed experts and the rest in pinned host RAM (0 = host room for all of them).
+    int mtp_context = kGlm5MtpDefaultContext;
+    int mtp_vram_mb = 1536;
+    uint64_t mtp_host_bytes = 0;
     bool verbose = false;
 };
 
@@ -76,6 +89,14 @@ public:
                       std::vector<float>* logits, bool all_logits = false);
     void rollback(int keep_pos);
     void reset();
+    // Layer-45 drafter (last stage only; every call is a no-op / false elsewhere).
+    bool has_mtp() const;
+    // A new sequence of n_prompt tokens is about to prefill: start capturing the backbone hidden states.
+    void mtp_begin(int n_prompt);
+    // hist = committed tokens 0..pos inclusive (the pending token is hist[pos]; the target's next forward runs at
+    // `pos`). Appends up to k greedy drafts for positions pos + 1 .. pos + k to out_drafts.
+    int mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts);
+    std::string mtp_stats() const;
     void prepare_prefill_rows(int rows);
     // Prefill scratch planning: whether `rows` fits in free VRAM plus a temporary loan of the
     // expert slab tail, and releasing that loan (shrinking back to decode scratch) after prefill.
@@ -125,7 +146,11 @@ public:
     const Glm5NextConfig& config() const;
     int max_seq_len() const;
     int num_stages() const { return (int)stages_.size(); }
-    bool has_mtp() const { return false; } // MTP validation is implemented; drafting is gated off in this slice
+    bool has_mtp() const;
+    // Greedy layer-45 drafts for the positions after hist.back() (see Glm5NextModel::mtp_propose). Needs a prefill
+    // with capture_mtp = true on this sequence. Returns the number of drafts appended to out_drafts (0..k).
+    int mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts);
+    std::string mtp_stats() const;
     std::string describe() const;
     std::string tier_stats() const;
 

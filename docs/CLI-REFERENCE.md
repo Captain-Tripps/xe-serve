@@ -71,6 +71,10 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `--dspark <0..7>` | auto (`5` on DeepSeek-V4.1, `0` else) | Built-in DSpark speculative drafter: DeepSeek-V4.1-Flash (`0..5`, `mtp.0..2` + Markov/Confidence head, lossless `ndiff = 0`) and Inkling-2-Mini (`1..7`) |
 | `--mtp-k <0..7>` | `0` | Native MTP depth. Excludes DFlash and `--pp > 1` |
 | `--mtp-weights <file\|dir>`, `--mtp-model <dir>`, `--no-mtp` | checkpoint, off | Sidecar MTP (Qwen4, Qwen3.5/3.8); Gemma-4 E4B assistant; `--no-mtp` drops MTP and saves its memory. Sidecars cannot combine with `--no-mtp` or `--dflash` |
+| `--solospec`, `--solospec-k <1..15>` | auto, `7` | GLM-5.3-Flash (`glm5_next`) only. SoloSpec echo-memory self-speculation (host RAM, no VRAM, no drafter weights). It is on by default (`auto`); `--solospec` forces the ungated mode (`XE_GLM5_SOLOSPEC=1`); `--solospec-k` is the most drafts per round and needs SoloSpec on. Lossless: greedy `ndiff = 0`, sampled runs emit the serial stream of the same seed |
+| `--mtp-weights <dir>`, `--mtp-k <0..4>` on `glm5_next` | sidecar or bundled layer 45, `2` | GLM-5.3-Flash layer-45 (NextN) draft block. `--mtp-weights` takes the directory `tools/extract_glm5_mtp_sidecar.py` writes; a checkpoint that keeps layer 45 (`num_nextn_predict_layers = 1`) needs no sidecar. With a block, `--mtp-k` defaults to `2`; `--mtp-k 0` or `--no-mtp` turns drafting off; `--mtp-k > 0` without a block fails closed. Works with `--pp` (the block lives on the last stage) and stacks with SoloSpec. Requests with structured output, a thinking budget or logprobs decode serially |
+
+**GLM-5.3-Flash sidecar and summary lines.** Official `zai-org/GLM-5.3-Flash` keeps layer 45 (the draft block); community repacks usually strip it. `python3 tools/extract_glm5_mtp_sidecar.py --repo zai-org/GLM-5.3-Flash --out <dir> [--local-dir <dir>] [--dry-run] [--layer 45]` extracts just those tensors (FP8 e4m3 `[128,128]` + BF16) into a sidecar for `--mtp-weights <dir>`; `--dry-run` lists what it would fetch and validates the schema without writing. The `[decode]` block of a CLI run adds `[solospec] rounds=.. drafted=.. accepted=.. accept_rate=..%` and, when a block is loaded, `[mtp] k=.. rounds=.. drafted=.. accepted=.. accept_rate=..%` (plus the engine's draft-block counters). Speedups depend on the workload and are not published until measured on `2x B70` with real model-card sampling.
 
 ## Prompt and sampling
 
@@ -144,6 +148,12 @@ Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-h
 | Variable | Meaning |
 |---|---|
 | `XE_EXL3_PREFILL_DTYPE` | Same as `--exl3-prefill-dtype` |
+| `XE_GLM5_SOLOSPEC` | GLM-5.3-Flash SoloSpec mode: `auto` (default; unset or empty) = conservative-adaptive, with or without MTP: a chain is verified only when its first draft comes from a context match of order `>= 3`, an echo entry the target confirmed at least once, or the carry once its measured hit rate is `>= 0.5`, and a drafter with 2 consecutive zero-accept rounds sits out 8 serial rounds (doubling to 64 on each further failure); `1` = the same drafter without the first-draft gate (adaptive cost model + zero-accept back-off only); `0` = off (MTP-only if a block is loaded). Anything else fails closed. `--solospec` forces `1` |
+| `XE_GLM5_SOLOSPEC_K` | GLM-5.3-Flash: most SoloSpec drafts per round, integer `1..15`, default `7`; `--solospec-k` wins |
+| `XE_GLM5_SOLOSPEC_ADAPTIVE_K` | GLM-5.3-Flash: `1` (default) lets the cost model pick the verify row count per round; `0` always verifies the whole chain |
+| `XE_GLM5_MTP_CONTEXT` | GLM-5.3-Flash layer-45 draft block: prompt positions it follows, `1..1024`, default `64` (a long prompt would otherwise cost one MoE layer per prompt chunk) |
+| `XE_GLM5_MTP_VRAM_MB` | GLM-5.3-Flash draft block: VRAM cache for its 288 routed experts in MiB, default `1536` |
+| `XE_GLM5_MTP_HOST_GB` | GLM-5.3-Flash draft block: pinned host RAM for the experts that miss the VRAM cache, in GiB; default auto = room for all `288` experts (about `7 GiB`) |
 | `XE_EXL3_DENSE_I8` | `1` (default): unpack `>= 6 bpw` EXL3 spine to INT8 at load. `0`: keep native (makes `--tp 2` match 1 GPU token for token) |
 | `XE_EXL3_DENSE_STRIP` | `0` restores per-tile dense EXL3 prefill kernels (same-binary A/B) |
 | `XE_EXL3_NO_SK` | `1` (exact string): every engine runs EXL3 dense decode (`M <= 16`) with the single-pass kernel. Default: narrow projections split their K blocks over up to 8 work-groups (Split-K), chosen from the shape and the Xe core count only, never from `M`. Serial and speculative decoding stay token-identical either way; the two modes differ in FP32 summation order |
