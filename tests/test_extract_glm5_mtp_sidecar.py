@@ -21,6 +21,7 @@ import struct
 import sys
 import tempfile
 import threading
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -561,6 +562,340 @@ def main() -> int:
             print(f"  ok {name}")
     print("test_extract_glm5_mtp_sidecar: ALL PASSED")
     return 0
+
+
+# ==================================================================== EXL3 MTP quantizer
+#
+# tools/quantize_glm5_mtp_exl3.py turns the extracted FP8 sidecar into a native EXL3 (mul1)
+# sidecar.  These tests build a tiny synthetic FP8 layer-45 sidecar (H=128, I=128, E=4),
+# quantize it in-process, and check the engine contract: tensor inventory/dtypes/shapes
+# (a faithful mirror of glm5_validate_mtp_sidecar -> validate_mtp_layer_tensors ->
+# validate_mlp_tensors), byte-identical passthrough of the non-expert tensors, the F16
+# router weight, EXL3 geometry, decode SNR through the engine-exact reader, determinism
+# and fail-closed behavior.
+
+import numpy as np  # noqa: E402
+
+import quantize_glm5_mtp_exl3 as qtool  # noqa: E402
+
+QH, QMI, QE = 128, 128, 4
+QLAYERS = 4
+QL, QKL, QAH, QQK, QVV = 64, 64, 2, 64, 32
+QIH, QID = 32, 128
+QP = f"model.language_model.layers.{QLAYERS}."
+
+
+def _q_bf16(vals):
+    u32 = np.asarray(vals, dtype=np.float32).view(np.uint32) >> np.uint32(16)
+    return u16_bytes(u32)
+
+
+def _q_f16(vals):
+    return u16_bytes(np.asarray(vals, dtype=np.float16).view(np.uint16))
+
+
+def _q_f32(vals):
+    return np.ascontiguousarray(np.asarray(vals, dtype="<f4")).tobytes()
+
+
+def _q_e4m3_codes(x):
+    """Round float32 to the e4m3fn grid; returns uint8 codes (S.1111.111 reserved)."""
+    codes, grid = [], []
+    for b in range(256):
+        v = _q_e4m3_value(b)
+        if not np.isnan(v):
+            codes.append(b)
+            grid.append(float(v))
+    order = np.argsort(np.array(grid))
+    codes = np.array(codes, dtype=np.uint8)[order]
+    grid = np.array(grid)[order]
+    mag = np.abs(x).reshape(-1)
+    idx = np.abs(grid[None, :] - mag[:, None]).argmin(axis=1)
+    out = codes[idx].reshape(x.shape)
+    return np.where(np.signbit(x), out | 0x80, out).astype(np.uint8)
+
+
+def _q_e4m3_value(b):
+    s = (b >> 7) & 1
+    e = (b >> 3) & 0xF
+    m = b & 0x7
+    if e == 15 and m == 7:
+        return np.nan
+    if e == 0:
+        v = m * 2.0 ** -9
+    else:
+        v = (1.0 + m / 8.0) * 2.0 ** (e - 7)
+    return -v if s else v
+
+
+def _q_fp8_linear(t, rng, name, n, k):
+    vals = rng.standard_normal((n, k)) * 0.03
+    t[name + ".weight"] = ("F8_E4M3", [n, k], _q_e4m3_codes(vals).tobytes())
+    t[name + ".weight_scale_inv"] = ("F32", [(n + 127) // 128, (k + 127) // 128],
+                                     _q_f32(np.ones(((n + 127) // 128, (k + 127) // 128))))
+
+
+_QFIX_TENSORS = None
+
+
+def _q_fixture_tensors():
+    global _QFIX_TENSORS
+    if _QFIX_TENSORS is not None:
+        return _QFIX_TENSORS
+    rng = np.random.default_rng(4242)
+    t = {}
+
+    def add(name, dtype, shape, raw):
+        t[name] = (dtype, shape, raw)
+
+    add(QP + "eh_proj.weight", "BF16", [QH, 2 * QH], _q_bf16(rng.standard_normal((QH, 2 * QH)) * 0.02))
+    for nm in ("enorm.weight", "hnorm.weight", "shared_head.norm.weight",
+               "input_layernorm.weight", "post_attention_layernorm.weight"):
+        add(QP + nm, "BF16", [QH], _q_bf16(np.ones(QH)))
+    for nm, n, k in (("q_a_proj", QL, QH), ("q_b_proj", QAH * QQK, QL),
+                     ("kv_a_proj_with_mqa", QKL, QH), ("o_proj", QH, QAH * QVV)):
+        _q_fp8_linear(t, rng, QP + f"self_attn.{nm}", n, k)
+    add(QP + "self_attn.q_a_layernorm.weight", "BF16", [QL], _q_bf16(np.ones(QL)))
+    add(QP + "self_attn.kv_a_layernorm.weight", "BF16", [QKL], _q_bf16(np.ones(QKL)))
+    add(QP + "self_attn.kv_b_proj.weight", "BF16", [QAH * (QQK + QVV), QKL],
+        _q_bf16(rng.standard_normal((QAH * (QQK + QVV), QKL)) * 0.02))
+    ip = QP + "self_attn.indexer."
+    add(ip + "wq_b.weight", "BF16", [QIH * QID, QL], _q_bf16(rng.standard_normal((QIH * QID, QL)) * 0.02))
+    add(ip + "wk.weight", "BF16", [QID, QH], _q_bf16(rng.standard_normal((QID, QH)) * 0.02))
+    add(ip + "k_norm.weight", "BF16", [QID], _q_bf16(np.ones(QID)))
+    add(ip + "k_norm.bias", "BF16", [QID], _q_bf16(np.zeros(QID)))
+    add(ip + "weights_proj.weight", "BF16", [QIH, QH], _q_bf16(rng.standard_normal((QIH, QH)) * 0.02))
+    add(ip + "index_kpool_compress_ape", "BF16", [4, QID], _q_bf16(rng.standard_normal((4, QID)) * 0.01))
+    add(ip + "index_kpool_compress_gate", "BF16", [QID, QH],
+        _q_bf16(rng.standard_normal((QID, QH)) * 0.015))
+    add(QP + "mlp.gate.weight", "BF16", [QE, QH], _q_bf16(rng.standard_normal((QE, QH)) * 0.02))
+    add(QP + "mlp.gate.e_score_correction_bias", "F32", [QE], _q_f32(np.zeros(QE)))
+    for nm, n, k in (("gate_proj", QMI, QH), ("up_proj", QMI, QH), ("down_proj", QH, QMI)):
+        _q_fp8_linear(t, rng, QP + f"mlp.shared_experts.{nm}", n, k)
+    for eid in range(QE):
+        for nm, n, k in (("gate_proj", QMI, QH), ("up_proj", QMI, QH), ("down_proj", QH, QMI)):
+            _q_fp8_linear(t, rng, QP + f"mlp.experts.{eid}.{nm}", n, k)
+    _QFIX_TENSORS = t
+    return t
+
+
+def _q_config():
+    return {
+        "model_type": "glm5_next",
+        "quantization_config": {"fmt": "e4m3", "weight_block_size": [128, 128]},
+        "text_config": {
+            "model_type": "glm5_next_text", "vocab_size": 512, "hidden_size": QH,
+            "intermediate_size": 256, "moe_intermediate_size": QMI,
+            "num_hidden_layers": QLAYERS, "num_attention_heads": QAH, "num_key_value_heads": QAH,
+            "q_lora_rank": QL, "kv_lora_rank": QKL, "qk_head_dim": QQK, "qk_nope_head_dim": QQK,
+            "qk_rope_head_dim": 0, "v_head_dim": QVV, "mla_use_nope": True,
+            "max_position_embeddings": 4096, "rms_norm_eps": 1e-5, "num_nextn_predict_layers": 0,
+            "layer_types": ["linear_attention"] * 3 + ["deepseek_sparse_attention"],
+            "mlp_layer_types": ["dense"] * 3 + ["sparse"], "indexer_types": ["full"] * 4,
+            "linear_attn_config": {"num_heads": 2, "head_dim": 64, "short_conv_kernel_size": 4,
+                                   "gate_lower_bound": -5.0, "kda_layers": [0, 1, 2],
+                                   "full_attn_layers": [3]},
+            "index_n_heads": QIH, "index_head_dim": QID, "index_topk": 2048, "index_kpool": 4,
+            "index_kpool_compress": True, "index_kpool_always_select_tail": True,
+            "index_share_for_mtp_iteration": True, "indexer_rope_interleave": True,
+            "first_k_dense_replace": 3, "n_shared_experts": 1, "n_routed_experts": QE,
+            "num_experts_per_tok": 2, "n_group": 1, "topk_group": 1, "norm_topk_prob": True,
+            "routed_scaling_factor": 2.5, "swiglu_limit": 10.0, "scoring_func": "sigmoid",
+            "topk_method": "noaux_tc", "hidden_act": "silu", "mhc": True, "hc_mult": 4,
+            "hc_sinkhorn_iters": 20, "hc_eps": 1e-6,
+        },
+    }
+
+
+def _q_dims():
+    return {"num_hidden_layers": QLAYERS, "hidden_size": QH, "moe_intermediate_size": QMI,
+            "n_routed_experts": QE, "n_shared_experts": 1, "q_lora_rank": QL, "kv_lora_rank": QKL,
+            "num_attention_heads": QAH, "qk_nope_head_dim": QQK, "qk_rope_head_dim": 0,
+            "v_head_dim": QVV, "qk_head_dim": QQK}
+
+
+def _q_write_sidecar(root, tensors=None, config=None):
+    os.makedirs(root, exist_ok=True)
+    src = tensors if tensors is not None else _q_fixture_tensors()
+    entries = [(name, dtype, shape, raw) for name, (dtype, shape, raw) in src.items()]
+    blob, _ = st_write(entries)
+    Path(root, "model.safetensors").write_bytes(blob)
+    Path(root, "config.json").write_text(json.dumps(config if config is not None else _q_config(),
+                                                    indent=1))
+    return root
+
+
+def run_quantizer(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            rc = qtool.main(argv)
+        except SystemExit as e:
+            rc = e.code
+    return rc, out.getvalue(), err.getvalue()
+
+
+def _q_exl3_bases():
+    shapes = (("gate_proj", QMI, QH), ("up_proj", QMI, QH), ("down_proj", QH, QMI))
+    bases = [(QP + f"mlp.shared_experts.{nm}", n, k) for nm, n, k in shapes]
+    for eid in range(QE):
+        bases += [(QP + f"mlp.experts.{eid}.{nm}", n, k) for nm, n, k in shapes]
+    return bases
+
+
+def u16_bytes(u16):  # used by the fixture writers above
+    return np.ascontiguousarray(np.asarray(u16, dtype="<u2")).tobytes()
+
+
+def test_quantize_glm5_mtp_exl3_roundtrip_and_contract() -> None:
+    dims = _q_dims()
+    with tempfile.TemporaryDirectory() as td:
+        _q_write_sidecar(os.path.join(td, "in"))
+        rc, so, se = run_quantizer([os.path.join(td, "in"), "--out", os.path.join(td, "out"),
+                                    "--bpw", "3.0", "--beam", "64", "--rounds", "2",
+                                    "--workers", "4", "--verify", "--min-snr", "15.0",
+                                    "--verify-experts", "4"])
+        assert rc == 0, (rc, so, se)
+        # config.json is carried through byte-identical; quantization_config.json is exl3/mul1
+        assert Path(os.path.join(td, "out", "config.json")).read_bytes() == \
+            Path(os.path.join(td, "in", "config.json")).read_bytes()
+        qcfg = json.loads(Path(os.path.join(td, "out", "quantization_config.json")).read_text())
+        assert qcfg["quant_method"] == "exl3" and qcfg["codebook"] == "mul1" and qcfg["bits"] == 3.0
+        bases = {b for b, _, _ in _q_exl3_bases()}
+        assert set(qcfg["tensor_storage"]) == bases
+        for base, meta in qcfg["tensor_storage"].items():
+            assert meta["quant_format"] == "exl3" and meta["bits_per_weight"] == 3.0
+            assert set(meta["stored_tensors"]) == {f"{base}.trellis", f"{base}.suh",
+                                                   f"{base}.svh", f"{base}.mul1"}
+        # per-projection report: every quantized matrix with its honest engine-decode SNR
+        report = json.loads(Path(os.path.join(td, "out", "quantization_report.json")).read_text())
+        assert {m["base"] for m in report["matrices"]} == bases
+        assert all(isinstance(m["snr_db"], float) and m["snr_db"] >= 15.0
+                   for m in report["matrices"])
+        assert report["layer"] == QLAYERS and report["seed"] == 0
+        # full engine contract on the output: the pure-Python mirror of glm5_validate_mtp_sidecar
+        out_reader = qtool.StReader(os.path.join(td, "out", "model.safetensors"))
+        qtool.expect_schema(out_reader, QP, dims, "exl3")
+        in_reader = qtool.StReader(os.path.join(td, "in", "model.safetensors"))
+        # every non-expert tensor is a byte-identical copy; the router weight is BF16 -> F16
+        gate = QP + "mlp.gate.weight"
+        for name, dtype, shape in in_reader.infos():
+            if name.startswith(QP + "mlp.experts.") or name.startswith(QP + "mlp.shared_experts."):
+                assert not out_reader.has(name), name  # replaced by EXL3 tensors
+                continue
+            assert out_reader.has(name), name
+            if name != gate:
+                assert in_reader.raw(name) == out_reader.raw(name), name
+        gate_vals = out_reader.data(gate).view(np.float16).astype(np.float32)
+        gate_ref = (np.asarray(in_reader.data(gate), dtype=np.uint16).astype(np.uint32)
+                    << np.uint32(16)).view(np.float32)
+        np.testing.assert_allclose(gate_vals, gate_ref.astype(np.float16).astype(np.float32),
+                                   rtol=0, atol=0)
+        # EXL3 payload checks + independent decode SNR at the 15 dB floor
+        for base, n, k in _q_exl3_bases():
+            assert out_reader.get(base + ".mul1")["shape"] == []
+            assert struct.unpack("<i", out_reader.raw(base + ".mul1"))[0] == 1
+            suh = out_reader.data(base + ".suh").view(np.float16).astype(np.float32)
+            svh = out_reader.data(base + ".svh").view(np.float16).astype(np.float32)
+            assert set(np.unique(suh)).issubset({-1.0, 1.0})
+            assert np.isfinite(svh).all() and (svh != 0).all()
+            trellis = np.asarray(out_reader.data(base + ".trellis"), dtype=np.uint16)
+            assert trellis.shape == (k // 16, n // 16, 8 * 6) and trellis.dtype == np.uint16
+            what = qtool.decode_matrix(trellis, suh, svh, 6)  # [K, N]
+            ref = qtool.dequant_fp8(np.asarray(in_reader.data(base + ".weight")),
+                                    np.asarray(in_reader.data(base + ".weight_scale_inv"),
+                                               dtype=np.float32))
+            err = np.ascontiguousarray(what.T) - ref
+            snr = 10.0 * np.log10(float((ref.astype(np.float64) ** 2).sum()) /
+                                  max(float((err.astype(np.float64) ** 2).sum()), 1e-30))
+            assert snr >= 15.0, (base, snr)
+            assert np.isfinite(what).all()
+        assert "xe-serve --model <main_model_dir> --mtp-weights" in so
+
+
+def test_quantize_glm5_mtp_exl3_deterministic() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        _q_write_sidecar(os.path.join(td, "in"))
+        argv = [os.path.join(td, "in"), "--bpw", "3.0", "--beam", "32", "--rounds", "1",
+                "--workers", "4"]
+        rc1, _, _ = run_quantizer(argv + ["--out", os.path.join(td, "a")])
+        rc2, _, _ = run_quantizer(argv + ["--out", os.path.join(td, "b")])
+        assert rc1 == 0 and rc2 == 0
+        assert Path(os.path.join(td, "a", "model.safetensors")).read_bytes() == \
+            Path(os.path.join(td, "b", "model.safetensors")).read_bytes()
+
+
+def test_quantize_glm5_mtp_exl3_bpw25_shapes_and_snr() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        _q_write_sidecar(os.path.join(td, "in"))
+        rc, so, se = run_quantizer([os.path.join(td, "in"), "--out", os.path.join(td, "out"),
+                                    "--bpw", "2.5", "--beam", "32", "--rounds", "1",
+                                    "--workers", "4", "--verify", "--min-snr", "11.5"])
+        assert rc == 0, (rc, so, se)
+        reader = qtool.StReader(os.path.join(td, "out", "model.safetensors"))
+        for base, n, k in _q_exl3_bases():
+            trellis = np.asarray(reader.data(base + ".trellis"), dtype=np.uint16)
+            assert trellis.shape == (k // 16, n // 16, 8 * 5), (base, trellis.shape)  # bits2=5
+        qcfg = json.loads(Path(os.path.join(td, "out", "quantization_config.json")).read_text())
+        assert qcfg["bits"] == 2.5
+        assert all(m["bits_per_weight"] == 2.5 for m in qcfg["tensor_storage"].values())
+        # the reported minimum SNR must clear the 2.5 bpw bar (engine-decoded, honest)
+        for line in so.splitlines():
+            if "SNR dB: min" in line:
+                min_snr = float(line.split("min ")[1].split(" ")[0])
+                assert min_snr >= 12.5, (line, min_snr)
+                break
+        else:
+            raise AssertionError("quantizer printed no SNR summary")
+
+
+def test_quantize_glm5_mtp_exl3_fails_closed() -> None:
+    dims = _q_dims()
+    with tempfile.TemporaryDirectory() as td:
+        root = os.path.join(td, "in")
+        _q_write_sidecar(root)
+        # unsupported bpw -> usage error
+        rc, _, se = run_quantizer([root, "--out", os.path.join(td, "o1"), "--bpw", "3.1"])
+        assert rc == 2 and "bpw" in se
+        # missing routed expert tensor -> schema error, nothing written
+        t = {k: v for k, v in _q_fixture_tensors().items()
+             if k != QP + "mlp.experts.2.down_proj.weight"}
+        _q_write_sidecar(os.path.join(td, "in_missing"), t)
+        rc, _, se = run_quantizer([os.path.join(td, "in_missing"), "--out",
+                                   os.path.join(td, "o2"), "--workers", "1"])
+        assert rc == 2 and "experts.2.down_proj.weight" in se, se
+        assert not os.path.exists(os.path.join(td, "o2"))
+        # a sidecar that is already EXL3 is rejected (this tool quantizes FP8 only)
+        t2 = dict(_q_fixture_tensors())
+        t2[QP + "mlp.experts.0.gate_proj.trellis"] = ("I16", [8, 8, 48], b"\0" * (8 * 8 * 48 * 2))
+        _q_write_sidecar(os.path.join(td, "in_exl3"), t2)
+        rc, _, se = run_quantizer([os.path.join(td, "in_exl3"), "--out",
+                                   os.path.join(td, "o3"), "--workers", "1"])
+        assert rc == 2 and "already EXL3" in se, se
+        # NaN e4m3 payload (code 0x7F) fails closed during quantization
+        t3 = dict(_q_fixture_tensors())
+        raw = bytearray(t3[QP + "mlp.experts.1.up_proj.weight"][2])
+        raw[0] = 0x7F
+        t3[QP + "mlp.experts.1.up_proj.weight"] = ("F8_E4M3", [QMI, QH], bytes(raw))
+        _q_write_sidecar(os.path.join(td, "in_nan"), t3)
+        rc, _, se = run_quantizer([os.path.join(td, "in_nan"), "--out",
+                                   os.path.join(td, "o4"), "--workers", "1"])
+        assert rc == 1 and "NaN" in se, se
+        assert not os.path.exists(os.path.join(td, "o4", "model.safetensors"))
+
+
+class TestExtractGlm5MtpSidecar(unittest.TestCase):
+    """unittest entry point so `python3 -m unittest tests/test_extract_glm5_mtp_sidecar.py`
+    runs the same plain-function tests as the direct `python3 tests/...` invocation."""
+
+
+def _register_plain_tests():
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            setattr(TestExtractGlm5MtpSidecar, name, lambda self, f=fn: f())
+
+
+_register_plain_tests()
 
 
 if __name__ == "__main__":
