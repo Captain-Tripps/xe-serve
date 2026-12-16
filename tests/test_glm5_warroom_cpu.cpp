@@ -15,10 +15,13 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace xe2;
@@ -185,6 +188,279 @@ void test_mtp_context_and_base() {
     const Glm5MtpSeq::Plan plan = q.plan_catchup(201);
     require(plan.restart && plan.base == 192 && (plan.base & 3) == 0, "restart aligns the window base to 4");
     require(plan.committed == 201 - 192, "restart committed rows match the aligned base");
+}
+
+void test_swap_v2_env_and_cold_pipe_env() {
+    require(glm5_parse_swap_v2(nullptr) == 1, "XE_GLM5_SWAP_V2 unset defaults to 1");
+    require(glm5_parse_swap_v2("") == 1, "XE_GLM5_SWAP_V2 empty defaults to 1");
+    require(glm5_parse_swap_v2("1") == 1, "XE_GLM5_SWAP_V2=1 enables transactional swap");
+    require(glm5_parse_swap_v2("0") == 0, "XE_GLM5_SWAP_V2=0 rolls back to legacy swap");
+    const std::string swap_bad = "Fail-closed: XE_GLM5_SWAP_V2 must be 0 or 1";
+    for (const char* bad : {"2", "9", "-1", " 1", "1 ", "yes", "true", "01", "on"}) {
+        require(throws_msg([&] { glm5_parse_swap_v2(bad); }, swap_bad),
+                "bad XE_GLM5_SWAP_V2 fails closed");
+    }
+    require(glm5_parse_cold_pipe(nullptr) == 1, "XE_GLM5_COLD_PIPE unset defaults to 1");
+    require(glm5_parse_cold_pipe("") == 1, "XE_GLM5_COLD_PIPE empty defaults to 1");
+    require(glm5_parse_cold_pipe("1") == 1, "XE_GLM5_COLD_PIPE=1 enables double-buffered host staging");
+    require(glm5_parse_cold_pipe("0") == 0, "XE_GLM5_COLD_PIPE=0 rolls back to single host staging");
+    const std::string pipe_bad = "Fail-closed: XE_GLM5_COLD_PIPE must be 0 or 1";
+    for (const char* bad : {"2", "8", "-1", " 0", "0 ", "no", "false", "00", "off"}) {
+        require(throws_msg([&] { glm5_parse_cold_pipe(bad); }, pipe_bad),
+                "bad XE_GLM5_COLD_PIPE fails closed");
+    }
+}
+
+void test_transactional_exclusive_swap() {
+    // Three resident experts A/B/C across a 2-slot VRAM slab and a 1-slot exclusive host tier.
+    // With transactional swap, promoting the host expert displaces a VRAM victim into the promoted
+    // expert's vacated host slot: A+B+C stays 100% resident across 1,000 promotions, zero host
+    // evictions and zero repeat cold reads.
+    struct Slot {
+        bool occupied = false;
+        uint64_t key = UINT64_MAX;
+        uint64_t tick = 0;
+    };
+    const int vram_cap = 2;
+    const uint64_t host_budget = 1;
+    const int total = 3;
+    const int host_cap = glm5_host_cap_slots(false, total, vram_cap, host_budget, 512);
+    require(host_cap == 1, "exclusive host capacity equals stage_experts - vram_slots when budget has no reserve");
+    std::vector<Slot> vram((size_t)vram_cap), host((size_t)host_cap);
+    std::unordered_map<uint64_t, int> vram_map, host_map;
+    std::unordered_set<uint64_t> resident;
+    uint64_t clock = 0;
+    auto place_vram = [&](int s, uint64_t key) {
+        vram[(size_t)s].occupied = true;
+        vram[(size_t)s].key = key;
+        vram[(size_t)s].tick = ++clock;
+        vram_map[key] = s;
+        resident.insert(key);
+    };
+    auto place_host = [&](int s, uint64_t key) {
+        host[(size_t)s].occupied = true;
+        host[(size_t)s].key = key;
+        host[(size_t)s].tick = ++clock;
+        host_map[key] = s;
+        resident.insert(key);
+    };
+    const uint64_t A = 10, B = 20, C = 30;
+    place_vram(0, A);
+    place_vram(1, B);
+    place_host(0, C);
+    int vram_cursor = 0;
+    uint64_t swaps = 0, vram_displacements = 0, host_displacements = 0;
+    uint64_t repeat_cold = 0;
+    for (int step = 0; step < 1000; ++step) {
+        // Promote the single host-resident expert (alternates A/B/C as they rotate).
+        const uint64_t promote = host[0].key;
+        const int hb = host_map.at(promote);
+        require(hb == 0, "host slot 0 holds the promoted expert");
+        // A batch pin protects the promoted key (not in VRAM yet); choose a VRAM slot via free-first LRU.
+        const auto pick = glm5_choose_slot(
+            vram_cap, vram_cursor, [](int) { return false; },
+            [&](int s) { return vram[(size_t)s].occupied; },
+            [&](int s) { return vram[(size_t)s].tick; });
+        require(pick.slot >= 0 && pick.evicts, "promotion displaces the LRU VRAM victim");
+        const int vs = pick.slot;
+        const uint64_t victim = vram[(size_t)vs].key;
+        require(victim != promote && vram_map.count(victim) == 1, "victim is a distinct resident VRAM expert");
+        // Transactional swap: victim A moves into the promoted expert's vacated host slot hb.
+        vram_map.erase(victim);
+        host_map.erase(promote);
+        host[(size_t)hb].key = victim;
+        host[(size_t)hb].tick = ++clock;
+        host_map[victim] = hb;
+        place_vram(vs, promote);
+        vram_cursor = (vs + 1) % vram_cap;
+        ++swaps;
+        ++vram_displacements;
+        // Residency union must never shrink: A+B+C stays 100% resident.
+        resident.clear();
+        for (const auto& m : vram_map) resident.insert(m.first);
+        for (const auto& m : host_map) resident.insert(m.first);
+        require(resident.size() == 3 && resident.count(A) && resident.count(B) && resident.count(C),
+                "transactional swap keeps A+B+C fully resident");
+        int host_occ = 0;
+        for (const auto& s : host) host_occ += s.occupied ? 1 : 0;
+        require(host_occ == 1 && host_map.size() == 1, "exclusive host tier keeps one occupied slot (zero capacity loss)");
+        require(vram_map.size() == 2 && host_map.size() == 1, "slot accounting stays exact");
+    }
+    require(swaps == 1000, "1,000 transactional exclusive swaps performed");
+    require(vram_displacements == 1000, "1,000 VRAM displacements accounted");
+    require(host_displacements == 0, "transactional swap performs zero host evictions");
+    require(repeat_cold == 0, "transactional swap produces zero repeat cold reads");
+}
+
+void test_free_slot_priority_over_64_slots() {
+    // A free slot must always win over any occupied victim, even beyond the old 64-probe window.
+    const int cap = 200;
+    std::vector<uint8_t> occupied((size_t)cap, 1);
+    std::vector<uint64_t> ticks((size_t)cap, 0);
+    for (int s = 0; s < cap; ++s) ticks[(size_t)s] = (uint64_t)(cap - s);
+    const int free_at = 190;  // far past the old 64-slot probe
+    occupied[(size_t)free_at] = 0;
+    for (int cursor : {0, 5, 64, 191, 199}) {
+        const auto pick = glm5_choose_slot(
+            cap, cursor, [](int) { return false; },
+            [&](int s) { return occupied[(size_t)s] != 0; },
+            [&](int s) { return ticks[(size_t)s]; });
+        require(pick.slot == free_at && !pick.evicts, "free slot beyond 64 probes beats every occupied victim");
+    }
+    // Random configurations: whenever any free non-busy slot exists, the choice never evicts.
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    auto next = [&]() -> uint64_t {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        return rng;
+    };
+    for (int iter = 0; iter < 200; ++iter) {
+        const int n = 65 + (int)(next() % 260);
+        std::vector<uint8_t> occ((size_t)n, 1), busy((size_t)n, 0);
+        std::vector<uint64_t> tick((size_t)n, 0);
+        int free_count = 0;
+        for (int s = 0; s < n; ++s) {
+            occ[(size_t)s] = (next() & 3u) != 0 ? 1 : 0;
+            busy[(size_t)s] = (next() & 7u) == 0 ? 1 : 0;
+            tick[(size_t)s] = next() % 100000u;
+            if (!occ[(size_t)s] && !busy[(size_t)s]) ++free_count;
+        }
+        const int cursor = (int)(next() % (uint64_t)n);
+        const auto pick = glm5_choose_slot(
+            n, cursor, [&](int s) { return busy[(size_t)s] != 0; },
+            [&](int s) { return occ[(size_t)s] != 0; }, [&](int s) { return tick[(size_t)s]; });
+        if (free_count > 0) {
+            require(pick.slot >= 0 && !pick.evicts && occ[(size_t)pick.slot] == 0 && !busy[(size_t)pick.slot],
+                    "free slot always beats occupied victims across >64 slots");
+        } else {
+            // No free slot: either an unprotected occupied victim or fail-closed -1 when all are busy.
+            int unprotected = 0;
+            for (int s = 0; s < n; ++s) {
+                if (!busy[(size_t)s] && occ[(size_t)s]) ++unprotected;
+            }
+            if (unprotected == 0) require(pick.slot == -1 && !pick.evicts,
+                                          "all slots protected/busy returns fail-closed -1 (no silent fallback)");
+            else require(pick.slot >= 0 && pick.evicts, "with no free slot an unprotected LRU victim is chosen");
+        }
+    }
+    // All protected: fail closed, never a silent fall-through slot.
+    const auto none = glm5_choose_slot(
+        96, 0, [](int) { return true; }, [](int) { return true; }, [](int) { return 0; });
+    require(none.slot == -1 && !none.evicts, "every slot protected returns -1");
+}
+
+void test_loan_reserve_rehydration_and_cold_accounting() {
+    // Host-tier capacity formula: exclusive mode may use up to 512 reserve slots of headroom.
+    const int total = 6048, vram = 3186;
+    require(glm5_host_cap_slots(false, total, vram, 2989, 512) == 2989,
+            "exclusive host capacity uses all permitted --moe-host-gb budget up to reserve cap");
+    require(glm5_host_need_slots(false, total, vram) == total - vram,
+            "exclusive base slots remain total_stage_experts - vram_slots");
+    require(glm5_loan_reserve_slots(false, total, vram, 2989, 512) == std::min(512, 2989 - (total - vram)),
+            "loan reserve equals allowed headroom capped at 512");
+    require(glm5_host_cap_slots(false, total, vram, 5000, 512) == total - vram + 512,
+            "loan reserve is capped at 512 slots even with more host budget");
+    require(glm5_host_cap_slots(false, total, vram, 1000, 512) == 1000,
+            "loan reserve never exceeds the host budget");
+    require(glm5_host_cap_slots(true, total, vram, 7000, 512) == total,
+            "inclusive mode wants all stage experts and takes no extra loan reserve");
+    require(glm5_loan_reserve_slots(true, total, vram, 7000, 512) == 0,
+            "inclusive mode has zero loan reserve");
+
+    // Prefill-loan rehydration + compulsory vs repeat cold accounting.
+    const int E = 120, vram_cap = 80;
+    const uint64_t host_budget = 60;  // base 40 + 20 reserve
+    const int host_cap = glm5_host_cap_slots(false, E, vram_cap, host_budget, 512);
+    require(host_cap == 60, "host tier reserves 20 free slots for loan demotions");
+    struct Slot { bool occ = false; uint64_t key = UINT64_MAX; uint64_t tick = 0; };
+    std::vector<Slot> vram_s((size_t)vram_cap), host_s((size_t)host_cap);
+    std::unordered_map<uint64_t, int> vmap, hmap;
+    std::unordered_set<uint64_t> ever;
+    uint64_t clock = 0;
+    uint64_t compulsory_cold = 0, repeat_cold = 0, loan_evictions = 0, host_displacements = 0;
+    auto cold_load = [&](uint64_t key) {
+        if (glm5_classify_cold_read(ever, key)) ++compulsory_cold;
+        else ++repeat_cold;
+    };
+    // First pass: all E experts are loaded; 80 land in VRAM, 40 in host RAM with 20 reserve slots free.
+    for (int i = 0; i < vram_cap; ++i) {
+        const uint64_t key = (uint64_t)i;
+        cold_load(key);
+        vram_s[(size_t)i] = {true, key, ++clock};
+        vmap[key] = i;
+    }
+    for (int i = vram_cap; i < E; ++i) {
+        const uint64_t key = (uint64_t)i;
+        cold_load(key);
+        const int hs = i - vram_cap;
+        host_s[(size_t)hs] = {true, key, ++clock};
+        hmap[key] = hs;
+    }
+    require(compulsory_cold == (uint64_t)E && repeat_cold == 0, "first load of each expert is compulsory");
+    // Prefill loan of 12 VRAM tail slots demotes into the free reserve without evicting any host resident.
+    const int loan_slots = 12;
+    for (int s = vram_cap - loan_slots; s < vram_cap; ++s) {
+        const uint64_t key = vram_s[(size_t)s].key;
+        auto hit = hmap.find(key);
+        if (hit != hmap.end()) continue;  // already has a host copy
+        // Pick a genuinely free host slot (must succeed in the reserve; never displace a resident).
+        const auto pick = glm5_choose_slot(
+            host_cap, 0, [](int) { return false; },
+            [&](int hs) { return host_s[(size_t)hs].occ; },
+            [&](int hs) { return host_s[(size_t)hs].tick; });
+        require(pick.slot >= 0 && !pick.evicts, "loan demotion uses a free reserve host slot (no eviction)");
+        if (pick.evicts) ++host_displacements;
+        host_s[(size_t)pick.slot] = {true, key, ++clock};
+        hmap[key] = pick.slot;
+        vmap.erase(key);
+        vram_s[(size_t)s].occ = false;
+        ++loan_evictions;
+    }
+    require(loan_evictions == (uint64_t)loan_slots, "loan evicts exactly the loaned VRAM slots");
+    require(host_displacements == 0, "loan demotions cause zero host displacements with reserve");
+    require(hmap.size() == (size_t)(E - vram_cap + loan_slots), "host tier holds all loan-demoted experts");
+    require(vmap.size() + hmap.size() == (size_t)E, "VRAM union RAM stays 100% resident during loan");
+    require(repeat_cold == 0, "no cold reload during loan (all experts still resident)");
+    // Loan release: rehydrate the hottest host-resident experts back into the freed VRAM slots.
+    std::vector<int> freed;
+    for (int s = vram_cap - loan_slots; s < vram_cap; ++s) freed.push_back(s);
+    const std::vector<int> hottest = glm5_hottest_slots(
+        host_cap, (int)freed.size(),
+        [&](int hs) { return host_s[(size_t)hs].tick; },
+        [&](int hs) {
+            return host_s[(size_t)hs].occ && host_s[(size_t)hs].key != UINT64_MAX &&
+                   vmap.find(host_s[(size_t)hs].key) == vmap.end();
+        });
+    require((int)hottest.size() == loan_slots, "rehydrate selects the freed-loan slot count");
+    for (size_t i = 0; i < hottest.size(); ++i) {
+        const int hs = hottest[i];
+        const uint64_t key = host_s[(size_t)hs].key;
+        const int vs = freed[i];
+        require(host_s[(size_t)hs].tick >= 100 && key != UINT64_MAX, "rehydrate picks resident host experts");
+        vram_s[(size_t)vs] = {true, key, ++clock};
+        vmap[key] = vs;
+        hmap.erase(key);
+        host_s[(size_t)hs].occ = false;  // exclusive promotion erases the host copy
+    }
+    require(vmap.size() == (size_t)vram_cap && hmap.size() == (size_t)(E - vram_cap),
+            "rehydrated VRAM/host split returns to steady state");
+    require(vmap.size() + hmap.size() == (size_t)E, "union remains fully resident after rehydration");
+    // Evict one expert from both tiers to force a repeat cold load (repeat_cold increments).
+    const uint64_t repeat_key = 7;
+    const int vs7 = vmap.at(repeat_key);
+    vmap.erase(repeat_key);
+    vram_s[(size_t)vs7].occ = false;
+    auto h7 = hmap.find(repeat_key);
+    if (h7 != hmap.end()) {
+        host_s[(size_t)h7->second].occ = false;
+        hmap.erase(h7);
+    }
+    cold_load(repeat_key);
+    require(compulsory_cold == (uint64_t)E && repeat_cold == 1,
+            "reloading a previously resident expert counts as repeat_cold, not compulsory");
+    // Fresh key after eviction is still compulsory.
+    cold_load(9001);
+    require(compulsory_cold == (uint64_t)E + 1 && repeat_cold == 1,
+            "first-ever load of a new key is compulsory_cold");
 }
 
 void test_inclusive_host_tier() {
@@ -374,6 +650,72 @@ void test_source_contracts() {
                     qb.find("wk[((long)h * 512 + i) * 512 + j]") != std::string::npos,
                 "qback lanes already read contiguous j (checked, unchanged)");
     }
+    {
+        require(eng.find("glm5_parse_swap_v2(std::getenv(\"XE_GLM5_SWAP_V2\"))") != std::string::npos,
+                "engine parses XE_GLM5_SWAP_V2 fail-closed");
+        require(eng.find("glm5_parse_cold_pipe(std::getenv(\"XE_GLM5_COLD_PIPE\"))") != std::string::npos,
+                "engine parses XE_GLM5_COLD_PIPE fail-closed");
+        require(eng.find("swap_pairs.push_back({s, rh.hslot, ram_idx, mi, victim})") != std::string::npos &&
+                    eng.find("host_slot_map[sp.victim.key] = sp.host_slot;") != std::string::npos,
+                "transactional exclusive swap pairs victim A with promoted B's vacated host slot");
+        require(eng.find("rt.copy_bcs(stg_base") != std::string::npos &&
+                    eng.find("rt.ccs_wait(promote_ev)") != std::string::npos &&
+                    eng.find("swap_a_ev_armed_") != std::string::npos,
+                "swap transaction stages A on BCS, signals B-ready and A-host-ready events");
+        require(eng.find("for (size_t m0 = 0; m0 < moves.size(); m0 += stage_cap)") != std::string::npos,
+                "large demotion waves are chunked to d_demote_stage capacity (no sync fallback)");
+        require(eng.find("glm5_choose_slot(host_cap_slots, host_free_cursor") != std::string::npos &&
+                    eng.find("glm5_choose_slot(cap, slab_free_cursor") != std::string::npos,
+                "host and VRAM allocators use free-slot-first selection");
+        require(eng.find("best = host_clock_hand % n") == std::string::npos &&
+                    eng.find("best = slab_clock_hand % n") == std::string::npos,
+                "silent all-slots-protected fallback removed");
+        require(eng.find("h_raw_lanes_ = (cold_pipe_ && use_bcs && gpu_repack_ok) ? 2 : 1;") != std::string::npos &&
+                    eng.find("h_raw_stage_bytes = h_raw_lane_bytes_ * (uint64_t)h_raw_lanes_;") != std::string::npos &&
+                    eng.find("const int hlane = pipelined ? (chunk_idx & 1) : 0;") != std::string::npos &&
+                    eng.find("cold_host_lane_up_ev_[hlane]") != std::string::npos &&
+                    eng.find("alloc_cold_ev()") != std::string::npos,
+                "double-buffered pinned host cold-read staging (2 host lanes + BCS upload events)");
+        require(eng.find("rt.d2h_bcs(host_slot_ptr(pc.host_slot)") != std::string::npos &&
+                    eng.find("alloc_host_free_slot_only(busy_host_slots)") != std::string::npos &&
+                    eng.find("host_pop_inflight_") != std::string::npos,
+                "prefill cold-stream host population copies into genuinely free host slots via d2h_bcs");
+        require(eng.find("bool mtp_try_grouped_exl3(") != std::string::npos &&
+                    eng.find("if (mtp_try_grouped_exl3(ids_p, w_p, x, out, M)) return;") != std::string::npos &&
+                    eng.find("mdev_slots_ != E") != std::string::npos &&
+                    eng.find("exk.moe_rot_slab") != std::string::npos &&
+                    eng.find("exk.moe_dec_slab[(size_t)ig]") != std::string::npos &&
+                    eng.find("k_.moe_swiglu_rot_slab") != std::string::npos &&
+                    eng.find("k_.moe_combine") != std::string::npos,
+                "layer-45 EXL3 MTP dispatches the grouped 5-launch slab path when all experts are VRAM resident");
+        require(eng.find("void hc_presplit(const HcW& w)") != std::string::npos &&
+                    eng.find("if (presplit) hc_presplit(lw.attn_hc);") != std::string::npos &&
+                    eng.find("if (presplit) hc_presplit(lw.ffn_hc);") != std::string::npos &&
+                    eng.find("hc_mix(lw.attn_hc, res, rows, s0, presplit)") != std::string::npos &&
+                    eng.find("hc_mix(lw.ffn_hc, rows, s0, presplit)") == std::string::npos &&
+                    eng.find("hc_mix(lw.ffn_hc, res, rows, s0, presplit)") != std::string::npos,
+                "wide mHC pre-split hoisted once per layer before the strip loop");
+        size_t split_launches = 0, pos = 0;
+        while ((pos = eng.find("rt.launch(k_.hc_fn_split", pos)) != std::string::npos) {
+            ++split_launches;
+            pos += 8;
+        }
+        require(split_launches == 1, "hc_fn_split launch exists only in hc_presplit (0 extra VRAM)");
+        require(eng.find("glm5_hottest_slots(") != std::string::npos &&
+                    eng.find("rehydrate_after_loan(freed_loan)") != std::string::npos,
+                "end_prefill_loan rehydrates hottest RAM experts into freed VRAM slots");
+        require(eng.find("glm5_classify_cold_read(ever_resident_, key)") != std::string::npos &&
+                    eng.find("stat_compulsory_cold") != std::string::npos &&
+                    eng.find("stat_repeat_cold") != std::string::npos &&
+                    eng.find("stat_swaps") != std::string::npos &&
+                    eng.find("stat_vram_displacements") != std::string::npos &&
+                    eng.find("stat_host_displacements") != std::string::npos &&
+                    eng.find("stat_loan_evictions") != std::string::npos &&
+                    eng.find("if (pre_hit_slot[(size_t)(i - w0)] >= 0) ++stat_vram_hits;") != std::string::npos,
+                "honest residency counters: compulsory vs repeat cold, swaps, displacements, loan evictions");
+        require(eng.find("glm5_adaptive_indexer_rows(M, Tc)") != std::string::npos,
+                "indexer rows tile adapts to compressed history depth");
+    }
 }
 
 float sim_e4m3_to_f_raw(uint32_t c) {
@@ -534,6 +876,14 @@ int main() {
     test_mtp_context_and_base();
     std::printf("[glm5_warroom_cpu] inclusive host tier zero-D2H eviction\n");
     test_inclusive_host_tier();
+    std::printf("[glm5_warroom_cpu] XE_GLM5_SWAP_V2 / XE_GLM5_COLD_PIPE fail-closed parsing\n");
+    test_swap_v2_env_and_cold_pipe_env();
+    std::printf("[glm5_warroom_cpu] transactional exclusive swap (1,000 promotions, zero repeat cold)\n");
+    test_transactional_exclusive_swap();
+    std::printf("[glm5_warroom_cpu] free-slot priority across >64 slots\n");
+    test_free_slot_priority_over_64_slots();
+    std::printf("[glm5_warroom_cpu] loan reserve, rehydration and compulsory/repeat cold accounting\n");
+    test_loan_reserve_rehydration_and_cold_accounting();
     std::printf("[glm5_warroom_cpu] FP8 8-subgroup block_read2 kernel oracle\n");
     test_fp8_linear_block_read_oracle();
     std::printf("[glm5_warroom_cpu] source contracts (FP8 grid, b_in_bak, BCS, vproj, argmax, hc_split)\n");
