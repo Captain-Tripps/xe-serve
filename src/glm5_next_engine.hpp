@@ -71,6 +71,7 @@ public:
                       std::vector<float>* logits, bool all_logits = false);
     void rollback(int keep_pos);
     void reset();
+    void prepare_prefill_rows(int rows);
 
     const Glm5NextConfig& config() const { return cfg_; }
     int max_seq_len() const { return opt_.max_seq_len; }

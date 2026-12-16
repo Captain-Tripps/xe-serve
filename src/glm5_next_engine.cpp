@@ -2865,6 +2865,8 @@ void Glm5NextModel::rollback(int keep_pos) { impl_->rollback_impl(keep_pos); }
 
 void Glm5NextModel::reset() { impl_->reset_state(); }
 
+void Glm5NextModel::prepare_prefill_rows(int rows) { impl_->ensure_scratch_for(rows); }
+
 std::string Glm5NextModel::describe() const {
     const Glm5MemoryEstimate mem = glm5_estimate_bf16_memory(cfg_);
     return "glm5_next layers=" + std::to_string(cfg_.layers) +
@@ -2985,6 +2987,7 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
     const int n_prompt = (int)prompt.size();
     const int step = (chunk <= 0) ? Glm5NextModel::kMaxPrefill : std::min(chunk, Glm5NextModel::kMaxPrefill);
     const int depth = num_stages();
+    for (auto& s : stages_) s->prepare_prefill_rows(step);
     int tok = -1;
     if (depth <= 1) {
         int pos = 0;
