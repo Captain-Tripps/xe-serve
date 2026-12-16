@@ -1,0 +1,105 @@
+# DeepSeek-V4.1-Flash focused playbook
+
+Scope: DeepSeek-V4.1-Flash `763B 1214` and `748B 1017` in `xe-serve`: CED/YOCO encoder-decoder attention, shared compressed KV, sparse indexer attention, external FP8/LM4 Engram tables, EXL3/FP8/MXFP4 MoE offload, DSpark, and `--pp auto` multi-GPU wavefronts.
+
+## Architecture invariants
+
+- **CED/YOCO split:** layers `0..19` are encoder-style compressor layers; layers `20..39` are decoder-style sparse-attention layers. Do not treat all 40 layers as homogeneous full attention.
+- **Shared KV sources:** decoder KV is derived from shared source layers `[2, 8, 14, 20]`. Compressor/decoder state ownership must match the checkpoint schema exactly.
+- **Sliding window:** `128` tokens. Boundary rows at window edges and sparse top-k selection are correctness-critical.
+- **Hyper-connections:** `hc_mult = 4` with Sinkhorn mixing (`20` iterations). Preserve stream ordering and exact mixing semantics.
+- **MoE:** `384` routed experts, `6` per token, `1` shared expert. Routing uses the declared `sqrtsoftplus` / `noaux_tc` contract; do not substitute another router.
+- **Engram:** external table data is part of the model. Hash metadata, row counts, dtype, and layer ownership fail closed.
+- **DSpark:** uses bundled `mtp.*` draft blocks plus a varlen confidence head when present. Its target-layer taps may cross pipeline stages; missing or mismatched taps must fail closed.
+
+## Never mix `1214` and `1017`
+
+`1214` and `1017` are different model releases even when local config fields look similar. Never mix:
+
+- a `1214` EXL3 checkpoint with `1017` Engram shards;
+- a `1017` checkpoint with `1214` Engram shards;
+- tokenizer/config/metadata across the two releases.
+
+The external FP8 Engram shards are `model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors` from the matching official release, about `189 GiB`. If the EXL3 folder lacks inline `engram_meta.safetensors`, build it once with `tools/dsv41_engram_meta.py` as documented in `docs/HARDWARE-SETUP-GUIDE.md`.
+
+## EXL3 checkpoint picker
+
+| Checkpoint | Decoder weight size | DSpark `mtp.*` | Best use |
+|---|---:|---|---|
+| `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000` | `171.4 GiB` (`2.5 bpw` class, `mul1`) | **Included, `3 bpw`** | Best all-around sweet spot for `1×/2×/4×` 32 GB Arc Pro cards with `64–128 GB` RAM; about `365 GiB` disk with matching Engram. |
+| `Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw` | `199 GiB` | Included | Maximum-quality `1214` EXL3 pick for `128 GB` RAM or `2×–4×` 32 GB cards. |
+| `joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw` | `150 GiB` | **Absent** | Smallest `1214` download; run without `--dspark`. |
+| `turboderp/DeepSeek-V4.1-Flash-1017-exl3` rev `2.25bpw` | about `145 GiB` | Included | Fastest out-of-box `1017` row on `64 GB` RAM. |
+
+Before downloading, inspect the repo:
+
+```bash
+python3 tools/xe_check_hf_quant.py Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000 --vram-gb 32 --gpus 2 --ram-gb 64
+```
+
+Compatibility gates: EXL3 `mul1` codebook, supported per-tensor bitrates, all required `.trellis/.suh/.svh/.mul1` groups, correct `mtp.*` presence for DSpark, matching external Engram release, and fail-closed rejection of `mcg`/hybrid unsupported formats.
+
+## Memory and disk planner
+
+Use three tiers deliberately:
+
+1. **VRAM:** dense backbone, KV/scratch, hottest experts. `--pp auto --devices all` distributes stages across selected GPUs.
+2. **Pinned host RAM:** warm routed-expert cache through `--moe-host-gb`.
+3. **NVMe:** cold experts and Engram through `O_DIRECT`; never put Engram in host RAM by default.
+
+Safe host-cache formula:
+
+```text
+--moe-host-gb = Total RAM GiB - 24 GiB
+```
+
+Examples: `36` on `64 GB` RAM (up to `40` only on a headless machine), `96` on `128 GB`, `208` on `256 GB`. On a `64 GB` RAM machine do not exceed the `36–40` range even with `4×` GPUs; the OS, pinned buffers, and runtime still need memory.
+
+Disk guidance:
+
+- `2.25 bpw` `1214` + Engram: about `340 GiB`.
+- `2.5 bpw` `1214` + Engram: about `365 GiB`.
+- `2.9 bpw` `1214` + Engram: about `390 GiB`.
+- SATA SSD cold misses are several times slower than NVMe. On SATA, prefer smaller bpw, warm-profile reuse, and careful `--dspark 0` experiments on short cold prompts.
+
+## Launch recipes
+
+`1× 32 GB` card, `64 GB` RAM:
+
+```bash
+xe-serve serve --model <model-dir> --engram-dir <engram-dir> \
+  --moe-host-gb 36 --max-seq 65536 --dspark 5 \
+  --moe-hot-profile <profile-path> --compact-threshold 0.85
+```
+
+`2× 32 GB` cards, `64–128 GB` RAM:
+
+```bash
+xe-serve serve --model <model-dir> --engram-dir <engram-dir> \
+  --pp auto --devices all --moe-host-gb 36 \
+  --max-seq 131072 --dspark 5 --moe-hot-profile <profile-path> --compact-threshold 0.85
+```
+
+Use `--moe-host-gb 96` on `128 GB` RAM. Omit `--dspark 5` when the checkpoint has no `mtp.*` tensors.
+
+## Optimization levers
+
+- **YOCO prefill truncation:** after encoder-side shared KV extraction, encoder state outside the decoder-relevant window is dead. The verified architecture-specific experiment uses `KEEP_TOKENS=140`; validate the current schema and parity before enabling or widening it.
+- **Split-KV sparse attention:** `dsv41_sparse_attn` must maintain enough occupancy at long context without changing reduction order. 128-GRF variants exist for decode-width work.
+- **Indexer scoring:** keep indexer score/candidate selection on GPU and use XMX shapes where possible; do not round-trip candidate ids through the host.
+- **Grouped EXL3 MoE prefill:** group expert work to reuse activation tiles and reduce launch count while preserving exact per-expert arithmetic.
+- **DSpark varlen confidence head:** use the confidence path to choose draft length dynamically. It is valid only when bundled `mtp.*` and confidence tensors match the checkpoint contract.
+- **Pipeline wavefronts:** `--pp auto` overlaps stage work; device-linked hand-off is for decode/verify widths while host hand-off remains for large prefill wavefronts.
+- **Hot profile:** `--moe-hot-profile` is a restart/warm-start optimization. Measure it; documented runs show `2.0–2.8×` faster restart TTFT.
+
+## Native tool calling and protocol notes
+
+DeepSeek tool calling is native in the serving stack. Preserve literal reasoning/tool tag semantics exactly; do not reuse Qwen-style `<think>` parsing. Add protocol tests for argument ordering, streaming deltas, reasoning split, and tool-choice prefill before changing tokenizer or sampler behavior.
+
+## Verification ladder
+
+1. `DeepseekV41Model::validate` / checkpoint schema verifier without a GPU.
+2. CPU dry-mode tests for EXL3 layout, cache policy, pipeline plan, Engram prefetch, tokenizer and tools.
+3. GPU synthetic fixture parity for sparse attention, grouped MoE, DSpark, repack, and cache behavior.
+4. End-to-end greedy parity: serial vs `--dspark` `ndiff = 0` when DSpark is present.
+5. Real-sampling long-context benchmark only after correctness; label GPU count, RAM, bpw, NVMe type, and whether DSpark was active.

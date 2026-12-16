@@ -228,6 +228,7 @@ def check_privacy():
         r"|\bt3(?:\s|_|-)?code\b",
         re.I,
     )
+    public_model_name_exception = re.compile(r"\bglm(?:\s|_|-)?5\.3[\s-]*flash\b", re.I)
     internal_host_phrase = re.compile(r"\blab\s+host\b|\btest\s+host\b", re.I)
     checks = (
         ("private path/IP", private_leak),
@@ -270,7 +271,10 @@ def check_privacy():
         scanned += 1
         for lineno, line in enumerate(text.splitlines(), 1):
             for label, rx in checks:
-                if rx.search(line):
+                scan_line = line
+                if label == "coding-agent attribution":
+                    scan_line = public_model_name_exception.sub("", scan_line)
+                if rx.search(scan_line):
                     bad.append(f"{rel}:{lineno}: {label}: {line.strip()[:140]}")
     if bad:
         raise AssertionError("Public hygiene/privacy scan failures:\n  " + "\n  ".join(bad[:40]))
