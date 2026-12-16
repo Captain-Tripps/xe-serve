@@ -21,6 +21,7 @@
 #include "deepseek_v41_engram.hpp"
 #include "dsv41_moe_prefill_plan.hpp"
 #include "dsv41_exl3_group.hpp"
+#include "dsv41_sa_split.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "l0_runtime.hpp"
@@ -35,6 +36,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -104,6 +106,90 @@ uint64_t ds_scratch_bound_bytes(const DsScratchParams& p);
 uint64_t ds_scratch_headroom_bytes(const DsScratchParams& p, int max_verify_rows);
 inline constexpr uint64_t kDsLoanKeepFreeBytes = 256ull << 20;
 
+// YOCO prefill truncation (DeepInfer "decoder SWA bounded replay"). A layer after the last kv-source layer reads its
+// own sliding window and caches written at or before that layer, nothing else. Those layers are the decoder, and a
+// prompt needs them only near its end: the caches every later token reads (compressed KV, index keys) are complete
+// once the layers before them and the kv-source projection of the first decoder layer have run every token.
+//   Exact:   decoder layer d of D runs the last keep + (D - 1 - d) * (sliding_window - 1) prompt tokens. Each layer
+//            hands the next one only rows whose whole window it saw, so every cache row and the logits are the ones
+//            a full prefill computes.
+//   Compact: every decoder layer runs the last keep tokens (DeepInfer compact mode). The window of a kept row stops
+//            at the first kept row, so layers after the first decoder layer read approximate keys.
+// keep == 0: every layer runs every prompt token.
+enum class DsYocoMode { Exact, Compact };
+struct DsYocoOptions {
+    int keep = 0;
+    DsYocoMode mode = DsYocoMode::Exact;
+};
+// keep when neither the flag nor the variable is set: 0, every layer runs every prompt token. DeepInfer's V4.1 setting
+// is 140 (sliding window 128 + 12).
+inline constexpr int kDsYocoKeepDefault = 0;
+// --yoco-prefill-keep / XE_DSV41_YOCO_KEEP and --yoco-prefill-mode / XE_DSV41_YOCO_MODE: a flag wins over its
+// variable, and kDsYocoKeepDefault / Exact apply when neither is set. Fails closed on a keep that is not a whole
+// number >= 0 and on an unknown mode. ds_yoco_check() then checks keep against the model's sliding window.
+DsYocoOptions ds_yoco_resolve(const std::optional<int>& keep_flag, const char* keep_env, const std::string& mode_flag,
+                              const char* mode_env);
+// First decoder layer: the last kv-source layer (0 when no layer is one). n_layers, i.e. no decoder layer, when an
+// Engram layer sits at or after it.
+int ds_yoco_boundary(const DeepseekV41Config& c);
+// Fail closed: keep must be 0 or at least sliding_window (the window ring and the DSpark seed read that many rows).
+void ds_yoco_check(const DeepseekV41Config& c, const DsYocoOptions& o);
+// The first prompt position each layer runs: size n_layers, 0 before the boundary, never decreasing. Empty when no
+// layer skips a token (keep == 0, no decoder layer, or a prompt no longer than the rows the first decoder layer runs).
+std::vector<int> ds_yoco_layer_from(const DeepseekV41Config& c, int n_prompt, const DsYocoOptions& o);
+// The first prompt position a pipeline stage that starts at `layer` reads from the stage before it (or embeds). A
+// kv-source layer projects every token into its compressed KV, so its stage reads every row.
+int ds_yoco_stage_from(const DeepseekV41Config& c, const std::vector<int>& layer_from, int layer);
+// The rows one prefill call [pos, pos + S) runs on the pipeline stage of layers [lb, le). Row numbers count from the
+// start of the call; S means "no row". layer_from empty: every layer runs every row.
+struct DsYocoStageRows {
+    int in = 0;         // first row the stage reads from the stage before it (or embeds)
+    int out = 0;        // first row it hands to the stage after it
+    int tap_rows = 0;   // rows at the end of the call that hold DSpark target taps: the last layer's rows, a window at most
+    struct Layer {
+        int x = 0;            // first row whose attention input the layer computes
+        int q = 0;            // first query row; rows [x, q) only feed a kv-source layer's compressed KV and index keys
+        bool fresh = false;   // the sliding window starts at row q: the ring holds nothing for this layer yet
+    };
+    std::vector<Layer> layers;   // layers [lb, le)
+};
+DsYocoStageRows ds_yoco_stage_rows(const DeepseekV41Config& c, const std::vector<int>& layer_from, int lb, int le,
+                                   int pos, int S);
+// Stage hand-off: true when the stage starting at next_lb recomputes the shared top-k / candidate mask before any of
+// its layers reads it, so the previous stage need not copy those rows across.
+inline bool ds_stage_recomputes_topk(const DeepseekV41Config& c, int next_lb) {
+    return next_lb < c.n_layers && c.is_idx_src(next_lb);
+}
+inline bool ds_stage_recomputes_keep(const DeepseekV41Config& c, int next_lb) {
+    return c.cand_src >= 0 && next_lb <= c.cand_src;
+}
+// True when the stage starting at next_lb creates its own compressed-KV / index-key cache in its first layer, so the
+// previous stage need not allocate or fill an imported mirror for it.
+inline bool ds_stage_starts_kv_src(const DeepseekV41Config& c, int next_lb) {
+    return next_lb >= 0 && next_lb < c.n_layers && c.is_kv_src(next_lb);
+}
+inline bool ds_stage_starts_owns_idx(const DeepseekV41Config& c, int next_lb) {
+    return next_lb >= 0 && next_lb < c.n_layers && c.is_idx_src(next_lb) && c.is_kv_src(next_lb);
+}
+
+// DSpark draft gate (DSparkConfidenceHead). The head gives draft token i an acceptance probability
+// p_i = sigmoid(logit_i / temperature_i). Drafting stops before the first token that fails a rule. Every token that
+// is drafted is still verified, so the gate changes how many tokens a step verifies, never which ones are accepted.
+//   step_min: p_i < step_min, for each draft after the first (the first is always drafted under this rule)
+//   cum_min:  p_0 * .. * p_i < cum_min: the chance that the verifier reaches token i and accepts it
+struct DsConfGate {
+    float step_min = 0.0f, cum_min = 0.0f;
+    std::vector<float> temp;   // per draft position; the last one repeats, empty means 1
+    double cum = 1.0;          // p_0 * .. * p_i of the tokens admitted so far
+    bool active() const { return step_min > 0.0f || cum_min > 0.0f; }
+    bool reads(int i) const { return cum_min > 0.0f || (step_min > 0.0f && i >= 1); }   // needs the logit of draft i
+    bool admit(int i, double logit);
+};
+// XE_DSPARK_CONF (step_min; default 0.35 when routed experts are offloaded, else 0), XE_DSPARK_CONF_CUM (cum_min,
+// default 0) and XE_DSPARK_CONF_TEMP (one temperature, or a comma list per draft position). The two new variables
+// fail closed on anything that is not a finite number in range.
+DsConfGate ds_conf_gate(bool offloading, const char* step_env, const char* cum_env, const char* temp_env);
+
 // Tight expert-slot packing over the byte capacity left after dense weights, mirrors, KV and reserves.
 struct DsPoolDemand { uint64_t slot_bytes = 0; int total_experts = 0; };
 std::vector<int> ds_pack_expert_slots(const std::vector<DsPoolDemand>& pools, uint64_t cap_bytes);
@@ -135,17 +221,20 @@ struct DeepseekV41Options {
 // plus the shared attention state of the newest compressed-KV / index-key / top-k / candidate sources.
 struct DsStageState {
     int start_pos = 0;
-    std::vector<uint16_t> h;      // [S, hc * H] bf16
-    std::vector<float> pm;        // [S, hc] fp32
+    // First row of the call that h, pm, topk and keep hold. 0 unless YOCO prefill truncation lets the next stage skip
+    // the leading rows; S when it skips the whole call (the cache rows below still move on).
+    int row0 = 0;
+    std::vector<uint16_t> h;      // [S - row0, hc * H] bf16
+    std::vector<float> pm;        // [S - row0, hc] fp32
     int cmp_owner = -1, cmp_ratio = 0, cmp_from = 0, cmp_to = 0;
     std::vector<uint16_t> cmp_kv; // rows [cmp_from, cmp_to) x head_dim
     int idx_owner = -1, idx_ratio = 0, idx_from = 0, idx_to = 0;
     std::vector<uint16_t> idx_k;  // rows [idx_from, idx_to) x index_head_dim
     int nc = 0;
-    std::vector<int32_t> topk;    // [S, nc]
+    std::vector<int32_t> topk;    // [S - row0, nc]
     int keep_tc = 0;
     int keep_nb = 0;
-    std::vector<uint8_t> keep;    // [S, keep_nb] block-level mask
+    std::vector<uint8_t> keep;    // [S - row0, keep_nb] block-level mask
     // Optional DSpark target-layer taps [target_idx] -> [S_tail, H] bf16 if a target layer sits on an earlier stage
     int dspark_tail = 0;
     std::vector<std::vector<uint16_t>> dspark_taps;
@@ -160,6 +249,8 @@ struct DsStageState {
 class DeepseekV41Model {
 public:
     static constexpr int kMaxVerify = 16;
+    // Decode, verify and DSpark blocks must share one sparse attention arithmetic (speculative ndiff = 0).
+    static_assert(kDsv41SaSplitMaxRows == kMaxVerify);
     DeepseekV41Model(const std::string& model_dir, const DeepseekV41Options& opt);    // owns a runtime on opt.device
     DeepseekV41Model(L0Runtime& rt, const std::string& model_dir, const DeepseekV41Options& opt);
     // Every fail-closed check of the loader (config, tensor names / dtypes / shapes, expert format, Hadamard sign
@@ -177,8 +268,10 @@ public:
     // previous stage). A stage that is not the last writes io and returns -1; the last one returns the greedy token.
     int forward_stage(const std::vector<int32_t>& tokens, int start_pos, DsStageState* io, std::vector<float>* logits,
                       bool all_logits = false);
+    // layer_from (prefill chunks only): ds_yoco_layer_from() of the whole prompt. A layer runs the rows of this call at
+    // or after its entry; every stage is still called for every chunk, in order.
     int forward_stage_ex(const std::vector<int32_t>& tokens, int start_pos, DsStageState* io, std::vector<float>* logits,
-                         DsExecPhase phase, DsOutputMode out_mode);
+                         DsExecPhase phase, DsOutputMode out_mode, const std::vector<int>* layer_from = nullptr);
     // Lossless rollback after a multi-token verify call at last_verify_start_pos_ to keep_pos.
     void rollback(int keep_pos);
     // DSpark speculative drafter (available on the last stage when mtp.* weights are loaded).
@@ -335,8 +428,10 @@ private:
     struct SharedAttn {   // newest source of each shared attention input (layers run in order)
         void* cmp_kv = nullptr; int cmp_owner = -1, cmp_ratio = 0;
         void* idx_k = nullptr;  int idx_owner = -1, idx_ratio = 0;
-        void* topk = nullptr;   int nc = 0;
-        void* keep = nullptr;   int keep_tc = 0, keep_nb = 0;
+        // topk / keep hold one row per query of their source layer, from position topk_pos0 / keep_pos0 on. A layer
+        // that runs fewer rows (YOCO prefill truncation) reads from its own first position.
+        void* topk = nullptr;   int nc = 0, topk_pos0 = 0;
+        void* keep = nullptr;   int keep_tc = 0, keep_nb = 0, keep_pos0 = 0;
     };
     SharedAttn sh_;
     // keys are owner layer * 2 + kind (0 = compressed KV, 1 = index keys)
@@ -345,8 +440,8 @@ private:
     void* import_mirror(int owner, int kind, int ratio, int width);   // mirror_ entry, allocated on first use
     void alloc_import_mirrors();                // the mirrors this stage will import, before the expert pool is sized
     int lb_ = 0, le_ = 0;
-    void export_shared(DsStageState& io, int S);
-    void import_shared(const DsStageState& io, int S);
+    void export_shared(DsStageState& io, int S);   // per-call rows [io.row0, S); cache rows of the whole call
+    void import_shared(const DsStageState& io);
     // Linked hand-off. A stage after the first owns an inbox: one device allocation (peer-written, so uncompressed) with
     // fixed regions for kMaxVerify rows of h, pm, top-k and candidate mask, the DSpark taps, and new compressed-KV / index-
     // key rows; host is a pinned buffer of the same layout. The stage before writes it (push): straight into dev (and the
@@ -385,6 +480,15 @@ private:
     ze_module_handle_t mod_ = nullptr;
     ze_module_handle_t mod_128_ = nullptr;           // deepseek_v41_ops_decode128 (128-GRF build)
     ze_kernel_handle_t k_sparse_attn16_ = nullptr;   // its dsv41_sparse_attn: 16 heads per work-group
+    // Split-KV sparse attention for calls of <= kMaxVerify rows (src/dsv41_sa_split.hpp; XE_DSV41_SA_SPLIT=0 keeps
+    // dsv41_sparse_attn for every row count).
+    bool sa_split_ = true;
+    ze_kernel_handle_t k_sa_split_ = nullptr;      // dsv41_sparse_attn_split (128-GRF build)
+    ze_kernel_handle_t k_sa_split_s2_ = nullptr;   // dsv41_sparse_attn_split_s2
+    // Split-D mHC mixes for calls of <= 3 rows (dsv41_hc_mix_split_p1 / _p2; XE_DSV41_HC_SPLIT=0 keeps
+    // dsv41_hc_mix_sinkhorn). The split keeps the reference lane and sub-group reduction order, so pre, post and comb
+    // are bit-identical.
+    bool hc_split_ = true;
     ze_module_handle_t mod_exl3_ = nullptr;
     ze_module_handle_t mod_exl3_128_ = nullptr;
     ze_kernel_handle_t k_exl3_in_f16_ = nullptr;
@@ -410,6 +514,16 @@ private:
     // ~190 MiB of block scratch at H = 5120, I = 2304 (see moe_exl3_grouped_prefill), independent of S.
     static constexpr Dsv41MoeLimits kGroupedPrefillLimits{4096, 512, 8};
     static constexpr size_t kChunkExperts = 12;
+    // Persistent host-side scratch for MoE grouping / grouped prefill planning and block tables.
+    Dsv41MoePlan moe_plan_;
+    std::vector<int> moe_experts_, moe_first_, moe_slots_;
+    std::vector<int32_t> moe_perm32_;
+    std::vector<float> moe_permf_;
+    std::vector<int> moe_hit_e_, moe_miss_e_, moe_hit_f_, moe_miss_f_, moe_nfirst_, moe_wave_;
+    std::vector<int32_t> moe_split_perm_;
+    std::vector<int> moe_gp_slots_, moe_gp_slot_of_, moe_gp_mark_;
+    std::vector<int32_t> moe_gp_tab_;
+    std::vector<Dsv41MoeBlockTables> moe_gp_tbs_;
     std::array<uint64_t, 3> gp_rows_{};
     ze_kernel_handle_t k_exl3_moe_actq_slab_ = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumI8Bitrates> k_exl3_moe_pre_i8_slab_{};
@@ -459,8 +573,12 @@ private:
     float* h_moe_pw_ = nullptr;
     int32_t* h_moe_ord_ = nullptr;
     int32_t* h_moe_grp_ = nullptr;   // grouped MoE: [P pair slots | 3 ints (slot, first pair, pairs) per expert], 4 * cap
-    int32_t* h_moe_ptab_ = nullptr;  // grouped prefill MoE: block tables of one residency wave
-    size_t h_moe_ptab_cap_ = 0;
+    // Grouped prefill MoE: two pinned block-table lanes, so a later wave never needs a full queue sync before
+    // rewriting the table of the wave two before it.
+    int32_t* h_moe_ptab_[2] = {nullptr, nullptr};
+    size_t h_moe_ptab_cap_[2] = {0, 0};
+    bool ptab_h2d_live_[2] = {false, false};
+    int ptab_lane_ = 0;
     int32_t* h_router_idx_ = nullptr;
     float* h_router_w_ = nullptr;
     size_t h_moe_cap_ = 0;
@@ -468,6 +586,10 @@ private:
     // Pinned host staging for the small per-call uploads of forward_stage_ex (token ids, identity pre-mix, window
     // indices, DSpark mean pre-mix): queued without a sync. Rewritten only at the top of the next call, after the router
     // sync of the first layer of this one has drained every copy out of it.
+    // init() sizes it for kMaxVerify rows, so decode, verify and draft calls never grow it. A prefill call larger
+    // than any before grows it at its start (one sync, before the call queues anything).
+    struct CallStage { size_t o_pm0 = 0, o_iw = 0, o_qpm = 0, bytes = 0; };   // offsets of pm0, window ids, mean pre-mix
+    static CallStage call_stage_layout(size_t ids_b, size_t pm0_b, size_t iw_b, size_t qpm_b);
     uint8_t* h_call_ = nullptr;
     size_t h_call_cap_ = 0;
     uint8_t* call_stage(size_t bytes);
@@ -519,6 +641,7 @@ private:
 
     // engram
     DsEngramHash ehash_;
+    std::vector<int64_t> erows_;   // Engram rows of the current call (ehash_.hash output); read by its prefetch
     std::unique_ptr<DsEngramStore> estore_;
     // Pinned host staging for the Engram rows of one forward call (per engram layer), filled by the background
     // prefetch started at the top of forward_stage_ex. e_stage_h2d_live_ records that a copy from the staging was
@@ -610,11 +733,19 @@ private:
     void bf16_linear(const void* x, const void* w, void* y, int M, int N, int K, bool out_f32);
     void rmsnorm(const void* x, const void* w, void* y, int rows, int N);
     void rope(void* x, const void* table, int n_rows, int row_stride, int rows_per_tok, int pos0, int pos_step, bool inverse);
+    // call_rows: rows of the whole forward call (a query tile of a longer prefill keeps the prefill kernel).
     void sparse_attn(const void* q, const void* kv_a, const void* kv_b, const void* sink, const void* idx_w,
-                     const void* idx_c, void* o, int rows, int n_a, int nw, int nc);
+                     const void* idx_c, void* o, int rows, int n_a, int nw, int nc, int call_rows);
     void wo_a_proj(const Layer& y, void* o, void* wa, int rows);
 
-    void attention(int l, const void* x, void* out, int S, int start_pos, void* idx_win, int nw, bool for_verify = false);
+    // The query rows of one attention() call. x holds S rows from position start_pos; rows [first, S) run as queries
+    // and earlier rows only feed the layer's compressed KV and index keys (a kv-source decoder layer under YOCO prefill
+    // truncation). fresh: no ring history is visible, the sliding window starts at the first query row (position 0, or
+    // the first row a decoder layer runs). idx_win holds one row of nw window indices per query row. n_a is where
+    // compressed-KV ids start in the index space of the call: top-k ids are stored as id + n_a, so every layer of a
+    // call uses the same value.
+    struct AttnQuery { int first = 0; bool fresh = false; void* idx_win = nullptr; int nw = 0; int n_a = 0; };
+    void attention(int l, const void* x, void* out, int S, int start_pos, const AttnQuery& q, bool for_verify = false);
     void dspark_attention(Layer& y, const void* x, void* out, int B, int pos_next, void* idx_win, int nw);
     void moe(Layer& y, int l_dbg, const void* x, void* out, int S, DsExecPhase phase);
     void moe_exl3_grouped_prefill(Layer& y, const void* x, int S, int k, DsExecPhase phase, const std::vector<int>& experts,
@@ -654,8 +785,9 @@ struct DsPipelinePlan {
 // capacity holds everything resident, else every device. Throws when a stage cannot hold its dense weights.
 DsPipelinePlan ds_plan_pipeline(const DsPipelinePlanInput& in, int pp);
 
-// Largest prefill chunk (rows per forward call). Every kernel and host offset stays below 2^31 elements at this size.
-inline constexpr int kDsPrefillMaxChunk = 32768;
+// Largest prefill chunk (rows per forward call). Every kernel and host offset stays below 2^31 elements at this size
+// (H = 5120, hc = 4: h rows * hc * H = 1.01e9 at 49152).
+inline constexpr int kDsPrefillMaxChunk = 49152;
 // Prefill chunk size. forced > 0 is used as given (capped at n_prompt and kDsPrefillMaxChunk). Otherwise the whole
 // prompt up to kDsPrefillMaxChunk, else progressively smaller chunks down to the reserved verify size.
 int ds_prefill_chunk(int n_prompt, int forced, const std::function<bool(int rows, bool chunked)>& fits);
@@ -666,6 +798,7 @@ struct DeepseekV41PipelineOptions {
     bool force_spirv = false;
     uint64_t host_budget_bytes = 0;      // pinned host RAM for all expert host tiers; 0 = auto from MemAvailable
     bool host_tier_disabled = false;     // explicit --moe-host-gb 0 disables persistent host expert tier
+    DsYocoOptions yoco;                  // prefill(): rows the decoder layers run (keep 0 = every row)
     DeepseekV41Options model;            // per-stage options (layer range and host bytes are set per stage)
 };
 
@@ -696,6 +829,8 @@ public:
     void reset();
     const DeepseekV41Config& config() const { return stages_.front()->config(); }
     int max_seq_len() const { return stages_.front()->max_seq_len(); }
+    // Rows the decoder layers run in the next prefill() (fails closed like the option at construction).
+    void set_yoco(const DsYocoOptions& o) { ds_yoco_check(config(), o); yoco_ = o; }
     int num_stages() const { return (int)stages_.size(); }
     DeepseekV41Model& stage(int i) { return *stages_.at((size_t)i); }
     const DsPipelinePlan& plan() const { return plan_; }
@@ -712,7 +847,14 @@ private:
     std::vector<std::unique_ptr<DeepseekV41Model>> stages_;
     std::vector<int> stage_dev_;
     DsPipelinePlan plan_;
+    DsYocoOptions yoco_;
     DsStageState io_;
+    // Persistent diagonal-wavefront slots: token and stage-state vectors keep their capacity across prefill calls.
+    struct PrefillChunk {
+        std::vector<int32_t> tokens;
+        DsStageState io;
+    };
+    std::vector<PrefillChunk> prefill_ring_;
 };
 
 uint64_t ds_host_mem_available_bytes();   // /proc/meminfo MemAvailable

@@ -256,6 +256,22 @@ void test_plans() {
     }
 }
 
+void test_plan_reuse() {
+    std::mt19937 rng(2026u);
+    Dsv41MoePlan reuse;
+    const Routing a = route(384, 1024, 0.8, rng);
+    check(dsv41_moe_plan(a.first, 384, H, I, kBits4, kOn, kLim, reuse), "reuse plan A accepted");
+    const Routing b = route(384, 2048, 0.5, rng);
+    check(dsv41_moe_plan(b.first, 384, H, I, kBits4, kOn, kLim, reuse), "reuse plan B accepted");
+    Dsv41MoePlan fresh;
+    check(dsv41_moe_plan(b.first, 384, H, I, kBits4, kOn, kLim, fresh), "fresh plan B accepted");
+    check(reuse.tiles.size() == fresh.tiles.size() && reuse.blocks.size() == fresh.blocks.size() &&
+              reuse.perm == fresh.perm && reuse.max_np == fresh.max_np && reuse.max_dec == fresh.max_dec &&
+              reuse.max_q == fresh.max_q && reuse.max_items == fresh.max_items,
+          "a reused plan must equal a fresh plan");
+    check_plan(b, 384, reuse);
+}
+
 void test_scratch_bound() {
     // Block maxima are capped by the limits, so the scratch does not grow with S.
     Dsv41MoePlan worst;
@@ -282,6 +298,7 @@ int main() {
     test_paths();
     test_refusals();
     test_plans();
+    test_plan_reuse();
     test_scratch_bound();
     std::printf("test_dsv41_moe_prefill_plan_cpu: %d checks passed\n", g_pass);
     return 0;

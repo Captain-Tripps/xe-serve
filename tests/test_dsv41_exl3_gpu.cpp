@@ -33,6 +33,11 @@
 //       (greedy, sampled, confidence-gated; prompt 37 and 6 tokens, then after a 3-token accepted step), and a digest
 //       of all of them plus the backbone logits (prefill, 3-token step, 4 decode steps) is printed to compare builds
 //       (`<kernel_dir> <dev> <work_dir> --g12-only` runs only DSpark G14)
+//   G15 YOCO prefill truncation on the 4-layer checkpoint and on a 7-layer one with a ratio-1 kv / index / candidate
+//       source as first decoder layer: in chunks of 16 rows exact mode matches a full prefill bit for bit (logits, 6
+//       decode steps, DSpark drafts); in one call it stays within the rounding a different chunk size causes and
+//       compact stands out; the same plan gives the same bits on --pp 1..4, any chunk size and with expert offload; a
+//       prompt no longer than keep matches keep 0; keep below the sliding window is refused
 
 #include "../src/deepseek_v41_model.hpp"
 #include "../src/dsv41_repack.hpp"
@@ -192,9 +197,17 @@ static void add_f32(std::vector<StEntry>& entries, const std::string& name, std:
     entries.push_back({name, "F32", std::move(shape), to_bytes(v)});
 }
 
-static void build_synthetic_exl3_dir(const fs::path& dir, bool dspark = false) {
+// yoco: 7 layers shaped like the released model's two halves. Layers 0-2 as below; layer 3 is a ratio-1 kv, index and
+// candidate source (the first decoder layer); layers 4-6 read its compressed KV, and layer 5 is an index source that
+// searches the candidate blocks of layer 3. DSpark targets are the last three layers.
+static void build_synthetic_exl3_dir(const fs::path& dir, bool dspark = false, bool yoco = false) {
     fs::create_directories(dir);
-    constexpr int H = 256, inter = 128, vocab = 256, n_layers = 4;
+    constexpr int H = 256, inter = 128, vocab = 256;
+    const int n_layers = yoco ? 7 : 4;
+    const std::vector<int> ratio_of = yoco ? std::vector<int>{0, 0, 2, 1, 1, 1, 1} : std::vector<int>{0, 0, 2, 2};
+    auto in_list = [](std::initializer_list<int> v, int l) { return std::find(v.begin(), v.end(), l) != v.end(); };
+    auto is_kv = [&](int l) { return yoco ? in_list({2, 3}, l) : l == 2; };
+    auto is_idx = [&](int l) { return yoco ? in_list({2, 3, 5}, l) : l == 2; };
     constexpr int nh = 4, hd = 512, q_lora = 128, o_lora = 128, o_groups = 2;
     constexpr int g_in = nh * hd / o_groups; // 1024
     constexpr int E = 8, idx_h = 32, idx_d = 128, hc = 4;
@@ -217,7 +230,7 @@ static void build_synthetic_exl3_dir(const fs::path& dir, bool dspark = false) {
     "vocab_size": 256,
     "hidden_size": 256,
     "moe_intermediate_size": 128,
-    "num_hidden_layers": 4,
+    "num_hidden_layers": )" << n_layers << R"(,
     "num_attention_heads": 4,
     "num_key_value_heads": 1,
     "head_dim": 512,
@@ -243,10 +256,16 @@ static void build_synthetic_exl3_dir(const fs::path& dir, bool dspark = false) {
     "topk_method": "noaux_tc",
     "norm_topk_prob": true,
     "routed_scaling_factor": 1.5,
-    "sliding_window": 16,
+    "sliding_window": 16,)" << (yoco ? R"(
+    "compress_ratios": [0, 0, 2, 1, 1, 1, 1],
+    "kv_source_layer_ids": [2, 3],
+    "index_source_layer_ids": [2, 3, 5],
+    "candidate_source_layer_id": 3,
+    "candidate_topk_blocks": 6,
+    "candidate_block_size": 4,)" : R"(
     "compress_ratios": [0, 0, 2, 2],
     "kv_source_layer_ids": [2],
-    "index_source_layer_ids": [2],
+    "index_source_layer_ids": [2],)") << R"(
     "index_n_heads": 32,
     "index_head_dim": 128,
     "index_topk": 12,
@@ -257,14 +276,16 @@ static void build_synthetic_exl3_dir(const fs::path& dir, bool dspark = false) {
     "engram_num_embeddings": [64],
     "engram_max_ngram_size": 4,
     "engram_n_heads": 8,
-    "engram_head_dim": 256)" << (dspark ? R"(,
+    "engram_head_dim": 256)";
+        if (dspark) cfg << R"(,
     "num_nextn_predict_layers": 3,
     "dspark_block_size": 5,
     "dspark_noise_token_id": 200,
-    "dspark_target_layer_ids": [1, 2, 3],
+    "dspark_target_layer_ids": )" << (yoco ? "[4, 5, 6]" : "[1, 2, 3]") << R"(,
     "dspark_markov_rank": 32,
     "dspark_n_routed_experts": 8,
-    "dspark_num_experts_per_tok": 2)" : "") << R"(
+    "dspark_num_experts_per_tok": 2)";
+        cfg << R"(
   }
 })";
     }
@@ -297,17 +318,22 @@ static void build_synthetic_exl3_dir(const fs::path& dir, bool dspark = false) {
         add_exl3_tensor(main_entries, p + "attn.wo_b", H, o_groups * o_lora, 8, 0.03f, rng);
         add_f32(main_entries, p + "attn.attn_sink", {nh}, 0.1f, rng);
 
-        if (l == 2) {
+        const bool gate = is_kv(l) && ratio_of[(size_t)l] > 1;   // the compressor pools ratio rows with wgate
+        if (is_kv(l)) {
             add_exl3_tensor(main_entries, p + "attn.compressor.wkv", hd, H, 12, 0.02f, rng);
-            add_exl3_tensor(main_entries, p + "attn.compressor.wgate", hd, H, 12, 0.02f, rng);
+            if (gate) add_exl3_tensor(main_entries, p + "attn.compressor.wgate", hd, H, 12, 0.02f, rng);
             add_bf16(main_entries, p + "attn.compressor.norm.weight", {hd}, 0.05f, rng, 1.0f);
+        }
+        if (is_idx(l)) {
             add_exl3_tensor(main_entries, p + "attn.indexer.wq_b", idx_h * idx_d, q_lora, 12, 0.02f, rng);
             add_f16(main_entries, p + "attn.indexer.weights_proj.weight", {idx_h, H}, 0.03f, rng);
-            add_f16(main_entries, p + "attn.indexer.wk.weight", {idx_d, hd}, 0.03f, rng);
-            add_bf16(main_entries, p + "attn.indexer.k_norm.weight", {idx_d}, 0.05f, rng, 1.0f);
-            share_exl3_suh(main_entries, p + "attn.compressor.wkv", p + "attn.compressor.wgate");
-            share_exl3_suh(main_entries, p + "attn.wq_b", p + "attn.indexer.wq_b");
+            if (is_kv(l)) {   // index keys belong to the kv source
+                add_f16(main_entries, p + "attn.indexer.wk.weight", {idx_d, hd}, 0.03f, rng);
+                add_bf16(main_entries, p + "attn.indexer.k_norm.weight", {idx_d}, 0.05f, rng, 1.0f);
+            }
         }
+        if (gate) share_exl3_suh(main_entries, p + "attn.compressor.wkv", p + "attn.compressor.wgate");
+        if (is_idx(l)) share_exl3_suh(main_entries, p + "attn.wq_b", p + "attn.indexer.wq_b");
 
         // F16 router + EXL3 shared experts + mixed 2.0/2.5 bpw routed experts
         add_f16(main_entries, p + "ffn.gate.weight", {E, H}, 0.05f, rng);
@@ -716,8 +742,10 @@ static void add_exl3_fast(std::vector<StEntry>& entries, const std::string& base
     entries.push_back({base + ".mul1", "I32", {}, to_bytes(std::vector<int32_t>{m1})});
 }
 
+// More than 20 layers adds the released decoder half: layers 20.. have compress ratio 1, layer 20 is their kv, index and
+// candidate source, and layers 24, 28, 32, 36 are index sources on its keys and candidate blocks.
 static void build_real_shape_dir(const fs::path& dir, int n_layers) {
-    const std::string stamp = "real-shape v1 L=" + std::to_string(n_layers);
+    const std::string stamp = std::string(n_layers > 20 ? "real-shape v2 L=" : "real-shape v1 L=") + std::to_string(n_layers);
     {
         std::ifstream in(dir / "STAMP");
         std::string s;
@@ -728,11 +756,14 @@ static void build_real_shape_dir(const fs::path& dir, int n_layers) {
     constexpr int H = 5120, inter = 2304, vocab = 129280, nh = 64, hd = 512, q_lora = 1280, o_lora = 1024, o_groups = 8;
     constexpr int g_in = nh * hd / o_groups, E = 16, idx_h = 32, idx_d = 128, hc = 4;
     constexpr int eg_rows = 64, eg_heads = 8, eg_dim = 256, eg_max_ng = 4, eg_cols = eg_heads * (eg_max_ng - 1);
-    const std::vector<int> kv_src = {2, 8, 14}, engram = {1, 14};
+    const std::vector<int> kv_src = {2, 8, 14, 20}, idx_only = {24, 28, 32, 36}, engram = {1, 14};
     auto is_in = [](const std::vector<int>& v, int l) { return std::find(v.begin(), v.end(), l) != v.end(); };
-    std::string ratios, kv_ids, eg_ids, eg_num;
-    for (int l = 0; l < n_layers; ++l) ratios += (l ? "," : "") + std::to_string(l < 2 ? 0 : 2);
+    std::string ratios, kv_ids, idx_ids, eg_ids, eg_num;
+    for (int l = 0; l < n_layers; ++l) ratios += (l ? "," : "") + std::to_string(l < 2 ? 0 : (l < 20 ? 2 : 1));
     for (int l : kv_src) if (l < n_layers) kv_ids += (kv_ids.empty() ? "" : ",") + std::to_string(l);
+    idx_ids = kv_ids;
+    for (int l : idx_only) if (l < n_layers) idx_ids += "," + std::to_string(l);
+    const int cand_src = n_layers > 20 ? 20 : 8;
     for (int l : engram) if (l < n_layers) { eg_ids += (eg_ids.empty() ? "" : ",") + std::to_string(l); eg_num += (eg_num.empty() ? "" : ",") + std::to_string(eg_rows); }
     {
         std::ofstream cfg(dir / "config.json", std::ios::binary | std::ios::trunc);
@@ -746,9 +777,9 @@ static void build_real_shape_dir(const fs::path& dir, int n_layers) {
                "\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":16,\"beta_fast\":32,\"beta_slow\":1,\"original_max_position_embeddings\":65536},"
                "\"n_routed_experts\":" << E << ",\"n_shared_experts\":1,\"num_experts_per_tok\":6,\"scoring_func\":\"sqrtsoftplus\","
                "\"topk_method\":\"noaux_tc\",\"norm_topk_prob\":true,\"routed_scaling_factor\":1.5,\"sliding_window\":128,"
-               "\"compress_ratios\":[" << ratios << "],\"kv_source_layer_ids\":[" << kv_ids << "],\"index_source_layer_ids\":[" << kv_ids
+               "\"compress_ratios\":[" << ratios << "],\"kv_source_layer_ids\":[" << kv_ids << "],\"index_source_layer_ids\":[" << idx_ids
             << "],\"index_n_heads\":" << idx_h << ",\"index_head_dim\":" << idx_d << ",\"index_topk\":512,"
-               "\"candidate_source_layer_id\":8,\"candidate_topk_blocks\":2048,\"candidate_block_size\":8,"
+               "\"candidate_source_layer_id\":" << cand_src << ",\"candidate_topk_blocks\":2048,\"candidate_block_size\":8,"
                "\"hc_mult\":4,\"hc_sinkhorn_iters\":20,\"hc_eps\":1e-6,\"engram_layer_ids\":[" << eg_ids
             << "],\"engram_num_embeddings\":[" << eg_num << "],\"engram_max_ngram_size\":4,\"engram_n_heads\":8,\"engram_head_dim\":256}}";
     }
@@ -784,12 +815,15 @@ static void build_real_shape_dir(const fs::path& dir, int n_layers) {
         add_fast(es, p + "attn.attn_sink", "F32", {nh}, 0.1f, r);
         if (is_in(kv_src, l)) {
             add_exl3_fast(es, p + "attn.compressor.wkv", hd, H, 12, 0.02f, r);
-            add_exl3_fast(es, p + "attn.compressor.wgate", hd, H, 12, 0.02f, r);
+            if (l < 20) add_exl3_fast(es, p + "attn.compressor.wgate", hd, H, 12, 0.02f, r);   // ratio 1 pools nothing
             add_fast(es, p + "attn.compressor.norm.weight", "BF16", {hd}, 0.05f, r, 1.0f);
             add_exl3_fast(es, p + "attn.indexer.wq_b", idx_h * idx_d, q_lora, 12, 0.02f, r);
             add_fast(es, p + "attn.indexer.weights_proj.weight", "F16", {idx_h, H}, 0.03f, r);
             add_fast(es, p + "attn.indexer.wk.weight", "F16", {idx_d, hd}, 0.03f, r);
             add_fast(es, p + "attn.indexer.k_norm.weight", "BF16", {idx_d}, 0.05f, r, 1.0f);
+        } else if (is_in(idx_only, l)) {
+            add_exl3_fast(es, p + "attn.indexer.wq_b", idx_h * idx_d, q_lora, 12, 0.02f, r);
+            add_fast(es, p + "attn.indexer.weights_proj.weight", "F16", {idx_h, H}, 0.03f, r);
         }
         add_fast(es, p + "ffn.gate.weight", "F16", {E, H}, 0.05f, r);
         add_fast(es, p + "ffn.gate.bias", "F16", {E}, 0.02f, r);
@@ -915,6 +949,71 @@ static void bench_hop_primitives(int dev, int dev2) {
     b.free_device(db2, maxb);
 }
 
+// Mode "yoco": prefill time of a full prefill, exact and compact YOCO truncation (keep 140) on the 40-layer real-shape
+// checkpoint, through `pp` stages. One warm-up prefill, then `reps` timed prefills per (context, mode); the minimum and
+// median are printed. Every routed expert is resident, so this times GPU work only, not expert streaming. The logit
+// lines compare numerics on random weights: they say nothing about the quality of a trained model.
+static void bench_yoco(const std::string& kdir, int dev, int dev2, const fs::path& dir, int pp, const std::vector<int>& ctxs, int reps) {
+    build_real_shape_dir(dir, 40);
+    DeepseekV41PipelineOptions po;
+    po.devices = pp == 1 ? std::vector<int>{dev} : std::vector<int>{dev, dev2};
+    po.pp = pp;
+    po.model.kernel_dir = kdir;
+    po.model.max_seq_len = *std::max_element(ctxs.begin(), ctxs.end()) + 64;
+    DeepseekV41Pipeline p(dir.string(), po);
+    std::printf("[yoco-bench] %s\n", p.describe().c_str());
+    const int V = p.config().vocab;
+    auto prompt_of = [&](int n) {
+        std::vector<int32_t> pr((size_t)n);
+        for (int i = 0; i < n; ++i) pr[(size_t)i] = (int32_t)(((int64_t)i * 7919 + 3) % V);
+        return pr;
+    };
+    std::vector<float> lg;
+    (void)p.prefill(prompt_of(512), 0, &lg);   // warm-up: kernels, scratch
+    struct Mode { const char* name; int keep; DsYocoMode mode; };
+    const Mode modes[] = {{"full", 0, DsYocoMode::Exact}, {"exact 140", 140, DsYocoMode::Exact}, {"compact 140", 140, DsYocoMode::Compact}};
+    for (int ctx : ctxs) {
+        const std::vector<int32_t> pr = prompt_of(ctx);
+        std::vector<float> ref;
+        int ref_tok = -1;
+        double full_min = 0;
+        for (const Mode& m : modes) {
+            DsYocoOptions yo;
+            yo.keep = m.keep;
+            yo.mode = m.mode;
+            p.set_yoco(yo);
+            std::vector<double> ms;
+            int tok = -1;
+            for (int rp = 0; rp < reps; ++rp) {
+                const auto t0 = std::chrono::steady_clock::now();
+                tok = p.prefill(pr, 0, &lg);
+                ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+            std::sort(ms.begin(), ms.end());
+            const double mn = ms.front(), med = ms[ms.size() / 2];
+            if (m.keep == 0) { ref = lg; ref_tok = tok; full_min = mn; }
+            auto dist = [&](const std::vector<float>& a) {
+                double d = 0;
+                for (size_t i = 0; i < a.size(); ++i) d = std::max(d, (double)std::fabs(a[i] - ref[i]));
+                return d;
+            };
+            std::printf("[yoco-bench] pp %d  %6d tokens  %-11s  min %9.1f ms (%8.1f tok/s)  median %9.1f ms  %.2fx vs full  |  "
+                        "max|dlogit| vs full %.4f, first token %s\n",
+                        pp, ctx, m.name, mn, ctx * 1000.0 / mn, med, full_min / mn, dist(lg), tok == ref_tok ? "same" : "differs");
+            if (m.keep == 0) {
+                // What the chunk size alone does to a full prefill: the scale for the exact line below.
+                double max_ref = 0;
+                for (float v : ref) max_ref = std::max(max_ref, (double)std::fabs(v));
+                std::vector<float> half;
+                const int th = p.prefill(pr, ctx / 2, &half);
+                std::printf("[yoco-bench] pp %d  %6d tokens  rounding reference: full in 2 chunks vs 1: max|dlogit| %.4f, first token %s "
+                            "(max|logit| %.3f)\n", pp, ctx, dist(half), th == ref_tok ? "same" : "differs", max_ref);
+            }
+            std::fflush(stdout);
+        }
+    }
+}
+
 static void bench_real(const std::string& kdir, int dev, int dev2, const fs::path& dir, int n_layers, int ctx, int iters, int slots) {
     build_real_shape_dir(dir, n_layers);
     bench_hop_primitives(dev, dev2);
@@ -990,8 +1089,9 @@ static void bench_real(const std::string& kdir, int dev, int dev2, const fs::pat
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s <kernel_dir> [device_idx=0] [work_dir=/tmp/dsv41_exl3_synth] [device2=device_idx]\n"
-                             "       %s <kernel_dir> <device_idx> <work_dir> <device2> bench [layers=20] [ctx=4096] [iters=40] [slots=0]\n",
-                     argv[0], argv[0]);
+                             "       %s <kernel_dir> <device_idx> <work_dir> <device2> bench [layers=20] [ctx=4096] [iters=40] [slots=0]\n"
+                             "       %s <kernel_dir> <device_idx> <work_dir> <device2> yoco [pp=1] [reps=3] [ctx ...=4096 16384 32768]\n",
+                     argv[0], argv[0], argv[0]);
         return 2;
     }
     const std::string kdir = argv[1];
@@ -1004,6 +1104,19 @@ int main(int argc, char** argv) {
         for (int k = 0; k < pp; ++k) d[(size_t)k] = (k % 2) ? dev2 : dev;
         return d;
     };
+    if (argc > 5 && std::string(argv[5]) == "yoco") {
+        try {
+            std::vector<int> ctxs;
+            for (int i = 8; i < argc; ++i) ctxs.push_back(std::atoi(argv[i]));
+            if (ctxs.empty()) ctxs = {4096, 16384, 32768};
+            bench_yoco(argv[1], dev, dev2, work, argc > 6 ? std::atoi(argv[6]) : 1, ctxs, argc > 7 ? std::atoi(argv[7]) : 3);
+        } catch (const std::exception& e) {
+            std::printf("EXCEPTION: %s\n", e.what());
+            ++g_fail;
+        }
+        std::printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
+        return g_fail == 0 ? 0 : 1;
+    }
     if (argc > 5 && std::string(argv[5]) == "bench") {
         try {
             bench_real(argv[1], dev, dev2, work, argc > 6 ? std::atoi(argv[6]) : 20, argc > 7 ? std::atoi(argv[7]) : 4096,
@@ -1323,6 +1436,151 @@ int main(int argc, char** argv) {
                 CHECK(grow <= est, "G10 stage %d grew %llu B after setup, above its scratch bound %llu B", k,
                       (unsigned long long)grow, (unsigned long long)est);
             }
+        }
+
+        // G15: YOCO prefill truncation
+        std::printf("[G15] YOCO prefill truncation (--yoco-prefill-keep / --yoco-prefill-mode) vs a full prefill\n");
+        {
+            const fs::path ydir = work.string() + "_yoco";
+            build_synthetic_exl3_dir(ydir, /*dspark=*/true, /*yoco=*/true);
+            struct YOpt {
+                int keep = 0;
+                DsYocoMode mode = DsYocoMode::Exact;
+                int pp = 1, chunk = 0, n_tok = 144, slots = -1;
+                bool draft = false;
+            };
+            struct YRun { std::vector<std::vector<float>> logits; std::vector<int> toks, drafts; };
+            auto yrun = [&](const std::string& dir, const YOpt& o) {
+                DeepseekV41PipelineOptions po;
+                po.devices = stage_devs(o.pp);
+                po.pp = o.pp;
+                po.model.kernel_dir = kdir;
+                po.model.max_seq_len = 256;
+                po.model.expert_vram_slots = o.slots;
+                if (o.slots >= 0) po.host_budget_bytes = 64ull << 20;
+                po.yoco.keep = o.keep;
+                po.yoco.mode = o.mode;
+                DeepseekV41Pipeline p(dir, po);
+                std::vector<int32_t> pr((size_t)o.n_tok);
+                for (int i = 0; i < o.n_tok; ++i) pr[(size_t)i] = (i * 37 + 11) % 256;
+                YRun r;
+                std::vector<float> lg;
+                int t = p.prefill(pr, o.chunk, &lg, o.draft);
+                r.logits.push_back(lg);
+                r.toks.push_back(t);
+                if (o.draft) {   // the drafter reads the DSpark taps and the window rings the prefill left
+                    unsetenv("XE_DSPARK_CONF");
+                    SamplingParams sp;
+                    sp.temperature = 0.0f;
+                    Sampler sampler(1234);
+                    std::vector<std::vector<int>> qi;
+                    std::vector<std::vector<float>> qp;
+                    p.dspark_propose(t, 0, o.n_tok, 5, sp, sampler, true, r.drafts, qi, qp);
+                }
+                for (int st = 0; st < 6; ++st) {
+                    t = p.forward({t}, o.n_tok + st, &lg);
+                    r.logits.push_back(lg);
+                    r.toks.push_back(t);
+                }
+                return r;
+            };
+            struct Diff { size_t nd = 0, n = 0; double max_abs = 0; bool toks = true, drafts = true; };
+            auto cmp = [](const YRun& a, const YRun& b, const char* tag) {
+                Diff d;
+                for (size_t st = 0; st < a.logits.size(); ++st)
+                    for (size_t i = 0; i < a.logits[st].size(); ++i, ++d.n) {
+                        d.nd += (std::memcmp(&a.logits[st][i], &b.logits[st][i], 4) != 0);
+                        d.max_abs = std::max(d.max_abs, (double)std::fabs(a.logits[st][i] - b.logits[st][i]));
+                    }
+                d.toks = a.toks == b.toks;
+                d.drafts = a.drafts == b.drafts;
+                std::printf("  %-52s ndiff=%zu / %zu, max|d|=%.6f, toks %s%s\n", tag, d.nd, d.n, d.max_abs, d.toks ? "equal" : "DIFFER",
+                            a.drafts.empty() && b.drafts.empty() ? "" : (d.drafts ? ", drafts equal" : ", drafts DIFFER"));
+                return d;
+            };
+            auto same = [&](const YRun& a, const YRun& b, const char* tag) {
+                const Diff d = cmp(a, b, tag);
+                CHECK(d.nd == 0 && d.toks && d.drafts, "G15 %s: differed (%zu logits)", tag, d.nd);
+            };
+            auto opt = [](int keep, DsYocoMode mode, int pp, int chunk) {
+                YOpt o;
+                o.keep = keep;
+                o.mode = mode;
+                o.pp = pp;
+                o.chunk = chunk;
+                return o;
+            };
+            const DsYocoMode EX = DsYocoMode::Exact, CO = DsYocoMode::Compact;
+            for (int which = 0; which < 2; ++which) {
+                // 4 layers: decoder layers 2-3, the first one a ratio-2 kv source. 7 layers: decoder layers 3-6, the first
+                // one a ratio-1 kv, index and candidate source, layer 5 an index source on its candidates.
+                const std::string dir = which == 0 ? work.string() : ydir.string();
+                std::printf("  -- %d-layer checkpoint\n", which == 0 ? 4 : 7);
+                // (a) Chunks of 16 rows keep every call of both runs at 8..16 rows per layer, where every kernel
+                //     computes a row from that row alone. Exact mode must then match a full prefill bit for bit: the
+                //     window rings, compressed KV, shared top-k and candidate rows, the logits and 6 decode steps.
+                const YRun full16 = yrun(dir, opt(0, EX, 1, 16));
+                const YRun ex16 = yrun(dir, opt(16, EX, 1, 16));
+                same(full16, ex16, "chunks of 16: exact keep 16 == full");
+                same(ex16, yrun(dir, opt(16, EX, 2, 16)), "chunks of 16: exact keep 16, pp 2 == pp 1");
+                same(ex16, yrun(dir, opt(16, EX, 3, 16)), "chunks of 16: exact keep 16, pp 3 == pp 1");
+                same(ex16, yrun(dir, opt(16, EX, 4, 16)), "chunks of 16: exact keep 16, pp 4 == pp 1");
+                // (b) One call for the whole prompt: a layer that runs fewer rows takes other kernels (INT8 above 16
+                //     rows, FP16 at or below), so exact differs from full by rounding. Bound it by what the chunk size
+                //     alone does to a full prefill; compact must stand out from that.
+                const YRun full = yrun(dir, opt(0, EX, 1, 0));
+                same(full, yrun(dir, opt(0, EX, 1, 0)), "full == full (repeat)");
+                const double noise = std::max(cmp(full, yrun(dir, opt(0, EX, 1, 64)), "rounding reference: full, chunks of 64 vs one call").max_abs,
+                                              cmp(full, full16, "rounding reference: full, chunks of 16 vs one call").max_abs);
+                const YRun ex = yrun(dir, opt(16, EX, 1, 0));
+                const Diff de = cmp(full, ex, "one call: exact keep 16 vs full");
+                CHECK(de.toks && de.max_abs <= 2.0 * noise, "G15 exact keep 16 is off by %.6f, above the rounding reference %.6f", de.max_abs,
+                      noise);
+                const Diff de2 = cmp(full, yrun(dir, opt(20, EX, 1, 0)), "one call: exact keep 20 vs full");
+                CHECK(de2.toks && de2.max_abs <= 2.0 * noise, "G15 exact keep 20 is off by %.6f, above the rounding reference %.6f",
+                      de2.max_abs, noise);
+                const YRun co = yrun(dir, opt(16, CO, 1, 0));
+                const Diff dc = cmp(full, co, "one call: compact keep 16 vs full");
+                CHECK(dc.max_abs > 4.0 * de.max_abs, "G15 compact keep 16 (%.6f) must stand out from exact (%.6f)", dc.max_abs, de.max_abs);
+                // (c) The same plan gives the same bits on any stage split and with expert offload.
+                same(ex, yrun(dir, opt(16, EX, 2, 0)), "one call: exact keep 16, pp 2 == pp 1");
+                same(ex, yrun(dir, opt(16, EX, 3, 0)), "one call: exact keep 16, pp 3 == pp 1");
+                same(co, yrun(dir, opt(16, CO, 2, 0)), "one call: compact keep 16, pp 2 == pp 1");
+                same(co, yrun(dir, opt(16, CO, 4, 0)), "one call: compact keep 16, pp 4 == pp 1");
+                for (int chunk : {64, 40, 20}) {
+                    char tag[96];
+                    std::snprintf(tag, sizeof(tag), "chunks of %d: exact keep 16, pp 3 == pp 1", chunk);
+                    same(yrun(dir, opt(16, EX, 1, chunk)), yrun(dir, opt(16, EX, 3, chunk)), tag);
+                    std::snprintf(tag, sizeof(tag), "chunks of %d: compact keep 16, pp 2 == pp 1", chunk);
+                    same(yrun(dir, opt(16, CO, 1, chunk)), yrun(dir, opt(16, CO, 2, chunk)), tag);
+                }
+                YOpt off = opt(16, EX, 1, 0);
+                off.slots = 12;
+                same(ex, yrun(dir, off), "one call: exact keep 16, 12 expert slots == resident");
+                // (d) A prompt no longer than keep runs every row: the same bits as keep 0.
+                YOpt s0 = opt(0, EX, 1, 0), s1 = opt(16, EX, 1, 0), s2 = opt(16, CO, 2, 0), s3 = opt(0, EX, 2, 0);
+                s0.n_tok = s1.n_tok = s2.n_tok = s3.n_tok = 16;
+                same(yrun(dir, s0), yrun(dir, s1), "16 tokens: exact keep 16 == full");
+                same(yrun(dir, s3), yrun(dir, s2), "16 tokens: compact keep 16, pp 2 == full, pp 2");
+            }
+            // (e) DSpark: the drafter reads the target taps and the mtp window rings the prefill seeded. In chunks of
+            //     16 they are the bits of a full prefill, so the greedy drafts are the same tokens.
+            YOpt df = opt(0, EX, 1, 16), de = opt(16, EX, 1, 16), dp = opt(16, EX, 3, 16), dc = opt(16, CO, 1, 16);
+            df.draft = de.draft = dp.draft = dc.draft = true;
+            const YRun rdf = yrun(ydir.string(), df);
+            CHECK(!rdf.drafts.empty(), "G15 no DSpark draft after the prefill");
+            same(rdf, yrun(ydir.string(), de), "DSpark drafts, chunks of 16: exact keep 16 == full");
+            same(yrun(ydir.string(), de), yrun(ydir.string(), dp), "DSpark drafts, chunks of 16: exact, pp 3 == pp 1");
+            cmp(rdf, yrun(ydir.string(), dc), "DSpark drafts, chunks of 16: compact keep 16 vs full");
+            // (f) keep below the sliding window (16 here) is refused before any GPU work.
+            bool refused = false;
+            try {
+                (void)yrun(work.string(), opt(8, EX, 1, 0));
+            } catch (const std::runtime_error& e) {
+                refused = std::string(e.what()).find("yoco-prefill-keep") != std::string::npos;
+            }
+            CHECK(refused, "G15 keep 8 below sliding_window 16 was not refused");
+            fs::remove_all(ydir);
         }
 
         // G8: Direct GPU XMX parity: dsv41_bf16_linear_xmx and dsv41_indexer_score_xmx vs their scalar kernels,

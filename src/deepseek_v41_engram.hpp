@@ -15,8 +15,10 @@
 //   LM4           `engram_layer_<L>_lm4.bin` (DsEngramLm4Header, then rows of 128 B nibbles + 8 B e8m0 scales) in the
 //                 model directory or an --engram-dir directory, symlinks followed.
 // Rows are read with pread (O_DIRECT through an aligned bounce when the file system allows it) into a RAM row cache
-// (LRU, whole rows), so layer 1 and layer 14 can sit on different disks. A forward call fetches its rows through a
-// DsEngramPrefetch worker so the reads overlap the GPU work of the layers before each Engram layer.
+// (LRU, whole rows), so layer 1 and layer 14 can sit on different disks. O_DIRECT reads use a 512 B unit when the
+// file system accepts it (probed per file; 4 KiB otherwise), so a 264 B FP8 row + 8 B scale or a 136 B LM4 row reads
+// 512-1024 B per syscall instead of 4 KiB. A forward call fetches its rows through a DsEngramPrefetch worker so the
+// reads overlap the GPU work of the layers before each Engram layer.
 #include "qwen4_moe_tiers.hpp"
 #include "safetensors.hpp"
 
@@ -39,6 +41,7 @@ struct DsEngramHash {
     std::vector<int64_t> primes;             // [n_layers, max_ngram - 1, n_heads]
     std::vector<int64_t> offsets;            // [n_layers, (max_ngram - 1) * n_heads]
     std::vector<int64_t> history;            // compressed ids per position (the NgramHashState cache)
+    std::vector<int64_t> tok;                // hash() scratch: the max_ngram newest compressed ids of one position
 
     int cols() const { return (max_ngram - 1) * n_heads; }
     // Rows for positions [start, start + n): out[(t * n_layers + l) * cols + c].
@@ -82,6 +85,18 @@ static_assert(offsetof(DsEngramLm4Header, reserved) == 152, "LM4 header layout")
 
 enum class DsEngramFormat { Auto, Fp8, Lm4 };
 
+// Geometry of one O_DIRECT row read: aligned file offset, bytes before the row and aligned read length. align is a
+// power of two (512 or 4096); the row bytes [skew, skew + need) sit inside [0, len).
+struct DsEngramDirectSpan {
+    uint64_t off = 0;
+    size_t skew = 0, len = 0;
+};
+inline DsEngramDirectSpan ds_engram_direct_span(uint64_t file_off, size_t need, size_t align) {
+    const uint64_t a = file_off & ~(uint64_t)(align - 1);
+    const size_t skew = (size_t)(file_off - a);
+    return {a, skew, moe_align_up(skew + need, align)};
+}
+
 // Parses and checks an LM4 header (fail-closed); expected_rows / layer_id from config.json, file_bytes from stat.
 DsEngramLm4Header ds_engram_lm4_check_header(const uint8_t* bytes, uint64_t file_bytes, int64_t expected_rows,
                                              int layer_id, const std::string& path);
@@ -100,6 +115,8 @@ public:
         uint64_t w_off = 0;
         int sfd_buf = -1, sfd_dir = -1;
         uint64_t s_off = 0;
+        size_t align_w = kMoeIoAlign;    // O_DIRECT unit of the weight / LM4 file: 512 when accepted, else 4096
+        size_t align_s = kMoeIoAlign;    // O_DIRECT unit of the scale file
         float centroids[16] = {};
     };
     static constexpr int kFp8RowBytes = 256;
@@ -108,10 +125,11 @@ public:
 
     // stores: the model store first, then one store per extra directory. dirs: the model directory first, then the
     // extra directories (searched in that order for LM4 files). fmt: Auto picks the only format present per layer and
-    // fails closed when both are present.
+    // fails closed when both are present. direct_align: 0 probes 512 B per file (4096 fallback); 512 or 4096 forces
+    // that O_DIRECT unit (a refused unit falls back to buffered reads).
     DsEngramStore(const std::vector<const SafetensorsStore*>& stores, const std::vector<std::string>& dirs,
                   const std::vector<int>& layers, const std::vector<int64_t>& rows_per_layer, DsEngramFormat fmt,
-                  size_t cache_rows, int threads);
+                  size_t cache_rows, int threads, size_t direct_align = 0);
     ~DsEngramStore();
     DsEngramStore(const DsEngramStore&) = delete;
     DsEngramStore& operator=(const DsEngramStore&) = delete;

@@ -88,7 +88,11 @@ struct Dsv41MoePlan {
 // above 16 rows) or when the three projections of a tile disagree; the caller keeps the per-expert path then.
 inline bool dsv41_moe_plan(const std::vector<int>& first, int wave_max, int H, int I, const int (&bits2)[3],
                            const Dsv41Exl3PathCfg& cfg, const Dsv41MoeLimits& lim, Dsv41MoePlan& plan) {
-    plan = Dsv41MoePlan{};
+    // Clear in place: callers reuse the plan across layers, keeping the tile / block / permutation capacity.
+    plan.tiles.clear();
+    plan.blocks.clear();
+    plan.perm.clear();
+    plan.max_np = plan.max_dec = plan.max_q = plan.max_items = 0;
     const int n = (int)first.size() - 1;
     if (n < 1 || wave_max < 1 || lim.max_pairs < kDsv41MoeRowTile || lim.max_dec_rows < 16 || lim.max_strip_items < 1) return false;
     int max_ne = 0;
@@ -246,7 +250,6 @@ inline Dsv41MoeBlockTables dsv41_moe_block_tables(const Dsv41MoePlan& plan, int 
         }
     }
     tb.sitem = (int)out.size();
-    std::vector<int> item_of_tile;
     int last = -1;
     for (int ti = blk.t0; ti < blk.t1; ++ti) {
         const Dsv41MoeTile& t = plan.tiles[(size_t)ti];
@@ -256,14 +259,17 @@ inline Dsv41MoeBlockTables dsv41_moe_block_tables(const Dsv41MoePlan& plan, int 
             ++tb.n_sitem;
             last = t.expert;
         }
-        item_of_tile.push_back(tb.n_sitem - 1);
     }
     tb.srt = (int)out.size();
-    size_t si = 0;
+    int item = -1;
+    last = -1;
     for (int ti = blk.t0; ti < blk.t1; ++ti) {
         const Dsv41MoeTile& t = plan.tiles[(size_t)ti];
         if (t.fam != Dsv41MoeFam::Strip) continue;
-        const int item = item_of_tile[si++];
+        if (t.expert != last) {
+            ++item;
+            last = t.expert;
+        }
         for (int r = 0; r < t.rows; r += kDsv41MoeStripRowTile) {
             out.insert(out.end(), {item, slot(t), q_row(t) + r, std::min(kDsv41MoeStripRowTile, t.rows - r)});
             ++tb.n_srt;

@@ -9,18 +9,24 @@
 //  E3  a worker error (hashed row out of range) is rethrown by wait_rows on the layer that hit it
 //  E4  constructor validation fails closed (null rows, bad geometry, null staging, unknown layer)
 //  E5  destroying a prefetch while the worker is still fetching joins cleanly and promptly
+//  E6  O_DIRECT row geometry: the 512 B / 4 KiB aligned span of every row shape, the 4x-8x read-volume cut, the
+//      per-file alignment probe (512 B when accepted, 4096 fallback), byte-exact rows with 512 B and 4 KiB units,
+//      and fail-closed rejection of an unsupported direct_align
 
 #include "../src/deepseek_v41_engram.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace xe2;
@@ -143,11 +149,117 @@ struct Tables {
     }
 };
 
-static std::unique_ptr<DsEngramStore> make_store(SafetensorsStore& st, const Tables& tb) {
+static std::unique_ptr<DsEngramStore> make_store_align(SafetensorsStore& st, const Tables& tb, size_t direct_align) {
     st.open_file((tb.dir / "engram_fp8.safetensors").string());
     return std::make_unique<DsEngramStore>(std::vector<const SafetensorsStore*>{&st}, std::vector<std::string>{tb.dir.string()},
                                            std::vector<int>{1, 14}, std::vector<int64_t>{tb.rows1, tb.rows14},
-                                           DsEngramFormat::Auto, /*cache_rows=*/1024, /*threads=*/2);
+                                           DsEngramFormat::Auto, /*cache_rows=*/1024, /*threads=*/2, direct_align);
+}
+
+static std::unique_ptr<DsEngramStore> make_store(SafetensorsStore& st, const Tables& tb) {
+    return make_store_align(st, tb, /*direct_align=*/0);
+}
+
+// True when a 512 B O_DIRECT read at offset 0 succeeds in dir (the probe the store uses).
+static bool direct_512_supported(const fs::path& dir) {
+    const fs::path p = dir / "odirect_probe.bin";
+    {
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        if (!ofs) return false;
+        std::vector<char> data(4096, 0x5A);
+        ofs.write(data.data(), (std::streamsize)data.size());
+    }
+    const int fd = ::open(p.c_str(), O_RDONLY | O_DIRECT);
+    if (fd < 0) {
+        fs::remove(p);
+        return false;
+    }
+    void* buf = nullptr;
+    bool ok = false;
+    if (posix_memalign(&buf, 4096, 512) == 0) {
+        const ssize_t n = ::pread(fd, buf, 512, 0);
+        ok = n == 512;
+        std::free(buf);
+    }
+    ::close(fd);
+    fs::remove(p);
+    return ok;
+}
+
+static void test_direct_span_geometry() {
+    for (const size_t align : {(size_t)512, (size_t)4096}) {
+        for (const size_t need : {(size_t)1, (size_t)8, (size_t)136, (size_t)256, (size_t)264}) {
+            for (uint64_t off = 0; off < 10000; off += 97) {
+                const auto sp = xe2::ds_engram_direct_span(off, need, align);
+                CHECK(sp.off % align == 0, "align %zu: off %llu is not aligned", align, (unsigned long long)sp.off);
+                CHECK(sp.off + sp.skew == off, "align %zu: off %llu + skew %zu != %llu", align, (unsigned long long)sp.off, sp.skew, (unsigned long long)off);
+                CHECK(sp.skew < align, "align %zu: skew %zu >= align", align, sp.skew);
+                CHECK(sp.len % align == 0, "align %zu: len %zu is not aligned", align, sp.len);
+                CHECK(sp.skew + need <= sp.len && sp.len < sp.skew + need + align,
+                      "align %zu: len %zu does not cover %zu bytes tightly", align, sp.len, sp.skew + need);
+            }
+        }
+    }
+    // Read volume over a tensor of rows at the real strides (weight 256 B, scale 8 B, LM4 row 136 B), starting at an
+    // 8-byte-aligned safetensors data offset.
+    auto total = [](uint64_t base, uint64_t stride, size_t need, int rows, size_t align) {
+        size_t bytes = 0;
+        for (int r = 0; r < rows; ++r) bytes += xe2::ds_engram_direct_span(base + (uint64_t)r * stride, need, align).len;
+        return bytes;
+    };
+    const int rows = 4096;
+    const size_t w512 = total(8, 256, 256, rows, 512), w4k = total(8, 256, 256, rows, 4096);
+    const size_t s512 = total(1048584, 8, 8, rows, 512), s4k = total(1048584, 8, 8, rows, 4096);
+    const size_t l512 = total(4096, 136, 136, rows, 512), l4k = total(4096, 136, 136, rows, 4096);
+    const double fp8_ratio = (double)(w4k + s4k) / (double)(w512 + s512);
+    const double lm4_ratio = (double)l4k / (double)l512;
+    CHECK(fp8_ratio >= 4.0, "FP8 row + scale volume ratio %.2fx is below 4x", fp8_ratio);
+    CHECK(fp8_ratio <= 8.0, "FP8 row + scale volume ratio %.2fx is above the expected 8x", fp8_ratio);
+    CHECK(lm4_ratio >= 4.0, "LM4 row volume ratio %.2fx is below 4x", lm4_ratio);
+    CHECK(lm4_ratio <= 8.0, "LM4 row volume ratio %.2fx is above the expected 8x", lm4_ratio);
+}
+
+static void test_direct_alignment_and_bytes(const Tables& tb) {
+    test_direct_span_geometry();
+    const bool can512 = direct_512_supported(tb.dir);
+    SafetensorsStore st;
+    auto store = make_store(st, tb);
+    const size_t want = can512 ? 512 : 4096;
+    for (const int li : {0, 1}) {
+        const auto& t = store->table(li);
+        CHECK(t.align_w == want, "layer %d: probed align_w %zu, expected %zu (512 B supported: %s)", li, t.align_w, want,
+              can512 ? "yes" : "no");
+        if (li == 0) CHECK(t.align_s == want, "layer %d: probed align_s %zu, expected %zu", li, t.align_s, want);
+    }
+    // Forced 512 B and 4 KiB reads must both return the exact table rows, bit for bit.
+    const int nt = 50, n = nt * tb.cols;
+    std::vector<int64_t> r0((size_t)n), r1((size_t)n);
+    for (int t = 0; t < nt; ++t)
+        for (int c = 0; c < tb.cols; ++c) {
+            r0[(size_t)t * tb.cols + c] = tb.erows[((size_t)t * tb.n_layers + 0) * tb.cols + c];
+            r1[(size_t)t * tb.cols + c] = tb.erows[((size_t)t * tb.n_layers + 1) * tb.cols + c];
+        }
+    for (const size_t align : {(size_t)512, (size_t)4096}) {
+        SafetensorsStore sa;
+        auto s = make_store_align(sa, tb, align);
+        std::vector<uint8_t> c0((size_t)n * 256), sc0((size_t)n * 8);
+        std::vector<uint8_t> c1((size_t)n * 128), sc1((size_t)n * 8);
+        s->fetch(0, r0.data(), (size_t)n, c0.data(), sc0.data());
+        s->fetch(1, r1.data(), (size_t)n, c1.data(), sc1.data());
+        size_t bad = 0;
+        for (int i = 0; i < n; ++i) {
+            bad += std::memcmp(c0.data() + (size_t)i * 256, tb.fp8_w.data() + (size_t)r0[(size_t)i] * 256, 256) != 0;
+            bad += std::memcmp(sc0.data() + (size_t)i * 8, tb.fp8_s.data() + (size_t)r0[(size_t)i] * 8, 8) != 0;
+            bad += std::memcmp(c1.data() + (size_t)i * 128, tb.lm4_w.data() + (size_t)r1[(size_t)i] * 128, 128) != 0;
+            bad += std::memcmp(sc1.data() + (size_t)i * 8, tb.lm4_s.data() + (size_t)r1[(size_t)i] * 8, 8) != 0;
+        }
+        CHECK(bad == 0, "forced %zu B O_DIRECT: %zu fetched rows differ from the table", align, bad);
+    }
+    // Unsupported forced units fail closed at construction.
+    SafetensorsStore sb;
+    bool threw = false;
+    try { auto s = make_store_align(sb, tb, 1234); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw, "direct_align outside {0, 512, 4096} must fail closed");
 }
 
 static void test_staging_byte_exact(const Tables& tb) {
@@ -288,6 +400,7 @@ int main() {
         test_worker_error_propagates(tb);
         test_ctor_validation(tb);
         test_early_destroy_joins(tb);
+        test_direct_alignment_and_bytes(tb);
     } catch (const std::exception& e) {
         std::printf("  FAIL exception: %s\n", e.what());
         ++g_fail;

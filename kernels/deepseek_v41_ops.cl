@@ -468,6 +468,78 @@ kernel void dsv41_hc_mix_sinkhorn(const global ushort* x, const global float* fn
     if (get_sub_group_id() == 0) dsv41_sinkhorn_sg(mixes, hc_scale, hc_base, pre, post, comb, t, D, norm_eps, hc_eps, iters);
 }
 
+// Split-D mHC mixes for calls of <= 3 rows: G = 16 work-groups of 256 work-items (16 sub-groups each) per token
+// replace the single work-group of dsv41_hc_mix_sinkhorn, so 256 sub-groups run on 16 Xe2 cores instead of 16 on one.
+// Work-group g owns the 16 residue classes i % 256 in [16 g, 16 g + 15]: lane r of sub-group sg accumulates the 1 / 16
+// slice of the 25 dot products (j = sg and, when sg <= 8, j = sg + 16) in the same increasing-i order as lane
+// 16 g + r of dsv41_hc_mix_sinkhorn and reduces its 16 lanes with the same sub_group_reduce_add. Stage 2 adds the 16
+// partials of each value in ascending g order, then runs the same Sinkhorn, so pre, post and comb are unchanged bit
+// for bit while the FP32 matrix is read by 16 cores in parallel. G must be 16 (the 16 sub-groups cover 256 lanes).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_hc_mix_split_p1(const global ushort* x, const global float* fn, global float* partials,
+                                  const int D, const int G) {
+    const int g = get_group_id(0);
+    const int t = get_group_id(1);
+    const int sg = get_sub_group_id();
+    const int r = get_sub_group_local_id();
+    const int j0 = sg;
+    const int j1 = sg + 16;
+    const int base = g * 16 + r;
+    const global ushort* xr = x + (size_t)t * D;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    if (j1 <= MIX) {
+        if (j1 == MIX) {
+            #pragma unroll 4
+            for (int i = base; i < D; i += 256) {
+                const float v = bf2f(xr[i]);
+                acc0 += v * fn[(size_t)j0 * D + i];
+                acc1 += v * v;
+            }
+        } else {
+            #pragma unroll 4
+            for (int i = base; i < D; i += 256) {
+                const float v = bf2f(xr[i]);
+                acc0 += v * fn[(size_t)j0 * D + i];
+                acc1 += v * fn[(size_t)j1 * D + i];
+            }
+        }
+        const float s0 = sub_group_reduce_add(acc0);
+        const float s1 = sub_group_reduce_add(acc1);
+        if (r == 0) {
+            global float* out = partials + ((size_t)t * G + g) * (MIX + 1);
+            out[j0] = s0;
+            out[j1] = s1;
+        }
+    } else {
+        #pragma unroll 4
+        for (int i = base; i < D; i += 256) {
+            const float v = bf2f(xr[i]);
+            acc0 += v * fn[(size_t)j0 * D + i];
+        }
+        const float s0 = sub_group_reduce_add(acc0);
+        if (r == 0) partials[((size_t)t * G + g) * (MIX + 1) + j0] = s0;
+    }
+}
+
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_hc_mix_split_p2(const global float* partials, const global float* hc_scale,
+                                  const global float* hc_base, global float* pre, global float* post,
+                                  global float* comb, const int D, const float norm_eps, const float hc_eps,
+                                  const int iters, const int G) {
+    const int t = get_group_id(0);
+    const int lid = get_local_id(0);
+    local float mixes[MIX + 1];
+    if (lid <= MIX) {
+        float s = 0.0f;
+        for (int g = 0; g < G; ++g) s += partials[((size_t)t * G + g) * (MIX + 1) + lid];
+        mixes[lid] = s;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (get_sub_group_id() == 0) dsv41_sinkhorn_sg(mixes, hc_scale, hc_base, pre, post, comb, t, D, norm_eps, hc_eps, iters);
+}
+
 // Share each FP32 matrix load across four tokens, preserving the one-token
 // accumulation and subgroup reduction order.
 __attribute__((reqd_work_group_size(256, 1, 1)))
@@ -1908,6 +1980,261 @@ kernel void dsv41_sparse_attn(const global ushort* q, const global ushort* kv_a,
             intel_sub_group_block_write_us4(ob + (size_t)r * AD, w);
         }
     }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Split-KV sparse MQA attention for calls of few rows (decode, verify, DSpark blocks): dsv41_sparse_attn_split, then
+// dsv41_sparse_attn_split_s2. dsv41_sparse_attn walks the index list of a row tile by tile inside one work-group per
+// 16 * SA_NG heads, so a 1-row call of 64 heads fills 4 work-groups. Here every 128-index tile is a segment with
+// work-groups of its own:
+//   stage 1, grid ((n_heads + 16 * SA_NG - 1) / (16 * SA_NG), S, n_seg), local (256, 1, 1). Segment seg of row s is
+//     computed like the first tile of dsv41_sparse_attn (running max seeded at -1e30, two 64-index blocks,
+//     probabilities rounded to bf16 before P.V) and leaves its fp32 partial: the unnormalised output o[512], the
+//     max m and the sum l. A segment without an index leaves l = 0 and nothing else.
+//   stage 2, grid (n_heads, S), local (128, 1, 1). gm = the largest m among the segments with l > 0 (seeded at
+//     -1e30). Then, in segment order: w = exp(m - gm), exactly 1 for m == gm; total = fma(l, w, total);
+//     o = fma(o_seg, w, o). The attention sink joins last: out = bf16(o / (total + exp(sink - gm))).
+// A row's result depends on its own inputs only: not on the row count and not on which work-group ran a segment.
+// A call with one segment equals dsv41_sparse_attn bit for bit (same scores, probabilities, P.V and sums, w = 1).
+// With more segments only the softmax merge differs: each segment has its own max, and stage 2 adds them in order.
+//
+// Stage 1 scores with the keys as the DPAS A operand. Sub-group sg owns 8 keys of the tile and all 16 * SA_NG heads
+// (one head per lane), so a key row is read with four 256-byte block reads, where dsv41_sparse_attn gathers 16 rows
+// per load (on B70 the gathered form of this kernel is 1.4x slower at 1 row and slower than dsv41_sparse_attn at 16).
+// A prefetch of the whole key row before the reads was measured too: no gain at 1 row, 10% slower at 6 and 16 rows. Each score is the same DPAS chain over the 32 16-dim slices: the
+// two operands swap roles, the products and their order stay. Steps 2 and 3 repeat dsv41_sparse_attn.
+// The engine dispatches the 128-GRF build (SA_NG = 1, 16 heads per stage 1 work-group): on B70 it is 1.2x faster than
+// the 32-head build at 1 row and within 5% of it at 6 rows (tests/test_dsv41_attn_kernels_gpu.cpp).
+// ------------------------------------------------------------------------------------------------------------
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_sparse_attn_split(const global ushort* q, const global ushort* kv_a, const global ushort* kv_b,
+                                    const global int* idx_w, const global int* idx_c, global float* mid_o,
+                                    global float* mid_ml, const int n_heads, const int n_a, const int nw,
+                                    const int nc, const int n_seg, const float scale) {
+    const int s = get_group_id(1);
+    const int seg = get_group_id(2);
+    const int lid = get_local_id(0);
+    const int sg = get_sub_group_id();
+    const int lane = get_sub_group_local_id();
+    const int r8 = lane & 7;
+    const int g0 = SA_NG * (sg & 1);
+    const int part = sg >> 1;   // key chunk in 2, dim slice in 3
+    const int wg_h0 = get_group_id(0) * (8 * SA_HG);
+    const int base = seg * SA_TK;
+    const int topk = nw + nc;
+    const global int* iw = idx_w + (size_t)s * nw;
+    const global int* ic = idx_c + (size_t)s * nc;
+
+    int any0 = 0, any1 = 0;
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        any0 |= sa_index(iw, ic, nw, topk, base + c * SG + lane) >= 0;
+        any1 |= sa_index(iw, ic, nw, topk, base + 64 + c * SG + lane) >= 0;
+    }
+    any0 = sub_group_any(any0);
+    any1 = sub_group_any(any1);
+    if (!any0 && !any1) {   // same ids in every sub-group: uniform over the work-group
+        if (lid < 8 * SA_HG && wg_h0 + lid < n_heads) {
+            global float* ml = mid_ml + (((size_t)s * n_heads + wg_h0 + lid) * n_seg + seg) * 2;
+            ml[0] = -1e30f;
+            ml[1] = 0.0f;
+        }
+        return;
+    }
+
+    local uint q_slm[SA_NG][AD / SG][SG][8];      // [16-head group][16-dim tile][head][dim pair]: one 32-byte read per B operand
+    local float sc_slm[SA_TK][8 * SA_HG];         // [key][head]: scaled scores, -inf for an empty index
+    local float m_slm[8 * SA_HG][SG];             // [head][8-key chunk]: chunk max of the scores
+    local uint p_slm[SA_HG][8][SG][4];            // [head group][16-key chunk][key][head pair]: bf16 probabilities
+    local float ps_slm[SA_HG][8][8];              // [head group][head][16-key chunk]: chunk sum of the fp32 probabilities
+
+    // Sub-group sg stages head 16*g + sg of every 16-head group: word c*16 + lane of a 512-byte block read is dim
+    // pair (lane & 7) of 16-dim tile c*2 + (lane >> 3).
+    #pragma unroll
+    for (int g = 0; g < SA_NG; ++g) {
+        const int h = wg_h0 + 16 * g + sg;
+        const global uint* qh = (const global uint*)(q + ((size_t)s * n_heads + min(h, n_heads - 1)) * AD);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const uint8 w = h < n_heads ? intel_sub_group_block_read_ui8(qh + j * 128) : (uint8)(0u);
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) q_slm[g][j * 16 + c * 2 + (lane >> 3)][sg][lane & 7] = w[c];
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 1. Q.K^T of keys base + sg*8 + r (r < 8) against every head of the work-group: lane l holds head 16*g + l
+    {
+        const int k0 = sg * 8;
+        int id[8];
+        const global ushort* kr[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            id[r] = sa_index(iw, ic, nw, topk, base + k0 + r);
+            // An empty index (-1) reads row 0 of kv_a, which always holds a finite cached row; its score becomes -inf.
+            kr[r] = sa_row(kv_a, kv_b, n_a, max(id[r], 0));
+        }
+        float8 sc[SA_NG];
+        #pragma unroll
+        for (int g = 0; g < SA_NG; ++g) sc[g] = (float8)(0.0f);
+        __attribute__((opencl_unroll_hint(1)))
+        for (int dq = 0; dq < AD / 128; ++dq) {
+            ushort8 kd[8];   // kd[r][c]: dims dq*128 + c*16 + lane of key r
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) kd[r] = intel_sub_group_block_read_us8(kr[r] + dq * 128);
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const short8 a = as_short8((ushort8)(kd[0][c], kd[1][c], kd[2][c], kd[3][c],
+                                                     kd[4][c], kd[5][c], kd[6][c], kd[7][c]));
+                #pragma unroll
+                for (int g = 0; g < SA_NG; ++g)
+                    sc[g] = intel_sub_group_bf16_bf16_matrix_mad_k16(
+                        a, as_int8(vload8(0, &q_slm[g][dq * 8 + c][lane][0])), sc[g]);
+            }
+        }
+        #pragma unroll
+        for (int g = 0; g < SA_NG; ++g) {
+            float mc = -INFINITY;
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float v = id[r] >= 0 ? sc[g][r] * scale : -INFINITY;
+                sc_slm[k0 + r][16 * g + lane] = v;
+                mc = fmax(mc, v);
+            }
+            m_slm[16 * g + lane][sg] = mc;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 2. max after block 0 and block 1; probabilities of this sub-group's 16-key chunk against its block's max.
+    //    Lane l holds key base + part*16 + l; the softmax state of head 8 * (g0 + g) + r sits in lane r (and r + 8).
+    float nm0[SA_NG], nm1[SA_NG];
+    #pragma unroll
+    for (int g = 0; g < SA_NG; ++g) {
+        const int hg = g0 + g;
+        const float8 sc = vload8(0, &sc_slm[part * SG + lane][8 * hg]);
+        const float16 mm = vload16(0, &m_slm[8 * hg + r8][0]);
+        const float bmax0 = fmax(fmax(fmax(mm.s0, mm.s1), fmax(mm.s2, mm.s3)), fmax(fmax(mm.s4, mm.s5), fmax(mm.s6, mm.s7)));
+        const float bmax1 = fmax(fmax(fmax(mm.s8, mm.s9), fmax(mm.sa, mm.sb)), fmax(fmax(mm.sc, mm.sd), fmax(mm.se, mm.sf)));
+        nm0[g] = fmax(-1e30f, bmax0);
+        nm1[g] = fmax(nm0[g], bmax1);
+        const float nmb = part < 4 ? nm0[g] : nm1[g];
+        float8 p;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) p[r] = exp(sc[r] - sub_group_broadcast(nmb, r));
+        float pc = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float t = sub_group_reduce_add(p[r]);
+            pc = lane == r ? t : pc;
+        }
+        if (lane < 8) ps_slm[hg][lane][part] = pc;
+        vstore4(as_uint4((ushort8)(f2bf(p.s0), f2bf(p.s1), f2bf(p.s2), f2bf(p.s3),
+                                   f2bf(p.s4), f2bf(p.s5), f2bf(p.s6), f2bf(p.s7))),
+                0, &p_slm[hg][part][lane][0]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    // 3. P.V over the two 64-key blocks, in order; block 0 starts from 0, so only block 1 rescales
+    float8 acc[SA_NG][4];
+    #pragma unroll
+    for (int g = 0; g < SA_NG; ++g) {
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) acc[g][t] = (float8)(0.0f);
+    }
+    float resc1[SA_NG];
+    #pragma unroll
+    for (int g = 0; g < SA_NG; ++g) resc1[g] = exp(nm0[g] - nm1[g]);
+    __attribute__((opencl_unroll_hint(1)))
+    for (int blk = 0; blk < 2; ++blk) {
+        if (!(blk ? any1 : any0)) continue;
+        if (blk) {
+            #pragma unroll
+            for (int g = 0; g < SA_NG; ++g) {
+                const float8 rv = sa_bcast8(resc1[g]);
+                #pragma unroll
+                for (int t = 0; t < 4; ++t) acc[g][t] *= rv;
+            }
+        }
+        __attribute__((opencl_unroll_hint(1)))
+        for (int c = 0; c < 4; ++c) {
+            short8 pa[SA_NG];
+            #pragma unroll
+            for (int g = 0; g < SA_NG; ++g) pa[g] = as_short8(vload4(0, &p_slm[g0 + g][blk * 4 + c][lane][0]));
+            const int idc = sa_index(iw, ic, nw, topk, base + blk * 64 + c * SG + lane);
+            ushort4 v[SG];   // v[j]: dims part*64 + t*16 + lane (t = 0..3) of key c*16 + j
+            #pragma unroll
+            for (int j = 0; j < SG; ++j) {
+                const int idj = sub_group_broadcast(idc, j);
+                v[j] = intel_sub_group_block_read_us4(sa_row(kv_a, kv_b, n_a, max(idj, 0)) + part * 64);
+            }
+            #define SA_PV_B(T) (int8)(                                                                        \
+                as_int((ushort2)(v[0][T], v[1][T])), as_int((ushort2)(v[2][T], v[3][T])),                    \
+                as_int((ushort2)(v[4][T], v[5][T])), as_int((ushort2)(v[6][T], v[7][T])),                    \
+                as_int((ushort2)(v[8][T], v[9][T])), as_int((ushort2)(v[10][T], v[11][T])),                  \
+                as_int((ushort2)(v[12][T], v[13][T])), as_int((ushort2)(v[14][T], v[15][T])))
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int8 bt = SA_PV_B(t);
+                #pragma unroll
+                for (int g = 0; g < SA_NG; ++g) acc[g][t] = intel_sub_group_bf16_bf16_matrix_mad_k16(pa[g], bt, acc[g][t]);
+            }
+            #undef SA_PV_B
+        }
+    }
+
+    // Partial of heads 8 * (g0 + g) + r: dims [part*64, part*64 + 64) of o, and (m, l) from lane r of dim slice 0
+    #pragma unroll
+    for (int g = 0; g < SA_NG; ++g) {
+        const int hg = g0 + g;
+        const int h0 = wg_h0 + 8 * hg;
+        const float8 pc = vload8(0, &ps_slm[hg][r8][0]);
+        const float ps0 = ((pc.s0 + pc.s1) + pc.s2) + pc.s3;
+        const float ps1 = ((pc.s4 + pc.s5) + pc.s6) + pc.s7;
+        const float sum_exp = ps0 * resc1[g] + ps1;
+        if (part == 0 && lane < 8 && h0 + lane < n_heads) {
+            global float* ml = mid_ml + (((size_t)s * n_heads + h0 + lane) * n_seg + seg) * 2;
+            ml[0] = nm1[g];
+            ml[1] = sum_exp;
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (h0 + r >= n_heads) break;
+            global uint* ob = (global uint*)(mid_o + (((size_t)s * n_heads + h0 + r) * n_seg + seg) * AD + part * 64);
+            intel_sub_group_block_write_ui4(ob, as_uint4((float4)(acc[g][0][r], acc[g][1][r], acc[g][2][r], acc[g][3][r])));
+        }
+    }
+}
+
+// Stage 2 of the split-KV sparse attention (see dsv41_sparse_attn_split): one work-group per (head, row); sub-group
+// dp merges dims [dp*64, dp*64 + 64) of the n_seg partials and writes the bf16 output.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_sparse_attn_split_s2(const global float* mid_o, const global float* mid_ml, const global float* sink,
+                                       global ushort* o, const int n_heads, const int n_seg) {
+    const int h = get_group_id(0);
+    const int dp = get_sub_group_id();
+    const size_t hb = (size_t)get_group_id(1) * n_heads + h;
+    const global float* ml = mid_ml + hb * n_seg * 2;
+    float gm = -1e30f;
+    for (int j = 0; j < n_seg; ++j)
+        if (ml[2 * j + 1] > 0.0f) gm = fmax(gm, ml[2 * j]);
+    const global uint* po = (const global uint*)(mid_o + hb * n_seg * AD + dp * 64);
+    float total = 0.0f;
+    float4 acc = (float4)(0.0f);
+    for (int j = 0; j < n_seg; ++j) {
+        const float l = ml[2 * j + 1];
+        if (l > 0.0f) {
+            const float m = ml[2 * j];
+            const float w = m == gm ? 1.0f : exp(m - gm);
+            total = fma(l, w, total);
+            acc = fma(as_float4(intel_sub_group_block_read_ui4(po + (size_t)j * AD)), (float4)(w), acc);
+        }
+    }
+    const float se = total + exp(sink[h] - gm);
+    intel_sub_group_block_write_us4(o + hb * AD + dp * 64,
+                                    (ushort4)(f2bf(acc.s0 / se), f2bf(acc.s1 / se), f2bf(acc.s2 / se), f2bf(acc.s3 / se)));
 }
 
 // =========================================================================
