@@ -480,6 +480,7 @@ struct Glm5NextModel::Impl {
     // expert slab is sized without it (the runtime reserve covers the one-time growth).
     static constexpr int kSmallRows = 31;
     static constexpr int kIxTileRows = 64;
+    static constexpr int kKdaStripRows = 512;
     struct ScratchAlloc {
         void* p = nullptr;
         size_t bytes = 0;
@@ -487,7 +488,6 @@ struct Glm5NextModel::Impl {
     };
     int scratch_rows_ = 0;
     bool scratch_has_grouped_ = false;
-    bool defer_prefill_scratch_ = false;
     std::vector<ScratchAlloc> scratch_allocs_;
     // Prefill scratch may temporarily borrow the tail of the persistent expert slab so a wide
     // chunk fits without evicting the whole cache; the loan is released after prefill.
@@ -529,6 +529,14 @@ struct Glm5NextModel::Impl {
     void* exl3_sx = nullptr;
     void* exl3_xhat = nullptr;
     size_t exl3_a_elems = 0;
+    void* kda_qhat = nullptr;
+    void* kda_khat = nullptr;
+    void* kda_decay = nullptr;
+    void* kda_beta = nullptr;
+    void* hc_split = nullptr;
+    bool kda_prep_enable_ = true;
+    bool mla_xmx_enable_ = true;
+    bool hc_split_enable_ = true;
     void* sink_neg = nullptr;
     void* logits_dev = nullptr;
     void* lmhead_tmp = nullptr;
@@ -580,6 +588,10 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t kda_conv_commit = nullptr;
         ze_kernel_handle_t kda_step_small = nullptr;
         ze_kernel_handle_t kda_step = nullptr;
+        ze_kernel_handle_t kda_prep_small = nullptr;
+        ze_kernel_handle_t kda_prep = nullptr;
+        ze_kernel_handle_t kda_step_prepped_small = nullptr;
+        ze_kernel_handle_t kda_step_prepped = nullptr;
         ze_kernel_handle_t kda_norm_gate_small = nullptr;
         ze_kernel_handle_t kda_norm_gate = nullptr;
         ze_kernel_handle_t index_compress4 = nullptr;
@@ -589,6 +601,10 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t mla_qback = nullptr;
         ze_kernel_handle_t mla_vproj_small = nullptr;
         ze_kernel_handle_t mla_vproj = nullptr;
+        ze_kernel_handle_t mla_qback_xmx = nullptr;
+        ze_kernel_handle_t mla_vproj_xmx = nullptr;
+        ze_kernel_handle_t hc_mix_split_p1 = nullptr;
+        ze_kernel_handle_t hc_mix_split_p2 = nullptr;
         ze_kernel_handle_t hc_mean_small = nullptr;
         ze_kernel_handle_t hc_mean = nullptr;
         ze_kernel_handle_t embed_expand = nullptr;
@@ -842,6 +858,15 @@ struct Glm5NextModel::Impl {
         auto kd = [&](const char* n) { return rt.get_kernel(mod_ds, n); };
         auto kd128 = [&](const char* n) { return mod_ds128 ? rt.get_kernel(mod_ds128, n) : rt.get_kernel(mod_ds, n); };
         auto kdt = [&](const char* n) { return rt.try_get_kernel(mod_ds, n); };
+        auto kg_try = [&](const char* n) { return mod_glm ? rt.try_get_kernel(mod_glm, n) : nullptr; };
+        auto kg128_try = [&](const char* n) {
+            ze_kernel_handle_t h = mod_glm128 ? rt.try_get_kernel(mod_glm128, n) : nullptr;
+            return h ? h : kg_try(n);
+        };
+        auto kd128_try = [&](const char* n) {
+            ze_kernel_handle_t h = mod_ds128 ? rt.try_get_kernel(mod_ds128, n) : nullptr;
+            return h ? h : kdt(n);
+        };
         k_.bf16_linear_xmx = kd("dsv41_bf16_linear_xmx");
         k_.bf16_linear_xmx_blk = kdt("dsv41_bf16_linear_xmx_blk");
         k_.bf16_linear_r4 = kd128("dsv41_bf16_linear_r4");
@@ -874,6 +899,10 @@ struct Glm5NextModel::Impl {
         k_.kda_conv_commit = kg("glm5_kda_conv_commit_bf16");
         k_.kda_step_small = kg128("glm5_kda_step_f32");
         k_.kda_step = kg("glm5_kda_step_f32");
+        k_.kda_prep_small = kg128_try("glm5_kda_prep_f32");
+        k_.kda_prep = kg_try("glm5_kda_prep_f32");
+        k_.kda_step_prepped_small = kg128_try("glm5_kda_step_prepped_f32");
+        k_.kda_step_prepped = kg_try("glm5_kda_step_prepped_f32");
         k_.kda_norm_gate_small = kg128("glm5_kda_norm_gate_bf16");
         k_.kda_norm_gate = kg("glm5_kda_norm_gate_bf16");
         k_.index_compress4 = kg("glm5_index_compress4_bf16");
@@ -883,6 +912,12 @@ struct Glm5NextModel::Impl {
         k_.mla_qback = kg("glm5_mla_qback_bf16");
         k_.mla_vproj_small = kg128("glm5_mla_vproj_bf16");
         k_.mla_vproj = kg("glm5_mla_vproj_bf16");
+        k_.mla_qback_xmx = kg_try("glm5_mla_qback_xmx_bf16");
+        k_.mla_vproj_xmx = kg_try("glm5_mla_vproj_xmx_bf16");
+        static const char* kHcSplitP1Name = "dsv41_hc_mix_split_p1";
+        static const char* kHcSplitP2Name = "dsv41_hc_mix_split_p2";
+        k_.hc_mix_split_p1 = kd128_try(kHcSplitP1Name);
+        k_.hc_mix_split_p2 = kd128_try(kHcSplitP2Name);
         k_.hc_mean_small = kg128("glm5_hc_mean_bf16");
         k_.hc_mean = kg("glm5_hc_mean_bf16");
         k_.embed_expand = kd("dsv41_embed_expand");
@@ -1665,11 +1700,6 @@ struct Glm5NextModel::Impl {
         if (le == cfg.layers) logits_dev = rt.alloc_device((size_t)kMaxVerify * cfg.vocab * 4, 64);
         lmhead_tmp_elems = (size_t)kMaxVerify * (size_t)cfg.vocab;
         lmhead_tmp = rt.alloc_device(lmhead_tmp_elems * 2, 64);
-        const size_t Pmax = (size_t)kMaxPrefill * (size_t)cfg.experts_per_token;
-        pre_tok = rt.alloc_device(Pmax * 4, 64);
-        pre_pw = rt.alloc_device(Pmax * 4, 64);
-        pre_ord = rt.alloc_device(Pmax * 4, 64);
-        pre_tab = rt.alloc_device(pre_tab_cap * 4, 64);
         static const char* kSplitName = "dsv41_sparse_attn_split";
         static const char* kSplitS2Name = "dsv41_sparse_attn_split_s2";
         sa_split_k = rt.try_get_kernel(mod_ds128, std::string(kSplitName));
@@ -1696,6 +1726,7 @@ struct Glm5NextModel::Impl {
         const int topk = cfg.experts_per_token;
         const int kg = cfg.index_topk / cfg.index_kpool;
         const int ix_rows = std::min(kIxTileRows, std::max(1, M));
+        const bool prefill = M > kSmallRows;
         const int max_exl3_k = std::max({cfg.hidden, cfg.dense_intermediate, cfg.moe_intermediate,
                                          cfg.q_lora_rank, cfg.kv_lora_rank, cfg.linear_qkv_dim(),
                                          cfg.attention_heads * cfg.v_head_dim,
@@ -1733,10 +1764,12 @@ struct Glm5NextModel::Impl {
         push((size_t)M * kg * 4);                     // topk_groups
         push((size_t)M * (kg * cfg.index_kpool + cfg.index_kpool - 1) * 4); // topk_phys
         push((size_t)ix_rows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2) * 4); // ix_score
-        push((size_t)kIxTileRows * (size_t)cfg.index_heads * (size_t)cfg.index_head_dim * 2); // ix_qt
+        if (prefill) {
+            push((size_t)kIxTileRows * (size_t)cfg.index_heads * (size_t)cfg.index_head_dim * 2); // ix_qt
+        }
         push((size_t)M * cfg.index_head_dim * 4);     // gate_f32
         push((size_t)M * max_exl3_k * 2);             // exl3_a
-        if (exl3) {
+        if (exl3 && prefill) {
             push(exl3_dp_scratch_bytes());            // exl3_dp_strip
         }
         if (exl3 && (max_exl3_k % 128 == 0)) {
@@ -1770,7 +1803,20 @@ struct Glm5NextModel::Impl {
             push(z.q8); push(z.sx); push(z.xh);
             push(z.gp); push(z.up); push(z.a8d); push(z.sxd); push(z.xhd);
             push(z.a_g); push(z.a_u); push(z.a_d); push(z.wq);
+            const size_t Pmax = (size_t)kMaxPrefill * (size_t)cfg.experts_per_token;
+            push(Pmax * 4);                           // pre_tok
+            push(Pmax * 4);                           // pre_pw
+            push(Pmax * 4);                           // pre_ord
+            push(pre_tab_cap * 4);                    // pre_tab
         }
+        if (cfg.linear_num_heads > 0) {
+            const size_t kda_l = (size_t)std::min(M, kKdaStripRows) * (size_t)cfg.linear_num_heads;
+            push(kda_l * 128 * 4);                    // kda_qhat
+            push(kda_l * 128 * 4);                    // kda_khat
+            push(kda_l * 128 * 4);                    // kda_decay
+            push(kda_l * 4);                          // kda_beta
+        }
+        push((size_t)3 * 16 * 25 * 4);                // hc_split
         return s;
     }
 
@@ -1826,14 +1872,18 @@ struct Glm5NextModel::Impl {
             out.push_back({p, b, true});
             return p;
         };
+        const bool prefill = M > kSmallRows;
         exl3_xi8 = exl3_sx = exl3_xhat = nullptr;
         exl3_dp_strip_buf = nullptr;
         ix_qt = nullptr;
+        kda_qhat = kda_khat = kda_decay = kda_beta = nullptr;
+        hc_split = nullptr;
         moe_a_g = moe_a_u = moe_gp = moe_up = moe_a_d = moe_yp = nullptr;
         moe_tok = moe_pw = moe_ord = moe_pslot = moe_grp = nullptr;
         pre_q8 = pre_sx = pre_xh = pre_gp = pre_up = pre_a8d = pre_sxd = pre_xhd = nullptr;
         pre_a_g = pre_a_u = pre_a_d = nullptr;
         pre_wq = nullptr;
+        pre_tok = pre_pw = pre_ord = pre_tab = nullptr;
         pre_wq_bytes = 0;
         ids = A();
         positions = A();
@@ -1856,7 +1906,7 @@ struct Glm5NextModel::Impl {
         topk_groups = A();
         topk_phys = A();
         ix_score = A();
-        ix_qt = A();
+        if (prefill) ix_qt = A();
         gate_f32 = A();
         exl3_a = A();
         const int max_exl3_k = std::max({cfg.hidden, cfg.dense_intermediate, cfg.moe_intermediate,
@@ -1864,7 +1914,7 @@ struct Glm5NextModel::Impl {
                                          cfg.attention_heads * cfg.v_head_dim,
                                          cfg.attention_heads * cfg.qk_head_dim});
         exl3_a_elems = (size_t)M * (size_t)max_exl3_k;
-        if (exl3) {
+        if (exl3 && prefill) {
             exl3_dp_strip_buf = A();
         }
         if (exl3 && (max_exl3_k % 128 == 0)) {
@@ -1899,7 +1949,18 @@ struct Glm5NextModel::Impl {
             pre_a_d = A();
             pre_wq = A();
             pre_wq_bytes = (size_t)8 * (size_t)cfg.hidden * (size_t)cfg.moe_intermediate;
+            pre_tok = A();
+            pre_pw = A();
+            pre_ord = A();
+            pre_tab = A();
         }
+        if (cfg.linear_num_heads > 0) {
+            kda_qhat = A();
+            kda_khat = A();
+            kda_decay = A();
+            kda_beta = A();
+        }
+        hc_split = A();
         const int ix_rows = std::min(kIxTileRows, std::max(1, M));
         ix_score_elems = (size_t)ix_rows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2);
         need(si == sizes.size(), "internal scratch layout mismatch");
@@ -1965,21 +2026,14 @@ struct Glm5NextModel::Impl {
     void alloc_scratch() {
         alloc_host_scratch();
         alloc_constant_scratch();
-        const size_t max_need = scratch_total_bytes(kMaxPrefill, grouped_prefill_ok_);
-        const uint64_t init_reserve = opt.vram_reserve_bytes > 0 ? opt.vram_reserve_bytes : (2ULL << 30);
-        const uint64_t margin = vram_reserve_bytes();
-        defer_prefill_scratch_ = init_reserve >= max_need + margin + (64ULL << 20);
+        // Always start with the compact decode/verify arena: the persistent expert slab is sized
+        // without the wide prefill scratch, and ensure_scratch_for() grows (borrowing the slab tail
+        // when free VRAM is short) only while prefill is active.
         scratch_allocs_.clear();
         scratch_dev_bytes_ = 0;
-        if (defer_prefill_scratch_) {
-            alloc_scratch_arena(kSmallRows, false, scratch_allocs_, std::numeric_limits<size_t>::max());
-            scratch_rows_ = kSmallRows;
-            scratch_has_grouped_ = false;
-        } else {
-            alloc_scratch_arena(kMaxPrefill, grouped_prefill_ok_, scratch_allocs_, std::numeric_limits<size_t>::max());
-            scratch_rows_ = kMaxPrefill;
-            scratch_has_grouped_ = grouped_prefill_ok_;
-        }
+        alloc_scratch_arena(kSmallRows, false, scratch_allocs_, std::numeric_limits<size_t>::max());
+        scratch_rows_ = kSmallRows;
+        scratch_has_grouped_ = false;
     }
 
     bool can_prepare_scratch_for(int rows) const {
@@ -2109,12 +2163,29 @@ struct Glm5NextModel::Impl {
         if (const char* de = std::getenv("XE_EXL3_DENSE_STRIP")) {
             exl3_dp_enable_ = exl3_dp_parse_enable_env(de);
         }
+        auto env_flag = [](const char* name, bool def) {
+            const char* v = std::getenv(name);
+            if (!v || v[0] == '\0') return def;
+            const std::string s(v);
+            if (s == "0") return false;
+            if (s == "1") return true;
+            throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + s + "')");
+        };
+        kda_prep_enable_ = env_flag("XE_GLM5_KDA_PREP", true);
+        mla_xmx_enable_ = env_flag("XE_GLM5_MLA_XMX", true);
+        hc_split_enable_ = env_flag("XE_DSV41_HC_SPLIT", true);
         if (exl3) exk.load(rt, opt.kernel_dir);
         if (!exl3_dp_enable_) {
             exk.dp_strip_ok = false;
             exk.dp_dense_ok = false;
         }
         load_kernels();
+        if (kda_prep_enable_) {
+            kda_prep_enable_ = k_.kda_prep_small && k_.kda_prep &&
+                               k_.kda_step_prepped_small && k_.kda_step_prepped;
+        }
+        if (mla_xmx_enable_) mla_xmx_enable_ = k_.mla_qback_xmx && k_.mla_vproj_xmx;
+        if (hc_split_enable_) hc_split_enable_ = k_.hc_mix_split_p1 && k_.hc_mix_split_p2;
         grouped_prefill_ok_ = false;
         if (exl3 && (cfg.hidden % 128 == 0) && (cfg.moe_intermediate % 128 == 0) && exk.moe_actq &&
             exk.moe_rot_slab && exk.moe_dec_b3 != nullptr) {
@@ -2164,9 +2235,20 @@ struct Glm5NextModel::Impl {
 
     void hc_mix(const HcW& w, const void* x, int M) {
         if (M < 4) {
-            rt.launch(M <= 16 ? k_.hc_mix_small : k_.hc_mix, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
-                      x, w.fn, w.scale, w.base, hc_pre, hc_post, hc_comb,
-                      kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
+            if (hc_split_enable_ && M <= 3 && hc_split != nullptr &&
+                k_.hc_mix_split_p1 != nullptr && k_.hc_mix_split_p2 != nullptr) {
+                constexpr uint32_t kHcSplitG = 16;
+                rt.launch(k_.hc_mix_split_p1, kHcSplitG, (uint32_t)M, 1u, 256u, 1u, 1u,
+                          x, w.fn, hc_split, kHc * cfg.hidden, (int)kHcSplitG);
+                rt.launch(k_.hc_mix_split_p2, (uint32_t)M, 1u, 1u, 32u, 1u, 1u,
+                          hc_split, w.scale, w.base, hc_pre, hc_post, hc_comb,
+                          kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters,
+                          (int)kHcSplitG);
+            } else {
+                rt.launch(M <= 16 ? k_.hc_mix_small : k_.hc_mix, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
+                          x, w.fn, w.scale, w.base, hc_pre, hc_post, hc_comb,
+                          kHc * cfg.hidden, cfg.rms_norm_eps, cfg.hc_eps, cfg.hc_sinkhorn_iters);
+            }
         } else {
             rt.launch(M <= 16 ? k_.hc_mix_x4_small : k_.hc_mix_x4, (uint32_t)((M + 3) / 4), 1u, 1u, 256u, 1u, 1u,
                       x, w.fn, w.scale, w.base, hc_pre, hc_post, hc_comb,
@@ -2844,10 +2926,35 @@ struct Glm5NextModel::Impl {
         // x2/x3 are [M,H]; b is tiny but the linear output stride is exact and independent.
         launch_linear(lw.kda.b, x, x2, M);
         if (rollback_snapshot_this_call_) rt.d2d(stt.b_in_bak, x2, (size_t)M * (size_t)cfg.hidden * 2);
-        rt.launch(M <= 16 ? k_.kda_step_small : k_.kda_step,
-                  (uint32_t)cfg.linear_num_heads, 16u, 1u, 128u, 1u, 1u,
-                  big2, big3, x2, lw.kda.a_log, lw.kda.dt_bias, stt.state, big1,
-                  M, cfg.linear_num_heads, cfg.linear_lower_bound, 1, 1);
+        if (kda_prep_enable_ && k_.kda_prep_small && k_.kda_prep &&
+            k_.kda_step_prepped_small && k_.kda_step_prepped &&
+            kda_qhat && kda_khat && kda_decay && kda_beta) {
+            // Tile the pre-pass + recurrence in kKdaStripRows strips so the precomputed FP32
+            // q/k/decay/beta scratch stays bounded (48 MiB at 512 rows x 64 heads) even for 8192-row
+            // chunks; the recurrence carries state sequentially across strips.
+            const int H = cfg.linear_num_heads;
+            for (int r0 = 0; r0 < M; r0 += kKdaStripRows) {
+                const int rows = std::min(kKdaStripRows, M - r0);
+                const void* qkv_r = (const uint8_t*)big2 + (size_t)r0 * (size_t)C * 2;
+                const void* a_r = (const uint8_t*)big3 + (size_t)r0 * (size_t)qd * 2;
+                const void* b_r = (const uint8_t*)x2 + (size_t)r0 * (size_t)H * 2;
+                void* o_r = (uint8_t*)big1 + (size_t)r0 * (size_t)qd * 2;
+                rt.launch(rows <= 16 ? k_.kda_prep_small : k_.kda_prep,
+                          (uint32_t)H, (uint32_t)rows, 1u, 16u, 1u, 1u,
+                          qkv_r, a_r, b_r, lw.kda.a_log, lw.kda.dt_bias,
+                          kda_qhat, kda_khat, kda_decay, kda_beta,
+                          rows, H, cfg.linear_lower_bound);
+                rt.launch(rows <= 16 ? k_.kda_step_prepped_small : k_.kda_step_prepped,
+                          (uint32_t)H, 8u, 1u, 256u, 1u, 1u,
+                          qkv_r, kda_qhat, kda_khat, kda_decay, kda_beta, stt.state, o_r,
+                          rows, H, 1, 1);
+            }
+        } else {
+            rt.launch(M <= 16 ? k_.kda_step_small : k_.kda_step,
+                      (uint32_t)cfg.linear_num_heads, 16u, 1u, 128u, 1u, 1u,
+                      big2, big3, x2, lw.kda.a_log, lw.kda.dt_bias, stt.state, big1,
+                      M, cfg.linear_num_heads, cfg.linear_lower_bound, 1, 1);
+        }
 
         launch_linear(lw.kda.g_a, x, x2, M);
         launch_linear(lw.kda.g_b, x2, big3, M);    // gate [M,qd]
@@ -2969,9 +3076,16 @@ struct Glm5NextModel::Impl {
 
         // MLA algebraic latent attention. qback turns per-head 256-dim q_nope into a 512-dim latent-space
         // query using the k half of kv_b; the sparse kernel then treats latent rows as both K and V exactly.
-        rt.launch(M <= 16 ? k_.mla_qback_small : k_.mla_qback,
-                  2u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
-                  big1, lw.sparse.kv_b, big3, Hh);
+        const bool mla_xmx = mla_xmx_enable_ && M >= 8 && k_.mla_qback_xmx != nullptr &&
+                             k_.mla_vproj_xmx != nullptr;
+        if (mla_xmx) {
+            rt.launch(k_.mla_qback_xmx, (uint32_t)(((M + 31) / 32) * 4), (uint32_t)Hh, 1u,
+                      128u, 1u, 1u, big1, lw.sparse.kv_b, big3, M, Hh);
+        } else {
+            rt.launch(M <= 16 ? k_.mla_qback_small : k_.mla_qback,
+                      2u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
+                      big1, lw.sparse.kv_b, big3, Hh);
+        }
         const int nc = kg * cfg.index_kpool + cfg.index_kpool - 1;
         const float scale = 1.0f / std::sqrt((float)cfg.qk_head_dim);
         if (M <= kMaxVerify && Dlat == 512 && sa_split_k && sa_split_s2 && sa_mid_o && sa_mid_ml) {
@@ -2987,9 +3101,14 @@ struct Glm5NextModel::Impl {
                       256u, 1u, 1u, big3, stt.kv, stt.kv, sink_neg, topk_phys, topk_phys,
                       big1, Hh, opt.max_seq_len, 0, nc, scale);
         }
-        rt.launch(M <= 16 ? k_.mla_vproj_small : k_.mla_vproj,
-                  1u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
-                  big1, lw.sparse.kv_b, big2, Hh);
+        if (mla_xmx) {
+            rt.launch(k_.mla_vproj_xmx, (uint32_t)(((M + 31) / 32) * 2), (uint32_t)Hh, 1u,
+                      128u, 1u, 1u, big1, lw.sparse.kv_b, big2, M, Hh);
+        } else {
+            rt.launch(M <= 16 ? k_.mla_vproj_small : k_.mla_vproj,
+                      1u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
+                      big1, lw.sparse.kv_b, big2, Hh);
+        }
         launch_linear(lw.sparse.o, big2, out, M);
     }
 
