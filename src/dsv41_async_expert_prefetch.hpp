@@ -33,6 +33,7 @@
 #include "dsv41_engram_coalesce.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -80,6 +81,13 @@ struct Dsv41PrefetchConfig {
     // Optional caller-owned arena of max_staging_bytes bytes, aligned to align_bytes, that outlives the prefetcher.
     // Pinned Level Zero host memory makes every lease a zero-copy upload source. nullptr: the prefetcher allocates.
     uint8_t* arena = nullptr;
+    // Raw io_uring background reader (opt-in XE_DSV41_COLD_URING, default 0); false keeps the pread worker pool.
+    bool use_io_uring = false;
+    // Bounded staging credit slice for selective decode/verify lookahead layers inside the same rolling pool. It never
+    // reserves VRAM or host RAM slots; a lookahead layer can only admit units while its bytes fit this slice.
+    size_t lookahead_staging_bytes = 192ull << 20;
+    // Keep one unit per expert (selective lookahead: cancelling one prediction must not touch another's staging block).
+    bool no_merge = false;
 };
 
 inline void dsv41_validate_prefetch_config(const Dsv41PrefetchConfig& c) {
@@ -96,6 +104,8 @@ inline void dsv41_validate_prefetch_config(const Dsv41PrefetchConfig& c) {
         throw std::invalid_argument("Dsv41PrefetchConfig: max_span_bytes must be 0 or >= align_bytes");
     if (c.arena != nullptr && (reinterpret_cast<uintptr_t>(c.arena) % c.align_bytes) != 0)
         throw std::invalid_argument("Dsv41PrefetchConfig: arena must be aligned to align_bytes");
+    if (c.lookahead_staging_bytes == 0 || (c.lookahead_staging_bytes % c.align_bytes) != 0)
+        throw std::invalid_argument("Dsv41PrefetchConfig: lookahead_staging_bytes must be a multiple of align_bytes > 0");
 }
 
 struct Dsv41PrefetchStats {
@@ -112,6 +122,125 @@ struct Dsv41PrefetchStats {
     uint64_t staging_bytes_peak = 0;
     double io_ms = 0.0;              // read time summed over the workers
     double wait_ms = 0.0;            // time the consumer spent blocked in acquire_pinned_lease
+    uint64_t experts_discarded = 0;  // selective lookahead predictions cancelled/released as mispredictions
+    bool io_uring = false;           // background reader backend: raw io_uring, else the pread worker pool
+    uint64_t io_batches = 0;         // io_uring submission batches
+    uint64_t io_fallbacks = 0;       // io_uring batches that fell back to pread
+};
+
+// Selective decode / verify lookahead policy (CPU-only, header-only). Predictions come from layer l+1's previously
+// accepted routed expert ids (zero GPU sync, zero extra matmul, zero CPU cost), are filtered to experts cold in both
+// tiers and capped at max_experts. The rolling window of the last 64 predictions auto-throttles: below a 25% useful
+// hit rate the predictor pauses for 64 layers so mispredictions do not waste Gen4 NVMe bandwidth.
+template <class ColdPred>
+inline std::vector<int> dsv41_filter_decode_lookahead(const std::vector<int>& prev_routed, size_t max_experts,
+                                                      ColdPred&& is_cold) {
+    std::vector<int> out;
+    if (max_experts == 0) return out;
+    out.reserve(std::min(prev_routed.size(), max_experts));
+    for (int e : prev_routed) {
+        if ((size_t)out.size() >= max_experts) break;
+        if (e < 0) continue;
+        if (std::find(out.begin(), out.end(), e) != out.end()) continue;
+        if (!is_cold(e)) continue;
+        out.push_back(e);
+    }
+    return out;
+}
+
+class Dsv41DecodeLookahead {
+public:
+    static constexpr size_t kWindow = 64;
+    static constexpr int kCooldownLayers = 64;
+
+    Dsv41DecodeLookahead() { configure(4); }
+    explicit Dsv41DecodeLookahead(int max_experts) { configure(max_experts); }
+
+    void configure(int max_experts) {
+        if (max_experts < 1 || max_experts > 8)
+            throw std::invalid_argument("Dsv41DecodeLookahead: max_experts must be in [1, 8]");
+        max_experts_ = max_experts;
+        clear_adaptive();
+    }
+    int max_experts() const noexcept { return max_experts_; }
+
+    // Call once per layer before issuing layer l+1's prediction. false: cooling down after a low hit-rate window.
+    bool begin_layer() {
+        if (pause_left_ > 0) {
+            --pause_left_;
+            ++paused_layers_;
+            paused_ = true;
+            return false;
+        }
+        paused_ = false;
+        return true;
+    }
+
+    // Record one layer's issued predictions (each prediction is a distinct candidate expert).
+    void record(size_t issued, size_t hits, uint64_t wasted_bytes) {
+        if (hits > issued) hits = issued;
+        issued_ += issued;
+        hits_ += hits;
+        wasted_bytes_ += wasted_bytes;
+        for (size_t i = 0; i < issued; ++i) {
+            const uint8_t hit = i < hits ? 1u : 0u;
+            push_window(hit);
+        }
+        if (window_len_ == kWindow && window_hits_ * 4u < kWindow) {
+            pause_left_ = kCooldownLayers;
+            paused_ = true;
+            ++pause_events_;
+            window_head_ = 0;
+            window_len_ = 0;
+            window_hits_ = 0;
+        }
+    }
+
+    bool paused() const noexcept { return paused_; }
+    int pause_layers_left() const noexcept { return pause_left_; }
+    uint64_t issued() const noexcept { return issued_; }
+    uint64_t hits() const noexcept { return hits_; }
+    uint64_t wasted_bytes() const noexcept { return wasted_bytes_; }
+    uint64_t paused_layers() const noexcept { return paused_layers_; }
+    uint64_t pause_events() const noexcept { return pause_events_; }
+    size_t window_samples() const noexcept { return window_len_; }
+    size_t window_hits() const noexcept { return window_hits_; }
+    double useful_pct() const noexcept {
+        return issued_ ? 100.0 * (double)hits_ / (double)issued_ : 0.0;
+    }
+    void clear_adaptive() {
+        pause_left_ = 0;
+        paused_ = false;
+        window_head_ = 0;
+        window_len_ = 0;
+        window_hits_ = 0;
+    }
+    void reset() {
+        max_experts_ = 4;
+        issued_ = hits_ = wasted_bytes_ = paused_layers_ = pause_events_ = 0;
+        clear_adaptive();
+    }
+
+private:
+    void push_window(uint8_t hit) {
+        if (window_len_ < kWindow) {
+            window_[(window_head_ + window_len_) % kWindow] = hit;
+            ++window_len_;
+            window_hits_ += hit;
+            return;
+        }
+        window_hits_ -= window_[window_head_];
+        window_[window_head_] = hit;
+        window_hits_ += hit;
+        window_head_ = (window_head_ + 1) % kWindow;
+    }
+
+    int max_experts_ = 4;
+    std::array<uint8_t, kWindow> window_{};
+    size_t window_head_ = 0, window_len_ = 0, window_hits_ = 0;
+    int pause_left_ = 0;
+    bool paused_ = false;
+    uint64_t issued_ = 0, hits_ = 0, wasted_bytes_ = 0, paused_layers_ = 0, pause_events_ = 0;
 };
 
 // A read-only view of one prefetched expert inside the staging arena. Valid until release_lease / release_layer.
@@ -411,7 +540,7 @@ inline Dsv41PrefetchPlan dsv41_plan_expert_prefetch(const Dsv41PrefetchConfig& c
                     throw std::invalid_argument("Dsv41PrefetchPlan: overlapping expert extents in file_idx " +
                                                 std::to_string(x.file_idx));
                 const uint64_t span = dsv41_align_up_u64(new_end, align) - dsv41_align_down_u64(cur.start, align);
-                if (x.file_off - cur.end <= cfg.max_merge_gap &&
+                if (!cfg.no_merge && x.file_off - cur.end <= cfg.max_merge_gap &&
                     (cfg.max_span_bytes == 0 || span <= cfg.max_span_bytes)) {
                     cur.end = new_end;
                     cur.experts.push_back(ei);
@@ -458,8 +587,21 @@ public:
             arena_ = own_arena_.data();
         }
         credits_.reset(cfg_.max_staging_bytes);
-        workers_.reserve((size_t)cfg_.io_threads);
-        for (int i = 0; i < cfg_.io_threads; ++i) workers_.emplace_back([this] { worker_loop(); });
+#ifdef DSV41_HAVE_LINUX_IO_URING
+        if (cfg_.use_io_uring) {
+            auto ring = std::make_unique<Dsv41IoUring>(64);
+            if (ring->valid()) {
+                uring_ = std::move(ring);
+                stats_.io_uring = true;
+            }
+        }
+#endif
+        if (uring_) {
+            uring_thread_ = std::thread([this] { uring_loop(); });
+        } else {
+            workers_.reserve((size_t)cfg_.io_threads);
+            for (int i = 0; i < cfg_.io_threads; ++i) workers_.emplace_back([this] { worker_loop(); });
+        }
     }
     ~Dsv41AsyncExpertPrefetcher() {
         cancel();
@@ -468,6 +610,7 @@ public:
             stop_ = true;
         }
         work_cv_.notify_all();
+        if (uring_thread_.joinable()) uring_thread_.join();
         for (auto& t : workers_)
             if (t.joinable()) t.join();
     }
@@ -476,8 +619,16 @@ public:
 
     // Queues a layer's cold experts (in the order they will be consumed) and returns immediately. Reads start as
     // staging credits allow. An expert whose read unit is larger than the whole pool is dropped (claim returns false).
-    void prefetch_layer(int layer, const std::vector<Dsv41ColdExpert>& experts) {
-        Dsv41PrefetchPlan plan = dsv41_plan_expert_prefetch(cfg_, fds_direct_, fds_buffered_, experts);
+    // lookahead: selective decode/verify prediction, bounded by the tiny lookahead slice of the same rolling pool.
+    void prefetch_layer(int layer, const std::vector<Dsv41ColdExpert>& experts, bool lookahead = false) {
+        Dsv41PrefetchConfig plan_cfg = cfg_;
+        // Lookahead predictions are independent (one expert per unit) so a misprediction can be cancelled without
+        // touching any other predicted expert's staging block.
+        if (lookahead) {
+            plan_cfg.no_merge = true;
+            plan_cfg.wave_experts = 0;
+        }
+        Dsv41PrefetchPlan plan = dsv41_plan_expert_prefetch(plan_cfg, fds_direct_, fds_buffered_, experts);
         std::lock_guard<std::mutex> g(m_);
         if (cancelled_) throw std::runtime_error("Dsv41AsyncExpertPrefetcher: cancelled");
         if (layers_.find(layer) != layers_.end())
@@ -488,6 +639,7 @@ public:
                                      ") exceeded");
         auto ls = std::make_shared<LayerState>();
         ls->layer = layer;
+        ls->lookahead = lookahead;
         ls->plan = std::move(plan);
         ls->state.assign(experts.size(), ExpertState::Pending);
         ls->raw_bytes.resize(experts.size());
@@ -500,7 +652,9 @@ public:
         for (size_t ui = 0; ui < ls->plan.units.size(); ++ui) {
             const auto& pu = ls->plan.units[ui];
             ls->units[ui].live = (uint32_t)pu.experts.size();
-            if (pu.bytes > cfg_.max_staging_bytes) {
+            const size_t cap = lookahead ? std::min(cfg_.max_staging_bytes, cfg_.lookahead_staging_bytes)
+                                         : cfg_.max_staging_bytes;
+            if (pu.bytes > cap) {
                 for (uint32_t ei : pu.experts) ls->state[ei] = ExpertState::Skipped;
                 ls->units[ui].live = 0;
                 stats_.experts_skipped += pu.experts.size();
@@ -567,9 +721,28 @@ public:
         L->state[ei] = ExpertState::Released;
         UnitState& us = L->units[L->plan.experts[ei].unit];
         if (us.live > 0) --us.live;
-        if (us.live == 0) free_unit_locked(*L, L->plan.experts[ei].unit);
+        if (us.live == 0 && us.tasks_left == 0) free_unit_locked(*L, L->plan.experts[ei].unit);
         admit_locked();
         cv_.notify_all();
+    }
+
+    // Cancels a predicted expert that layer l+1's router did not need: releases its staging credits without ever
+    // waiting for a lease consumer. A read still in flight finishes and frees its block on completion.
+    bool discard(int layer, int expert_id) {
+        std::lock_guard<std::mutex> g(m_);
+        LayerState* L = nullptr;
+        uint32_t ei = 0;
+        if (!find_locked(layer, expert_id, L, ei) || L->cancelled || L->failed) return false;
+        const ExpertState st = L->state[ei];
+        if (st == ExpertState::Released || st == ExpertState::Skipped) return false;
+        L->state[ei] = ExpertState::Released;
+        UnitState& us = L->units[L->plan.experts[ei].unit];
+        if (us.live > 0) --us.live;
+        ++stats_.experts_discarded;
+        if (us.live == 0 && us.tasks_left == 0) free_unit_locked(*L, L->plan.experts[ei].unit);
+        admit_locked();
+        cv_.notify_all();
+        return true;
     }
 
     // Frees everything a layer still holds and removes it (idempotent). Waits for that layer's in-flight reads.
@@ -616,6 +789,13 @@ public:
         std::lock_guard<std::mutex> g(m_);
         return stats_;
     }
+    bool io_uring_active() const noexcept {
+#ifdef DSV41_HAVE_LINUX_IO_URING
+        return uring_ != nullptr && stats_.io_uring;
+#else
+        return false;
+#endif
+    }
 
 private:
     enum class ExpertState : uint8_t { Pending, Reading, Ready, Leased, Released, Skipped };
@@ -624,9 +804,11 @@ private:
         size_t arena_off = kNoBlock;   // staging block while admitted
         uint32_t tasks_left = 0;
         uint32_t live = 0;             // experts not yet released or skipped
+        bool lookahead_credit = false;
     };
     struct LayerState {
         int layer = -1;
+        bool lookahead = false;
         Dsv41PrefetchPlan plan;
         std::unordered_map<int, uint32_t> id_to_index;
         std::vector<ExpertState> state;
@@ -687,10 +869,18 @@ private:
                     ++L->next_unit;
                     continue;
                 }
+                const size_t slice = std::min(cfg_.max_staging_bytes, cfg_.lookahead_staging_bytes);
+                if (L->lookahead && (pu.bytes > slice || lookahead_used_ > slice - pu.bytes)) {
+                    break;   // wait for this lookahead layer's credits; a normal layer behind may still proceed
+                }
                 size_t off = 0;
                 if (!credits_.take(pu.bytes, off)) {
                     if (pushed) work_cv_.notify_all();
                     return;
+                }
+                if (L->lookahead) {
+                    lookahead_used_ += pu.bytes;
+                    us.lookahead_credit = true;
                 }
                 us.arena_off = off;
                 us.tasks_left = pu.task_end - pu.task_begin;
@@ -712,7 +902,12 @@ private:
     void free_unit_locked(LayerState& L, uint32_t ui) {
         UnitState& us = L.units[ui];
         if (us.arena_off == kNoBlock) return;
-        credits_.give(us.arena_off, L.plan.units[ui].bytes);
+        const size_t bytes = L.plan.units[ui].bytes;
+        if (us.lookahead_credit) {
+            lookahead_used_ = lookahead_used_ > bytes ? lookahead_used_ - bytes : 0;
+            us.lookahead_credit = false;
+        }
+        credits_.give(us.arena_off, bytes);
         us.arena_off = kNoBlock;
     }
 
@@ -785,11 +980,156 @@ private:
                         L.state[ei] = ExpertState::Ready;
                         ++stats_.experts_ready;
                     }
+                    if (us.live == 0) {
+                        free_unit_locked(L, q.unit);
+                        admit_locked();
+                    }
                 }
             }
             cv_.notify_all();
         }
     }
+
+#ifdef DSV41_HAVE_LINUX_IO_URING
+    // Raw io_uring background reader: drains the admitted task queue into one rolling QD=64 batch per wake-up and
+    // harvests completions as they arrive (progressive Ready publication, same lease protocol).
+    struct UringItem {
+        std::shared_ptr<LayerState> layer;
+        uint32_t task = 0;
+        uint32_t unit = 0;
+        uint8_t* block = nullptr;
+        std::chrono::steady_clock::time_point t0;
+        bool done = false;
+    };
+
+    void finish_uring_item(UringItem& it, bool ok, const std::string& err_msg) {
+        std::lock_guard<std::mutex> g(m_);
+        LayerState& L = *it.layer;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - it.t0).count();
+        stats_.io_ms += ms;
+        if (L.inflight > 0) --L.inflight;
+        if (inflight_ > 0) --inflight_;
+        if (!ok && !err_msg.empty()) {
+            if (!L.failed) {
+                L.failed = true;
+                L.error = err_msg;
+            }
+        } else if (ok && !L.cancelled && !L.failed) {
+            UnitState& us = L.units[it.unit];
+            if (us.tasks_left > 0 && --us.tasks_left == 0) {
+                for (uint32_t ei : L.plan.units[it.unit].experts) {
+                    if (L.state[ei] != ExpertState::Reading) continue;
+                    L.state[ei] = ExpertState::Ready;
+                    ++stats_.experts_ready;
+                }
+                if (us.live == 0) {
+                    free_unit_locked(L, it.unit);
+                    admit_locked();
+                }
+            }
+        }
+        cv_.notify_all();
+    }
+
+    void uring_loop() {
+        for (;;) {
+            std::vector<UringItem> items;
+            std::vector<Dsv41ReadTask> rtasks;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                work_cv_.wait(lk, [&] { return stop_ || !tasks_.empty(); });
+                if (stop_ && tasks_.empty()) return;
+                // Drain all currently admitted tasks; Dsv41IoUring keeps up to 64 reads in flight and rolls.
+                while (!tasks_.empty()) {
+                    QueuedTask q = std::move(tasks_.front());
+                    tasks_.pop_front();
+                    LayerState& L = *q.layer;
+                    if (L.failed || L.cancelled || cancelled_) continue;
+                    const Dsv41PrefetchPlan::Task& pt = L.plan.tasks[q.task];
+                    UringItem it;
+                    it.layer = q.layer;
+                    it.task = q.task;
+                    it.unit = q.unit;
+                    it.block = arena_ + L.units[q.unit].arena_off;
+                    it.t0 = std::chrono::steady_clock::now();
+                    Dsv41ReadTask rt;
+                    rt.fd = pt.fd;
+                    rt.fd_buf = pt.fd_buf;
+                    rt.direct = pt.direct;
+                    rt.align = pt.align;
+                    rt.off = pt.off;
+                    rt.len = pt.len;
+                    rt.need = pt.need;
+                    rt.dst = it.block + pt.unit_off;
+                    rt.drop_cache = cfg_.drop_cache;
+                    ++L.inflight;
+                    ++inflight_;
+                    rtasks.push_back(rt);
+                    items.push_back(std::move(it));
+                }
+                if (items.empty()) continue;
+            }
+            auto complete = [&](size_t ri, bool ok, const std::string& emsg) {
+                UringItem& it = items[ri];
+                if (it.done) return;
+                it.done = true;
+                if (ok) {
+                    try {
+                        const auto& pt = it.layer->plan.tasks[it.task];
+                        if (pt.copy_bytes != 0) {
+                            uint8_t* dst = it.block + pt.copy_dst_off;
+                            std::memcpy(dst, it.block + pt.unit_off + pt.copy_src_off, pt.copy_bytes);
+                            if (pt.pad_lo != 0) std::memset(dst - pt.pad_lo, 0, pt.pad_lo);
+                            if (pt.pad_hi != 0) std::memset(dst + pt.copy_bytes, 0, pt.pad_hi);
+                        }
+                    } catch (const std::exception& ex) {
+                        finish_uring_item(it, false, ex.what());
+                        return;
+                    }
+                }
+                finish_uring_item(it, ok, emsg);
+            };
+            std::string uerr;
+            const size_t n = rtasks.size();
+            const bool ran = uring_ && uring_->run(
+                rtasks,
+                [&](size_t ti) {
+                    if (ti < n) complete(ti, true, {});
+                },
+                nullptr, uerr);
+            {
+                std::lock_guard<std::mutex> g(m_);
+                ++stats_.io_batches;
+            }
+            if (!ran) {
+                // Ring unusable before any task ran: fall back to plain pread for this batch and all later ones.
+                {
+                    std::lock_guard<std::mutex> g(m_);
+                    ++stats_.io_fallbacks;
+                    stats_.io_uring = false;
+                }
+                for (size_t i = 0; i < n; ++i) {
+                    std::string emsg;
+                    try {
+                        dsv41_read_task(rtasks[i]);
+                    } catch (const std::exception& ex) {
+                        emsg = ex.what();
+                        if (emsg.empty()) emsg = "Dsv41AsyncExpertPrefetcher: I/O failed";
+                    }
+                    complete(i, emsg.empty(), emsg);
+                }
+                uring_.reset();
+                continue;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                if (!items[i].done) {
+                    const std::string emsg = uerr.empty() ? std::string("Dsv41AsyncExpertPrefetcher: I/O failed") : uerr;
+                    complete(i, false, emsg);
+                }
+            }
+        }
+    }
+#endif
 
     Dsv41PrefetchConfig cfg_;
     std::vector<int> fds_direct_;
@@ -804,10 +1144,15 @@ private:
     std::deque<std::shared_ptr<LayerState>> queue_;
     std::unordered_map<int, std::shared_ptr<LayerState>> layers_;
     uint32_t inflight_ = 0;
+    size_t lookahead_used_ = 0;
     bool cancelled_ = false;
     bool stop_ = false;
     Dsv41PrefetchStats stats_;
     std::vector<std::thread> workers_;
+#ifdef DSV41_HAVE_LINUX_IO_URING
+    std::unique_ptr<Dsv41IoUring> uring_;
+    std::thread uring_thread_;
+#endif
 };
 
 }  // namespace xe2
