@@ -205,6 +205,7 @@ SUITES = [
         srcs=["src/deepseek_v41_model.cpp", "src/deepseek_v41_engram.cpp", "src/l0_runtime.cpp", "src/safetensors.cpp"],
         flags=GC + ["-lze_loader", "-pthread"]),
     cpp("test_dsv41_cache_cpu"),
+    cpp("test_dsv41_decode_residency_cpu"),
     cpp("test_dsv41_moe_prefill_plan_cpu"),
     cpp("test_dsv41_io_coalesce_prefetch_cpu",
         opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=PTHREAD),

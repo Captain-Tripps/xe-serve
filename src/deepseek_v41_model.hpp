@@ -20,6 +20,7 @@
 // where possible). A layer whose routed experts exceed the pool runs in waves of at most `slots` experts.
 #include "deepseek_v41_engram.hpp"
 #include "dsv41_async_expert_prefetch.hpp"
+#include "dsv41_decode_residency.hpp"
 #include "dsv41_moe_prefill_plan.hpp"
 #include "dsv41_exl3_group.hpp"
 #include "dsv41_sa_split.hpp"
@@ -331,6 +332,8 @@ public:
     int total_vram_slots() const;
     uint64_t loan_peak_bytes() const { return tc_.loan_peak_bytes; }
     uint64_t loan_estimate_bytes() const { return tc_.loan_est_bytes; }
+    const DsDecodeStageStats& decode_stats() const { return dec_; }
+    int probation_slots() const;   // decode probation slots over every expert pool (XE_DSV41_DEC_PROMOTE)
 
 private:
     struct Fp8Lin { void* w = nullptr; void* s = nullptr; int N = 0, K = 0; };
@@ -553,9 +556,11 @@ private:
         std::vector<size_t> part_off;
         size_t slot_bytes = 0;
         int total_experts = 0;
-        int vram_slots = 0;
+        int vram_slots = 0;   // persistent slots [0, vram_slots) of the slab, mapped by vram_idx
+        int prob_slots = 0;   // decode probation slots [vram_slots, vram_slots + prob_slots) of the slab, mapped by nothing
         int host_slots = 0;
         void* slab = nullptr;
+        Dsv41DecodeResidency dec;
         std::unique_ptr<MoeHostTier> vram_idx, host_idx;
         MoeReadPolicy read_policy;
         std::vector<uint8_t*> host_chunks;
@@ -608,6 +613,8 @@ private:
     struct TierCounters {
         uint64_t vram_hit = 0, host_hit = 0, ckpt_read = 0, ckpt_bytes = 0, waves = 0;
         uint64_t host_demotes = 0, prefill_bypass = 0;
+        uint64_t host_stream = 0;                    // host_hit subset streamed into a probation slot
+        uint64_t demote_skip = 0, prob_full = 0;     // decode: displaced residents dropped / probation slots exhausted
         uint64_t loans = 0, loan_slots_max = 0, loan_peak_bytes = 0, loan_est_bytes = 0;
         uint64_t prefetch_layers = 0, prefetch_experts = 0, prefetch_hits = 0;
         double nvme_ms = 0.0, repack_ms = 0.0, h2d_ms = 0.0;
@@ -622,12 +629,18 @@ private:
         // attention() split: window KV, compressor + index keys, q projections, indexer q, indexer score,
         // candidate blocks + top-k, sparse attention, output projections (wo_a + wo_b)
         double a_kv = 0, a_cmp = 0, a_qp = 0, a_ixq = 0, a_ixs = 0, a_ixt = 0, a_sa = 0, a_wo = 0;
-        // ensure_resident() split (BCS drained after each group): demotes VRAM -> RAM, promotes RAM -> VRAM,
-        // cold NVMe -> VRAM path; n_dem / n_prom / n_cold count the copies.
-        double r_dem = 0, r_prom = 0, r_cold = 0;
-        uint64_t n_dem = 0, n_prom = 0, n_cold = 0;
+        // ensure_resident() split (BCS drained after each group): demotes VRAM -> RAM (r_dem: the first copy, into
+        // the VRAM staging when demotes are staged; r_dem2: the staged copies staging -> RAM), promotes RAM -> VRAM,
+        // cold NVMe -> VRAM path; n_dem / n_prom / n_cold count the copies, n_stream the promotes into probation slots.
+        double r_dem = 0, r_dem2 = 0, r_prom = 0, r_cold = 0;
+        uint64_t n_dem = 0, n_prom = 0, n_cold = 0, n_stream = 0;
     };
     bool prof_ = false;
+    // XE_DSV41_DEC_PROMOTE (src/dsv41_decode_residency.hpp), read once at construction.
+    int dec_promote_ = kDsv41DecPromoteDefault;
+    DsDecodeStageStats dec_;
+    std::vector<int> dec_keys_;               // ensure_resident: keys of the wave's misses (reused)
+    std::vector<Dsv41MissPlan> dec_plan_;     // ensure_resident: their placement (reused)
     // XE_DSV41_TS_CALL=1 with XE_SERVE_TS_PROFILE=1: GPU timestamps of every kernel of each call (no added syncs), printed
     // as GPU-active time vs span vs host wall, i.e. how much of a call the device sits idle waiting for the host.
     bool ts_call_ = false;
@@ -851,6 +864,9 @@ public:
     const DsPipelinePlan& plan() const { return plan_; }
     std::string describe() const;
     std::string tier_stats() const;
+    // Decode loop of the current generation (since the last prefill): steps, emitted tokens, average drafted tokens per
+    // step, draft acceptance, and the expert residency per stage. The XE_DSV41_DEC_STATS line prints the same text.
+    std::string decode_stats() const;
     bool peer_p2p() const { return peer_p2p_; }
 
 private:
@@ -864,6 +880,15 @@ private:
     DsPipelinePlan plan_;
     DsYocoOptions yoco_;
     DsStageState io_;
+    // XE_DSV41_DEC_STATS: 0 off, 1 one "[dsv41-dec-stats]" line per generation (at the next prefill and at teardown)
+    // and every 64 steps, 2 also one "[dsv41-dec-step]" line per decode / verify call. Host counters only.
+    int dec_stats_ = 0;
+    Dsv41DecodeSteps dec_steps_;
+    double dec_step_ms_ = 0;                          // wall time of the counted decode / verify calls
+    std::vector<DsDecodeStageStats> dec_base_;        // per-stage counters when the current generation started
+    std::vector<DsDecodeStageStats> dec_stage_stats() const;   // every stage's counters since construction
+    void dec_step_end(int start_pos, int rows, double ms, const std::vector<DsDecodeStageStats>& before);
+    void dec_stats_flush(bool reset);                 // prints the generation's line (when enabled); reset starts a new one
     // Persistent diagonal-wavefront slots: token and stage-state vectors keep their capacity across prefill calls.
     struct PrefillChunk {
         std::vector<int32_t> tokens;

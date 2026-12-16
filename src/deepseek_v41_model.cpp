@@ -478,13 +478,19 @@ uint64_t DeepseekV41Model::runtime_margin_bytes() const {
 
 uint64_t DeepseekV41Model::expert_slab_bytes() const {
     uint64_t n = 0;
-    for (const auto& ep : expert_pools_) n += (uint64_t)ep.vram_slots * ep.slot_bytes;
+    for (const auto& ep : expert_pools_) n += (uint64_t)(ep.vram_slots + ep.prob_slots) * ep.slot_bytes;
     return n;
 }
 
 int DeepseekV41Model::total_vram_slots() const {
     int n = 0;
     for (const auto& ep : expert_pools_) n += ep.vram_slots;
+    return n;
+}
+
+int DeepseekV41Model::probation_slots() const {
+    int n = 0;
+    for (const auto& ep : expert_pools_) n += ep.prob_slots;
     return n;
 }
 
@@ -1223,6 +1229,7 @@ void DeepseekV41Model::load_exl3_kernels() {
 void DeepseekV41Model::init(const std::string& model_dir) {
     cfg_ = DeepseekV41Config::from_file(model_dir + "/config.json");
     async_prefetch_ = ds_parse_env_flag("XE_DSV41_ASYNC_PREFETCH", true);
+    dec_promote_ = dsv41_parse_dec_promote(std::getenv("XE_DSV41_DEC_PROMOTE"));
     if (opt_.max_seq_len < 16) throw std::runtime_error("deepseek_v41: max_seq_len too small");
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const int r = cfg_.compress_ratios[(size_t)l];
@@ -1931,6 +1938,7 @@ void DeepseekV41Model::setup_experts() {
 
     bool any_offload = false;
     std::vector<int> packed_slots(expert_pools_.size(), 0);
+    uint64_t forced_left = 0;   // forced slot counts: budget left for the decode probation slots
     if (opt_.expert_vram_slots >= 0) {
         uint64_t left = cap;
         for (size_t pi = 0; pi < expert_pools_.size(); ++pi) {
@@ -1939,18 +1947,56 @@ void DeepseekV41Model::setup_experts() {
             if (bytes > left) throw std::runtime_error("deepseek_v41: forced expert slots exceed VRAM after scratch reserve");
             left -= bytes;
         }
+        forced_left = left;
     } else {
         std::vector<DsPoolDemand> demand;
         demand.reserve(expert_pools_.size());
         for (const auto& ep : expert_pools_) demand.push_back({ep.slot_bytes, ep.total_experts});
         packed_slots = ds_pack_expert_slots(demand, cap);
     }
+    // Host-tier slots of an offloading pool that keeps `vram_slots` persistent slots. The budget is split by the
+    // missing expert bytes of each pool; a strict exclusive EXL3 pool never gets more host slots than missing experts.
+    auto host_slots_for = [&](const ExpertPool& ep, int vram_slots, uint64_t missing_sum) {
+        const bool exl3 = ep.fmt == Layer::ExpertFmt::Exl3;
+        const int max_useful = exl3 ? std::max(0, ep.total_experts - vram_slots) : ep.total_experts;
+        const int dense_min = std::min(vram_slots, std::min(ep.total_experts, std::max(c.top_k, 16)));
+        int hs = opt_.expert_host_slots;
+        if (opt_.host_tier_disabled && hs < 0) {
+            hs = exl3 ? 0 : dense_min;
+        } else if (hs < 0 && opt_.expert_host_bytes > 0) {
+            const uint64_t pm = (uint64_t)(ep.total_experts - vram_slots) * ep.slot_bytes;
+            const uint64_t hb = (uint64_t)((double)opt_.expert_host_bytes * ((double)pm / (double)std::max<uint64_t>(1, missing_sum)));
+            hs = (int)std::min<uint64_t>((uint64_t)max_useful, hb / ep.slot_bytes);
+        } else if (hs < 0) {
+            hs = std::min(max_useful, std::max(2 * vram_slots, 64));
+        }
+        if (!exl3) hs = std::max(hs, dense_min);
+        return std::min(std::max(0, hs), max_useful);
+    };
+    uint64_t missing_packed = 0;
+    for (size_t pi = 0; pi < expert_pools_.size(); ++pi) {
+        const auto& ep = expert_pools_[pi];
+        if (packed_slots[pi] < ep.total_experts)
+            missing_packed += (uint64_t)(ep.total_experts - packed_slots[pi]) * ep.slot_bytes;
+    }
     for (size_t pi = 0; pi < expert_pools_.size(); ++pi) {
         auto& ep = expert_pools_[pi];
-        const int slots = packed_slots[pi];
+        int slots = packed_slots[pi];
         if (slots < 1) throw std::runtime_error("deepseek_v41: no VRAM left for routed experts");
+        // Decode probation slots (src/dsv41_decode_residency.hpp): an offloading EXL3 pool with a host tier streams
+        // RAM-tier hits into them. A pool sized from free VRAM gives up persistent slots for them, so the slab keeps
+        // its size; a forced slot count keeps its persistent slots and adds them while the budget lasts.
+        int n_prob = 0;
+        if (ep.fmt == Layer::ExpertFmt::Exl3 && slots < ep.total_experts && host_slots_for(ep, slots, missing_packed) > 0) {
+            const bool carve = opt_.expert_vram_slots < 0;
+            n_prob = dsv41_probation_slots(slots, carve, dec_promote_);
+            if (carve) slots -= n_prob;
+            else if ((uint64_t)n_prob * ep.slot_bytes > forced_left) n_prob = 0;
+            else forced_left -= (uint64_t)n_prob * ep.slot_bytes;
+        }
         ep.vram_slots = slots;
-        ep.slab = dev_alloc((size_t)slots * ep.slot_bytes, 4096);
+        ep.prob_slots = n_prob;
+        ep.slab = dev_alloc((size_t)(slots + n_prob) * ep.slot_bytes, 4096);
         if (slots < ep.total_experts) any_offload = true;
     }
 
@@ -1985,8 +2031,6 @@ void DeepseekV41Model::setup_experts() {
     }
     if (!any_offload) return;
 
-    // Offloading pools: split host budget proportionally to missing expert bytes per pool.
-    // For strict exclusive EXL3 pools, never allocate more host slots than missing experts (total_experts - vram_slots).
     uint64_t missing_sum = 0;
     for (const auto& ep : expert_pools_) {
         if (ep.vram_slots < ep.total_experts)
@@ -1995,23 +2039,7 @@ void DeepseekV41Model::setup_experts() {
     for (auto& ep : expert_pools_) {
         if (ep.vram_slots >= ep.total_experts) continue;
         ep.vram_idx = std::make_unique<MoeHostTier>(ep.total_experts, ep.vram_slots);
-        const int max_useful = (ep.fmt == Layer::ExpertFmt::Exl3)
-            ? std::max(0, ep.total_experts - ep.vram_slots)
-            : ep.total_experts;
-        int hs = opt_.expert_host_slots;
-        if (opt_.host_tier_disabled && hs < 0) {
-            hs = (ep.fmt == Layer::ExpertFmt::Exl3) ? 0 : std::min(ep.vram_slots, std::min(ep.total_experts, std::max(c.top_k, 16)));
-        } else if (hs < 0 && opt_.expert_host_bytes > 0) {
-            const uint64_t pm = (uint64_t)(ep.total_experts - ep.vram_slots) * ep.slot_bytes;
-            const uint64_t hb = (uint64_t)((double)opt_.expert_host_bytes * ((double)pm / (double)std::max<uint64_t>(1, missing_sum)));
-            hs = (int)std::min<uint64_t>((uint64_t)max_useful, hb / ep.slot_bytes);
-        } else if (hs < 0) {
-            hs = std::min(max_useful, std::max(2 * ep.vram_slots, 64));
-        }
-        if (ep.fmt != Layer::ExpertFmt::Exl3) {
-            hs = std::max(hs, std::min(ep.vram_slots, std::min(ep.total_experts, std::max(c.top_k, 16))));
-        }
-        ep.host_slots = std::min(std::max(0, hs), max_useful);
+        ep.host_slots = host_slots_for(ep, ep.vram_slots, missing_sum);
         if (ep.host_slots > 0) {
             ep.host_idx = std::make_unique<MoeHostTier>(ep.total_experts, ep.host_slots);
             for (int done = 0; done < ep.host_slots; done += 256) {
@@ -2019,6 +2047,9 @@ void DeepseekV41Model::setup_experts() {
                 ep.host_chunks.push_back((uint8_t*)rt_->alloc_host((size_t)n * ep.slot_bytes, 4096));
             }
         }
+        Dsv41DecodePolicy pol;
+        pol.promote_min = dec_promote_;
+        ep.dec.configure(ep.total_experts, ep.vram_slots, ep.host_idx ? ep.prob_slots : 0, pol);
     }
     for (size_t i = 0; i < st_.num_files(); ++i) {
         const int fb = ::open(st_.file_path((uint32_t)i).c_str(), O_RDONLY);
@@ -2302,18 +2333,37 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                                        bool new_epoch) {
     const auto& c = cfg_;
     ExpertPool& ep = expert_pools_[(size_t)y.pool_id];
+    const bool is_prefill = (phase == DsExecPhase::Prefill);
+    // Decode, verify and draft calls feed DsDecodeStageStats from the tier counters: host arithmetic, no device sync.
+    struct DecodeTally {
+        DeepseekV41Model* m;
+        TierCounters t0;
+        std::chrono::steady_clock::time_point c0;
+        ~DecodeTally() {
+            if (!m) return;
+            const TierCounters& t = m->tc_;
+            DsDecodeStageStats& d = m->dec_;
+            d.l1_hits += t.vram_hit - t0.vram_hit;
+            d.l2_stream += t.host_stream - t0.host_stream;
+            d.l2_prom += (t.host_hit - t0.host_hit) - (t.host_stream - t0.host_stream);
+            d.nvme_cold += t.ckpt_read - t0.ckpt_read;
+            d.demotes += t.host_demotes - t0.host_demotes;
+            d.demote_skips += t.demote_skip - t0.demote_skip;
+            d.prob_full += t.prob_full - t0.prob_full;
+            d.resid_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+        }
+    } tally{is_prefill ? nullptr : this, tc_, std::chrono::steady_clock::now()};
     slots.assign(experts.size(), -1);
     if (!ep.vram_idx) {
         for (size_t i = 0; i < experts.size(); ++i) slots[i] = y.pool_key_base + experts[i];
         tc_.vram_hit += experts.size();
         return;
     }
-    const bool is_prefill = (phase == DsExecPhase::Prefill);
     const int pf_layer = (is_prefill && prefetcher_ && y.layer_id >= 0 && y.layer_id < cfg_.n_layers &&
                           prefetcher_->has_layer(y.layer_id)) ? y.layer_id : -1;
     // Decode revisits a small working set across many layers. Keep that history through several sweeps
-    // and sample more candidates on misses. Prefill never ages that history.
-    constexpr uint64_t kDecodeDecay = 32768;
+    // and sample more candidates on misses (Dsv41DecodePolicy). Prefill never ages that history.
+    const uint64_t decode_decay = ep.dec.pol.decay;
     if (new_epoch) ++epoch_;
     std::vector<size_t> miss;
     for (size_t i = 0; i < experts.size(); ++i) {
@@ -2322,7 +2372,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
         if (s >= 0) {
             ep.vram_idx->touch(s);
             ep.vram_idx->pin(s, epoch_);
-            if (!is_prefill) ep.vram_idx->note_hit(key, kDecodeDecay);
+            if (!is_prefill) ep.vram_idx->note_hit(key, decode_decay);
             slots[i] = s;
             ++tc_.vram_hit;
         } else {
@@ -2338,6 +2388,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
         } catch (...) {}
         if (ep.vram_idx) ep.vram_idx->reset();
         if (ep.host_idx) ep.host_idx->reset();
+        ep.dec.prob.reset();
     };
 
     if (ep.fmt == Layer::ExpertFmt::Exl3) {
@@ -2365,81 +2416,112 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
             // staging are reused only by the in-order copy engine, so D2H can keep running.
             if (sync_wave || !use_bcs_) rt_->sync();
 
-            // PASS 1: Pin EVERY pending L2 host hit BEFORE any demotion runs so an earlier cold miss
-            // in the same wave can NEVER evict a resident L2 host hit belonging to a later expert!
-            std::vector<int> miss_hs(miss.size(), -1);
-            if (ep.host_idx) {
+            if (!is_prefill) {
+                // Decode, verify and draft: the planner of src/dsv41_decode_residency.hpp places every miss. A RAM-tier
+                // hit that earns no persistent slot streams into a probation slot: one RAM -> VRAM copy, no resident
+                // evicted and nothing demoted. `promotes` carries both kinds; they differ only in the slot.
+                std::vector<int>& keys = dec_keys_;
+                keys.resize(miss.size());
+                for (size_t mi = 0; mi < miss.size(); ++mi) keys[mi] = y.pool_key_base + experts[miss[mi]];
+                const Dsv41DecodeCounters n0 = ep.dec.n;
+                dsv41_plan_decode_misses(*ep.vram_idx, ep.host_idx.get(), ep.dec, keys.data(), keys.size(), epoch_, dec_plan_);
+                tc_.host_stream += ep.dec.n.stream - n0.stream;
+                tc_.demote_skip += ep.dec.n.demote_skip - n0.demote_skip;
+                tc_.prob_full += ep.dec.n.prob_full - n0.prob_full;
                 for (size_t mi = 0; mi < miss.size(); ++mi) {
-                    const int key = y.pool_key_base + experts[miss[mi]];
-                    const int hs_hit = ep.host_idx->lookup(key);
-                    if (hs_hit >= 0) {
-                        ep.host_idx->pin(hs_hit, epoch_);
-                        miss_hs[mi] = hs_hit;
+                    const size_t i = miss[mi];
+                    const Dsv41MissPlan& pl = dec_plan_[mi];
+                    slots[i] = pl.slot;
+                    if (pl.demote_to >= 0) {
+                        demotes.push_back({pl.slot, pl.demote_to});
+                        ++tc_.host_demotes;
+                    }
+                    if (pl.src == Dsv41MissPlan::Src::Cold) {
+                        cold.push_back({experts[i], pl.slot, i, false});
+                        for (const TensorView* tv : y.experts[(size_t)experts[i]]) if (tv) tc_.ckpt_bytes += tv->nbytes;
+                        ++tc_.ckpt_read;
+                    } else {
+                        const size_t copy_bytes = std::min(ep.slot_bytes, moe_align_up(y.exl3_meta[(size_t)experts[i]].total_bytes));
+                        promotes.push_back({pl.slot, pl.host_src, copy_bytes});
+                        ++tc_.host_hit;
+                        if (pl.src == Dsv41MissPlan::Src::HostStream) ++prof_acc_.n_stream;
                     }
                 }
-            }
-
-            // PASS 2: Allocate L1 victims, promote L2 hits, and demote displaced L1 residents using ONE shared LFU table.
-            // Long prompts traverse the pool in layer order. On a frequency tie, recycle
-            // already-scanned layers before evicting the next layer's working set. Use
-            // a temporary score for both tiers, never a synthetic decode hit.
-            const bool sweep = is_prefill && moe_off_.back() >= 2 * y.n_experts;
-            const int scan = sweep ? 4096 : (is_prefill ? 16 : 256);
-            std::vector<uint16_t> sweep_freq;
-            if (sweep) {
-                sweep_freq = ep.vram_idx->freq_table();
-                for (int key = y.pool_key_base + y.n_experts; key < ep.total_experts; ++key)
-                    ++sweep_freq[(size_t)key];  // note_hit saturates at 65000
-            }
-            const auto& shared_freq = sweep ? sweep_freq : ep.vram_idx->freq_table();
-            for (size_t mi = 0; mi < miss.size(); ++mi) {
-                const size_t i = miss[mi];
-                const int key = y.pool_key_base + experts[i];
-                int evicted_key = -1;
-                const int vs = ep.vram_idx->take_victim_lfu(epoch_, scan, &evicted_key, &shared_freq);
-                if (vs < 0) throw std::runtime_error("Fail-closed: every VRAM expert slot is pinned by this wave");
-                ep.vram_idx->assign(vs, key);
-                ep.vram_idx->pin(vs, epoch_);
-                if (!is_prefill) ep.vram_idx->note_hit(key, kDecodeDecay);
-                slots[i] = vs;
-
-                const int hs_hit = miss_hs[mi];
-                if (hs_hit >= 0) {
-                    // Already pinned by Pass 1; evict_key moves slot to head of free list (protected by pin until next epoch).
-                    ep.host_idx->evict_key(key);
-                    ++tc_.host_hit;
-                }
-                if (evicted_key >= 0 && ep.host_idx && ep.host_idx->lookup(evicted_key) < 0) {
-                    // Prefill streams every layer's experts once: demoting a cold (freq==0) victim to RAM costs
-                    // D2H bandwidth and evicts a host entry the sweep will not revisit before the next chunk. Skip
-                    // every cold demote, and keep the host tier warm for the decode that follows. Hot victims
-                    // (true frequency > 0) may still use a free or cold host slot. The sweep bonus in shared_freq
-                    // only guides victim selection, so it is not the frequency this admission reads.
-                    const uint16_t ev_freq = is_prefill ? ep.vram_idx->freq_table()[(size_t)evicted_key]
-                                                       : shared_freq[(size_t)evicted_key];
-                    if (is_prefill && ev_freq == 0u && ep.host_idx->free_count() == 0) {
-                        ++tc_.prefill_bypass;
-                    } else {
-                        const uint16_t max_vf = is_prefill ? 0u : 65535u;
-                        const int hs_dem = ep.host_idx->take_victim_lfu(epoch_, 2 * scan, nullptr, &shared_freq, max_vf);
-                        if (hs_dem >= 0) {
-                            ep.host_idx->assign(hs_dem, evicted_key);
-                            ep.host_idx->pin(hs_dem, epoch_);
-                            demotes.push_back({vs, hs_dem});
-                            ++tc_.host_demotes;
-                        } else if (is_prefill) {
-                            ++tc_.prefill_bypass;
+            } else {
+                // Prefill.
+                // PASS 1: Pin EVERY pending L2 host hit BEFORE any demotion runs so an earlier cold miss
+                // in the same wave can NEVER evict a resident L2 host hit belonging to a later expert!
+                std::vector<int> miss_hs(miss.size(), -1);
+                if (ep.host_idx) {
+                    for (size_t mi = 0; mi < miss.size(); ++mi) {
+                        const int key = y.pool_key_base + experts[miss[mi]];
+                        const int hs_hit = ep.host_idx->lookup(key);
+                        if (hs_hit >= 0) {
+                            ep.host_idx->pin(hs_hit, epoch_);
+                            miss_hs[mi] = hs_hit;
                         }
                     }
                 }
-                if (hs_hit >= 0) {
-                    const size_t copy_bytes = std::min(ep.slot_bytes, moe_align_up(y.exl3_meta[(size_t)experts[i]].total_bytes));
-                    promotes.push_back({vs, hs_hit, copy_bytes});
-                } else {
-                    const bool pf = pf_layer >= 0 && prefetcher_->has_expert(pf_layer, experts[i]);
-                    cold.push_back({experts[i], vs, i, pf});
-                    for (const TensorView* tv : y.experts[(size_t)experts[i]]) if (tv) tc_.ckpt_bytes += tv->nbytes;
-                    ++tc_.ckpt_read;
+
+                // PASS 2: Allocate L1 victims, promote L2 hits, and demote displaced L1 residents using ONE shared LFU table.
+                // Long prompts traverse the pool in layer order. On a frequency tie, recycle
+                // already-scanned layers before evicting the next layer's working set. Use
+                // a temporary score for both tiers, never a synthetic decode hit.
+                const bool sweep = moe_off_.back() >= 2 * y.n_experts;
+                const int scan = sweep ? 4096 : 16;
+                std::vector<uint16_t> sweep_freq;
+                if (sweep) {
+                    sweep_freq = ep.vram_idx->freq_table();
+                    for (int key = y.pool_key_base + y.n_experts; key < ep.total_experts; ++key)
+                        ++sweep_freq[(size_t)key];  // note_hit saturates at 65000
+                }
+                const auto& shared_freq = sweep ? sweep_freq : ep.vram_idx->freq_table();
+                for (size_t mi = 0; mi < miss.size(); ++mi) {
+                    const size_t i = miss[mi];
+                    const int key = y.pool_key_base + experts[i];
+                    int evicted_key = -1;
+                    const int vs = ep.vram_idx->take_victim_lfu(epoch_, scan, &evicted_key, &shared_freq);
+                    if (vs < 0) throw std::runtime_error("Fail-closed: every VRAM expert slot is pinned by this wave");
+                    ep.vram_idx->assign(vs, key);
+                    ep.vram_idx->pin(vs, epoch_);
+                    slots[i] = vs;
+
+                    const int hs_hit = miss_hs[mi];
+                    if (hs_hit >= 0) {
+                        // Already pinned by Pass 1; evict_key moves slot to head of free list (protected by pin until next epoch).
+                        ep.host_idx->evict_key(key);
+                        ++tc_.host_hit;
+                    }
+                    if (evicted_key >= 0 && ep.host_idx && ep.host_idx->lookup(evicted_key) < 0) {
+                        // Prefill streams every layer's experts once: demoting a cold (freq==0) victim to RAM costs
+                        // D2H bandwidth and evicts a host entry the sweep will not revisit before the next chunk. Skip
+                        // every cold demote, and keep the host tier warm for the decode that follows. Hot victims
+                        // (true frequency > 0) may still use a free or cold host slot. The sweep bonus in shared_freq
+                        // only guides victim selection, so it is not the frequency this admission reads.
+                        const uint16_t ev_freq = ep.vram_idx->freq_table()[(size_t)evicted_key];
+                        if (ev_freq == 0u && ep.host_idx->free_count() == 0) {
+                            ++tc_.prefill_bypass;
+                        } else {
+                            const int hs_dem = ep.host_idx->take_victim_lfu(epoch_, 2 * scan, nullptr, &shared_freq, 0u);
+                            if (hs_dem >= 0) {
+                                ep.host_idx->assign(hs_dem, evicted_key);
+                                ep.host_idx->pin(hs_dem, epoch_);
+                                demotes.push_back({vs, hs_dem});
+                                ++tc_.host_demotes;
+                            } else {
+                                ++tc_.prefill_bypass;
+                            }
+                        }
+                    }
+                    if (hs_hit >= 0) {
+                        const size_t copy_bytes = std::min(ep.slot_bytes, moe_align_up(y.exl3_meta[(size_t)experts[i]].total_bytes));
+                        promotes.push_back({vs, hs_hit, copy_bytes});
+                    } else {
+                        const bool pf = pf_layer >= 0 && prefetcher_->has_expert(pf_layer, experts[i]);
+                        cold.push_back({experts[i], vs, i, pf});
+                        for (const TensorView* tv : y.experts[(size_t)experts[i]]) if (tv) tc_.ckpt_bytes += tv->nbytes;
+                        ++tc_.ckpt_read;
+                    }
                 }
             }
 
@@ -2767,10 +2849,17 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
             if (staged_demotes) {
                 // In-order copy engine: these run after this call's promotes and cold loads, and before any later
                 // copy that reuses a staging slot or reads the host slot.
+                const auto t_d2h0 = std::chrono::steady_clock::now();
                 for (size_t di = 0; di < demotes.size(); ++di) {
                     const auto& dm = demotes[di];
                     uint8_t* hdst = ep.host_chunks[(size_t)dm.hs / 256] + (size_t)(dm.hs % 256) * ep.slot_bytes;
                     rt_->d2h_bcs(hdst, (const uint8_t*)d_demote_stage_ + di * demote_stage_slot_bytes_, ep.slot_bytes, nullptr);
+                }
+                if (prof_ && !demotes.empty()) {
+                    // XE_DSV41_PROF: charge the staging -> RAM copies to the demotes. Without this lap the caller's
+                    // drain put them in resid with no line of their own.
+                    rt_->sync_bcs();
+                    prof_acc_.r_dem2 += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_d2h0).count();
                 }
             }
             return;
@@ -4661,6 +4750,17 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     const auto tcall0 = pclock::now();
     prof_acc_ = ProfAcc{};
     const TierCounters tcall_tc = tc_;
+    struct CallTally {   // decode and verify calls: host time of the call, on every exit
+        DsDecodeStageStats* d;
+        pclock::time_point t0;
+        int rows;
+        ~CallTally() {
+            if (!d) return;
+            ++d->calls;
+            d->rows += (uint64_t)rows;
+            d->call_ms += std::chrono::duration<double, std::milli>(pclock::now() - t0).count();
+        }
+    } call_tally{(phase == DsExecPhase::Decode || phase == DsExecPhase::Verify) ? &dec_ : nullptr, tcall0, S};
     // Linked hand-off (DeepseekV41Pipeline::forward_ex runs the stages one after another): the previous stage left this
     // call's input in the inbox, and this stage writes its output into the next one's (DsStageState::use_link).
     const bool link_in = !first && io->on_device;
@@ -4990,9 +5090,10 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
                      a.router, a.shared, a.group, a.resid, a.comp, a.xfer, a.head,
                      (unsigned long long)(tc_.vram_hit - tcall_tc.vram_hit), (unsigned long long)(tc_.host_hit - tcall_tc.host_hit),
                      (unsigned long long)(tc_.ckpt_read - tcall_tc.ckpt_read));
-        std::fprintf(stderr, "[dsv41-prof-resid] st=%d ph=%c S=%d pos=%d resid=%.2f | dem=%.2f (%llu) prom=%.2f (%llu) cold=%.2f (%llu)\n",
-                     lb_ == 0 ? 0 : 1, "PDVX"[(int)phase], S, start_pos, a.resid, a.r_dem, (unsigned long long)a.n_dem,
-                     a.r_prom, (unsigned long long)a.n_prom, a.r_cold, (unsigned long long)a.n_cold);
+        std::fprintf(stderr, "[dsv41-prof-resid] st=%d ph=%c S=%d pos=%d resid=%.2f | dem=%.2f + d2h=%.2f (%llu) prom=%.2f (%llu, %llu streamed) "
+                     "cold=%.2f (%llu)\n",
+                     lb_ == 0 ? 0 : 1, "PDVX"[(int)phase], S, start_pos, a.resid, a.r_dem, a.r_dem2, (unsigned long long)a.n_dem,
+                     a.r_prom, (unsigned long long)a.n_prom, (unsigned long long)a.n_stream, a.r_cold, (unsigned long long)a.n_cold);
         std::fprintf(stderr, "[dsv41-prof-attn] st=%d ph=%c S=%d pos=%d attn=%.2f | kv=%.2f cmp=%.2f qp=%.2f ixq=%.2f "
                      "ixs=%.2f ixt=%.2f sa=%.2f wo=%.2f\n",
                      lb_ == 0 ? 0 : 1, "PDVX"[(int)phase], S, start_pos, a.attn, a.a_kv, a.a_cmp, a.a_qp, a.a_ixq,
@@ -5501,21 +5602,24 @@ std::vector<float> DeepseekV41Model::debug_attention(int l, const std::vector<ui
 
 std::string DeepseekV41Model::describe() const {
     const auto& c = cfg_;
-    int tot_vram = 0, tot_host = 0;
+    int tot_vram = 0, tot_host = 0, tot_prob = 0;
     bool any_off = false;
     std::string pdesc;
     for (size_t pi = 0; pi < expert_pools_.size(); ++pi) {
         const auto& ep = expert_pools_[pi];
         tot_vram += ep.vram_slots;
         tot_host += ep.host_slots;
+        tot_prob += ep.prob_slots;
         if (ep.vram_idx) any_off = true;
         char pb[96];
         std::snprintf(pb, sizeof(pb), "%s%d@%.2fMiB", pi ? "+" : "", ep.vram_slots, ep.slot_bytes / 1048576.0);
         pdesc += pb;
     }
-    char b[704];
-    std::snprintf(b, sizeof(b), "DeepSeek-V4.1 H=%d L=%d [%d,%d) heads=%dx%d E=%d top%d I=%d | experts: %d VRAM slots (%s, %s), host tier %d slots%s | %s",
-                  c.H, c.n_layers, lb_, le_, c.n_heads, c.head_dim, c.E, c.top_k, c.inter, tot_vram, pdesc.c_str(),
+    char b[832];
+    const std::string prob = tot_prob > 0 ? " + " + std::to_string(tot_prob) + " decode probation (promote>=" +
+                                                std::to_string(dec_promote_) + ")" : std::string();
+    std::snprintf(b, sizeof(b), "DeepSeek-V4.1 H=%d L=%d [%d,%d) heads=%dx%d E=%d top%d I=%d | experts: %d VRAM slots%s (%s, %s), host tier %d slots%s | %s",
+                  c.H, c.n_layers, lb_, le_, c.n_heads, c.head_dim, c.E, c.top_k, c.inter, tot_vram, prob.c_str(), pdesc.c_str(),
                   any_off ? "LRU offload" : "all resident", tot_host,
                   dspark_.loaded ? " | DSpark mtp" : "",
                   estore_ ? estore_->describe().c_str() : "no engram");
@@ -5540,7 +5644,7 @@ std::string DeepseekV41Model::tier_stats() const {
                   (unsigned long long)(estore_ ? estore_->hits() : 0),
                   (unsigned long long)(estore_ ? estore_->l3_hits() : 0),
                   (unsigned long long)(estore_ ? estore_->misses() : 0), (unsigned long long)tc_.prep_reuse);
-    return b;
+    return std::string(b) + " | decode: calls=" + std::to_string(dec_.calls) + " " + dsv41_format_stage_stats(dec_);
 }
 
 // ------------------------------------------------------------------------------------------------------------
@@ -5737,7 +5841,10 @@ DsYocoStageRows ds_yoco_stage_rows(const DeepseekV41Config& c, const std::vector
     return r;
 }
 
-DeepseekV41Pipeline::~DeepseekV41Pipeline() { release(); }
+DeepseekV41Pipeline::~DeepseekV41Pipeline() {
+    try { dec_stats_flush(false); } catch (...) {}
+    release();
+}
 
 void DeepseekV41Pipeline::release() noexcept {
     // A linked stage may return with work queued that the next stage's list waits for: drain every list before any
@@ -5754,6 +5861,7 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
     const DeepseekV41Config cfg = DeepseekV41Config::from_file(model_dir + "/config.json");
     ds_yoco_check(cfg, opt.yoco);
     yoco_ = opt.yoco;
+    dec_stats_ = dsv41_parse_env_int("XE_DSV41_DEC_STATS", std::getenv("XE_DSV41_DEC_STATS"), 0, 0, 2);
     std::vector<int> devs = opt.devices;
     if (devs.empty()) {
         const int nd = (int)L0Runtime::probe_devices().size();
@@ -5925,28 +6033,70 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
     }
 }
 
+std::vector<DsDecodeStageStats> DeepseekV41Pipeline::dec_stage_stats() const {
+    std::vector<DsDecodeStageStats> v;
+    v.reserve(stages_.size());
+    for (const auto& s : stages_) v.push_back(s->decode_stats());
+    return v;
+}
+
+std::string DeepseekV41Pipeline::decode_stats() const {
+    std::vector<DsDecodeStageStats> now = dec_stage_stats();
+    for (size_t k = 0; k < now.size() && k < dec_base_.size(); ++k) now[k] = now[k].since(dec_base_[k]);
+    Dsv41DecodeSteps steps = dec_steps_;
+    steps.settle();   // a step still waiting for its rollback counts as kept whole
+    return dsv41_format_dec_stats(steps, dec_step_ms_, now);
+}
+
+void DeepseekV41Pipeline::dec_stats_flush(bool reset) {
+    if (dec_stats_ >= 1 && dec_steps_.steps() > 0) std::fprintf(stderr, "[dsv41-dec-stats] %s\n", decode_stats().c_str());
+    if (!reset) return;
+    dec_steps_.reset();
+    dec_step_ms_ = 0;
+    dec_base_ = dec_stage_stats();
+}
+
+void DeepseekV41Pipeline::dec_step_end(int start_pos, int rows, double ms, const std::vector<DsDecodeStageStats>& before) {
+    dec_step_ms_ += ms;
+    if (dec_stats_ >= 2) {
+        std::string s;
+        for (size_t k = 0; k < stages_.size(); ++k)
+            s += " | st" + std::to_string(k) + ": " + dsv41_format_stage_stats(stages_[k]->decode_stats().since(before[k]));
+        std::fprintf(stderr, "[dsv41-dec-step] pos=%d rows=%d ms=%.2f%s\n", start_pos, rows, ms, s.c_str());
+    }
+    if (dec_stats_ >= 1 && dec_steps_.steps() % 64 == 0) std::fprintf(stderr, "[dsv41-dec-stats] %s\n", decode_stats().c_str());
+}
+
 int DeepseekV41Pipeline::forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits, bool all_logits) {
-    io_.use_link = true;   // the stages run one after another: a hand-off of up to kMaxVerify rows may use the links
-    io_.on_device = false;
-    io_.dspark_link_mask = 0;
-    int tok = -1;
-    for (size_t k = 0; k < stages_.size(); ++k)
-        tok = stages_[k]->forward_stage(tokens, start_pos, stages_.size() > 1 ? &io_ : nullptr,
-                                        k + 1 == stages_.size() ? logits : nullptr,
-                                        k + 1 == stages_.size() ? all_logits : false);
-    return tok;
+    const int S = (int)tokens.size();
+    const DsExecPhase phase = (start_pos == 0)
+        ? DsExecPhase::Prefill
+        : ((S == 1) ? DsExecPhase::Decode : ((S <= DeepseekV41Model::kMaxVerify) ? DsExecPhase::Verify : DsExecPhase::Prefill));
+    const DsOutputMode out_mode = (all_logits && logits != nullptr) ? DsOutputMode::All : DsOutputMode::Last;
+    return forward_ex(tokens, start_pos, logits, phase, out_mode);
 }
 
 int DeepseekV41Pipeline::forward_ex(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits,
                                     DsExecPhase phase, DsOutputMode out_mode) {
-    io_.use_link = true;
+    io_.use_link = true;   // the stages run one after another: a hand-off of up to kMaxVerify rows may use the links
     io_.on_device = false;
     io_.dspark_link_mask = 0;
+    // Decode and verify calls are the steps of the decode loop (XE_DSV41_DEC_STATS): host counters and one clock read
+    // per call, with no device sync.
+    const bool step = phase == DsExecPhase::Decode || phase == DsExecPhase::Verify;
+    const int S = (int)tokens.size();
+    std::vector<DsDecodeStageStats> before;
+    if (step) {
+        dec_steps_.begin_step(start_pos, S);
+        if (dec_stats_ >= 2) before = dec_stage_stats();
+    }
+    const auto t0 = std::chrono::steady_clock::now();
     int tok = -1;
     for (size_t k = 0; k < stages_.size(); ++k)
         tok = stages_[k]->forward_stage_ex(tokens, start_pos, stages_.size() > 1 ? &io_ : nullptr,
                                            k + 1 == stages_.size() ? logits : nullptr,
                                            phase, k + 1 == stages_.size() ? out_mode : DsOutputMode::None);
+    if (step) dec_step_end(start_pos, S, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), before);
     return tok;
 }
 
@@ -5970,6 +6120,7 @@ int DeepseekV41Pipeline::prefill(const std::vector<int32_t>& prompt, int chunk_s
                                  bool seed_dspark, std::function<bool()> should_abort) {
     const int n_prompt = (int)prompt.size();
     if (n_prompt < 1) throw std::runtime_error("deepseek_v41: empty prompt");
+    dec_stats_flush(true);   // a prefill starts a new generation
     const int win = config().window;
     // Every chunk sweeps every layer's routed experts through the expert cache, so the prompt runs in as few chunks as
     // the scratch allows: each stage lends expert-slab slots to the scratch for the length of the prefill.
@@ -6032,6 +6183,7 @@ int DeepseekV41Pipeline::prefill(const std::vector<int32_t>& prompt, int chunk_s
 }
 
 void DeepseekV41Pipeline::rollback(int keep_pos) {
+    dec_steps_.commit(keep_pos);
     for (auto& s : stages_) s->rollback(keep_pos);
 }
 
@@ -6064,6 +6216,7 @@ std::string DeepseekV41Pipeline::describe() const {
 std::string DeepseekV41Pipeline::tier_stats() const {
     std::string s;
     for (size_t k = 0; k < stages_.size(); ++k) s += (k ? " | " : "") + std::string("stage ") + std::to_string(k) + ": " + stages_[k]->tier_stats();
+    if (dec_steps_.steps() > 0) s += " | decode loop: " + decode_stats();
     return s;
 }
 
