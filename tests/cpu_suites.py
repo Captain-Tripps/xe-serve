@@ -277,6 +277,7 @@ EXCLUDED = {
     "test_dsv41_repack_gpu": "needs a GPU (real-shape DeepSeek-V4.1 cold-expert GPU repack byte parity vs exl3_pack_supertile + microbenchmark)",
     "test_dsv41_grouped_prefill_moe_gpu": "needs a GPU (real-shape DeepSeek-V4.1 grouped prefill vs per-expert EXL3 MoE exactness + microbenchmark)",
     "test_dsv41_tokenizer": "needs a DeepSeek-V4.1 tokenizer.json and Python transformers (run standalone against 1214/1017 tokenizer)",
+    "test_glm53_gpu": "needs a GPU and synthetic GLM-5.3 fixtures (hybrid KDA/DSA, EXL3/FP8, 3-tier and --pp 2 parity)",
     "test_glm53_tokenizer": "needs a GLM-5.3 tokenizer.json and Python transformers (run standalone against the zai-org tokenizer)",
 }
 

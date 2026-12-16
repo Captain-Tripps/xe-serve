@@ -149,7 +149,8 @@ Glm5NextConfig Glm5NextConfig::from_json_text(const std::string& json_text) {
             c.exl3_codebook = q.has("codebook") ? q.at("codebook").as_str() : "";
             c.exl3_avg_bits = q.has("avg_bits") ? q.at("avg_bits").as_double() : 0.0;
             c.exl3_head_bits = q.has("head_bits") ? (int)q.at("head_bits").req_int("quantization_config.head_bits") : 0;
-        } else if (c.quant_method == "fp8") {
+        } else if (c.quant_method == "fp8" || (q.has("fmt") && q.at("fmt").as_str() == "e4m3")) {
+            // zai-org's official FP8 config omits quant_method and is identified by fmt=e4m3 plus [128,128] blocks.
             c.quant = Glm5QuantKind::Fp8Block128;
             c.fp8_fmt = q.has("fmt") ? q.at("fmt").as_str() : "";
             if (q.has("weight_block_size") && q.at("weight_block_size").type == JsonVal::Array && q.at("weight_block_size").arr.size() == 2) {
@@ -493,12 +494,150 @@ Glm5SchemaReport glm5_validate_text_schema(const Glm5NextConfig& cfg, const std:
             expect_tensor(lookup, report, lp + "self_attn.kv_b_proj.weight", "BF16", {hq * (cfg.qk_nope_head_dim + vv), kl});
             expect_tensor(lookup, report, lp + "self_attn.o_proj.weight", "F8_E4M3", {H, hq * vv});
             expect_tensor(lookup, report, lp + "self_attn.o_proj.weight_scale_inv", "F32", {(H + 127) / 128, (hq * vv + 127) / 128});
+            const std::string ip = lp + "self_attn.indexer.";
+            expect_tensor(lookup, report, ip + "wq_b.weight", "BF16", {idxdim, ql});
+            expect_tensor(lookup, report, ip + "wk.weight", "BF16", {cfg.index_head_dim, H});
+            expect_tensor(lookup, report, ip + "k_norm.weight", "BF16", {cfg.index_head_dim});
+            expect_tensor(lookup, report, ip + "k_norm.bias", "BF16", {cfg.index_head_dim});
+            expect_tensor(lookup, report, ip + "weights_proj.weight", "BF16", {cfg.index_heads, H});
+            expect_tensor(lookup, report, ip + "index_kpool_compress_ape", "BF16", {cfg.index_kpool, cfg.index_head_dim});
+            expect_tensor(lookup, report, ip + "index_kpool_compress_gate", "BF16", {cfg.index_head_dim, H});
             validate_mlp(true, lp);
         } else {
             fail("config requests num_nextn_predict_layers but checkpoint has no layers." + std::to_string(layer) + " MTP weights");
         }
     }
     return report;
+}
+
+
+void glm5_kda_step_reference(const float* q, const float* k, const float* v, const float* g,
+                             float b_raw, float A_log, float lower_bound, int head_dim,
+                             float* state, float* out) {
+    if (!q || !k || !v || !g || !state || !out || head_dim <= 0) fail("invalid KDA reference arguments");
+    auto sigmoid = [](float x) { return 1.0f / (1.0f + std::exp(-x)); };
+    std::vector<float> qn((size_t)head_dim), kn((size_t)head_dim);
+    float qs = 0.0f, ks = 0.0f;
+    for (int i = 0; i < head_dim; ++i) { qs += q[i] * q[i]; ks += k[i] * k[i]; }
+    const float qi = 1.0f / std::sqrt(qs + 1e-6f) / std::sqrt((float)head_dim);
+    const float ki = 1.0f / std::sqrt(ks + 1e-6f);
+    for (int i = 0; i < head_dim; ++i) { qn[(size_t)i] = q[i] * qi; kn[(size_t)i] = k[i] * ki; }
+    const float beta = sigmoid(b_raw);
+    const float ae = std::exp(A_log);
+    for (int r = 0; r < head_dim; ++r) {
+        float* sr = state + (size_t)r * head_dim;
+        float mem = 0.0f;
+        for (int c = 0; c < head_dim; ++c) {
+            const float decay = std::exp(lower_bound * sigmoid(ae * g[c]));
+            sr[c] *= decay;
+            mem += sr[c] * kn[(size_t)c];
+        }
+        const float delta = (v[r] - mem) * beta;
+        float o = 0.0f;
+        for (int c = 0; c < head_dim; ++c) {
+            sr[c] += delta * kn[(size_t)c];
+            o += sr[c] * qn[(size_t)c];
+        }
+        out[r] = o;
+    }
+}
+
+void glm5_hc_mix_reference(const float* x, const float* fn, const float* base, const float* scale,
+                           int H, int hc, int sinkhorn_iters, float norm_eps, float hc_eps,
+                           float* pre, float* post, float* comb) {
+    if (!x || !fn || !base || !scale || !pre || !post || !comb || H <= 0 || hc <= 0) fail("invalid mHC reference arguments");
+    const int D = hc * H;
+    const int rows = (2 + hc) * hc;
+    double ss = 0.0;
+    for (int i = 0; i < D; ++i) ss += (double)x[i] * x[i];
+    const float inv = 1.0f / std::sqrt((float)(ss / (double)D) + norm_eps);
+    std::vector<float> mix((size_t)rows);
+    for (int r = 0; r < rows; ++r) {
+        float acc = 0.0f;
+        for (int i = 0; i < D; ++i) acc += (x[i] * inv) * fn[(size_t)r * D + i];
+        mix[(size_t)r] = acc;
+    }
+    auto sigmoid = [](float v) { return 1.0f / (1.0f + std::exp(-v)); };
+    for (int j = 0; j < hc; ++j) {
+        pre[j] = sigmoid(mix[(size_t)j] * scale[0] + base[j]) + hc_eps;
+        post[j] = 2.0f * sigmoid(mix[(size_t)hc + j] * scale[1] + base[hc + j]);
+    }
+    for (int j = 0; j < hc; ++j) {
+        float mx = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < hc; ++i) {
+            const float v = mix[(size_t)(2 * hc + j * hc + i)] * scale[2] + base[2 * hc + j * hc + i];
+            comb[j * hc + i] = v;
+            mx = std::max(mx, v);
+        }
+        float den = 0.0f;
+        for (int i = 0; i < hc; ++i) { comb[j * hc + i] = std::exp(comb[j * hc + i] - mx); den += comb[j * hc + i]; }
+        for (int i = 0; i < hc; ++i) comb[j * hc + i] = comb[j * hc + i] / den + hc_eps;
+    }
+    // The GPU kernel stores comb transposed relative to the torch display: row i is the output-stream
+    // mixture over input streams j. Sinkhorn alternates input-column and output-row normalization.
+    for (int it = 0; it < sinkhorn_iters; ++it) {
+        for (int i = 0; i < hc; ++i) {
+            float s = 0.0f;
+            for (int j = 0; j < hc; ++j) s += comb[j * hc + i];
+            for (int j = 0; j < hc; ++j) comb[j * hc + i] /= (s + hc_eps);
+        }
+        if (it + 1 < sinkhorn_iters) {
+            for (int j = 0; j < hc; ++j) {
+                float s = 0.0f;
+                for (int i = 0; i < hc; ++i) s += comb[j * hc + i];
+                for (int i = 0; i < hc; ++i) comb[j * hc + i] /= (s + hc_eps);
+            }
+        }
+    }
+}
+
+void glm5_router_topk_reference(const float* logits, const float* bias, int E, int topk,
+                                float route_scale, int* ids, float* weights) {
+    if (!logits || !bias || !ids || !weights || E <= 0 || topk <= 0 || topk > E) fail("invalid router reference arguments");
+    auto sigmoid = [](float x) { return 1.0f / (1.0f + std::exp(-x)); };
+    std::vector<char> used((size_t)E, 0);
+    float sum = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        float best = -std::numeric_limits<float>::infinity();
+        int bi = 0;
+        for (int e = 0; e < E; ++e) {
+            if (used[(size_t)e]) continue;
+            const float v = sigmoid(logits[e]) + bias[e];
+            if (v > best || (v == best && e < bi)) { best = v; bi = e; }
+        }
+        used[(size_t)bi] = 1;
+        ids[k] = bi;
+        weights[k] = sigmoid(logits[bi]);
+        sum += weights[k];
+    }
+    for (int k = 0; k < topk; ++k) weights[k] = route_scale * weights[k] / (sum + 1e-20f);
+}
+
+void glm5_index_compress4_reference(const float* keys, const float* gates, const float* ape,
+                                    int index_dim, float* out_key) {
+    if (!keys || !gates || !ape || !out_key || index_dim <= 0) fail("invalid index compression arguments");
+    for (int d = 0; d < index_dim; ++d) {
+        float w[4];
+        float mx = -std::numeric_limits<float>::infinity();
+        for (int r = 0; r < 4; ++r) { w[r] = gates[(size_t)r * index_dim + d] + ape[(size_t)r * index_dim + d]; mx = std::max(mx, w[r]); }
+        float den = 0.0f;
+        for (int r = 0; r < 4; ++r) { w[r] = std::exp(w[r] - mx); den += w[r]; }
+        float acc = 0.0f;
+        for (int r = 0; r < 4; ++r) acc += (w[r] / den) * keys[(size_t)r * index_dim + d];
+        out_key[d] = acc;
+    }
+}
+
+void glm5_index_expand_reference(const int* groups, int kg, int group, int pos, int* out) {
+    if (!groups || !out || kg < 0 || group <= 0 || pos < 0) fail("invalid index expansion arguments");
+    for (int g = 0; g < kg; ++g) {
+        for (int r = 0; r < group; ++r) out[g * group + r] = groups[g] < 0 ? -1 : groups[g] * group + r;
+    }
+    const int complete = (pos + 1) / group;
+    for (int r = 0; r + 1 < group; ++r) {
+        const int t = complete * group + r;
+        out[kg * group + r] = t <= pos ? t : -1;
+    }
 }
 
 Glm5MemoryEstimate glm5_estimate_bf16_memory(const Glm5NextConfig& c) {

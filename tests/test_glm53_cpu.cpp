@@ -3,6 +3,8 @@
 
 #include "../src/glm5_next_model.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -68,7 +70,7 @@ std::string canonical_config(bool exl3, int mtp_layers) {
     if (exl3) {
         q << R"({"quant_method":"exl3","version":"1.7.1","head_bits":6,"codebook":"mul1","avg_bits":2.56})";
     } else {
-        q << R"({"quant_method":"fp8","fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128],"modules_to_not_convert":[]})";
+        q << R"({"fmt":"e4m3","activation_scheme":"dynamic","weight_block_size":[128,128],"modules_to_not_convert":[]})";
     }
     std::ostringstream o;
     o << R"({"architectures":["Glm5NextForConditionalGeneration"],"model_type":"glm5_next","quantization_config":)"
@@ -222,6 +224,14 @@ std::vector<Glm5TensorInfo> canonical_schema(const Glm5NextConfig& c, bool exl3)
         add(ts, ap + "q_a_layernorm.weight", "BF16", {ql});
         add(ts, ap + "kv_a_layernorm.weight", "BF16", {kl});
         add(ts, ap + "kv_b_proj.weight", "BF16", {hq * (c.qk_nope_head_dim + vv), kl});
+        const std::string ip = ap + "indexer.";
+        add(ts, ip + "wq_b.weight", "BF16", {c.index_heads * c.index_head_dim, ql});
+        add(ts, ip + "wk.weight", "BF16", {c.index_head_dim, H});
+        add(ts, ip + "k_norm.weight", "BF16", {c.index_head_dim});
+        add(ts, ip + "k_norm.bias", "BF16", {c.index_head_dim});
+        add(ts, ip + "weights_proj.weight", "BF16", {c.index_heads, H});
+        add(ts, ip + "index_kpool_compress_ape", "BF16", {c.index_kpool, c.index_head_dim});
+        add(ts, ip + "index_kpool_compress_gate", "BF16", {c.index_head_dim, H});
         const size_t mtp_mlp_start = ts.size();
         add_mlp(ts, c, c.layers - 1, false); // same sparse MoE geometry as the draft block
         const std::string src44 = root + "layers." + std::to_string(c.layers - 1) + ".mlp.";
@@ -288,6 +298,107 @@ void test_fail_closed_config() {
     expect_throw([&] { (void)Glm5NextConfig::from_json_text(bad_mlp); }, "dense-prefix mismatch fails closed");
 }
 
+void test_official_fp8_config_shape() {
+    std::string cfg = canonical_config(false, 0);
+    const size_t pos = cfg.find("\"quant_method\":\"fp8\",");
+    check(pos == std::string::npos, "fixture mirrors zai-org FP8 config without quant_method");
+    const Glm5NextConfig c = Glm5NextConfig::from_json_text(cfg);
+    check(c.quant == Glm5QuantKind::Fp8Block128, "fmt=e4m3 implies FP8 when quant_method is absent");
+}
+
+void test_reference_oracles() {
+    // KDA: explicit two-token recurrence. g is the HF negative log-decay gate, so the multiplicative decay
+    // is exp(lower_bound * sigmoid(exp(A_log) * g)) rather than the raw negative gate value.
+    {
+        constexpr int D = 4;
+        float state[D * D] = {};
+        float out[D] = {};
+        const float q[D] = {0.4f, -0.2f, 0.1f, 0.3f};
+        const float k[D] = {0.2f, 0.5f, -0.1f, 0.4f};
+        const float v[D] = {1.0f, -0.5f, 0.25f, 0.75f};
+        const float g[D] = {0.3f, -0.4f, 0.2f, -0.1f};
+        glm5_kda_step_reference(q, k, v, g, 0.0f, 0.0f, -5.0f, D, state, out);
+        float qs = 0, ks = 0, kq = 0;
+        for (int i = 0; i < D; ++i) { qs += q[i] * q[i]; ks += k[i] * k[i]; kq += q[i] * k[i]; }
+        const float qi = 1.0f / std::sqrt(qs + 1e-6f) / 2.0f;
+        const float ki = 1.0f / std::sqrt(ks + 1e-6f);
+        // From a zero initial state, retrieval memory is zero and beta=sigmoid(0)=1/2.
+        for (int r = 0; r < D; ++r) {
+            const float expect = v[r] * 0.5f * kq * ki * qi;
+            check(std::fabs(expect - out[r]) < 2e-5f, "KDA oracle recurrence output");
+        }
+        // Re-run one step with a nonzero state and compare the exact multiplicative decay + delta update.
+        float before[D * D], state2[D * D], out2[D];
+        std::copy(state, state + D * D, before);
+        std::copy(state, state + D * D, state2);
+        glm5_kda_step_reference(q, k, v, g, 0.0f, 0.0f, -5.0f, D, state2, out2);
+        for (int r = 0; r < D; ++r) {
+            float sr[D], mem = 0;
+            for (int c = 0; c < D; ++c) {
+                const float dec = std::exp(-5.0f / (1.0f + std::exp(-g[c])));
+                check(dec > 0.0f && dec < 1.0f, "KDA oracle decay is a positive exp(log-decay)");
+                sr[c] = before[r * D + c] * dec;
+                mem += sr[c] * k[c] * ki;
+            }
+            const float delta = (v[r] - mem) * 0.5f;
+            for (int c = 0; c < D; ++c) {
+                const float expect = sr[c] + delta * k[c] * ki;
+                check(std::fabs(expect - state2[r * D + c]) < 3e-5f, "KDA oracle state update");
+            }
+        }
+    }
+
+    // Indexer 4-key compression: softmax over (gate + positional bias) per dimension.
+    {
+        float keys[4 * 2] = {1, 2, 3, 4, 5, 6, 7, 8};
+        float gates[4 * 2] = {0.1f, 0.2f, 0.0f, 0.3f, 0.2f, 0.1f, 0.4f, 0.0f};
+        float ape[4 * 2] = {};
+        float out[2] = {};
+        glm5_index_compress4_reference(keys, gates, ape, 2, out);
+        for (int d = 0; d < 2; ++d) {
+            float mx = -1e30f;
+            for (int r = 0; r < 4; ++r) mx = std::max(mx, gates[r * 2 + d]);
+            float den = 0, num = 0;
+            for (int r = 0; r < 4; ++r) {
+                const float w = std::exp(gates[r * 2 + d] - mx);
+                den += w;
+                num += w * keys[r * 2 + d];
+            }
+            check(std::fabs(out[d] - num / den) < 2e-5f, "indexer compression oracle");
+        }
+    }
+
+    // Router: sigmoid scores select by score+bias but normalize un-biased sigmoid weights.
+    {
+        const float logits[4] = {0.0f, 1.0f, -1.0f, 2.0f};
+        const float bias[4] = {0.0f, 0.0f, 5.0f, 0.0f};
+        int ids[2] = {};
+        float ws[2] = {};
+        glm5_router_topk_reference(logits, bias, 4, 2, 2.5f, ids, ws);
+        check(ids[0] == 2 && ids[1] == 3, "router noaux_tc selection oracle");
+        const float s2 = 1.0f / (1.0f + std::exp(1.0f));
+        const float s3 = 1.0f / (1.0f + std::exp(-2.0f));
+        check(std::fabs(ws[1] - 2.5f * s3 / (s2 + s3)) < 2e-5f, "router weight oracle");
+    }
+
+    // mHC Sinkhorn: after all iterations the transposed GPU mixture is approximately doubly stochastic.
+    {
+        constexpr int H = 3, HC = 4, D = H * HC, ROWS = (2 + HC) * HC;
+        float x[D], fn[ROWS * D], base[ROWS], scale[3] = {1, 1, 1};
+        float pre[HC], post[HC], comb[HC * HC];
+        for (int i = 0; i < D; ++i) x[i] = 0.03f * (i - 5);
+        for (int i = 0; i < ROWS * D; ++i) fn[i] = 0.01f * ((i * 7) % 13 - 6);
+        for (int i = 0; i < ROWS; ++i) base[i] = 0.02f * ((i * 5) % 7 - 3);
+        glm5_hc_mix_reference(x, fn, base, scale, H, HC, 20, 1e-5f, 1e-6f, pre, post, comb);
+        for (int i = 0; i < HC; ++i) {
+            check(pre[i] > 0 && pre[i] < 1.1f && post[i] >= 0 && post[i] <= 2, "mHC gate range oracle");
+            float col = 0, row = 0;
+            for (int j = 0; j < HC; ++j) { col += comb[j * HC + i]; row += comb[i * HC + j]; }
+            check(std::fabs(col - 1.0f) < 2e-3f && std::fabs(row - 1.0f) < 2e-3f, "mHC Sinkhorn stochasticity oracle");
+        }
+    }
+}
+
 void test_memory_estimate() {
     const Glm5NextConfig c = Glm5NextConfig::from_json_text(canonical_config(true, 0));
     const Glm5MemoryEstimate m = glm5_estimate_bf16_memory(c);
@@ -303,7 +414,9 @@ int main() {
     test_config_and_schedules();
     test_schema_validation();
     test_fail_closed_config();
+    test_official_fp8_config_shape();
     test_memory_estimate();
+    test_reference_oracles();
     std::printf("test_glm53_cpu: %d passed, 0 failed\n", g_pass);
     return 0;
 }

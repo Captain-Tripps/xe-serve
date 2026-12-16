@@ -126,7 +126,8 @@ kernel void glm5_kda_step_f32(
             xv[j] = g5_bf2f(a_in[(long)t * qd + hv * 128 + kd]) + dt_bias[hv * 128 + kd];
         }
         const float8 sig = 1.0f / (1.0f + exp(-a_exp * xv));
-        const float8 decay = lower_bound * sig;
+        // g is a negative log-decay gate in the HF implementation; the multiplicative state decay is exp(g).
+        const float8 decay = exp(lower_bound * sig);
         const float beta = 1.0f / (1.0f + exp(-g5_bf2f(b_in[(long)t * H + hv])));
         const float v_val = g5_bf2f(row[2 * qd + hv * 128 + v]);
 
@@ -516,3 +517,185 @@ kernel void glm5_sparse_attn320(const global ushort* q, const global ushort* kv_
 }
 
 
+
+// ------------------------------------------------------------------------------------------------------------
+// GLM-5.3 runtime helper kernels. These are deliberately simple, shape-independent kernels used by the first
+// correctness engine; hot projections still use the XMX BF16 / native EXL3 kernels of the shared packs.
+// ------------------------------------------------------------------------------------------------------------
+
+// Native FP8 e4m3 [128,128] scale_inv linear: y[m,n] = sum_kb scale[n/128,kb] * sum_{k in kb} x[m,k] * w[n,k].
+// Activations stay BF16 (the checkpoint's FP8 tensors are weight-only). One sub-group per output column.
+inline float g5_e4m3_to_f(uint c) {
+    ushort h = (ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8));
+    return convert_float(as_half(h)) * 256.0f;
+}
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_fp8w128_linear_bf16(
+    global const ushort* restrict x,     // [M,K] BF16
+    global const uchar* restrict w,      // [N,K] e4m3
+    global const float* restrict scales, // [ceil(N/128),ceil(K/128)] F32 scale_inv
+    global ushort* restrict y,           // [M,N] BF16 (or F32 when out_f32)
+    const int M, const int N, const int K, const int out_f32
+) {
+    const int n = (int)get_global_id(0) / 16;
+    if (n >= N) return;
+    const int lane = (int)get_sub_group_local_id();
+    const int m = (int)get_group_id(1);
+    const int ksb = (K + 127) >> 7;
+    float acc = 0.0f;
+    for (int kb = 0; kb < ksb; ++kb) {
+        const int k0 = kb << 7;
+        float part = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int k = k0 + lane + j * 16;
+            if (k < K) {
+                const float xv = g5_bf2f(x[(long)m * K + k]);
+                const float wv = g5_e4m3_to_f(w[(long)n * K + k]);
+                part = fma(xv, wv, part);
+            }
+        }
+        part = sub_group_reduce_add(part);
+        if (lane == 0) {
+            const float sc = scales[(long)(n >> 7) * ksb + kb];
+            acc = fma(part, sc, acc);
+        }
+    }
+    acc = sub_group_broadcast(acc, 0);
+    if (lane == 0) {
+        if (out_f32) ((global float*)y)[(long)m * N + n] = acc;
+        else y[(long)m * N + n] = g5_f2bf(acc);
+    }
+}
+
+// sigmoid/noaux_tc router top-k. logits are raw router GEMM outputs [S,E] BF16 or F32; bias is F32 [E].
+// Selection uses sigmoid(logit)+bias, while the weight is the un-biased sigmoid normalized over top-k and scaled.
+__attribute__((reqd_work_group_size(256,1,1)))
+kernel void glm5_router_topk_sigmoid(
+    global const ushort* restrict logits,
+    global const float* restrict bias,
+    global int* restrict out_idx,
+    global float* restrict out_w,
+    const int S, const int E, const int topk, const float route_scale, const int logits_f32
+) {
+    const int s = (int)get_group_id(0);
+    if (s >= S) return;
+    const int lid = (int)get_local_id(0);
+    local float sel[512];
+    for (int e = lid; e < E; e += 256) {
+        const float z = logits_f32 ? ((global const float*)logits)[(long)s * E + e]
+                                   : g5_bf2f(logits[(long)s * E + e]);
+        sel[e] = 1.0f / (1.0f + exp(-z)) + bias[e];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid == 0) {
+        float wsum = 0.0f;
+        int ids[16];
+        float ws[16];
+        for (int k = 0; k < topk; ++k) {
+            float best = -INFINITY;
+            int bi = 0;
+            for (int e = 0; e < E; ++e) {
+                const float v = sel[e];
+                if (v > best || (v == best && e < bi)) { best = v; bi = e; }
+            }
+            const float z = logits_f32 ? ((global const float*)logits)[(long)s * E + bi]
+                                       : g5_bf2f(logits[(long)s * E + bi]);
+            ids[k] = bi;
+            ws[k] = 1.0f / (1.0f + exp(-z));
+            wsum += ws[k];
+            sel[bi] = -INFINITY;
+        }
+        for (int k = 0; k < topk; ++k) {
+            out_idx[(long)s * topk + k] = ids[k];
+            out_w[(long)s * topk + k] = route_scale * ws[k] / (wsum + 1e-20f);
+        }
+    }
+}
+
+// Add the weighted output of one routed expert into an FP32 accumulator when that expert is selected.
+kernel void glm5_moe_acc_expert_bf16(
+    global float* restrict acc,          // [S,H]
+    global const ushort* restrict y,     // [S,H]
+    global const int* restrict ids,      // [S,topk]
+    global const float* restrict weights,// [S,topk]
+    const int expert, const int topk, const int H
+) {
+    const int i = (int)get_global_id(0);
+    const int s = (int)get_group_id(1);
+    if (i >= H) return;
+    float w = 0.0f;
+    for (int k = 0; k < topk; ++k) {
+        const int e = ids[(long)s * topk + k];
+        if (e == expert) w = weights[(long)s * topk + k];
+    }
+    if (w != 0.0f) acc[(long)s * H + i] += w * g5_bf2f(y[(long)s * H + i]);
+}
+
+// out = acc + shared, BF16 rounding at the end. One item per element.
+kernel void glm5_moe_finish_shared_bf16(
+    global const float* restrict acc,
+    global const ushort* restrict shared,
+    global ushort* restrict out,
+    const int n
+) {
+    const int i = (int)get_global_id(0);
+    if (i >= n) return;
+    out[i] = g5_f2bf(acc[i] + g5_bf2f(shared[i]));
+}
+
+// Collapse hc streams by their unweighted mean: out[t,d] = mean_j x[t,j,d].
+kernel void glm5_hc_mean_bf16(
+    global const ushort* restrict x,
+    global ushort* restrict out,
+    const int H, const int hc
+) {
+    const int d = (int)get_global_id(0);
+    const int t = (int)get_group_id(1);
+    if (d >= H) return;
+    float s = 0.0f;
+    for (int j = 0; j < hc; ++j) s += g5_bf2f(x[((long)t * hc + j) * H + d]);
+    out[(long)t * H + d] = g5_f2bf(s / (float)hc);
+}
+
+// Back-project per-head q_nope into latent space: q_lat[h,j] = sum_i q[h,i] * wk[h,i,j].
+// wk is the k_nope rows of kv_b_proj, laid out [H,256,512] row-major as in the checkpoint.
+// Correctness-first scalar kernel: one work-item per (row, head, latent dim).
+kernel void glm5_mla_qback_bf16(
+    global const ushort* restrict q,   // [M,H*256]
+    global const ushort* restrict wk,  // [H,256,512]
+    global ushort* restrict out,       // [M,H*512]
+    const int H
+) {
+    const int j = (int)get_global_id(0);
+    const int h = (int)get_group_id(1);
+    const int m = (int)get_group_id(2);
+    if (j >= 512) return;
+    float acc = 0.0f;
+    for (int i = 0; i < 256; ++i) {
+        acc = fma(g5_bf2f(q[((long)m * H + h) * 256 + i]),
+                  g5_bf2f(wk[((long)h * 512 + i) * 512 + j]), acc);
+    }
+    out[((long)m * H + h) * 512 + j] = g5_f2bf(acc);
+}
+
+// Project per-head latent attention output to value space: v[h,i] = sum_j lat[h,j] * wv[h,i,j].
+// wv is the v rows of kv_b_proj, laid out [H,256,512] row-major in the checkpoint.
+// Correctness-first scalar kernel: one work-item per (row, head, value dim).
+kernel void glm5_mla_vproj_bf16(
+    global const ushort* restrict lat, // [M,H*512]
+    global const ushort* restrict wv,  // [H,256,512]
+    global ushort* restrict out,       // [M,H*256]
+    const int H
+) {
+    const int i = (int)get_global_id(0);
+    const int h = (int)get_group_id(1);
+    const int m = (int)get_group_id(2);
+    if (i >= 256) return;
+    float acc = 0.0f;
+    for (int j = 0; j < 512; ++j) {
+        acc = fma(g5_bf2f(lat[((long)m * H + h) * 512 + j]),
+                  g5_bf2f(wv[((long)h * 512 + 256 + i) * 512 + j]), acc);
+    }
+    out[((long)m * H + h) * 256 + i] = g5_f2bf(acc);
+}

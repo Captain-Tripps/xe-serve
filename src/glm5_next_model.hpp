@@ -148,4 +148,32 @@ struct Glm5MemoryEstimate {
 // census: quantized checkpoints override individual linear storage costs.
 Glm5MemoryEstimate glm5_estimate_bf16_memory(const Glm5NextConfig& cfg);
 
+// CPU reference oracle used by the GPU-free suites. The functions mirror the rounding-independent
+// fp32 math of the Xe2 kernels; every input/output vector is fp32 and row-major.
+
+// One KDA recurrence step for one head. q/k/v/gate have head_dim elements; state is
+// [head_dim(value) rows, head_dim(key) cols]. beta uses sigmoid(b_raw), q/k are L2-normalized,
+// q is additionally scaled by 1/sqrt(head_dim), and the HF negative log-decay becomes exp(lower_bound*sigmoid(exp(A_log)*g)) (g must already include dt_bias).
+void glm5_kda_step_reference(const float* q, const float* k, const float* v, const float* g,
+                             float b_raw, float A_log, float lower_bound, int head_dim,
+                             float* state, float* out);
+
+// mHC pre/post/comb calculation for one token. x is [hc*H], fn [(2+hc)*hc,hc*H],
+// base [(2+hc)*hc], scale [3]. pre/post [hc], comb [hc,hc] (row-major, as written by the GPU kernel).
+void glm5_hc_mix_reference(const float* x, const float* fn, const float* base, const float* scale,
+                           int H, int hc, int sinkhorn_iters, float norm_eps, float hc_eps,
+                           float* pre, float* post, float* comb);
+
+// sigmoid/noaux_tc router selection. Returns ids in descending biased-score order and normalized weights.
+void glm5_router_topk_reference(const float* logits, const float* bias, int E, int topk,
+                                float route_scale, int* ids, float* weights);
+
+// Compress one complete 4-token indexer group. keys/gates are [4,index_dim], ape [4,index_dim].
+void glm5_index_compress4_reference(const float* keys, const float* gates, const float* ape,
+                                    int index_dim, float* out_key);
+
+// Expand compressed-group selections into physical token ids and append the unfinished tail.
+// pos is the absolute query position; out has kg*group+group-1 entries.
+void glm5_index_expand_reference(const int* groups, int kg, int group, int pos, int* out);
+
 } // namespace xe2
