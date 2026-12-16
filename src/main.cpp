@@ -7025,10 +7025,11 @@ static void print_usage() {
         "                                weights, --moe-cache-slots (per stage), --kv-quant int8|int4, the prefix cache and --max-concurrent. Rejects --tp > 1,\n"
         "                                --loop, --dflash and --mtp-k > 0. Default split balances resident bytes (non-expert bytes with the cache on).\n"
         "  --pp-split a[,b..]            First layer of stages 1..N-1 (N-1 increasing indices) instead of the balanced split.\n"
-        "  --ep N                        DeepSeek-V4.1 only: pure expert parallelism, N = 1|2 (default 1; env XE_DSV41_EP). --ep 2 runs the full\n"
-        "                                layer stack on 2 GPUs (--devices csv of 2, or first 2 visible), each owning routed experts e%%2==rank with\n"
-        "                                no expert duplication in VRAM/RAM, and all-reduces the routed MoE partial over P2P each layer. DSpark\n"
-        "                                MTP runs on rank 0. Rejects --pp > 1, --pp-split and --tp > 1.\n"
+        "  --ep N                        DeepSeek-V4.1 / GLM-5.3 only: pure expert parallelism, N = 1|2 (default 1; env XE_DSV41_EP,\n"
+        "                                or XE_GLM5_EP for GLM-5.3). --ep 2 runs the full layer stack on 2 GPUs (--devices csv of 2, or\n"
+        "                                first 2 visible), each owning routed experts e%%2==rank with no expert duplication in\n"
+        "                                VRAM/RAM, and all-reduces the routed MoE partial over P2P each layer. MTP (DSpark /\n"
+        "                                GLM-5.3 layer-N NextN) runs on rank 0. Rejects --pp > 1, --pp-split, --tp > 1 and --device.\n"
         "  --pp auto                     Zero-config topology for Qwen4 MoE, picked from each GPU's real VRAM (the candidates are --devices, default\n"
         "                                all visible GPUs): pp 1 when the model fits one GPU; else the fewest GPUs that hold it resident, split in\n"
         "                                proportion to usable VRAM (a 30.3 GiB and a 22.5 GiB card get 57 : 43); else every candidate GPU runs a\n"
@@ -7927,9 +7928,17 @@ static int run_main(int argc, char** original_argv) {
     const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4"); // --tp, --max-concurrent, --dflash
     const bool dsv41_type = (model_type == "deepseek_v41" || model_type == "deepseek_v41_text");
     const bool glm5_type = (model_type == "glm5_next" || model_type == "glm5_next_text");
+    // XE_GLM5_EP: GLM-5.3's env alias for --ep (XE_DSV41_EP still accepted; --ep flag wins over both).
+    if (glm5_type && ep_arg.empty()) {
+        const char* ge = std::getenv("XE_GLM5_EP");
+        if (ge && *ge) {
+            ep_size = xe2::glm5_ep_parse_flag(ep_arg, ge, std::getenv("XE_DSV41_EP"));
+            if (devices_csv == "all" && !pp_set && tp_size == 1 && ep_size > 1) pp_auto = false;   // --devices all + --ep 2: first 2 GPUs
+        }
+    }
     if (ep_size > 1) {
-        if (!dsv41_type) {
-            throw std::runtime_error("Fail-closed: --ep 2 is supported on DeepSeek-V4.1 only (got model_type=" + model_type + ")");
+        if (!dsv41_type && !glm5_type) {
+            throw std::runtime_error("Fail-closed: --ep 2 is supported on DeepSeek-V4.1 and GLM-5.3 only (got model_type=" + model_type + ")");
         }
         if (!pp_split_arg.empty()) throw std::runtime_error("Fail-closed: --ep 2 cannot combine with --pp-split");
         if (device_set && devices_csv.empty()) {
@@ -8855,20 +8864,27 @@ static int run_main(int argc, char** original_argv) {
     if (glm5_type) {
         xe2::Glm5NextPipelineOptions po;
         po.force_spirv = force_spirv;
-        if (pp_auto || (!pp_set && !device_set && devices_csv.empty())) po.pp = 0;
-        else po.pp = pp_size;
-        if (devices_csv == "all") {
-            const int nd = (int)xe2::L0Runtime::probe_devices().size();
-            for (int d = 0; d < nd; ++d) po.devices.push_back(d);
-        } else if (!devices_csv.empty()) {
-            po.devices = split_csv(devices_csv, "--devices");
-        } else if (po.pp == 1) {
-            po.devices = {device_idx};
+        po.ep = ep_size;
+        if (ep_size > 1) {
+            // --ep 2 runs every layer on two GPUs: first 2 visible cards, or an explicit --devices list of exactly 2.
+            po.pp = 1;
+            if (!devices_csv.empty() && devices_csv != "all") po.devices = split_csv(devices_csv, "--devices");
         } else {
-            // glm5_next --pp auto/2 means pipeline parallelism over visible cards by default (unlike --tp).
-            const int nd = (int)xe2::L0Runtime::probe_devices().size();
-            for (int d = 0; d < nd; ++d) po.devices.push_back(d);
-            if (po.devices.empty()) po.devices = {device_idx};
+            if (pp_auto || (!pp_set && !device_set && devices_csv.empty())) po.pp = 0;
+            else po.pp = pp_size;
+            if (devices_csv == "all") {
+                const int nd = (int)xe2::L0Runtime::probe_devices().size();
+                for (int d = 0; d < nd; ++d) po.devices.push_back(d);
+            } else if (!devices_csv.empty()) {
+                po.devices = split_csv(devices_csv, "--devices");
+            } else if (po.pp == 1) {
+                po.devices = {device_idx};
+            } else {
+                // glm5_next --pp auto/2 means pipeline parallelism over visible cards by default (unlike --tp).
+                const int nd = (int)xe2::L0Runtime::probe_devices().size();
+                for (int d = 0; d < nd; ++d) po.devices.push_back(d);
+                if (po.devices.empty()) po.devices = {device_idx};
+            }
         }
         po.host_tier_disabled = moe_host_off;
         if (!moe_host_off && moe_cache.host_gb > 0.0) po.host_budget_bytes = (uint64_t)(moe_cache.host_gb * 1073741824.0);

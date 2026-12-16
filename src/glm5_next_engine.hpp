@@ -46,6 +46,11 @@ struct Glm5NextOptions {
     int mtp_vram_mb = 1536;
     uint64_t mtp_host_bytes = 0;
     bool verbose = false;
+    // Pure expert parallelism (--ep 2, GLM-5.3-Flash): routed experts are sharded by e % ep_size == ep_rank across
+    // the two model instances, which both run the full layer stack concurrently. Set by Glm5NextPipeline.
+    int ep_size = 1;
+    int ep_rank = 0;
+    Dsv41EpPeer* ep_peer = nullptr;
 };
 
 struct Glm5StageState {
@@ -121,6 +126,9 @@ public:
     void link_reset();
     // link_consumer stage: whether its inbox can take a hand-off of `bytes` right now.
     bool link_inbox_ready(size_t bytes) const;
+    // Pure Expert Parallelism (--ep 2): resolve the peer recv/flag buffers of both ranks after both models exist.
+    void link_ep_peers();
+    bool ep2() const { return opt_.ep_size > 1; }
 
     const Glm5NextConfig& config() const { return cfg_; }
     int max_seq_len() const { return opt_.max_seq_len; }
@@ -146,12 +154,15 @@ private:
 
 struct Glm5NextPipelineOptions {
     int pp = 1;                         // 1, 2, or 0=auto
+    int ep = 1;                         // --ep N: pure expert parallelism ranks (2 = two GPUs, full stack on both)
     std::vector<int> devices;
     bool force_spirv = false;
     uint64_t host_budget_bytes = 0;
     bool host_tier_disabled = false;
     Glm5NextOptions model;
 };
+
+class Glm5EpWorkers;
 
 class Glm5NextPipeline {
 public:
@@ -177,8 +188,11 @@ public:
     std::string mtp_stats() const;
     std::string describe() const;
     std::string tier_stats() const;
+    bool ep2() const { return ep_mode_; }
 
 private:
+    // Pure EP=2: launches the two full-stack rank jobs concurrently on persistent workers (no per-step thread spawn).
+    void ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job);
     void ensure_decode_pinned(size_t elems);
     void ensure_prefill_pinned(size_t slots, size_t elems);
     void release_prefill_pinned();
@@ -196,6 +210,9 @@ private:
     ze_event_handle_t link_ready_ev_ = nullptr;
     ze_event_handle_t link_free_ev_ = nullptr;
     bool peer_p2p_ = false;
+    bool ep_mode_ = false;
+    Dsv41EpPeer ep_peer_;
+    std::unique_ptr<Glm5EpWorkers> ep_workers_;
 };
 
 } // namespace xe2

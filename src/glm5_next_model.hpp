@@ -10,7 +10,10 @@
 // geometry; malformed or unsupported variants must fail here, before any weight byte
 // is interpreted.
 
+#include "dsv41_ep.hpp"
+
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -155,6 +158,29 @@ struct Glm5MemoryEstimate {
 // an architecture estimator for fit planning, not a substitute for the checkpoint
 // census: quantized checkpoints override individual linear storage costs.
 Glm5MemoryEstimate glm5_estimate_bf16_memory(const Glm5NextConfig& cfg);
+
+// Pure expert parallelism (--ep 2, GLM-5.3-Flash): routed experts are interleaved by expert id
+// (`expert_id % ep_size == ep_rank`), so each of the two ranks owns exactly half of the 288 experts per sparse MoE
+// layer (144) while embeddings, KDA/MLA attention, the dense MLP prefix, shared experts, mHC and norms stay
+// replicated. The expert host-tier budget splits evenly across ranks with zero duplication.
+inline int glm5_ep_local_experts(int routed_experts, int rank, int ep_size) {
+    return dsv41_ep_local_count(routed_experts, rank, ep_size);
+}
+inline int glm5_ep_stage_experts(int sparse_layers, int routed_experts, int rank, int ep_size) {
+    if (sparse_layers < 0) throw std::runtime_error("Fail-closed: glm5_next sparse layer count must be non-negative");
+    return sparse_layers * dsv41_ep_local_count(routed_experts, rank, ep_size);
+}
+inline uint64_t glm5_ep_host_budget_per_rank(uint64_t total_host_bytes, int ep_size) {
+    if (ep_size < 1) throw std::runtime_error("Fail-closed: glm5_next ep_size must be >= 1");
+    return total_host_bytes / (uint64_t)ep_size;
+}
+// --ep wins over XE_GLM5_EP (GLM-5.3's own alias), which wins over XE_DSV41_EP; only 1 and 2 are accepted.
+inline int glm5_ep_parse_flag(const std::string& flag, const char* glm5_env, const char* dsv41_env) {
+    if (!flag.empty()) return dsv41_ep_parse_value(flag, "--ep");
+    if (glm5_env && *glm5_env) return dsv41_ep_parse_value(std::string(glm5_env), "XE_GLM5_EP");
+    if (dsv41_env && *dsv41_env) return dsv41_ep_parse_value(std::string(dsv41_env), "XE_DSV41_EP");
+    return 1;
+}
 
 // CPU reference oracle used by the GPU-free suites. The functions mirror the rounding-independent
 // fp32 math of the Xe2 kernels; every input/output vector is fp32 and row-major.
