@@ -185,6 +185,17 @@ static void test_coalesce_split_fp8(const fs::path& root) {
         CHECK(st.byte_reduction_x > 1.0, "byte reduction %.2f", st.byte_reduction_x);
         CHECK(st.raw_bytes_at_4k == plan.raw_bytes_at_4k && st.actual_bytes_read == plan.actual_bytes,
               "stats byte mismatch");
+        CHECK(st.useful_bytes == (uint64_t)plan.unique_rows.size() * (rb + sb), "useful bytes %llu",
+              (unsigned long long)st.useful_bytes);
+        CHECK(std::fabs(st.amplification_x - (double)st.actual_bytes_read / (double)st.useful_bytes) < 1e-9,
+              "amplification %.4f", st.amplification_x);
+        CHECK(st.io_uring == co.io_uring_active(), "stats backend");
+        // Both streams fit one batch here (<= 64 extents, <= 16 MiB): a fetch that drained the payload stream before
+        // it started the scale stream would need two.
+        CHECK(plan.merged_reads <= 64 && plan.actual_bytes <= (16u << 20), "fixture no longer fits one batch");
+        CHECK(!plan.payload.extents.empty() && !plan.scale.extents.empty(), "fixture needs both streams");
+        CHECK(st.read_batches == 1, "payload and scale extents must share a batch (%llu batches)",
+              (unsigned long long)st.read_batches);
         if (mode == 1)
             std::printf("  [C1] split fetch uring=%d direct=%d: raw=%llu unique=%llu reads=%llu "
                         "iops=%.1fx bytes=%llu->%llu (%.1fx) read=%.2fms scatter=%.2fms\n",

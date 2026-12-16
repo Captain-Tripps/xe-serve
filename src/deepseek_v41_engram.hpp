@@ -18,7 +18,8 @@
 // (LRU, whole rows), so layer 1 and layer 14 can sit on different disks. O_DIRECT reads use a 512 B unit when the
 // file system accepts it (probed per file; 4 KiB otherwise), so a 264 B FP8 row + 8 B scale or a 136 B LM4 row reads
 // 512-1024 B per syscall instead of 4 KiB. A forward call fetches its rows through a DsEngramPrefetch worker so the
-// reads overlap the GPU work of the layers before each Engram layer.
+// reads overlap the GPU work of the layers before each Engram layer. XE_DSV41_ENGRAM_STATS=1 prints one line per
+// Engram layer and forward call with the backend and the bytes of its coalesced reads (DsEngramIoTotals).
 #include "qwen4_moe_tiers.hpp"
 #include "safetensors.hpp"
 
@@ -104,6 +105,19 @@ DsEngramLm4Header ds_engram_lm4_check_header(const uint8_t* bytes, uint64_t file
                                              int layer_id, const std::string& path);
 std::string ds_engram_lm4_filename(int layer_id);   // "engram_layer_<L>_lm4.bin"
 
+// Coalesced row I/O of one Engram layer since the last take_io_totals() (misses of batches of >= 32 rows; smaller
+// fetches read row by row and are not counted).
+struct DsEngramIoTotals {
+    uint64_t fetches = 0;           // coalesced fetch calls
+    uint64_t raw_rows = 0;          // missed rows requested
+    uint64_t unique_rows = 0;       // distinct rows among them
+    uint64_t merged_reads = 0;      // extents issued (payload + scale)
+    uint64_t useful_bytes = 0;      // bytes of the distinct rows
+    uint64_t submitted_bytes = 0;   // aligned bytes submitted to the device
+    double read_ms = 0.0, scatter_ms = 0.0, fetch_ms = 0.0;
+    bool io_uring = false;          // backend of the last fetch: io_uring, else the parallel pread pool
+};
+
 class DsEngramStore {
 public:
     struct Table {
@@ -144,6 +158,9 @@ public:
     uint64_t hits() const { return hits_; }
     uint64_t l3_hits() const { return l3_hits_; }
     uint64_t misses() const { return misses_; }
+    bool io_stats() const { return io_stats_; }   // XE_DSV41_ENGRAM_STATS=1
+    // Coalesced I/O totals of engram layer li since the last call; resets them. Same thread as fetch().
+    DsEngramIoTotals take_io_totals(int li);
 
 private:
     static constexpr size_t kSlot = kFp8RowBytes + kScaleBytes;
@@ -164,6 +181,8 @@ private:
     size_t next_free_ = 0;
     bool direct_ = true;
     bool coalesce_ = true;
+    bool io_stats_ = false;
+    std::vector<DsEngramIoTotals> io_totals_;    // per table
     std::unique_ptr<MoePreadPool> pool_;
     std::vector<std::unique_ptr<Dsv41EngramCoalescer>> coalescers_;
     uint32_t take_slot();
