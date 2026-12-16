@@ -20,6 +20,7 @@
 // where possible). A layer whose routed experts exceed the pool runs in waves of at most `slots` experts.
 #include "deepseek_v41_engram.hpp"
 #include "dsv41_async_expert_prefetch.hpp"
+#include "dsv41_ep.hpp"
 #include "dsv41_decode_residency.hpp"
 #include "dsv41_prefill_lease.hpp"
 #include "dsv41_moe_prefill_plan.hpp"
@@ -230,6 +231,11 @@ struct DeepseekV41Options {
     float moe_cache_bias = 0.0f;          // opt-in near-tie cache-conditional routing (0 = OFF / exact ndiff=0)
     int prefill_loan_slots = -1;          // tests: lend exactly this many expert slots to each pipeline prefill (-1 = auto)
     std::string moe_hot_profile;          // optional --moe-hot-profile XEH1 file (warm-start VRAM+RAM + frequency seed)
+    // Pure expert parallelism (--ep 2, DeepSeek-V4.1-Flash): routed experts are sharded by e % ep_size == ep_rank
+    // across the model instances, which run every layer concurrently. Set by DeepseekV41Pipeline.
+    int ep_size = 1;
+    int ep_rank = 0;
+    Dsv41EpPeer* ep_peer = nullptr;
 };
 
 // What crosses a pipeline stage boundary (host copies): the residual stream and pre-mix of the last finished layer,
@@ -313,6 +319,9 @@ public:
     // inbox, by peer copy when p2p (both runtimes share one context and this device can reach next's memory), else through
     // next's pinned host inbox.
     void link_next(DeepseekV41Model* next, bool p2p);
+    // EP=2: resolve remote peer buffers from the shared coordinator and upload the device pointer tables (after both
+    // ranks constructed). No-op outside --ep 2.
+    void link_ep_peers();
     int layer_begin() const { return lb_; }
     int layer_end() const { return le_; }
     void reset();
@@ -469,6 +478,17 @@ private:
     Dsv41RouteJournal route_journal_;
     bool route_journal_live_ = false;
     void commit_route_journal(uint32_t accepted_rows);
+    // EP=2 routed-expert ownership: backbone layers of L_ are sharded by e % ep_size == ep_rank; DSpark MTP layers
+    // (on the rank that loads them) keep every expert. Layer keys stay dense per rank: pool_key_base + e/ep_size.
+    bool ep_layer_sharded(const Layer& y) const;
+    bool ep_owns_expert(const Layer& y, int e) const;
+    int ep_layer_local_experts(const Layer& y) const;
+    int ep_layer_key(const Layer& y, int e) const;
+    // Allocates the per-rank peer recv/flags/sync buffers before setup_experts() sizes the expert pools.
+    void setup_ep_alloc();
+    // FP32 AllReduce of the local routed-MoE partial [S, H]: one peer-store kernel for S <= 32 rows, tiled d2d +
+    // barrier + reduce kernels for larger prefill calls; host-USM staging fallback when peer access is unavailable.
+    void ep_allreduce_routed(void* acc, int S);
 
     struct SharedAttn {   // newest source of each shared attention input (layers run in order)
         void* cmp_kv = nullptr; int cmp_owner = -1, cmp_ratio = 0;
@@ -505,6 +525,23 @@ private:
     ze_event_pool_handle_t link_pool_ = nullptr;
     ze_event_handle_t link_ev_ = nullptr;      // P2P: signalled after this stage's hand-off copies (owned here)
     ze_event_handle_t link_in_ev_ = nullptr;   // P2P: the previous stage's link_ev_, waited for on this list
+    // EP=2 peer buffers and AllReduce handles (owned by this model's runtime).
+    int ep_size_ = 1, ep_rank_ = 0;
+    Dsv41EpPeer* ep_peer_ = nullptr;
+    void* d_ep_recv_ = nullptr;
+    void* d_ep_flags_ = nullptr;
+    void* d_ep_sync_ = nullptr;
+    void* d_ep_peer_bufs_ = nullptr;
+    void* d_ep_peer_flags_ = nullptr;
+    void* ep_peer_recv_ = nullptr;
+    uint8_t* h_ep_host_ = nullptr;
+    size_t ep_slot_elems_ = 0;
+    size_t ep_recv_bytes_ = 0;
+    size_t ep_host_bytes_ = 0;
+    uint32_t ep_epoch_ = 0;
+    ze_kernel_handle_t k_ep_ar_small_ = nullptr;
+    ze_kernel_handle_t k_ep_barrier_ = nullptr;
+    ze_kernel_handle_t k_ep_reduce_ = nullptr;
     std::vector<const void*> peer_resident_;   // next_'s buffers made resident on this device (P2P)
     void make_peer_resident(const void* p, size_t bytes);
     void push(size_t off, void* dst_dev, const void* src, size_t bytes);
@@ -923,12 +960,15 @@ int ds_prefill_chunk(int n_prompt, int forced, const std::function<bool(int rows
 struct DeepseekV41PipelineOptions {
     std::vector<int> devices;            // candidate device indices (empty = every visible device)
     int pp = 1;                          // stages; 0 = auto
+    int ep = 1;                          // --ep N: pure expert parallelism ranks (2 = two GPUs, full stack on both)
     bool force_spirv = false;
     uint64_t host_budget_bytes = 0;      // pinned host RAM for all expert host tiers; 0 = auto from MemAvailable
     bool host_tier_disabled = false;     // explicit --moe-host-gb 0 disables persistent host expert tier
     DsYocoOptions yoco;                  // prefill(): rows the decoder layers run (keep 0 = every row)
     DeepseekV41Options model;            // per-stage options (layer range and host bytes are set per stage)
 };
+
+class Dsv41EpWorkers;
 
 class DeepseekV41Pipeline {
 public:
@@ -942,23 +982,24 @@ public:
     int prefill(const std::vector<int32_t>& prompt, int chunk_size, std::vector<float>* logits,
                 bool seed_dspark = false, std::function<bool()> should_abort = nullptr);
     void rollback(int keep_pos);
-    bool has_dspark() const { return !stages_.empty() && stages_.back()->has_dspark(); }
+    bool ep2() const { return ep_mode_; }
+    bool has_dspark() const { return !stages_.empty() && output_model().has_dspark(); }
     bool expert_offloading() const {
         for (const auto& s : stages_) if (s->expert_offloading()) return true;
         return false;
     }
-    const std::vector<int32_t>& last_row_argmax() const { return stages_.back()->last_row_argmax(); }
-    void dspark_seed_prefill(int prompt_len) { stages_.back()->dspark_seed_prefill(prompt_len); }
-    void dspark_ingest_hidden(int n_acc, int acc_start_pos) { stages_.back()->dspark_ingest_hidden(n_acc, acc_start_pos); }
+    const std::vector<int32_t>& last_row_argmax() const { return output_model().last_row_argmax(); }
+    void dspark_seed_prefill(int prompt_len) { output_model().dspark_seed_prefill(prompt_len); }
+    void dspark_ingest_hidden(int n_acc, int acc_start_pos) { output_model().dspark_ingest_hidden(n_acc, acc_start_pos); }
     void dspark_propose(int next_tok, int n_acc, int acc_start_pos, int draft_k,
                         const SamplingParams& sp, Sampler& sampler, bool greedy,
                         std::vector<int>& out_drafts,
                         std::vector<std::vector<int>>& out_q_ids,
                         std::vector<std::vector<float>>& out_q_probs) {
-        stages_.back()->dspark_propose(next_tok, n_acc, acc_start_pos, draft_k, sp, sampler, greedy,
-                                       out_drafts, out_q_ids, out_q_probs);
+        output_model().dspark_propose(next_tok, n_acc, acc_start_pos, draft_k, sp, sampler, greedy,
+                                      out_drafts, out_q_ids, out_q_probs);
     }
-    const DsDsparkProposeInfo& dspark_last_info() const { return stages_.back()->dspark_last_info(); }
+    const DsDsparkProposeInfo& dspark_last_info() const { return output_model().dspark_last_info(); }
     void save_hot_profile() { for (auto& s : stages_) s->save_hot_profile(); }
     void reset();
     const DeepseekV41Config& config() const { return stages_.front()->config(); }
@@ -980,9 +1021,16 @@ public:
     bool peer_p2p() const { return peer_p2p_; }
 
 private:
+    DeepseekV41Model& output_model() { return ep_mode_ ? *stages_.front() : *stages_.back(); }
+    const DeepseekV41Model& output_model() const { return ep_mode_ ? *stages_.front() : *stages_.back(); }
     // One Level Zero context for every stage (rts_[0] owns it): stage hand-offs copy device to device when the cards can
     // reach each other. release() drops the stages, then the runtimes in reverse so the context goes last.
     void release() noexcept;
+    // Pure EP=2: launches the two full-stack rank jobs concurrently on persistent workers (no per-step thread spawn).
+    void ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job);
+    bool ep_mode_ = false;
+    Dsv41EpPeer ep_peer_;
+    std::unique_ptr<Dsv41EpWorkers> ep_workers_;
     bool peer_p2p_ = false;
     std::vector<std::unique_ptr<L0Runtime>> rts_;
     std::vector<std::unique_ptr<DeepseekV41Model>> stages_;

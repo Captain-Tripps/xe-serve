@@ -2585,3 +2585,137 @@ kernel void dsv41_bf16_linear_r4(const global ushort* x, const global ushort* w,
         }
     }
 }
+
+// ============================================================================================================
+// DeepSeek-V4.1-Flash pure Expert Parallelism (--ep 2): 2-GPU routed-MoE partial AllReduce.
+//   * dsv41_ep2_ar_small_f32: one work-group per row (S <= 32), peer-store + atomic arrival + peer flag wait,
+//     in-place FP32 sum in exact ascending rank order 0..1 (bit-identical on both ranks).
+//   * dsv41_ep2_barrier_peer: single-thread cross-GPU peer barrier between tiled d2d sends and reduces (S > 32).
+//   * dsv41_ep2_reduce_f32: FP32 vector reduce of the local partial with the peer's received slot, same order.
+//   * dsv41_moe_combine_f32: local routed-MoE partial [S, H] FP32 from per-pair BF16 outputs + combine order (the
+//     sentinel order entry `local_pairs` reads an all-zero padding row), before the pair AllReduce and shared add.
+// ============================================================================================================
+
+// Grid: (S, 1, 1), Local: (256, 1, 1). S <= 32 work-groups stay co-resident on Xe2. Double-buffered on epoch & 1:
+// each rank pushes row m of its local FP32 partial into the peer's recv buffer slot, all WGs count arrival, the last
+// publishes this rank's epoch flag, every WG waits for the peer flag, then writes the ordered sum to its own buf.
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_ep2_ar_small_f32(
+    global float*       restrict buf,          // [S, H] FP32 in-place all-reduce
+    global const ulong* restrict peer_bufs,    // [2] pointers to each rank's recv buffer (2 slots x slot_stride floats)
+    global const ulong* restrict peer_flags,   // [2] pointers to each rank's flag array (uint[2])
+    global uint*        restrict sync,         // [0] epoch, [8] arrival counter, [16] error flag
+    const int rank,
+    const int S,
+    const int H,
+    const int slot_stride
+) {
+    const int m = (int)get_group_id(0);
+    const int lid = (int)get_local_id(0);
+    const int peer = 1 - rank;
+    local uint ep_slm;
+    local int bail_slm;
+    if (lid == 0) ep_slm = sync[0] + 1u;   // read by every WG before this rank's arrival is counted
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ep = ep_slm;
+    const uint slot = ep & 1u;
+    const int n_vec = H >> 2;              // float4 = 16 B
+    const long row_off = (long)m * (long)H;
+    const long slot_off = (long)slot * (long)slot_stride;
+    global const float4* src_v = (global const float4*)(buf + row_off);
+    global float4* pdst = (global float4*)(((global float*)(uintptr_t)peer_bufs[peer]) + slot_off + row_off);
+    for (int v = lid; v < n_vec; v += 256) pdst[v] = src_v[v];
+
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
+    if (lid == 0) {
+        volatile global atomic_uint* cnt = (volatile global atomic_uint*)(sync + 8);
+        const uint old = atomic_fetch_add_explicit(cnt, 1u, memory_order_acq_rel, memory_scope_device);
+        if ((int)old == (int)get_num_groups(0) - 1) {
+            atomic_store_explicit(cnt, 0u, memory_order_relaxed, memory_scope_device);
+            sync[0] = ep;
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
+            volatile global atomic_uint* pf = (volatile global atomic_uint*)(uintptr_t)peer_flags[peer];
+            atomic_store_explicit(&pf[rank], ep, memory_order_release, memory_scope_all_svm_devices);
+        }
+        volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+        int bail = 0;
+        uint spins = 0u;
+        while ((int)(atomic_load_explicit(&mf[peer], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+            if (++spins > 2097152u) { sync[16] = 1u; bail = 1; break; }
+        }
+        bail_slm = bail;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (bail_slm) return;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+
+    global const float4* recv_v =
+        (global const float4*)(((global const float*)(uintptr_t)peer_bufs[rank]) + slot_off + row_off);
+    global float4* out_v = (global float4*)(buf + row_off);
+    for (int v = lid; v < n_vec; v += 256) {
+        const float4 a = src_v[v];   // local partial
+        const float4 b = recv_v[v];  // peer partial
+        float4 s;
+        if (rank == 0) {
+            s.x = a.x + b.x; s.y = a.y + b.y; s.z = a.z + b.z; s.w = a.w + b.w;
+        } else {
+            s.x = b.x + a.x; s.y = b.y + a.y; s.z = b.z + a.z; s.w = b.w + a.w;
+        }
+        out_v[v] = s;
+    }
+}
+
+// Grid: (1, 1, 1), Local: (1, 1, 1). One epoch step of the tiled large-S path: release this rank's prior d2d copy,
+// publish rank's epoch in the peer's flag array, then spin (bounded) on the peer's flag.
+kernel void dsv41_ep2_barrier_peer(
+    global const ulong* restrict peer_flags,   // [2] pointers to each rank's flag array
+    global uint*        restrict sync,         // [0] epoch, [16] error flag
+    const int rank
+) {
+    if (get_global_id(0) != 0) return;
+    const int peer = 1 - rank;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
+    const uint ep = ++sync[0];
+    volatile global atomic_uint* pf = (volatile global atomic_uint*)(uintptr_t)peer_flags[peer];
+    atomic_store_explicit(&pf[rank], ep, memory_order_release, memory_scope_all_svm_devices);
+    volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+    uint spins = 0u;
+    while ((int)(atomic_load_explicit(&mf[peer], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+        if (++spins > 2097152u) { sync[16] = 1u; return; }
+    }
+}
+
+// Grid: (ceil((n_elems / 4) / 256), 1, 1), Local: (256, 1, 1). In-place ordered sum: acc = rank0 + rank1 on both ranks.
+kernel void dsv41_ep2_reduce_f32(
+    global float*       restrict acc,      // [n_elems] local partial (in-place)
+    global const float* restrict peer,     // [n_elems] peer partial received in this rank's recv slot
+    const int n_elems,
+    const int rank
+) {
+    const int v = (int)get_global_id(0);
+    const int n_vec = n_elems >> 2;
+    if (v >= n_vec) return;
+    const float4 a = ((global const float4*)acc)[v];
+    const float4 b = ((global const float4*)peer)[v];
+    float4 s;
+    if (rank == 0) {
+        s.x = a.x + b.x; s.y = a.y + b.y; s.z = a.z + b.z; s.w = a.w + b.w;
+    } else {
+        s.x = b.x + a.x; s.y = b.y + a.y; s.z = b.z + a.z; s.w = b.w + a.w;
+    }
+    ((global float4*)acc)[v] = s;
+}
+
+// Local routed-MoE partial in FP32: acc[t, d] = sum_k bf2f(yp[order[t*top_k + k], d]). The combine order carries local
+// pair ids in ascending owned-expert order; missing slots point at the all-zero padding row `local_pairs`.
+// Grid: (H / 256, S, 1), Local: (256, 1, 1).
+__attribute__((reqd_work_group_size(256, 1, 1)))
+kernel void dsv41_moe_combine_f32(const global ushort* restrict yp, const global int* restrict order,
+                                  global float* restrict acc, const int H, const int top_k) {
+    const int t = (int)get_global_id(1);
+    const int d = (int)get_global_id(0);
+    if (d >= H) return;
+    float s = 0.0f;
+    for (int k = 0; k < top_k; ++k) s += bf2f(yp[(size_t)order[t * top_k + k] * (size_t)H + (size_t)d]);
+    acc[(size_t)t * (size_t)H + (size_t)d] = s;
+}

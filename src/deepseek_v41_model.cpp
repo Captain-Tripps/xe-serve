@@ -15,6 +15,8 @@
 #include <chrono>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
+#include <thread>
 #include <cstring>
 #include <exception>
 #include <fcntl.h>
@@ -301,6 +303,12 @@ DeepseekV41Model::~DeepseekV41Model() {
             for (int l = 0; l < kExportPinLanes; ++l)
                 if (h_export_pin_[l]) rt_->free_host(h_export_pin_[l]);
             if (inbox_.host) rt_->free_host(inbox_.host);
+            if (d_ep_recv_) rt_->free_device(d_ep_recv_, ep_recv_bytes_);
+            if (d_ep_flags_) rt_->free_device(d_ep_flags_, 64);
+            if (d_ep_sync_) rt_->free_device(d_ep_sync_, 256);
+            if (d_ep_peer_bufs_) rt_->free_device(d_ep_peer_bufs_, 2 * sizeof(uint64_t));
+            if (d_ep_peer_flags_) rt_->free_device(d_ep_peer_flags_, 2 * sizeof(uint64_t));
+            if (h_ep_host_) rt_->free_host(h_ep_host_);
             if (router_ev_) zeEventDestroy(router_ev_);
             if (router_ev_spare_) zeEventDestroy(router_ev_spare_);
             if (router_pool_) zeEventPoolDestroy(router_pool_);
@@ -724,8 +732,9 @@ DeepseekV41Model::LoanPool DeepseekV41Model::loan_pool() const {
         const ExpertPool& ep = expert_pools_[(size_t)pi];
         if (!ep.vram_idx) continue;   // all resident: an evicted expert could not be fetched again
         int e_max = 0;
-        for (int l = lb_; l < le_; ++l) if (L_[(size_t)l].pool_id == pi) e_max = std::max(e_max, L_[(size_t)l].n_experts);
-        for (const Layer& ml : dspark_.layers) if (ml.pool_id == pi) e_max = std::max(e_max, ml.n_experts);
+        for (int l = lb_; l < le_; ++l)
+            if (L_[(size_t)l].pool_id == pi) e_max = std::max(e_max, ep_layer_local_experts(L_[(size_t)l]));
+        for (const Layer& ml : dspark_.layers) if (ml.pool_id == pi) e_max = std::max(e_max, ep_layer_local_experts(ml));
         const int by_wave = ep.vram_slots - e_max;
         const int by_share = (int)((double)slab_bytes * kLoanSlabShare / (double)ep.slot_bytes);
         const int n = std::max(0, std::min(by_wave, by_share));
@@ -1289,6 +1298,19 @@ void DeepseekV41Model::load_exl3_kernels() {
 
 void DeepseekV41Model::init(const std::string& model_dir) {
     cfg_ = DeepseekV41Config::from_file(model_dir + "/config.json");
+    ep_size_ = opt_.ep_size;
+    ep_rank_ = opt_.ep_rank;
+    ep_peer_ = opt_.ep_peer;
+    if (ep_size_ < 1 || ep_size_ > 2) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 --ep must be 1 or 2 (got " + std::to_string(ep_size_) + ")");
+    }
+    if (ep_size_ > 1 && (ep_rank_ < 0 || ep_rank_ >= ep_size_)) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 --ep rank out of range (" + std::to_string(ep_rank_) + "/" +
+                                 std::to_string(ep_size_) + ")");
+    }
+    if (ep_size_ > 1 && cfg_.E < ep_size_) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 needs at least 2 routed experts per layer");
+    }
     async_prefetch_ = ds_parse_env_flag("XE_DSV41_ASYNC_PREFETCH", false);
     dec_promote_ = dsv41_parse_dec_promote(std::getenv("XE_DSV41_DEC_PROMOTE"));
     dec_cold_promote_ = dsv41_parse_dec_cold_promote(std::getenv("XE_DSV41_DEC_COLD_PROMOTE"));
@@ -1305,6 +1327,10 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     lb_ = opt_.layer_begin;
     le_ = opt_.layer_end < 0 ? cfg_.n_layers : opt_.layer_end;
     if (lb_ < 0 || le_ > cfg_.n_layers || lb_ >= le_) throw std::runtime_error("deepseek_v41: bad stage layer range");
+    if (ep_size_ > 1 && (lb_ != 0 || le_ != cfg_.n_layers)) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 runs the full layer stack on every rank (got layers [" +
+                                 std::to_string(lb_) + ", " + std::to_string(le_) + "))");
+    }
     st_.open_dir(model_dir);
     // every tensor must belong to a known family (formats are checked when each one is loaded)
     static const std::regex known(R"(^(layers\.\d+\..+|embed\.weight|head\.(weight|suh|svh|mul1|trellis)|norm\.weight|engram\..+|mtp\..+|vision\..+|aligner\..+|image_(start|end|newline))$)");
@@ -1362,6 +1388,10 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     }
     load_weights();
     if (dry_) { finish_report(); return; }
+    if (ep_size_ > 1) {
+        if (!opt_.ep_peer) throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 requires the pipeline peer coordinator");
+        setup_ep_alloc();
+    }
     build_rope_tables();
     alloc_import_mirrors();
     if (lb_ > 0) alloc_inbox();   // before the expert pool is sized, like the mirrors
@@ -1427,6 +1457,154 @@ void DeepseekV41Model::init(const std::string& model_dir) {
             if (::write(jfd, js.data(), js.size()) != (ssize_t)js.size()) std::fprintf(stderr, "[dsv41-trace] sidecar write failed\n");
             ::close(jfd);
         }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------------------
+// Pure Expert Parallelism (--ep 2): ownership, peer allocation and routed-MoE FP32 AllReduce.
+// ------------------------------------------------------------------------------------------------------------
+bool DeepseekV41Model::ep_layer_sharded(const Layer& y) const {
+    if (ep_size_ <= 1 || L_.empty()) return false;
+    const Layer* p = &y;
+    return p >= L_.data() && p < L_.data() + L_.size();
+}
+
+bool DeepseekV41Model::ep_owns_expert(const Layer& y, int e) const {
+    if (!ep_layer_sharded(y)) return true;
+    return dsv41_ep_owns(e, ep_rank_, ep_size_);
+}
+
+int DeepseekV41Model::ep_layer_local_experts(const Layer& y) const {
+    if (!ep_layer_sharded(y)) return y.n_experts;
+    return dsv41_ep_local_count(y.n_experts, ep_rank_, ep_size_);
+}
+
+// Dense per-rank layer key: owned expert e maps to local index e / ep_size because ownership is e % ep_size == ep_rank.
+int DeepseekV41Model::ep_layer_key(const Layer& y, int e) const {
+    if (!ep_layer_sharded(y)) return y.pool_key_base + e;
+    return y.pool_key_base + e / ep_size_;
+}
+
+void DeepseekV41Model::setup_ep_alloc() {
+    const int slot_rows = std::max(kDsv41EpSmallMaxRows, kDsv41EpArTileRows);
+    ep_slot_elems_ = (size_t)slot_rows * (size_t)cfg_.H;
+    ep_recv_bytes_ = 2u * ep_slot_elems_ * sizeof(float);
+    ep_host_bytes_ = ep_slot_elems_ * sizeof(float);
+    if (ep_peer_->p2p) {
+        d_ep_recv_ = rt_->alloc_device_peer(ep_recv_bytes_, 4096);
+        d_ep_flags_ = rt_->alloc_device_peer(64, 64);
+        d_ep_sync_ = rt_->alloc_device_peer(256, 64);
+        d_ep_peer_bufs_ = rt_->alloc_device_peer(2 * sizeof(uint64_t), 64);
+        d_ep_peer_flags_ = rt_->alloc_device_peer(2 * sizeof(uint64_t), 64);
+        rt_->memset_zero(d_ep_sync_, 256);
+        rt_->memset_zero(d_ep_flags_, 64);
+        auto get_ep_kernel = [&](const char* name) -> ze_kernel_handle_t {
+            const ze_kernel_handle_t k = rt_->try_get_kernel(mod_, name);
+            if (k == nullptr) {
+                throw std::runtime_error(std::string("Fail-closed: deepseek_v41 --ep 2 needs kernel '") + name +
+                                         "' (rebuild the kernel pack with kernels/build_all.sh)");
+            }
+            return k;
+        };
+        k_ep_ar_small_ = get_ep_kernel("dsv41_ep2_ar_small_f32");
+        k_ep_barrier_ = get_ep_kernel("dsv41_ep2_barrier_peer");
+        k_ep_reduce_ = get_ep_kernel("dsv41_ep2_reduce_f32");
+        ze_kernel_indirect_access_flags_t ind = ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE |
+                                                ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST |
+                                                ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
+        for (ze_kernel_handle_t k : {k_ep_ar_small_, k_ep_barrier_}) {
+            ze_check(zeKernelSetIndirectAccess(k, ind), "zeKernelSetIndirectAccess(ep)");
+        }
+        rt_->sync();
+    } else {
+        h_ep_host_ = static_cast<uint8_t*>(rt_->alloc_host(ep_host_bytes_, 4096));
+    }
+    ep_peer_->publish_rank(ep_rank_, ep_peer_->p2p ? d_ep_recv_ : nullptr, ep_peer_->p2p ? d_ep_flags_ : nullptr,
+                          ep_peer_->p2p ? nullptr : static_cast<void*>(h_ep_host_), ep_recv_bytes_, slot_rows,
+                          ep_slot_elems_, ep_size_);
+}
+
+void DeepseekV41Model::link_ep_peers() {
+    if (ep_size_ <= 1) return;
+    if (!ep_peer_) throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 link without peer coordinator");
+    if (!ep_peer_->p2p) {
+        if (!h_ep_host_ || !ep_peer_->rank_host[1 - ep_rank_]) {
+            throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 host fallback buffer missing");
+        }
+        ep_peer_->mark_linked(ep_rank_);
+        return;
+    }
+    if (!ep_peer_->rank_recv[0] || !ep_peer_->rank_recv[1] || !ep_peer_->rank_flags[0] || !ep_peer_->rank_flags[1]) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 peer buffers were not published by both ranks");
+    }
+    const uint64_t bufs[2] = {reinterpret_cast<uint64_t>(ep_peer_->rank_recv[0]),
+                              reinterpret_cast<uint64_t>(ep_peer_->rank_recv[1])};
+    const uint64_t flags[2] = {reinterpret_cast<uint64_t>(ep_peer_->rank_flags[0]),
+                               reinterpret_cast<uint64_t>(ep_peer_->rank_flags[1])};
+    rt_->h2d(d_ep_peer_bufs_, bufs, sizeof(bufs));
+    rt_->h2d(d_ep_peer_flags_, flags, sizeof(flags));
+    rt_->sync();
+    ep_peer_recv_ = ep_peer_->rank_recv[1 - ep_rank_];
+    const size_t rb = ep_peer_->recv_bytes ? ep_peer_->recv_bytes : ep_recv_bytes_;
+    for (int r = 0; r < 2; ++r) {
+        ze_check(zeContextMakeMemoryResident(rt_->context_, rt_->device_, ep_peer_->rank_recv[r], rb),
+                 "zeContextMakeMemoryResident(ep_recv)");
+        ze_check(zeContextMakeMemoryResident(rt_->context_, rt_->device_, ep_peer_->rank_flags[r], 64),
+                 "zeContextMakeMemoryResident(ep_flags)");
+    }
+    ep_peer_->mark_linked(ep_rank_);
+}
+
+void DeepseekV41Model::ep_allreduce_routed(void* acc, int S) {
+    if (ep_size_ <= 1 || S <= 0) return;
+    if (!ep_peer_) throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 AllReduce without peer coordinator");
+    const int H = cfg_.H;
+    if (!ep_peer_->p2p) {
+        // Host-USM staging fallback when the two devices cannot reach each other's memory. Both worker threads write
+        // their own pinned host tile, synchronize, add the peer tile in rank order, and upload the sum.
+        if (!h_ep_host_ || !ep_peer_->rank_host[1 - ep_rank_]) {
+            throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 host fallback buffer missing");
+        }
+        void* peer_host = ep_peer_->rank_host[1 - ep_rank_];
+        for (int r0 = 0; r0 < S; r0 += kDsv41EpArTileRows) {
+            const int tr = std::min(kDsv41EpArTileRows, S - r0);
+            const size_t bytes = (size_t)tr * (size_t)H * sizeof(float);
+            const size_t n = (size_t)tr * (size_t)H;
+            rt_->d2h(h_ep_host_, (uint8_t*)acc + (size_t)r0 * (size_t)H * 4, bytes);
+            rt_->sync();
+            ep_peer_->host_barrier(2);
+            float* own = reinterpret_cast<float*>(h_ep_host_);
+            const float* peer = reinterpret_cast<const float*>(peer_host);
+            if (ep_rank_ == 0) for (size_t i = 0; i < n; ++i) own[i] = own[i] + peer[i];
+            else for (size_t i = 0; i < n; ++i) own[i] = peer[i] + own[i];
+            ep_peer_->host_barrier(2);
+            rt_->h2d((uint8_t*)acc + (size_t)r0 * (size_t)H * 4, h_ep_host_, bytes);
+        }
+        return;
+    }
+    if (!d_ep_recv_ || !ep_peer_recv_ || !d_ep_sync_ || !d_ep_peer_bufs_ || !d_ep_peer_flags_) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 --ep 2 peer buffers are not linked");
+    }
+    if (S <= kDsv41EpSmallMaxRows) {
+        ++ep_epoch_;
+        rt_->launch(k_ep_ar_small_, (uint32_t)S, 1u, 1u, 256u, 1u, 1u,
+                    reinterpret_cast<float*>(acc), d_ep_peer_bufs_, d_ep_peer_flags_, reinterpret_cast<uint32_t*>(d_ep_sync_),
+                    ep_rank_, S, H, (int)ep_slot_elems_);
+        return;
+    }
+    for (int r0 = 0; r0 < S; r0 += kDsv41EpArTileRows) {
+        const int tr = std::min(kDsv41EpArTileRows, S - r0);
+        const size_t bytes = (size_t)tr * (size_t)H * sizeof(float);
+        const uint32_t slot = (++ep_epoch_) & 1u;
+        const size_t off = (size_t)slot * ep_slot_elems_;
+        rt_->d2d(reinterpret_cast<float*>(ep_peer_recv_) + off,
+                 reinterpret_cast<const float*>(acc) + (size_t)r0 * (size_t)H, bytes);
+        rt_->launch(k_ep_barrier_, 1u, 1u, 1u, 1u, 1u, 1u, d_ep_peer_flags_, reinterpret_cast<uint32_t*>(d_ep_sync_), ep_rank_);
+        const int n_elems = tr * H;
+        const uint32_t gx = (uint32_t)(((size_t)(n_elems >> 2) + 255u) / 256u);
+        rt_->launch(k_ep_reduce_, gx, 1u, 1u, 256u, 1u, 1u,
+                    reinterpret_cast<float*>(acc) + (size_t)r0 * (size_t)H,
+                    reinterpret_cast<const float*>(d_ep_recv_) + off, n_elems, ep_rank_);
     }
 }
 
@@ -2001,7 +2179,8 @@ void DeepseekV41Model::setup_experts() {
         std::vector<size_t> po;
         if (yp->expert_fmt == Layer::ExpertFmt::Exl3) {
             size_t lmax = 0;
-            for (int e = 0; e < yp->n_experts; ++e) lmax = std::max(lmax, yp->exl3_meta[(size_t)e].total_bytes);
+            for (int e = 0; e < yp->n_experts; ++e)
+                if (ep_owns_expert(*yp, e)) lmax = std::max(lmax, yp->exl3_meta[(size_t)e].total_bytes);
             sb = moe_align_up(lmax);
         } else {
             size_t off = 0;
@@ -2034,7 +2213,7 @@ void DeepseekV41Model::setup_experts() {
         }
         yp->pool_id = pid;
         yp->pool_key_base = expert_pools_[(size_t)pid].total_experts;
-        expert_pools_[(size_t)pid].total_experts += yp->n_experts;
+        expert_pools_[(size_t)pid].total_experts += ep_layer_local_experts(*yp);
     }
 
     uint64_t total_need_bytes = 0;
@@ -2147,7 +2326,8 @@ void DeepseekV41Model::setup_experts() {
         for (Layer* yp : stage_layers) {
             if (yp->pool_id != (int)pi) continue;
             for (int e = 0; e < yp->n_experts; ++e) {
-                uint8_t* base = (uint8_t*)ep.slab + (size_t)(yp->pool_key_base + e) * ep.slot_bytes;
+                if (!ep_owns_expert(*yp, e)) continue;
+                uint8_t* base = (uint8_t*)ep.slab + (size_t)ep_layer_key(*yp, e) * ep.slot_bytes;
                 const auto& parts = yp->experts[(size_t)e];
                 if (ep.fmt == Layer::ExpertFmt::Exl3) {
                     const auto& em = yp->exl3_meta[(size_t)e];
@@ -2255,10 +2435,10 @@ void DeepseekV41Model::warm_start_hot_profile() {
             if (m < 0 || m >= (int)dspark_.layers.size()) continue;
             y = &dspark_.layers[(size_t)m];
         }
-        if (e >= y->n_experts || y->pool_id < 0) continue;
+        if (e >= y->n_experts || y->pool_id < 0 || !ep_owns_expert(*y, e)) continue;
         ExpertPool& ep = expert_pools_[(size_t)y->pool_id];
         if (!ep.vram_idx) continue;
-        const int pkey = y->pool_key_base + e;
+        const int pkey = ep_layer_key(*y, e);
         const uint32_t cnt = hot_profile_->count(loc_l, e);
         const uint16_t sf = std::max<uint16_t>(1u, (uint16_t)std::min<uint64_t>(64u, ((uint64_t)cnt * 64u + max_cnt - 1u) / max_cnt));
         ep.vram_idx->seed_freq(pkey, sf);
@@ -2407,9 +2587,10 @@ void DeepseekV41Model::prefetch_layer_for_prefill(int layer) {
     ExpertPool& ep = expert_pools_[(size_t)y.pool_id];
     if (!ep.vram_idx || prefetcher_->has_layer(layer)) return;
     std::vector<Dsv41ColdExpert> cold;
-    cold.reserve((size_t)y.n_experts);
+    cold.reserve((size_t)ep_layer_local_experts(y));
     for (int e = 0; e < y.n_experts; ++e) {
-        const int key = y.pool_key_base + e;
+        if (!ep_owns_expert(y, e)) continue;
+        const int key = ep_layer_key(y, e);
         if (ep.vram_idx->lookup(key) >= 0) continue;
         if (ep.host_idx && ep.host_idx->lookup(key) >= 0) continue;
         const auto& em = y.exl3_meta[(size_t)e];
@@ -2506,7 +2687,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
     } tally{is_prefill ? nullptr : this, tc_, std::chrono::steady_clock::now()};
     slots.assign(experts.size(), -1);
     if (!ep.vram_idx) {
-        for (size_t i = 0; i < experts.size(); ++i) slots[i] = y.pool_key_base + experts[i];
+        for (size_t i = 0; i < experts.size(); ++i) slots[i] = ep_layer_key(y, experts[i]);
         tc_.vram_hit += experts.size();
         return;
     }
@@ -2518,7 +2699,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
     if (new_epoch) ++epoch_;
     std::vector<size_t> miss;
     for (size_t i = 0; i < experts.size(); ++i) {
-        const int key = y.pool_key_base + experts[i];
+        const int key = ep_layer_key(y, experts[i]);
         const int s = ep.vram_idx->lookup(key);
         if (s >= 0) {
             ep.vram_idx->touch(s);
@@ -2580,7 +2761,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                 // host tier admits is copied probation -> RAM after its repack (`saves`).
                 std::vector<int>& keys = dec_keys_;
                 keys.resize(miss.size());
-                for (size_t mi = 0; mi < miss.size(); ++mi) keys[mi] = y.pool_key_base + experts[miss[mi]];
+                for (size_t mi = 0; mi < miss.size(); ++mi) keys[mi] = ep_layer_key(y, experts[miss[mi]]);
                 const Dsv41DecodeCounters n0 = ep.dec.n;
                 dsv41_plan_decode_misses(*ep.vram_idx, ep.host_idx.get(), ep.dec, keys.data(), keys.size(), epoch_, dec_plan_,
                                          /*count_hits=*/phase == DsExecPhase::Decode);
@@ -2617,7 +2798,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                 std::vector<int> miss_hs(miss.size(), -1);
                 if (ep.host_idx) {
                     for (size_t mi = 0; mi < miss.size(); ++mi) {
-                        const int key = y.pool_key_base + experts[miss[mi]];
+                        const int key = ep_layer_key(y, experts[miss[mi]]);
                         const int hs_hit = ep.host_idx->lookup(key);
                         if (hs_hit >= 0) {
                             ep.host_idx->pin(hs_hit, epoch_);
@@ -2629,18 +2810,18 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                 // Long prompts traverse the pool in layer order. On a frequency tie, recycle
                 // already-scanned layers before evicting the next layer's working set. Use
                 // a temporary score for both tiers, never a synthetic decode hit.
-                const bool sweep = moe_off_.back() >= 2 * y.n_experts;
+                const bool sweep = moe_off_.back() >= 2 * ep_layer_local_experts(y);
                 const int scan = sweep ? 4096 : 16;
                 std::vector<uint16_t> sweep_freq;
                 if (sweep) {
                     sweep_freq = ep.vram_idx->freq_table();
-                    for (int key = y.pool_key_base + y.n_experts; key < ep.total_experts; ++key)
+                    for (int key = y.pool_key_base + ep_layer_local_experts(y); key < ep.total_experts; ++key)
                         ++sweep_freq[(size_t)key];  // note_hit saturates at 65000
                 }
                 const auto& shared_freq = sweep ? sweep_freq : ep.vram_idx->freq_table();
                 for (size_t mi = 0; mi < miss.size(); ++mi) {
                     const size_t i = miss[mi];
-                    const int key = y.pool_key_base + experts[i];
+                    const int key = ep_layer_key(y, experts[i]);
                     int evicted_key = -1;
                     const int vs = ep.vram_idx->take_victim_lfu(epoch_, scan, &evicted_key, &shared_freq);
                     if (vs < 0) throw std::runtime_error("Fail-closed: every VRAM expert slot is pinned by this wave");
@@ -3073,7 +3254,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
         // Pass 1: pin all pending L2 host hits before any eviction
         std::vector<int> miss_hs(miss.size(), -1);
         for (size_t mi = 0; mi < miss.size(); ++mi) {
-            const int key = y.pool_key_base + experts[miss[mi]];
+            const int key = ep_layer_key(y, experts[miss[mi]]);
             const int hs = ep.host_idx->lookup(key);
             if (hs >= 0) {
                 ep.host_idx->pin(hs, epoch_);
@@ -3083,7 +3264,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
         std::vector<MoePreadPool::Job> jobs;
         for (size_t mi = 0; mi < miss.size(); ++mi) {
             const size_t i = miss[mi];
-            const int key = y.pool_key_base + experts[i];
+            const int key = ep_layer_key(y, experts[i]);
             const int vs = ep.vram_idx->take_victim(epoch_);
             if (vs < 0) throw std::runtime_error("Fail-closed: every VRAM expert slot is pinned by this wave");
             ep.vram_idx->assign(vs, key);
@@ -3829,6 +4010,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     const int k_fetch = use_cache_route ? std::min(E, std::min(16, k + 10)) : k;
     const size_t n_fetch = (size_t)S * (size_t)k_fetch;
     const int P = S * k;
+    const bool ep_layer = ep_layer_sharded(y);
     ensure_moe_host_bufs(std::max(n_fetch, (size_t)P));
     using pclock = std::chrono::steady_clock;
     auto pms = [](pclock::time_point a) { return std::chrono::duration<double, std::milli>(pclock::now() - a).count(); };
@@ -3930,7 +4112,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         // Opt-in near-tie cache-conditional routing (only replaces NVMe-cold experts with a resident VRAM/RAM
         // candidate within `cache_bias` relative router score, then re-normalizes top-k weights identically).
         auto tier_of = [&](int e) -> int {
-            const int key = y.pool_key_base + e;
+            const int key = ep_layer_key(y, e);
             if (ep.vram_idx->lookup(key) >= 0) return 2;
             if (ep.host_idx && ep.host_idx->lookup(key) >= 0) return 1;
             return 0;
@@ -3977,6 +4159,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     for (int f = 0; f < P; ++f) {
         const int e = h_router_idx_[f];
         if (e < 0 || e >= E) throw std::runtime_error("deepseek_v41: router produced an invalid expert id");
+        if (ep_layer && !dsv41_ep_owns(e, opt_.ep_rank, opt_.ep_size)) continue;
         ++moe_cnt_[(size_t)e];
     }
     int hot_layer = -1;
@@ -4005,6 +4188,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     if ((int)moe_flat_.size() < P) moe_flat_.resize((size_t)P);
     for (int f = 0; f < P; ++f) {
         const int e = h_router_idx_[f];
+        if (ep_layer && !dsv41_ep_owns(e, opt_.ep_rank, opt_.ep_size)) continue;
         moe_flat_[(size_t)(moe_cur_[(size_t)e]++)] = f;
     }
 
@@ -4020,6 +4204,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     for (int e = 0; e < E; ++e) {
         const int ne = moe_cnt_[(size_t)e];
         if (ne == 0) continue;
+        if (ep_layer && !ep_owns_expert(y, e)) continue;
         experts.push_back(e);
         first.push_back(n_pairs);
         max_ne = std::max(max_ne, ne);
@@ -4035,7 +4220,14 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
             ++n_pairs;
         }
     }
-    first.push_back(P);
+    const int P_local = n_pairs;   // local routed pairs (== P when every expert is owned)
+    first.push_back(P_local);
+    if (ep_layer) {
+        // Unowned slots of each token point at the zero-row sentinel P_local.
+        for (int t = 0; t < S; ++t)
+            for (int j = moe_ord_pos_[(size_t)t]; j < k; ++j)
+                h_moe_ord_[(size_t)t * k + (size_t)j] = P_local;
+    }
 
     // Accepted-row-only LFU accounting: record (pool, key, routed query rows) for verify calls. The durable note_hit
     // increments are committed on rollback() for the accepted rows only (rejected draft rows never pollute LFU).
@@ -4046,7 +4238,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
                 const int tok = h_moe_tok_[(size_t)p];
                 if (tok >= 0 && tok < 32) mask |= 1u << tok;
             }
-            route_journal_.record(y.pool_id, y.pool_key_base + experts[i], mask);
+            route_journal_.record(y.pool_id, ep_layer_key(y, experts[i]), mask);
         }
     }
 
@@ -4054,8 +4246,19 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         ? ((ep.fmt == Layer::ExpertFmt::Exl3 || ep.host_slots == 0) ? ep.vram_slots : std::min(ep.vram_slots, ep.host_slots))
         : (int)experts.size();
 
+    if (ep_layer && experts.empty()) {
+        // This rank owns no routed expert for any token of the call (e.g. every routed expert is on the peer's shard).
+        // Its local routed partial is zero, but it still joins the peer's AllReduce and adds shared once.
+        void* moe_acc = buf("moe_acc", (size_t)S * (size_t)H * 4);
+        rt_->memset_zero(moe_acc, (size_t)S * (size_t)H * 4);
+        ep_allreduce_routed(moe_acc, S);
+        rt_->launch(K("dsv41_moe_finish_bf16"), (uint32_t)((H + 15) / 16), (uint32_t)S, 1u, 16u, 1u, 1u,
+                    moe_acc, ys, out, S, H);
+        return;
+    }
+
     // Grouped EXL3 paths: every touched expert shares the bitrates (hence the slab offsets) of the first one.
-    bool same_bits = is_layer_exl3 && grouped_moe_;
+    bool same_bits = is_layer_exl3 && grouped_moe_ && !experts.empty();
     for (size_t i = 1; same_bits && i < experts.size(); ++i)
         same_bits = y.exl3_meta[(size_t)experts[i]].bits2 == y.exl3_meta[(size_t)experts[0]].bits2;
     const bool grouped = same_bits && S <= kGroupedMoeMaxRows;
@@ -4069,20 +4272,23 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
                       (pplan.max_items == 0 || k_exl3_dp_gemm_i8_grp_ != nullptr);
     }
     auto permute32 = [&](int32_t* a, const std::vector<int32_t>& perm) {
-        moe_perm32_.resize((size_t)P);
-        for (int p = 0; p < P; ++p) moe_perm32_[(size_t)perm[(size_t)p]] = a[p];
+        moe_perm32_.resize((size_t)P_local);
+        for (int p = 0; p < P_local; ++p) moe_perm32_[(size_t)perm[(size_t)p]] = a[p];
         std::copy(moe_perm32_.begin(), moe_perm32_.end(), a);
     };
     auto permutef = [&](float* a, const std::vector<int32_t>& perm) {
-        moe_permf_.resize((size_t)P);
-        for (int p = 0; p < P; ++p) moe_permf_[(size_t)perm[(size_t)p]] = a[p];
+        moe_permf_.resize((size_t)P_local);
+        for (int p = 0; p < P_local; ++p) moe_permf_[(size_t)perm[(size_t)p]] = a[p];
         std::copy(moe_permf_.begin(), moe_permf_.end(), a);
     };
     if (grouped_pre) {
         // New pair numbering: pair tokens and weights move with their pair, the combine order follows the pair ids.
         permute32(h_moe_tok_, pplan.perm);
         permutef(h_moe_pw_, pplan.perm);
-        for (int i = 0; i < P; ++i) h_moe_ord_[i] = pplan.perm[(size_t)h_moe_ord_[i]];
+        for (int i = 0; i < P; ++i) {
+            const int v = h_moe_ord_[i];
+            if (v < P_local) h_moe_ord_[i] = pplan.perm[(size_t)v];
+        }
     }
 
     // Grouped decode / verify / draft with both VRAM-resident and missing experts in one wave: run the resident
@@ -4097,13 +4303,13 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         std::vector<int>& miss_f = moe_miss_f_;
         hit_e.clear(); miss_e.clear(); hit_f.clear(); miss_f.clear();
         for (size_t i = 0; i < experts.size(); ++i) {
-            const bool hit = ep.vram_idx->lookup(y.pool_key_base + experts[i]) >= 0;
+            const bool hit = ep.vram_idx->lookup(ep_layer_key(y, experts[i])) >= 0;
             (hit ? hit_e : miss_e).push_back(experts[i]);
             (hit ? hit_f : miss_f).push_back((int)i);
         }
         if (!hit_e.empty() && !miss_e.empty()) {
             std::vector<int32_t>& perm = moe_split_perm_;
-            perm.resize((size_t)P);
+            perm.resize((size_t)P_local);
             std::vector<int>& nfirst = moe_nfirst_;
             nfirst.clear();
             nfirst.reserve(experts.size() + 1);
@@ -4114,10 +4320,13 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
                     for (int p = first[(size_t)i]; p < first[(size_t)i + 1]; ++p) perm[(size_t)p] = np++;
                 }
             }
-            nfirst.push_back(P);
+            nfirst.push_back(P_local);
             permute32(h_moe_tok_, perm);
             permutef(h_moe_pw_, perm);
-            for (int i = 0; i < P; ++i) h_moe_ord_[i] = perm[(size_t)h_moe_ord_[i]];
+            for (int i = 0; i < P; ++i) {
+                const int v = h_moe_ord_[i];
+                if (v < P_local) h_moe_ord_[i] = perm[(size_t)v];
+            }
             split_at = hit_e.size();
             experts = hit_e;
             experts.insert(experts.end(), miss_e.begin(), miss_e.end());
@@ -4125,6 +4334,14 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         }
     }
 
+    if (ep_layer) {
+        // Pairs past P_local are never read, but keep the async H2D of the full table initialized.
+        for (int i = P_local; i < P; ++i) {
+            h_moe_tok_[i] = 0;
+            h_moe_pid_[i] = 0;
+            h_moe_pw_[i] = 0.0f;
+        }
+    }
     void* d_tok = (!is_layer_exl3 || S > 1 || grouped) ? buf("moe_tok", (size_t)P * 4) : nullptr;
     void* d_pid = !is_layer_exl3 ? buf("moe_pid", (size_t)P * 4) : nullptr;
     void* d_pw = buf("moe_pw", (size_t)P * 4);
@@ -4157,7 +4374,8 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         void* gp = buf("moe_gp", (size_t)P * I * 2);
         void* up = buf("moe_up", (size_t)P * I * 2);
         void* a_d = buf("moe_a_d", (size_t)P * I * 2);
-        void* yp = buf("moe_yp", (size_t)P * H * 2);
+        // EP adds one all-zero sentinel row at index P_local for unowned combine slots.
+        void* yp = buf("moe_yp", (size_t)(P + (ep_layer ? 1 : 0)) * H * 2);
         void* d_slot = buf("moe_pslot", (size_t)P * 4);
         void* d_grp = buf("moe_grp", (size_t)P * 3 * 4);
         int32_t* h_slot = h_moe_grp_;
@@ -4215,7 +4433,17 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
             }
             w0 = w1;
         }
-        rt_->launch(K("dsv41_moe_combine"), (uint32_t)(H / 16), (uint32_t)S, 1u, 16u, 1u, 1u, yp, d_ord, ys, out, H, k);
+        if (ep_layer) {
+            // Local routed partial in FP32, pair AllReduce (exact rank order), then shared expert added once.
+            rt_->memset_zero((uint8_t*)yp + (size_t)P_local * (size_t)H * 2, (size_t)H * 2);
+            void* moe_acc = buf("moe_acc", (size_t)S * (size_t)H * 4);
+            rt_->launch(K("dsv41_moe_combine_f32"), (uint32_t)(H / 256), (uint32_t)S, 1u, 256u, 1u, 1u, yp, d_ord, moe_acc, H, k);
+            ep_allreduce_routed(moe_acc, S);
+            rt_->launch(K("dsv41_moe_finish_bf16"), (uint32_t)((H + 15) / 16), (uint32_t)S, 1u, 16u, 1u, 1u,
+                        moe_acc, ys, out, S, H);
+        } else {
+            rt_->launch(K("dsv41_moe_combine"), (uint32_t)(H / 16), (uint32_t)S, 1u, 16u, 1u, 1u, yp, d_ord, ys, out, H, k);
+        }
         if (trace_fd_ >= 0) trace_moe(y, l_dbg >= 0 ? l_dbg : 64 + (int)(&y - dspark_.layers.data()), S, k, phase, tc0,
                                       pred_ids.empty() ? nullptr : pred_ids.data(), kPredK);
         return;
@@ -4230,6 +4458,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         rt_->memset_zero(moe_acc, (size_t)S * (size_t)H * 4);
         if (grouped_pre) {
             moe_exl3_grouped_prefill(y, x, S, k, phase, experts, pplan, wave_max, d_tok, d_pw, d_ord, moe_acc);
+            if (ep_layer) ep_allreduce_routed(moe_acc, S);
             rt_->launch(K("dsv41_moe_finish_bf16"), (uint32_t)((H + 15) / 16), (uint32_t)S, 1u, 16u, 1u, 1u,
                         moe_acc, ys, out, S, H);
             if (trace_fd_ >= 0) trace_moe(y, l_dbg >= 0 ? l_dbg : 64 + (int)(&y - dspark_.layers.data()), S, k, phase, tc0,
@@ -4292,6 +4521,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
                 prof_acc_.comp += pms(tc0w);
             }
         }
+        if (ep_layer) ep_allreduce_routed(moe_acc, S);
         rt_->launch(K("dsv41_moe_finish_bf16"), (uint32_t)((H + 15) / 16), (uint32_t)S, 1u, 16u, 1u, 1u,
                     moe_acc, ys, out, S, H);
         if (trace_fd_ >= 0) trace_moe(y, l_dbg >= 0 ? l_dbg : 64 + (int)(&y - dspark_.layers.data()), S, k, phase, tc0,
@@ -4305,7 +4535,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     void* hp = buf("moe_hp", (size_t)P * I * 2);
     void* hq = buf("moe_hq", (size_t)P * I);
     void* hsc = buf("moe_hs", (size_t)P * I / 32);
-    void* yp = buf("moe_yp", (size_t)P * H * 2);
+    void* yp = buf("moe_yp", (size_t)(P + (ep_layer ? 1 : 0)) * H * 2);
     void* xr = nullptr;
     void* hr = nullptr;
     if (is_layer_x3) {
@@ -4363,7 +4593,16 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
                         off(8), off(9), off(10), off(11), has_bc);
         }
     }
-    rt_->launch(K("dsv41_moe_combine"), (uint32_t)(H / 16), (uint32_t)S, 1, 16, 1, 1, yp, d_ord, ys, out, H, k);
+    if (ep_layer) {
+        rt_->memset_zero((uint8_t*)yp + (size_t)P_local * (size_t)H * 2, (size_t)H * 2);
+        void* moe_acc = buf("moe_acc", (size_t)S * (size_t)H * 4);
+        rt_->launch(K("dsv41_moe_combine_f32"), (uint32_t)(H / 256), (uint32_t)S, 1u, 256u, 1u, 1u, yp, d_ord, moe_acc, H, k);
+        ep_allreduce_routed(moe_acc, S);
+        rt_->launch(K("dsv41_moe_finish_bf16"), (uint32_t)((H + 15) / 16), (uint32_t)S, 1u, 16u, 1u, 1u,
+                    moe_acc, ys, out, S, H);
+    } else {
+        rt_->launch(K("dsv41_moe_combine"), (uint32_t)(H / 16), (uint32_t)S, 1u, 16u, 1u, 1u, yp, d_ord, ys, out, H, k);
+    }
 }
 
 // Grouped routed-expert compute for S > 16 rows: residency waves, block tables and the per-block launches of
@@ -5553,9 +5792,15 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
         return -1;
     }
     if (out_mode == DsOutputMode::None) {
-        // Intermediate prefill chunk: skip final collapse, RMSNorm, 1.23 GiB LM head, and argmax completely!
-        last_verify_start_pos_ = -1;
-        last_verify_len_ = 0;
+        // Intermediate prefill chunk or the EP peer rank (no head): skip final collapse, RMSNorm, LM head and argmax.
+        // A verify call still records its span so rollback() can restore this rank's caches identically.
+        if (for_verify) {
+            last_verify_start_pos_ = start_pos;
+            last_verify_len_ = S;
+        } else {
+            last_verify_start_pos_ = -1;
+            last_verify_len_ = 0;
+        }
         pos_ = start_pos + S;
         // A linked call returns drained: this list waited for every earlier stage's hand-off event, so syncing it
         // retires their lists too (their staging buffers and link events are reused by the next call).
@@ -6402,14 +6647,120 @@ DsYocoStageRows ds_yoco_stage_rows(const DeepseekV41Config& c, const std::vector
     return r;
 }
 
+// Persistent two-rank worker pool for --ep 2: one reusable std::thread per rank, so a decode/verify step or prefill
+// chunk never spawns a thread. Each submission runs rank 0 and rank 1 jobs concurrently; both are joined before an
+// exception is rethrown so the peer never runs while the caller unwinds.
+class Dsv41EpWorkers {
+public:
+    explicit Dsv41EpWorkers(Dsv41EpPeer* peer) : peer_(peer) {
+        for (int i = 0; i < 2; ++i) {
+            w_[i].th = std::thread([this, i] { run_worker(i); });
+        }
+    }
+    ~Dsv41EpWorkers() { stop(); }
+    Dsv41EpWorkers(const Dsv41EpWorkers&) = delete;
+    Dsv41EpWorkers& operator=(const Dsv41EpWorkers&) = delete;
+
+    void run(std::function<void()> rank0_job, std::function<void()> rank1_job) {
+        submit(0, std::move(rank0_job));
+        submit(1, std::move(rank1_job));
+        std::exception_ptr e0 = wait(0);
+        std::exception_ptr e1 = wait(1);
+        if (e0 || e1) {
+            if (peer_) peer_->notify_failure();
+            if (e0) std::rethrow_exception(e0);
+            std::rethrow_exception(e1);
+        }
+    }
+
+private:
+    struct Worker {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::function<void()> job;
+        uint64_t req = 0, done = 0;
+        std::exception_ptr err;
+        bool stop = false;
+    };
+    Dsv41EpPeer* peer_ = nullptr;
+    Worker w_[2];
+
+    void submit(int i, std::function<void()> fn) {
+        Worker& w = w_[i];
+        {
+            std::lock_guard<std::mutex> lk(w.mu);
+            if (w.stop) throw std::runtime_error("deepseek_v41: EP worker stopped");
+            w.job = std::move(fn);
+            w.err = nullptr;
+            ++w.req;
+        }
+        w.cv.notify_one();
+    }
+    std::exception_ptr wait(int i) {
+        Worker& w = w_[i];
+        std::unique_lock<std::mutex> lk(w.mu);
+        w.cv.wait(lk, [&] { return w.done >= w.req || w.stop; });
+        return w.err;
+    }
+    void run_worker(int i) {
+        Worker& w = w_[i];
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lk(w.mu);
+                w.cv.wait(lk, [&] { return w.stop || w.req > w.done; });
+                if (w.stop && w.req <= w.done) return;
+                job = std::move(w.job);
+            }
+            std::exception_ptr err;
+            try {
+                if (job) job();
+            } catch (...) {
+                err = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lk(w.mu);
+                w.job = nullptr;
+                w.err = err;
+                ++w.done;
+            }
+            if (err && peer_) peer_->notify_failure();
+            w.cv.notify_all();
+        }
+    }
+    void stop() noexcept {
+        for (int i = 0; i < 2; ++i) {
+            {
+                std::lock_guard<std::mutex> lk(w_[i].mu);
+                w_[i].stop = true;
+            }
+            w_[i].cv.notify_all();
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (w_[i].th.joinable()) {
+                try { w_[i].th.join(); } catch (...) {}
+            }
+        }
+    }
+};
+
+void DeepseekV41Pipeline::ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job) {
+    if (!ep_workers_) throw std::runtime_error("deepseek_v41: EP worker pool is not initialized");
+    ep_workers_->run(std::move(rank0_job), std::move(rank1_job));
+}
+
 DeepseekV41Pipeline::~DeepseekV41Pipeline() {
     try { dec_stats_flush(false); } catch (...) {}
     release();
 }
 
 void DeepseekV41Pipeline::release() noexcept {
-    // A linked stage may return with work queued that the next stage's list waits for: drain every list before any
-    // stage (and its hand-off event) goes away.
+    // Stop the persistent rank workers before their models go away, then drain every list: a linked stage may return
+    // with work queued that the next stage's list waits for.
+    if (ep_workers_) {
+        try { ep_workers_.reset(); } catch (...) {}
+    }
     for (auto& r : rts_) {
         try { r->sync(); } catch (...) {}
     }
@@ -6420,6 +6771,13 @@ void DeepseekV41Pipeline::release() noexcept {
 DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const DeepseekV41PipelineOptions& opt) {
     try {
     const DeepseekV41Config cfg = DeepseekV41Config::from_file(model_dir + "/config.json");
+    if (opt.ep != 1 && opt.ep != 2) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 --ep must be 1 or 2 (got " + std::to_string(opt.ep) + ")");
+    }
+    const bool ep_mode = opt.ep == 2;
+    if (ep_mode && opt.pp > 1) {
+        throw std::runtime_error("Fail-closed: --ep 2 cannot combine with --pp " + std::to_string(opt.pp));
+    }
     yoco_ = ds_yoco_bind(cfg, opt.yoco);
     dec_stats_ = dsv41_parse_env_int("XE_DSV41_DEC_STATS", std::getenv("XE_DSV41_DEC_STATS"), 0, 0, 2);
     std::vector<int> devs = opt.devices;
@@ -6428,6 +6786,12 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
         for (int d = 0; d < nd; ++d) devs.push_back(d);
     }
     if (devs.empty()) throw std::runtime_error("deepseek_v41 pipeline: no Level Zero GPU visible");
+    if (ep_mode) {
+        if (devs.size() < 2) {
+            throw std::runtime_error("Fail-closed: --ep 2 requires 2 devices (found " + std::to_string(devs.size()) + ")");
+        }
+        if (devs.size() > 2) devs.resize(2);
+    }
     for (int d : devs) {
         rts_.push_back(std::make_unique<L0Runtime>(d, rts_.empty() ? nullptr : rts_.front()->context_));
         rts_.back()->force_spirv_ = opt.force_spirv;
@@ -6541,6 +6905,71 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
         in.device_cap.push_back(tot > planning_reserve ? tot - planning_reserve : 0);
     }
     pp_split_ = dsv41_parse_env_int("XE_DSV41_PP_SPLIT", std::getenv("XE_DSV41_PP_SPLIT"), 0, 1, L - 1);
+    if (ep_mode) {
+        if (pp_split_ > 0) throw std::runtime_error("Fail-closed: XE_DSV41_PP_SPLIT cannot combine with --ep 2");
+        // Pure Expert Parallelism: both ranks run the full layer stack with interleaved routed-expert shards. The host
+        // expert-tier budget splits 50/50 across the two ranks (each owns half of the backbone routed experts, no
+        // duplication). Rank 0 additionally runs DSpark MTP with its full MTP expert set when present.
+        uint64_t total_dense = 0, total_expert = 0;
+        for (int l = 0; l < L; ++l) {
+            total_dense += in.layer_dense[(size_t)l];
+            total_expert += in.layer_bytes[(size_t)l] - in.layer_dense[(size_t)l];
+        }
+        if (rts_.size() != 2) throw std::runtime_error("Fail-closed: --ep 2 needs two Level Zero runtimes");
+        uint64_t need_rank[2] = {total_dense + total_expert / 2 + in.first_extra + in.last_extra,
+                                 total_dense + total_expert / 2 + in.first_extra + in.last_extra};
+        if (dspark_has) {
+            uint64_t mtp_dense = 0, mtp_experts = 0;
+            for (const auto& kv : st.tensors()) {
+                if (kv.first.rfind("mtp.", 0) != 0) continue;
+                if (kv.first.find("markov_w1") != std::string::npos || kv.first.find("markov_head.embed") != std::string::npos) continue;
+                if (kv.first.find(".ffn.experts.") != std::string::npos) mtp_experts += kv.second.nbytes;
+                else mtp_dense += kv.second.nbytes;
+            }
+            need_rank[0] += mtp_dense + mtp_experts + (uint64_t)cfg.dspark_n_layers * cfg.window * cfg.head_dim * 2;
+        }
+        uint64_t missing_ep_sum = 0;
+        for (int r = 0; r < 2; ++r) {
+            const uint64_t cap_r = in.device_cap[(size_t)r];
+            if (need_rank[r] > cap_r) missing_ep_sum += need_rank[r] - cap_r;
+        }
+        if (missing_ep_sum == 0 && opt.model.expert_vram_slots >= 0) missing_ep_sum = total_expert;
+        uint64_t host = opt.host_budget_bytes;
+        if (host == 0 && !opt.host_tier_disabled) {
+            const uint64_t avail = ds_host_mem_available_bytes();
+            const uint64_t reserve = std::max<uint64_t>(6ull << 30, avail / 8);
+            const uint64_t auto_cap = avail > reserve ? ((avail - reserve) * 3) / 4 : 0;
+            host = (missing_ep_sum > 0) ? std::min(auto_cap, missing_ep_sum) : auto_cap;
+        }
+        const uint64_t host_each = host / 2;
+        ep_peer_.size = 2;
+        ep_peer_.p2p = L0Runtime::can_access_peer(*rts_[0], *rts_[1]);
+        if (const char* e = std::getenv("XE_PP_NO_P2P"); e && *e && std::string(e) != "0") ep_peer_.p2p = false;
+        for (int r = 0; r < 2; ++r) {
+            DeepseekV41Options o = opt.model;
+            o.layer_begin = 0;
+            o.layer_end = L;
+            o.device = devs[(size_t)r];
+            o.ep_size = 2;
+            o.ep_rank = r;
+            o.ep_peer = &ep_peer_;
+            o.load_dspark = (r == 0) && opt.model.load_dspark;   // DSpark MTP runs on rank 0 only
+            o.host_tier_disabled = opt.host_tier_disabled || opt.model.host_tier_disabled;
+            if (!o.host_tier_disabled && o.expert_host_slots < 0 && missing_ep_sum > 0) {
+                o.expert_host_bytes = host_each;
+                o.host_tier_disabled = o.expert_host_bytes == 0;
+            }
+            if (!o.moe_hot_profile.empty()) o.moe_hot_profile += ".ep" + std::to_string(r);
+            stages_.push_back(std::make_unique<DeepseekV41Model>(*rts_[(size_t)r], model_dir, o));
+            stage_dev_.push_back(devs[(size_t)r]);
+        }
+        ep_mode_ = true;
+        for (auto& s : stages_) s->link_ep_peers();
+        ep_workers_ = std::make_unique<Dsv41EpWorkers>(&ep_peer_);
+        std::fprintf(stderr, "[dsv41-ep] 2 ranks, full %d-layer stack on 2 GPUs, routed experts split e%%2, AllReduce: %s\n",
+                     L, ep_peer_.p2p ? "P2P peer-store/tiled d2d" : "host-USM staging (no peer access or XE_PP_NO_P2P=1)");
+        return;
+    }
     plan_ = ds_plan_pipeline(in, opt.pp, pp_split_);
     if (pp_split_ > 0) {
         ds_yoco_check_stages(cfg, yoco_, plan_.begin, plan_.end, opt.model.max_seq_len);
@@ -6658,10 +7087,20 @@ int DeepseekV41Pipeline::forward_ex(const std::vector<int32_t>& tokens, int star
     }
     const auto t0 = std::chrono::steady_clock::now();
     int tok = -1;
-    for (size_t k = 0; k < stages_.size(); ++k)
-        tok = stages_[k]->forward_stage_ex(tokens, start_pos, stages_.size() > 1 ? &io_ : nullptr,
-                                           k + 1 == stages_.size() ? logits : nullptr,
-                                           phase, k + 1 == stages_.size() ? out_mode : DsOutputMode::None);
+    if (ep_mode_) {
+        // Both ranks run the same full layer stack concurrently on persistent workers; rank 0 owns the output head
+        // and DSpark, rank 1 skips the head (but still records verify spans for rollback).
+        ep_parallel([&] {
+            tok = stages_[0]->forward_stage_ex(tokens, start_pos, nullptr, logits, phase, out_mode);
+        }, [&] {
+            (void)stages_[1]->forward_stage_ex(tokens, start_pos, nullptr, nullptr, phase, DsOutputMode::None);
+        });
+    } else {
+        for (size_t k = 0; k < stages_.size(); ++k)
+            tok = stages_[k]->forward_stage_ex(tokens, start_pos, stages_.size() > 1 ? &io_ : nullptr,
+                                               k + 1 == stages_.size() ? logits : nullptr,
+                                               phase, k + 1 == stages_.size() ? out_mode : DsOutputMode::None);
+    }
     if (step) dec_step_end(start_pos, S, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), before);
     return tok;
 }
@@ -6712,6 +7151,30 @@ int DeepseekV41Pipeline::prefill(const std::vector<int32_t>& prompt, int chunk_s
     const std::vector<int> yoco_from = ds_yoco_layer_from(config(), n_prompt, yoco_);
     const std::vector<int>* layer_from = yoco_from.empty() ? nullptr : &yoco_from;
     int tok = -1;
+    if (ep_mode_) {
+        // Both ranks process every prompt chunk concurrently (same tokens/positions, peer AllReduce in each layer);
+        // rank 0 runs the output head on the last chunk and seeds DSpark from its prefill hidden taps.
+        const int chunks = 1 + (n_prompt - 1) / cs;
+        for (int chunk = 0; chunk < chunks; ++chunk) {
+            if (should_abort && should_abort()) return -1;
+            const int pos = chunk * cs;
+            const int n = std::min(cs, n_prompt - pos);
+            const std::vector<int32_t> toks(prompt.begin() + pos, prompt.begin() + pos + n);
+            const bool output = chunk == chunks - 1;
+            ep_parallel([&] {
+                tok = stages_[0]->forward_stage_ex(toks, pos, nullptr, output ? logits : nullptr, DsExecPhase::Prefill,
+                                                   output ? DsOutputMode::Last : DsOutputMode::None, layer_from);
+            }, [&] {
+                (void)stages_[1]->forward_stage_ex(toks, pos, nullptr, nullptr, DsExecPhase::Prefill, DsOutputMode::None, layer_from);
+            });
+            if (seed_dspark && has_dspark()) {
+                const int end = pos + n;
+                if (end > n_prompt - win) dspark_seed_prefill(end);
+            }
+        }
+        for (auto& s : stages_) s->end_prefill_loan(/*rehydrate=*/true);
+        return tok;
+    }
     // Diagonal wavefront: stage k handles chunk tick-k. Hand off host state only
     // after joining the previous diagonal. A slot is reused once its chunk exits
     // the final stage; large prompt handoffs need not stay allocated for decode.
@@ -6750,23 +7213,44 @@ int DeepseekV41Pipeline::prefill(const std::vector<int32_t>& prompt, int chunk_s
 
 void DeepseekV41Pipeline::rollback(int keep_pos) {
     dec_steps_.commit(keep_pos);
+    if (ep_mode_) {
+        ep_parallel([&] { stages_[0]->rollback(keep_pos); }, [&] { stages_[1]->rollback(keep_pos); });
+        return;
+    }
     for (auto& s : stages_) s->rollback(keep_pos);
 }
 
 void DeepseekV41Pipeline::reset() {
+    if (ep_mode_) {
+        ep_parallel([&] { stages_[0]->reset(); }, [&] { stages_[1]->reset(); });
+        return;
+    }
     for (auto& s : stages_) s->reset();
 }
 
 std::string DeepseekV41Pipeline::describe() const {
-    std::string s = "pipeline " + std::to_string(stages_.size()) + " stage(s) | cpu: " + cpu_cache_info().summary();
-    for (size_t k = 0; k < stages_.size(); ++k) {
-        char b[160];
-        std::snprintf(b, sizeof(b), "\n  stage %zu: device %d, layers %d-%d, %.1f / %.1f GiB (%s): ", k, stage_dev_[k],
-                      plan_.begin[k], plan_.end[k] - 1, plan_.need[k] / 1073741824.0, plan_.cap[k] / 1073741824.0,
-                      plan_.resident[k] ? "resident" : "offload");
-        s += b + stages_[k]->describe();
+    std::string s;
+    if (ep_mode_) {
+        s = "pipeline " + std::to_string(stages_.size()) + " EP ranks (--ep 2, full layer stack each) | cpu: " +
+            cpu_cache_info().summary();
+        for (size_t k = 0; k < stages_.size(); ++k) {
+            char b[160];
+            std::snprintf(b, sizeof(b), "\n  rank %zu: device %d, layers 0-%d, expert shard e%%2==%zu, DSpark %s: ", k,
+                          stage_dev_[k], config().n_layers - 1, k, k == 0 ? "on rank 0" : "off");
+            s += b + stages_[k]->describe();
+        }
+        s += std::string("\n  routed AllReduce: ") + (ep_peer_.p2p ? "P2P peer-store/tiled d2d" : "host-USM staging");
+    } else {
+        s = "pipeline " + std::to_string(stages_.size()) + " stage(s) | cpu: " + cpu_cache_info().summary();
+        for (size_t k = 0; k < stages_.size(); ++k) {
+            char b[160];
+            std::snprintf(b, sizeof(b), "\n  stage %zu: device %d, layers %d-%d, %.1f / %.1f GiB (%s): ", k, stage_dev_[k],
+                          plan_.begin[k], plan_.end[k] - 1, plan_.need[k] / 1073741824.0, plan_.cap[k] / 1073741824.0,
+                          plan_.resident[k] ? "resident" : "offload");
+            s += b + stages_[k]->describe();
+        }
+        if (stages_.size() > 1) s += std::string("\n  stage hand-off: ") + (peer_p2p_ ? "P2P" : "pinned host");
     }
-    if (stages_.size() > 1) s += std::string("\n  stage hand-off: ") + (peer_p2p_ ? "P2P" : "pinned host");
     const DeepseekV41Config& c = config();
     const int yb = ds_yoco_boundary(c);
     if (yoco_.keep > 0 && yb < c.n_layers) {

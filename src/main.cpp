@@ -6895,6 +6895,10 @@ static void print_usage() {
         "                                weights, --moe-cache-slots (per stage), --kv-quant int8|int4, the prefix cache and --max-concurrent. Rejects --tp > 1,\n"
         "                                --loop, --dflash and --mtp-k > 0. Default split balances resident bytes (non-expert bytes with the cache on).\n"
         "  --pp-split a[,b..]            First layer of stages 1..N-1 (N-1 increasing indices) instead of the balanced split.\n"
+        "  --ep N                        DeepSeek-V4.1 only: pure expert parallelism, N = 1|2 (default 1; env XE_DSV41_EP). --ep 2 runs the full\n"
+        "                                layer stack on 2 GPUs (--devices csv of 2, or first 2 visible), each owning routed experts e%%2==rank with\n"
+        "                                no expert duplication in VRAM/RAM, and all-reduces the routed MoE partial over P2P each layer. DSpark\n"
+        "                                MTP runs on rank 0. Rejects --pp > 1, --pp-split and --tp > 1.\n"
         "  --pp auto                     Zero-config topology for Qwen4 MoE, picked from each GPU's real VRAM (the candidates are --devices, default\n"
         "                                all visible GPUs): pp 1 when the model fits one GPU; else the fewest GPUs that hold it resident, split in\n"
         "                                proportion to usable VRAM (a 30.3 GiB and a 22.5 GiB card get 57 : 43); else every candidate GPU runs a\n"
@@ -7155,6 +7159,8 @@ static int run_main(int argc, char** original_argv) {
     bool pp_set = false;        // --pp was given
     bool pp_auto = false;       // --pp auto (or --devices all without --pp/--tp): the planner picks pp, the split and the expert cache
     std::string pp_split_arg;   // --pp-split a[,b..]: first layer of stages 1..pp-1; empty = balance resident bytes
+    std::string ep_arg;         // --ep N (DeepSeek-V4.1 pure expert parallelism, 1|2); env XE_DSV41_EP
+    int ep_size = 1;
     std::vector<std::string> engram_dirs;        // deepseek_v41: --engram-dir (repeatable)
     std::string engram_format_arg = "auto";      // deepseek_v41: --engram-format auto|fp8|lm4
     int expert_vram_slots = -1;                  // deepseek_v41: --expert-vram-slots N (per stage)
@@ -7333,6 +7339,7 @@ static int run_main(int argc, char** original_argv) {
             else { pp_size = parse_int(a, v); pp_auto = false; pp_set = true; }
         }
         else if (a == "--pp-split") pp_split_arg = next_val(a, i);
+        else if (a == "--ep") ep_arg = next_val(a, i);
         else if (a == "--engram-dir") engram_dirs.push_back(next_val(a, i));
         else if (a == "--engram-format") engram_format_arg = next_val(a, i);
         else if (a == "--expert-vram-slots") expert_vram_slots = parse_int(a, next_val(a, i));
@@ -7578,6 +7585,7 @@ static int run_main(int argc, char** original_argv) {
     if (repl_mode) serve_mode = true;
 
     if (device_idx < 0) throw std::runtime_error("--device must be >= 0");
+    ep_size = xe2::dsv41_ep_parse_flag(ep_arg, std::getenv("XE_DSV41_EP"));
     // Validate the topology CSVs before any model or GPU work so a typo in --devices / --pp-split fails
     // immediately instead of after the checkpoint has been opened.
     if (!devices_csv.empty() && devices_csv != "all") (void)parse_csv_ints_named(devices_csv, "--devices");
@@ -7698,7 +7706,7 @@ static int run_main(int argc, char** original_argv) {
         if (moe_cache.enabled && tp_size > 1) {
             throw std::runtime_error("--moe-cache-slots supports --tp 1 only: the cache plans expert residency per card");
         }
-        if (devices_csv == "all" && !pp_set && tp_size == 1) pp_auto = true;   // `--devices all` alone: use every GPU the model needs
+        if (devices_csv == "all" && !pp_set && tp_size == 1 && ep_size == 1) pp_auto = true;   // `--devices all` alone: use every GPU the model needs
         if (pp_auto && tp_size > 1) throw std::runtime_error("--pp auto cannot combine with --tp > 1: a pipeline stage is one GPU");
         if (pp_auto && want_loop) throw std::runtime_error("--pp auto cannot combine with --loop: the loop adapter needs one engine (use --pp 1)");
         if (pp_auto && !pp_split_arg.empty()) throw std::runtime_error("--pp-split needs --pp N with N >= 2 (--pp auto computes the split)");
@@ -7769,6 +7777,24 @@ static int run_main(int argc, char** original_argv) {
                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text" || qwen4_dense_type);
     const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4"); // --tp, --max-concurrent, --dflash
     const bool dsv41_type = (model_type == "deepseek_v41" || model_type == "deepseek_v41_text");
+    if (ep_size > 1) {
+        if (!dsv41_type) {
+            throw std::runtime_error("Fail-closed: --ep 2 is supported on DeepSeek-V4.1 only (got model_type=" + model_type + ")");
+        }
+        if (!pp_split_arg.empty()) throw std::runtime_error("Fail-closed: --ep 2 cannot combine with --pp-split");
+        if (device_set && devices_csv.empty()) {
+            throw std::runtime_error("Fail-closed: --ep 2 runs on two GPUs; pass --devices <a,b> instead of --device");
+        }
+        int ep_nd = 0;
+        bool ep_explicit = false;
+        if (!devices_csv.empty() && devices_csv != "all") {
+            ep_nd = (int)parse_csv_ints_named(devices_csv, "--devices").size();
+            ep_explicit = true;
+        } else {
+            ep_nd = (int)xe2::L0Runtime::probe_devices().size();
+        }
+        (void)xe2::dsv41_ep_validate(ep_size, pp_auto ? 2 : pp_size, tp_size, ep_nd, ep_explicit);
+    }
     if (!dsv41_type && (!engram_dirs.empty() || engram_format_arg != "auto" || expert_vram_slots != -1 || moe_cache_bias > 0.0f || moe_host_off)) {
         throw std::runtime_error("--engram-dir / --engram-format / --expert-vram-slots / --moe-cache-bias / --moe-host-gb off are DeepSeek-V4.1 only (got model_type=" + model_type + ")");
     }
@@ -8532,15 +8558,21 @@ static int run_main(int argc, char** original_argv) {
     if (dsv41_type) {
         xe2::DeepseekV41PipelineOptions po;
         po.force_spirv = force_spirv;
-        if (pp_auto || (!pp_set && !device_set && devices_csv.empty())) po.pp = 0;
-        else po.pp = pp_size;
-        if (devices_csv == "all") {
-            const int nd = (int)xe2::L0Runtime::probe_devices().size();
-            for (int d = 0; d < nd; ++d) po.devices.push_back(d);
-        } else if (!devices_csv.empty()) {
-            po.devices = split_csv(devices_csv, "--devices");
-        } else if (po.pp == 1) {
-            po.devices = {device_idx};
+        po.ep = ep_size;
+        if (ep_size > 1) {
+            po.pp = 1;
+            if (!devices_csv.empty() && devices_csv != "all") po.devices = split_csv(devices_csv, "--devices");
+        } else {
+            if (pp_auto || (!pp_set && !device_set && devices_csv.empty())) po.pp = 0;
+            else po.pp = pp_size;
+            if (devices_csv == "all") {
+                const int nd = (int)xe2::L0Runtime::probe_devices().size();
+                for (int d = 0; d < nd; ++d) po.devices.push_back(d);
+            } else if (!devices_csv.empty()) {
+                po.devices = split_csv(devices_csv, "--devices");
+            } else if (po.pp == 1) {
+                po.devices = {device_idx};
+            }
         }
         po.host_tier_disabled = moe_host_off;
         if (!moe_host_off && moe_cache.host_gb > 0.0) po.host_budget_bytes = (uint64_t)(moe_cache.host_gb * 1073741824.0);
