@@ -1795,7 +1795,8 @@ struct Glm5NextModel::Impl {
         host_clock_hand = host_free_cursor;
         HostSlot& vs = host_slots[(size_t)p.slot];
         if (vs.occupied) {
-            host_slot_map.erase(vs.key);
+            auto it = host_slot_map.find(vs.key);
+            if (it != host_slot_map.end() && it->second == p.slot) host_slot_map.erase(it);
             host_bytes -= slab_slot_stride;
             vs.occupied = false;
             ++stat_evictions;
@@ -1969,7 +1970,7 @@ struct Glm5NextModel::Impl {
             const bool had_victim = victim.slot >= 0;
             if (had_victim) {
                 const int ram_idx = ram_hit_at_miss[mi];
-                if (transactional_swap && ram_idx >= 0) {
+                if (transactional_swap && ram_idx >= 0 && host_slot_map.find(victim.key) == host_slot_map.end()) {
                     const HostHitInfo& rh = ram_hits[(size_t)ram_idx];
                     swap_pairs.push_back({s, rh.hslot, ram_idx, mi, victim});
                     ram_paired[(size_t)ram_idx] = 1;
@@ -2205,7 +2206,9 @@ struct Glm5NextModel::Impl {
             const size_t chunk_cap = (size_t)std::max(1, stage_cap_slots);
             ze_kernel_handle_t k_repack = gpu_repack_ok ? k_.exl3_repack_expert : nullptr;
             const bool pipelined = cold_pipe_ && use_bcs && gpu_repack_ok && k_repack != nullptr && h_raw_lanes_ == 2;
-            const bool host_populate = host_cap_slots > 0 && !opt.host_tier_disabled;
+            // In exclusive mode a cold expert loaded into VRAM must NOT also occupy a host slot (otherwise
+            // VRAM+RAM hold duplicate copies and lose half the host capacity). Only inclusive mode mirrors here.
+            const bool host_populate = host_cap_slots > 0 && !opt.host_tier_disabled && !host_tier_.erase_host_on_promote();
             struct PopCand { int dev_slot; int host_slot; };
             std::vector<PopCand> pop_cands;
             ze_event_handle_t last_repack_ev = nullptr;
