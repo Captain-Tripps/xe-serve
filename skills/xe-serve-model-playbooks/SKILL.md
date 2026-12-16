@@ -11,6 +11,7 @@ Load **only** the row for the checkpoint/architecture in front of you. Then load
 
 | Model family / variant | Focused playbook | Use when |
 |---|---|---|
+| **Large MoE Shared Playbook (`100B–1T+`)** | `large-moe-shared.md` | **Read FIRST for any large MoE**: 7 shared Day-0 Xe2 pillars (exclusive 3-tier slab, BCS overlap, GPU EXL3 repack, 5-launch batched slab MoE, grouped prefill, 128-GRF, `--pp auto`) + cross-architecture matrix |
 | Qwen4-35B-A3B MoE + GDN/QSA + PLE + Vision | `qwen4/35b-a3b.md` | Qwen4 EXL3/XeBit, MTP/DFlash/Glimpse, 1M context, TP/PP/EP, vision, small-card expert offload |
 | Qwen4-27B dense or dense/hybrid variant | `qwen4/27b.md` | Day-0 dense bring-up, XMX L2-strip prefill, per-card KV/VRAM fit |
 | DeepSeek-V4.1-Flash `763B 1214` / `748B 1017` | `deepseek/v41-flash.md` | CED/YOCO, shared KV, Engram shards, EXL3 bpw selection, DSpark, `--pp auto`, MoE host/NVMe offload |
