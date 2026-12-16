@@ -2748,17 +2748,18 @@ struct Glm5NextModel::Impl {
     void link_push(int M, Glm5StageState* io) {
         const size_t bytes = (size_t)M * kHc * (size_t)cfg.hidden * 2;
         io->via_p2p = false;
-        Impl& nx = *link_next_->impl_;
-        if (M > kSmallRows && link_producer_ && nx.link_consumer_.load() && nx.x_hc_link != nullptr &&
-            nx.x_hc_link_bytes >= bytes) {
-            if (link_pending_) rt.event_host_sync(link_free_ev_);
-            link_pending_ = true;
-            rt.event_host_reset(link_ready_ev_);
-            rt.event_host_reset(link_free_ev_);
-            rt.d2d(nx.x_hc_link, x_hc, bytes);
-            rt.ccs_barrier_signal(link_ready_ev_);
-            io->via_p2p = true;
-            return;
+        if (M > kSmallRows && link_producer_ && link_next_ != nullptr) {
+            Impl& nx = *link_next_->impl_;
+            if (nx.link_consumer_.load() && nx.x_hc_link != nullptr && nx.x_hc_link_bytes >= bytes) {
+                if (link_pending_) rt.event_host_sync(link_free_ev_);
+                link_pending_ = true;
+                rt.event_host_reset(link_ready_ev_);
+                rt.event_host_reset(link_free_ev_);
+                rt.d2d(nx.x_hc_link, x_hc, bytes);
+                rt.ccs_barrier_signal(link_ready_ev_);
+                io->via_p2p = true;
+                return;
+            }
         }
         if (io->h_pinned && io->h_pinned_elems >= bytes / 2) {
             rt.d2h(io->h_pinned, x_hc, bytes);
