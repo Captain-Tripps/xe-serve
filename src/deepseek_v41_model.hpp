@@ -300,7 +300,34 @@ public:
     // layer_from (prefill chunks only): ds_yoco_layer_from() of the whole prompt. A layer runs the rows of this call at
     // or after its entry; every stage is still called for every chunk, in order.
     int forward_stage_ex(const std::vector<int32_t>& tokens, int start_pos, DsStageState* io, std::vector<float>* logits,
-                         DsExecPhase phase, DsOutputMode out_mode, const std::vector<int>* layer_from = nullptr);
+                         DsExecPhase phase, DsOutputMode out_mode, const std::vector<int>* layer_from = nullptr,
+                         const std::function<bool()>* abort_fn = nullptr);
+    // Compact host-RAM checkpoint of the stage's non-KV-table state (sliding-window rings, partial compressor
+    // accumulators, DSpark window rings, Engram token history, exported row counts) at `pos_`. Large compressed KV
+    // and indexer key tables stay in VRAM at 0..pos_/r-1 and are reused in place along the same token lineage.
+    struct StagePrefixSnap {
+        int pos = 0;
+        int lb = 0, le = 0;
+        bool has_dspark = false;
+        std::vector<uint8_t> win_kv;       // [(le - lb), window, head_dim] bf16
+        struct CompState {
+            int layer = 0;
+            std::vector<uint8_t> kv;       // [ratio, head_dim] fp32
+            std::vector<uint8_t> sc;       // [ratio, head_dim] fp32
+        };
+        std::vector<CompState> comp;
+        std::vector<uint8_t> dspark_win_kv; // [dspark_n_layers, window, head_dim] bf16
+        std::vector<int64_t> ehash_history;
+        std::unordered_map<int, int> exported;
+        uint64_t bytes() const {
+            uint64_t b = win_kv.size() + dspark_win_kv.size() + ehash_history.size() * sizeof(int64_t);
+            for (const auto& c : comp) b += c.kv.size() + c.sc.size();
+            return b;
+        }
+    };
+    StagePrefixSnap capture_prefix_snapshot();
+    void restore_prefix_snapshot(const StagePrefixSnap& snap);
+    int pos() const { return pos_; }
     // Lossless rollback after a multi-token verify call at last_verify_start_pos_ to keep_pos.
     void rollback(int keep_pos);
     // DSpark speculative drafter (available on the last stage when mtp.* weights are loaded).
@@ -1053,8 +1080,24 @@ public:
     int forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits, bool all_logits = false);
     int forward_ex(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits,
                    DsExecPhase phase, DsOutputMode out_mode);
+    struct PrefixSnap {
+        int pos = 0;
+        bool has_dspark = false;
+        std::vector<DeepseekV41Model::StagePrefixSnap> stages;
+        uint64_t bytes() const {
+            uint64_t b = 0;
+            for (const auto& s : stages) b += s.bytes();
+            return b;
+        }
+    };
     int prefill(const std::vector<int32_t>& prompt, int chunk_size, std::vector<float>* logits,
                 bool seed_dspark = false, std::function<bool()> should_abort = nullptr);
+    int prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk_size, std::vector<float>* logits,
+                     bool seed_dspark = false, std::function<bool()> should_abort = nullptr,
+                     bool skip_output = false);
+    PrefixSnap capture_prefix_snapshot();
+    void restore_prefix_snapshot(const PrefixSnap& snap);
+    bool yoco_compact() const { return yoco_.keep > 0 && yoco_.mode == DsYocoMode::Compact; }
     void rollback(int keep_pos);
     bool ep2() const { return ep_mode_; }
     bool has_dspark() const { return !stages_.empty() && output_model().has_dspark(); }

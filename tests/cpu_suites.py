@@ -205,6 +205,7 @@ SUITES = [
     cpp("test_llama_decode_splits_cpu", flags=PTHREAD),
     cpp("test_llama_kv_i8_cpu"),
     cpp("test_gemma4_prefix_cache_cpu"),
+    cpp("test_lineage_prefix_cache_cpu"),
     cpp("test_xe_core_cpu"),
     cpp("test_quickstart_and_mem_summary_cpu"),
     cpp("test_launcher_catalog_cpu"),

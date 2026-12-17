@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.16.1] - 2026-12-17
+
+> **Bit-exact (`ndiff = 0`) prefix caching ON by default for DeepSeek-V4.1-Flash, GLM-5.3-Flash & Llama/Qwen3 dense + HTTP anti-`408` / SSE keep-alive / mid-prefill cancel hardening — reuses `v0.16.0` kernel pack.** `v0.16.1` has zero `.cl` changes and reuses `xe-serve-kernels-v0.16.0.tar.gz` (SHA-256 `426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899`). Upgrade steps: [`docs/AGENT-UPGRADE-v0.16.1.md`](docs/AGENT-UPGRADE-v0.16.1.md).
+
+### Added
+- **Bit-exact (`ndiff = 0`) lineage prefix caching ON by default for DeepSeek-V4.1-Flash & GLM-5.3-Flash (`src/lineage_prefix_cache.hpp`, `src/deepseek_v41_model.hpp`, `src/deepseek_v41_model.cpp`, `src/glm5_next_engine.hpp`, `src/glm5_next_engine.cpp`, `src/main.cpp`, `tests/test_lineage_prefix_cache_cpu.cpp`):**
+  - Keeps large compressed KV / sparse MLA KV tables in VRAM (`0` extra VRAM) while checkpointing compact sliding-window / KDA / compressor / DSpark / MTP ring states (`~5.5 MiB` on DeepSeek-V4.1, `~85 MiB` on GLM-5.3) in host RAM (`512 MiB` default budget, `--prefix-cache-mb`, opt-out `--no-prefix-cache`).
+  - Automatic breakpoints at shared system+tools prefixes (`>= 1024` tokens) and right before trailing `<think>` open tokens (`prompt_len - 1`) so agent harnesses that strip `<think>...</think>` across turns still achieve ~99.99% prefix-cache hits on Turn 2+, alongside zero-copy live turn-end continuations. Works on `--pp 1/2` and `--ep 2`; fails closed on approximate `--yoco-prefill-mode compact` or aborted prefills.
+  - **Verified live on `2× Arc Pro B70` + `64 GB RAM` + Gen4 NVMe (`--moe-host-gb 42`, real model-card sampling `T=1.0, P=0.95`, `ndiff = 0` greedy bit-exact parity vs `--no-prefix-cache`):**
+    - **DeepSeek-V4.1-Flash (`763B` `1214` EXL3 `2.5bpw` + FP8 Engram, `--pp auto`, `--dspark 5`, `--yoco-prefill-keep auto`):** `34,266`-token streaming Turn 1 (`25.36 s` TTFT, `1,351.6 tok/s`, `1` SSE keep-alive) → Turn 2 (`<think>` stripped): **`34,265 / 34,289` cached (`99.93%`)**, **`1.65 s` TTFT (`15.4×` faster)**; cross-session system-prefix hit `3,161 / 3,177` (`1.33 s`); greedy `ndiff = 0` (`4,698 / 4,734` cached).
+    - **GLM-5.3-Flash (`318B` EXL3 `2.5bpw` + Layer-45 MTP `K=2`, `--pp auto`):** `18,957`-token streaming Turn 1 (`16.48 s` TTFT, `1,150.4 tok/s`, `1` SSE keep-alive) → Turn 2 (`<think>` stripped): **`18,956 / 18,980` cached (`99.87%`)**, **`0.94 s` TTFT (`17.5×` faster)**, `71.8%` MTP acceptance; greedy `ndiff = 0` (`4,671 / 4,707` cached).
+- **Default-on live-slot prefix caching for Llama-3.1/3.3 & Qwen3 dense (`src/main.cpp`, `src/agent_launcher.hpp`):** reuses any common prefix in VRAM (`cached_tokens` + `/v1/capabilities` `"prefix_cache": true`).
+
+### Fixed
+- **HTTP anti-`408`, WiFi backpressure & SSE streaming resilience (`src/http_server.hpp`, `src/http_server.cpp`, `src/http_connection.hpp`, `src/http_sse.hpp`):**
+  - Raised default `--header-timeout` (`15s -> 60s`), `--keep-alive-timeout` (`15s -> 60s`), `SO_RCVTIMEO`/`SO_SNDTIMEO` (`30s -> 60s`), and HTTP read buffer (`4 KiB -> 64 KiB`), and enabled TCP `SO_KEEPALIVE` (`30s/10s/3`) to eliminate spurious `408 Request Timeout` errors on large agent prompts over WiFi/congested links.
+  - Lowered default `--sse-keep-alive-interval` (`30s -> 15s`) and hardened partial non-blocking heartbeat writes so momentary send-buffer backpressure drains cleanly instead of closing the stream.
+  - Added per-layer mid-prefill client-disconnect abort checks in DeepSeek-V4.1-Flash and GLM-5.3-Flash (`--pp 1/2`) so cancelled long prefills release the GPU immediately.
+
 ## [0.16.0] - 2026-12-17
 
 > **GLM-5.3-Flash (`318B`) native engine + 100% bit-exact (`ndiff = 0`) `33.06 tok/s` DeepSeek-V4.1-Flash (`763B`) + `--ep 2` pure expert parallelism + universal 8-family wait/footprint fixes + 2×–3× faster C++/Docker builds + `xe-serve-rig-advisor`, new kernel pack required.** `v0.16.0` needs `xe-serve-kernels-v0.16.0.tar.gz`, SHA-256 `426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899`: `99` required files (`33` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; the 34th module `qwen3_verify_shared_kv` is optional, `102` files total). Only the 5 changed/added modules (`glm5_next_ops`, `glm5_next_ops_decode128`, `deepseek_v41_ops`, `deepseek_v41_ops_decode128`, `exl3_dense_prefill_l2`) were rebuilt (`0 B` spill on `bmg_g21` and `bmg_g31`); the other 28 modules remain byte-identical to `v0.15.0` (`2,706` identical kernels, `0` unexpected diffs). Upgrade steps: [`docs/AGENT-UPGRADE-v0.16.0.md`](docs/AGENT-UPGRADE-v0.16.0.md). Every speed figure below uses real model-card sampling unless it says `ndiff`.

@@ -5818,7 +5818,8 @@ struct Glm5NextModel::Impl {
     }
 
     int forward_impl(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
-                     std::vector<float>* logits, bool all_logits, bool skip_logits) {
+                     std::vector<float>* logits, bool all_logits, bool skip_logits,
+                     const std::function<bool()>* abort_fn = nullptr) {
         const int M = (int)tokens.size();
         need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
         need(start_pos >= 0 && start_pos + M <= opt.max_seq_len, "forward outside max_seq");
@@ -5896,7 +5897,16 @@ struct Glm5NextModel::Impl {
         for (int i = 0; i < M; ++i) ph[i] = start_pos + i;
         rt.h2d(positions, ph, (size_t)M * 4);
         if (prof_on(M)) prof_rows_ += (uint64_t)M;
-        for (int l = lb; l < le; ++l) layer_forward(l, layers[(size_t)l], M, start_pos);
+        for (int l = lb; l < le; ++l) {
+            if (abort_fn && *abort_fn && ep_size_ <= 1 && M > 64 && (*abort_fn)()) {
+                rt.sync();
+                release_direct();
+                rollback_snapshot_this_call_ = false;
+                snap_valid_ = false;
+                return -2;
+            }
+            layer_forward(l, layers[(size_t)l], M, start_pos);
+        }
         if (le != cfg.layers) {
             prof_begin(M);
             link_push(M, io);
@@ -6002,6 +6012,110 @@ struct Glm5NextModel::Impl {
         }
         rt.sync();
     }
+
+    Glm5NextModel::StagePrefixSnap capture_prefix_snapshot_impl() {
+        Glm5NextModel::StagePrefixSnap snap;
+        snap.lb = lb;
+        snap.le = le;
+        snap.has_mtp = mtp_on_ && mtp_capture_;
+        const int qd = cfg.linear_qkv_dim();
+        const size_t kda_state_b = (size_t)cfg.linear_num_heads * 128u * 128u * 4u;
+        const size_t conv_b = (size_t)16u * 3u * (size_t)qd * 2u;
+        const int D = cfg.index_head_dim;
+        size_t n_kda = 0, n_sparse = 0;
+        for (int l = lb; l < le; ++l) {
+            if (cfg.is_linear_attention(l)) ++n_kda;
+            else ++n_sparse;
+        }
+        snap.kda.resize(n_kda);
+        snap.sparse.resize(n_sparse);
+        size_t ki = 0, si = 0;
+        for (int l = lb; l < le; ++l) {
+            if (cfg.is_linear_attention(l)) {
+                auto& s = kda_state[(size_t)l];
+                auto& dst = snap.kda[ki++];
+                dst.layer = l;
+                dst.state.resize(kda_state_b);
+                dst.conv_ring.resize(conv_b);
+                rt.d2h(dst.state.data(), s.state, kda_state_b);
+                rt.d2h(dst.conv_ring.data(), s.conv_ring, conv_b);
+            } else {
+                auto& s = sparse_state[(size_t)l];
+                auto& dst = snap.sparse[si++];
+                dst.layer = l;
+                dst.compressed_rows = s.compressed_rows;
+                dst.tail_len = s.tail_len;
+                if (s.tail_len > 0) {
+                    const size_t kb = (size_t)s.tail_len * (size_t)D * 2u;
+                    const size_t gb = (size_t)s.tail_len * (size_t)D * 4u;
+                    dst.stage_k.resize(kb);
+                    dst.stage_g.resize(gb);
+                    rt.d2h(dst.stage_k.data(), s.stage_k, kb);
+                    rt.d2h(dst.stage_g.data(), s.stage_g, gb);
+                }
+            }
+        }
+        if (snap.has_mtp && mtp_ring_ != nullptr) {
+            const size_t mb = (size_t)mtp_seq_.ring_rows() * (size_t)cfg.hidden * 2u;
+            snap.mtp_ring.resize(mb);
+            rt.d2h(snap.mtp_ring.data(), mtp_ring_, mb);
+        }
+        rt.sync();
+        return snap;
+    }
+
+    void restore_prefix_snapshot_impl(const Glm5NextModel::StagePrefixSnap& snap) {
+        if (snap.lb != lb || snap.le != le) {
+            throw std::runtime_error("Fail-closed: glm5_next prefix snapshot stage mismatch");
+        }
+        const int qd = cfg.linear_qkv_dim();
+        const size_t kda_state_b = (size_t)cfg.linear_num_heads * 128u * 128u * 4u;
+        const size_t conv_b = (size_t)16u * 3u * (size_t)qd * 2u;
+        const int D = cfg.index_head_dim;
+        for (const auto& src : snap.kda) {
+            if (src.layer < lb || src.layer >= le || !cfg.is_linear_attention(src.layer) ||
+                src.state.size() != kda_state_b || src.conv_ring.size() != conv_b) {
+                throw std::runtime_error("Fail-closed: glm5_next prefix snapshot KDA mismatch");
+            }
+            auto& s = kda_state[(size_t)src.layer];
+            rt.h2d(s.state, src.state.data(), kda_state_b);
+            rt.h2d(s.conv_ring, src.conv_ring.data(), conv_b);
+            rt.sync();
+        }
+        for (const auto& src : snap.sparse) {
+            if (src.layer < lb || src.layer >= le || cfg.is_linear_attention(src.layer) ||
+                src.tail_len < 0 || src.tail_len >= cfg.index_kpool) {
+                throw std::runtime_error("Fail-closed: glm5_next prefix snapshot sparse mismatch");
+            }
+            auto& s = sparse_state[(size_t)src.layer];
+            s.compressed_rows = src.compressed_rows;
+            s.tail_len = src.tail_len;
+            if (src.tail_len > 0) {
+                const size_t kb = (size_t)src.tail_len * (size_t)D * 2u;
+                const size_t gb = (size_t)src.tail_len * (size_t)D * 4u;
+                if (src.stage_k.size() != kb || src.stage_g.size() != gb) {
+                    throw std::runtime_error("Fail-closed: glm5_next prefix snapshot sparse tail size mismatch");
+                }
+                rt.h2d(s.stage_k, src.stage_k.data(), kb);
+                rt.h2d(s.stage_g, src.stage_g.data(), gb);
+                rt.sync();
+            }
+        }
+        if (mtp_on_ && snap.has_mtp && !snap.mtp_ring.empty() && mtp_ring_ != nullptr) {
+            const size_t mb = (size_t)mtp_seq_.ring_rows() * (size_t)cfg.hidden * 2u;
+            if (snap.mtp_ring.size() != mb) {
+                throw std::runtime_error("Fail-closed: glm5_next prefix snapshot MTP ring size mismatch");
+            }
+            rt.h2d(mtp_ring_, snap.mtp_ring.data(), mb);
+            rt.sync();
+        }
+        // Complete all host-to-device uploads before returning (caller owns snap buffers).
+        rt.sync();
+        snap_valid_ = false;
+        rollback_snapshot_this_call_ = false;
+        mtp_cache_pos_ = -1;
+        if (mtp_on_) mtp_reset_indexer_state();
+    }
 };
 
 // ------------------------------------------------------------------------------------------------------------
@@ -6089,8 +6203,17 @@ int Glm5NextModel::forward(const std::vector<int32_t>& tokens, int start_pos, st
 }
 
 int Glm5NextModel::forward_stage(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
-                                 std::vector<float>* logits, bool all_logits, bool skip_logits) {
-    return impl_->forward_impl(tokens, start_pos, io, logits, all_logits, skip_logits);
+                                 std::vector<float>* logits, bool all_logits, bool skip_logits,
+                                 const std::function<bool()>* abort_fn) {
+    return impl_->forward_impl(tokens, start_pos, io, logits, all_logits, skip_logits, abort_fn);
+}
+
+Glm5NextModel::StagePrefixSnap Glm5NextModel::capture_prefix_snapshot() {
+    return impl_->capture_prefix_snapshot_impl();
+}
+
+void Glm5NextModel::restore_prefix_snapshot(const StagePrefixSnap& snap) {
+    impl_->restore_prefix_snapshot_impl(snap);
 }
 
 void Glm5NextModel::rollback(int keep_pos) { impl_->rollback_impl(keep_pos); }
@@ -6552,14 +6675,25 @@ std::string Glm5NextPipeline::mtp_stats() const {
 
 int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std::vector<float>* logits,
                               bool capture_mtp, const std::function<bool()>& abort_fn) {
+    return prefill_from(prompt, 0, chunk, logits, capture_mtp, abort_fn, /*skip_output=*/false);
+}
+
+int Glm5NextPipeline::prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk,
+                                   std::vector<float>* logits, bool capture_mtp,
+                                   const std::function<bool()>& abort_fn, bool skip_output) {
     if (prompt.empty()) throw std::runtime_error("glm5_next: empty prompt");
-    reset();
+    const int n_prompt = (int)prompt.size();
+    if (start_pos < 0 || start_pos >= n_prompt) {
+        throw std::runtime_error("glm5_next: invalid prefill start_pos=" + std::to_string(start_pos) +
+                                 " for prompt len=" + std::to_string(n_prompt));
+    }
+    const int n_new = n_prompt - start_pos;
+    if (start_pos == 0) reset();
     // A previous sequence may have stopped with a hand-off in flight: start from a clean handshake.
     stages_.front()->link_reset();
-    if (capture_mtp && has_mtp()) (ep_mode_ ? stages_.front() : stages_.back())->mtp_begin((int)prompt.size());
-    const int n_prompt = (int)prompt.size();
+    if (capture_mtp && has_mtp()) (ep_mode_ ? stages_.front() : stages_.back())->mtp_begin(n_prompt);
     int step = (chunk <= 0) ? Glm5NextModel::kMaxPrefill : std::min(chunk, Glm5NextModel::kMaxPrefill);
-    step = std::min(step, n_prompt);
+    step = std::min(step, n_new);
     const int depth = num_stages();
     auto fits_all = [&](int rows) {
         for (auto& s : stages_) if (!s->can_prepare_prefill_rows(rows)) return false;
@@ -6586,18 +6720,17 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
         for (auto& s : stages_) { try { s->end_prefill_loan(); } catch (...) {} }
         throw;
     }
+    const std::function<bool()>* abort_ptr = abort_fn ? &abort_fn : nullptr;
     int tok = -1;
     if (ep_mode_) {
-        // Both ranks process every prompt chunk concurrently (same tokens/positions, peer AllReduce in each layer);
-        // rank 0 runs the output head on the last chunk, rank 1 skips lm_head and the draft block.
-        int pos = 0;
+        int pos = start_pos;
         while (pos < n_prompt) {
             if (abort_fn && abort_fn()) return -1;
             const int n = std::min(step, n_prompt - pos);
             std::vector<int32_t> part(prompt.begin() + pos, prompt.begin() + pos + n);
-            const bool last = pos + n == n_prompt;
+            const bool output = !skip_output && (pos + n == n_prompt);
             ep_parallel([&] {
-                tok = stages_[0]->forward_stage(part, pos, nullptr, last ? logits : nullptr, false, !last);
+                tok = stages_[0]->forward_stage(part, pos, nullptr, output ? logits : nullptr, false, !output);
             }, [&] {
                 (void)stages_[1]->forward_stage(part, pos, nullptr, nullptr, false, true);
             });
@@ -6606,7 +6739,7 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
         return tok;
     }
     if (depth <= 1) {
-        int pos = 0;
+        int pos = start_pos;
         while (pos < n_prompt) {
             if (abort_fn && abort_fn()) {
                 stages_.front()->link_reset();
@@ -6614,18 +6747,19 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
             }
             const int n = std::min(step, n_prompt - pos);
             std::vector<int32_t> part(prompt.begin() + pos, prompt.begin() + pos + n);
-            const bool last = pos + n == n_prompt;
-            // Intermediate chunks skip the LM head: only the last one produces the first sample.
-            tok = forward(part, pos, last ? logits : nullptr, false, !last);
+            const bool output = !skip_output && (pos + n == n_prompt);
+            tok = stages_.front()->forward_stage(part, pos, nullptr, output ? logits : nullptr, false, !output, abort_ptr);
+            if (tok == -2) {
+                stages_.front()->link_reset();
+                return -1;
+            }
             pos += n;
         }
         return tok;
     }
-    const int chunks = 1 + (n_prompt - 1) / step;
+    const int chunks = 1 + (n_new - 1) / step;
     const size_t ring_size = (size_t)std::min(depth, chunks);
     const size_t hidden_elems = (size_t)step * kHc * (size_t)config().hidden;
-    // With a device inbox on the last stage the chunks never touch host memory: no pinned ring (2 GiB at 32K rows).
-    // The arenas were prepared above, so the inbox is already known to exist (or not).
     const bool handoff_on_device = peer_p2p_ && stages_.back()->link_inbox_ready(hidden_elems * 2);
     if (handoff_on_device) release_prefill_pinned();
     else ensure_prefill_pinned(ring_size, hidden_elems);
@@ -6647,15 +6781,15 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
         const int last = std::min(tick, depth - 1);
         auto run = [&, tick](int stage) {
             const int chunk_idx = tick - stage;
-            const int pos = chunk_idx * step;
+            const int pos = start_pos + chunk_idx * step;
             Chunk& slot = ring[(size_t)chunk_idx % ring.size()];
             if (stage == 0) {
                 const int n = std::min(step, n_prompt - pos);
                 slot.tokens.assign(prompt.begin() + pos, prompt.begin() + pos + n);
             }
-            const bool output = stage == depth - 1 && chunk_idx == chunks - 1;
+            const bool output = !skip_output && (stage == depth - 1 && chunk_idx == chunks - 1);
             return stages_[(size_t)stage]->forward_stage(slot.tokens, pos, &slot.io,
-                                                         output ? logits : nullptr, false, !output);
+                                                         output ? logits : nullptr, false, !output, abort_ptr);
         };
         std::vector<std::future<int>> pending;
         pending.reserve((size_t)(last - first));
@@ -6663,9 +6797,41 @@ int Glm5NextPipeline::prefill(const std::vector<int32_t>& prompt, int chunk, std
             pending.push_back(std::async(std::launch::async, run, stage));
         }
         tok = run(last);
-        for (auto& job : pending) job.get();
+        bool aborted = (tok == -2);
+        for (auto& job : pending) {
+            if (job.get() == -2) aborted = true;
+        }
+        if (aborted || (abort_fn && abort_fn())) {
+            stages_.front()->link_reset();
+            return -1;
+        }
     }
     return tok;
+}
+
+Glm5NextPipeline::PrefixSnap Glm5NextPipeline::capture_prefix_snapshot() {
+    PrefixSnap snap;
+    snap.stages.resize(stages_.size());
+    if (ep_mode_) {
+        ep_parallel([&] { snap.stages[0] = stages_[0]->capture_prefix_snapshot(); },
+                    [&] { snap.stages[1] = stages_[1]->capture_prefix_snapshot(); });
+    } else {
+        for (size_t i = 0; i < stages_.size(); ++i) snap.stages[i] = stages_[i]->capture_prefix_snapshot();
+    }
+    snap.has_mtp = has_mtp();
+    return snap;
+}
+
+void Glm5NextPipeline::restore_prefix_snapshot(const PrefixSnap& snap) {
+    if (snap.stages.size() != stages_.size()) {
+        throw std::runtime_error("Fail-closed: glm5_next prefix snapshot stage count mismatch");
+    }
+    if (ep_mode_) {
+        ep_parallel([&] { stages_[0]->restore_prefix_snapshot(snap.stages[0]); },
+                    [&] { stages_[1]->restore_prefix_snapshot(snap.stages[1]); });
+    } else {
+        for (size_t i = 0; i < stages_.size(); ++i) stages_[i]->restore_prefix_snapshot(snap.stages[i]);
+    }
 }
 
 void Glm5NextPipeline::rollback(int keep_pos) {

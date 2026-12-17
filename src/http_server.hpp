@@ -102,14 +102,14 @@ struct HttpServerConfig {
     int default_max_tokens = 0; // --default-max-tokens N (0 = fill remaining context up to max_seq / KV pool)
     int max_concurrent = 1;
     size_t max_body_bytes = 64ULL * 1024ULL * 1024ULL; // --max-body-mb (default 64 MiB for Vision & 256K+ prompts)
-    std::chrono::milliseconds sse_keep_alive_interval{std::chrono::seconds(30)};
+    std::chrono::milliseconds sse_keep_alive_interval{std::chrono::seconds(15)};
     // Request-read budgets. A worker serves one connection at a time and there are only max(8, 4 x --max-concurrent)
     // of them, so a socket that connects and says nothing must not keep one for minutes.
     // header_timeout_seconds: from the moment a worker starts reading a request until its headers are complete.
     // keep_alive_idle_seconds: how long a finished connection may wait for its next request.
     // request_timeout_seconds: headers plus body, for a slow upload. Streams are not bound by any of them.
-    double header_timeout_seconds = 15.0;
-    double keep_alive_idle_seconds = 15.0;
+    double header_timeout_seconds = 60.0;
+    double keep_alive_idle_seconds = 60.0;
     double request_timeout_seconds = 300.0;
     xe2::SamplingParams default_sampling;
     // Model-card top_k from generation_config.json (preserved even when the server starts with --greedy

@@ -90,8 +90,8 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | `--yoco-prefill-keep <N\|auto>`, `--yoco-prefill-mode <exact\|compact>` | `0`, `exact` | DeepSeek-V4.1-Flash only (DeepInfer "decoder SWA bounded replay"). Layers `20..39` come after the last kv-source layer and read only their own 128-token sliding window plus caches written at or before layer `20`, so a prompt needs them only near its end. With `N >= 128` they run only the prompt tail; layer `20` still projects every token into its compressed KV. `exact`: layer `20 + d` runs the last `N + (19 - d) * 127` tokens (`2553` down to `140` at `N = 140`), so every cache row and the logits are the ones a full prefill computes. `compact` (DeepInfer `compact`, `KEEP_TOKENS=140`): every one of those layers runs the last `N` tokens, layers `21..39` read window keys made from clipped windows, and the output differs from a full prefill. `0`: every layer runs every prompt token. `auto`: the smallest valid value, the sliding window (`128`). Any other value below the sliding window fails closed. The default stays `0`: `exact` matches a full prefill only up to the rounding a different `--prefill-chunk` already causes (a layer that runs fewer rows can pick another kernel family for a row), so it is opt-in. Env `XE_DSV41_YOCO_KEEP`, `XE_DSV41_YOCO_MODE` |
 | `--ngram-table <file>` | in `--model` | Qwen4 PLE table (`LM4` `9.54 GiB`, `INT8` `19.37 GiB`, `BF16` `38.15 GiB`) |
 | `--ngram-residency <auto\|ram\|nvme\|mmap>`, `--ngram-cache-mb <N>` | `auto`, `256` | `auto` = RAM if table + `4 GiB` margin fits `MemAvailable`, else NVMe (`O_DIRECT`); row cache applies `16..16384` only |
-| `--prefix-cache` / `--no-prefix-cache` | on | Tier-2 RAM prefix cache (Gemma-4 COW cache on when no drafter) |
-| `--prefix-cache-mb <0..262144>` | auto | Auto = up to `4096 MiB`, `<= 25%` of `MemAvailable`; `0` below `8 GiB` free |
+| `--prefix-cache` / `--no-prefix-cache` | on | Bit-exact prefix caching ON by default across DeepSeek-V4.1-Flash & GLM-5.3-Flash (lineage live-slot + pre-think & system-prefix checkpoints), Qwen4 (live-slot + Tier-2 host LRU), Qwen3.5/3.8, Gemma-4 (live-slot + COW Tier-2 when no drafter), and Llama/Qwen3 dense |
+| `--prefix-cache-mb <0..262144>` | auto | Qwen4/Gemma-4 auto = up to `4096 MiB` (`<= 25%` `MemAvailable`, `0` below `8 GiB` free); DeepSeek-V4.1 / GLM-5.3 auto = `512 MiB` lineage checkpoints (`0` = live-slot only) |
 | `--prefix-cache-nvme-dir <dir>`, `--prefix-cache-nvme-gb <1..4096>` | off, `32` | Qwen4 Tier-3 NVMe `XEP3 v1` spill. Env `XE_PREFIX_CACHE_NVME_DIR` / `_GB` |
 | `--vram-cap <GiB>`, `--vram-reserve-mb <128..16384>` | off, `1024` | Simulate a smaller card (label results `VRAM-cap sim on B70`); driver headroom for sizing |
 
@@ -147,7 +147,8 @@ non-null request override.
 | `--decode-steps-per-prefill <1..64>` | `1` | Needs `--max-concurrent >= 2` when `> 1` |
 | `--log-requests` | default off | Print one `[req]` line on stderr for every request that leaves the batch scheduler (see [Queue and request observability](#queue-and-request-observability)). Requires serve mode with `--max-concurrent >= 2`; otherwise startup fails instead of ignoring it. |
 | `--prefill-layer-slice <0..40>` | `0` | Single-GPU Qwen4: yield every `N` layers; excludes `--tp > 1`, `--pp > 1`, `--loop`. Env `XE_PREFILL_LAYER_SLICE` |
-| `--max-body-mb <N>`, `--sse-keep-alive-interval <s>` | `64`, `30` | HTTP body cap; SSE heartbeat (`0` off) |
+| `--max-body-mb <N>`, `--sse-keep-alive-interval <s>` | `64`, `15` | HTTP body cap; SSE heartbeat during queue waits & long prefills (`0` off) |
+| `--header-timeout <s>`, `--keep-alive-timeout <s>`, `--request-timeout <s>` | `60`, `60`, `300` | HTTP read budgets (headers, idle keep-alive reuse, full body upload); streams are unbounded |
 | `--update-check` / `--no-update-check` | on | Cached release notice |
 
 ### Queue and request observability

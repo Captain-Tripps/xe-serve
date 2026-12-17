@@ -49,29 +49,29 @@ E417=~/models/Qwen4-35B-A3B-exl3-4.17; E365=~/models/Qwen4-35B-A3B-exl3-3.65; E3
 
 # B570 / B580 (10-12 GB), 16 GB RAM (NVMe 3-tier spillover; swap $E365 for $E317 for max speed)
 xe-serve serve --model $E365 --ngram-table $PLE/ngram_lm4_row128.bin --moe-cache-slots auto --moe-host-gb 4 \
-  --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 32768 --no-vision --port 8000
+  --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 32768 --prefix-cache --no-vision --port 8000
 
 # B580 (12 GB), 32 GB RAM (full pinned RAM mirror, 0 NVMe expert reads; use $E365 for quality or $E317 for speed)
 xe-serve serve --model $E365 --ngram-table $PLE/ngram_lm4_row128.bin --moe-cache-slots auto --moe-host-gb 14 \
-  --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+  --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --prefix-cache --no-vision --port 8000
 
 # Pro B50 (16 GB), 32+ GB RAM: EXL3 4.17 (--moe-host-gb 16)  |  EXL3 3.65 / 3.17 (use $E365 / $E317 + --moe-host-gb 14)
 xe-serve serve --model $E417 --ngram-table $PLE/ngram_int8_row128.bin --moe-cache-slots auto --moe-host-gb 16 \
-  --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+  --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --prefix-cache --no-vision --port 8000
 
 # Pro B60 (24 GB), 32+ GB RAM (100% resident; swap $E417 for $E365 for +54% KV headroom)
 xe-serve serve --model $E417 --ngram-table $PLE/ngram_int8_row128.bin --max-concurrent 4 --mtp-weights $MTP --mtp-k 3 \
-  --prefill-layer-slice 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+  --prefill-layer-slice 2 --kv-quant int8 --max-seq 131072 --prefix-cache --no-vision --port 8000
 
 # B65 / B70 (32 GB) daily driver (add XE_GDN_SSTATE=bf16 and --max-concurrent 16..32 for many users)
 xe-serve serve --model $E417 --ngram-table $PLE/ngram_int8_row128.bin --dflash --dflash-k 7 \
-  --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --port 8000
+  --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2 --prefix-cache --port 8000
 # B65 / B70, full 1M context on one card
 xe-serve serve --model $E417 --ngram-table $PLE/ngram_int8_row128.bin \
-  --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1 --port 8000
+  --kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1 --prefix-cache --port 8000
 # 2x B60 / B70
 xe-serve serve --model $E417 --ngram-table $PLE/ngram_int8_row128.bin --tp 2 --tp-collective-dtype int8 \
-  --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 1048576 --no-vision --port 8000
+  --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 1048576 --prefix-cache --no-vision --port 8000
 ```
 
 Notes: `--moe-hot-profile` is created on first run and keeps your hottest experts in VRAM. `--no-vision` frees `~1 GiB` on 10–12 GB cards. Add `--prefix-cache-nvme-dir <dir> --prefix-cache-nvme-gb 64` (Qwen4 only) to spill cold prefix snapshots to `O_DIRECT` NVMe (`3.11×` faster `61K` return at `0` extra RAM, `exact = True`). `--tp 2` does not combine with `--moe-cache-slots`.
@@ -86,7 +86,7 @@ Notes: `--moe-hot-profile` is created on first run and keeps your hottest expert
 5. **B580: try `XE_HC_G32=0` with MTP (`#148`, `#151`).** The default INT8 group-32 HC weights cost `~5%` MTP-K2 decode on a native B580 (`114.2 → 119.2 tok/s`, XeBit4.3, real sampling); `XE_HC_G32=0` restores `v0.14.1` speed. On the same card `XE_GDN_SSTATE=bf16` was `~18%` slower at `15K–66K` (`#151`); keep it for many-user B70 serving only.
 6. **Two cards on separate PCIe root complexes (`#153`, `#155`):** `--tp 2` then uses host-staged collectives. Two independent single-GPU servers can serve more users than one `--tp 2` pair; measure both.
 7. **Prebuilt binary needs GLIBC `2.43` (`#151`, `#153`).** On Ubuntu 24.04 (GLIBC `2.39`) build the release tag from source (`cmake`, `g++` 13, `~2 min`) and keep the prebuilt kernel pack, or use the Docker image.
-8. **Prefix cache:** on by default (Tier-2 RAM). `--no-prefix-cache` turns it off. Gemma-4 12B restores `4.8K` tokens `4.96×` faster (`exact = True`).
+8. **Prefix cache:** on by default across all supported families — DeepSeek-V4.1-Flash & GLM-5.3-Flash (lineage live-slot + pre-think & system-prefix host checkpoints, `0` extra VRAM, `ndiff = 0`), Qwen4 (live-slot + Tier-2 RAM + optional Tier-3 NVMe), Qwen3.5/3.8, Gemma-4 (`4.96×` faster `4.8K` restore, `exact = True`), and Llama/Qwen3 dense. `--no-prefix-cache` turns it off.
 
 ## 5. Native community receipts
 
@@ -166,12 +166,12 @@ python3 tools/xe_check_hf_quant.py Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX
 
 | GPU VRAM | Host RAM | Best Quant | Exact Flags (`xe-serve serve --model <dir> --engram-dir <engram> ...`) |
 |---|---|---|---|
-| **1× 32 GB** (`B65`/`B70`) | `64 GB` | **`2.5 bpw` sweet spot** (`~365 GiB` disk) or `2.25 bpw` (`~340 GiB`) | `--moe-host-gb 36 --max-seq 65536 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
-| **1× 32 GB** (`B65`/`B70`) | `128 GB` | **`2.5 bpw` sweet spot** or `2.9 bpw` quality | `--moe-host-gb 96 --max-seq 65536 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
-| **2× 32 GB** (`64 GB` VRAM) | `64 GB` (DDR4/DDR5) | **`2.5 bpw` sweet spot** (`~365 GiB` disk) or `2.25 bpw` | `--pp auto --devices all --moe-host-gb 42 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` *(use `36` on desktop; NEVER `> 44` on `64 GB` RAM)* |
-| **2× 32 GB** (`64 GB` VRAM) | `128 GB` | `2.9 bpw` (quality) or **`2.5 bpw` sweet spot** (high residency) | `--pp auto --devices all --moe-host-gb 96 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
-| **4× 32 GB** (`128 GB` VRAM) | `64 GB` | `2.25`/`2.5 bpw` (high VRAM+RAM residency) or `2.9 bpw` (~80% VRAM+RAM) | `--pp auto --devices all --moe-host-gb 36 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` *(NEVER `> 42` on `64 GB` RAM!)* |
-| **4× 32 GB** (`128 GB` VRAM) | `128–256 GB` | `2.9 bpw` (100% resident) or official `FP8/MXFP4` | `--pp auto --devices all --moe-host-gb 96\|208 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --compact-threshold 0.85` |
+| **1× 32 GB** (`B65`/`B70`) | `64 GB` | **`2.5 bpw` sweet spot** (`~365 GiB` disk) or `2.25 bpw` (`~340 GiB`) | `--moe-host-gb 36 --max-seq 65536 --dspark 5 --prefix-cache --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
+| **1× 32 GB** (`B65`/`B70`) | `128 GB` | **`2.5 bpw` sweet spot** or `2.9 bpw` quality | `--moe-host-gb 96 --max-seq 65536 --dspark 5 --prefix-cache --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
+| **2× 32 GB** (`64 GB` VRAM) | `64 GB` (DDR4/DDR5) | **`2.5 bpw` sweet spot** (`~365 GiB` disk) or `2.25 bpw` | `--pp auto --devices all --moe-host-gb 42 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --prefix-cache --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` *(use `36` on desktop; NEVER `> 44` on `64 GB` RAM)* |
+| **2× 32 GB** (`64 GB` VRAM) | `128 GB` | `2.9 bpw` (quality) or **`2.5 bpw` sweet spot** (high residency) | `--pp auto --devices all --moe-host-gb 96 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --prefix-cache --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
+| **4× 32 GB** (`128 GB` VRAM) | `64 GB` | `2.25`/`2.5 bpw` (high VRAM+RAM residency) or `2.9 bpw` (~80% VRAM+RAM) | `--pp auto --devices all --moe-host-gb 36 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --prefix-cache --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` *(NEVER `> 42` on `64 GB` RAM!)* |
+| **4× 32 GB** (`128 GB` VRAM) | `128–256 GB` | `2.9 bpw` (100% resident) or official `FP8/MXFP4` | `--pp auto --devices all --moe-host-gb 96\|208 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --prefix-cache --compact-threshold 0.85` |
 
 > **DSpark (`--dspark`) & YOCO:** Omit `--dspark 5` if your checkpoint omits `mtp.*` (such as `joaosump` `1214 2.25bpw`). **Never use `--dspark 10` on `64 GB` RAM offload** — rejected drafts pull extra cold experts over NVMe. Among speculative depths (`K = 1..5`), `--dspark 5` is fastest (`2× B70`, real sampling `T=1.0, P=0.95`, 100% bit-exact `ndiff = 0`: **`33.06 tok/s`** peak PP2 decode / `27.8–33.06` warm, `0.58 s` warm TTFT, `15.92 tok/s` at `40K` EP2, **`1,183–1,271 tok/s`** `40K` PP2 prefill with `--yoco-prefill-keep auto`). Many-core (`>= 16c`, 4–8 ch) hosts can also test opt-in `XE_DSV41_CPU_COLD=1..8`. On short cold prompts or SATA SSDs, `--dspark 0` can be faster. `--moe-hot-profile` speeds up restarts **`2.0–2.8×`** (`15.30 → 5.51 s` TTFT).
 
@@ -179,9 +179,9 @@ python3 tools/xe_check_hf_quant.py Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX
 
 | GPU VRAM | Host RAM | Best Mode | Exact Flags (`xe-serve serve --model <dir> ...`) | Verified (`2× B70`, Real Sampling) |
 |---|---|---|---|---|
-| **2× 32 GB** (`64 GB` VRAM) | `64 GB` | **PP2 (`--pp auto`) — Decode Winner** | `--pp auto --devices all --moe-host-gb 44 --mtp-k 2 --max-seq 131072` *(use `40` desktop)* | **`22.50 tok/s`** `Code` / **`17.90`** `32K` / **`16.99`** `16K` (100% VRAM+RAM fit, `0` repeat NVMe) |
-| **2× 32 GB** (`64 GB` VRAM) | `64 GB` | **EP2 (`--ep 2`) — `16K–32K` Prefill Winner** | `--ep 2 --devices all --moe-host-gb 44 --mtp-k 2 --max-seq 131072` | **`1,230–1,283 tok/s`** `16K–32K` prefill · **`20.27 tok/s`** decode (`144` experts/rank) |
-| **2× 32 GB** (`64 GB` VRAM) | `128+ GB` | **PP2 or EP2** (both 100% VRAM+RAM fit) | `--pp auto` or `--ep 2` + `--devices all --moe-host-gb 60 --mtp-k 2 --max-seq 131072` | Zero repeat NVMe reads in both modes |
+| **2× 32 GB** (`64 GB` VRAM) | `64 GB` | **PP2 (`--pp auto`) — Decode Winner** | `--pp auto --devices all --moe-host-gb 44 --mtp-k 2 --prefix-cache --max-seq 131072` *(use `40` desktop)* | **`22.50 tok/s`** `Code` / **`17.90`** `32K` / **`16.99`** `16K` (100% VRAM+RAM fit, `0` repeat NVMe) |
+| **2× 32 GB** (`64 GB` VRAM) | `64 GB` | **EP2 (`--ep 2`) — `16K–32K` Prefill Winner** | `--ep 2 --devices all --moe-host-gb 44 --mtp-k 2 --prefix-cache --max-seq 131072` | **`1,230–1,283 tok/s`** `16K–32K` prefill · **`20.27 tok/s`** decode (`144` experts/rank) |
+| **2× 32 GB** (`64 GB` VRAM) | `128+ GB` | **PP2 or EP2** (both 100% VRAM+RAM fit) | `--pp auto` or `--ep 2` + `--devices all --moe-host-gb 60 --mtp-k 2 --prefix-cache --max-seq 131072` | Zero repeat NVMe reads in both modes |
 
 > **GLM-5.3-Flash speculative rule:** Use **`--mtp-k 2`** — it beats `--mtp-k 3` by **`+16.3%`** under real sampling on PCIe offload (and stacks with default `XE_GLM5_SOLOSPEC=auto`). **Never set `XE_GLM5_MTP_CONF=0.35` at `T=1.0`** (keep default `0.0`). If your repack stripped layer 45, extract it with `tools/extract_glm5_mtp_sidecar.py` and pass `--mtp-weights <dir>`.
 
@@ -189,11 +189,11 @@ python3 tools/xe_check_hf_quant.py Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX
 
 | Model | Command | Evidence |
 |---|---|---|
-| **Gemma-4 12B** (XeBit4 or EXL3), `8.82 GiB` at `32K` | `xe-serve serve --model <dir> --dflash <drafter> --dflash-k 4 --max-seq 32768 --kv-dtype bf16-shared` | XeBit4: `53.9 → 77.3` DFlash (`v0.8.0`). EXL3: `56.82` decode, `2,423` prefill at `4K`, `88.53` DFlash `K=4` (`v0.15.0`, `6.95 GiB`) |
-| **Qwen3.8-27B** EXL3, Llama-3.1 8B EXL3 | see [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md) | Qwen3.8 `2,561` prefill / `28.99` decode at `4K`; Llama `4,734` / `94.66` |
+| **Gemma-4 12B** (XeBit4 or EXL3), `8.82 GiB` at `32K` | `xe-serve serve --model <dir> --dflash <drafter> --dflash-k 4 --prefix-cache --max-seq 32768 --kv-dtype bf16-shared` | XeBit4: `53.9 → 77.3` DFlash (`v0.8.0`). EXL3: `56.82` decode, `2,423` prefill at `4K`, `88.53` DFlash `K=4` (`v0.15.0`, `6.95 GiB`) |
+| **Qwen3.8-27B** EXL3, Llama-3.1 8B EXL3 | see [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md) (prefix cache ON by default) | Qwen3.8 `2,561` prefill / `28.99` decode at `4K`; Llama `4,734` / `94.66` |
 | **NemotronH 30B-A3B** EXL3 (`1× B70`, CLI) | `xe-serve --model <dir> --chat "..." --dflash <drafter> --dflash-k 7` | `131.41` serial → `160.77` DFlash-7 (`K=0`) |
-| **Qwen3.8-Flash-Next 180B** XeBit3 | `xe-serve serve --model <dir> --pp auto --devices all --max-seq 262144 --no-vision` | `2× B70`: `70.89` (`0K`) → `44.00` (`256K`) (`v0.7.0`); `1× B70` `--moe-cache-slots auto --moe-host-gb 28`: `30.15` at `2K` |
-| **Gemma-4-26B-A4B** | `xe-serve serve --model <dir> --moe-cache-slots auto --max-seq 32768` | `VRAM-cap sim on B70` (`9.2 GiB`): `80.0 tok/s` (`v0.6.0`) |
+| **Qwen3.8-Flash-Next 180B** XeBit3 | `xe-serve serve --model <dir> --pp auto --devices all --prefix-cache --max-seq 262144 --no-vision` | `2× B70`: `70.89` (`0K`) → `44.00` (`256K`) (`v0.7.0`); `1× B70` `--moe-cache-slots auto --moe-host-gb 28`: `30.15` at `2K` |
+| **Gemma-4-26B-A4B** | `xe-serve serve --model <dir> --moe-cache-slots auto --prefix-cache --max-seq 32768` | `VRAM-cap sim on B70` (`9.2 GiB`): `80.0 tok/s` (`v0.6.0`) |
 
 ## 8. Agent quick flags
 

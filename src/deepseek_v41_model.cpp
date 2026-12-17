@@ -5906,6 +5906,102 @@ void DeepseekV41Model::reset() {
     exported_.clear();
 }
 
+DeepseekV41Model::StagePrefixSnap DeepseekV41Model::capture_prefix_snapshot() {
+    if (route_journal_live_) commit_route_journal(0xFFFFFFFFu);
+    StagePrefixSnap snap;
+    snap.pos = pos_;
+    snap.lb = lb_;
+    snap.le = le_;
+    snap.has_dspark = dspark_.loaded;
+    snap.ehash_history = ehash_.history;
+    snap.exported = exported_;
+    const size_t win_bytes = (size_t)cfg_.window * (size_t)cfg_.head_dim * 2u;
+    const size_t n_layers = (size_t)(le_ - lb_);
+    snap.win_kv.resize(n_layers * win_bytes);
+    size_t n_comp = 0;
+    for (int l = lb_; l < le_; ++l) {
+        const Layer& y = L_[(size_t)l];
+        if (y.kv_src && y.ratio > 1) ++n_comp;
+    }
+    snap.comp.resize(n_comp);
+    size_t ci = 0;
+    for (int l = lb_; l < le_; ++l) {
+        const Layer& y = L_[(size_t)l];
+        const size_t off = (size_t)(l - lb_) * win_bytes;
+        rt_->d2h(snap.win_kv.data() + off, y.win_kv, win_bytes);
+        if (y.kv_src && y.ratio > 1) {
+            auto& cs = snap.comp[ci++];
+            cs.layer = l;
+            const size_t cb = (size_t)y.ratio * (size_t)cfg_.head_dim * 4u;
+            cs.kv.resize(cb);
+            cs.sc.resize(cb);
+            rt_->d2h(cs.kv.data(), y.c_state_kv, cb);
+            rt_->d2h(cs.sc.data(), y.c_state_sc, cb);
+        }
+    }
+    if (dspark_.loaded && !dspark_.layers.empty()) {
+        snap.dspark_win_kv.resize(dspark_.layers.size() * win_bytes);
+        for (size_t m = 0; m < dspark_.layers.size(); ++m) {
+            rt_->d2h(snap.dspark_win_kv.data() + m * win_bytes, dspark_.layers[m].win_kv, win_bytes);
+        }
+    }
+    rt_->sync();
+    return snap;
+}
+
+void DeepseekV41Model::restore_prefix_snapshot(const StagePrefixSnap& snap) {
+    if (snap.lb != lb_ || snap.le != le_) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 prefix snapshot stage mismatch");
+    }
+    const size_t win_bytes = (size_t)cfg_.window * (size_t)cfg_.head_dim * 2u;
+    const size_t n_layers = (size_t)(le_ - lb_);
+    if (snap.win_kv.size() != n_layers * win_bytes) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 prefix snapshot win_kv size mismatch");
+    }
+    for (int l = lb_; l < le_; ++l) {
+        Layer& y = L_[(size_t)l];
+        const size_t off = (size_t)(l - lb_) * win_bytes;
+        rt_->h2d(y.win_kv, snap.win_kv.data() + off, win_bytes);
+        rt_->sync();
+    }
+    for (const auto& cs : snap.comp) {
+        if (cs.layer < lb_ || cs.layer >= le_) {
+            throw std::runtime_error("Fail-closed: deepseek_v41 prefix snapshot compressor layer out of range");
+        }
+        Layer& y = L_[(size_t)cs.layer];
+        const size_t cb = (size_t)y.ratio * (size_t)cfg_.head_dim * 4u;
+        if (!y.kv_src || y.ratio <= 1 || cs.kv.size() != cb || cs.sc.size() != cb) {
+            throw std::runtime_error("Fail-closed: deepseek_v41 prefix snapshot compressor state mismatch");
+        }
+        rt_->h2d(y.c_state_kv, cs.kv.data(), cb);
+        rt_->h2d(y.c_state_sc, cs.sc.data(), cb);
+        rt_->sync();
+    }
+    if (dspark_.loaded && snap.has_dspark && !snap.dspark_win_kv.empty()) {
+        if (snap.dspark_win_kv.size() != dspark_.layers.size() * win_bytes) {
+            throw std::runtime_error("Fail-closed: deepseek_v41 prefix snapshot DSpark size mismatch");
+        }
+        for (size_t m = 0; m < dspark_.layers.size(); ++m) {
+            rt_->h2d(dspark_.layers[m].win_kv, snap.dspark_win_kv.data() + m * win_bytes, win_bytes);
+            rt_->sync();
+        }
+    }
+    // Wait for all host-to-device uploads to finish before returning (caller owns snap memory).
+    rt_->sync();
+    pos_ = snap.pos;
+    last_verify_start_pos_ = -1;
+    last_verify_len_ = 0;
+    clear_decode_lookahead_state();
+    route_journal_.clear();
+    route_journal_live_ = false;
+    last_row_argmax_.clear();
+    dspark_.main_hidden_rows = 0;
+    dspark_.main_hidden_pos0 = 0;
+    ehash_.history = snap.ehash_history;
+    sh_ = SharedAttn{};
+    exported_ = snap.exported;
+}
+
 int DeepseekV41Model::forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits, bool all_logits) {
     if (lb_ != 0 || le_ != cfg_.n_layers) throw std::runtime_error("deepseek_v41: forward() needs every layer; use a pipeline for stages");
     return forward_stage(tokens, start_pos, nullptr, logits, all_logits);
@@ -6359,7 +6455,8 @@ int DeepseekV41Model::forward_stage(const std::vector<int32_t>& tokens, int star
 
 int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int start_pos, DsStageState* io,
                                        std::vector<float>* logits, DsExecPhase phase, DsOutputMode out_mode,
-                                       const std::vector<int>* layer_from) {
+                                       const std::vector<int>* layer_from,
+                                       const std::function<bool()>* abort_fn) {
     const auto& c = cfg_;
     const int S = (int)tokens.size(), H = c.H, hcH = c.hc * H;
     const bool first = lb_ == 0, last_stage = le_ == c.n_layers;
@@ -6632,6 +6729,10 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
         }
     }
     for (int l = lb_; l < le_; ++l) {
+        if (abort_fn && *abort_fn && opt_.ep_size <= 1 && phase == DsExecPhase::Prefill && S > 64 && (*abort_fn)()) {
+            rt_->sync();
+            return -2;
+        }
         Layer& y = L_[(size_t)l];
         // Queries are rows [rq, S). A kv-source layer also projects the rows [rx, rq) before them into its compressed KV
         // and index keys; they leave the stream after it. With no row left, no later layer has one either.
@@ -8195,19 +8296,31 @@ int ds_prefill_chunk(int n_prompt, int forced, const std::function<bool(int rows
 
 int DeepseekV41Pipeline::prefill(const std::vector<int32_t>& prompt, int chunk_size, std::vector<float>* logits,
                                  bool seed_dspark, std::function<bool()> should_abort) {
+    return prefill_from(prompt, 0, chunk_size, logits, seed_dspark, std::move(should_abort), /*skip_output=*/false);
+}
+
+int DeepseekV41Pipeline::prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk_size,
+                                      std::vector<float>* logits, bool seed_dspark, std::function<bool()> should_abort,
+                                      bool skip_output) {
     const int n_prompt = (int)prompt.size();
     if (n_prompt < 1) throw std::runtime_error("deepseek_v41: empty prompt");
-    dec_stats_flush(true);   // a prefill starts a new generation
+    if (start_pos < 0 || start_pos >= n_prompt) {
+        throw std::runtime_error("deepseek_v41: invalid prefill start_pos=" + std::to_string(start_pos) +
+                                 " for prompt len=" + std::to_string(n_prompt));
+    }
+    const int n_new = n_prompt - start_pos;
+    if (start_pos == 0) dec_stats_flush(true);   // a fresh prefill starts a new generation
     const int win = config().window;
-    // Every chunk sweeps every layer's routed experts through the expert cache, so the prompt runs in as few chunks as
-    // the scratch allows: each stage lends expert-slab slots to the scratch for the length of the prefill.
+    // Continuing from start_pos > 0 always uses the chunked window-concatenation path (at_kv_cat / cp_vkv).
     auto fits = [&](int rows, bool chunked) {
+        const bool eff_chunked = chunked || (start_pos > 0);
         for (auto& s : stages_)
-            if (s->prefill_loan_need_bytes(rows, chunked, n_prompt) > s->prefill_loan_cap_bytes()) return false;
+            if (s->prefill_loan_need_bytes(rows, eff_chunked, n_prompt) > s->prefill_loan_cap_bytes()) return false;
         return true;
     };
-    const int cs = ds_prefill_chunk(n_prompt, chunk_size, fits);
-    if (chunk_size > 0 && !fits(cs, cs < n_prompt))
+    const int cs = ds_prefill_chunk(n_new, chunk_size, fits);
+    const bool eff_chunked = (cs < n_new) || (start_pos > 0);
+    if (chunk_size > 0 && !fits(cs, cs < n_new))
         throw std::runtime_error("deepseek_v41: forced prefill chunk exceeds available scratch and expert loan");
     struct LoanGuard {
         std::vector<std::unique_ptr<DeepseekV41Model>>& st;
@@ -8217,22 +8330,20 @@ int DeepseekV41Pipeline::prefill(const std::vector<int32_t>& prompt, int chunk_s
             }
         }
     } guard{stages_};
-    for (auto& s : stages_) s->begin_prefill_loan(cs, cs < n_prompt, n_prompt);
-    // YOCO prefill truncation: the decoder layers run only the rows near the end of the prompt. Every stage is still
-    // called for every chunk, in order; a stage with no row in a chunk only passes the new cache rows on.
-    const std::vector<int> yoco_from = ds_yoco_layer_from(config(), n_prompt, yoco_);
+    for (auto& s : stages_) s->begin_prefill_loan(cs, eff_chunked, n_prompt);
+    // YOCO prefill truncation applies only to fresh prefills from 0; suffix continuation advances every layer's ring.
+    const std::vector<int> yoco_from = (start_pos == 0) ? ds_yoco_layer_from(config(), n_prompt, yoco_) : std::vector<int>{};
     const std::vector<int>* layer_from = yoco_from.empty() ? nullptr : &yoco_from;
+    const std::function<bool()>* abort_ptr = should_abort ? &should_abort : nullptr;
     int tok = -1;
     if (ep_mode_) {
-        // Both ranks process every prompt chunk concurrently (same tokens/positions, peer AllReduce in each layer);
-        // rank 0 runs the output head on the last chunk and seeds DSpark from its prefill hidden taps.
-        const int chunks = 1 + (n_prompt - 1) / cs;
+        const int chunks = 1 + (n_new - 1) / cs;
         for (int chunk = 0; chunk < chunks; ++chunk) {
             if (should_abort && should_abort()) return -1;
-            const int pos = chunk * cs;
+            const int pos = start_pos + chunk * cs;
             const int n = std::min(cs, n_prompt - pos);
             const std::vector<int32_t> toks(prompt.begin() + pos, prompt.begin() + pos + n);
-            const bool output = chunk == chunks - 1;
+            const bool output = !skip_output && (chunk == chunks - 1);
             ep_parallel([&] {
                 tok = stages_[0]->forward_stage_ex(toks, pos, nullptr, output ? logits : nullptr, DsExecPhase::Prefill,
                                                    output ? DsOutputMode::Last : DsOutputMode::None, layer_from);
@@ -8247,10 +8358,7 @@ int DeepseekV41Pipeline::prefill(const std::vector<int32_t>& prompt, int chunk_s
         for (auto& s : stages_) s->end_prefill_loan(/*rehydrate=*/true);
         return tok;
     }
-    // Diagonal wavefront: stage k handles chunk tick-k. Hand off host state only
-    // after joining the previous diagonal. A slot is reused once its chunk exits
-    // the final stage; large prompt handoffs need not stay allocated for decode.
-    const int depth = num_stages(), chunks = 1 + (n_prompt - 1) / cs;
+    const int depth = num_stages(), chunks = 1 + (n_new - 1) / cs;
     const int ring_size = std::min(depth, chunks);
     if ((int)prefill_ring_.size() < ring_size) prefill_ring_.resize((size_t)ring_size);
     std::vector<PrefillChunk>& ring = prefill_ring_;
@@ -8258,29 +8366,60 @@ int DeepseekV41Pipeline::prefill(const std::vector<int32_t>& prompt, int chunk_s
         if (should_abort && should_abort()) return -1;
         const int first = std::max(0, tick - chunks + 1), last = std::min(tick, depth - 1);
         auto run = [&, tick](int stage) {
-            const int chunk = tick - stage, pos = chunk * cs;
+            const int chunk = tick - stage, pos = start_pos + chunk * cs;
             PrefillChunk& slot = ring[(size_t)chunk % (size_t)ring_size];
             if (stage == 0)
                 slot.tokens.assign(prompt.begin() + pos, prompt.begin() + pos + std::min(cs, n_prompt - pos));
-            const bool output = stage == depth - 1 && chunk == chunks - 1;
+            const bool output = !skip_output && (stage == depth - 1 && chunk == chunks - 1);
             return stages_[(size_t)stage]->forward_stage_ex(slot.tokens, pos, depth > 1 ? &slot.io : nullptr,
                 output ? logits : nullptr, DsExecPhase::Prefill, output ? DsOutputMode::Last : DsOutputMode::None,
-                layer_from);
+                layer_from, abort_ptr);
         };
-        // Async futures join before the ring or loan guard can unwind on error.
         std::vector<std::future<int>> pending;
         for (int stage = first; stage < last; ++stage)
             pending.push_back(std::async(std::launch::async, run, stage));
         tok = run(last);
-        for (auto& job : pending) job.get();
+        bool aborted = (tok == -2);
+        for (auto& job : pending) {
+            if (job.get() == -2) aborted = true;
+        }
+        if (aborted || (should_abort && should_abort())) return -1;
         if (last == depth - 1 && seed_dspark && has_dspark()) {
             const int chunk = tick - last;
-            const int end = chunk == chunks - 1 ? n_prompt : (chunk + 1) * cs;
+            const int end = (chunk == chunks - 1) ? n_prompt : (start_pos + (chunk + 1) * cs);
             if (end > n_prompt - win) dspark_seed_prefill(end);
         }
     }
     for (auto& s : stages_) s->end_prefill_loan(/*rehydrate=*/true);
     return tok;
+}
+
+DeepseekV41Pipeline::PrefixSnap DeepseekV41Pipeline::capture_prefix_snapshot() {
+    PrefixSnap snap;
+    snap.stages.resize(stages_.size());
+    if (ep_mode_) {
+        ep_parallel([&] { snap.stages[0] = stages_[0]->capture_prefix_snapshot(); },
+                    [&] { snap.stages[1] = stages_[1]->capture_prefix_snapshot(); });
+    } else {
+        for (size_t k = 0; k < stages_.size(); ++k) snap.stages[k] = stages_[k]->capture_prefix_snapshot();
+    }
+    if (!snap.stages.empty()) {
+        snap.pos = snap.stages.front().pos;
+        snap.has_dspark = has_dspark();
+    }
+    return snap;
+}
+
+void DeepseekV41Pipeline::restore_prefix_snapshot(const PrefixSnap& snap) {
+    if (snap.stages.size() != stages_.size()) {
+        throw std::runtime_error("Fail-closed: deepseek_v41 prefix snapshot stage count mismatch");
+    }
+    if (ep_mode_) {
+        ep_parallel([&] { stages_[0]->restore_prefix_snapshot(snap.stages[0]); },
+                    [&] { stages_[1]->restore_prefix_snapshot(snap.stages[1]); });
+    } else {
+        for (size_t k = 0; k < stages_.size(); ++k) stages_[k]->restore_prefix_snapshot(snap.stages[k]);
+    }
 }
 
 void DeepseekV41Pipeline::rollback(int keep_pos) {

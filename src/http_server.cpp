@@ -139,7 +139,7 @@ bool send_http_body(int fd, int status, const char* status_text, const std::stri
         << "Content-Length: " << body.size() << "\r\n"
         << build_cors_headers(cors_origin)
         << extra_headers
-        << (keep_alive ? "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n" : "Connection: close\r\n")
+        << (keep_alive ? "Connection: keep-alive\r\nKeep-Alive: timeout=60, max=100\r\n" : "Connection: close\r\n")
         << "\r\n" << body;
     return send_str(fd, oss.str());
 }
@@ -301,7 +301,7 @@ constexpr size_t kMaxBodyBytes = 16 * 1024 * 1024;
 // Budgets for reading one request. The per-recv socket timeout alone lets a trickle feed hold a worker
 // thread for as long as it likes; these bound it (HttpServerConfig documents the defaults).
 struct ReadLimits {
-    double header_seconds = 15.0;  // until the request line and headers are complete
+    double header_seconds = 60.0;  // until the request line and headers are complete
     double request_seconds = 300.0; // until the body is complete (counted from the start of the read)
 };
 
@@ -310,8 +310,8 @@ int read_http_request(int fd, HttpRequest& req, std::string& read_ahead, size_t 
                       const std::string& api_key = "", const ReadLimits& limits = {}) {
     std::string raw;
     raw.swap(read_ahead);
-    raw.reserve(4096);
-    char buf[4096];
+    raw.reserve(16384);
+    char buf[65536];
     size_t hdr_end = raw.find("\r\n\r\n");
     const auto t_start = std::chrono::steady_clock::now();
     bool headers_done = false;

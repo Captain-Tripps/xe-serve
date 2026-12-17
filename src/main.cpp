@@ -41,6 +41,7 @@
 #include "deepseek_v41_model.hpp"
 #include "glm5_next_engine.hpp"
 #include "glm5_spec.hpp"
+#include "lineage_prefix_cache.hpp"
 #include "cli_config.hpp"
 #include "env_num.hpp"
 #include "cli_repl.hpp"
@@ -929,7 +930,8 @@ static int run_llama_session(SerialEngine& engine,
                              const std::set<int>& eos_ids,
                              const xe2::SamplingParams& sp,
                              const std::string& dump_logits_path,
-                             const SessionIO& io = {}) {
+                             const SessionIO& io = {},
+                             SimpleLivePrefixState* live = nullptr) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
     if (io.structured || sp.reports_logprobs()) suffix_k = 0;
@@ -942,13 +944,29 @@ static int run_llama_session(SerialEngine& engine,
         logits_host.resize((size_t)std::max(1, suffix_k + 1) * vocab_size);
     }
 
-    int pos = 0;
+    int cached_tokens = 0;
+    int miss_pos = -1;
+    std::string miss_reason;
+    PrefixCacheResult pc_res = live ? PrefixCacheResult::Miss : PrefixCacheResult::Disabled;
+    if (live) {
+        cached_tokens = live->match_rewind(prompt, /*need_dflash=*/false, engine.max_seq_, engine.max_seq_,
+                                           miss_pos, miss_reason);
+        if (cached_tokens > 0) pc_res = PrefixCacheResult::Live;
+        live->tokens.assign(prompt.begin(), prompt.begin() + cached_tokens);
+        live->has_dflash = false;
+        live->has_mtp = false;
+    }
+
+    int pos = cached_tokens;
     int first_tok = 0;
     int n_prompt = (int)prompt.size();
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     std::vector<int> prefill_out_toks(std::max(prefill_chunk, 16));
     while (pos < n_prompt) {
-        if (prefill_aborted(io, pos, n_prompt, t_pre0)) return 0;
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
+            if (live) live->clear();
+            return 0;
+        }
         int chunk = std::min(prefill_chunk, n_prompt - pos);
         bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
@@ -964,6 +982,10 @@ static int run_llama_session(SerialEngine& engine,
             });
         }
         pos += chunk;
+        if (live) {
+            live->tokens.insert(live->tokens.end(), prompt.begin() + (pos - chunk), prompt.begin() + pos);
+            live->note_kv_write(pos);
+        }
     }
     auto t_pre1 = std::chrono::steady_clock::now();
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
@@ -1077,6 +1099,11 @@ static int run_llama_session(SerialEngine& engine,
                 emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
             }
             pos += 1 + n_acc;
+            if (live) {
+                live->tokens.push_back(cur_tok);
+                for (int i = 0; i < n_acc; ++i) live->tokens.push_back(tree.tokens[1 + i]);
+                live->note_kv_write(pos + k - n_acc);
+            }
             cur_tok = bonus;
         } else {
             int next_tok = 0;
@@ -1111,6 +1138,10 @@ static int run_llama_session(SerialEngine& engine,
                 return picked;
             });
             decode_steps += 1;
+            if (live) {
+                live->tokens.push_back(cur_tok);
+                live->note_kv_write(pos + 1);
+            }
             pos += 1;
             gen.push_back(next_tok);
             drafter.ingest(&next_tok, 1);
@@ -1123,7 +1154,12 @@ static int run_llama_session(SerialEngine& engine,
     int gen_after_first = (int)gen.size() - 1;
     double tok_s = (gen_after_first > 0 && dec_ms > 0.0) ? (gen_after_first * 1000.0 / dec_ms) : 0.0;
 
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, 0, spec_rounds);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, spec_rounds);
+    if (io.stats) {
+        io.stats->prefix_result = pc_res;
+        io.stats->cache_miss_pos = miss_pos;
+        io.stats->cache_miss_reason = miss_reason;
+    }
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
@@ -6498,6 +6534,9 @@ static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const st
         [] {});
 }
 
+using Glm5LineageCache = xe2::LineagePrefixCache<xe2::Glm5NextPipeline::PrefixSnap>;
+using DsLineageCache = xe2::LineagePrefixCache<xe2::DeepseekV41Pipeline::PrefixSnap>;
+
 // GLM-5.3-Flash session. The engine is batch-1 like DeepSeek-V4.1. After the prefill the decode is the exact
 // speculative driver of src/glm5_spec.hpp: SoloSpec's echo memory and the layer-45 draft block propose, one target
 // pass verifies, and every emitted token is the one serial decoding would emit (ndiff = 0, same sampler stream).
@@ -6511,7 +6550,10 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
                             const xe2::SamplingParams& sp,
                             const std::string& dump_logits_path,
                             const xe2::Glm5SpecPlan& spec_plan,
-                            const SessionIO& io = {}) {
+                            const SessionIO& io = {},
+                            Glm5LineageCache* prefix_cache = nullptr,
+                            int system_prefix_tokens = 0,
+                            int think_open_id = -1) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab;
     const int max_seq = pipe.max_seq_len();
@@ -6531,13 +6573,75 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
         plan.solo_k = 0;
         plan.mtp_k = 0;
     }
+    const bool want_mtp = plan.mtp_k > 0;
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits;
     auto t0 = std::chrono::steady_clock::now();
-    int tok = pipe.prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), prefill_chunk,
-                           want_logits ? &logits : nullptr, /*capture_mtp=*/plan.mtp_k > 0,
-                           [&]() { return io.should_abort(); });
-    if (tok < 0 && io.should_abort()) return 0;
+
+    int cached_tokens = 0;
+    int miss_pos = -1;
+    std::string miss_reason;
+    PrefixCacheResult pc_res = (prefix_cache && prefix_cache->enabled()) ? PrefixCacheResult::Miss : PrefixCacheResult::Disabled;
+    bool cache_committed = false;
+    struct CacheFailClosed {
+        Glm5LineageCache* pc;
+        bool* ok;
+        ~CacheFailClosed() {
+            if (pc && !(*ok)) pc->invalidate_all();
+        }
+    } cache_guard{prefix_cache, &cache_committed};
+
+    if (prefix_cache && prefix_cache->enabled()) {
+        xe2::Glm5NextPipeline::PrefixSnap snap;
+        auto m = prefix_cache->match_and_prepare(prompt, want_mtp, &snap);
+        cached_tokens = m.matched_len;
+        miss_pos = m.miss_pos;
+        miss_reason = m.miss_reason;
+        if (m.kind == Glm5LineageCache::MatchKind::Live) {
+            pc_res = PrefixCacheResult::Live;
+        } else if (m.kind == Glm5LineageCache::MatchKind::Snapshot) {
+            pipe.restore_prefix_snapshot(snap);
+            pc_res = PrefixCacheResult::Snapshot;
+        }
+    }
+
+    const std::vector<int32_t> p32(prompt.begin(), prompt.end());
+    auto abort_cb = [&]() { return io.should_abort(); };
+    const xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
+        prompt, cached_tokens, system_prefix_tokens, think_open_id,
+        prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0);
+    int cur_pos = cached_tokens;
+    auto run_checkpoint_seg = [&](int target_pos) -> bool {
+        if (target_pos <= cur_pos) return true;
+        std::vector<int32_t> sub(p32.begin(), p32.begin() + target_pos);
+        const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, want_mtp, abort_cb, /*skip_output=*/true);
+        if (rc < 0 && io.should_abort()) return false;
+        auto snap = pipe.capture_prefix_snapshot();
+        const uint64_t sb = snap.bytes();
+        prefix_cache->record_checkpoint(std::vector<int>(prompt.begin(), prompt.begin() + target_pos),
+                                        want_mtp, sb, std::move(snap));
+        cur_pos = target_pos;
+        return true;
+    };
+    if (bp.system_pos > cur_pos && !run_checkpoint_seg(bp.system_pos)) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
+    if (bp.pre_think_pos > cur_pos && !run_checkpoint_seg(bp.pre_think_pos)) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
+    int tok = pipe.prefill_from(p32, cur_pos, prefill_chunk, want_logits ? &logits : nullptr,
+                                want_mtp, abort_cb, /*skip_output=*/false);
+    if (tok < 0 && io.should_abort()) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
+    if (bp.capture_prompt_end) {
+        auto snap = pipe.capture_prefix_snapshot();
+        const uint64_t sb = snap.bytes();
+        prefix_cache->record_checkpoint(prompt, want_mtp, sb, std::move(snap));
+    }
     const int first_argmax = tok;
     tok = budgeted_token(io, [&] {
         return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
@@ -6553,10 +6657,11 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
     if (!io.quiet) {
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n", sp.temperature, sp.top_p,
                     sp.top_k, (unsigned long long)sp.seed, do_sample ? "sampled" : "greedy");
-        std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n", n_prompt, prefill_ms,
-                    n_prompt * 1000.0 / std::max(0.001, prefill_ms), tok);
+        std::printf("[prefill] %d tokens (%d cached) in %.2f ms (%.1f tok/s), first_tok=%d\n", n_prompt, cached_tokens,
+                    prefill_ms, std::max(1, n_prompt - cached_tokens) * 1000.0 / std::max(0.001, prefill_ms), tok);
     }
     std::vector<int> gen{tok};
+    std::vector<int> kv_tokens(prompt.begin(), prompt.end());
     bool hit_eos = false;
     emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
     int pos = n_prompt;
@@ -6566,9 +6671,18 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
     if (spec_on) {
         struct Target {
             xe2::Glm5NextPipeline& p;
-            int forward(const std::vector<int32_t>& t, int at, std::vector<float>* l, bool all) { return p.forward(t, at, l, all); }
-            void rollback(int keep) { p.rollback(keep); }
-        } target{pipe};
+            std::vector<int>& kv;
+            int forward(const std::vector<int32_t>& t, int at, std::vector<float>* l, bool all) {
+                const int r = p.forward(t, at, l, all);
+                kv.resize((size_t)at);
+                for (int32_t id : t) kv.push_back((int)id);
+                return r;
+            }
+            void rollback(int keep) {
+                p.rollback(keep);
+                if (keep >= 0 && (size_t)keep < kv.size()) kv.resize((size_t)keep);
+            }
+        } target{pipe, kv_tokens};
         xe2::Glm5SpecConfig cfg;
         cfg.plan = plan;
         cfg.max_tokens = max_tokens;
@@ -6603,7 +6717,9 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
     } else {
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
+            const int prev = tok;
             tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
+            kv_tokens.push_back(prev);
             tok = budgeted_token(io, [&] {
                 return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
                                  : tok;
@@ -6614,11 +6730,20 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
             emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
         }
     }
+    if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
+        prefix_cache->set_live(std::move(kv_tokens), want_mtp);
+        cache_committed = true;
+    }
     const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
     const int gen_after_first = (int)gen.size() - 1;
     const double tok_s = gen_after_first > 0 && dec_ms > 0.0 ? gen_after_first * 1000.0 / dec_ms : 0.0;
     fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, (int)spec_stats.drafted, (int)spec_stats.accepted,
-               0, (int)spec_stats.rounds);
+               cached_tokens, (int)spec_stats.rounds);
+    if (io.stats) {
+        io.stats->prefix_result = pc_res;
+        io.stats->cache_miss_pos = miss_pos;
+        io.stats->cache_miss_reason = miss_reason;
+    }
     if (!io.quiet) {
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s\n", gen_after_first, steps, dec_ms, tok_s);
         if (spec_on) {
@@ -6645,7 +6770,10 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
                              const std::set<int>& eos_ids,
                              const xe2::SamplingParams& sp,
                              const std::string& dump_logits_path,
-                             const SessionIO& io = {}) {
+                             const SessionIO& io = {},
+                             DsLineageCache* prefix_cache = nullptr,
+                             int system_prefix_tokens = 0,
+                             int think_open_id = -1) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab;
     const int max_seq = pipe.max_seq_len();
@@ -6658,10 +6786,72 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
     std::vector<float> logits;
     if (prefill_aborted(io, 0, n_prompt, std::chrono::steady_clock::now())) return 0;
     auto t0 = std::chrono::steady_clock::now();
-    int tok = pipe.prefill(std::vector<int32_t>(prompt.begin(), prompt.end()), prefill_chunk,
-                           want_logits ? &logits : nullptr, use_dspark,
-                           [&]() { return io.should_abort(); });
-    if (tok < 0 && io.should_abort()) return 0;
+
+    const bool pc_active = prefix_cache && prefix_cache->enabled() && !pipe.yoco_compact();
+    int cached_tokens = 0;
+    int miss_pos = -1;
+    std::string miss_reason;
+    PrefixCacheResult pc_res = pc_active ? PrefixCacheResult::Miss : PrefixCacheResult::Disabled;
+    bool cache_committed = false;
+    struct CacheFailClosed {
+        DsLineageCache* pc;
+        bool* ok;
+        ~CacheFailClosed() {
+            if (pc && !(*ok)) pc->invalidate_all();
+        }
+    } cache_guard{pc_active ? prefix_cache : nullptr, &cache_committed};
+
+    if (pc_active) {
+        xe2::DeepseekV41Pipeline::PrefixSnap snap;
+        auto m = prefix_cache->match_and_prepare(prompt, use_dspark, &snap);
+        cached_tokens = m.matched_len;
+        miss_pos = m.miss_pos;
+        miss_reason = m.miss_reason;
+        if (m.kind == DsLineageCache::MatchKind::Live) {
+            pc_res = PrefixCacheResult::Live;
+        } else if (m.kind == DsLineageCache::MatchKind::Snapshot) {
+            pipe.restore_prefix_snapshot(snap);
+            pc_res = PrefixCacheResult::Snapshot;
+        }
+    }
+
+    const std::vector<int32_t> p32(prompt.begin(), prompt.end());
+    auto abort_cb = [&]() { return io.should_abort(); };
+    const xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
+        prompt, cached_tokens, system_prefix_tokens, think_open_id,
+        pc_active && prefix_cache->max_bytes() > 0);
+    int cur_pos = cached_tokens;
+    auto run_checkpoint_seg = [&](int target_pos) -> bool {
+        if (target_pos <= cur_pos) return true;
+        std::vector<int32_t> sub(p32.begin(), p32.begin() + target_pos);
+        const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, use_dspark, abort_cb, /*skip_output=*/true);
+        if (rc < 0 && io.should_abort()) return false;
+        auto snap = pipe.capture_prefix_snapshot();
+        const uint64_t sb = snap.bytes();
+        prefix_cache->record_checkpoint(std::vector<int>(prompt.begin(), prompt.begin() + target_pos),
+                                        use_dspark, sb, std::move(snap));
+        cur_pos = target_pos;
+        return true;
+    };
+    if (bp.system_pos > cur_pos && !run_checkpoint_seg(bp.system_pos)) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
+    if (bp.pre_think_pos > cur_pos && !run_checkpoint_seg(bp.pre_think_pos)) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
+    int tok = pipe.prefill_from(p32, cur_pos, prefill_chunk, want_logits ? &logits : nullptr, use_dspark, abort_cb,
+                                /*skip_output=*/false);
+    if (tok < 0 && io.should_abort()) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
+    if (bp.capture_prompt_end) {
+        auto snap = pipe.capture_prefix_snapshot();
+        const uint64_t sb = snap.bytes();
+        prefix_cache->record_checkpoint(prompt, use_dspark, sb, std::move(snap));
+    }
     tok = budgeted_token(io, [&] {
         return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
                          : tok;
@@ -6677,10 +6867,11 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s%s)\n", sp.temperature, sp.top_p, sp.top_k,
                     (unsigned long long)sp.seed, do_sample ? "sampled" : "greedy",
                     use_dspark ? ", dspark" : "");
-        std::printf("[prefill] %d tokens in %.2f ms (%.1f tok/s), first_tok=%d\n", n_prompt, prefill_ms,
-                    n_prompt * 1000.0 / prefill_ms, tok);
+        std::printf("[prefill] %d tokens (%d cached) in %.2f ms (%.1f tok/s), first_tok=%d\n", n_prompt, cached_tokens,
+                    prefill_ms, std::max(1, n_prompt - cached_tokens) * 1000.0 / std::max(0.001, prefill_ms), tok);
     }
     std::vector<int> gen{tok};
+    std::vector<int> kv_tokens(prompt.begin(), prompt.end());
     bool hit_eos = false;
     emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
     int pos = n_prompt;
@@ -6733,6 +6924,7 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         auto serial_step = [&]() {
             const int am = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
             const int prev = tok;
+            kv_tokens.push_back(prev);
             tok = do_sample ? sampler.sample_one(logits.data(), vocab, sp) : am;
             if (use_suffix_hybrid) suffix_drafter.ingest(&prev, 1);
             if (echo) {
@@ -6888,6 +7080,8 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             if (used_hist) suffix_accepted += n_draft_acc;
             const int n_acc_step = n_draft_acc + 1;
             pipe.rollback(pos + n_acc_step);
+            kv_tokens.push_back(tok);
+            for (int j = 0; j < n_draft_acc; ++j) kv_tokens.push_back(draft_toks[(size_t)j]);
             acc_start_prev = pos;
             n_acc_prev = n_acc_step;
             pos += n_acc_step;
@@ -6921,7 +7115,9 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
     } else {
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
+            const int prev = tok;
             tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
+            kv_tokens.push_back(prev);
             tok = budgeted_token(io, [&] {
                 return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
                                  : tok;
@@ -6931,8 +7127,18 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
+    if (pc_active && !io.should_abort()) {
+        if (use_dspark && n_acc_prev > 0) pipe.dspark_ingest_hidden(n_acc_prev, acc_start_prev);
+        prefix_cache->set_live(std::move(kv_tokens), use_dspark);
+        cache_committed = true;
+    }
     const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted);
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens);
+    if (io.stats) {
+        io.stats->prefix_result = pc_res;
+        io.stats->cache_miss_pos = miss_pos;
+        io.stats->cache_miss_reason = miss_reason;
+    }
     if (!io.quiet) {
         const int n = (int)gen.size() - 1;
         std::printf("\n[decode] %d tokens in %.2f ms -> %.2f tok/s", n, dec_ms, n > 0 && dec_ms > 0 ? n * 1000.0 / dec_ms : 0.0);
@@ -8893,10 +9099,26 @@ static int run_main(int argc, char** original_argv) {
             hc.api_key = api_key;
             hc.idle_exit_seconds = idle_exit_seconds;
             hc.version = XE_SERVE_VERSION;
+            hc.drafter = eff_dspark_k > 0 ? "dspark" : "none";
+            const bool ds_pc_on = prefix_cache_enabled && !pipe.yoco_compact();
+            const uint64_t ds_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (512ULL << 20);
+            DsLineageCache ds_pc(ds_pc_on, ds_pc_budget);
+            hc.prefix_cache = ds_pc.enabled();
+            hc.prefix_cache_bytes = [&ds_pc] { return ds_pc.cur_bytes(); };
+            const int ds_think_open = tok.reasoning_block(model_type).open_id;
+            std::printf("[prefix-cache] %s (%s)\n",
+                        ds_pc.enabled() ? "enabled" : "disabled",
+                        ds_pc.enabled()
+                            ? (ds_pc.max_bytes() > 0
+                                   ? ("lineage live-slot + checkpoint host budget=" + std::to_string(ds_pc.max_bytes() >> 20) + " MiB").c_str()
+                                   : "lineage live-slot only, checkpoint budget=0 MiB")
+                            : (pipe.yoco_compact() ? "incompatible with --yoco-prefill-mode compact" : "--no-prefix-cache"));
             return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
-                run_dsv41_session(pipe, req.prompt_ids, req.max_tokens, eff_dspark_k, prefill_chunk, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                run_dsv41_session(pipe, req.prompt_ids, req.max_tokens, eff_dspark_k, prefill_chunk, req.stop_on_eos,
+                                  eos_ids, req.sampling, "", io, ds_pc.enabled() ? &ds_pc : nullptr,
+                                  req.system_prefix_tokens, ds_think_open);
                 pipe.save_hot_profile();
                 return st;
             });
@@ -8991,11 +9213,25 @@ static int run_main(int argc, char** original_argv) {
             hc.api_key = api_key;
             hc.idle_exit_seconds = idle_exit_seconds;
             hc.version = XE_SERVE_VERSION;
+            hc.drafter = glm5_plan.mtp_k > 0 ? "mtp" : (glm5_plan.solo_k > 0 ? "solospec" : "none");
+            const uint64_t glm5_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (512ULL << 20);
+            Glm5LineageCache glm5_pc(prefix_cache_enabled, glm5_pc_budget);
+            hc.prefix_cache = glm5_pc.enabled();
+            hc.prefix_cache_bytes = [&glm5_pc] { return glm5_pc.cur_bytes(); };
+            const int glm5_think_open = tok.reasoning_block(model_type).open_id;
+            std::printf("[prefix-cache] %s (%s)\n",
+                        glm5_pc.enabled() ? "enabled" : "disabled",
+                        glm5_pc.enabled()
+                            ? (glm5_pc.max_bytes() > 0
+                                   ? ("lineage live-slot + checkpoint host budget=" + std::to_string(glm5_pc.max_bytes() >> 20) + " MiB").c_str()
+                                   : "lineage live-slot only, checkpoint budget=0 MiB")
+                            : "--no-prefix-cache");
             return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
                 run_glm5_session(pipe, req.prompt_ids, req.max_tokens, prefill_chunk, req.stop_on_eos,
-                                 eos_ids, req.sampling, "", glm5_plan, io);
+                                 eos_ids, req.sampling, "", glm5_plan, io, glm5_pc.enabled() ? &glm5_pc : nullptr,
+                                 req.system_prefix_tokens, glm5_think_open);
                 return st;
             });
         }
@@ -9699,12 +9935,16 @@ static int run_main(int argc, char** original_argv) {
         if (!eval_prefill_in.empty()) return run_llama_eval_prefill_logits(engine, eval_prefill_in, eval_prefill_out, chunk);
         if (serve_mode) {
             auto hcfg = make_http_cfg();
+            hcfg.prefix_cache = prefix_cache_enabled;
             hcfg.thinking_budget_enforced = true;
+            SimpleLivePrefixState live_state;
+            SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
+            std::printf("[prefix-cache] %s (live-slot reuse)\n", prefix_cache_enabled ? "enabled" : "disabled");
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
                 run_llama_session(engine, req.prompt_ids, chunk, req.max_tokens,
-                                  suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io);
+                                  suffix_k, req.stop_on_eos, eos_ids, req.sampling, "", io, live_ptr);
                 return st;
             });
         }

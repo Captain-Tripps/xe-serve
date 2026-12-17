@@ -99,7 +99,38 @@ public:
     int forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits,
                 bool all_logits = false, bool skip_logits = false);
     int forward_stage(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
-                      std::vector<float>* logits, bool all_logits = false, bool skip_logits = false);
+                      std::vector<float>* logits, bool all_logits = false, bool skip_logits = false,
+                      const std::function<bool()>* abort_fn = nullptr);
+    // Compact host-RAM checkpoint of the stage's recurrent/ring state (KDA states + conv rings, sparse indexer
+    // partial tails, and layer-45 MTP hidden ring). Large sparse MLA KV and compressed indexer key tables stay
+    // in VRAM at 0..pos-1 and are reused in place along the same token lineage.
+    struct StagePrefixSnap {
+        int lb = 0, le = 0;
+        bool has_mtp = false;
+        struct KdaSnap {
+            int layer = 0;
+            std::vector<uint8_t> state;     // [linear_num_heads, 128, 128] f32
+            std::vector<uint8_t> conv_ring; // [16, 3*qkv] bf16
+        };
+        struct SparseSnap {
+            int layer = 0;
+            int compressed_rows = 0;
+            int tail_len = 0;
+            std::vector<uint8_t> stage_k;   // [tail_len, index_head_dim] bf16
+            std::vector<uint8_t> stage_g;   // [tail_len, index_head_dim] f32
+        };
+        std::vector<KdaSnap> kda;
+        std::vector<SparseSnap> sparse;
+        std::vector<uint8_t> mtp_ring;      // [ring_rows, hidden] bf16 (when has_mtp)
+        uint64_t bytes() const {
+            uint64_t b = mtp_ring.size();
+            for (const auto& k : kda) b += k.state.size() + k.conv_ring.size();
+            for (const auto& s : sparse) b += s.stage_k.size() + s.stage_g.size();
+            return b;
+        }
+    };
+    StagePrefixSnap capture_prefix_snapshot();
+    void restore_prefix_snapshot(const StagePrefixSnap& snap);
     void rollback(int keep_pos);
     void reset();
     // Layer-45 drafter (last stage only; every call is a no-op / false elsewhere).
@@ -176,8 +207,22 @@ public:
     Glm5NextPipeline(const Glm5NextPipeline&) = delete;
     Glm5NextPipeline& operator=(const Glm5NextPipeline&) = delete;
 
+    struct PrefixSnap {
+        bool has_mtp = false;
+        std::vector<Glm5NextModel::StagePrefixSnap> stages;
+        uint64_t bytes() const {
+            uint64_t b = 0;
+            for (const auto& s : stages) b += s.bytes();
+            return b;
+        }
+    };
     int prefill(const std::vector<int32_t>& prompt, int chunk, std::vector<float>* logits = nullptr,
                 bool capture_mtp = false, const std::function<bool()>& abort_fn = {});
+    int prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk, std::vector<float>* logits = nullptr,
+                     bool capture_mtp = false, const std::function<bool()>& abort_fn = {},
+                     bool skip_output = false);
+    PrefixSnap capture_prefix_snapshot();
+    void restore_prefix_snapshot(const PrefixSnap& snap);
     // skip_logits: an intermediate prompt chunk (no LM head, returns -1); see Glm5NextModel::forward.
     int forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits = nullptr,
                 bool all_logits = false, bool skip_logits = false);
