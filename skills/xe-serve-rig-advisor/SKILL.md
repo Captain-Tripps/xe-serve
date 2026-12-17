@@ -56,8 +56,8 @@ Level-Zero pins host-tier pages via `zexDriverImportExternalPointer` (`L0Runtime
 **Never lowball `--max-seq` to `128K` when GPU VRAM fits more.** Default to the largest practical context window up to `max_position_embeddings` (`1,048,576` on Qwen4, `131,072` on DeepSeek-V4.1-Flash / GLM-5.3-Flash, `262,144` on Qwen3.8-Flash-Next `180B`).
 
 ### 4. `--moe-cpu-cold` / `XE_*_CPU_COLD` Rule
-- On `4–8 core` desktop/X3D CPUs (`~5 GB/s` AVX2 vs `~15 GB/s` PCIe BCS): keep CPU-cold **off** (or `--moe-cpu-cold auto`, which selects PCIe BCS automatically).
-- On `16–64 core` EPYC/Threadripper hosts (`20–60 GB/s` RAM bandwidth): use `--moe-cpu-cold auto` (or opt-in `XE_DSV41_CPU_COLD=1..8` / `XE_GLM5_CPU_COLD=1..8`, self-tuning AVX2 CPU-in-RAM offload).
+- On `4–8 core` dual-channel desktop/X3D CPUs (`~37 GB/s` DDR4 shared with NVMe `io_uring`): keep CPU-cold **off (`0`, default)** (or `--moe-cpu-cold auto`, which selects PCIe BCS automatically). Running 8–16 AVX2 threads on an 8-core dual-channel CPU starves NVMe cold reads.
+- On `16–64 core` 4–8 channel EPYC/Threadripper hosts (`80–300+ GB/s` RAM bandwidth): use `--moe-cpu-cold auto` (or start probing with opt-in `XE_DSV41_CPU_COLD=2` / `XE_GLM5_CPU_COLD=2`, range `1..8`, self-tuning AVX2 CPU-in-RAM offload).
 
 ---
 
@@ -69,10 +69,10 @@ Level-Zero pins host-tier pages via `zexDriverImportExternalPointer` (`L0Runtime
   - **`--ep 2 --devices all`** (exact 2-GPU Expert Parallelism): splits `384` routed experts `192`/rank (`e % 2 == rank`) with replicated dense/attention/shared/Engram and 50/50 host split; excludes `--pp > 1`.
 - **Mandatory rules:**
   - Always pass matching `--engram-dir <engram_dir>` (`1214` with `1214`, `1017` with `1017` — never mix). Keep Engram on NVMe.
-  - **`--dspark 5`** is the optimal speculative depth when the checkpoint bundles `mtp.*` (omit `--dspark` if `mtp.*` is absent). **NEVER use `--dspark 10` on `64 GB` RAM offload** — rejected drafts pull extra cold experts over NVMe and hurt throughput.
+  - **`--dspark 5`** is the optimal speculative depth when the checkpoint bundles `mtp.*` (omit `--dspark` if `mtp.*` is absent). Although `--dspark 0..15` supports chained multi-block drafting on 100%-resident / `128–256 GB` RAM rigs, **NEVER use `--dspark 10` on `64 GB` RAM offload** — rejected drafts pull extra cold experts over NVMe and hurt throughput.
   - **`--yoco-prefill-keep auto`** enables exact bounded decoder SWA replay (`128` tail) for long prompts.
   - **Defaults already ON:** `XE_DSV41_COLD_URING=1` (raw `io_uring` cold NVMe reads with automatic `pread` fallback — shines on Gen4/Gen5 NVMe) and `XE_DSV41_PREFILL_STREAM=1` (zero-Belady prefill cold tail-streaming).
-  - **Opt-in CPU offload:** `XE_DSV41_CPU_COLD=1..8` (portable self-tuning AVX2 CPU-in-RAM offload; default `0` = off).
+  - **Opt-in CPU offload:** `XE_DSV41_CPU_COLD=1..8` (portable self-tuning AVX2 CPU-in-RAM offload; default `0` = off on 4–8 core dual-channel CPUs; start with `2` or `--moe-cpu-cold auto` on `>= 16`-core 4–8 channel EPYC/Threadripper hosts).
   - **Opt-in approximate speed mode:** `XE_DSV41_COLD_WEIGHT_FLOOR=0.16` (skips low-weight cold NVMe experts during decode/verify when resident experts cover `>= 50%` mass; clearly label as **approximate**, default `0.0` = bit-exact `ndiff = 0`).
 - **Verified `2× Arc Pro B70` (`64 GB` RAM, `T=1.0, P=0.95` real sampling):** **`20.77 tok/s`** bit-exact (`20.54–21.08` sustained) · **`30.24 tok/s`** opt-in approximate (`XE_DSV41_COLD_WEIGHT_FLOOR=0.16`) · **`1,271 tok/s`** `40K` prefill.
 
@@ -83,9 +83,16 @@ xe-serve serve --model ~/models/dsv41-1214-2.5 --engram-dir ~/models/dsv41-1214-
   --yoco-prefill-keep auto --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 \
   --compact-threshold 0.85 --port 8000
 
-# 2x Arc Pro B70 (64 GB VRAM) + 128-256 GB RAM (near-full VRAM+RAM residency; use 96 on 128 GB, 112 on 256 GB)
+# 2x Arc Pro B70 (64 GB VRAM) + 128 GB RAM (near-full VRAM+RAM residency)
 xe-serve serve --model ~/models/dsv41-1214-2.5 --engram-dir ~/models/dsv41-1214-engram \
   --pp auto --devices all --moe-host-gb 96 --max-seq 131072 --dspark 5 \
+  --yoco-prefill-keep auto --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 \
+  --compact-threshold 0.85 --port 8000
+
+# 2x Arc Pro B70 (64 GB VRAM) + 256 GB RAM (16-64c EPYC/Threadripper; pass --ulimit memlock=-1:-1 in Docker)
+# Optional probe on 4-8 channel CPUs: prepend XE_DSV41_CPU_COLD=2 or pass --moe-cpu-cold auto
+xe-serve serve --model ~/models/dsv41-1214-2.5 --engram-dir ~/models/dsv41-1214-engram \
+  --pp auto --devices all --moe-host-gb 112 --max-seq 131072 --dspark 5 \
   --yoco-prefill-keep auto --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 \
   --compact-threshold 0.85 --port 8000
 
@@ -100,6 +107,7 @@ xe-serve serve --model ~/models/dsv41-1214-2.5 --engram-dir ~/models/dsv41-1214-
 ---
 
 ### 2. GLM-5.3-Flash (`318B` EXL3 `2.5 bpw` + EXL3 `3.0 bpw` Layer-45 MTP)
+- **Hardware minimum:** Designed for **`2× 32 GB` GPUs (`2× Pro B65/B70`)** + `>= 64 GB` RAM (`~99 GiB` total weights). Single-GPU `1× B60` (`24 GB`) + `64 GB` RAM gives at most `~68 GiB` combined VRAM+RAM (below the `~99 GiB` footprint, forcing heavy NVMe streaming with no verified single-card recipe); recommend `Qwen4-35B-A3B` EXL3 `4.17` (`100%` resident) or `Qwen3.8-27B` on `1× B60` instead.
 - **PP2 (`--pp auto`) vs EP2 (`--ep 2`) decision rule:**
   - **On `64 GB` RAM (`--moe-host-gb 44` headless / `40` desktop):**
     - **PP2 (`--pp auto --devices all`) wins decode:** **`20.84 tok/s`** (real sampling, 100% VRAM+RAM fit, `0` repeat NVMe reads).
@@ -124,9 +132,9 @@ xe-serve serve --model ~/models/GLM-5.3-Flash-EXL3-2.5 --ep 2 --devices all \
 
 ### 3. Qwen4-35B-A3B (`EXL3 3.17 / 3.65 / 4.17` & XeBit `4.3 / 4.9 / 6.1 / 8.6`)
 - **PLE table (`0` extra VRAM):**
-  - `16–32 GB` RAM: `ngram_lm4_row128.bin` (`9.54 GiB`)
-  - `32–48 GB` RAM: `ngram_int8_row128.bin` (`19.37 GiB`)
-  - `64+ GB` RAM (or `--ngram-residency nvme`): `ngram_bf16.bin` (`38.15 GiB`, lossless)
+  - `16 GB` RAM, or `32 GB` RAM **when offloading MoE** (`10–16 GB` cards with `--moe-host-gb 14–16`): `ngram_lm4_row128.bin` (`9.54 GiB`) — keeps RAM under `~25 GiB` so zero NVMe expert reads occur.
+  - `32 GB` RAM **when 100% resident** (`24–32 GB` cards, `--moe-host-gb 0`) or `48 GB` RAM: `ngram_int8_row128.bin` (`19.37 GiB`).
+  - `64+ GB` RAM: `ngram_int8_row128.bin` (`19.37 GiB`) is the fast shipped default; `ngram_bf16.bin` (`38.15 GiB`, lossless, or `--ngram-residency nvme`) is optional when maximum PLE fidelity is desired.
 - **Speculative drafter picker:**
   - `10–16 GB` cards (`B570`/`B580`/`Pro B50`): **`1207` MTP** (`--mtp-weights .../qwen4_mtp_1207_xebit4.safetensors --mtp-k 2`, only `11` cache slots / `~0.5 GiB`). On native **B580**, set **`XE_HC_G32=0`** to recover `~5%` MTP-K2 decode (`#148`, `#151`).
   - `24–32 GB` cards (`Pro B60`/`B65`/`B70`) & `2× TP=2`: **Glimpse v1** or **DFlash-2** (`--dflash --dflash-k 7`, `298.2 tok/s` on `1× B70`, `374.9 tok/s` Glimpse v1 on `2× B70`) or `1207` MTP `--mtp-k 3`.
@@ -147,8 +155,15 @@ XE_HC_G32=0 xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.65 --ngram-tabl
   --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 \
   --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
-# 1x Pro B50 (16 GB) + 32+ GB RAM (EXL3 4.17 needs --moe-host-gb 16; exl3-3.65/3.17 uses 14)
-xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_int8_row128.bin \
+# 1x Pro B50 (16 GB) + 16 GB RAM (3-tier NVMe spillover + LM4 PLE + Tier-3 NVMe prefix cache)
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-3.65 --ngram-table $PLE/ngram_lm4_row128.bin \
+  --moe-cache-slots auto --moe-host-gb 4 --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 \
+  --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 32768 --no-vision \
+  --prefix-cache-mb 1024 --prefix-cache-nvme-dir ~/.cache/xe-serve/prefix-nvme --port 8000
+
+# 1x Pro B50 (16 GB) + 32 GB RAM (LM4 PLE keeps host mirror + PLE <= 26 GiB; use ngram_int8 on 48+ GB RAM)
+# EXL3 4.17 needs --moe-host-gb 16; exl3-3.65 / 3.17 uses --moe-host-gb 14
+xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram_lm4_row128.bin \
   --moe-cache-slots auto --moe-host-gb 16 --moe-hot-profile ~/.cache/xe-serve/qwen4-exl3.xeh1 \
   --mtp-weights $MTP --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
@@ -173,7 +188,7 @@ xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram
 
 | Model Family | Best Rig | Exact Copy-Paste Command | Notes & Verified Real-Sampling Receipts |
 |---|---|---|---|
-| **Qwen3.8-Flash-Next `180B`** | `1× B70` (`64+ GB` RAM) or `2× B70` (`64+ GB` RAM) | `xe-serve serve --model <dir> --pp auto --devices all --max-seq 262144 --no-vision --port 8000` *(on `1× B70`: replace `--pp auto --devices all` with `--moe-cache-slots auto --moe-host-gb 28`)* | `2× B70`: `70.89` (`0K`) → `44.00` (`256K`) (`v0.7.0`); `1× B70`: `30.15 tok/s` at `2K`. |
+| **Qwen3.8-Flash-Next `180B`** | `1× B70` (`64+ GB` RAM) or `2× B70` (`64+ GB` RAM) | `xe-serve serve --model <dir> --pp auto --devices all --max-seq 262144 --no-vision --port 8000` *(on `1× B70`: replace `--pp auto --devices all` with `--moe-cache-slots auto --moe-host-gb 28`, which covers its `~28 GiB` missing experts without hitting the 64 GB ceiling)* | `2× B70`: `70.89` (`0K`) → `44.00` (`256K`) (`v0.7.0`); `1× B70`: `30.15 tok/s` at `2K`. |
 | **Qwen3.8 `27B`** (EXL3 / Hybrid) | `1× B60` / `B65` / `B70` (`24–32 GB`) | `xe-serve serve --model <dir> --exl3-prefill-dtype auto --kv-quant int8 --max-seq 131072 --port 8000` | `1× B70` (`v0.15.0`): `2,561` prefill / `28.99` decode at `4K` (INT8 L2-Strip auto). |
 | **Gemma-4 `E4B` / `12B` / `26B-A4B` / `31B`** | `10–32 GB` (`12B` EXL3 `6.95 GiB` fits `1× B570`!) | `xe-serve serve --model <dir> --dflash <drafter> --dflash-k 4 --kv-dtype bf16-shared --max-seq 32768 --port 8000` *(for `26B-A4B` on 10–12 GB: add `--moe-cache-slots auto`)* | `1× B70` (`v0.15.0`): `12B` EXL3 `56.82` decode / `2,423` prefill / `88.53` DFlash-4; `1× B580` (`#49`): `40.8 → 73.2` DFlash-4. Standalone enables Tier-2 COW prefix cache. |
 | **NemotronH `30B-A3B`** | `1× B70` (`32 GB`, single-GPU CLI) | `xe-serve --model <dir> --chat "..." --dflash <drafter> --dflash-k 7` | Single GPU, single sequence. `1× B70` (`v0.15.0` EXL3): `7,972` prefill / `119.83` decode; `xebit4_mixed`: `117.0 → 183.0` DFlash-7. **Use `--dflash` only when acceptance `> 25%`.** |
