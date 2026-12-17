@@ -74,7 +74,7 @@ Level-Zero pins host-tier pages via `zexDriverImportExternalPointer` (`L0Runtime
   - **Defaults already ON:** `XE_DSV41_COLD_URING=1` (raw `io_uring` cold NVMe reads with automatic `pread` fallback — shines on Gen4/Gen5 NVMe) and `XE_DSV41_PREFILL_STREAM=1` (zero-Belady prefill cold tail-streaming).
   - **Opt-in CPU offload:** `XE_DSV41_CPU_COLD=1..8` (portable self-tuning AVX2 CPU-in-RAM offload; default `0` = off on 4–8 core dual-channel CPUs; start with `2` or `--moe-cpu-cold auto` on `>= 16`-core 4–8 channel EPYC/Threadripper hosts).
   - **Opt-in approximate speed mode:** `XE_DSV41_COLD_WEIGHT_FLOOR=0.16` (skips low-weight cold NVMe experts during decode/verify when resident experts cover `>= 50%` mass; clearly label as **approximate**, default `0.0` = bit-exact `ndiff = 0`).
-- **Verified `2× Arc Pro B70` (`64 GB` RAM, `T=1.0, P=0.95` real sampling):** **`20.77 tok/s`** bit-exact (`20.54–21.08` sustained) · **`30.24 tok/s`** opt-in approximate (`XE_DSV41_COLD_WEIGHT_FLOOR=0.16`) · **`1,271 tok/s`** `40K` prefill.
+- **Verified `2× Arc Pro B70` (`64 GB` RAM, `T=1.0, P=0.95` real sampling):** **`20.77 tok/s`** bit-exact (`1.00 s` warm TTFT, `15.33 tok/s` at `40K`, `4,930` VRAM expert slots) · **`30.68 tok/s`** peak (`28.64–30.68` sustained, `81.3 ms/step`, `90.96%` VRAM / `99.53%` VRAM+RAM) opt-in approximate (`XE_DSV41_COLD_WEIGHT_FLOOR=0.16`) · **`1,175–1,271 tok/s`** `40K` prefill.
 
 ```bash
 # 2x Arc Pro B70 (64 GB VRAM) + 64 GB RAM (headless; use --moe-host-gb 36 on desktop) + Gen4/Gen5 NVMe
@@ -110,8 +110,8 @@ xe-serve serve --model ~/models/dsv41-1214-2.5 --engram-dir ~/models/dsv41-1214-
 - **Hardware minimum:** Designed for **`2× 32 GB` GPUs (`2× Pro B65/B70`)** + `>= 64 GB` RAM (`~99 GiB` total weights). Single-GPU `1× B60` (`24 GB`) + `64 GB` RAM gives at most `~68 GiB` combined VRAM+RAM (below the `~99 GiB` footprint, forcing heavy NVMe streaming with no verified single-card recipe); recommend `Qwen4-35B-A3B` EXL3 `4.17` (`100%` resident) or `Qwen3.8-27B` on `1× B60` instead.
 - **PP2 (`--pp auto`) vs EP2 (`--ep 2`) decision rule:**
   - **On `64 GB` RAM (`--moe-host-gb 44` headless / `40` desktop):**
-    - **PP2 (`--pp auto --devices all`) wins decode:** **`20.84 tok/s`** (real sampling, 100% VRAM+RAM fit, `0` repeat NVMe reads).
-    - **EP2 (`--ep 2 --devices all`) wins `16K–32K` prefill:** **`1,283 tok/s`** (`144` routed experts/rank of `288`, 50/50 host split).
+    - **PP2 (`--pp auto --devices all`) wins decode:** **`22.50 tok/s`** `Code-postL` / **`17.90 tok/s`** `32K` / **`16.99 tok/s`** `16K` (real sampling, 100% VRAM+RAM fit, Compact Arena `-1.7 GiB` + `XE_EMBED_HOST=1` `+159` Stage-0 VRAM slots, `0` repeat NVMe reads).
+    - **EP2 (`--ep 2 --devices all`) wins `16K–32K` prefill:** **`1,230–1,283 tok/s`** prefill and **`20.27 tok/s`** `Code-postL` decode (`144` routed experts/rank of `288`, 50/50 host split).
   - **On `128+ GB` RAM (`--moe-host-gb 60`):** **both PP2 and EP2 fit 100% in VRAM+RAM** (`0` repeat NVMe reads).
 - **Speculative decoding rule:**
   - Use **`--mtp-k 2`** (layer-45 NextN block): **`--mtp-k 2` beats `--mtp-k 3` by `+16.3%`** under real sampling on PCIe offload (and stacks with default `XE_GLM5_SOLOSPEC=auto`).
