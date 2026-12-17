@@ -1355,7 +1355,6 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     dec_cold_promote_ = dsv41_parse_dec_cold_promote(std::getenv("XE_DSV41_DEC_COLD_PROMOTE"));
     dec_host_tie_ = ds_parse_env_flag("XE_DSV41_DEC_HOST_TIE", false);
     prefill_stream_ = dsv41_parse_prefill_stream(std::getenv("XE_DSV41_PREFILL_STREAM"));
-    cold_weight_floor_ = dsv41_parse_cold_weight_floor(std::getenv("XE_DSV41_COLD_WEIGHT_FLOOR"));
     cpu_cold_max_ = exl3_cpu_cold_parse_max("XE_DSV41_CPU_COLD", std::getenv("XE_DSV41_CPU_COLD"), 0);
     dec_stripe_fixed_ = ds_parse_dec_stripe(std::getenv("XE_DSV41_DEC_STRIPE_KB"));
     dspark_pin_vram_ = ds_parse_switch("XE_DSPARK_PIN_VRAM", std::getenv("XE_DSPARK_PIN_VRAM"), false);
@@ -4705,17 +4704,6 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     }
 
     const auto tg0 = pclock::now();
-
-    // Opt-in approximate NVMe-tail weight floor (XE_DSV41_COLD_WEIGHT_FLOOR > 0): skipped when 0 (default, bit-exact).
-    if (cold_weight_floor_ > 0.0f && !ep_layer && ep.vram_idx &&
-        (phase == DsExecPhase::Decode || phase == DsExecPhase::Verify)) {
-        dsv41_prune_cold_low_weight(h_router_idx_, h_router_w_, S, k, cold_weight_floor_, [&](int e) {
-            if (e < 0 || e >= E) return true;
-            const int key = ep_layer_key(y, e);
-            if (ep.vram_idx->lookup(key) >= 0) return true;
-            return ep.host_idx && ep.host_idx->lookup(key) >= 0;
-        });
-    }
 
     // Zero-alloc flat counting-sort grouping by ascending expert ID (tokens ascending within each expert)
     moe_cnt_.assign((size_t)E, 0);

@@ -87,12 +87,6 @@ static void test_env() {
     CHECK(dsv41_parse_prefill_stream(nullptr) && dsv41_parse_prefill_stream(""), "prefill stream defaults on");
     CHECK(!dsv41_parse_prefill_stream("0") && dsv41_parse_prefill_stream("1"), "prefill stream 0/1");
     CHECK(throws([] { (void)dsv41_parse_prefill_stream("2"); }), "prefill stream fails closed");
-    CHECK(dsv41_parse_cold_weight_floor(nullptr) == 0.0f && dsv41_parse_cold_weight_floor("") == 0.0f, "cold floor defaults 0");
-    CHECK(std::fabs(dsv41_parse_cold_weight_floor("0.08") - 0.08f) < 1e-6f && dsv41_parse_cold_weight_floor("0.25") == 0.25f,
-          "cold floor valid values");
-    for (const char* bad : {"-0.01", "0.26", "1.0", "abc", " 0.1", "0.1x"}) {
-        CHECK(throws([&] { (void)dsv41_parse_cold_weight_floor(bad); }), "cold floor '%s' fails closed", bad);
-    }
     CHECK(dsv41_parse_env_int("XE_DSV41_DEC_STATS", "2", 0, 0, 2) == 2, "stats level 2");
     CHECK(dsv41_parse_env_int("XE_DSV41_DEC_STATS", nullptr, 0, 0, 2) == 0, "stats default off");
     CHECK(throws([] { dsv41_parse_env_int("XE_DSV41_DEC_STATS", "3", 0, 0, 2); }), "stats level 3 must fail closed");
@@ -694,8 +688,8 @@ static void test_format() {
     CHECK(one.find("st0:") == std::string::npos, "a single stage prints no per-stage part");
 }
 
-static void test_cold_weight_floor_and_reject_proof() {
-    std::printf("[D17] cold weight floor & reject-proof speculative host admission\n");
+static void test_reject_proof_and_banked_probation() {
+    std::printf("[D17] reject-proof speculative host admission & banked probation\n");
     // 1. Verify wave (count_hits == false) with a never-accepted cold expert (freq == 0) must NOT evict a mapped host slot
     // even when host_tie == true, so rejected drafts never pollute the RAM tier.
     {
@@ -709,29 +703,7 @@ static void test_cold_weight_floor_and_reject_proof() {
               "speculative f=0 cold miss does not displace mapped host resident");
         CHECK(p.host.lookup(2) >= 0 && p.host.lookup(3) >= 0 && p.host.lookup(7) < 0, "mapped host residents preserved");
     }
-    // 2. Opt-in cold weight floor: skips cold tail < floor * sum_all (invariant to routed_scaling_factor=2.5),
-    // conserves weight sum, respects 50% kept-mass floor.
-    {
-        int32_t idx[6] = {10, 11, 12, 13, 14, 15};
-        float w[6] = {0.875f, 0.625f, 0.50f, 0.25f, 0.15f, 0.10f};   // sum = 2.5 (DeepSeek routed_scaling_factor)
-        auto is_res = [](int e) { return e == 10 || e == 11 || e == 12; };   // 80% resident, 13=10%, 14=6%, 15=4%
-        const size_t n = dsv41_prune_cold_low_weight(idx, w, 1, 6, 0.08f, is_res);
-        CHECK(n == 2, "pruned 2 cold experts below 8%% share at scale=2.5 (got %zu)", n);
-        CHECK(idx[3] == 13 && w[3] > 0.25f, "high-weight cold expert 13 kept and scaled");
-        CHECK(idx[4] == 10 && w[4] == 0.0f && idx[5] == 10 && w[5] == 0.0f, "pruned slots redirected with 0 weight");
-        float sum = 0.0f;
-        for (int j = 0; j < 6; ++j) sum += w[j];
-        CHECK(std::fabs(sum - 2.5f) < 1e-5f, "scaled weight sum 2.5 conserved (got %.6f)", sum);
-    }
-    // 3. Floor disabled (0.0) leaves router untouched; <50% kept mass skips pruning.
-    {
-        int32_t idx[5] = {1, 2, 3, 4, 5};
-        float w[5] = {0.30f, 0.20f, 0.20f, 0.20f, 0.10f};
-        CHECK(dsv41_prune_cold_low_weight(idx, w, 1, 5, 0.0f, [](int) { return false; }) == 0, "floor=0 is no-op");
-        CHECK(dsv41_prune_cold_low_weight(idx, w, 1, 5, 0.25f, [](int e) { return e == 1; }) == 0,
-              "<50%% kept mass skips pruning");
-    }
-    // 4. Banked probation slots stay strictly disjoint between adjacent ping-pong waves.
+    // 2. Banked probation slots stay strictly disjoint between adjacent ping-pong waves.
     {
         Dsv41ProbationSlots ps;
         ps.configure(100, 32);
@@ -763,7 +735,7 @@ int main() {
     test_route_journal();
     test_verify_planner_no_durable_hits();
     test_format();
-    test_cold_weight_floor_and_reject_proof();
+    test_reject_proof_and_banked_probation();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

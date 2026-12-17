@@ -73,8 +73,7 @@ Level-Zero pins host-tier pages via `zexDriverImportExternalPointer` (`L0Runtime
   - **`--yoco-prefill-keep auto`** enables exact bounded decoder SWA replay (`128` tail) for long prompts.
   - **Defaults already ON:** `XE_DSV41_COLD_URING=1` (raw `io_uring` cold NVMe reads with automatic `pread` fallback — shines on Gen4/Gen5 NVMe) and `XE_DSV41_PREFILL_STREAM=1` (zero-Belady prefill cold tail-streaming).
   - **Opt-in CPU offload:** `XE_DSV41_CPU_COLD=1..8` (portable self-tuning AVX2 CPU-in-RAM offload; default `0` = off on 4–8 core dual-channel CPUs; start with `2` or `--moe-cpu-cold auto` on `>= 16`-core 4–8 channel EPYC/Threadripper hosts).
-  - **Opt-in approximate speed mode:** `XE_DSV41_COLD_WEIGHT_FLOOR=0.16` (skips low-weight cold NVMe experts during decode/verify when resident experts cover `>= 50%` mass; clearly label as **approximate**, default `0.0` = bit-exact `ndiff = 0`).
-- **Verified `2× Arc Pro B70` (`64 GB` RAM, `T=1.0, P=0.95` real sampling):** **`20.77 tok/s`** bit-exact (`1.00 s` warm TTFT, `15.33 tok/s` at `40K`, `4,930` VRAM expert slots) · **`30.68 tok/s`** peak (`28.64–30.68` sustained, `81.3 ms/step`, `90.96%` VRAM / `99.53%` VRAM+RAM) opt-in approximate (`XE_DSV41_COLD_WEIGHT_FLOOR=0.16`) · **`1,175–1,271 tok/s`** `40K` prefill.
+- **Verified `2× Arc Pro B70` (`64 GB` RAM, `T=1.0, P=0.95` real sampling, 100% bit-exact `ndiff = 0`):** **`20.77 tok/s`** decode (`1.00 s` warm TTFT, `15.33 tok/s` at `40K`, `4,930` permanent VRAM expert slots) · **`1,175–1,271 tok/s`** `40K` prefill.
 
 ```bash
 # 2x Arc Pro B70 (64 GB VRAM) + 64 GB RAM (headless; use --moe-host-gb 36 on desktop) + Gen4/Gen5 NVMe
@@ -206,4 +205,4 @@ Before giving a recommendation to the user, verify every item below:
 3. **Display warning (`Issue #29`):** Always mention moving desktop displays off the inference Arc GPU when advising desktop users.
 4. **Zero fabricated flags or env vars:** Every `--flag` and `XE_*` variable you output MUST exist in `docs/CLI-REFERENCE.md` (verified against `src/`). Do not invent flags or combine mutually exclusive modes (`--tp > 1` excludes `--pp > 1`, `--ep 2`, and `--moe-cache-slots`; `--ep 2` excludes `--pp > 1` and `--pp-split`; `--dflash` excludes `--mtp-k > 0`).
 5. **Respect safety caps:** Double-check `--moe-host-gb` against the Step 2 formula (`<= 4` on 16 GB RAM, `<= 14–16` on 32 GB RAM, NEVER `> 44` on 64 GB RAM) and warn about SATA SSD penalties on giant MoE models.
-6. **Exact vs approximate transparency:** If mentioning `XE_DSV41_COLD_WEIGHT_FLOOR`, always state that `0.0` (default) is bit-exact (`ndiff = 0`) and `> 0` (e.g. `0.16`) is an opt-in approximate speed mode.
+6. **100% Bit-Exact Always (`ndiff = 0`):** Every recommended mode and flag in `xe-serve` must preserve exact model weights and speculative parity (`ndiff = 0`). Never recommend weight-dropping or approximate pruning shortcuts.

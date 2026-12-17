@@ -748,13 +748,12 @@ private:
         uint64_t n_dem = 0, n_prom = 0, n_cold = 0, n_stream = 0, n_cold_stream = 0, n_save = 0;
     };
     bool prof_ = false;
-    // XE_DSV41_DEC_PROMOTE, XE_DSV41_DEC_COLD_PROMOTE, XE_DSV41_DEC_HOST_TIE, XE_DSV41_PREFILL_STREAM and
-    // XE_DSV41_COLD_WEIGHT_FLOOR (src/dsv41_decode_residency.hpp), read once at construction.
+    // XE_DSV41_DEC_PROMOTE, XE_DSV41_DEC_COLD_PROMOTE, XE_DSV41_DEC_HOST_TIE and XE_DSV41_PREFILL_STREAM
+    // (src/dsv41_decode_residency.hpp), read once at construction.
     int dec_promote_ = kDsv41DecPromoteDefault;
     int dec_cold_promote_ = kDsv41DecColdPromoteDefault;
     bool dec_host_tie_ = false;
     bool prefill_stream_ = true;
-    float cold_weight_floor_ = 0.0f;
     int cpu_cold_max_ = 0;   // XE_DSV41_CPU_COLD=0..8 (0 = off; portable self-tuning AVX2 CPU-in-RAM offload)
     std::unique_ptr<Exl3CpuColdMoePool> cpu_cold_pool_;
     Exl3CpuColdStats cpu_cold_stats_{};
