@@ -15,19 +15,26 @@
 //   LM4           `engram_layer_<L>_lm4.bin` (DsEngramLm4Header, then rows of 128 B nibbles + 8 B e8m0 scales) in the
 //                 model directory or an --engram-dir directory, symlinks followed.
 // Rows are read with pread (O_DIRECT through an aligned bounce when the file system allows it) into a RAM row cache
-// (LRU, whole rows), so layer 1 and layer 14 can sit on different disks. A forward call fetches its rows through a
-// DsEngramPrefetch worker so the reads overlap the GPU work of the layers before each Engram layer.
+// (LRU, whole rows), so layer 1 and layer 14 can sit on different disks. O_DIRECT reads use a 512 B unit when the
+// file system accepts it (probed per file; 4 KiB otherwise), so a 264 B FP8 row + 8 B scale or a 136 B LM4 row reads
+// 512-1024 B per syscall instead of 4 KiB. A forward call fetches its rows through a DsEngramPrefetch worker so the
+// reads overlap the GPU work of the layers before each Engram layer. XE_DSV41_ENGRAM_STATS=1 prints one line per
+// Engram layer and forward call with the backend and the bytes of its coalesced reads (DsEngramIoTotals).
 #include "qwen4_moe_tiers.hpp"
 #include "safetensors.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace xe2 {
+
+class Dsv41EngramCoalescer;
+class DsEngramWorker;
 
 struct DsEngramHash {
     int n_layers = 0;            // engram layers
@@ -39,6 +46,7 @@ struct DsEngramHash {
     std::vector<int64_t> primes;             // [n_layers, max_ngram - 1, n_heads]
     std::vector<int64_t> offsets;            // [n_layers, (max_ngram - 1) * n_heads]
     std::vector<int64_t> history;            // compressed ids per position (the NgramHashState cache)
+    std::vector<int64_t> tok;                // hash() scratch: the max_ngram newest compressed ids of one position
 
     int cols() const { return (max_ngram - 1) * n_heads; }
     // Rows for positions [start, start + n): out[(t * n_layers + l) * cols + c].
@@ -82,10 +90,35 @@ static_assert(offsetof(DsEngramLm4Header, reserved) == 152, "LM4 header layout")
 
 enum class DsEngramFormat { Auto, Fp8, Lm4 };
 
+// Geometry of one O_DIRECT row read: aligned file offset, bytes before the row and aligned read length. align is a
+// power of two (512 or 4096); the row bytes [skew, skew + need) sit inside [0, len).
+struct DsEngramDirectSpan {
+    uint64_t off = 0;
+    size_t skew = 0, len = 0;
+};
+inline DsEngramDirectSpan ds_engram_direct_span(uint64_t file_off, size_t need, size_t align) {
+    const uint64_t a = file_off & ~(uint64_t)(align - 1);
+    const size_t skew = (size_t)(file_off - a);
+    return {a, skew, moe_align_up(skew + need, align)};
+}
+
 // Parses and checks an LM4 header (fail-closed); expected_rows / layer_id from config.json, file_bytes from stat.
 DsEngramLm4Header ds_engram_lm4_check_header(const uint8_t* bytes, uint64_t file_bytes, int64_t expected_rows,
                                              int layer_id, const std::string& path);
 std::string ds_engram_lm4_filename(int layer_id);   // "engram_layer_<L>_lm4.bin"
+
+// Coalesced row I/O of one Engram layer since the last take_io_totals() (misses of batches of >= 16 rows; smaller
+// fetches read row by row and are not counted).
+struct DsEngramIoTotals {
+    uint64_t fetches = 0;           // coalesced fetch calls
+    uint64_t raw_rows = 0;          // missed rows requested
+    uint64_t unique_rows = 0;       // distinct rows among them
+    uint64_t merged_reads = 0;      // extents issued (payload + scale)
+    uint64_t useful_bytes = 0;      // bytes of the distinct rows
+    uint64_t submitted_bytes = 0;   // aligned bytes submitted to the device
+    double read_ms = 0.0, scatter_ms = 0.0, fetch_ms = 0.0;
+    bool io_uring = false;          // backend of the last fetch: io_uring, else the parallel pread pool
+};
 
 class DsEngramStore {
 public:
@@ -100,6 +133,8 @@ public:
         uint64_t w_off = 0;
         int sfd_buf = -1, sfd_dir = -1;
         uint64_t s_off = 0;
+        size_t align_w = kMoeIoAlign;    // O_DIRECT unit of the weight / LM4 file: 512 when accepted, else 4096
+        size_t align_s = kMoeIoAlign;    // O_DIRECT unit of the scale file
         float centroids[16] = {};
     };
     static constexpr int kFp8RowBytes = 256;
@@ -108,21 +143,27 @@ public:
 
     // stores: the model store first, then one store per extra directory. dirs: the model directory first, then the
     // extra directories (searched in that order for LM4 files). fmt: Auto picks the only format present per layer and
-    // fails closed when both are present.
+    // fails closed when both are present. direct_align: 0 probes 512 B per file (4096 fallback); 512 or 4096 forces
+    // that O_DIRECT unit (a refused unit falls back to buffered reads).
     DsEngramStore(const std::vector<const SafetensorsStore*>& stores, const std::vector<std::string>& dirs,
                   const std::vector<int>& layers, const std::vector<int64_t>& rows_per_layer, DsEngramFormat fmt,
-                  size_t cache_rows, int threads);
+                  size_t cache_rows, int threads, size_t direct_align = 0);
     ~DsEngramStore();
     DsEngramStore(const DsEngramStore&) = delete;
     DsEngramStore& operator=(const DsEngramStore&) = delete;
 
     // Gather rows of engram layer `li` into codes [n, payload(li)] and scales [n, 8].
-    void fetch(int li, const int64_t* rows, size_t n, uint8_t* codes, uint8_t* scales);
+    // n_tokens_hint: tokens represented by `rows` (a prefill batch when >= 32); -1 derives it from n.
+    void fetch(int li, const int64_t* rows, size_t n, uint8_t* codes, uint8_t* scales, int n_tokens_hint = -1);
     const Table& table(int li) const { return tables_.at((size_t)li); }
     std::string describe() const;
     uint64_t hits() const { return hits_; }
     uint64_t l3_hits() const { return l3_hits_; }
     uint64_t misses() const { return misses_; }
+    bool io_stats() const { return io_stats_; }   // XE_DSV41_ENGRAM_STATS=1
+    void submit_worker_job(std::function<void()> job);   // persistent prefetch worker (internal)
+    // Coalesced I/O totals of engram layer li since the last call; resets them. Same thread as fetch().
+    DsEngramIoTotals take_io_totals(int li);
 
 private:
     static constexpr size_t kSlot = kFp8RowBytes + kScaleBytes;
@@ -142,7 +183,12 @@ private:
     uint64_t clock_ = 0, hits_ = 0, l3_hits_ = 0, misses_ = 0;
     size_t next_free_ = 0;
     bool direct_ = true;
+    bool coalesce_ = true;
+    bool io_stats_ = false;
+    std::vector<DsEngramIoTotals> io_totals_;    // per table
     std::unique_ptr<MoePreadPool> pool_;
+    std::vector<std::unique_ptr<Dsv41EngramCoalescer>> coalescers_;
+    std::unique_ptr<DsEngramWorker> pworker_;   // persistent background worker for DsEngramPrefetch jobs
     uint32_t take_slot();
 };
 

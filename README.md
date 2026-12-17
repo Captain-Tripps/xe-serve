@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/SergiioB/xe-serve/releases/latest"><img src="https://img.shields.io/github/v/release/SergiioB/xe-serve?style=flat-square&color=0EA5E9" alt="Latest Release" /></a>
+  <a href="docs/AGENT-UPGRADE-v0.16.0.md"><img src="https://img.shields.io/badge/upgrade-v0.16.0%20Guide-6366F1?style=flat-square" alt="v0.16.0 Upgrade Guide" /></a>
   <a href="docs/HARDWARE-SETUP-GUIDE.md"><img src="https://img.shields.io/badge/setup-Hardware%20Guide%20(B570%E2%86%92B70)-10B981?style=flat-square" alt="Hardware Setup Guide" /></a>
   <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/benchmarks-Verified%20Receipts-2563EB?style=flat-square" alt="Verified Benchmarks" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Keep%20a%20Changelog-1E3A5F?style=flat-square" alt="Changelog" /></a>
@@ -16,11 +17,11 @@
 
 **`xe-serve`** is a standalone C++20 LLM inference engine built directly on Intel **Level-Zero** with prebuilt, hard-gated **0-spill Xe2** kernels for **discrete Intel Arc Battlemage GPUs (`B570`, `B580`, `Pro B50`, `Pro B60`, `Pro B65`, `Pro B65 Super`, `Pro B70`) on Linux**.
 
-- **Standard Hugging Face weights — zero proprietary baking:** Run public **EXL3 (`mul1`)** checkpoints straight off Hugging Face across **all 7 model families** with zero offline conversion or 100+ GB prep step (every XeBit tier and native DeepSeek FP8/MXFP4 also stay supported).
-- **Zero Intel oneAPI, SYCL, Python, or PyTorch:** Ships as a small C++20 binary (`g++` + `libze1`) + SHA-256-verified 93-file AOT kernel pack (`bmg_g21` + `bmg_g31` + SPIR-V). Installs in seconds with no multi-GB compiler SDK.
-- **Built for every Battlemage card & `16 GB` RAM PCs — not only 32 GB workstation rigs:** Dynamic 3-tier `VRAM -> RAM -> O_DIRECT NVMe` MoE streaming, `9.54 GiB` `LM4` PLE tables, and NVMe prefix-cache spillover bring `Qwen4-35B-A3B` to `10–16 GB` Arc cards and modest host RAM (and `748B` DeepSeek-V4.1-Flash to `2× Pro B70`).
-- **7 architectures + multimodal + agentic APIs:** Qwen4 (text + native vision + `--loop` + `--lora` + **Glimpse v1** / DFlash-2 / `1207` MTP), **DeepSeek-V4.1-Flash (`748B`/`763B`, `1017` & `1214`, EXL3 + FP8/MXFP4 + DSpark + multi-GPU `--pp auto`)**, Qwen3.8/3.5 (dense, hybrid & `180B`), Gemma-4 (`E4B`/`12B`/`26B`/`31B`), NemotronH `30B-A3B`, Llama-3.1/3.3, and Inkling-2 — serving **OpenAI Chat**, **Anthropic Messages (`/v1/messages`)**, and **OpenAI Responses (`/v1/responses`)** with fast constrained JSON/tool output and `ndiff = 0` speculative parity.
-- **Verified honesty:** Every headline speed uses **real model-card sampling** across full `4K -> 256K+` context curves (never greedy `temp=0` cherry-picks), backed by a hard 0-spill compiler gate on both `bmg_g21` & `bmg_g31`, 15 static ABI/DMA gates, and 130+ CI suites.
+- **Standard Hugging Face weights — zero proprietary baking:** Run public **EXL3 (`mul1`)** checkpoints straight off Hugging Face across **all 8 model families** with zero offline conversion or 100+ GB prep step (every XeBit tier and native DeepSeek/GLM FP8/MXFP4 also stay supported).
+- **Zero Intel oneAPI, SYCL, Python, or PyTorch:** Ships as a small C++20 binary (`g++` + `libze1`) + SHA-256-verified 99-file AOT kernel pack (`bmg_g21` + `bmg_g31` + SPIR-V). Installs in seconds with no multi-GB compiler SDK.
+- **Built for every Battlemage card & `16 GB` RAM PCs — not only 32 GB workstation rigs:** Dynamic 3-tier `VRAM -> RAM -> O_DIRECT NVMe` MoE streaming, `9.54 GiB` `LM4` PLE tables, and NVMe prefix-cache spillover bring `Qwen4-35B-A3B` to `10–16 GB` Arc cards and modest host RAM (and `763B` DeepSeek-V4.1-Flash + `318B` GLM-5.3-Flash to `2× Pro B70`).
+- **8 architectures + multimodal + agentic APIs:** Qwen4 (text + native vision + `--loop` + `--lora` + **Glimpse v1** / DFlash-2 / `1207` MTP), **DeepSeek-V4.1-Flash (`748B`/`763B`, EXL3 + FP8/MXFP4 + DSpark + `--pp auto` / `--ep 2`)**, **GLM-5.3-Flash (`318B`, EXL3 + Layer-45 MTP + SoloSpec + `--pp auto` / `--ep 2`)**, Qwen3.8/3.5 (dense, hybrid & `180B`), Gemma-4 (`E4B`/`12B`/`26B`/`31B`), NemotronH `30B-A3B`, Llama-3.1/3.3, and Inkling-2 — serving **OpenAI Chat**, **Anthropic Messages (`/v1/messages`)**, and **OpenAI Responses (`/v1/responses`)** with fast constrained JSON/tool output and `ndiff = 0` speculative parity.
+- **Verified honesty:** Every headline speed uses **real model-card sampling** across full context curves (never greedy `temp=0` cherry-picks), backed by a hard 0-spill compiler gate on both `bmg_g21` & `bmg_g31`, 15 static ABI/DMA gates, and 169 CI suites. See **[`docs/AGENT-UPGRADE-v0.16.0.md`](docs/AGENT-UPGRADE-v0.16.0.md)** and **[`skills/xe-serve-rig-advisor/SKILL.md`](skills/xe-serve-rig-advisor/SKILL.md)** to pick exact flags for your rig.
 
 > **Not on Linux with a discrete Intel Arc Battlemage GPU?**
 > - **Distributed multi-PC LAN clusters, Windows, or Intel AI PCs (Panther Lake / Lunar Lake / Arrow Lake iGPU & NPU):** use **[Cascadia](https://github.com/labscommunity/cascadia)** (Apache-2.0) or **[Cascadia Enterprise](https://cascadia.to)** — the go-to runtime for distributed Intel fleets (measured up to **`310.1 tok/s`** aggregate across 2× 64 GB Panther Lake AI PCs on `Qwen4-35B-A3B` preview). See **[`docs/CASCADIA.md`](docs/CASCADIA.md)**.
@@ -34,7 +35,7 @@
 # Prerequisites on Ubuntu/Debian (Intel Level-Zero GPU runtime + C++20 compiler; no oneAPI/SYCL/Python needed):
 sudo apt update && sudo apt install -y libze1 libze-dev libze-intel-gpu1 cmake g++
 
-# Linux Native (recommended — downloads the SHA-256-verified 93-file Xe2 kernel pack & builds xe-serve):
+# Linux Native (recommended — downloads the SHA-256-verified 99-file Xe2 kernel pack & builds xe-serve):
 git clone https://github.com/SergiioB/xe-serve.git && cd xe-serve
 ./install.sh --install-bin
 xe-serve --list-devices
@@ -92,6 +93,7 @@ xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram
 ```
 
 > **Running DeepSeek-V4.1-Flash (`748B`/`763B`)?** Jump straight to **[`docs/HARDWARE-SETUP-GUIDE.md` §6](docs/HARDWARE-SETUP-GUIDE.md#6-deepseek-v41-flash-setup-guide-vram-ram-and-nvme)** for the exact VRAM × RAM × NVMe/SATA table and copy-paste download + launch commands — or run **`xe-serve launcher --open`** for 1-click auto-detection.
+> **Picking the right model, quant, parallelism (`--tp 2`, `--pp auto`, `--ep 2`), and flags for any Arc rig?** Follow **[`skills/xe-serve-rig-advisor/SKILL.md`](skills/xe-serve-rig-advisor/SKILL.md)**.
 
 ### 4. Connect Coding Agents Directly (OpenAI, Anthropic & Responses APIs)
 ```bash
@@ -108,7 +110,7 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 | What Matters on an Intel Arc PC | How `xe-serve` Handles It |
 |---|---|
 | **Standard HF weights, zero lock-in** | Runs standard public **EXL3 (`mul1`)** checkpoints directly across all 7 model families with zero offline weight-baking or huge prep disk overhead (plus full XeBit and native DeepSeek FP8/MXFP4 compatibility). |
-| **Zero oneAPI / SYCL / Python bloat** | Pure C++20 (`g++` + `libze1`) + prebuilt SHA-256-verified 93-file **0-spill** Xe2 kernel pack (`./install.sh --install-bin` or Docker). No multi-GB compiler SDK or fragile runtime pinning. |
+| **Zero oneAPI / SYCL / Python bloat** | Pure C++20 (`g++` + `libze1`) + prebuilt SHA-256-verified 99-file **0-spill** Xe2 kernel pack (`./install.sh --install-bin` or Docker). No multi-GB compiler SDK or fragile runtime pinning. |
 | **Every Arc card (`10–32 GB`) & `16 GB` RAM PCs** | Streams cold MoE experts (`VRAM -> RAM -> O_DIRECT NVMe`), uses `9.54 GiB` `LM4` PLE tables, and spills cold prefix cache to NVMe (`--prefix-cache-nvme-dir`) — no 45–64 GB RAM wall or workstation-only lock-in. |
 | **True `1M` single-card context & smooth concurrency** | Fits `1,048,576` tokens on one 32 GB GPU (`--kv-quant k8v4`), cuts concurrent prefill decode stutter `p99 TBT` by **`9.5×`** (`--prefill-layer-slice 2`), and scales to `C=32` (`604.3 tok/s` sampled, XeBit4.9). |
 | **7 model families, 3 agent APIs & strict honesty** | Qwen4 (text + vision + `--loop` + `--lora` + **Glimpse v1**), **DeepSeek-V4.1-Flash (`748B`/`763B`)**, Gemma-4, Qwen3.8 (`27B`/`180B`), NemotronH, Llama-3.1 and Inkling-2; OpenAI + Anthropic + Responses APIs; fast constrained JSON/tools; bit-exact speculative parity (`ndiff = 0`); real model-card sampling across full context curves. |

@@ -146,6 +146,14 @@ void check_plan(const Routing& r, int wave_max, const Dsv41MoePlan& plan) {
         prev_wave = bl.wave;
     }
     check(blocks_ok, "blocks are contiguous whole tiles of one wave within the limits");
+    // Strip byte cap: a block's distinct Strip items must fit <= 12 MiB (or be the single item when one item is larger).
+    for (const Dsv41MoeBlock& bl : plan.blocks) {
+        if (bl.n_strip_items <= 0) continue;
+        const size_t bytes = (size_t)bl.n_strip_items * (size_t)H * (size_t)I;
+        check(bl.n_strip_items == 1 || bytes <= kDsv41MoeStripMaxBytes,
+              "Strip items per block fit <= 12 MiB");
+        check(bl.n_strip_items <= kLim.max_strip_items, "Strip items within the per-block count limit");
+    }
     // renumbering: a permutation inside each block, Dec pairs first, tile order kept inside each family
     bool perm_ok = (int)plan.perm.size() == r.P;
     for (const Dsv41MoeBlock& bl : plan.blocks) {
@@ -256,6 +264,22 @@ void test_plans() {
     }
 }
 
+void test_plan_reuse() {
+    std::mt19937 rng(2026u);
+    Dsv41MoePlan reuse;
+    const Routing a = route(384, 1024, 0.8, rng);
+    check(dsv41_moe_plan(a.first, 384, H, I, kBits4, kOn, kLim, reuse), "reuse plan A accepted");
+    const Routing b = route(384, 2048, 0.5, rng);
+    check(dsv41_moe_plan(b.first, 384, H, I, kBits4, kOn, kLim, reuse), "reuse plan B accepted");
+    Dsv41MoePlan fresh;
+    check(dsv41_moe_plan(b.first, 384, H, I, kBits4, kOn, kLim, fresh), "fresh plan B accepted");
+    check(reuse.tiles.size() == fresh.tiles.size() && reuse.blocks.size() == fresh.blocks.size() &&
+              reuse.perm == fresh.perm && reuse.max_np == fresh.max_np && reuse.max_dec == fresh.max_dec &&
+              reuse.max_q == fresh.max_q && reuse.max_items == fresh.max_items,
+          "a reused plan must equal a fresh plan");
+    check_plan(b, 384, reuse);
+}
+
 void test_scratch_bound() {
     // Block maxima are capped by the limits, so the scratch does not grow with S.
     Dsv41MoePlan worst;
@@ -276,13 +300,51 @@ void test_scratch_bound() {
           "w3 halves start 256-byte aligned");
 }
 
+void test_strip_byte_cap() {
+    std::mt19937 rng(4242u);
+    const Routing r = route(384, 4096, 0.8, rng);
+    Dsv41MoePlan plan;
+    check(dsv41_moe_plan(r.first, 384, H, I, kBits4, kOn, kLim, plan), "real-shape Strip plan");
+    // DeepSeek-V4.1 real experts are 11.25 MiB each: two would spill 22.5 MiB, so each Strip block has exactly 1 item.
+    check(plan.max_items == 1, "11.25 MiB experts run one Strip item per block inside the 12 MiB cap");
+    // Smaller experts still fill up to the 12 MiB byte cap instead of always serializing to one item.
+    const int sh = 1024, si = 1024;   // 1 MiB per item -> up to 8 items (also capped by the item-count limit)
+    Dsv41MoePlan small;
+    check(dsv41_moe_plan(r.first, 384, sh, si, kBits4, kOn, kLim, small), "small-expert Strip plan");
+    check(small.max_items > 1 && (size_t)small.max_items * (size_t)sh * (size_t)si <= kDsv41MoeStripMaxBytes,
+          "small Strip items pack under the 12 MiB cap");
+    for (const Dsv41MoeBlock& bl : small.blocks)
+        check(bl.n_strip_items <= 1 || (size_t)bl.n_strip_items * (size_t)sh * (size_t)si <= kDsv41MoeStripMaxBytes,
+              "small Strip block respects the byte cap");
+}
+
+void test_hit_prefix_waves() {
+    std::mt19937 rng(7777u);
+    const Routing r = route(384, 2048, 0.7, rng);
+    const int hit_prefix = 180;
+    const int bank_wave = 12;
+    Dsv41MoePlan plan;
+    check(dsv41_moe_plan(r.first, bank_wave, H, I, kBits4, kOn, kLim, plan, hit_prefix), "hit-prefix plan accepted");
+    for (const Dsv41MoeBlock& bl : plan.blocks) {
+        for (int ti = bl.t0; ti < bl.t1; ++ti) {
+            const int e = plan.tiles[(size_t)ti].expert;
+            const int exp_w = (e < hit_prefix) ? 0 : (1 + (e - hit_prefix) / bank_wave);
+            check(bl.wave == exp_w, "hit-prefix wave assignment exact");
+        }
+    }
+    check_accum_order(r, plan, rng);
+}
+
 }  // namespace
 
 int main() {
     test_paths();
     test_refusals();
     test_plans();
+    test_plan_reuse();
     test_scratch_bound();
+    test_strip_byte_cap();
+    test_hit_prefix_waves();
     std::printf("test_dsv41_moe_prefill_plan_cpu: %d checks passed\n", g_pass);
     return 0;
 }

@@ -1,39 +1,130 @@
 cmake_minimum_required(VERSION 3.20)
-project(xe_serve VERSION 0.15.0 LANGUAGES CXX)
+project(xe_serve VERSION 0.16.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+include(CheckCXXCompilerFlag)
+
+option(XE_SERVE_USE_PCH "Use precompiled headers to accelerate C++ builds" ON)
+option(XE_SERVE_USE_CCACHE "Use ccache compiler launcher when available" ON)
+option(XE_SERVE_USE_FAST_LINKER "Use mold or lld linker when available" ON)
+
+if(XE_SERVE_USE_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(XE_CCACHE_PROGRAM ccache)
+    if(XE_CCACHE_PROGRAM)
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${XE_CCACHE_PROGRAM}")
+        message(STATUS "xe-serve: using ccache (${XE_CCACHE_PROGRAM})")
+    endif()
+endif()
+
+set(XE_FAST_LINKER_FLAG "")
+if(XE_SERVE_USE_FAST_LINKER)
+    find_program(XE_MOLD_PROGRAM mold)
+    find_program(XE_LLD_PROGRAM NAMES ld.lld lld)
+    if(XE_MOLD_PROGRAM)
+        check_cxx_compiler_flag("-fuse-ld=mold" XE_HAS_FUSE_LD_MOLD)
+        if(XE_HAS_FUSE_LD_MOLD)
+            set(XE_FAST_LINKER_FLAG "-fuse-ld=mold")
+        endif()
+    endif()
+    if(NOT XE_FAST_LINKER_FLAG AND XE_LLD_PROGRAM)
+        check_cxx_compiler_flag("-fuse-ld=lld" XE_HAS_FUSE_LD_LLD)
+        if(XE_HAS_FUSE_LD_LLD)
+            set(XE_FAST_LINKER_FLAG "-fuse-ld=lld")
+        endif()
+    endif()
+    if(XE_FAST_LINKER_FLAG)
+        message(STATUS "xe-serve: using fast linker (${XE_FAST_LINKER_FLAG})")
+    endif()
+endif()
+
 find_package(Threads REQUIRED)
 
+set(XE_SERVE_PCH_HEADERS
+    <algorithm>
+    <array>
+    <atomic>
+    <chrono>
+    <cmath>
+    <cstdint>
+    <cstdio>
+    <cstdlib>
+    <cstring>
+    <filesystem>
+    <fstream>
+    <functional>
+    <limits>
+    <memory>
+    <mutex>
+    <numeric>
+    <optional>
+    <stdexcept>
+    <string>
+    <thread>
+    <unordered_map>
+    <unordered_set>
+    <utility>
+    <vector>
+    <level_zero/ze_api.h>
+)
+
+# Single target avoids Make inter-target barriers; longest TUs are listed first so parallel
+# builds schedule the critical path at t=0.
 add_executable(xe-serve
-    src/l0_runtime.cpp
-    src/safetensors.cpp
-    src/checkpoint_inspect.cpp
-    src/tokenizer.cpp
+    src/main.cpp
     src/http_server.cpp
     src/launcher_server.cpp
-    src/structured_output.cpp
-    src/gemma4_model.cpp
-    src/gemma4_dflash.cpp
-    src/gemma4_mtp.cpp
-    src/llama_model.cpp
-    src/nemotron_h_model.cpp
-    src/nemotron_h_verify.cpp
-    src/nemotron_h_dflash.cpp
-    src/qwen3_hybrid_model.cpp
-    src/qwen3_dflash2.cpp
+    src/checkpoint_inspect.cpp
     src/qwen4_model.cpp
+    src/deepseek_v41_model.cpp
+    src/glm5_next_engine.cpp
+    src/glm5_next_model.cpp
+    src/gemma4_model.cpp
+    src/qwen3_hybrid_model.cpp
+    src/nemotron_h_model.cpp
+    src/inkling2_model.cpp
+    src/llama_model.cpp
     src/qwen4_vision.cpp
     src/qwen4_dflash2.cpp
-    src/inkling2_model.cpp
-    src/inkling2_dspark.cpp
-    src/deepseek_v41_model.cpp
     src/deepseek_v41_engram.cpp
-    src/main.cpp
+    src/qwen3_dflash2.cpp
+    src/gemma4_dflash.cpp
+    src/gemma4_mtp.cpp
+    src/nemotron_h_dflash.cpp
+    src/nemotron_h_verify.cpp
+    src/inkling2_dspark.cpp
+    src/tokenizer.cpp
+    src/structured_output.cpp
+    src/safetensors.cpp
+    src/l0_runtime.cpp
 )
 target_include_directories(xe-serve PRIVATE src)
 target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra)
 target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
+if(XE_FAST_LINKER_FLAG)
+    target_link_options(xe-serve PRIVATE ${XE_FAST_LINKER_FLAG})
+endif()
+
+# Hot inference engine TUs stay at -O3 and share the -O3 precompiled header.
+# Large CLI/HTTP/launcher glue TUs use -O2 / -Os (and skip the -O3 PCH so GCC has zero
+# flag-mismatch overhead and they begin compiling immediately at t=0).
+if(XE_SERVE_USE_PCH)
+    target_precompile_headers(xe-serve PRIVATE ${XE_SERVE_PCH_HEADERS})
+endif()
+set_source_files_properties(
+    src/http_server.cpp
+    src/launcher_server.cpp
+    src/checkpoint_inspect.cpp
+    PROPERTIES
+        COMPILE_OPTIONS "-O2"
+        SKIP_PRECOMPILE_HEADERS ON
+)
+set_source_files_properties(
+    src/main.cpp
+    PROPERTIES
+        COMPILE_OPTIONS "-Os"
+        SKIP_PRECOMPILE_HEADERS ON
+)
 
 # Build commit for --version and /v1/capabilities. Resolved at configure time; outside a git
 # checkout (Docker context, release tarball) src/version.hpp falls back to "unknown".
@@ -69,6 +160,19 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")
     target_include_directories(test_qwen3_tp_gpu PRIVATE src)
     target_compile_options(test_qwen3_tp_gpu PRIVATE -O3 -Wall -Wextra)
     target_link_libraries(test_qwen3_tp_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_glm53_gpu.cpp")
+    add_executable(test_glm53_gpu EXCLUDE_FROM_ALL
+        tests/test_glm53_gpu.cpp
+        src/glm5_next_model.cpp
+        src/glm5_next_engine.cpp
+        src/safetensors.cpp
+        src/l0_runtime.cpp
+    )
+    target_include_directories(test_glm53_gpu PRIVATE src)
+    target_compile_options(test_glm53_gpu PRIVATE -O2 -Wall -Wextra)
+    target_link_libraries(test_glm53_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 
 # GPU A/B test for --vision-residency. Needs a 333-tensor BF16 vision file (real, or one from

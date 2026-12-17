@@ -12,7 +12,9 @@
 //     each expert's projection once) + exl3_dp_gemm_i8_grp (one GEMM over all their row tiles).
 //   Dec pairs (tiles of <= 16 rows, block positions [0, n_dec)): exl3_moe_input_had128_slab_bf16 +
 //     exl3_mul1_moe_dec_slab_b*, the kernels of the S <= 16 grouped path.
-//   dsv41_swiglu over the block (in place in gp), the same three families for w2 into per-pair outputs, then
+//   dsv41_swiglu over the block (in place in gp; with Dsv41MoePrefillKernels::swiglu_rot_actq set, the INT8 pairs run the
+//   fused dsv41_moe_swiglu_rot_actq_slab instead and only the Dec pairs run dsv41_swiglu), the same three families for
+//   w2 into per-pair outputs, then
 //   dsv41_moe_accum_block_bf16 adds the block's pairs to the FP32 accumulator in each token's combine order.
 // Every row runs the arithmetic of its per-expert tile, and the accumulator receives each token's experts one by one in
 // ascending expert order, so it equals the per-expert path bit for bit.
@@ -38,6 +40,9 @@ struct Dsv41MoePrefillKernels {
     ze_kernel_handle_t gemm = nullptr;                              // exl3_dp_gemm_i8_grp (exl3_dense_prefill_l2)
     ze_kernel_handle_t swiglu = nullptr;                            // dsv41_swiglu
     ze_kernel_handle_t accum = nullptr;                             // dsv41_moe_accum_block_bf16
+    // Optional (XE_DS_MOE_FUSED_DOWN=1): dsv41_moe_swiglu_rot_actq_slab, the fused dsv41_swiglu +
+    // exl3_moe_input_had128_actq_slab_g128 of the INT8 pairs for w2. Null keeps the two-kernel sequence.
+    ze_kernel_handle_t swiglu_rot_actq = nullptr;
 
     ze_kernel_handle_t dec_kernel(int bits2) const {
         const int idx = exl3_bits2_index(bits2);
@@ -146,15 +151,25 @@ inline void dsv41_moe_prefill_block(L0Runtime& rt, const Dsv41MoePrefillKernels&
                       b.a_u, b.a_u, es.slab, T(tb.dgrp), b.up, b.up, sb, off[3], off[5], off[3], off[5], I, H, 1);
         }
     }
-    rt.launch(k.swiglu, (uint32_t)((I + 15) / 16), (uint32_t)np, 1u, 16u, 1u, 1u,
-              b.gp, b.up, (const uint8_t*)io.d_pw + (size_t)blk.p0 * 4, b.gp, I, io.swiglu_limit, 1);
-
     // w2 into the per-pair outputs yp, which reuse q8 (the w1 / w3 INT8 activations are dead now)
     uint8_t* yp = b.q8;
     uint8_t* yp_q = b.q8 + (size_t)nd * (size_t)H * 2;
-    if (nq > 0) {
-        rt.launch(k.actq, (uint32_t)nq, 1u, 1u, 128u, 1u, 1u, gp_q, none, pslot_q, es.slab,
-                  b.a8d, b.sxd, b.xhd, b.a8d, b.sxd, b.xhd, sb, off[7], off[7], nq, I);
+    const void* pw0 = (const uint8_t*)io.d_pw + (size_t)blk.p0 * 4;
+    if (k.swiglu_rot_actq != nullptr && nq > 0) {
+        // INT8 pairs: one fused SwiGLU + H128 + INT8 pass straight into (a8d, sxd, xhd). The Dec pairs still need
+        // the bf16 gate rows for exl3_moe_input_had128_slab_bf16, so only their rows run dsv41_swiglu.
+        if (nd > 0)
+            rt.launch(k.swiglu, (uint32_t)((I + 15) / 16), (uint32_t)nd, 1u, 16u, 1u, 1u,
+                      b.gp, b.up, pw0, b.gp, I, io.swiglu_limit, 1);
+        rt.launch(k.swiglu_rot_actq, (uint32_t)nq, 1u, 1u, 128u, 1u, 1u, gp_q, up_q, (const uint8_t*)pw0 + (size_t)nd * 4,
+                  pslot_q, es.slab, b.a8d, b.sxd, b.xhd, sb, off[7], nq, I, io.swiglu_limit, 1);
+    } else {
+        rt.launch(k.swiglu, (uint32_t)((I + 15) / 16), (uint32_t)np, 1u, 16u, 1u, 1u,
+                  b.gp, b.up, pw0, b.gp, I, io.swiglu_limit, 1);
+        if (nq > 0) {
+            rt.launch(k.actq, (uint32_t)nq, 1u, 1u, 128u, 1u, 1u, gp_q, none, pslot_q, es.slab,
+                      b.a8d, b.sxd, b.xhd, b.a8d, b.sxd, b.xhd, sb, off[7], off[7], nq, I);
+        }
     }
     if (tb.n_i8t > 0) {
         rt.launch(Dsv41MoePrefillKernels::i8_kernel(k.pre_i8, bits[2]), (uint32_t)((H + 127) / 128), (uint32_t)tb.n_i8t, 1u,

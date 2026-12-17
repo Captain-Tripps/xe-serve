@@ -318,12 +318,11 @@ LlamaPackedLinear load_fused_linear(L0Runtime& l0, const SafetensorsStore& st, S
 }
 
 int split_bucket_for_pos(int p) noexcept {
-    return (p < 128) ? 0 : ((p < 1024) ? 1 : ((p < 4096) ? 2 : ((p < 16384) ? 3 : ((p < 65536) ? 4 : 5))));
+    return llama_split_bucket_for_pos(p);
 }
 
 int num_splits_for_bucket(int b) noexcept {
-    static constexpr int ns[6] = {1, 16, 32, 64, 128, 128};
-    return ns[std::clamp(b, 0, 5)];
+    return llama_num_splits_for_bucket(b);
 }
 
 } // namespace
@@ -850,6 +849,8 @@ void LlamaDenseEngine::alloc_scratch_and_kv() {
     d_qkv_       = l0_.alloc_device(M * qkv_n * 2, 64);
     d_q_         = l0_.alloc_device(M * q_n * 2, 64);
     d_attn_out_  = l0_.alloc_device(M * q_n * 2, 64);
+    // Partial scratch only needs the split count of the deepest bucket reachable up to max_seq (64 -> 16 saves 75%).
+    max_splits_ = llama_decode_alloc_splits(max_seq_);
     d_mid_o_     = l0_.alloc_device((size_t)max_decode_batch_ * cfg_.num_heads * max_splits_ * cfg_.head_dim * 4, 64);
     d_mid_ml_    = l0_.alloc_device((size_t)max_decode_batch_ * cfg_.num_heads * max_splits_ * 2 * 4, 64);
     d_o_out_     = l0_.alloc_device(M * H * 2, 64);

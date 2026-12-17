@@ -2,12 +2,12 @@
 
 Plain-English upgrade guide for humans and coding agents.
 
-> **New kernel pack required:** `93` required files (`31` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`, `96` total with optional `qwen3_verify_shared_kv`; `0 B` spill on `bmg_g21` & `bmg_g31`), SHA-256 `3a5bae0fa52f925b40afb34d8e6af26b38f257ddabcde42064ac0357b42819ee`. A `v0.14.x` (or `v0.15.0-rc.1`/`rc.2`/`rc.3`) pack fails closed cleanly.
+> **New kernel pack required:** `99` required files (`33` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`, `96` total with optional `qwen3_verify_shared_kv`; `0 B` spill on `bmg_g21` & `bmg_g31`), SHA-256 `3a5bae0fa52f925b40afb34d8e6af26b38f257ddabcde42064ac0357b42819ee`. A `v0.14.x` (or `v0.15.0-rc.1`/`rc.2`/`rc.3`) pack fails closed cleanly.
 
 ## 1. How to Upgrade (Native or Docker)
 
 ```bash
-# Native Linux (downloads the verified 93-file v0.15.0 kernel pack & compiles binary)
+# Native Linux (downloads the verified 99-file v0.15.0 kernel pack & compiles binary)
 git pull --ff-only && ./install.sh --install-bin
 xe-serve --version   # xe-serve 0.15.0
 

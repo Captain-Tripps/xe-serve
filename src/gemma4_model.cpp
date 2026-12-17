@@ -1321,13 +1321,19 @@ void Gemma4Engine::alloc_scratch_and_kv() {
     d_positions_ = l0_.alloc_device((size_t)M * sizeof(int), 64);
     d_hidden_    = l0_.alloc_device((size_t)M * H * 2, 64);
     d_norm_      = l0_.alloc_device((size_t)M * H * 2, 64);
-    d_qkv_       = l0_.alloc_device((size_t)M * 9216 * 2, 64);
-    d_q_         = l0_.alloc_device((size_t)M * 16 * 512 * 2, 64);
-    d_attn_out_  = l0_.alloc_device((size_t)M * 16 * 512 * 2, 64);
-    // Split-K blocks of the XMX decode kernel: at most max_splits_ blocks up to max_seq.
+    const int qkv_sliding_cols = (cfg_.num_heads + 2 * cfg_.num_kv_heads_sliding) * cfg_.head_dim_sliding;
+    const int qkv_full_cols = (cfg_.num_heads + (cfg_.attention_k_eq_v ? 1 : 2) * cfg_.num_kv_heads_full) * cfg_.head_dim_full;
+    const int max_qkv_cols = std::max(qkv_sliding_cols, qkv_full_cols);
+    const int max_head_dim = std::max(cfg_.head_dim_sliding, cfg_.head_dim_full);
+    d_qkv_       = l0_.alloc_device((size_t)M * (size_t)max_qkv_cols * 2, 64);
+    d_q_         = l0_.alloc_device((size_t)M * cfg_.num_heads * max_head_dim * 2, 64);
+    d_attn_out_  = l0_.alloc_device((size_t)M * cfg_.num_heads * max_head_dim * 2, 64);
+    // Split-K partials only need the splits of the deepest bucket reachable up to max_seq (sliding <= 16);
+    // scaling with the real budget shrinks the decode scratch by ~25 MiB at 32K on 10-16 GB cards.
+    max_splits_ = gemma4_decode_alloc_splits(max_seq_);
     dec_split_len_ = std::max(512, ((max_seq_ + max_splits_ - 1) / max_splits_ + 15) / 16 * 16);
-    d_mid_o_     = l0_.alloc_device((size_t)max_decode_batch_ * 16 * max_splits_ * 512 * 4, 64);
-    d_mid_ml_    = l0_.alloc_device((size_t)max_decode_batch_ * 16 * max_splits_ * 2 * 4, 64);
+    d_mid_o_     = l0_.alloc_device((size_t)max_decode_batch_ * cfg_.num_heads * max_splits_ * max_head_dim * 4, 64);
+    d_mid_ml_    = l0_.alloc_device((size_t)max_decode_batch_ * cfg_.num_heads * max_splits_ * 2 * 4, 64);
     d_o_out_     = l0_.alloc_device((size_t)M * H * 2, 64);
     d_mlp_gu_    = l0_.alloc_device((size_t)M * 2 * mlp_inter_stride_ * 2, 64);
     d_mlp_act_   = l0_.alloc_device((size_t)M * mlp_inter_stride_ * 2, 64);
@@ -1951,6 +1957,8 @@ void Gemma4Engine::init_moe_cache() {
         lc.expert_of.assign(K, -1);
         lc.stamp.assign(K, 0);
         lc.mark.assign(E, 0);
+        lc.freq.assign(E, 0);
+        lc.freq_ops = 0;
         lc.tensors.resize(6);
         const std::string lp = moe_pfx_ + ".layers." + std::to_string(l);
         const uint64_t per_e[6] = {eg_q, eg_u, eg_d, ed_q, ed_u, ed_d};
@@ -1996,6 +2004,9 @@ void Gemma4Engine::init_moe_cache() {
     h_moe_nt_    = static_cast<int*>(l0_.alloc_host(64 * sizeof(int), 64));
 
     moe_owned_store_.reset();
+    moe_route_seen_.assign(E, 0);
+    moe_route_uniq_.reserve((size_t)E);
+    moe_route_loads_.reserve((size_t)K);
     std::fprintf(stderr,
         "[moe-cache] Gemma-4 K=%d of %d slots/layer x %d layers: VRAM %.2f GiB (free before %.2f GiB), pinned host %.2f GiB, %s copy engine; device total %.2f GiB of %.2f GiB\n",
         K, E, L, moe_slot_vram_bytes_ / (double)GiB, free_bytes / (double)GiB, moe_pinned_bytes_ / (double)GiB,
@@ -2003,13 +2014,8 @@ void Gemma4Engine::init_moe_cache() {
 }
 
 int Gemma4Engine::moe_cache_victim(MoeLayerCache& lc) const {
-    int best = -1;
-    uint64_t best_stamp = UINT64_MAX;
-    for (int s = 0; s < moe_slots_; ++s) {
-        if (lc.stamp[s] >= moe_tick_) continue;
-        if (lc.stamp[s] < best_stamp) { best_stamp = lc.stamp[s]; best = s; }
-    }
-    return best;
+    // LFU with decay, ties by oldest stamp; slots touched at/after moe_tick_ belong to this step.
+    return gemma4_moe_lfu_victim(lc.stamp, lc.expert_of, lc.freq, moe_slots_, moe_tick_);
 }
 
 void Gemma4Engine::moe_cache_issue_loads(MoeLayerCache& lc, const std::vector<std::pair<int,int>>& loads, bool via_bcs) {
@@ -2018,6 +2024,11 @@ void Gemma4Engine::moe_cache_issue_loads(MoeLayerCache& lc, const std::vector<st
     size_t done = 0;
     for (const auto& [e, slot] : loads) {
         for (const auto& t : lc.tensors) {
+            // The host mirror already holds every expert of this layer (built once at load): loads are strictly
+            // H2D from that copy and an eviction only drops the slot mapping. Never queue a D2H overwrite here.
+            if (t.host == nullptr || t.per_expert == 0) {
+                throw std::runtime_error("Fail-closed: Gemma-4 MoE cache host mirror is missing (streaming needs the pinned copy)");
+            }
             void* dst = static_cast<uint8_t*>(t.dev) + (size_t)slot * t.per_expert;
             const void* src = t.host + (size_t)e * t.per_expert;
             ++done;
@@ -2044,13 +2055,16 @@ bool Gemma4Engine::moe_cache_route_range(const Gemma4LayerWeights& lw, int pair0
     l0_.sync();
     const auto t1 = clk::now();
 
-    std::vector<uint8_t> seen(E, 0);
-    int n_uniq = 0;
+    auto& seen = moe_route_seen_;
+    seen.assign((size_t)E, 0);
+    auto& uniq = moe_route_uniq_;
+    uniq.clear();
     for (int p = 0; p < pairs; ++p) {
         const int e = h_topk_ids_[p];
         if (e < 0 || e >= E) throw std::runtime_error("Fail-closed: router produced expert id " + std::to_string(e) + " outside [0, " + std::to_string(E) + ")");
-        if (!seen[e]) { seen[e] = 1; ++n_uniq; }
+        if (!seen[(size_t)e]) { seen[(size_t)e] = 1; uniq.push_back(e); }
     }
+    const int n_uniq = (int)uniq.size();
     if (count_stats && lw.moe_cache_idx == 0) {
         ++moe_stats_.dec_steps;
         moe_stats_.dec_tokens += (uint64_t)(pairs / cfg_.top_k);
@@ -2061,17 +2075,15 @@ bool Gemma4Engine::moe_cache_route_range(const Gemma4LayerWeights& lw, int pair0
     }
 
     const uint64_t tick = ++moe_tick_;
-    std::vector<int> uniq;
-    uniq.reserve((size_t)n_uniq);
-    for (int p = 0; p < pairs; ++p) {
-        const int e = h_topk_ids_[p];
-        if (lc.mark[e] != tick) { lc.mark[e] = tick; uniq.push_back(e); }
-    }
     for (int e : uniq) {
+        lc.mark[(size_t)e] = tick;
+        // Every routed use feeds the decayed LFU table (resident or not), so a returning hot expert earns a slot.
+        gemma4_moe_lfu_add(lc.freq, lc.freq_ops, e);
         const int sl = lc.slot_of[e];
         if (sl >= 0) { lc.stamp[sl] = tick; ++moe_stats_.hits; }
     }
-    std::vector<std::pair<int,int>> loads;
+    auto& loads = moe_route_loads_;
+    loads.clear();
     for (int e : uniq) {
         if (lc.slot_of[e] >= 0) continue;
         const int sl = moe_cache_victim(lc);
@@ -2094,7 +2106,7 @@ bool Gemma4Engine::moe_cache_route_range(const Gemma4LayerWeights& lw, int pair0
     const auto t2 = clk::now();
     moe_stats_.route_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
-    return (int)uniq.size() <= moe_slots_;
+    return n_uniq <= moe_slots_;
 }
 
 bool Gemma4Engine::moe_cache_route(const Gemma4LayerWeights& lw, int M) {
@@ -2158,6 +2170,7 @@ void Gemma4Engine::moe_cache_prefill(const Gemma4LayerWeights& lw, int M) {
     std::vector<int> hits, miss, hit_slots;
     for (int e = 0; e < E; ++e) {
         if (cnt[e] == 0) continue;
+        gemma4_moe_lfu_add(lc.freq, lc.freq_ops, e);
         if (lc.slot_of[e] >= 0) {
             hits.push_back(e);
             hit_slots.push_back(lc.slot_of[e]);
@@ -2179,7 +2192,9 @@ void Gemma4Engine::moe_cache_prefill(const Gemma4LayerWeights& lw, int M) {
     const auto lru_order = [&](const std::vector<uint8_t>* exclude) {
         std::vector<int> order;
         for (int sl = 0; sl < K; ++sl) if (!exclude || !(*exclude)[sl]) order.push_back(sl);
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return lc.stamp[a] < lc.stamp[b]; });
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return gemma4_moe_lfu_colder(a, b, lc.stamp, lc.expert_of, lc.freq);
+        });
         return order;
     };
     const auto assign = [&](Plan& pl, const std::vector<int>& block, const std::vector<int>& order) {
@@ -2204,11 +2219,34 @@ void Gemma4Engine::moe_cache_prefill(const Gemma4LayerWeights& lw, int M) {
         plans.push_back(std::move(pl));
     } else {
         if (!hits.empty()) { Plan pl; pl.experts = hits; pl.slots = hit_slots; plans.push_back(std::move(pl)); }
-        for (size_t i = 0; i < miss.size(); i += (size_t)K) {
-            const std::vector<int> block(miss.begin() + i, miss.begin() + std::min(miss.size(), i + (size_t)K));
+        // Zero-Belady prefill streaming: populate genuinely empty VRAM slots first, then stream any
+        // remaining misses through only the coldest streaming bank (<= 25% of K, widened only if needed
+        // to stay within the 64-wave cap) instead of wiping all K hot decode residents every wave.
+        size_t mi = 0;
+        std::vector<int> empty_slots;
+        for (int sl = 0; sl < K; ++sl) if (lc.expert_of[sl] < 0) empty_slots.push_back(sl);
+        if (!empty_slots.empty() && mi < miss.size()) {
+            const size_t n_fill = std::min(empty_slots.size(), miss.size() - mi);
+            const std::vector<int> block(miss.begin() + (ptrdiff_t)mi, miss.begin() + (ptrdiff_t)(mi + n_fill));
             Plan pl;
-            assign(pl, block, lru_order(nullptr));
+            assign(pl, block, empty_slots);
             plans.push_back(std::move(pl));
+            mi += n_fill;
+        }
+        if (mi < miss.size()) {
+            const size_t rem = miss.size() - mi;
+            const int max_miss_waves = std::max(1, 64 - (int)plans.size());
+            const int min_bank = (int)((rem + (size_t)max_miss_waves - 1u) / (size_t)max_miss_waves);
+            const int stream_k = std::min(K, std::max(std::min(16, std::max(1, K / 4)), min_bank));
+            std::vector<int> stream_slots = lru_order(nullptr);
+            stream_slots.resize((size_t)stream_k);
+            for (; mi < miss.size(); mi += (size_t)stream_k) {
+                const size_t nb = std::min((size_t)stream_k, miss.size() - mi);
+                const std::vector<int> block(miss.begin() + (ptrdiff_t)mi, miss.begin() + (ptrdiff_t)(mi + nb));
+                Plan pl;
+                assign(pl, block, stream_slots);
+                plans.push_back(std::move(pl));
+            }
         }
     }
     if (plans.size() > 64) throw std::runtime_error("Fail-closed: Gemma-4 MoE cache prefill needs more than 64 waves");

@@ -50,6 +50,7 @@ class Sampler {
     std::mt19937_64 rng_;
     std::vector<std::pair<int, float>> active_;
     std::vector<uint32_t> keys_, keys_tmp_;  // keep_nucleus scratch
+    std::vector<float> q_dense_;             // O(1) draft-prob lookup scratch for reject_sample_active
 
     TokenPenaltyState penalties_;
     std::vector<float> adjusted_logits_;
@@ -337,15 +338,35 @@ class Sampler {
             return true;
         }
         // Residual distribution: r(t) = max(0, p(t) - q(t))
+        // When n_q > 16, scatter q_probs into reusable q_dense_ for O(N + n_q) instead of O(N * n_q).
         double r_tot = 0.0;
-        for (auto& kv : active_) {
-            double qv = 0.0;
+        if (n_q > 16) {
+            int max_id = 0;
+            for (int j = 0; j < n_q; ++j) if (q_ids[j] > max_id) max_id = q_ids[j];
+            for (const auto& kv : active_) if (kv.first > max_id) max_id = kv.first;
+            if ((int)q_dense_.size() <= max_id) q_dense_.assign((size_t)max_id + 1u, 0.0f);
             for (int j = 0; j < n_q; ++j) {
-                if (q_ids[j] == kv.first) { qv = q_probs[j]; break; }
+                if (q_ids[j] >= 0) q_dense_[(size_t)q_ids[j]] = q_probs[j];
             }
-            double rv = (double)kv.second - qv;
-            kv.second = (rv > 0.0) ? (float)rv : 0.0f;
-            r_tot += kv.second;
+            for (auto& kv : active_) {
+                const double qv = (kv.first >= 0) ? (double)q_dense_[(size_t)kv.first] : 0.0;
+                const double rv = (double)kv.second - qv;
+                kv.second = (rv > 0.0) ? (float)rv : 0.0f;
+                r_tot += kv.second;
+            }
+            for (int j = 0; j < n_q; ++j) {
+                if (q_ids[j] >= 0) q_dense_[(size_t)q_ids[j]] = 0.0f;
+            }
+        } else {
+            for (auto& kv : active_) {
+                double qv = 0.0;
+                for (int j = 0; j < n_q; ++j) {
+                    if (q_ids[j] == kv.first) { qv = q_probs[j]; break; }
+                }
+                double rv = (double)kv.second - qv;
+                kv.second = (rv > 0.0) ? (float)rv : 0.0f;
+                r_tot += kv.second;
+            }
         }
         if (r_tot <= 1e-12) {
             // Degenerate FP rounding boundary (p == q): accept/emit draft_tok
@@ -503,6 +524,33 @@ public:
             return tok;
         }
         build_dist_from_topk(vals, idxs, K, p);
+        out_ids.reserve(active_.size());
+        out_probs.reserve(active_.size());
+        for (const auto& kv : active_) {
+            out_ids.push_back(kv.first);
+            out_probs.push_back(kv.second);
+        }
+        return draw_from_active();
+    }
+
+    // Build filtered (temp/top_k/top_p) distribution over full logits [V], export sparse active
+    // distribution (out_ids, out_probs) summing to 1.0, and draw one token without recording it
+    // (draft tokens are committed only if accepted during verify_draft_token_dist).
+    int sample_with_probs(const float* logits, int V, const SamplingParams& p,
+                          std::vector<int>& out_ids, std::vector<float>& out_probs) {
+        out_ids.clear();
+        out_probs.clear();
+        if (p.temperature <= 0.0f || V <= 0) {
+            int tok = 0;
+            float bv = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < V; ++i) {
+                if (std::isfinite(logits[i]) && logits[i] > bv) { bv = logits[i]; tok = i; }
+            }
+            out_ids.push_back(tok);
+            out_probs.push_back(1.0f);
+            return tok;
+        }
+        build_dist(adjusted(logits, V, p), V, p);
         out_ids.reserve(active_.size());
         out_probs.reserve(active_.size());
         for (const auto& kv : active_) {

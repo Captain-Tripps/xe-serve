@@ -289,7 +289,7 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     if (const char* e = std::getenv("XE_SERVE_TS_PROFILE")) {
         if (e[0] == '1') ts_init(16384);
     }
-    if (const char* e = std::getenv("XE_L0_SPIN_SYNC")) spin_sync_ = (e[0] == '1');
+    if (const char* e = std::getenv("XE_L0_SPIN_SYNC")) spin_sync_ = !(e[0] == '0' && e[1] == '\0');
 }
 
 bool L0Runtime::try_drain_for_teardown() noexcept {
@@ -804,7 +804,7 @@ void L0Runtime::event_host_reset(ze_event_handle_t ev) {
 
 void L0Runtime::event_host_sync(ze_event_handle_t ev) {
     const HostScope prof(HostPhase::Sync);
-    ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
+    ze_check(host_wait([ev](uint64_t ns) { return zeEventHostSynchronize(ev, ns); }), "zeEventHostSynchronize");
 }
 
 void L0Runtime::copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
@@ -859,9 +859,10 @@ void L0Runtime::ccs_barrier_signal(ze_event_handle_t ev) {
 
 void L0Runtime::sync_bcs() {
     const HostScope prof(HostPhase::Sync);
-    if (copy_cl_) ze_check(zeCommandListHostSynchronize(copy_cl_, UINT64_MAX), "sync_bcs");
+    if (copy_cl_)
+        ze_check(host_wait([this](uint64_t ns) { return zeCommandListHostSynchronize(copy_cl_, ns); }), "sync_bcs");
     if (copy_queue_ && bcs_replay_submitted_) {
-        ze_check(zeCommandQueueSynchronize(copy_queue_, UINT64_MAX), "sync_bcs(queue)");
+        ze_check(host_wait([this](uint64_t ns) { return zeCommandQueueSynchronize(copy_queue_, ns); }), "sync_bcs(queue)");
         bcs_replay_submitted_ = false;
     }
 }

@@ -3885,11 +3885,14 @@ void Qwen4Engine::alloc_scratch_and_kv() {
                      (double)ph_qsa.bytes / 1048576.0, (double)ph_moe.bytes / 1048576.0);
     }
 
-    // Dense DPAS scratch
-    d_xi8_         = l0_.alloc_device((size_t)2 * M * max_lin_k, 64);
+    // Dense DPAS scratch. The 2*M row digit-split kernels run only for M <= 8 (2*M <= 16 rows); prefill M > 8 reads
+    // M rows, so sizing max(M, 16) rows instead of 2*M reclaims M*max_lin_k bytes (64 MiB at M=8192) for expert slots/KV.
+    const size_t xi8_rows = std::max<size_t>((size_t)M, 16u);
+    d_xi8_         = l0_.alloc_device(xi8_rows * (size_t)max_lin_k, 64);
     // One FP32 scale per row. mtp_forward runs mtp_fc_hid_ over hc_count * M rows, so with MTP an M-row
-    // buffer overflowed into neighbouring allocations on prefill chunks longer than M / hc_count tokens.
-    sx_rows_       = cfg_.has_mtp ? cfg_.hc_count * M : M;
+    // buffer overflowed into neighbouring allocations on prefill chunks longer than M / hc_count tokens. Keep at least
+    // 16 rows for the 2*M digit-split kernels at M = 8.
+    sx_rows_       = std::max<size_t>(cfg_.has_mtp ? (size_t)cfg_.hc_count * (size_t)M : (size_t)M, 16u);
     d_sx_          = l0_.alloc_device((size_t)sx_rows_ * sizeof(float), 64);
     d_ci32_dummy_  = l0_.alloc_device(64, 64);
     if (is_exl3_) {
@@ -7754,6 +7757,7 @@ std::string Qwen4Engine::moe_cache_summary() const {
 }
 
 void Qwen4Engine::init_moe_cache() {
+    moe_prefill_stream_ = qwen4_parse_prefill_stream(std::getenv("XE_QWEN4_PREFILL_STREAM"));
     moe_cpu_cold_cfg_ = parse_cpu_cold_moe_config_from_env();
     const char* route_dump_path = std::getenv("XE_MOE_ROUTE_DUMP");
     if (!moe_opt_.enabled) {
@@ -7970,7 +7974,8 @@ void Qwen4Engine::init_moe_cache() {
             }
         }
         try {
-            MoeResidency probe(Lc, E, S_cls[c], moe_wave_, global, -1, rrip);   // validates the minimum for this policy
+            const int prob = qwen4_prob_slots(Lc, S_cls[c], moe_wave_, global, moe_prefill_stream_);
+            MoeResidency probe(Lc, E, S_cls[c], moe_wave_, global, -1, rrip, prob, moe_prefill_stream_, moe_prefill_stream_ ? 2 : 0);   // validates the minimum for this policy
         } catch (const std::invalid_argument& ex) {
             char buf[1024];
             std::snprintf(buf, sizeof(buf),
@@ -8217,7 +8222,10 @@ void Qwen4Engine::init_moe_cache() {
                                          " MiB free before cache allocation");
             }
             for (size_t c = 0; c < g2.size(); ++c) {
-                try { MoeResidency probe((int)g2[c].size(), E, s2[c], moe_wave_, global, -1, rrip); }
+                try {
+                    const int prob = qwen4_prob_slots((int)g2[c].size(), s2[c], moe_wave_, global, moe_prefill_stream_);
+                    MoeResidency probe((int)g2[c].size(), E, s2[c], moe_wave_, global, -1, rrip, prob, moe_prefill_stream_, moe_prefill_stream_ ? 2 : 0);
+                }
                 catch (const std::invalid_argument& ex) {
                     throw std::runtime_error(std::string("Fail-closed: layer-group fallback slab too small: ") + ex.what());
                 }
@@ -8362,7 +8370,9 @@ void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups,
             layers_[layer_begin_ + l].moe_local = (int)i;
             layers_[layer_begin_ + l].moe_layer = l;   // stage-local index: 0 opens a forward call, and keys the tier store
         }
-        mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), E, mc.S, moe_wave_, global, -1, rrip);
+        const int prob = qwen4_prob_slots((int)mc.layers.size(), mc.S, moe_wave_, global, moe_prefill_stream_);
+        mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), E, mc.S, moe_wave_, global, -1, rrip, prob,
+                                                moe_prefill_stream_, moe_prefill_stream_ ? 2 : 0);
         moe_slots_ += mc.S;
     }
 }
@@ -8403,7 +8413,8 @@ void Qwen4Engine::moe_kv_lend_init() {
         layers_[layer_begin_ + l].exp_down.E = s_max;
     }
     mc.S = s_max;
-    mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), cfg_.num_experts, s_max, moe_wave_, moe_global_, -1, moe_rrip_);
+    mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), cfg_.num_experts, s_max, moe_wave_, moe_global_, -1, moe_rrip_,
+                                            0, false, 0);
     mc.res->set_active_slots(S);
     moe_lend_geom_ = MoeLendGeometry{S, s_max, l0_.vmem_chunk_bytes(), pe};
     uint64_t slot_bytes = 0;
@@ -8716,7 +8727,8 @@ void Qwen4Engine::moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<M
     }
     const int layer = mc.layers[(size_t)local];
     moe_src_buf_.resize(loads.size() * mc.tensors.size());
-    moe_tier_->prepare_decode(layer, experts.data(), (int)experts.size(), moe_src_buf_.data(), moe_io_plan_);
+    moe_tier_->prepare_decode(layer, experts.data(), (int)experts.size(), moe_src_buf_.data(), moe_io_plan_,
+                              /*count_hits=*/!moe_step_is_verify_);
     TierDrainGuard drain_guard{*moe_tier_};
 
     if (!via_bcs) {
@@ -8854,6 +8866,8 @@ void Qwen4Engine::moe_cache_rollback_on_error() noexcept {
     }
     if (moe_cpu_cold_on_) moe_cpu_cold_tracker_.reset();
     try { if (moe_tier_) moe_tier_->reset(); } catch (...) {}
+    moe_journal_live_ = false;
+    for (auto& mc : moe_classes_) { try { if (mc.res) mc.res->journal_clear(); } catch (...) {} }
     moe_loads_pending_ = false;
     moe_deferred_idx_ = -1;
     try { moe_deferred_loads_.clear(); } catch (...) { fatal_dma_fault_ = true; }
@@ -9125,7 +9139,8 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
             }
         }
 
-        plan = mc.res->route_decode_partial(lw.moe_local, h_topk_ids_, skip_pair.data(), P, cfg_.top_k, moe_clock_cur_);
+        plan = mc.res->route_decode_partial(lw.moe_local, h_topk_ids_, skip_pair.data(), P, cfg_.top_k, moe_clock_cur_,
+                                            /*count_hits=*/!moe_step_is_verify_);
         if (n_cold > 0) {
             moe_cpu_cold_stats_.cpu_evals += (uint64_t)n_cold;
             cpu_cold_pool_->submit_async(h_cpu_x_rot_, tasks.data(), n_cold, lmap.ed_signs,
@@ -9133,7 +9148,8 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
             moe_cpu_cold_active_ = true;
         }
     } else {
-        plan = mc.res->route_decode(lw.moe_local, h_topk_ids_, P, cfg_.top_k, moe_clock_cur_);
+        plan = mc.res->route_decode(lw.moe_local, h_topk_ids_, P, cfg_.top_k, moe_clock_cur_,
+                                    /*count_hits=*/!moe_step_is_verify_);
     }
     moe_stats_.hits += (uint64_t)(plan.n_distinct - (int)plan.loads.size());
     moe_stats_.misses += plan.loads.size();
@@ -9171,6 +9187,33 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
     const auto t2 = clk::now();
     moe_stats_.route_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+}
+
+// Verify-call route journal: durable LFU hits are committed only for accepted rows (commit_verify / batch).
+void Qwen4Engine::moe_journal_begin() {
+    if (moe_slots_ <= 0) return;
+    // A previous verify that was never committed (discarded) settles as zero accepted rows: only commit_verify's
+    // accepted-row mask may promote durable LFU hits.
+    for (auto& mc : moe_classes_) if (mc.res) mc.res->journal_begin();
+    moe_journal_live_ = true;
+}
+
+void Qwen4Engine::moe_commit_verify_rows(uint32_t row_mask) {
+    if (!moe_journal_live_) return;
+    moe_journal_live_ = false;
+    const int E = cfg_.num_experts;
+    for (auto& mc : moe_classes_) {
+        if (!mc.res) continue;
+        for (const auto& h : mc.res->journal_entries()) {
+            if ((h.rows & row_mask) == 0u) continue;
+            mc.res->note_hit_key(h.key);
+            if (moe_tier_) {
+                const int local = h.key / E, e = h.key % E;
+                if (local >= 0 && local < (int)mc.layers.size()) moe_tier_->host_note_hit(mc.layers[(size_t)local] * E + e);
+            }
+        }
+        mc.res->journal_clear();
+    }
 }
 
 void Qwen4Engine::moe_cpu_cold_finish(void* out, int M, int H) {
@@ -11280,6 +11323,13 @@ void Qwen4Engine::ensure_prefill_slice_stash() {
 
 void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk,
                                     bool replayable, int slice_layer_begin, int slice_layer_end) {
+    struct MoeStepVerifyScope {
+        bool& flag;
+        bool prev;
+        ~MoeStepVerifyScope() { flag = prev; }
+    } moe_verify_scope{moe_step_is_verify_, moe_step_is_verify_};
+    moe_step_is_verify_ = is_verify;
+    if (is_verify && moe_slots_ > 0) moe_journal_begin();
     const bool sliced = (slice_layer_begin >= 0 || slice_layer_end >= 0);
     const int run_begin = sliced ? slice_layer_begin : layer_begin_;
     const int run_end   = sliced ? slice_layer_end : layer_end_;
@@ -12171,6 +12221,10 @@ void Qwen4Engine::commit_verify(const int* tok_ids, int pos0, int n_commit, bool
     if (n_commit <= 0 || n_commit > max_c || verify_row < 0 || verify_row + n_commit > max_decode_batch_) {
         throw std::runtime_error("commit_verify n_commit out of range");
     }
+    if (moe_journal_live_) {
+        const uint32_t bits = (n_commit >= 32) ? 0xFFFFFFFFu : ((1u << n_commit) - 1u);
+        moe_commit_verify_rows(bits << (uint32_t)verify_row);
+    }
     stage_commit_positions(tok_ids, pos0, n_commit);
     if (use_graph_replay_ && !l0_.ts_enabled_ && verify_row < 32 && n_commit <= max_c) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
@@ -12234,6 +12288,17 @@ ze_command_list_handle_t Qwen4Engine::get_or_record_commit_batch_graph(int n_slo
 void Qwen4Engine::commit_verify_batch(const CommitSlot* items, int n_slots, bool defer) {
     check_not_poisoned();
     if (n_slots <= 0) return;
+    // Commit the accepted rows of the whole packed verify once, before any per-slot fallback path clears the journal.
+    if (moe_journal_live_) {
+        uint32_t mask = 0;
+        for (int s = 0; s < n_slots; ++s) {
+            const auto& it = items[s];
+            if (it.verify_row < 0 || it.verify_row >= 32 || it.n_commit <= 0 || it.verify_row + it.n_commit > 32) continue;
+            const uint32_t bits = (it.n_commit >= 32) ? 0xFFFFFFFFu : ((1u << it.n_commit) - 1u);
+            mask |= bits << (uint32_t)it.verify_row;
+        }
+        moe_commit_verify_rows(mask);
+    }
     if (!can_commit_verify_batch(n_slots) || !ms_registry_current() || !ms_registry_ready()) {
         for (int s = 0; s < n_slots; ++s) {
             select_slot(items[s].slot_id);
@@ -12870,7 +12935,20 @@ void Qwen4Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx
 void Qwen4Engine::read_top64_and_mass(float temperature, GpuTop64Mass& out) {
     if (tp_size_ != 1) throw std::runtime_error("read_top64_and_mass: the logits are split over TP ranks");
     constexpr int K = GpuTop64Mass::K, num_wg = GpuTop64Mass::kMassWorkGroups;
-    read_topk_logits(1, K, out.val, out.idx);  // d_topk_val_/d_topk_idx_ row 0: the mass kernel's max and boundary
+    // Single sync: copy the already-computed top-64, else launch the top-K pair together with the mass kernels and
+    // wait for every D2H at once (previously read_topk_logits synced before the mass kernels even launched).
+    if (!(topk_ready_ && K == 64)) {
+        int nwg = 128, n_cand = nwg * K;
+        l0_.launch(k_topk_s1_, (uint32_t)nwg, 1u, 1u, 256, 1, 1,
+                   d_logits_, d_topk_part_val_, d_topk_part_idx_, cfg_.vocab_size, K, nwg);
+        l0_.launch(k_topk_s2_, 1u, 1u, 1u, 256, 1, 1,
+                   d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_, n_cand, K, cfg_.vocab_size);
+        l0_.d2h(out.val, d_topk_val_, (size_t)64 * sizeof(float));
+        l0_.d2h(out.idx, d_topk_idx_, (size_t)64 * sizeof(int));
+    } else {
+        std::memcpy(out.val, h_topk_val_, (size_t)64 * sizeof(float));
+        std::memcpy(out.idx, h_topk_idx_, (size_t)64 * sizeof(int));
+    }
     l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, d_logits_, d_topk_val_, d_mass_part_, cfg_.vocab_size,
                temperature);
     l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_mass_part_, d_mass_, num_wg);
@@ -15023,6 +15101,13 @@ bool Qwen4Engine::ms_registry_current() {
 
 void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* positions, int M,
                                               bool compute_topk, bool verify) {
+    struct MoeStepVerifyScope {
+        bool& flag;
+        bool prev;
+        ~MoeStepVerifyScope() { flag = prev; }
+    } moe_verify_scope{moe_step_is_verify_, moe_step_is_verify_};
+    moe_step_is_verify_ = verify;
+    if (verify && moe_slots_ > 0) moe_journal_begin();
     if (kv_asym()) {
         throw std::runtime_error("Fail-closed: KV layout " + q4_kv_layout_name(kv_layout_) + " has no multi-slot kernels");
     }

@@ -5,7 +5,8 @@
 """Keeps hand-written kernel lists in step with the code. No GPU or ocloc needed.
 
 1. install.sh lists exactly the required and optional modules kernels/build_all.sh builds.
-2. In a module whose 0-spill gate checks only a prefix list, every kernel that src/ loads is on the list.
+2. src/hardware_doctor.hpp audits exactly install.sh's required modules.
+3. In a module whose 0-spill gate checks only a prefix list, every kernel that src/ loads is on the list.
 """
 import ast
 import re
@@ -20,6 +21,14 @@ optional = re.search(r'^OPTIONAL_KERNEL_STEMS="([^"]*)"', (ROOT / "install.sh").
 
 failures = [f"install.sh and build_all.sh differ on module {s}"
             for s in sorted({t[0] for t in targets} ^ set(installed + optional))]
+
+doctor_txt = (ROOT / "src/hardware_doctor.hpp").read_text()
+doctor_block = re.search(
+    r"required_kernel_stems\(\).*?static const std::vector<std::string> stems = \{(.*?)\n\s*\};",
+    doctor_txt, re.S)
+doctor_stems = re.findall(r'"([^"]+)"', doctor_block.group(1)) if doctor_block else []
+if doctor_stems != installed:
+    failures.append("src/hardware_doctor.hpp required_kernel_stems differs from install.sh KERNEL_STEMS")
 
 gated = {t[0]: t[5] for t in targets if not t[4]}
 load = re.compile(r'\b(\w+)\s*=\s*[\w.\->]*load_module\(\s*[^,]+,\s*"(\w+)"')

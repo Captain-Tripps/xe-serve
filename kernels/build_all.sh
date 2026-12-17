@@ -62,7 +62,7 @@ TARGETS = [
      8, True, None),
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     11, True, None),
+     12, True, None),
     # 38 = 35 + masked/row-pos multi-slot propose kernels (gconv_masked, post_inj_masked, qkv_norm_rope_pos).
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -165,16 +165,29 @@ TARGETS = [
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",
          "qwen4_moe_actq8_scatter_had128", "qwen4_moe_reduce_add_shared_inv_w_bf16", "nh_moe_",
      )),
+    # GLM-5.3-Flash KDA/indexer/MLA helpers: one source, two GRF budgets.
+    # 24 = 19 (removed 3 dead MLA expand/pad/compact kernels, added kda_prep, kda_step_prepped, kda_step_nobar and
+    # qback/vproj XMX) + 5 prefill-only kernels from glm5_next_ops_prefill.h (kda_chunk_prep, kda_chunk_recur,
+    # hc_fn_split, hc_mix_xmx, hc_sinkhorn). IGC inlines the float math builtins here, so no
+    # Intel_Symbol_Table_Void_Program.
+    ("glm5_next_ops", "glm5_next_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     25, True, None),
+    # Same source without the prefill-only kernels (GLM5_DECODE128_ONLY): the decode and verify kernels at 128 GRF.
+    ("glm5_next_ops_decode128", "glm5_next_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DGLM5_DECODE128_ONLY",
+     20, False, ("glm5_",)),
     # DeepSeek-V4.1-Flash: one source, two GRF budgets; every kernel must be spill-free in both builds.
     # Kernel counts include Intel_Symbol_Table_Void_Program for the math builtins.
-    # 47 = 46 kernels + Intel_Symbol_Table_Void_Program (includes DSpark fused Markov/init/r4 + MoE SwiGLU+rot + 1-launch repack).
+    # 58 = 57 kernels + Intel_Symbol_Table_Void_Program (includes DSpark fused Markov/init/r4 + MoE SwiGLU+rot +
+    # fused prefill SwiGLU+rot+actq + 1-launch repack + split-KV sparse attention + split-D mHC mixes + 4 --ep 2 kernels).
     ("deepseek_v41_ops", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     47, True, None),
+     58, True, None),
     # One 8-head group per subgroup on the narrower register file.
     ("deepseek_v41_ops_decode128", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DDSV41_GRF128",
-     47, False, ("dsv41_",)),
+     58, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",

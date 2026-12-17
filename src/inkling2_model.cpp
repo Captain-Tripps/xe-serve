@@ -2008,8 +2008,8 @@ void Inkling2Engine::prefill_slot(int slot, const int* tok_ids, const int* posit
     l0_.h2d(tok_ids_dev_, tok_ids, (size_t)M * sizeof(int));
     l0_.h2d(pos_dev_, &pos, sizeof(int));
     encode_forward(M, all_logits, false, slot);
-    l0_.sync();
-
+    // The output copies append to the same in-order immediate list: one final sync covers the forward and both
+    // D2H copies (the earlier sync before the copies only added a host round-trip).
     int lm_M = all_logits ? M : 1;
     if (next_toks_out) {
         l0_.d2h(next_toks_out, out_tok_dev_, (size_t)lm_M * sizeof(int));
