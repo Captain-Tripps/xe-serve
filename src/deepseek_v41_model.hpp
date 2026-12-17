@@ -810,7 +810,7 @@ private:
     // VRAM staging for EXL3 demotes (offloaded pools with a copy engine): a demoted expert is first copied
     // VRAM -> VRAM here, so the promote or cold load into its slot can start at once, and the slower
     // VRAM -> RAM copy is queued behind them on the copy engine.
-    static constexpr int kDemoteStageSlots = 8;
+    static constexpr int kDemoteStageSlots = 4;
     void* d_demote_stage_ = nullptr;
     size_t demote_stage_slot_bytes_ = 0;
     int trace_fd_ = -1;

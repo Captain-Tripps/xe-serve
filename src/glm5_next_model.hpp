@@ -12,6 +12,7 @@
 
 #include "dsv41_ep.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -188,6 +189,359 @@ inline int glm5_ep_parse_flag(const std::string& flag, const char* glm5_env, con
     if (glm5_env && *glm5_env) return dsv41_ep_parse_value(std::string(glm5_env), "XE_GLM5_EP");
     if (dsv41_env && *dsv41_env) return dsv41_ep_parse_value(std::string(dsv41_env), "XE_DSV41_EP");
     return 1;
+}
+
+// ---- Prefill scratch arena planner (pure host planner, no Level Zero types; CPU-testable) ----------------------
+// Every scratch buffer of the GLM-5.3-Flash forward arena is sized and placed here. Lifetimes are bitmasks over the
+// ordered phases of ONE layer (attention mHC -> attention projections -> KDA / sparse indexer -> attention epilogue ->
+// FFN mHC -> FFN strips -> router -> shared expert -> routed MoE). A buffer's mask lists every phase in which it is
+// read or written; two buffers whose masks intersect never share bytes. Chunk-resident buffers (residual stream, MoE
+// input/output, per-token mHC tables, ids/positions) and the dedicated scratch output `x3` carry ~0u and therefore
+// never alias. In Safe mode no aliasing is performed at all (sequential layout, decode arena and the per-expert
+// fallback); in Compact mode the projection scratch of attention/FFN/shared overlays the routed-MoE accumulator and
+// its pair tables, and the KDA chunk tiles overlay the EXL3 activation//strip scratch.
+
+enum Glm5ArenaPhase : uint32_t {
+    kGalHcAttn = 1u << 0,
+    kGalAttnProj = 1u << 1,
+    kGalKda = 1u << 2,
+    kGalIndexer = 1u << 3,
+    kGalAttnEpi = 1u << 4,
+    kGalHcFfn = 1u << 5,
+    kGalFfn = 1u << 6,
+    kGalRouter = 1u << 7,
+    kGalShared = 1u << 8,
+    kGalRouted = 1u << 9,
+};
+
+enum class Glm5ArenaMode { Safe, Compact };
+
+// Buffer ids in engine binding order (see glm5_next_engine.cpp).
+#define GLM5_ARENA_BUFS(X)                                                                                     \
+    X(Ids) X(Positions) X(Xhc) X(X2) X(X4) X(HcPre) X(HcPost) X(HcComb) X(Big1) X(Big2) X(Big3) X(RouteLogits)   \
+    X(RouteIds) X(RouteW) X(MoeAcc) X(GenOut) X(TopkGroups) X(TopkPhys) X(IxScore) X(IxQt) X(GateF32) X(Exl3A)   \
+    X(Exl3DpStrip) X(Exl3Xi8) X(Exl3Sx) X(Exl3Xhat) X(MoeAG) X(MoeAU) X(MoeGp) X(MoeUp) X(MoeAD) X(MoeYp)       \
+    X(MoeTok) X(MoePw) X(MoeOrd) X(MoePslot) X(MoeGrp) X(PreQ8) X(PreSx) X(PreXh) X(PreGp) X(PreUp)             \
+    X(PreA8d) X(PreSxd) X(PreXhd) X(PreAG) X(PreAU) X(PreAD) X(PreWq) X(PreTok) X(PrePw) X(PreOrd) X(PreTab)    \
+    X(X1) X(X3) X(HcSplit) X(HcFnHi) X(HcFnLo) X(HcMixes) X(HcSq) X(KdaQhat) X(KdaKhat) X(KdaDecay) X(KdaBeta)  \
+    X(KdaCEnd) X(KdaKpHi) X(KdaKpLo) X(KdaKcHi) X(KdaKcLo) X(KdaVvHi) X(KdaVvLo) X(KdaQeHi) X(KdaQeLo)          \
+    X(KdaKdHi) X(KdaKdLo) X(KdaQkHi) X(KdaQkLo) X(KdaTMat) X(KdaSHi) X(KdaSLo)
+
+enum Glm5ArenaBuf : int {
+#define GLM5_ARENA_ENUM(n) kGab##n,
+    GLM5_ARENA_BUFS(GLM5_ARENA_ENUM)
+#undef GLM5_ARENA_ENUM
+    kGabCount
+};
+
+struct Glm5ArenaGeo {
+    int H = 0, dense_intermediate = 0, moe_intermediate = 0, routed_experts = 0, experts_per_token = 0;
+    int index_heads = 0, index_head_dim = 0, index_topk = 0, index_kpool = 0;
+    int linear_num_heads = 0, linear_qkv_dim = 0, linear_head_dim = 0;
+    int q_lora_rank = 0, kv_lora_rank = 0, attention_heads = 0, qk_head_dim = 0, v_head_dim = 0;
+    int max_seq_len = 0;
+    int rows = 0;                 // arena rows (M, or kSmallRows for the decode arena)
+    int hc = 4;
+    int layer_strip_rows = 2048, kda_strip_rows = 512, ix_tile_rows = 64;
+    int batch_pairs_cap = 248;    // batched decode pairs (kSmallRows * topk)
+    int moe_max_pairs = 4096, moe_max_dec = 512, strip_item_cap = 1;
+    bool exl3 = false, kda_chunk = false, hc_xmx = false, grouped = false, has_sparse_layers = false;
+    Glm5ArenaMode mode = Glm5ArenaMode::Safe;
+};
+
+struct Glm5ArenaRegion {
+    const char* name = "";
+    size_t bytes = 0;
+    uint32_t phases = 0;   // live mask (Compact); 0 for zero-byte/unused
+    bool pooled = false;   // Compact: may share bytes with a mask-disjoint region
+    size_t offset = 0;     // offset inside its pool (device or loan)
+    bool in_loan = false;
+};
+
+struct Glm5ArenaPlan {
+    Glm5ArenaRegion regions[kGabCount];
+    size_t dev_bytes = 0;    // device pool size
+    size_t loan_bytes = 0;   // loan pool size
+    size_t total_bytes() const { return dev_bytes + loan_bytes; }
+    size_t unique_bytes = 0; // sum of every region's size (no aliasing)
+};
+
+inline Glm5ArenaPlan glm5_plan_arena(const Glm5ArenaGeo& g, size_t dev_budget) {
+    auto al = [](size_t v) { return (v + 255u) / 256u * 256u; };
+    constexpr uint32_t kDedicated = ~0u;
+    Glm5ArenaPlan plan;
+    const int H = g.H;
+    const int M = g.rows;
+    const int hc = g.hc;
+    const int qd = g.linear_qkv_dim;
+    const int topk = g.experts_per_token;
+    const int R = std::min(M, g.layer_strip_rows);
+    const int kg = g.index_kpool > 0 ? g.index_topk / g.index_kpool : 0;
+    const int ix_rows = std::min(g.ix_tile_rows, std::max(1, M));
+    const bool prefill = M > 31;
+    const bool compact = g.mode == Glm5ArenaMode::Compact;
+    const int max_exl3_k = std::max({H, g.dense_intermediate, g.moe_intermediate, g.q_lora_rank, g.kv_lora_rank,
+                                     qd, g.attention_heads * g.v_head_dim, g.attention_heads * g.qk_head_dim});
+    const int big1_elems = std::max({3 * qd, g.attention_heads * g.qk_head_dim, g.attention_heads * 512,
+                                     g.dense_intermediate, g.moe_intermediate, qd, g.linear_head_dim});
+    const int big2_elems = std::max({3 * qd, g.attention_heads * g.v_head_dim, g.dense_intermediate,
+                                     g.moe_intermediate, g.index_heads * g.index_head_dim, qd});
+    const int big3_elems = std::max({3 * qd, g.attention_heads * 512, g.dense_intermediate, g.moe_intermediate,
+                                     qd, g.attention_heads * g.v_head_dim});
+    const int nch = ((g.linear_num_heads * g.kda_strip_rows + 63) / 64);
+    const size_t pre_tab_cap = 12u * (size_t)M * (size_t)topk + 16u * (size_t)g.routed_experts + 1024u;
+    auto set = [&](int id, const char* name, size_t bytes, uint32_t phases, bool pooled) {
+        Glm5ArenaRegion& r = plan.regions[id];
+        r.name = name;
+        r.bytes = bytes < 64 ? (bytes ? 64 : 0) : bytes;
+        r.phases = r.bytes ? (pooled && compact ? phases : kDedicated) : 0;
+        r.pooled = pooled && compact && r.bytes != 0;
+    };
+    auto push = [&](int id, const char* name, size_t bytes) { set(id, name, bytes, 0, false); };
+    // chunk-resident / dedicated
+    push(kGabIds, "ids", (size_t)M * 4);
+    push(kGabPositions, "positions", (size_t)M * 4);
+    push(kGabXhc, "x_hc", (size_t)M * hc * H * 2);
+    push(kGabX2, "x2", (size_t)M * H * 2);
+    push(kGabX4, "x4", (size_t)M * H * 2);
+    push(kGabHcPre, "hc_pre", (size_t)M * hc * 4);
+    push(kGabHcPost, "hc_post", (size_t)M * hc * 4);
+    push(kGabHcComb, "hc_comb", (size_t)M * hc * hc * 4);
+    push(kGabX3, "x3", (size_t)R * H * 2);
+    push(kGabGenOut, "gen_out", (M > 31 && !g.grouped && g.has_sparse_layers) ? (size_t)M * H * 2 : 0);
+    // pooled projection scratch
+    const uint32_t p_wide = kGalAttnProj | kGalKda | kGalIndexer | kGalAttnEpi | kGalFfn | kGalShared;
+    set(kGabBig1, "big1", (size_t)R * (size_t)big1_elems * 2, p_wide, true);
+    set(kGabBig2, "big2", (size_t)R * (size_t)big2_elems * 2, p_wide, true);
+    set(kGabBig3, "big3", (size_t)R * (size_t)big3_elems * 2, p_wide, true);
+    set(kGabX1, "x1", (size_t)R * H * 2,
+        kGalHcAttn | kGalAttnProj | kGalKda | kGalIndexer | kGalAttnEpi | kGalHcFfn | kGalFfn, true);
+    set(kGabRouteLogits, "route_logits", (size_t)M * g.routed_experts * 4, kGalRouter, true);
+    set(kGabRouteIds, "route_ids", (size_t)M * topk * 4, kGalRouter | kGalShared | kGalRouted, true);
+    set(kGabRouteW, "route_w", (size_t)M * topk * 4, kGalRouter | kGalShared | kGalRouted, true);
+    set(kGabMoeAcc, "moe_acc", (size_t)M * H * 4, kGalRouted, true);
+    set(kGabTopkGroups, "topk_groups", (size_t)R * (size_t)kg * 4, kGalIndexer, true);
+    set(kGabTopkPhys, "topk_phys", (size_t)R * (size_t)(kg * g.index_kpool + g.index_kpool - 1) * 4, kGalIndexer, true);
+    set(kGabIxScore, "ix_score", (size_t)ix_rows * ((size_t)g.max_seq_len / (size_t)std::max(1, g.index_kpool) + 2) * 4,
+        kGalIndexer, true);
+    set(kGabIxQt, "ix_qt", prefill ? (size_t)g.ix_tile_rows * (size_t)g.index_heads * (size_t)g.index_head_dim * 2 : 0,
+        kGalIndexer, true);
+    set(kGabGateF32, "gate_f32", (size_t)R * (size_t)g.index_head_dim * 4, kGalIndexer, true);
+    // EXL3 dense/expert linear scratch is used by every projection launched through launch_linear: attention QKV/o,
+    // KDA qkv/f/b/g/o, FFN and shared-expert strips.
+    const uint32_t p_exl3 = kGalAttnProj | kGalKda | kGalIndexer | kGalAttnEpi | kGalFfn | kGalShared;
+    set(kGabExl3A, "exl3_a", (size_t)R * (size_t)max_exl3_k * 2, p_exl3, true);
+    set(kGabExl3DpStrip, "exl3_dp_strip", (g.exl3 && prefill) ? (12u << 20) + 4096 : 0, p_exl3, true);
+    if (g.exl3 && (max_exl3_k % 128 == 0)) {
+        const size_t n_blk = (size_t)(max_exl3_k / 128);
+        set(kGabExl3Xi8, "exl3_xi8", (size_t)R * (size_t)max_exl3_k, p_exl3, true);
+        set(kGabExl3Sx, "exl3_sx", (size_t)R * n_blk * 4, p_exl3, true);
+        set(kGabExl3Xhat, "exl3_xhat", (size_t)R * n_blk * 4, p_exl3, true);
+    }
+    // batched decode scratch (only reachable at M <= 31; never allocated in the Compact prefill arena)
+    const bool batched = !compact && g.exl3 && (H % 128 == 0) && (g.moe_intermediate % 128 == 0);
+    const size_t P = (size_t)g.batch_pairs_cap;
+    const size_t I = (size_t)g.moe_intermediate;
+    push(kGabMoeAG, "moe_a_g", batched ? P * (size_t)H * 2 : 0);
+    push(kGabMoeAU, "moe_a_u", batched ? P * (size_t)H * 2 : 0);
+    push(kGabMoeGp, "moe_gp", batched ? P * I * 2 : 0);
+    push(kGabMoeUp, "moe_up", batched ? P * I * 2 : 0);
+    push(kGabMoeAD, "moe_a_d", batched ? P * I * 2 : 0);
+    push(kGabMoeYp, "moe_yp", batched ? (P + 1u) * (size_t)H * 2 : 0);
+    push(kGabMoeTok, "moe_tok", batched ? P * 4 : 0);
+    push(kGabMoePw, "moe_pw", batched ? P * 4 : 0);
+    push(kGabMoeOrd, "moe_ord", batched ? P * 4 : 0);
+    push(kGabMoePslot, "moe_pslot", batched ? P * 4 : 0);
+    push(kGabMoeGrp, "moe_grp", batched ? P * 3 * 4 : 0);
+    if (g.grouped) {
+        const size_t mq = (size_t)g.moe_max_pairs, md = (size_t)g.moe_max_dec;
+        const size_t mnp = mq;
+        const size_t a8_half = al(mq * (size_t)H);
+        const size_t q8 = std::max(mnp * (size_t)H * 2, 2 * a8_half);
+        const size_t sx_half = al(mq * (size_t)(H / 128) * 4);
+        const size_t sx = 2 * sx_half;
+        const size_t xh_half = al(mq * 4);
+        const size_t xh = 2 * xh_half;
+        const size_t gp = mnp * I * 2;
+        const size_t up = mnp * I * 2;
+        const size_t a8d = mq * I;
+        const size_t sxd = mq * (I / 128) * 4;
+        const size_t xhd = mq * 4;
+        const size_t ag = md * (size_t)H * 2;
+        const size_t au = md * (size_t)H * 2;
+        const size_t ad = md * I * 2;
+        const size_t wq = (size_t)g.strip_item_cap * (size_t)H * I;
+        set(kGabPreQ8, "pre_q8", q8, kGalRouted, true);
+        set(kGabPreSx, "pre_sx", sx, kGalRouted, true);
+        set(kGabPreXh, "pre_xh", xh, kGalRouted, true);
+        set(kGabPreGp, "pre_gp", gp, kGalRouted, true);
+        set(kGabPreUp, "pre_up", up, kGalRouted, true);
+        set(kGabPreA8d, "pre_a8d", a8d, kGalRouted, true);
+        set(kGabPreSxd, "pre_sxd", sxd, kGalRouted, true);
+        set(kGabPreXhd, "pre_xhd", xhd, kGalRouted, true);
+        set(kGabPreAG, "pre_a_g", ag, kGalRouted, true);
+        set(kGabPreAU, "pre_a_u", au, kGalRouted, true);
+        set(kGabPreAD, "pre_a_d", ad, kGalRouted, true);
+        set(kGabPreWq, "pre_wq", wq, kGalRouted, true);
+        const size_t Pmax = (size_t)M * (size_t)topk;
+        set(kGabPreTok, "pre_tok", Pmax * 4, kGalRouted, true);
+        set(kGabPrePw, "pre_pw", Pmax * 4, kGalRouted, true);
+        set(kGabPreOrd, "pre_ord", Pmax * 4, kGalRouted, true);
+        set(kGabPreTab, "pre_tab", pre_tab_cap * 4, kGalRouted, true);
+    }
+    set(kGabHcSplit, "hc_split", (size_t)16 * 32 * 25 * 4, kGalHcAttn | kGalHcFfn, true);
+    if (g.hc_xmx) {
+        const size_t D = (size_t)hc * (size_t)H;
+        // hoisted out of the wide-chunk strip loop (one split of the layer's immutable fn matrix, read at the start
+        // of every attention strip and every FFN strip): must stay intact across the attention phases in between.
+        push(kGabHcFnHi, "hc_fn_hi", 32 * D * 2);
+        push(kGabHcFnLo, "hc_fn_lo", 32 * D * 2);
+        set(kGabHcMixes, "hc_mixes", (size_t)R * 32 * 4, kGalHcAttn | kGalHcFfn, true);
+        set(kGabHcSq, "hc_sq", (size_t)R * 4, kGalHcAttn | kGalHcFfn, true);
+    }
+    if (g.linear_num_heads > 0) {
+        const size_t kda_l = (size_t)std::min(M, g.kda_strip_rows) * (size_t)g.linear_num_heads;
+        set(kGabKdaQhat, "kda_qhat", kda_l * 128 * 4, kGalKda, true);
+        set(kGabKdaKhat, "kda_khat", kda_l * 128 * 4, kGalKda, true);
+        set(kGabKdaDecay, "kda_decay", kda_l * 128 * 4, kGalKda, true);
+        set(kGabKdaBeta, "kda_beta", kda_l * 4, kGalKda, true);
+        if (g.kda_chunk) {
+            set(kGabKdaCEnd, "kda_c_end", (size_t)nch * 128 * 4, kGalKda, true);
+            const size_t tile = (size_t)nch * 64 * 128 * 2;
+            set(kGabKdaKpHi, "kda_kp_hi", tile, kGalKda, true);
+            set(kGabKdaKpLo, "kda_kp_lo", tile, kGalKda, true);
+            set(kGabKdaKcHi, "kda_kc_hi", tile, kGalKda, true);
+            set(kGabKdaKcLo, "kda_kc_lo", tile, kGalKda, true);
+            set(kGabKdaVvHi, "kda_vv_hi", tile, kGalKda, true);
+            set(kGabKdaVvLo, "kda_vv_lo", tile, kGalKda, true);
+            set(kGabKdaQeHi, "kda_qe_hi", tile, kGalKda, true);
+            set(kGabKdaQeLo, "kda_qe_lo", tile, kGalKda, true);
+            set(kGabKdaKdHi, "kda_kd_hi", (size_t)nch * 128 * 64 * 2, kGalKda, true);
+            set(kGabKdaKdLo, "kda_kd_lo", (size_t)nch * 128 * 64 * 2, kGalKda, true);
+            set(kGabKdaQkHi, "kda_qk_hi", (size_t)nch * 64 * 64 * 2, kGalKda, true);
+            set(kGabKdaQkLo, "kda_qk_lo", (size_t)nch * 64 * 64 * 2, kGalKda, true);
+            set(kGabKdaTMat, "kda_t_mat", (size_t)nch * 64 * 64 * 4, kGalKda, true);
+            // Wave 4A keeps the KDA recurrence state 100% in SLM: the kernels take these pointers but never
+            // dereference them (`(void)s_hi; (void)s_lo;`). Keep 64-byte dummies instead of two 2 MiB images.
+            set(kGabKdaSHi, "kda_s_hi", 64, kGalKda, true);
+            set(kGabKdaSLo, "kda_s_lo", 64, kGalKda, true);
+        }
+    }
+    // Round sizes and accumulate the un-aliased footprint.
+    for (int i = 0; i < kGabCount; ++i) {
+        Glm5ArenaRegion& r = plan.regions[i];
+        if (r.bytes) r.bytes = al(r.bytes);
+        plan.unique_bytes += r.bytes;
+        // dedicated regions conflict with everything
+        if (r.bytes && (!r.pooled || !compact)) r.phases = kDedicated;
+    }
+
+    // Packer: lowest offset that clears every mask-overlapping placement (first fit over forbidden intervals).
+    auto pack = [&](const std::vector<int>& ids, bool alias, std::vector<size_t>* out_off) -> size_t {
+        std::vector<int> order = ids;
+        if (alias) {
+            std::sort(order.begin(), order.end(), [&](int a, int b) {
+                if (plan.regions[a].bytes != plan.regions[b].bytes) return plan.regions[a].bytes > plan.regions[b].bytes;
+                return a < b;
+            });
+        }
+        struct Placed { size_t off, bytes; uint32_t mask; };
+        std::vector<Placed> placed;
+        size_t end = 0;
+        std::vector<std::pair<size_t, size_t>> forb;
+        for (int id : order) {
+            Glm5ArenaRegion& r = plan.regions[id];
+            if (r.bytes == 0) {
+                if (out_off) (*out_off)[(size_t)id] = 0;
+                continue;
+            }
+            size_t off = 0;
+            if (alias) {
+                forb.clear();
+                for (const Placed& p : placed)
+                    if (p.mask & r.phases) forb.push_back({p.off, p.off + p.bytes});
+                std::sort(forb.begin(), forb.end());
+                for (const auto& f : forb) {
+                    if (f.first >= off + r.bytes) break;
+                    if (f.second > off) off = al(f.second);
+                }
+                const size_t padded = al(r.bytes);
+                placed.push_back({off, padded, r.phases});
+                end = std::max(end, off + padded);
+            } else {
+                off = end;
+                end += al(r.bytes);
+            }
+            if (out_off) (*out_off)[(size_t)id] = off;
+        }
+        return end;
+    };
+
+    if (!compact) {
+        // Safe mode: legacy sequential allocation, each region to the device pool while it fits, else loan.
+        size_t dev_used = 0, loan_used = 0;
+        for (int i = 0; i < kGabCount; ++i) {
+            Glm5ArenaRegion& r = plan.regions[i];
+            if (r.bytes == 0) continue;
+            const size_t sz = al(r.bytes);
+            if (dev_budget != (size_t)-1 && (dev_used > dev_budget || sz > dev_budget - dev_used)) {
+                r.offset = loan_used;
+                r.in_loan = true;
+                loan_used += sz;
+            } else {
+                r.offset = dev_used;
+                r.in_loan = false;
+                dev_used += sz;
+            }
+        }
+        plan.dev_bytes = dev_used;
+        plan.loan_bytes = loan_used;
+        return plan;
+    }
+
+    // Compact mode: if the fully aliased layout fits the device budget, keep it whole; else split the regions into
+    // a device set and a loan set (largest first, each packed independently with the same mask-disjoint aliasing).
+    std::vector<int> all_ids;
+    for (int i = 0; i < kGabCount; ++i) if (plan.regions[i].bytes) all_ids.push_back(i);
+    const size_t full = pack(all_ids, true, nullptr);
+    if (dev_budget == (size_t)-1 || full <= dev_budget) {
+        std::vector<size_t> off((size_t)kGabCount, 0);
+        pack(all_ids, true, &off);
+        for (int i : all_ids) {
+            Glm5ArenaRegion& r = plan.regions[i];
+            r.offset = off[(size_t)i];
+            r.in_loan = false;
+        }
+        plan.dev_bytes = full;
+        plan.loan_bytes = 0;
+        return plan;
+    }
+    std::vector<int> by_size = all_ids;
+    std::sort(by_size.begin(), by_size.end(), [&](int a, int b) {
+        if (plan.regions[a].bytes != plan.regions[b].bytes) return plan.regions[a].bytes > plan.regions[b].bytes;
+        return a < b;
+    });
+    std::vector<int> dev_set, loan_set;
+    for (int id : by_size) {
+        dev_set.push_back(id);
+        if (pack(dev_set, true, nullptr) <= dev_budget) continue;
+        dev_set.pop_back();
+        loan_set.push_back(id);
+    }
+    // Anything that did not fit the device set goes to the loan, even when smaller than the largest loaned one.
+    // (The loop above already routes each rejected region to the loan.)
+    std::vector<size_t> dev_off((size_t)kGabCount, 0), loan_off((size_t)kGabCount, 0);
+    plan.dev_bytes = pack(dev_set, true, &dev_off);
+    plan.loan_bytes = pack(loan_set, true, &loan_off);
+    for (int i : dev_set) {
+        plan.regions[i].offset = dev_off[(size_t)i];
+        plan.regions[i].in_loan = false;
+    }
+    for (int i : loan_set) {
+        plan.regions[i].offset = loan_off[(size_t)i];
+        plan.regions[i].in_loan = true;
+    }
+    return plan;
 }
 
 // CPU reference oracle used by the GPU-free suites. The functions mirror the rounding-independent

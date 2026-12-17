@@ -498,6 +498,9 @@ void DeepseekV41Model::drop_scratch() {
     dspark_.d_main_hidden = nullptr;
     dspark_.main_hidden_cap = 0;
     dspark_.main_hidden_rows = 0;
+    wo_a_slot_scratch_ = nullptr;
+    wo_a_slot_layer_ = -1;
+    wo_a_tab_dev_ = nullptr;
 }
 
 uint64_t DeepseekV41Model::runtime_margin_bytes() const {
@@ -633,6 +636,17 @@ uint64_t ds_scratch_bound_bytes(const DsScratchParams& p) {
     }
     if (p.other_moe) b += P * (I * 2 * 3 + I + I / 32 + H * 2 + I * 4 + 12) + s * H * (2 + 4) + E * 12;
     b += engram;
+    if (p.exl3_moe && s > 16) {
+        // Grouped wo_a prefill (rows > 16 only): one slot-layout copy of the G wo_a slices (worst-case EXL3 bitrate)
+        // and the constant table buffer; allocated lazily through buf() so they are never part of the decode headroom.
+        const int G = c.o_groups, N = c.o_lora, Kd = (G > 0 && c.n_heads > 0 && c.head_dim > 0) ? c.n_heads * c.head_dim / G : 0;
+        if (G >= 1 && G <= 16 && N > 0 && Kd > 0 && (Kd % 128 == 0) && (N % 128 == 0)) {
+            const uint64_t wbytes = (uint64_t)exl3_supertile_words(Kd, N, 12) * 4u;
+            const uint64_t slot = ((wbytes + 255) & ~(uint64_t)255) + (((uint64_t)Kd * 2 + 255) & ~(uint64_t)255) +
+                                  (((uint64_t)N * 2 + 255) & ~(uint64_t)255);
+            b += (uint64_t)G * slot + dsv41_woa_table_capacity(G);
+        }
+    }
     // Output head (one row; verify adds the extra rows in ds_scratch_headroom_bytes).
     b += (uint64_t)c.vocab * 4 + (uint64_t)c.vocab * 2;
     // DSpark taps and seed / draft / propose scratch.
@@ -663,7 +677,8 @@ uint64_t ds_scratch_headroom_bytes(const DsScratchParams& p, int max_verify_rows
     uint64_t b = ds_scratch_bound_bytes(q);
     // all_logits verify (S <= max_verify_rows) adds the extra logits/last rows over the one-row bound.
     b += (uint64_t)(max_verify_rows - 1) * ((uint64_t)c.vocab * 4 + 2 * (uint64_t)c.H * 2);
-    b += kDsLoanKeepFreeBytes;
+    // The loan keep-free slack used to be added here as well as in prefill_loan_need_bytes(), which cancelled out
+    // of the prefill slot count while permanently withholding 256 MiB from the expert slab.
     return align_up_ll(b, 1ull << 20);
 }
 
@@ -763,8 +778,10 @@ uint64_t DeepseekV41Model::prefill_loan_need_bytes(int rows, bool chunked, int c
     const uint64_t scratch = prefill_scratch_bytes(rows, chunked, ctx_end);
     const uint64_t free_b = vram_free_without_scratch();
     // The runtime margin is already excluded. Only a loan needs extra slack
-    // for slab fragmentation; don't split a prefill that fits without one.
-    return scratch > free_b ? scratch - free_b + kDsLoanKeepFreeBytes : 0;
+    // for slab fragmentation; don't split a prefill that fits without one. The scratch bound itself carries 10%
+    // plus 1 MiB of padding, so the loan needs no extra keep-free term (which would only duplicate the headroom
+    // reserve subtracted from the expert slab).
+    return scratch > free_b ? scratch - free_b : 0;
 }
 
 // Upper bound of the scratch one call allocates through buf(). The helper follows every buf() call site, including
@@ -906,6 +923,9 @@ void DeepseekV41Model::end_prefill_loan(bool rehydrate) {
     }
     exl3_prep_ = Exl3PrepState{};   // lent scratch is gone
     buf_fast_.clear();              // it pointed at erased entries too
+    wo_a_slot_scratch_ = nullptr;   // may live in the loan
+    wo_a_slot_layer_ = -1;
+    wo_a_tab_dev_ = nullptr;
     tc_.loan_peak_bytes = std::max<uint64_t>(tc_.loan_peak_bytes, own + loan_.used);
     tc_.loan_est_bytes = std::max<uint64_t>(tc_.loan_est_bytes, loan_est_bytes_);
     sh_.topk = sh_.keep = nullptr;   // may point into the loan
@@ -2010,26 +2030,12 @@ void DeepseekV41Model::load_weights() {
         load_dspark_weights();
     }
     if (exl3_ && !dry_) {
-        const int G = c.o_groups, N = c.o_lora, Kd = c.n_heads * c.head_dim / G;
-        size_t max_slot = 0;
-        if (G >= 1 && G <= 16 && N > 0 && Kd > 0) {
-            for (const Layer& ly : L_) {
-                if (!ly.wo_a_grp.w_pack) continue;
-                const size_t wbytes = exl3_supertile_words(Kd, N, ly.wo_a_grp.bits2) * 4;
-                const size_t suh_off = moe_align_up(wbytes, 256);
-                const size_t svh_off = suh_off + moe_align_up((size_t)Kd * 2, 256);
-                const size_t slot_bytes = svh_off + moe_align_up((size_t)N * 2, 256);
-                max_slot = std::max(max_slot, (size_t)G * slot_bytes);
-            }
-        }
-        if (max_slot > 0) {
-            wo_a_slot_scratch_ = dev_alloc(max_slot, 256);
-            wo_a_slot_scratch_bytes_ = max_slot;
-        }
+        const int G = c.o_groups;
+        // The grouped wo_a slot copy and table buffer are prefill-only scratch: allocated lazily through buf() on the
+        // first grouped wo_a call (so they are lent during the prefill loan and never shrink the expert slab).
         if (G >= 1 && G <= 16) {
             const size_t tcap = dsv41_woa_table_capacity(G);
             if (tcap > 0) {
-                wo_a_tab_dev_ = dev_alloc(tcap, 256);
                 wo_a_tab_cap_ = tcap;
                 for (int l = 0; l < kWoaTabLanes; ++l) {
                     h_woa_tab_[l] = static_cast<int32_t*>(rt_->alloc_host(tcap, 64));
@@ -4008,7 +4014,7 @@ void DeepseekV41Model::wo_a_proj(const Layer& y, void* o, void* wa, int rows) {
     const int w_i8_slot = exl3_i8_bits2_index(y.wo_a_grp.bits2);
     Dsv41WoaPlan wplan;
     const bool woa_grouped_prefill =
-        grouped_prefill_ && exl3_dp_enable_ && y.wo_a_grp.w_pack && wo_a_slot_scratch_ && wo_a_tab_dev_ &&
+        grouped_prefill_ && exl3_dp_enable_ && y.wo_a_grp.w_pack && wo_a_tab_cap_ > 0 && h_woa_tab_[0] != nullptr &&
         rows > kGroupedMoeMaxRows && w_i8_slot >= 0 &&
         (wo_path == Dsv41Exl3Path::PreI8 || wo_path == Dsv41Exl3Path::StripI8) &&
         k_exl3_moe_actq_slab_ != nullptr &&
@@ -4022,8 +4028,15 @@ void DeepseekV41Model::wo_a_proj(const Layer& y, void* o, void* wa, int rows) {
         const size_t svh_off = suh_off + moe_align_up((size_t)g_in * 2, 256);
         const size_t slot_bytes = svh_off + moe_align_up((size_t)c.o_lora * 2, 256);
         const size_t need_slot = (size_t)G * slot_bytes;
-        if (need_slot > wo_a_slot_scratch_bytes_)
-            throw std::runtime_error("Fail-closed: grouped wo_a slot scratch is smaller than the layer's slice layout");
+        // Prefill-only scratch: lent during the prefill loan and dropped when the loan ends, so it never occupies the
+        // permanent VRAM budget the expert slab is sized from.
+        void* slot_scratch = buf("woa_slot", need_slot);
+        if (slot_scratch != wo_a_slot_scratch_) {
+            wo_a_slot_scratch_ = slot_scratch;
+            wo_a_slot_scratch_bytes_ = 0;
+            wo_a_slot_layer_ = -1;
+        }
+        wo_a_slot_scratch_bytes_ = std::max(wo_a_slot_scratch_bytes_, need_slot);
         // One shared slot-layout copy per layer (rebuilt only when the layer's wo_a changes): the strip/pre_i8/actq
         // kernels index Slab + slot * slot_bytes + {w, suh, svh}_off.
         if (wo_a_slot_layer_ != y.layer_id || wo_a_slot_bits2_ != bits2) {
@@ -4050,6 +4063,7 @@ void DeepseekV41Model::wo_a_proj(const Layer& y, void* o, void* wa, int rows) {
         const size_t tab_bytes = tab.size() * sizeof(int32_t);
         if (tab_bytes > wo_a_tab_cap_ || h_woa_tab_[0] == nullptr)
             throw std::runtime_error("Fail-closed: grouped wo_a device table buffer is too small");
+        wo_a_tab_dev_ = buf("woa_tab", wo_a_tab_cap_);
         const int lane = woa_lane_ % kWoaTabLanes;
         ++woa_lane_;
         if (woa_ev_live_[lane]) {

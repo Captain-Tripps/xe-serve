@@ -1009,6 +1009,151 @@ void test_lfu_promotion_gate_and_ep2_balance() {
             "EP2 without MTP still slightly favors rank 0 (lm_head) and sums exactly");
 }
 
+// ---- War Room: GLM-5.3-Flash prefill scratch arena planner ------------------------------------------------
+void test_warroom_scratch_arena() {
+    auto real_geo = [](int M, bool compact, bool grouped, int max_seq, bool kda_prefill) {
+        Glm5ArenaGeo g;
+        g.H = 4096; g.dense_intermediate = 12288; g.moe_intermediate = 2048;
+        g.routed_experts = 288; g.experts_per_token = 8;
+        g.index_heads = 32; g.index_head_dim = 128; g.index_topk = 2048; g.index_kpool = 4;
+        g.linear_num_heads = 64; g.linear_qkv_dim = 8192; g.linear_head_dim = 128;
+        g.q_lora_rank = 1536; g.kv_lora_rank = 512; g.attention_heads = 64;
+        g.qk_head_dim = 256; g.v_head_dim = 256; g.max_seq_len = max_seq;
+        g.rows = M; g.hc = 4; g.layer_strip_rows = 2048; g.kda_strip_rows = 512; g.ix_tile_rows = 64;
+        g.batch_pairs_cap = 248; g.moe_max_pairs = 1024; g.moe_max_dec = 256; g.strip_item_cap = 1;
+        g.exl3 = true; g.kda_chunk = kda_prefill && M > 31; g.hc_xmx = true; g.grouped = grouped;
+        g.has_sparse_layers = true;
+        g.mode = compact ? Glm5ArenaMode::Compact : Glm5ArenaMode::Safe;
+        return g;
+    };
+    // Legacy (d479ba4) sequential scratch_sizes footprint for M=31030 grouped at 131072 context.
+    const size_t kLegacyStage0 = 2973076328ull;
+    const size_t kLegacyLink = 1016791040ull;   // x_hc_link [31030, 4 * 4096] BF16
+    const size_t kCompactTotal = 2201440256ull;
+    const size_t kCompactDev = 1031723520ull;
+    const size_t kCompactLoan = 1169716736ull;
+    const size_t kBudget = 984ull << 20;
+
+    const auto geo = real_geo(31030, true, true, 131072, true);
+    const Glm5ArenaPlan plan = glm5_plan_arena(geo, kBudget);
+    const Glm5ArenaPlan plan2 = glm5_plan_arena(geo, kBudget);
+    require(plan.total_bytes() == kCompactTotal, "compact arena exact footprint at M=31030 / 131072 context");
+    require(plan.dev_bytes == kCompactDev, "compact arena fills the 984 MiB device pool exactly");
+    require(plan.loan_bytes == kCompactLoan, "compact arena loan pool exact size");
+    require(plan2.dev_bytes == plan.dev_bytes && plan2.loan_bytes == plan.loan_bytes &&
+                plan2.total_bytes() == plan.total_bytes(),
+            "arena planner is deterministic");
+    require(plan.unique_bytes > plan.total_bytes() + 580ull * 1024 * 1024,
+            "compact aliasing removes more than 580 MiB of unique scratch");
+    // Exact savings vs the legacy layout (stage 0 without the link inbox, stage 1 with it).
+    require(kLegacyStage0 - plan.total_bytes() == 771636072ull,
+            "stage-0 scratch saving is exactly 735.89 MiB");
+    require(kLegacyStage0 + kLegacyLink - plan.total_bytes() == 1788427112ull,
+            "stage-1 scratch saving (no extra inbox buffer) is exactly 1705.59 MiB");
+    require(plan.loan_bytes < 1200ull * 1024 * 1024, "compact prefill loan stays under 1.2 GiB");
+
+    // Non-overlap invariants: every placement is 256-aligned, inside its pool, and no two mask-intersecting
+    // regions of the same pool share a byte.
+    for (int i = 0; i < kGabCount; ++i) {
+        const auto& r = plan.regions[i];
+        if (!r.bytes) continue;
+        require(r.offset % 256 == 0, "arena region offset is 256-byte aligned");
+        const size_t pool = r.in_loan ? plan.loan_bytes : plan.dev_bytes;
+        require(r.offset + r.bytes <= pool, "arena region fits inside its pool");
+        for (int j = i + 1; j < kGabCount; ++j) {
+            const auto& s = plan.regions[j];
+            if (!s.bytes || s.in_loan != r.in_loan) continue;
+            if ((r.phases & s.phases) == 0) continue;
+            const bool overlap = r.offset < s.offset + s.bytes && s.offset < r.offset + r.bytes;
+            require(!overlap, "mask-intersecting arena regions never overlap");
+        }
+    }
+    // Chunk-resident and dedicated regions never alias anything else in their pool.
+    const int dedicated[] = {kGabIds, kGabPositions, kGabXhc, kGabX2, kGabX4, kGabHcPre, kGabHcPost, kGabHcComb,
+                             kGabX3, kGabHcFnHi, kGabHcFnLo};
+    for (int id : dedicated) {
+        const auto& r = plan.regions[id];
+        require(r.bytes > 0, "dedicated arena region is allocated");
+        for (int j = 0; j < kGabCount; ++j) {
+            if (j == id) continue;
+            const auto& s = plan.regions[j];
+            if (!s.bytes || s.in_loan != r.in_loan) continue;
+            const bool overlap = r.offset < s.offset + s.bytes && s.offset < r.offset + r.bytes;
+            require(!overlap, "dedicated chunk-resident region never aliases another region");
+        }
+    }
+    // Specific overlay pairs the Compact layout relies on.
+    require(plan.regions[kGabBig1].in_loan == plan.regions[kGabMoeAcc].in_loan &&
+                plan.regions[kGabBig1].offset == plan.regions[kGabMoeAcc].offset,
+            "projection scratch (big1) overlays the routed-MoE accumulator (moe_acc)");
+    require(plan.regions[kGabRouteLogits].in_loan == plan.regions[kGabMoeAcc].in_loan &&
+                plan.regions[kGabRouteLogits].offset == plan.regions[kGabMoeAcc].offset,
+            "router logits (Router phase) overlay moe_acc (Routed phase)");
+    require(plan.regions[kGabKdaKhat].in_loan == plan.regions[kGabPreQ8].in_loan &&
+                plan.regions[kGabKdaKhat].offset == plan.regions[kGabPreQ8].offset,
+            "KDA prep scratch overlays the routed-MoE pair scratch");
+    require(plan.regions[kGabKdaDecay].in_loan == plan.regions[kGabPreGp].in_loan &&
+                plan.regions[kGabKdaDecay].offset == plan.regions[kGabPreGp].offset,
+            "KDA decay scratch overlays the routed-MoE gate/up scratch");
+    require(plan.regions[kGabExl3DpStrip].in_loan == plan.regions[kGabPreTab].in_loan &&
+                plan.regions[kGabExl3DpStrip].offset == plan.regions[kGabPreTab].offset,
+            "EXL3 strip scratch overlays the routed-MoE block tables");
+    require(plan.regions[kGabExl3A].in_loan != plan.regions[kGabKdaQhat].in_loan ||
+                plan.regions[kGabExl3A].offset != plan.regions[kGabKdaQhat].offset,
+            "EXL3 linear scratch never overlaps the live KDA prep/tile scratch");
+    require(plan.regions[kGabKdaSHi].bytes == 256 && plan.regions[kGabKdaSLo].bytes == 256,
+            "kda_s_hi / kda_s_lo are 64-byte dummies (Wave 4A keeps the KDA state in SLM)");
+    require(plan.regions[kGabMoeAG].bytes == 0 && plan.regions[kGabMoePslot].bytes == 0 &&
+                plan.regions[kGabGenOut].bytes == 0,
+            "batched-decode and per-expert chunk scratch are absent from the Compact arena");
+    require(plan.regions[kGabPreTok].bytes == 993024ull,
+            "grouped prefill pair tables are sized by M (31030 * 8 * 4, aligned), not kMaxPrefill");
+
+    // With unlimited device memory the whole aliased layout fits one pool.
+    const Glm5ArenaPlan full = glm5_plan_arena(geo, (size_t)-1);
+    require(full.loan_bytes == 0 && full.total_bytes() == 2200391680ull,
+            "compact layout without a device budget is a single aliased pool");
+    // At 1M context the 64 MiB indexer score tile slots into an existing aliasing hole (only 24 KiB net).
+    const Glm5ArenaPlan plan1m = glm5_plan_arena(real_geo(31030, true, true, 1048576, true), kBudget);
+    require(plan1m.total_bytes() == 2201464832ull && plan1m.dev_bytes == kCompactDev &&
+                plan1m.loan_bytes - kCompactLoan == 24576ull,
+            "1M context fits in the existing aliasing holes (+24 KiB)");
+    // A short prefill (2048 rows, one strip) fits entirely in the device pool with no loan.
+    const Glm5ArenaPlan plan2k = glm5_plan_arena(real_geo(2048, true, true, 131072, true), kBudget);
+    require(plan2k.loan_bytes == 0 && plan2k.total_bytes() == 772386816ull,
+            "2048-row compact prefill fits the device pool with zero loan");
+
+    // Safe decode arena (M = 31, no aliasing): every region is disjoint and the footprint is 27.2 MiB.
+    const Glm5ArenaPlan dec = glm5_plan_arena(real_geo(31, false, false, 131072, false), (size_t)-1);
+    require(dec.total_bytes() == 28486400ull && dec.loan_bytes == 0,
+            "decode arena (M=31, Safe) footprint is exactly 28,486,400 bytes");
+    for (int i = 0; i < kGabCount; ++i) {
+        const auto& r = dec.regions[i];
+        if (!r.bytes) continue;
+        for (int j = i + 1; j < kGabCount; ++j) {
+            const auto& s = dec.regions[j];
+            if (!s.bytes) continue;
+            const bool overlap = r.offset < s.offset + s.bytes && s.offset < r.offset + r.bytes;
+            require(!overlap, "Safe arena never aliases");
+        }
+    }
+    // Source contracts of the engine rewrite.
+    const std::string eng = read_file("src/glm5_next_engine.cpp");
+    require(eng.find("x_hc_link") == std::string::npos, "P2P inbox duplicate buffer removed (direct x_hc hand-off)");
+    require(eng.find("x_hc2") == std::string::npos, "x_hc2 removed (in-place hc_expand)");
+    require(eng.find("plan_arena(new_rows, want_grouped, avail)") != std::string::npos,
+                "engine sizes the prefill arena through the pure planner");
+    require(eng.find("kMoeMaxPairs = 1024") != std::string::npos &&
+                eng.find("kMoeMaxDecRows = 256") != std::string::npos,
+            "engine sized the grouped MoE scratch for 1024-pair / 256-row blocks");
+    require(eng.find("rt.ccs_barrier_signal(link_free_ev_)") != std::string::npos,
+                "consumer signals the direct hand-off free event after the last x_hc read");
+    require(eng.find("Fail-closed: compact prefill arena cannot fall back to the per-expert MoE path") != std::string::npos,
+                "compact arena has a fail-closed guard against the per-expert path");
+    require(read_file("src/glm5_next_model.hpp").find("enum class Glm5ArenaMode") != std::string::npos,
+                "arena planner lives in the CPU-testable model header");
+}
+
 } // namespace
 
 int main() {
@@ -1036,6 +1181,8 @@ int main() {
     test_fp8_linear_block_read_oracle();
     std::printf("[glm5_warroom_cpu] source contracts (FP8 grid, b_in_bak, BCS, vproj, argmax, hc_split)\n");
     test_source_contracts();
+    std::printf("[glm5_warroom_cpu] prefill scratch arena planner (32K rows, 0 overlap)\n");
+    test_warroom_scratch_arena();
     std::printf("test_glm5_warroom_cpu: %d checks passed\n", g_checks);
     return 0;
 }

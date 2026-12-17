@@ -523,7 +523,16 @@ struct Glm5NextModel::Impl {
     };
     int scratch_rows_ = 0;
     bool scratch_has_grouped_ = false;
+    bool scratch_compact_ = false;
     std::vector<ScratchAlloc> scratch_allocs_;
+    // Routed grouped-prefill block limits (bit-exact across block boundaries: every token's experts are still added
+    // in ascending order inside its wave). Smaller blocks shrink the routed-MoE pair scratch (pre_q8/gp/up/a8d/a_g) by
+    // ~55 MiB at 32K rows; kDsv41MoeRowTile (512) is the lower bound of max_pairs.
+    static constexpr int kMoeMaxPairs = 1024;
+    static constexpr int kMoeMaxDecRows = 256;
+    size_t pre_tab_dev_cap_ = 0;   // device pre_tab capacity (tables of one wide call)
+    size_t pre_pairs_cap_ = 0;     // device pre_tok/pre_pw/pre_ord pair capacity
+    size_t x_hc_bytes_ = 0;        // arena bytes of x_hc (direct P2P hand-off target)
     // Prefill scratch may temporarily borrow the tail of the persistent expert slab so a wide
     // chunk fits without evicting the whole cache; the loan is released after prefill.
     static constexpr int kLoanMinKeepSlots = 16;
@@ -539,7 +548,6 @@ struct Glm5NextModel::Impl {
     void* ids = nullptr;
     void* positions = nullptr;
     void* x_hc = nullptr;
-    void* x_hc2 = nullptr;
     void* x1 = nullptr;
     void* x2 = nullptr;
     void* x3 = nullptr;
@@ -603,9 +611,14 @@ struct Glm5NextModel::Impl {
     ze_event_handle_t link_free_ev_ = nullptr;    // consumer -> producer: the inbox was copied out and can be refilled
     bool link_producer_ = false;
     std::atomic<bool> link_consumer_{false};
-    bool link_pending_ = false;       // producer: a push was made and its copy-out not awaited yet
-    void* x_hc_link = nullptr;        // consumer inbox [rows, hc * H] BF16, peer-written, uncompressed
-    size_t x_hc_link_bytes = 0;
+    bool link_pending_ = false;       // producer: a push was made; the consumer's free signal is awaited before the next
+    // Direct P2P hand-off: with two pipeline stages the producer writes a prefill chunk straight into the consumer
+    // stage's own x_hc (no duplicate inbox buffer, no device copy-out), holding the consumer's free event until the
+    // consumer's previous chunk has finished reading x_hc. The consumer publishes the x_hc capacity and arena rows of
+    // its stable grouped arena through these atomics; zero when no wide arena is live (relay path).
+    std::atomic<size_t> direct_xhc_bytes_{0};
+    std::atomic<size_t> direct_rows_{0};
+    bool direct_input_this_call_ = false;   // consumer: x_hc was written by the peer; signal free after this forward
     bool kda_nobar_enable_ = true;    // XE_GLM5_KDA_NOBAR=0: fallback to SLM-barrier prepped KDA recurrence
     bool sa32_enable_ = true;         // XE_GLM5_SA32=0: fallback to 128-GRF sparse attention for prefill (M >= 32)
     bool mla_xmx_enable_ = true;
@@ -957,6 +970,10 @@ struct Glm5NextModel::Impl {
     std::vector<std::vector<uint64_t>> pre_wave_hits_;
     bool exl3_prefill_i8_ = true;
     bool grouped_prefill_ok_ = false;
+    // Every sparse layer of this stage runs the grouped prefill path for any router output (uniform expert bitrates
+    // and a supported kernel family for every tile row count), so the Compact arena can never fall back to the
+    // per-expert path mid-call. Set once in load_all.
+    bool compact_prefill_ok_ = false;
     // Expert bitrate cache (per layer, lazy).
     std::vector<std::array<int, 3>> expert_bits_flat_;
     std::vector<uint8_t> expert_bits_built_;
@@ -2761,8 +2778,6 @@ struct Glm5NextModel::Impl {
     size_t kda_chunk_tiles() const {
         return ((size_t)cfg.linear_num_heads * kKdaStripRows + 63) / 64;
     }
-    // A prefill arena of a P2P link consumer starts with the inbox; decode arenas have none (relay as before).
-    bool link_inbox(int M) const { return M > kSmallRows && link_consumer_.load(); }
 
     void alloc_host_scratch() {
         auto A = [&](size_t bytes, void*& p) {
@@ -2822,158 +2837,53 @@ struct Glm5NextModel::Impl {
         }
     }
 
-    // Device scratch of a forward with M rows. The arena is laid out in this order by alloc_scratch_arena.
-    //   whole chunk (M rows): on a link consumer the P2P inbox first, then token ids, positions, the residual
-    //     stream x_hc, the MLP input x2 and shared-expert output x4, router tables, the MoE accumulators and the
-    //     per-token mHC tables;
-    //   strip (kLayerStripRows rows): every projection scratch (x_hc2, x1, x3, big1..3, sparse-attention tables,
-    //     EXL3 activation staging), because wide chunks run each layer strip by strip;
-    //   fixed: indexer score tiles, the L2-strip engine, the batched and grouped MoE block scratch, the KDA prep and
-    //     chunk tiles, the mHC XMX mix.
-    std::vector<size_t> scratch_sizes(int M, bool grouped) const {
-        const int H = cfg.hidden;
-        const int qd = cfg.linear_qkv_dim();
-        const int topk = cfg.experts_per_token;
-        const int kg = cfg.index_topk / cfg.index_kpool;
-        const int ix_rows = std::min(kIxTileRows, std::max(1, M));
-        const bool prefill = M > kSmallRows;
-        const int R = std::min(M, kLayerStripRows);
-        const int max_exl3_k = std::max({cfg.hidden, cfg.dense_intermediate, cfg.moe_intermediate,
-                                         cfg.q_lora_rank, cfg.kv_lora_rank, cfg.linear_qkv_dim(),
-                                         cfg.attention_heads * cfg.v_head_dim,
-                                         cfg.attention_heads * cfg.qk_head_dim});
-        const int big1_elems = std::max({3 * qd, cfg.attention_heads * cfg.qk_head_dim,
-                                         cfg.attention_heads * 512, cfg.dense_intermediate,
-                                         cfg.moe_intermediate, qd, cfg.linear_head_dim});
-        const int big2_elems = std::max({3 * qd, cfg.attention_heads * cfg.v_head_dim,
-                                         cfg.dense_intermediate, cfg.moe_intermediate,
-                                         cfg.index_heads * cfg.index_head_dim, qd});
-        const int big3_elems = std::max({3 * qd, cfg.attention_heads * 512,
-                                         cfg.dense_intermediate, cfg.moe_intermediate, qd,
-                                         cfg.attention_heads * cfg.v_head_dim});
-        const bool kda_chunk = kda_chunk_enable_ && prefill && cfg.linear_num_heads > 0;
-        const size_t nch = kda_chunk_tiles();
-        std::vector<size_t> s;
-        s.reserve(64);
-        auto push = [&](size_t b) { s.push_back(std::max<size_t>(b, 64)); };
-        // A link consumer's P2P inbox comes first, in prefill arenas only: it is the one buffer that cannot spill
-        // into the expert slab loan (a peer device cannot write compressed slab memory), so it claims free VRAM
-        // ahead of everything that can.
-        if (link_inbox(M)) push((size_t)M * kHc * H * 2);   // x_hc_link
-        push((size_t)M * 4);                          // ids
-        push((size_t)M * 4);                          // positions
-        push((size_t)M * kHc * H * 2);                // x_hc
-        push((size_t)R * kHc * H * 2);                // x_hc2
-        push((size_t)R * H * 2);                      // x1
-        push((size_t)M * H * 2);                      // x2
-        push((size_t)R * H * 2);                      // x3
-        push((size_t)M * H * 2);                      // x4
-        // The mHC tables are per token and outlive the strip they were mixed in (the FFN tables of every strip
-        // feed the chunk-wide expert pass), so they span the chunk: 80 bytes per row.
-        push((size_t)M * kHc * 4);                    // hc_pre
-        push((size_t)M * kHc * 4);                    // hc_post
-        push((size_t)M * kHc * kHc * 4);              // hc_comb
-        push((size_t)R * big1_elems * 2);             // big1
-        push((size_t)R * big2_elems * 2);             // big2
-        push((size_t)R * big3_elems * 2);             // big3
-        push((size_t)M * cfg.routed_experts * 4);     // route_logits
-        push((size_t)M * topk * 4);                   // route_ids
-        push((size_t)M * topk * 4);                   // route_w
-        push((size_t)M * H * 4);                      // moe_acc
-        if (M > kSmallRows && !grouped_prefill_ok_ && cfg.first_k_dense_replace < cfg.layers) {
-            push((size_t)M * H * 2);                  // gen_out: per-expert outputs of the whole chunk
-        }
-        push((size_t)R * kg * 4);                     // topk_groups
-        push((size_t)R * (kg * cfg.index_kpool + cfg.index_kpool - 1) * 4); // topk_phys
-        push((size_t)ix_rows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2) * 4); // ix_score
-        if (prefill) {
-            push((size_t)kIxTileRows * (size_t)cfg.index_heads * (size_t)cfg.index_head_dim * 2); // ix_qt
-        }
-        push((size_t)R * cfg.index_head_dim * 4);     // gate_f32
-        push((size_t)R * max_exl3_k * 2);             // exl3_a
-        if (exl3 && prefill) {
-            push(exl3_dp_scratch_bytes());            // exl3_dp_strip
-        }
-        if (exl3 && (max_exl3_k % 128 == 0)) {
-            const size_t n_blk = (size_t)(max_exl3_k / 128);
-            push((size_t)R * max_exl3_k);             // exl3_xi8
-            push((size_t)R * n_blk * 4);              // exl3_sx
-            push((size_t)R * n_blk * 4);              // exl3_xhat
-        }
-        if (exl3 && (H % 128 == 0) && (cfg.moe_intermediate % 128 == 0)) {
-            const size_t P = (size_t)batched_p_cap_;
-            const size_t I = (size_t)cfg.moe_intermediate;
-            push(P * (size_t)H * 2);                  // moe_a_g
-            push(P * (size_t)H * 2);                  // moe_a_u
-            push(P * I * 2);                          // moe_gp
-            push(P * I * 2);                          // moe_up
-            push(P * I * 2);                          // moe_a_d
-            push((P + 1u) * (size_t)H * 2); // moe_yp (+all-zero combine sentinel row for --ep 2 / cpu_cold)
-            push(P * 4);                              // moe_tok
-            push(P * 4);                              // moe_pw
-            push(P * 4);                              // moe_ord
-            push(P * 4);                              // moe_pslot
-            push(P * 3 * 4);                          // moe_grp
-        }
-        if (grouped) {
-            Dsv41MoePlan dummy;
-            dummy.max_np = 4096;
-            dummy.max_dec = 512;
-            dummy.max_q = 4096;
-            dummy.max_items = moe_strip_item_cap();
-            const Dsv41MoeScratchSizes z = dsv41_moe_scratch_sizes(dummy, H, cfg.moe_intermediate);
-            push(z.q8); push(z.sx); push(z.xh);
-            push(z.gp); push(z.up); push(z.a8d); push(z.sxd); push(z.xhd);
-            push(z.a_g); push(z.a_u); push(z.a_d);
-            push((size_t)moe_strip_item_cap() * (size_t)H * (size_t)cfg.moe_intermediate);   // pre_wq
-            const size_t Pmax = (size_t)kMaxPrefill * (size_t)cfg.experts_per_token;
-            push(Pmax * 4);                           // pre_tok
-            push(Pmax * 4);                           // pre_pw
-            push(Pmax * 4);                           // pre_ord
-            push(pre_tab_cap * 4);                   // pre_tab
-        }
-        if (cfg.linear_num_heads > 0) {
-            const size_t kda_l = (size_t)std::min(M, kKdaStripRows) * (size_t)cfg.linear_num_heads;
-            push(kda_l * 128 * 4);                    // kda_qhat
-            push(kda_l * 128 * 4);                    // kda_khat
-            push(kda_l * 128 * 4);                    // kda_decay
-            push(kda_l * 4);                          // kda_beta
-            if (kda_chunk) {
-                push(nch * 128 * 4);                  // kda_c_end
-                for (int i = 0; i < 8; ++i) push(nch * 64 * 128 * 2);   // k', beta k e^c, beta v, q e^c: hi and lo
-                push(nch * 128 * 64 * 2);             // kda_kd_hi
-                push(nch * 128 * 64 * 2);             // kda_kd_lo
-                push(nch * 64 * 64 * 2);              // kda_qk_hi
-                push(nch * 64 * 64 * 2);              // kda_qk_lo
-                push(nch * 64 * 64 * 4);              // kda_t_mat
-                push((size_t)cfg.linear_num_heads * 128 * 128 * 2);   // kda_s_hi
-                push((size_t)cfg.linear_num_heads * 128 * 128 * 2);   // kda_s_lo
-            }
-        }
-        push((size_t)16 * 32 * 25 * 4);               // hc_split (up to 16 rows x 32 groups x 25 partials)
-        if (hc_xmx_enable_) {
-            const size_t D = (size_t)kHc * (size_t)H;
-            push(32 * D * 2);                         // hc_fn_hi
-            push(32 * D * 2);                         // hc_fn_lo
-            push((size_t)M * 32 * 4);                 // hc_mixes
-            push((size_t)M * 4);                      // hc_sq
-        }
-        return s;
+    // Arena geometry of a forward with M rows. The layout itself is the pure planner in glm5_next_model.hpp
+    // (glm5_plan_arena), which the CPU suites exercise directly.
+    Glm5ArenaGeo arena_geo(int M, bool grouped, Glm5ArenaMode mode) const {
+        Glm5ArenaGeo g;
+        g.H = cfg.hidden;
+        g.dense_intermediate = cfg.dense_intermediate;
+        g.moe_intermediate = cfg.moe_intermediate;
+        g.routed_experts = cfg.routed_experts;
+        g.experts_per_token = cfg.experts_per_token;
+        g.index_heads = cfg.index_heads;
+        g.index_head_dim = cfg.index_head_dim;
+        g.index_topk = cfg.index_topk;
+        g.index_kpool = cfg.index_kpool;
+        g.linear_num_heads = cfg.linear_num_heads;
+        g.linear_qkv_dim = cfg.linear_qkv_dim();
+        g.linear_head_dim = cfg.linear_head_dim;
+        g.q_lora_rank = cfg.q_lora_rank;
+        g.kv_lora_rank = cfg.kv_lora_rank;
+        g.attention_heads = cfg.attention_heads;
+        g.qk_head_dim = cfg.qk_head_dim;
+        g.v_head_dim = cfg.v_head_dim;
+        g.max_seq_len = opt.max_seq_len;
+        g.rows = M;
+        g.hc = kHc;
+        g.layer_strip_rows = kLayerStripRows;
+        g.kda_strip_rows = kKdaStripRows;
+        g.ix_tile_rows = kIxTileRows;
+        g.batch_pairs_cap = batched_p_cap_;
+        g.moe_max_pairs = kMoeMaxPairs;
+        g.moe_max_dec = kMoeMaxDecRows;
+        g.strip_item_cap = moe_strip_item_cap();
+        g.exl3 = exl3;
+        g.kda_chunk = kda_chunk_enable_ && M > kSmallRows && cfg.linear_num_heads > 0;
+        g.hc_xmx = hc_xmx_enable_;
+        g.grouped = grouped;
+        g.has_sparse_layers = cfg.first_k_dense_replace < cfg.layers;
+        g.mode = mode;
+        return g;
     }
-
-    size_t scratch_total_bytes(int M, bool grouped) const {
-        const auto s = scratch_sizes(M, grouped);
-        size_t total = 0;
-        for (size_t b : s) total += b;
-        return total;
+    // Compact aliasing is used only for the routed grouped prefill arena and only when the load-time check guarantees
+    // the grouped path cannot fall back to the per-expert path mid-call (see load_all); --ep 2 keeps the Safe
+    // layout because its grouped path all-reduces through the shared output buffer.
+    Glm5ArenaMode arena_mode(bool want_grouped) const {
+        return (want_grouped && compact_prefill_ok_ && !ep_layer()) ? Glm5ArenaMode::Compact : Glm5ArenaMode::Safe;
     }
-
-    static size_t plan_scratch_dev_bytes(const std::vector<size_t>& sizes, size_t avail_dev) {
-        size_t used = 0;
-        for (size_t b : sizes) {
-            if (b <= avail_dev - used) used += b;
-        }
-        return used;
+    Glm5ArenaPlan plan_arena(int M, bool want_grouped, size_t avail_dev) const {
+        return glm5_plan_arena(arena_geo(M, want_grouped, arena_mode(want_grouped)), avail_dev);
     }
 
     uint64_t scratch_avail_dev() const {
@@ -2991,188 +2901,141 @@ struct Glm5NextModel::Impl {
     }
 
     void alloc_scratch_arena(int M, bool grouped, std::vector<ScratchAlloc>& out, size_t dev_budget) {
-        const auto sizes = scratch_sizes(M, grouped);
         const int H = cfg.hidden;
-        size_t si = 0;
-        size_t dev_used = 0;
+        const Glm5ArenaPlan plan = plan_arena(M, grouped, dev_budget);
         loan_used_ = 0;
         scratch_dev_bytes_ = 0;
-        auto A = [&]() -> void* {
-            const size_t b = sizes[si++];
-            if (b <= dev_budget - dev_used) {
-                void* p = rt.alloc_device(b, 64);
-                dev_used += b;
-                scratch_dev_bytes_ += b;
-                out.push_back({p, b, false});
-                return p;
-            }
-            const size_t ab = (b + 63ULL) & ~63ULL;
+        direct_xhc_bytes_.store(0, std::memory_order_release);
+        direct_rows_.store(0, std::memory_order_release);
+        uint8_t* dev_base = nullptr;
+        uint8_t* loan_pool = nullptr;
+        if (plan.dev_bytes > 0) {
+            void* p = rt.alloc_device(plan.dev_bytes, 256);
+            dev_base = static_cast<uint8_t*>(p);
+            scratch_dev_bytes_ = plan.dev_bytes;
+            out.push_back({p, plan.dev_bytes, false});
+        }
+        if (plan.loan_bytes > 0) {
+            const size_t ab = (plan.loan_bytes + 255ULL) & ~255ULL;
             need(loan_base_ != nullptr && loan_used_ + ab <= loan_cap_,
                  "glm5_next prefill scratch exceeds VRAM and loan region");
-            void* p = loan_base_ + loan_used_;
+            loan_pool = loan_base_ + loan_used_;
             loan_used_ += ab;
-            out.push_back({p, b, true});
-            return p;
-        };
-        const bool prefill = M > kSmallRows;
-        exl3_xi8 = exl3_sx = exl3_xhat = nullptr;
-        exl3_dp_strip_buf = nullptr;
-        ix_qt = nullptr;
-        kda_qhat = kda_khat = kda_decay = kda_beta = nullptr;
-        hc_split = nullptr;
-        kda_c_end = nullptr;
-        kda_kp_hi = kda_kp_lo = kda_kc_hi = kda_kc_lo = nullptr;
-        kda_vv_hi = kda_vv_lo = kda_qe_hi = kda_qe_lo = nullptr;
-        kda_kd_hi = kda_kd_lo = kda_qk_hi = kda_qk_lo = nullptr;
-        kda_t_mat = kda_s_hi = kda_s_lo = nullptr;
-        hc_fn_hi = hc_fn_lo = hc_mixes = hc_sq = nullptr;
-        x_hc_link = nullptr;
-        x_hc_link_bytes = 0;
-        moe_a_g = moe_a_u = moe_gp = moe_up = moe_a_d = moe_yp = nullptr;
-        moe_tok = moe_pw = moe_ord = moe_pslot = moe_grp = nullptr;
-        pre_q8 = pre_sx = pre_xh = pre_gp = pre_up = pre_a8d = pre_sxd = pre_xhd = nullptr;
-        pre_a_g = pre_a_u = pre_a_d = nullptr;
-        pre_wq = nullptr;
-        pre_tok = pre_pw = pre_ord = pre_tab = nullptr;
-        pre_wq_bytes = 0;
-        // The inbox of a P2P stage link is a plain (uncompressed) device allocation that the previous stage writes
-        // over PCIe. It never comes out of the expert slab loan, and without free VRAM the hand-off stays on the
-        // pinned host relay (the producer checks the inbox size on every push).
-        if (link_inbox(M)) {
-            const size_t b = sizes[si++];
-            need(b == std::max<size_t>((size_t)M * kHc * (size_t)H * 2, 64), "internal scratch layout mismatch");
-            if (b <= dev_budget - dev_used) {
-                void* p = rt.alloc_device_peer(b, 64);
-                bool ok = true;
-                if (link_peer_ && link_peer_->device_ != rt.device_) {
-                    try {
-                        ze_check(zeContextMakeMemoryResident(rt.context_, link_peer_->device_, p, b),
-                                 "zeContextMakeMemoryResident(glm5_next stage link)");
-                    } catch (const std::exception&) {
-                        ok = false;
-                    }
-                }
-                if (ok) {
-                    x_hc_link = p;
-                    x_hc_link_bytes = b;
-                    dev_used += b;
-                    scratch_dev_bytes_ += b;
-                    out.push_back({p, b, false});
-                } else {
-                    rt.free_device(p, b);
-                    disable_link_consumer("the inbox could not be made resident on the previous stage's device");
-                }
-            }
+            out.push_back({loan_pool, plan.loan_bytes, true});
         }
-        ids = A();
-        positions = A();
-        x_hc = A();
-        x_hc2 = A();
-        x1 = A();
-        x2 = A();
-        x3 = A();
-        x4 = A();
-        hc_pre = A();
-        hc_post = A();
-        hc_comb = A();
-        big1 = A();
-        big2 = A();
-        big3 = A();
-        route_logits = A();
-        route_ids = A();
-        route_w = A();
-        moe_acc = A();
-        gen_out = nullptr;
-        if (M > kSmallRows && !grouped_prefill_ok_ && cfg.first_k_dense_replace < cfg.layers) gen_out = A();
-        topk_groups = A();
-        topk_phys = A();
-        ix_score = A();
-        if (prefill) ix_qt = A();
-        gate_f32 = A();
-        exl3_a = A();
+        auto P = [&](int id) -> void* {
+            const Glm5ArenaRegion& r = plan.regions[id];
+            if (r.bytes == 0) return nullptr;
+            uint8_t* base = r.in_loan ? loan_pool : dev_base;
+            need(base != nullptr, "glm5_next scratch region has no pool");
+            return base + r.offset;
+        };
+#define GLM5_BIND(member, id) member = P(kGab##id);
+        GLM5_BIND(ids, Ids)
+        GLM5_BIND(positions, Positions)
+        GLM5_BIND(x_hc, Xhc)
+        GLM5_BIND(x2, X2)
+        GLM5_BIND(x4, X4)
+        GLM5_BIND(hc_pre, HcPre)
+        GLM5_BIND(hc_post, HcPost)
+        GLM5_BIND(hc_comb, HcComb)
+        GLM5_BIND(x3, X3)
+        GLM5_BIND(gen_out, GenOut)
+        GLM5_BIND(big1, Big1)
+        GLM5_BIND(big2, Big2)
+        GLM5_BIND(big3, Big3)
+        GLM5_BIND(route_logits, RouteLogits)
+        GLM5_BIND(route_ids, RouteIds)
+        GLM5_BIND(route_w, RouteW)
+        GLM5_BIND(moe_acc, MoeAcc)
+        GLM5_BIND(topk_groups, TopkGroups)
+        GLM5_BIND(topk_phys, TopkPhys)
+        GLM5_BIND(ix_score, IxScore)
+        GLM5_BIND(ix_qt, IxQt)
+        GLM5_BIND(gate_f32, GateF32)
+        GLM5_BIND(exl3_a, Exl3A)
+        GLM5_BIND(exl3_dp_strip_buf, Exl3DpStrip)
+        GLM5_BIND(exl3_xi8, Exl3Xi8)
+        GLM5_BIND(exl3_sx, Exl3Sx)
+        GLM5_BIND(exl3_xhat, Exl3Xhat)
+        GLM5_BIND(moe_a_g, MoeAG)
+        GLM5_BIND(moe_a_u, MoeAU)
+        GLM5_BIND(moe_gp, MoeGp)
+        GLM5_BIND(moe_up, MoeUp)
+        GLM5_BIND(moe_a_d, MoeAD)
+        GLM5_BIND(moe_yp, MoeYp)
+        GLM5_BIND(moe_tok, MoeTok)
+        GLM5_BIND(moe_pw, MoePw)
+        GLM5_BIND(moe_ord, MoeOrd)
+        GLM5_BIND(moe_pslot, MoePslot)
+        GLM5_BIND(moe_grp, MoeGrp)
+        GLM5_BIND(pre_q8, PreQ8)
+        GLM5_BIND(pre_sx, PreSx)
+        GLM5_BIND(pre_xh, PreXh)
+        GLM5_BIND(pre_gp, PreGp)
+        GLM5_BIND(pre_up, PreUp)
+        GLM5_BIND(pre_a8d, PreA8d)
+        GLM5_BIND(pre_sxd, PreSxd)
+        GLM5_BIND(pre_xhd, PreXhd)
+        GLM5_BIND(pre_a_g, PreAG)
+        GLM5_BIND(pre_a_u, PreAU)
+        GLM5_BIND(pre_a_d, PreAD)
+        GLM5_BIND(pre_wq, PreWq)
+        GLM5_BIND(pre_tok, PreTok)
+        GLM5_BIND(pre_pw, PrePw)
+        GLM5_BIND(pre_ord, PreOrd)
+        GLM5_BIND(pre_tab, PreTab)
+        GLM5_BIND(x1, X1)
+        GLM5_BIND(hc_split, HcSplit)
+        GLM5_BIND(hc_fn_hi, HcFnHi)
+        GLM5_BIND(hc_fn_lo, HcFnLo)
+        GLM5_BIND(hc_mixes, HcMixes)
+        GLM5_BIND(hc_sq, HcSq)
+        GLM5_BIND(kda_qhat, KdaQhat)
+        GLM5_BIND(kda_khat, KdaKhat)
+        GLM5_BIND(kda_decay, KdaDecay)
+        GLM5_BIND(kda_beta, KdaBeta)
+        GLM5_BIND(kda_c_end, KdaCEnd)
+        GLM5_BIND(kda_kp_hi, KdaKpHi)
+        GLM5_BIND(kda_kp_lo, KdaKpLo)
+        GLM5_BIND(kda_kc_hi, KdaKcHi)
+        GLM5_BIND(kda_kc_lo, KdaKcLo)
+        GLM5_BIND(kda_vv_hi, KdaVvHi)
+        GLM5_BIND(kda_vv_lo, KdaVvLo)
+        GLM5_BIND(kda_qe_hi, KdaQeHi)
+        GLM5_BIND(kda_qe_lo, KdaQeLo)
+        GLM5_BIND(kda_kd_hi, KdaKdHi)
+        GLM5_BIND(kda_kd_lo, KdaKdLo)
+        GLM5_BIND(kda_qk_hi, KdaQkHi)
+        GLM5_BIND(kda_qk_lo, KdaQkLo)
+        GLM5_BIND(kda_t_mat, KdaTMat)
+        GLM5_BIND(kda_s_hi, KdaSHi)
+        GLM5_BIND(kda_s_lo, KdaSLo)
+#undef GLM5_BIND
         const int max_exl3_k = std::max({cfg.hidden, cfg.dense_intermediate, cfg.moe_intermediate,
                                          cfg.q_lora_rank, cfg.kv_lora_rank, cfg.linear_qkv_dim(),
                                          cfg.attention_heads * cfg.v_head_dim,
                                          cfg.attention_heads * cfg.qk_head_dim});
         // EXL3 projections are only ever launched for at most a strip of rows (whole-chunk calls are BF16).
         exl3_a_elems = (size_t)std::min(M, kLayerStripRows) * (size_t)max_exl3_k;
-        if (exl3 && prefill) {
-            exl3_dp_strip_buf = A();
-        }
-        if (exl3 && (max_exl3_k % 128 == 0)) {
-            exl3_xi8 = A();
-            exl3_sx = A();
-            exl3_xhat = A();
-        }
-        if (exl3 && (H % 128 == 0) && (cfg.moe_intermediate % 128 == 0)) {
-            moe_a_g = A();
-            moe_a_u = A();
-            moe_gp = A();
-            moe_up = A();
-            moe_a_d = A();
-            moe_yp = A();
-            moe_tok = A();
-            moe_pw = A();
-            moe_ord = A();
-            moe_pslot = A();
-            moe_grp = A();
-        }
+        pre_wq_bytes = grouped ? (size_t)moe_strip_item_cap() * (size_t)H * (size_t)cfg.moe_intermediate : 0;
+        pre_tab_dev_cap_ = grouped ? prefill_tab_cap(M) : 0;
+        pre_pairs_cap_ = grouped ? (size_t)M * (size_t)cfg.experts_per_token : 0;
+        x_hc_bytes_ = plan.regions[kGabXhc].bytes;
+        // Publish the direct P2P hand-off target for a wide grouped arena (the producer writes x_hc straight into
+        // this stage; see link_push / link_take).
         if (grouped) {
-            pre_q8 = A();
-            pre_sx = A();
-            pre_xh = A();
-            pre_gp = A();
-            pre_up = A();
-            pre_a8d = A();
-            pre_sxd = A();
-            pre_xhd = A();
-            pre_a_g = A();
-            pre_a_u = A();
-            pre_a_d = A();
-            pre_wq = A();
-            pre_wq_bytes = (size_t)moe_strip_item_cap() * (size_t)H * (size_t)cfg.moe_intermediate;
-            pre_tok = A();
-            pre_pw = A();
-            pre_ord = A();
-            pre_tab = A();
-        }
-        if (cfg.linear_num_heads > 0) {
-            kda_qhat = A();
-            kda_khat = A();
-            kda_decay = A();
-            kda_beta = A();
-            if (kda_chunk_enable_ && prefill) {
-                kda_c_end = A();
-                kda_kp_hi = A();
-                kda_kp_lo = A();
-                kda_kc_hi = A();
-                kda_kc_lo = A();
-                kda_vv_hi = A();
-                kda_vv_lo = A();
-                kda_qe_hi = A();
-                kda_qe_lo = A();
-                kda_kd_hi = A();
-                kda_kd_lo = A();
-                kda_qk_hi = A();
-                kda_qk_lo = A();
-                kda_t_mat = A();
-                kda_s_hi = A();
-                kda_s_lo = A();
-            }
-        }
-        hc_split = A();
-        if (hc_xmx_enable_) {
-            hc_fn_hi = A();
-            hc_fn_lo = A();
-            hc_mixes = A();
-            hc_sq = A();
+            direct_xhc_bytes_.store(x_hc_bytes_, std::memory_order_release);
+            direct_rows_.store((size_t)M, std::memory_order_release);
         }
         const int ix_rows = std::min(kIxTileRows, std::max(1, M));
         ix_score_elems = (size_t)ix_rows * ((size_t)opt.max_seq_len / cfg.index_kpool + 2);
-        need(si == sizes.size(), "internal scratch layout mismatch");
     }
 
     void free_scratch_and_loan() {
+        // Withdraw the direct P2P hand-off target before the arena (and x_hc with it) goes away.
+        direct_xhc_bytes_.store(0, std::memory_order_release);
+        direct_rows_.store(0, std::memory_order_release);
         finish_bcs_demote();
         rt.sync();
         for (auto& a : scratch_allocs_) {
@@ -3186,8 +3049,8 @@ struct Glm5NextModel::Impl {
         loan_cap_ = 0;
         scratch_rows_ = 0;
         scratch_has_grouped_ = false;
-        x_hc_link = nullptr;
-        x_hc_link_bytes = 0;
+        scratch_compact_ = false;
+        x_hc_bytes_ = 0;
     }
 
     void begin_prefill_loan(int n_slots) {
@@ -3321,6 +3184,7 @@ struct Glm5NextModel::Impl {
         alloc_scratch_arena(kSmallRows, false, scratch_allocs_, std::numeric_limits<size_t>::max());
         scratch_rows_ = kSmallRows;
         scratch_has_grouped_ = false;
+        scratch_compact_ = false;
     }
 
     bool can_prepare_scratch_for(int rows) const {
@@ -3328,17 +3192,14 @@ struct Glm5NextModel::Impl {
         const bool want_grouped = (rows > kSmallRows) && grouped_prefill_ok_;
         if (scratch_rows_ >= rows && (!want_grouped || scratch_has_grouped_)) return true;
         const int new_rows = std::max(rows, kSmallRows);
-        const auto sizes = scratch_sizes(new_rows, want_grouped);
-        size_t total = 0;
-        for (size_t b : sizes) total += b;
         const uint64_t avail64 = scratch_avail_dev();
         const size_t avail = avail64 > (uint64_t)std::numeric_limits<size_t>::max()
                                  ? std::numeric_limits<size_t>::max()
                                  : (size_t)avail64;
-        const size_t dev_plan = plan_scratch_dev_bytes(sizes, avail);
-        if (dev_plan == total) return true;
+        const Glm5ArenaPlan plan = plan_arena(new_rows, want_grouped, avail);
+        if (plan.loan_bytes == 0) return true;
         if (slab_slot_stride == 0 || slab_cap_slots <= 0) return false;
-        const size_t loan_need = total - dev_plan + kLoanPadBytes;
+        const size_t loan_need = plan.loan_bytes + kLoanPadBytes;
         const int n = (int)((loan_need + slab_slot_stride - 1) / slab_slot_stride);
         return n <= max_loan_slots();
     }
@@ -3350,6 +3211,7 @@ struct Glm5NextModel::Impl {
         alloc_scratch_arena(kSmallRows, false, scratch_allocs_, std::numeric_limits<size_t>::max());
         scratch_rows_ = kSmallRows;
         scratch_has_grouped_ = false;
+        scratch_compact_ = false;
         if (freed_loan > 0) rehydrate_after_loan(freed_loan);
     }
 
@@ -3379,15 +3241,15 @@ struct Glm5NextModel::Impl {
         link_producer_ = next && ready && free_ev;
         link_pending_ = false;
     }
-    // Consumer side: `peer` is the producing stage's runtime, whose device writes the inbox. The inbox is part of
-    // the prefill arena from the next allocation on (alloc_scratch_arena); the decode arena stays as it is.
+    // Consumer side: direct hand-off writes into this stage's own x_hc, which is published through the arena
+    // atomics; the decode arena stays as it is (no wide-arena hand-off).
     void link_consumer(const L0Runtime* peer, ze_event_handle_t ready, ze_event_handle_t free_ev) {
         link_peer_ = peer;
         link_ready_ev_ = ready;
         link_free_ev_ = free_ev;
         link_consumer_.store(ready && free_ev);
     }
-    // A stopped sequence may leave a push that the consumer never took, or a copy-out still queued on the
+    // A stopped sequence may leave a push that the consumer never took, or a free signal still queued on the
     // consumer's list: drain both lists, then forget the handshake before the next one.
     void link_reset() {
         if (!link_producer_) return;
@@ -3397,20 +3259,23 @@ struct Glm5NextModel::Impl {
         rt.event_host_reset(link_free_ev_);
         link_pending_ = false;
     }
-    // Producer, last step of a non-final stage: the residual stream of this chunk goes to the inbox (P2P, prefill
-    // chunks only) or to the caller's pinned buffer, followed by a sync (the relay needs complete data before the
-    // stage returns).
+    // Producer, last step of a non-final stage: the residual stream of this chunk is written straight into the
+    // consumer's x_hc when the consumer's wide grouped arena is live and large enough (direct P2P, no inbox copy and
+    // no duplicate buffer), else it goes to the caller's pinned buffer, followed by a sync (the relay needs complete
+    // data before the stage returns).
     void link_push(int M, Glm5StageState* io) {
         const size_t bytes = (size_t)M * kHc * (size_t)cfg.hidden * 2;
         io->via_p2p = false;
         if (M > kSmallRows && link_producer_ && link_next_ != nullptr) {
             Impl& nx = *link_next_->impl_;
-            if (nx.link_consumer_.load() && nx.x_hc_link != nullptr && nx.x_hc_link_bytes >= bytes) {
+            const size_t nx_cap = nx.direct_xhc_bytes_.load(std::memory_order_acquire);
+            const size_t nx_rows = nx.direct_rows_.load(std::memory_order_acquire);
+            if (nx.link_consumer_.load() && nx_cap >= bytes && (size_t)M <= nx_rows && nx.x_hc != nullptr) {
                 if (link_pending_) rt.event_host_sync(link_free_ev_);
                 link_pending_ = true;
                 rt.event_host_reset(link_ready_ev_);
                 rt.event_host_reset(link_free_ev_);
-                rt.d2d(nx.x_hc_link, x_hc, bytes);
+                rt.d2d(nx.x_hc, x_hc, bytes);
                 rt.ccs_barrier_signal(link_ready_ev_);
                 io->via_p2p = true;
                 return;
@@ -3424,38 +3289,20 @@ struct Glm5NextModel::Impl {
         }
         rt.sync();
     }
-    // Consumer, first step of a non-initial stage. A push that arrived over P2P is taken on the device when the
-    // arena can keep it; otherwise (the arena is about to be rebuilt) it is drained through the pinned relay.
-    // Returns true when x_hc already holds the chunk's rows.
+    // Consumer, first step of a non-initial stage. A direct P2P push already sits in this stage's x_hc; the list only
+    // waits for the producer's copy, and the free signal is queued at the end of this forward once every layer has
+    // read x_hc (see direct_input_this_call_). Returns true when x_hc already holds the chunk's rows.
     bool link_take(int M, Glm5StageState* io, bool arena_rebuild_pending) {
         const size_t elems = (size_t)M * kHc * (size_t)cfg.hidden;
         const size_t bytes = elems * 2;
         if (!io || !io->via_p2p) return false;
         io->via_p2p = false;
-        need(link_consumer_.load() && x_hc_link != nullptr && x_hc_link_bytes >= bytes,
-             "glm5_next stage input was pushed over P2P without an inbox for it");
-        // If anything below throws, release the producer anyway: it is waiting on the host for this copy-out.
-        struct Release {
-            ze_event_handle_t ev;
-            ~Release() { if (ev) zeEventHostSignal(ev); }
-        } release{link_free_ev_};
+        need(link_consumer_.load() && x_hc != nullptr && direct_xhc_bytes_.load(std::memory_order_acquire) >= bytes,
+             "glm5_next stage input was pushed over P2P without a direct hand-off target for it");
+        need(!arena_rebuild_pending, "glm5_next direct stage input cannot coexist with a scratch arena rebuild");
         rt.ccs_wait(link_ready_ev_);
-        if (!arena_rebuild_pending) {
-            rt.d2d(x_hc, x_hc_link, bytes);
-            rt.ccs_barrier_signal(link_free_ev_);
-            release.ev = nullptr;
-            return true;
-        }
-        if (io->h_pinned && io->h_pinned_elems >= elems) {
-            rt.d2h(io->h_pinned, x_hc_link, bytes);
-        } else {
-            io->h.resize(elems);
-            rt.d2h(io->h.data(), x_hc_link, bytes);
-        }
-        rt.ccs_barrier_signal(link_free_ev_);
-        release.ev = nullptr;
-        rt.sync();
-        return false;
+        direct_input_this_call_ = true;
+        return true;
     }
 
     void ensure_scratch_for(int M) {
@@ -3464,35 +3311,35 @@ struct Glm5NextModel::Impl {
         if (scratch_rows_ >= M && (!want_grouped || scratch_has_grouped_)) return;
         const int new_rows = std::max(M, kSmallRows);
         free_scratch_and_loan();
-        const auto sizes = scratch_sizes(new_rows, want_grouped);
-        size_t total = 0;
-        for (size_t b : sizes) total += b;
         const uint64_t avail64 = scratch_avail_dev();
         const size_t avail = avail64 > (uint64_t)std::numeric_limits<size_t>::max()
                                  ? std::numeric_limits<size_t>::max()
                                  : (size_t)avail64;
-        const size_t dev_plan = plan_scratch_dev_bytes(sizes, avail);
-        if (dev_plan < total) {
+        const Glm5ArenaPlan plan = plan_arena(new_rows, want_grouped, avail);
+        const size_t total = plan.total_bytes();
+        if (plan.loan_bytes > 0) {
             need(slab_slot_stride > 0 && slab_cap_slots > 0,
                  "glm5_next prefill scratch exceeds free VRAM with no expert slab to loan");
-            const size_t loan_need = total - dev_plan + kLoanPadBytes;
+            const size_t loan_need = plan.loan_bytes + kLoanPadBytes;
             const int n = (int)((loan_need + slab_slot_stride - 1) / slab_slot_stride);
             const int max_loan = max_loan_slots();
             need(n <= max_loan,
                  "glm5_next prefill scratch needs " + std::to_string(total >> 20) + " MiB (" +
-                     std::to_string((total - dev_plan) >> 20) + " MiB over free VRAM) but only " +
+                     std::to_string(plan.loan_bytes >> 20) + " MiB over free VRAM) but only " +
                      std::to_string(max_loan) + " expert slots (" +
                      std::to_string(((uint64_t)max_loan * slab_slot_stride) >> 20) + " MiB) can be lent");
             begin_prefill_loan(n);
             std::fprintf(stderr,
                          "[glm5_next] stage=[%d,%d) prefill loan: %d slots (%.1f MiB) for %d rows "
-                         "(scratch %.1f MiB, %.1f MiB device)\n",
+                         "(scratch %.1f MiB, %.1f MiB device, %s arena)\n",
                          lb, le, n, (double)n * (double)slab_slot_stride / (1024.0 * 1024.0), new_rows,
-                         (double)total / (1024.0 * 1024.0), (double)dev_plan / (1024.0 * 1024.0));
+                         (double)total / (1024.0 * 1024.0), (double)plan.dev_bytes / (1024.0 * 1024.0),
+                         arena_mode(want_grouped) == Glm5ArenaMode::Compact ? "compact" : "safe");
         }
         alloc_scratch_arena(new_rows, want_grouped, scratch_allocs_, avail);
         scratch_rows_ = new_rows;
         scratch_has_grouped_ = want_grouped;
+        scratch_compact_ = arena_mode(want_grouped) == Glm5ArenaMode::Compact;
     }
 
     int Hh() const { return cfg.attention_heads; }
@@ -3632,6 +3479,44 @@ struct Glm5NextModel::Impl {
             if (all_ok && k_.swiglu && k_.moe_accum_block && k_.moe_finish_bf16) {
                 grouped_prefill_ok_ = true;
             }
+        }
+        // Compact-arena safety net: verify up front that every sparse layer of this stage runs the grouped path for
+        // ANY router output, so the aliased Compact arena can never drop into the per-expert path mid-call (whose
+        // scratch overlaps the projection scratch in the Compact layout).
+        compact_prefill_ok_ = false;
+        if (grouped_prefill_ok_ && !ep_layer() && exl3 && cfg.first_k_dense_replace < cfg.layers &&
+            cfg.linear_num_heads > 0 && cfg.experts_per_token > 0 && cfg.index_kpool > 0 &&
+            cfg.index_topk >= cfg.index_kpool && (cfg.index_topk % cfg.index_kpool) == 0 &&
+            cfg.attention_heads > 0 && cfg.qk_head_dim > 0) {
+            bool ok = true;
+            int common[3] = {-1, -1, -1};
+            for (int l = cfg.first_k_dense_replace; l < cfg.layers && ok; ++l) {
+                if (l < lb || l >= le) continue;
+                const auto* eb = layer_expert_bits(l);
+                for (int e = 0; e < cfg.routed_experts && ok; ++e) {
+                    const auto& b = eb[e];
+                    for (int m = 0; m < 3; ++m) {
+                        if (common[m] < 0) common[m] = b[m];
+                        else if (common[m] != b[m]) ok = false;
+                    }
+                    if (b[0] != b[1] || b[1] != b[2]) ok = false;   // dsv41_moe_plan requires one family per tile
+                }
+            }
+            if (ok) {
+                Dsv41Exl3PathCfg pcfg;
+                pcfg.strip_on = exk.dp_strip_ok && exl3_prefill_i8_;
+                pcfg.prefill_i8 = exl3_prefill_i8_;
+                const int bits2[3] = {common[0], common[1], common[2]};
+                const Dsv41MoeLimits lim{kMoeMaxPairs, kMoeMaxDecRows, moe_strip_item_cap()};
+                Dsv41MoePlan probe;
+                for (int rows = 1; rows <= kDsv41MoeRowTile && ok; ++rows) {
+                    // A single expert owning `rows` pairs reproduces every tile shape the planner can emit
+                    // (tile_cap <= 512, remainder rows included).
+                    const std::vector<int> one = {0, rows};
+                    if (!dsv41_moe_plan(one, 1, cfg.hidden, cfg.moe_intermediate, bits2, pcfg, lim, probe)) ok = false;
+                }
+            }
+            compact_prefill_ok_ = ok;
         }
         alloc_scratch();
         alloc_state();
@@ -3854,7 +3739,9 @@ struct Glm5NextModel::Impl {
         const int P = M * topk;
         const int E = cfg.routed_experts;
         const int H = cfg.hidden, I = cfg.moe_intermediate;
-        if (P > (int)((size_t)kMaxPrefill * (size_t)topk)) return false;
+        if (pre_tab == nullptr || pre_tok == nullptr || pre_pw == nullptr || pre_ord == nullptr ||
+            (size_t)P > pre_pairs_cap_ || (size_t)prefill_tab_cap(M) > pre_tab_dev_cap_)
+            return false;
 
         // Flat counting sort: pairs in ascending expert order.
         moe_cnt_.assign((size_t)E, 0);
@@ -3892,7 +3779,7 @@ struct Glm5NextModel::Impl {
             Dsv41Exl3PathCfg pcfg_all;
             pcfg_all.strip_on = exk.dp_strip_ok && exl3_prefill_i8_;
             pcfg_all.prefill_i8 = exl3_prefill_i8_;
-            Dsv41MoeLimits lim_all{4096, 512, moe_strip_item_cap()};
+            Dsv41MoeLimits lim_all{kMoeMaxPairs, kMoeMaxDecRows, moe_strip_item_cap()};
             Dsv41MoePlan full_plan;
             if (!dsv41_moe_plan(all_first, wave_all, H, I, bits_all, pcfg_all, lim_all, full_plan)) return false;
             moe_cnt_.assign((size_t)E, 0);
@@ -3980,7 +3867,7 @@ struct Glm5NextModel::Impl {
         pcfg.strip_on = exk.dp_strip_ok && exl3_prefill_i8_;
         pcfg.prefill_i8 = exl3_prefill_i8_;
         // At most kExl3DpStripBytes of dequantized weights per block, so a block's strip items stay in cache.
-        Dsv41MoeLimits lim{4096, 512, moe_strip_item_cap()};
+        Dsv41MoeLimits lim{kMoeMaxPairs, kMoeMaxDecRows, moe_strip_item_cap()};
         pre_plan_ = Dsv41MoePlan{};
         if (!dsv41_moe_plan(moe_first_, wave_max, H, I, bits, pcfg, lim, pre_plan_)) return false;
         if (pre_plan_.max_items > 0) {
@@ -4046,7 +3933,12 @@ struct Glm5NextModel::Impl {
         b.a_u = pre_a_u;
         b.a_d = pre_a_d;
         b.wq = pre_wq;
-        need(b.sz.q8 <= (size_t)4096 * (size_t)H * 2 + 256, "grouped q8 scratch overflow");
+        // The arena sized pre_* from kMoeMaxPairs / kMoeMaxDecRows; the runtime plan obeys the same limits.
+        need(b.sz.q8 <= (size_t)kMoeMaxPairs * (size_t)H * 2 + 512 && b.sz.gp <= (size_t)kMoeMaxPairs * (size_t)I * 2 &&
+                 b.sz.up <= (size_t)kMoeMaxPairs * (size_t)I * 2 && b.sz.a8d <= (size_t)kMoeMaxPairs * (size_t)I &&
+                 b.sz.a_g <= (size_t)kMoeMaxDecRows * (size_t)H * 2 && b.sz.a_d <= (size_t)kMoeMaxDecRows * (size_t)I * 2 &&
+                 b.sz.wq <= pre_wq_bytes,
+             "grouped prefill scratch overflow");
         Dsv41MoeBlockIo io;
         io.x = x;
         io.d_tok = pre_tok;
@@ -4186,7 +4078,7 @@ struct Glm5NextModel::Impl {
                 pre_tbs_[(size_t)bi] = dsv41_moe_block_tables(pre_plan_, bi, pre_slot_of_, nt, pre_mark_, pre_tab_vec_);
             }
             const size_t tab_after = pre_tab_vec_.size();
-            need(tab_after <= pre_tab_cap, "grouped prefill block table overflow");
+            need(tab_after <= pre_tab_dev_cap_, "grouped prefill block table overflow");
             if (tab_after > tab_before) {
                 std::memcpy(static_cast<int32_t*>(pre_tab_h) + tab_before, pre_tab_vec_.data() + tab_before,
                             (tab_after - tab_before) * 4);
@@ -4616,6 +4508,9 @@ struct Glm5NextModel::Impl {
             const bool grouped_ok = sparse_mlp_grouped(layer, x, out, M, ids_p, w_p);
             prof_end(kPhMoeGrouped, M);
             if (grouped_ok) return;
+            // The Compact arena overlays the per-expert staging/accumulator scratch with projection scratch that
+            // is dead only on the grouped path; the load-time capability check makes this unreachable.
+            need(!scratch_compact_, "Fail-closed: compact prefill arena cannot fall back to the per-expert MoE path");
         }
 
         // General path (FP8, tiny slab_cap_slots, or unsupported mixed expert layouts).
@@ -4642,6 +4537,7 @@ struct Glm5NextModel::Impl {
     // tables of these rows, ids_dev / w_dev their device copies; acc [M, H] FP32, shared and out [M, H] BF16.
     void sparse_mlp_general(int layer, const void* x, void* out, int M, const int32_t* ids_p,
                             const float* w_p, const int32_t* ids_dev, const float* w_dev, float* acc, void* shared) {
+        need(!scratch_compact_, "Fail-closed: compact prefill arena cannot run the per-expert MoE path");
         (void)w_p;
         const int topk = cfg.experts_per_token;
         const int E = cfg.routed_experts;
@@ -5003,8 +4899,7 @@ struct Glm5NextModel::Impl {
         if (cfg.is_linear_attention(layer)) kda_forward(layer, lw, x2, x3, M, pos);
         else sparse_forward(layer, lw, x2, x3, M, pos);
         prof_begin(M);
-        hc_expand(x3, x_hc, x_hc2, M);
-        std::swap(x_hc, x_hc2);
+        hc_expand(x3, x_hc, x_hc, M);
 
         hc_mix(lw.ffn_hc, x_hc, M);
         hc_collapse(x1, M);
@@ -5018,8 +4913,7 @@ struct Glm5NextModel::Impl {
             prof_end(kPhDense, M);
         }
         prof_begin(M);
-        hc_expand(x3, x_hc, x_hc2, M);
-        std::swap(x_hc, x_hc2);
+        hc_expand(x3, x_hc, x_hc, M);
         prof_end(kPhHcNorm, M);
     }
 
@@ -5090,9 +4984,11 @@ struct Glm5NextModel::Impl {
         if (!all_logits) {
             // Prefill/decode only needs the final row's logits — skip running lm_head on the other M-1 rows!
             const uint8_t* x_hc_last = static_cast<const uint8_t*>(x_hc) + (size_t)(M - 1) * kHc * (size_t)cfg.hidden * 2;
+            // x3 (last layer's attention/MLP output) is dead once the layer loop finished: use it instead of x1,
+            // which the Compact arena overlays with the mid-layer projection scratch.
             rt.launch(k_.hc_mean_small, (uint32_t)((cfg.hidden + 255) / 256), 1u, 1u, 256u, 1u, 1u,
-                      x_hc_last, x1, cfg.hidden, kHc);
-            rmsnorm(x1, final_norm, x2, 1, cfg.hidden);
+                      x_hc_last, x3, cfg.hidden, kHc);
+            rmsnorm(x3, final_norm, x2, 1, cfg.hidden);
             launch_linear(lm_head, x2, logits_dev, 1, true);
             auto* host = static_cast<float*>(logits_host);
             rt.d2h(host, logits_dev, (size_t)cfg.vocab * 4);
@@ -5107,8 +5003,8 @@ struct Glm5NextModel::Impl {
         }
         need(M <= kMaxVerify, "all_logits requires M <= kMaxVerify");
         rt.launch(k_.hc_mean, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
-                  x_hc, x1, cfg.hidden, kHc);
-        rmsnorm(x1, final_norm, x2, M, cfg.hidden);
+                  x_hc, x3, cfg.hidden, kHc);
+        rmsnorm(x3, final_norm, x2, M, cfg.hidden);
         launch_linear(lm_head, x2, logits_dev, M, true);
         const size_t n_logits = (size_t)M * (size_t)cfg.vocab;
         need(n_logits <= logits_host_elems, "logits host scratch overflow");
@@ -5773,6 +5669,9 @@ struct Glm5NextModel::Impl {
                          std::vector<std::vector<int>>* out_q_ids = nullptr,
                          std::vector<std::vector<float>>* out_q_probs = nullptr) {
         need(mtp_on_, "draft block not loaded");
+        // A draft proposal is a tiny decode-shaped forward: never run it inside a wide prefill arena (the wide
+        // arena overlays decode-only buffers and may hold a slab loan).
+        if (scratch_rows_ > kSmallRows || scratch_has_grouped_ || loan_slots_ > 0) end_prefill_loan();
         need(mtp_seq_.active(), "draft-block proposal needs prefill with capture_mtp=true on this sequence");
         need(pos >= 1 && (int)hist.size() == pos + 1, "draft-block history must hold pos + 1 tokens");
         k = std::min(std::clamp(k, 1, kGlm5MtpMaxK), opt.max_seq_len - pos - 1);
@@ -5901,6 +5800,28 @@ struct Glm5NextModel::Impl {
         const bool rebuild = (M <= kSmallRows && (scratch_rows_ > kSmallRows || scratch_has_grouped_ || loan_slots_ > 0)) ||
                              !(scratch_rows_ >= M && (!((M > kSmallRows) && grouped_prefill_ok_) || scratch_has_grouped_));
         const bool x_on_device = link_take(M, io, rebuild);
+        // Direct P2P input: normal completion queues the consumer-free signal on the device list at the end of this
+        // call (after every layer and the hand-off read x_hc). If anything throws, host-signal after a sync so the
+        // producing stage's host thread never waits forever.
+        struct DirectFree {
+            Impl* self;
+            bool armed;
+            ~DirectFree() {
+                if (!armed || self == nullptr || !self->direct_input_this_call_) return;
+                try {
+                    self->rt.sync();
+                    zeEventHostSignal(self->link_free_ev_);
+                } catch (...) {
+                }
+                self->direct_input_this_call_ = false;
+            }
+        } direct_free{this, direct_input_this_call_};
+        auto release_direct = [&]() {
+            if (!direct_input_this_call_) return;
+            rt.ccs_barrier_signal(link_free_ev_);
+            direct_input_this_call_ = false;
+            direct_free.armed = false;
+        };
         if (M <= kSmallRows && (scratch_rows_ > kSmallRows || scratch_has_grouped_ || loan_slots_ > 0)) {
             end_prefill_loan();
         }
@@ -5935,6 +5856,7 @@ struct Glm5NextModel::Impl {
             prof_begin(M);
             link_push(M, io);
             prof_end(kPhHandoff, M);
+            release_direct();
             if (rollback_snapshot_this_call_) {
                 snap_valid_ = true;
                 rollback_snapshot_this_call_ = false;
@@ -5945,6 +5867,7 @@ struct Glm5NextModel::Impl {
         // An intermediate prompt chunk needs neither logits nor its argmax: skip the LM head and its sync. Under --ep 2
         // only rank 0 owns lm_head and produces tokens; rank 1 runs the layer stack and join the AllReduces.
         const int tok = (skip_logits || (ep_size_ > 1 && ep_rank_ != 0)) ? -1 : finish_logits(M, logits, all_logits);
+        release_direct();
         if (rollback_snapshot_this_call_) {
             snap_valid_ = true;
             rollback_snapshot_this_call_ = false;
@@ -6162,7 +6085,11 @@ void Glm5NextModel::link_consumer(const L0Runtime* peer, ze_event_handle_t ready
 void Glm5NextModel::link_reset() { impl_->link_reset(); }
 
 bool Glm5NextModel::link_inbox_ready(size_t bytes) const {
-    return impl_->link_consumer_.load() && impl_->x_hc_link != nullptr && impl_->x_hc_link_bytes >= bytes;
+    // Direct P2P hand-off target: the consumer's own x_hc inside its stable wide grouped arena.
+    const size_t rows = impl_->direct_rows_.load(std::memory_order_acquire);
+    const size_t cap = impl_->direct_xhc_bytes_.load(std::memory_order_acquire);
+    const size_t row_bytes = (size_t)kHc * (size_t)impl_->cfg.hidden * 2;
+    return impl_->link_consumer_.load() && row_bytes > 0 && rows >= (bytes + row_bytes - 1) / row_bytes && cap >= bytes;
 }
 
 void Glm5NextModel::link_ep_peers() { impl_->link_ep_peers(); }
