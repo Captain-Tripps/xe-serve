@@ -4375,11 +4375,13 @@ struct Glm5NextModel::Impl {
                 // onto host AVX2 workers overlapped with GPU VRAM-hit compute + remaining BCS transfers.
                 cpu_cold_tasks_.clear();
                 moe_cpu_hosts_.clear();
-                if (cpu_cold_eligible && !moe_stream_hosts_.empty() && !bcs_demote_live && !cold_pop_live_) {
+                if (cpu_cold_eligible && !moe_stream_hosts_.empty()) {
                     const double bcs_ms_est =
                         ((double)slab_slot_stride / (1024.0 * 1024.0 * 1024.0)) / 12.0 * 1000.0;
+                    const double vram_ms_est = (double)moe_hit_.size() * 0.025 +
+                                               (double)moe_miss_.size() * 0.65;
                     const int want_cpu = exl3_cpu_cold_pick_count(
-                        (int)moe_stream_hosts_.size(), cpu_cold_max_, cpu_cold_ms_est_, bcs_ms_est);
+                        (int)moe_stream_hosts_.size(), cpu_cold_max_, cpu_cold_ms_est_, bcs_ms_est, vram_ms_est);
                     if (want_cpu > 0) {
                         std::vector<int> keep_e;
                         std::vector<int> keep_h;
@@ -4773,15 +4775,17 @@ struct Glm5NextModel::Impl {
                 const void* a_r = (const uint8_t*)big3 + (size_t)r0 * (size_t)qd * 2;
                 const void* b_r = (const uint8_t*)x1 + (size_t)r0 * (size_t)H * 2;
                 void* o_r = (uint8_t*)big1 + (size_t)r0 * (size_t)qd * 2;
+                const bool will_chunk = kda_chunk_enable_ && rows >= kKdaChunkRows &&
+                                        cfg.linear_lower_bound >= kKdaChunkMinLowerBound &&
+                                        k_.kda_chunk_prep && k_.kda_chunk_recur && kda_c_end != nullptr;
                 rt.launch(rows <= 16 ? k_.kda_prep_small : k_.kda_prep,
                           (uint32_t)H, (uint32_t)rows, 1u, 16u, 1u, 1u,
                           qkv_r, a_r, b_r, lw.kda.a_log, lw.kda.dt_bias,
                           kda_qhat, kda_khat, kda_decay, kda_beta,
-                          rows, H, cfg.linear_lower_bound);
+                          rows, H, will_chunk ? 1.0f : cfg.linear_lower_bound);
                 // From 64 rows up the strip runs as chunkwise WY recurrence on XMX (64-token chunks, the FP32
                 // state carried chunk to chunk) instead of one token-serial launch per token.
-                if (kda_chunk_enable_ && rows >= kKdaChunkRows && cfg.linear_lower_bound >= kKdaChunkMinLowerBound &&
-                    k_.kda_chunk_prep && k_.kda_chunk_recur && kda_c_end != nullptr) {
+                if (will_chunk) {
                     const int n_chunks = (rows + kKdaChunkRows - 1) / kKdaChunkRows;
                     rt.launch(k_.kda_chunk_prep, (uint32_t)n_chunks, (uint32_t)H, 1u, 128u, 1u, 1u,
                               kda_qhat, kda_khat, a_r, lw.kda.a_log, lw.kda.dt_bias, kda_beta, qkv_r,

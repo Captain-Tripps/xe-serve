@@ -105,6 +105,11 @@ inline Exl3CpuColdIsa exl3_cpu_cold_resolve_isa(Exl3CpuColdIsa requested) noexce
 }
 
 inline int exl3_cpu_cold_default_threads(unsigned hw_concurrency = std::thread::hardware_concurrency()) noexcept {
+    if (const char* e = std::getenv("XE_EXL3_CPU_THREADS"); e && *e) {
+        char* end = nullptr;
+        const long v = (e[0] >= '1' && e[0] <= '9') ? std::strtol(e, &end, 10) : 0;
+        if (v >= 1 && v <= 64 && end && *end == '\0') return static_cast<int>(v);
+    }
     const int hw = static_cast<int>(hw_concurrency);
     return std::max(1, std::min(16, hw > 0 ? hw : 4));
 }
@@ -314,12 +319,11 @@ static XE_EXL3_CPU_COLD_AVX2_TARGET void exl3_cpu_cold_projection_nblock_avx2_mu
     const __m256i vmul = _mm256_set1_epi32(static_cast<int>(kExl3Mul1Const));
     const __m256i vones8 = _mm256_set1_epi8(1);
     const __m256i vones16 = _mm256_set1_epi16(1);
-    const __m256i vmask16 = _mm256_set1_epi64x(0xFFFF);
-    const __m256i vsel = _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0);
+    const __m256i vmask16_32 = _mm256_set1_epi32(0xFFFF);
     const __m256 vC = _mm256_set1_ps(kExl3CMul1F32);
     const __m256 vD2 = _mm256_set1_ps(1024.0f * kExl3CMul1F32 + kExl3DMul1F32);
 
-    // Tile in groups of up to 4 rows sharing one supertile unpack + mul1 dequant pass (bit-identical to M=1).
+    // Tile in groups of up to 4 rows sharing one supertile unpack + bit-exact FP16 mul1 dequant pass.
     for (int r_off = 0; r_off < n_rows; r_off += 4) {
         const int nr = std::min(4, n_rows - r_off);
         alignas(64) float z[4][128];
@@ -330,6 +334,11 @@ static XE_EXL3_CPU_COLD_AVX2_TARGET void exl3_cpu_cold_projection_nblock_avx2_mu
                 for (int c0 = 0; c0 < 8; ++c0) acc[r][c0] = _mm256_setzero_ps();
             const size_t col_base = static_cast<size_t>(tn) * 16u;
             for (int kb = 0; kb < n_kblk; ++kb) {
+                if (kb + 1 < n_kblk) {
+                    const uint32_t* next_p = w_pack + (static_cast<size_t>((kb + 1) * rpb) * static_cast<size_t>(N) + col_base);
+                    _mm_prefetch(reinterpret_cast<const char*>(next_p), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(next_p + N), _MM_HINT_T0);
+                }
                 alignas(64) uint32_t sc[8 * 48];
                 for (int r = 0; r < rpb; ++r) {
                     const uint32_t* rowp = w_pack + (static_cast<size_t>(kb * rpb + r) * static_cast<size_t>(N) + col_base);
@@ -358,7 +367,8 @@ static XE_EXL3_CPU_COLD_AVX2_TARGET void exl3_cpu_cold_projection_nblock_avx2_mu
                             const float r1 = xt[2 * g + 1];
                             const float r2 = xt[2 * g + 8];
                             const float r3 = xt[2 * g + 9];
-                            xv[r] = _mm256_setr_ps(r0, r1, r2, r3, r0, r1, r2, r3);
+                            // Interleaved pairs match blend_epi32(st0, slli(st1, 32), 0xAA): [s0,s4,s1,s5,s2,s6,s3,s7]
+                            xv[r] = _mm256_setr_ps(r0, r0, r1, r1, r2, r2, r3, r3);
                         }
                         for (int c0 = 0; c0 < 8; ++c0) {
                             const int t = c0 * 4 + g;
@@ -375,11 +385,10 @@ static XE_EXL3_CPU_COLD_AVX2_TARGET void exl3_cpu_cold_projection_nblock_avx2_mu
                             const __m256i w64 = _mm256_set1_epi64x(static_cast<long long>(win));
                             const __m256i sh0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tbl.shift_lo[t]));
                             const __m256i sh1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tbl.shift_hi[t]));
-                            const __m256i st0 = _mm256_and_si256(_mm256_srlv_epi64(w64, sh0), vmask16);
-                            const __m256i st1 = _mm256_and_si256(_mm256_srlv_epi64(w64, sh1), vmask16);
-                            const __m256i p0 = _mm256_permutevar8x32_epi32(st0, vsel);
-                            const __m256i p1 = _mm256_permutevar8x32_epi32(st1, vsel);
-                            const __m256i st = _mm256_permute2x128_si256(p0, p1, 0x20);
+                            const __m256i st0 = _mm256_srlv_epi64(w64, sh0);
+                            const __m256i st1 = _mm256_srlv_epi64(w64, sh1);
+                            const __m256i st = _mm256_and_si256(
+                                _mm256_blend_epi32(st0, _mm256_slli_epi64(st1, 32), 0xAA), vmask16_32);
                             const __m256i prod = _mm256_mullo_epi32(st, vmul);
                             const __m256i b16 = _mm256_maddubs_epi16(prod, vones8);
                             const __m256i b32 = _mm256_madd_epi16(b16, vones16);
@@ -393,14 +402,15 @@ static XE_EXL3_CPU_COLD_AVX2_TARGET void exl3_cpu_cold_projection_nblock_avx2_mu
                 }
             }
             for (int r = 0; r < nr; ++r) {
-                const __m256 h01 = _mm256_hadd_ps(acc[r][0], acc[r][1]);
-                const __m256 h23 = _mm256_hadd_ps(acc[r][2], acc[r][3]);
-                const __m256 s03 = _mm256_hadd_ps(h01, h23);
-                const __m256 h45 = _mm256_hadd_ps(acc[r][4], acc[r][5]);
-                const __m256 h67 = _mm256_hadd_ps(acc[r][6], acc[r][7]);
-                const __m256 s47 = _mm256_hadd_ps(h45, h67);
-                _mm256_storeu_ps(z[r] + tt * 16 + 0, _mm256_permute2f128_ps(s03, s47, 0x20));
-                _mm256_storeu_ps(z[r] + tt * 16 + 8, _mm256_permute2f128_ps(s03, s47, 0x31));
+                for (int c0 = 0; c0 < 8; ++c0) {
+                    const __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(acc[r][c0]),
+                                                   _mm256_extractf128_ps(acc[r][c0], 1));
+                    const __m128 s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+                    alignas(16) float tmp[4];
+                    _mm_store_ps(tmp, s64);
+                    z[r][tt * 16 + c0] = tmp[0];
+                    z[r][tt * 16 + c0 + 8] = tmp[1];
+                }
             }
         }
         for (int r = 0; r < nr; ++r) {
@@ -731,7 +741,10 @@ public:
         const auto t_done = std::chrono::steady_clock::now();
         active_ = false;
         if (stats != nullptr) {
-            const double cpu_ms = std::chrono::duration<double, std::milli>(t_done - t_submit_).count();
+            // Measure true worker execution time (t_workers_done_ - t_submit_), never polluted by
+            // caller-side GPU/NVMe work performed between submit_async() and wait().
+            const auto t_cpu_end = (t_workers_done_ >= t_submit_) ? t_workers_done_ : t_done;
+            const double cpu_ms = std::chrono::duration<double, std::milli>(t_cpu_end - t_submit_).count();
             const double wait_ms = std::chrono::duration<double, std::milli>(t_done - t_wait0).count();
             ++stats->jobs;
             stats->pair_rows += static_cast<uint64_t>(job_n_pairs_);
@@ -953,6 +966,7 @@ private:
             do_phase2b(i);
         }
         if (done2b_.fetch_add(1, std::memory_order_acq_rel) == nt_ - 1) {
+            t_workers_done_ = std::chrono::steady_clock::now();
             {
                 std::lock_guard<std::mutex> lk(done_mtx_);
                 job_done_.store(true, std::memory_order_release);
@@ -1005,6 +1019,7 @@ private:
     int spin_us_ = 200;
     bool active_ = false;
     std::chrono::steady_clock::time_point t_submit_{};
+    std::chrono::steady_clock::time_point t_workers_done_{};
 
     const uint16_t* job_x_ = nullptr;
     float* job_out_acc_ = nullptr;

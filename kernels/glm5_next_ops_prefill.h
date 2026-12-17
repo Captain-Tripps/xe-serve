@@ -61,6 +61,9 @@ inline void g5_barrier() {
 inline float g5_reduce_add(float v) {
     return sub_group_reduce_add(v);
 }
+inline float g5_exp(float x) {
+    return native_exp(x);
+}
 #else
 // The CPU emulator defines the vector types and the intrinsics above before including this file.
 #define G5_GLOBAL
@@ -68,6 +71,9 @@ inline float g5_reduce_add(float v) {
 #define G5_RESTRICT
 #define G5_PUT_OUT(p, v) g5_cpu_put_out((p), (v))   // test seam: records the FP32 value before rounding
 #define G5_UNROLL
+inline float g5_exp(float x) {
+    return std::exp(x);
+}
 #endif
 
 inline float8 g5_bf8(short8 v) {
@@ -179,27 +185,21 @@ static inline void g5_kda_chunk_prep_body(
 
     // 1. Cumulative log-decay per key dimension: thread j owns column j. Past the tail c stays at c_{L-1}.
     {
-        const float a_exp = exp(a_log[hv]);
+        const float a_exp = g5_exp(a_log[hv]);
         const int j = lid;
         float acc = 0.0f;
         for (int t = 0; t < 64; ++t) {
             if (t < L) {
                 const float xv = g5_bf2f(a_in[(size_t)(t0 + t) * qd + hv * 128 + j]) + dt_bias[hv * 128 + j];
-                const float sig = 1.0f / (1.0f + exp(-a_exp * xv));
+                const float sig = 1.0f / (1.0f + g5_exp(-a_exp * xv));
                 acc += lower_bound * sig;          // the step kernel applies exp(lower_bound * sigmoid(.))
             }
             c_slm[t * 128 + j] = acc;
         }
         c_end[ch * 128 + j] = acc;
-        if (c == 0) {
-            // First chunk of the strip: the images the recurrence reads start from the FP32 state.
-            for (int k = 0; k < 128; ++k) {
-                const size_t o = (size_t)(hv * 128 + j) * 128 + k;
-                const ushort hi = g5_f2bf(s_state[o]);
-                s_hi[o] = hi;
-                s_lo[o] = g5_f2bf(s_state[o] - g5_bf2f(hi));
-            }
-        }
+        (void)s_state;
+        (void)s_hi;
+        (void)s_lo;
     }
     g5_barrier();
 
@@ -215,10 +215,11 @@ static inline void g5_kda_chunk_prep_body(
         const float ct = c_slm[t * 128 + j];
         const float ma = c_slm[((t & ~15) + 8) * 128 + j];   // reference of this token's own block
         const float ce = c_slm[(L - 1) * 128 + j];
-        g5_put(kp_hi, kp_lo, e128 + idx, kk * exp(ma - ct));
-        g5_put(kc_hi, kc_lo, e128 + idx, bt * kk * exp(ct));
-        g5_put(qd_hi, qd_lo, e128 + idx, qq * exp(ct));
-        g5_put(kd_hi, kd_lo, e64t + (size_t)j * 64 + t, kk * exp(ce - ct));
+        const float ect = g5_exp(ct);
+        g5_put(kp_hi, kp_lo, e128 + idx, kk * g5_exp(ma - ct));
+        g5_put(kc_hi, kc_lo, e128 + idx, bt * kk * ect);
+        g5_put(qd_hi, qd_lo, e128 + idx, qq * ect);
+        g5_put(kd_hi, kd_lo, e64t + (size_t)j * 64 + t, kk * g5_exp(ce - ct));
     }
     for (int idx = lid; idx < 64 * 128; idx += 128) {
         const int t = idx >> 7;
@@ -258,7 +259,7 @@ static inline void g5_kda_chunk_prep_body(
                 G5_UNROLL
                 for (int e = 0; e < 8; ++e) {
                     const bool live = (t + e) < L;
-                    const float rf = exp(c_slm[(t + e) * 128 + k0] - c_mid);
+                    const float rf = g5_exp(c_slm[(t + e) * 128 + k0] - c_mid);
                     const float kv = live ? k_hat[(size_t)(t0 + t + e) * qd + hv * 128 + k0] * rf : 0.0f;
                     const float qv = live ? q_hat[(size_t)(t0 + t + e) * qd + hv * 128 + k0] * rf : 0.0f;
                     kh[e] = g5_f2bf(kv);
@@ -386,6 +387,8 @@ static inline void g5_kda_chunk_recur_body(
     G5_GLOBAL ushort* G5_RESTRICT o_out,          // [rows, H * 128] BF16
     G5_LOCAL ushort* y_hi, G5_LOCAL ushort* y_lo, // [32][72] y transposed, split (token pairs contiguous)
     G5_LOCAL ushort* d_hi, G5_LOCAL ushort* d_lo, // [32][72] delta transposed, split
+    G5_LOCAL float* s_f32_slm,                    // [32][128] FP32 state slice resident in SLM across all strip chunks
+    G5_LOCAL ushort* s_hi_slm, G5_LOCAL ushort* s_lo_slm, // [32][128] BF16 split state images in SLM
     const int rows, const int H, const int n_chunks, const int vblk, const int hv, const int lid)
 {
     const int sg = lid >> 4;
@@ -397,6 +400,20 @@ static inline void g5_kda_chunk_recur_body(
     const int lb = 16 + lane;
     const int qd = H * 128;
     const size_t simg = (size_t)hv * (128 * 128);
+    (void)s_hi;
+    (void)s_lo;
+
+    // Load this work-group's 32x128 FP32 state slice ONCE into SLM and build its BF16 hi/lo images.
+    for (int idx = lid; idx < 32 * 128; idx += 128) {
+        const int lv = idx >> 7;
+        const int k = idx & 127;
+        const float sv = s_state[simg + (size_t)(vblk * 32 + lv) * 128 + k];
+        s_f32_slm[idx] = sv;
+        const ushort sh = g5_f2bf(sv);
+        s_hi_slm[idx] = sh;
+        s_lo_slm[idx] = g5_f2bf(sv - g5_bf2f(sh));
+    }
+    g5_barrier();
 
     for (int c = 0; c < n_chunks; ++c) {
         const int L = min(64, rows - c * 64);
@@ -405,7 +422,7 @@ static inline void g5_kda_chunk_recur_body(
         const size_t e64t = ch * (size_t)(128 * 64);
         const size_t e64 = ch * (size_t)(64 * 64);
 
-        // 1. Kc S and Qd S over one pass of the state operands (rows va and vb of the images).
+        // 1. Kc S and Qd S over one pass of the SLM-resident state images (rows la and lb).
         float8 ws_a = (float8)(0.0f), ws_b = (float8)(0.0f), o_a = (float8)(0.0f), o_b = (float8)(0.0f);
         for (int jt = 0; jt < 4; ++jt) {
             short8 c0h, c1h, c0l, c1l, d0h, d1h, d0l, d1l;
@@ -413,14 +430,14 @@ static inline void g5_kda_chunk_recur_body(
             g5_read8r32(kc_lo + e128, 256, 64, 256, jt * 32, i0, &c0l, &c1l);
             g5_read8r32(qd_hi + e128, 256, 64, 256, jt * 32, i0, &d0h, &d1h);
             g5_read8r32(qd_lo + e128, 256, 64, 256, jt * 32, i0, &d0l, &d1l);
-            const int8 sah0 = g5_b16c(s_hi + simg + (size_t)va * 128 + jt * 32);
-            const int8 sah1 = g5_b16c(s_hi + simg + (size_t)va * 128 + jt * 32 + 16);
-            const int8 sal0 = g5_b16c(s_lo + simg + (size_t)va * 128 + jt * 32);
-            const int8 sal1 = g5_b16c(s_lo + simg + (size_t)va * 128 + jt * 32 + 16);
-            const int8 sbh0 = g5_b16c(s_hi + simg + (size_t)vb * 128 + jt * 32);
-            const int8 sbh1 = g5_b16c(s_hi + simg + (size_t)vb * 128 + jt * 32 + 16);
-            const int8 sbl0 = g5_b16c(s_lo + simg + (size_t)vb * 128 + jt * 32);
-            const int8 sbl1 = g5_b16c(s_lo + simg + (size_t)vb * 128 + jt * 32 + 16);
+            const int8 sah0 = g5_b16s(s_hi_slm + (size_t)la * 128 + jt * 32);
+            const int8 sah1 = g5_b16s(s_hi_slm + (size_t)la * 128 + jt * 32 + 16);
+            const int8 sal0 = g5_b16s(s_lo_slm + (size_t)la * 128 + jt * 32);
+            const int8 sal1 = g5_b16s(s_lo_slm + (size_t)la * 128 + jt * 32 + 16);
+            const int8 sbh0 = g5_b16s(s_hi_slm + (size_t)lb * 128 + jt * 32);
+            const int8 sbh1 = g5_b16s(s_hi_slm + (size_t)lb * 128 + jt * 32 + 16);
+            const int8 sbl0 = g5_b16s(s_lo_slm + (size_t)lb * 128 + jt * 32);
+            const int8 sbl1 = g5_b16s(s_lo_slm + (size_t)lb * 128 + jt * 32 + 16);
             ws_a = g5_mad3(c0h, c0l, sah0, sal0, ws_a);
             ws_a = g5_mad3(c1h, c1l, sah1, sal1, ws_a);
             ws_b = g5_mad3(c0h, c0l, sbh0, sbl0, ws_b);
@@ -548,28 +565,39 @@ static inline void g5_kda_chunk_recur_body(
         for (int e = 0; e < 8; ++e) {
             const int k0 = sg * 16 + e;
             const int k1 = k0 + 8;
-            const float de0 = exp(c_end[ch * 128 + k0]);
-            const float de1 = exp(c_end[ch * 128 + k1]);
-            const size_t ba = simg + (size_t)va * 128;
-            const size_t bb = simg + (size_t)vb * 128;
-            const float x00 = fma(s_state[ba + k0], de0, u_a0[e]);
-            const float x01 = fma(s_state[ba + k1], de1, u_a1[e]);
-            const float x10 = fma(s_state[bb + k0], de0, u_b0[e]);
-            const float x11 = fma(s_state[bb + k1], de1, u_b1[e]);
-            s_state[ba + k0] = x00;
-            s_state[ba + k1] = x01;
-            s_state[bb + k0] = x10;
-            s_state[bb + k1] = x11;
-            s_hi[ba + k0] = g5_f2bf(x00);
-            s_lo[ba + k0] = g5_f2bf(x00 - g5_bf2f(s_hi[ba + k0]));
-            s_hi[ba + k1] = g5_f2bf(x01);
-            s_lo[ba + k1] = g5_f2bf(x01 - g5_bf2f(s_hi[ba + k1]));
-            s_hi[bb + k0] = g5_f2bf(x10);
-            s_lo[bb + k0] = g5_f2bf(x10 - g5_bf2f(s_hi[bb + k0]));
-            s_hi[bb + k1] = g5_f2bf(x11);
-            s_lo[bb + k1] = g5_f2bf(x11 - g5_bf2f(s_hi[bb + k1]));
+            const float de0 = g5_exp(c_end[ch * 128 + k0]);
+            const float de1 = g5_exp(c_end[ch * 128 + k1]);
+            const size_t ba = (size_t)la * 128;
+            const size_t bb = (size_t)lb * 128;
+            const float x00 = fma(s_f32_slm[ba + k0], de0, u_a0[e]);
+            const float x01 = fma(s_f32_slm[ba + k1], de1, u_a1[e]);
+            const float x10 = fma(s_f32_slm[bb + k0], de0, u_b0[e]);
+            const float x11 = fma(s_f32_slm[bb + k1], de1, u_b1[e]);
+            s_f32_slm[ba + k0] = x00;
+            s_f32_slm[ba + k1] = x01;
+            s_f32_slm[bb + k0] = x10;
+            s_f32_slm[bb + k1] = x11;
+            const ushort h00 = g5_f2bf(x00);
+            const ushort h01 = g5_f2bf(x01);
+            const ushort h10 = g5_f2bf(x10);
+            const ushort h11 = g5_f2bf(x11);
+            s_hi_slm[ba + k0] = h00;
+            s_lo_slm[ba + k0] = g5_f2bf(x00 - g5_bf2f(h00));
+            s_hi_slm[ba + k1] = h01;
+            s_lo_slm[ba + k1] = g5_f2bf(x01 - g5_bf2f(h01));
+            s_hi_slm[bb + k0] = h10;
+            s_lo_slm[bb + k0] = g5_f2bf(x10 - g5_bf2f(h10));
+            s_hi_slm[bb + k1] = h11;
+            s_lo_slm[bb + k1] = g5_f2bf(x11 - g5_bf2f(h11));
         }
         g5_barrier();
+    }
+
+    // Store the updated 32x128 FP32 state slice back to global VRAM ONCE per strip.
+    for (int idx = lid; idx < 32 * 128; idx += 128) {
+        const int lv = idx >> 7;
+        const int k = idx & 127;
+        s_state[simg + (size_t)(vblk * 32 + lv) * 128 + k] = s_f32_slm[idx];
     }
 }
 

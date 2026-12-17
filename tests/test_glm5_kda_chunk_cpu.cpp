@@ -685,13 +685,16 @@ void run_chunk_path(const KdaInput& in, const std::vector<float>& q_hat, const s
         for (int vblk = 0; vblk < 4; ++vblk)
             for (int hv = 0; hv < H; ++hv) {
                 uint16_t y_hi[32 * 72], y_lo[32 * 72], d_hi[32 * 72], d_lo[32 * 72];
+                float s_f32_slm[32 * 128];
+                uint16_t s_hi_slm[32 * 128], s_lo_slm[32 * 128];
                 g_trace.clear();
                 emu.run([&](int lid) {
                     g5_kda_chunk_recur_body(tiles.kc_hi.data(), tiles.kc_lo.data(), tiles.vv_hi.data(), tiles.vv_lo.data(),
                                             tiles.qd_hi.data(), tiles.qd_lo.data(), tiles.kd_hi.data(), tiles.kd_lo.data(),
                                             tiles.qk_hi.data(), tiles.qk_lo.data(), tiles.t_mat.data(), tiles.c_end.data(),
                                             state.data(), tiles.s_hi.data(), tiles.s_lo.data(), out_bf.data() + (size_t)base * qd,
-                                            y_hi, y_lo, d_hi, d_lo, rows, H, n_chunks, vblk, hv, lid);
+                                            y_hi, y_lo, d_hi, d_lo, s_f32_slm, s_hi_slm, s_lo_slm,
+                                            rows, H, n_chunks, vblk, hv, lid);
                 });
                 if (verify && n_chunks == 1)
                     verify_recur(in, tiles, hv, vblk, rows, y_hi, y_lo, d_hi, d_lo, out_bf, (size_t)base * qd);

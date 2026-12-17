@@ -168,7 +168,6 @@ kernel void glm5_kda_prep_f32(
     const int lane = (int)get_sub_group_local_id();
     const int qd = H * 128;
     const int cd = 3 * qd;
-    const float a_exp = exp(A_log[hv]);
     const float q_scale = 0.08838834764831845f; // 1 / sqrt(128)
 
     global const ushort* row = qkv_conv + (long)t * cd;
@@ -181,23 +180,28 @@ kernel void glm5_kda_prep_f32(
     qv *= (rsqrt(q_sq + 1e-6f) * q_scale);
     kv *= rsqrt(k_sq + 1e-6f);
 
-    // The 8 key dimensions owned by this lane are j*16+lane; dt_bias is per key dimension.
-    const ushort8 ab = intel_sub_group_block_read_us8(a_in + (long)t * qd + hv * 128);
-    float8 xv;
-    #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int kd = j * 16 + lane;
-        xv[j] = g5_bf2f(ab[j]) + dt_bias[hv * 128 + kd];
-    }
-    const float8 sig = 1.0f / (1.0f + exp(-a_exp * xv));
-    const float8 decay = exp(lower_bound * sig);
-    const float beta = 1.0f / (1.0f + exp(-g5_bf2f(b_in[(long)t * H + hv])));
+    const float beta = 1.0f / (1.0f + native_exp(-g5_bf2f(b_in[(long)t * H + hv])));
 
     const long off = ((long)t * H + hv) * 128;
     intel_sub_group_block_write8((global uint*)(q_hat + off), as_uint8(qv));
     intel_sub_group_block_write8((global uint*)(k_hat + off), as_uint8(kv));
-    intel_sub_group_block_write8((global uint*)(decay_out + off), as_uint8(decay));
     if (lane == 0) beta_out[(long)t * H + hv] = beta;
+
+    // lower_bound > 0 signals chunkwise WY prefill follows: kda_chunk_prep computes cumulative log-decay
+    // directly from a_in, so skip reading a_in / writing the 16 MiB decay_out strip completely.
+    if (lower_bound <= 0.0f) {
+        const float a_exp = native_exp(A_log[hv]);
+        const ushort8 ab = intel_sub_group_block_read_us8(a_in + (long)t * qd + hv * 128);
+        float8 xv;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int kd = j * 16 + lane;
+            xv[j] = g5_bf2f(ab[j]) + dt_bias[hv * 128 + kd];
+        }
+        const float8 sig = 1.0f / (1.0f + native_exp(-a_exp * xv));
+        const float8 decay = native_exp(lower_bound * sig);
+        intel_sub_group_block_write8((global uint*)(decay_out + off), as_uint8(decay));
+    }
 }
 
 // Precomputed KDA recurrence: 16 value rows per work-group (one subgroup per value row), sharing one SLM
@@ -987,9 +991,11 @@ kernel void glm5_kda_chunk_recur(const global ushort* kc_hi, const global ushort
                                  global float* s_state, global ushort* s_hi, global ushort* s_lo, global ushort* o_out,
                                  const int rows, const int H, const int n_chunks) {
     local ushort y_hi[32 * 72], y_lo[32 * 72], d_hi[32 * 72], d_lo[32 * 72];
+    local float s_f32_slm[32 * 128];
+    local ushort s_hi_slm[32 * 128], s_lo_slm[32 * 128];
     g5_kda_chunk_recur_body(kc_hi, kc_lo, vv_hi, vv_lo, qd_hi, qd_lo, kd_hi, kd_lo, qk_hi, qk_lo, t_mat, c_end, s_state,
-                            s_hi, s_lo, o_out, y_hi, y_lo, d_hi, d_lo, rows, H, n_chunks, (int)get_group_id(0),
-                            (int)get_group_id(1), (int)get_local_id(0));
+                            s_hi, s_lo, o_out, y_hi, y_lo, d_hi, d_lo, s_f32_slm, s_hi_slm, s_lo_slm,
+                            rows, H, n_chunks, (int)get_group_id(0), (int)get_group_id(1), (int)get_local_id(0));
 }
 
 // FP32 mHC mix matrix -> BF16 hi / lo (rows past nrow zero). Grid (ceil(D / 256), 1), local 256.

@@ -4889,14 +4889,18 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     } cpu_cold_guard;
     int P_gpu = P_local;
     if (grouped && cpu_cold_eligible && !cold_save_live_ && experts.size() <= (size_t)wave_max) {
-        int n_ram = 0;
+        int n_vram = 0, n_ram = 0, n_nvme = 0;
         for (int e : experts) {
             const int key = ep_layer_key(y, e);
-            if (ep.vram_idx->lookup(key) < 0 && ep.host_idx->lookup(key) >= 0) ++n_ram;
+            if (ep.vram_idx->lookup(key) >= 0) ++n_vram;
+            else if (ep.host_idx->lookup(key) >= 0) ++n_ram;
+            else ++n_nvme;
         }
         if (n_ram > 0) {
             const double bcs_ms_est = ((double)ep.slot_bytes / (1024.0 * 1024.0 * 1024.0)) / 12.0 * 1000.0;
-            const int want_cpu = exl3_cpu_cold_pick_count(n_ram, cpu_cold_max_, cpu_cold_ms_est_, bcs_ms_est);
+            const double vram_ms_est = (double)n_vram * 0.035 + (double)n_nvme * 2.2;
+            const int want_cpu = exl3_cpu_cold_pick_count(
+                n_ram, cpu_cold_max_, cpu_cold_ms_est_, bcs_ms_est, vram_ms_est);
             if (want_cpu > 0) {
                 std::vector<int> gpu_e;
                 std::vector<int> gpu_f;
@@ -7772,6 +7776,31 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
         // Clamp to exact missing bytes so large-RAM rigs allocate 100% of remaining experts with zero waste.
         host = (missing_sum > 0) ? std::min(auto_cap, missing_sum) : auto_cap;
     }
+    // Early MoE layers (Stage 0) exhibit ~60% higher routing entropy than deep layers (Stage 1),
+    // so under partial 2-stage offload (host < missing_sum) biasing Stage 0's host RAM share to 56%
+    // (override: XE_DSV41_HOST_S0_SHARE in [0.1, 0.9]) cuts total NVMe cold reads at zero extra RAM.
+    double host_s0_share = 0.56;
+    if (const char* hs = std::getenv("XE_DSV41_HOST_S0_SHARE"); hs && *hs) {
+        char* end = nullptr;
+        const double v = std::strtod(hs, &end);
+        if (!end || *end != '\0' || !std::isfinite(v) || v < 0.1 || v > 0.9) {
+            throw std::runtime_error(std::string("Fail-closed: XE_DSV41_HOST_S0_SHARE must be in [0.1, 0.9] (got '") + hs + "')");
+        }
+        host_s0_share = v;
+    }
+    const bool use_entropy_split = (plan_.stages == 2 && missing[0] > 0 && missing[1] > 0 && host < missing_sum);
+    uint64_t stage_host_bytes[2] = {0, 0};
+    if (use_entropy_split) {
+        uint64_t b0 = (uint64_t)((double)host * host_s0_share);
+        if (b0 > missing[0]) b0 = missing[0];
+        uint64_t b1 = host > b0 ? (host - b0) : 0;
+        if (b1 > missing[1]) {
+            b1 = missing[1];
+            b0 = std::min(missing[0], host > b1 ? (host - b1) : 0);
+        }
+        stage_host_bytes[0] = b0;
+        stage_host_bytes[1] = b1;
+    }
     for (int k = 0; k < plan_.stages; ++k) {
         DeepseekV41Options o = opt.model;
         o.layer_begin = plan_.begin[(size_t)k];
@@ -7779,7 +7808,9 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
         o.device = devs[(size_t)k];
         o.host_tier_disabled = opt.host_tier_disabled || opt.model.host_tier_disabled;
         if (!o.host_tier_disabled && o.expert_host_slots < 0 && missing_sum > 0) {
-            o.expert_host_bytes = (uint64_t)(((unsigned __int128)host * missing[(size_t)k]) / missing_sum);
+            o.expert_host_bytes = use_entropy_split
+                ? stage_host_bytes[k]
+                : (uint64_t)(((unsigned __int128)host * missing[(size_t)k]) / missing_sum);
             // Zero is an actual stage budget here, not the standalone model's auto-size sentinel.
             o.host_tier_disabled = o.expert_host_bytes == 0;
         }
