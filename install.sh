@@ -321,8 +321,15 @@ else
 fi
 
 echo "==> Building xe-serve (Release)..."
-cmake -B build -DCMAKE_BUILD_TYPE=Release >/dev/null
-cmake --build build -j"$(nproc)"
+cmake_gen_args=()
+if command -v ninja >/dev/null 2>&1; then
+  if [ -f build/CMakeCache.txt ] && ! grep -q '^CMAKE_GENERATOR:INTERNAL=Ninja$' build/CMakeCache.txt 2>/dev/null; then
+    rm -rf build
+  fi
+  cmake_gen_args=(-G Ninja)
+fi
+cmake -B build "${cmake_gen_args[@]}" -DCMAKE_BUILD_TYPE=Release >/dev/null
+cmake --build build --parallel "$(nproc)"
 
 echo ""
 echo "==> Verifying binary and Intel GPU detection..."

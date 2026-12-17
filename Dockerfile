@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # Official xe-serve container for Intel Arc Battlemage (Xe2 / BMG G21 & G31) GPUs.
 # Multi-stage build: compiles native C++20 binary + prepares Xe2 AOT & SPIR-V kernels,
 # then ships a minimal Level Zero runtime image (no Python, no PyTorch, no compiler).
@@ -10,9 +11,14 @@ ARG KERNEL_PACK_VERSION=""
 ARG KERNELS_SHA256=""
 ARG BUILD_KERNELS="auto"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
+        ccache \
         cmake \
         curl \
         intel-ocloc \
@@ -20,17 +26,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libigdfcl2 \
         libze-dev \
         libze1 \
-        python3 \
-    && rm -rf /var/lib/apt/lists/*
+        lld \
+        ninja-build \
+        python3
+
+ENV CCACHE_DIR=/ccache \
+    CCACHE_MAXSIZE=4G \
+    CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
 
 WORKDIR /src
-COPY CMakeLists.txt install.sh LICENSE NOTICE README.md ./
-COPY src ./src
-COPY third_party ./third_party
-COPY kernels ./kernels
 
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build build -j"$(nproc)"
+# 1. Rarely changing kernel layer first so C++ and CMake edits reuse cached kernel packs/builds.
+COPY kernels ./kernels
 
 RUN set -eux; \
     used_pack=0; \
@@ -50,6 +57,16 @@ RUN set -eux; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
     test "${count}" -ge 99
 
+# 2. Third-party headers, build config, and license files before fast-changing C++ sources.
+COPY third_party ./third_party
+COPY CMakeLists.txt LICENSE NOTICE ./
+COPY src ./src
+
+RUN --mount=type=cache,target=/ccache \
+    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build build --parallel "$(nproc)" \
+    && ccache -s
+
 FROM ubuntu:26.04 AS runtime
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -62,12 +79,13 @@ LABEL org.opencontainers.image.title="xe-serve" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${XE_SERVE_VERSION}"
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         libigc2 \
         libze-intel-gpu1 \
-        libze1 \
-    && rm -rf /var/lib/apt/lists/*
+        libze1
 
 WORKDIR /opt/xe-serve
 COPY --from=builder /src/build/xe-serve /opt/xe-serve/build/xe-serve
