@@ -281,6 +281,9 @@ DeepseekV41Model::~DeepseekV41Model() {
             if (h_x_cpu_) rt_->free_host(h_x_cpu_);
             if (h_cpu_acc_) rt_->free_host(h_cpu_acc_);
             if (d_cpu_acc_) rt_->free_device(d_cpu_acc_, d_cpu_acc_bytes_);
+            if (h_embed_stage_) rt_->free_host(h_embed_stage_);
+            if (d_embed_stage_) rt_->free_device(d_embed_stage_, (size_t)kEmbedHostStrip * (size_t)cfg_.H * 2u);
+            if (d_embed_seq_ids_) rt_->free_device(d_embed_seq_ids_, (size_t)kEmbedHostStrip * 4u);
             for (auto& kv : scratch_) if (!kv.second.lent) rt_->free_device(kv.second.p, kv.second.bytes);
             for (auto& d : dev_owned_) rt_->free_device(d.first, d.second);
             for (auto& ep : expert_pools_) {
@@ -625,7 +628,8 @@ uint64_t ds_scratch_bound_bytes(const DsScratchParams& p) {
         Dsv41MoePlan bound;
         bound.max_np = bound.max_q = std::min<uint64_t>(P, kLimits.max_pairs);
         bound.max_dec = std::min(bound.max_np, kLimits.max_dec_rows);
-        bound.max_items = std::min(bound.max_np, kLimits.max_strip_items);
+        const int strip_fit = std::max(1, (int)(kDsv41MoeStripMaxBytes / std::max<size_t>(1u, (size_t)c.H * (size_t)c.inter)));
+        bound.max_items = std::min(bound.max_np, std::min(kLimits.max_strip_items, strip_fit));
         // Slot and token per pair, at most one strip item and four tile fields per pair.
         b += dsv41_moe_scratch_sizes(bound, c.H, c.inter).total() + P * 7 * 4;
     }
@@ -1861,7 +1865,35 @@ void DeepseekV41Model::load_weights() {
     }
     // a pipeline stage loads only its own layers; embed on the first stage, final norm + head on the last
     const bool first = lb_ == 0, last_stage = le_ == c.n_layers;
-    if (first || dry_) embed_ = upload_tensor_bf16_or_f16("embed.weight", {c.vocab, H});
+    if (first || dry_) {
+        bool embed_host = (first && !dry_ && c.E >= 64);
+        if (const char* eh = std::getenv("XE_EMBED_HOST"); eh && *eh) {
+            const std::string s(eh);
+            if (s == "0" || s == "off" || s == "false") embed_host = false;
+            else if (s == "1" || s == "on" || s == "true") embed_host = (first && !dry_);
+            else throw std::runtime_error("Fail-closed: XE_EMBED_HOST must be 0 or 1 (got '" + s + "')");
+        }
+        if (embed_host) {
+            const auto& tv = st_.get("embed.weight");
+            if ((tv.dtype != "BF16" && tv.dtype != "F16") ||
+                tv.shape.size() != 2 || tv.shape[0] != c.vocab || tv.shape[1] != H) {
+                throw std::runtime_error("Fail-closed: embed.weight bad dtype/shape for host-gather");
+            }
+            embed_tv_ = &tv;
+            h_embed_stage_ = static_cast<uint16_t*>(rt_->alloc_host((size_t)kEmbedHostStrip * (size_t)H * 2u, 64));
+            d_embed_stage_ = rt_->alloc_device((size_t)kEmbedHostStrip * (size_t)H * 2u, 64);
+            d_embed_seq_ids_ = rt_->alloc_device((size_t)kEmbedHostStrip * 4u, 64);
+            std::vector<int32_t> seq((size_t)kEmbedHostStrip);
+            for (int i = 0; i < kEmbedHostStrip; ++i) seq[(size_t)i] = i;
+            rt_->h2d(d_embed_seq_ids_, seq.data(), seq.size() * 4u);
+            rt_->sync();
+            std::fprintf(stderr,
+                         "[deepseek_v41] stage=[%d,%d) embed.weight: mmap host-gather (reclaimed %.1f MiB VRAM)\n",
+                         lb_, le_, (double)tv.nbytes / (1024.0 * 1024.0));
+        } else {
+            embed_ = upload_tensor_bf16_or_f16("embed.weight", {c.vocab, H});
+        }
+    }
     if (last_stage || dry_) {
         if (exl3_ && st_.has("head.trellis")) head_exl3_ = load_exl3("head", c.vocab, H);
         else head_ = upload_tensor_bf16_or_f16("head.weight", {c.vocab, H});
@@ -5386,7 +5418,8 @@ void DeepseekV41Model::moe_exl3_grouped_prefill(Layer& y, const void* x, int S, 
     Dsv41MoePlan bound;
     bound.max_np = bound.max_q = kGroupedPrefillLimits.max_pairs;
     bound.max_dec = kGroupedPrefillLimits.max_dec_rows;
-    bound.max_items = kGroupedPrefillLimits.max_strip_items;
+    const int strip_fit = std::max(1, (int)(kDsv41MoeStripMaxBytes / std::max<size_t>(1u, (size_t)H * (size_t)I)));
+    bound.max_items = std::min(kGroupedPrefillLimits.max_strip_items, strip_fit);
     const Dsv41MoeScratchSizes cap = dsv41_moe_scratch_sizes(bound, H, I);
     b.q8 = (uint8_t*)buf("moe_q8y", cap.q8);
     b.sx = (uint8_t*)buf("moe_q8sx", cap.sx);
@@ -6271,8 +6304,33 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     std::vector<int64_t>& erows = erows_;   // reused: no heap allocation per step once it has held a call this size
     if (estore_) ehash_.hash(tokens.data(), S, start_pos, erows);
     std::unique_ptr<DsEngramPrefetch> epref = estore_ ? start_engram_prefetch(erows, S) : nullptr;
-    if (first && Sin > 0)
-        rt_->launch(K("dsv41_embed_expand"), (uint32_t)(H / 16), (uint32_t)Sin, 1, 16, 1, 1, d_ids, embed_, h, H);
+    if (first && Sin > 0) {
+        if (embed_tv_ != nullptr && embed_ == nullptr) {
+            const size_t row_b = (size_t)H * 2u;
+            for (int r0 = 0; r0 < Sin; r0 += kEmbedHostStrip) {
+                const int nr = std::min(kEmbedHostStrip, Sin - r0);
+                for (int i = 0; i < nr; ++i) {
+                    const int tok = tokens[(size_t)(row_in + r0 + i)];
+                    if (tok < 0 || tok >= c.vocab) throw std::runtime_error("deepseek_v41: token id out of range");
+                    const uint8_t* src = embed_tv_->data + (size_t)tok * row_b;
+                    uint16_t* dst = h_embed_stage_ + (size_t)i * (size_t)H;
+                    if (embed_tv_->dtype == "BF16") {
+                        std::memcpy(dst, src, row_b);
+                    } else {
+                        const auto* f16 = reinterpret_cast<const uint16_t*>(src);
+                        for (int j = 0; j < H; ++j) dst[j] = exl3_f32_to_bf16_rtne(exl3_f16_to_f32(f16[j]));
+                    }
+                }
+                rt_->h2d(d_embed_stage_, h_embed_stage_, (size_t)nr * row_b);
+                uint8_t* dst_hc = static_cast<uint8_t*>(h) + (size_t)r0 * (size_t)hcH * 2u;
+                rt_->launch(K("dsv41_embed_expand"), (uint32_t)(H / 16), (uint32_t)nr, 1, 16, 1, 1,
+                            d_embed_seq_ids_, d_embed_stage_, dst_hc, H);
+                if (r0 + nr < Sin) rt_->sync();
+            }
+        } else {
+            rt_->launch(K("dsv41_embed_expand"), (uint32_t)(H / 16), (uint32_t)Sin, 1, 16, 1, 1, d_ids, embed_, h, H);
+        }
+    }
 
     void* d_iw = nullptr;   // [continuing table | fresh table]
     const size_t iw_bytes = o_iwf - o_iwc + iwf_b;
@@ -7790,10 +7848,10 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
         // Clamp to exact missing bytes so large-RAM rigs allocate 100% of remaining experts with zero waste.
         host = (missing_sum > 0) ? std::min(auto_cap, missing_sum) : auto_cap;
     }
-    // Early MoE layers (Stage 0) exhibit ~60% higher routing entropy than deep layers (Stage 1),
-    // so under partial 2-stage offload (host < missing_sum) biasing Stage 0's host RAM share to 56%
-    // (override: XE_DSV41_HOST_S0_SHARE in [0.1, 0.9]) cuts total NVMe cold reads at zero extra RAM.
-    double host_s0_share = 0.56;
+    // Early MoE layers (Stage 0) exhibit ~60% higher routing entropy than deep layers (Stage 1);
+    // combined with Stage 0 mmap host-gather embed (+118 VRAM slots), biasing Stage 0's host RAM
+    // share to 54% (override: XE_DSV41_HOST_S0_SHARE in [0.1, 0.9]) balances NVMe misses across stages.
+    double host_s0_share = 0.54;
     if (const char* hs = std::getenv("XE_DSV41_HOST_S0_SHARE"); hs && *hs) {
         char* end = nullptr;
         const double v = std::strtod(hs, &end);

@@ -728,7 +728,13 @@ struct Glm5NextModel::Impl {
     size_t sa_mid_ml_bytes = 0;
 
     // Embedding / final head.
+    static constexpr int kEmbedHostStrip = 1024;
     void* embed = nullptr;
+    bool embed_host_ = false;
+    const TensorView* embed_tv_ = nullptr;
+    void* h_embed_stage_ = nullptr;
+    void* d_embed_stage_ = nullptr;
+    void* d_embed_seq_ids_ = nullptr;
     void* final_norm = nullptr;
     G5Linear lm_head;
 
@@ -1190,6 +1196,9 @@ struct Glm5NextModel::Impl {
         free_host_buf(pre_pw_h);
         free_host_buf(pre_ord_h);
         free_host_buf(pre_tab_h);
+        if (h_embed_stage_) { rt.free_host(h_embed_stage_); h_embed_stage_ = nullptr; }
+        if (d_embed_stage_) { rt.free_device(d_embed_stage_, (size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u); d_embed_stage_ = nullptr; }
+        if (d_embed_seq_ids_) { rt.free_device(d_embed_seq_ids_, (size_t)kEmbedHostStrip * 4u); d_embed_seq_ids_ = nullptr; }
         if (mtp_argmax_dev_) { rt.free_device(mtp_argmax_dev_, 64); mtp_argmax_dev_ = nullptr; }
         if (sa_mid_o) { rt.free_device(sa_mid_o, sa_mid_o_bytes); sa_mid_o = nullptr; sa_mid_o_bytes = 0; }
         if (sa_mid_ml) { rt.free_device(sa_mid_ml, sa_mid_ml_bytes); sa_mid_ml = nullptr; sa_mid_ml_bytes = 0; }
@@ -3483,6 +3492,9 @@ struct Glm5NextModel::Impl {
         // Compact-arena safety net: verify up front that every sparse layer of this stage runs the grouped path for
         // ANY router output, so the aliased Compact arena can never drop into the per-expert path mid-call (whose
         // scratch overlaps the projection scratch in the Compact layout).
+        const size_t E = (size_t)cfg.routed_experts;
+        expert_bits_flat_.assign((size_t)cfg.layers * E, {0, 0, 0});
+        expert_bits_built_.assign((size_t)cfg.layers, 0);
         compact_prefill_ok_ = false;
         if (grouped_prefill_ok_ && !ep_layer() && exl3 && cfg.first_k_dense_replace < cfg.layers &&
             cfg.linear_num_heads > 0 && cfg.experts_per_token > 0 && cfg.index_kpool > 0 &&
@@ -3520,9 +3532,6 @@ struct Glm5NextModel::Impl {
         }
         alloc_scratch();
         alloc_state();
-        const size_t E = (size_t)cfg.routed_experts;
-        expert_bits_flat_.assign((size_t)cfg.layers * E, {0, 0, 0});
-        expert_bits_built_.assign((size_t)cfg.layers, 0);
 
         io_stream_ = std::make_unique<SafetensorsStore::H2DStream>(rt);
         SafetensorsStore::H2DStream& stream = *io_stream_;
@@ -3530,8 +3539,26 @@ struct Glm5NextModel::Impl {
         if (lb == 0) {
             const TensorView& emb = st.get(root + "embed_tokens.weight");
             need(emb.dtype == "BF16", "embed_tokens must be BF16");
-            embed = rt.alloc_device(emb.nbytes, 64);
-            stream.upload(st, emb, embed);
+            // Host-gather BF16 embed rows from mmap on MoE-offload models (reclaims ~1.21 GiB = +160 VRAM expert slots
+            // on Stage 0 with zero extra host RAM and bit-exact ndiff=0 output; XE_EMBED_HOST=0 keeps embed in VRAM).
+            embed_host_ = env_flag("XE_EMBED_HOST", cfg.routed_experts >= 64);
+            if (embed_host_) {
+                need(emb.nbytes == (size_t)cfg.vocab * (size_t)cfg.hidden * 2u, "embed_tokens byte size mismatch");
+                embed_tv_ = &emb;
+                h_embed_stage_ = rt.alloc_host((size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u, 64);
+                d_embed_stage_ = rt.alloc_device((size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u, 64);
+                d_embed_seq_ids_ = rt.alloc_device((size_t)kEmbedHostStrip * 4u, 64);
+                std::vector<int32_t> seq((size_t)kEmbedHostStrip);
+                for (int i = 0; i < kEmbedHostStrip; ++i) seq[(size_t)i] = i;
+                rt.h2d(d_embed_seq_ids_, seq.data(), seq.size() * 4u);
+                rt.sync();
+                std::fprintf(stderr,
+                             "[glm5_next] stage=[%d,%d) embed_tokens: mmap host-gather (reclaimed %.1f MiB VRAM)\n",
+                             lb, le, (double)emb.nbytes / (1024.0 * 1024.0));
+            } else {
+                embed = rt.alloc_device(emb.nbytes, 64);
+                stream.upload(st, emb, embed);
+            }
         }
         if (le == cfg.layers) {
             final_norm = upload_bf16_tensor(rt, st.get(root + "norm.weight"));
@@ -5833,11 +5860,29 @@ struct Glm5NextModel::Impl {
             snap_valid_ = false;
         }
         if (lb == 0) {
-            auto* ih = static_cast<int32_t*>(ids_host);
-            std::memcpy(ih, tokens.data(), tokens.size() * 4);
-            rt.h2d(ids, ih, tokens.size() * 4);
-            rt.launch(k_.embed_expand, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
-                      ids, embed, x_hc, cfg.hidden);
+            if (embed_host_) {
+                const size_t row_b = (size_t)cfg.hidden * 2u;
+                auto* eh = static_cast<uint8_t*>(h_embed_stage_);
+                for (int r0 = 0; r0 < M; r0 += kEmbedHostStrip) {
+                    const int nr = std::min(kEmbedHostStrip, M - r0);
+                    for (int i = 0; i < nr; ++i) {
+                        const int tok = tokens[(size_t)(r0 + i)];
+                        need(tok >= 0 && tok < cfg.vocab, "token id outside vocabulary");
+                        std::memcpy(eh + (size_t)i * row_b, embed_tv_->data + (size_t)tok * row_b, row_b);
+                    }
+                    rt.h2d(d_embed_stage_, eh, (size_t)nr * row_b);
+                    uint8_t* dst_hc = static_cast<uint8_t*>(x_hc) + (size_t)r0 * kHc * row_b;
+                    rt.launch(k_.embed_expand, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)nr, 1u, 256u, 1u, 1u,
+                              d_embed_seq_ids_, d_embed_stage_, dst_hc, cfg.hidden);
+                    if (r0 + nr < M) rt.sync();
+                }
+            } else {
+                auto* ih = static_cast<int32_t*>(ids_host);
+                std::memcpy(ih, tokens.data(), tokens.size() * 4);
+                rt.h2d(ids, ih, tokens.size() * 4);
+                rt.launch(k_.embed_expand, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                          ids, embed, x_hc, cfg.hidden);
+            }
         } else if (!x_on_device) {
             if (io && io->h_pinned && io->h_pinned_elems >= hidden_elems) {
                 rt.h2d(x_hc, io->h_pinned, hidden_elems * 2);
@@ -6316,10 +6361,10 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
             mo.device = devs[(size_t)stage];
             if (opt.host_budget_bytes > 0) {
                 if (pp == 2) {
-                    // Balance host RAM to match per-stage VRAM expert deficit: without MTP stage 0 holds 3 dense MLPs
-                    // + embed (~1.2 GiB more weights than stage 1), so give stage 0 51.8%; with MTP on stage 1, stage 1
-                    // holds the extra draft block (~2.5 GiB EXL3), so give stage 1 51.8%. Total stays exact.
-                    const uint64_t s0_bytes = (opt.host_budget_bytes * (stage1_has_mtp ? 482ull : 518ull)) / 1000ull;
+                    // Balance host RAM to match per-stage VRAM expert deficit: with mmap host-gather embed, stage 0
+                    // reclaims ~1.21 GiB (+160 VRAM slots), so with MTP on stage 1 split 47.0%/53.0% (without MTP:
+                    // 49.0%/51.0%) so both stages hold balanced positive loan_reserve. Total stays exact.
+                    const uint64_t s0_bytes = (opt.host_budget_bytes * (stage1_has_mtp ? 470ull : 490ull)) / 1000ull;
                     mo.expert_host_bytes = (stage == 0) ? s0_bytes : (opt.host_budget_bytes - s0_bytes);
                 } else {
                     mo.expert_host_bytes = opt.host_budget_bytes / (uint64_t)pp;

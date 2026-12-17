@@ -638,7 +638,12 @@ private:
     bool exl3_dp_enable_ = true;
     std::unordered_map<std::string, ze_kernel_handle_t> k_;
     std::vector<Layer> L_;
+    static constexpr int kEmbedHostStrip = 1024;
     void* embed_ = nullptr; void* head_ = nullptr; Exl3Lin head_exl3_; void* final_norm_ = nullptr;
+    const TensorView* embed_tv_ = nullptr;
+    uint16_t* h_embed_stage_ = nullptr;
+    void* d_embed_stage_ = nullptr;
+    void* d_embed_seq_ids_ = nullptr;
     void* rope_main_ = nullptr; void* rope_cmp_ = nullptr;   // cos/sin tables [max_seq, rd/2, 2]
 
     // experts

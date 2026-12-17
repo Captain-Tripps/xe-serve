@@ -65,7 +65,7 @@ Level-Zero pins host-tier pages via `zexDriverImportExternalPointer` (`L0Runtime
 
 ### 1. DeepSeek-V4.1-Flash (`748B` `1017` & `763B` `1214` EXL3 `2.5 bpw` + External FP8 Engram)
 - **Parallelism rule (`--pp auto` vs `--ep 2`):**
-  - **`--pp auto --devices all`** (default for `2×`–`4×` 32 GB GPUs): splits layers across GPUs with an automatic 56/44 Stage-0/Stage-1 entropy-aware host RAM split (`XE_DSV41_HOST_S0_SHARE`, default `0.56`). Best default for `64 GB` RAM decode.
+  - **`--pp auto --devices all`** (default for `2×`–`4×` 32 GB GPUs): splits layers across GPUs with an automatic 54/46 Stage-0/Stage-1 entropy-aware host RAM split (`XE_DSV41_HOST_S0_SHARE`, default `0.54`) plus mmap host-gather embeddings (`XE_EMBED_HOST=1` default, `+118` Stage-0 VRAM expert slots). Best default for `64 GB` RAM decode.
   - **`--ep 2 --devices all`** (exact 2-GPU Expert Parallelism): splits `384` routed experts `192`/rank (`e % 2 == rank`) with replicated dense/attention/shared/Engram and 50/50 host split; excludes `--pp > 1`.
 - **Mandatory rules:**
   - Always pass matching `--engram-dir <engram_dir>` (`1214` with `1214`, `1017` with `1017` — never mix). Keep Engram on NVMe.
