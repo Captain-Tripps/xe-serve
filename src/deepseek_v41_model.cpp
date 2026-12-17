@@ -6035,7 +6035,7 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
             } catch (...) {}
         }
     } pf_scope;
-    if (phase == DsExecPhase::Prefill && S >= 64 && async_prefetch_ && exl3_ && !dry_) {
+    if (phase == DsExecPhase::Prefill && S >= 512 && async_prefetch_ && exl3_ && !dry_) {
         ensure_prefetcher();
         if (prefetcher_) {
             pf_scope.m = this;
@@ -6049,7 +6049,9 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
         const DsYocoStageRows::Layer& lr = rows.layers[(size_t)(l - lb_)];
         const int rq = lr.q, rx = lr.x;
         if (rx >= S) { ran_all = false; break; }
-        if (pf_scope.active && l + 1 < le_) prefetch_layer_for_prefill(l + 1);
+        if (pf_scope.active && l + 1 < le_ && (S - rows.layers[(size_t)(l + 1 - lb_)].q) >= 512) {
+            prefetch_layer_for_prefill(l + 1);
+        }
         // Selective decode/verify lookahead for layer l+1 runs while layer l computes: no GPU sync, no extra matmul,
         // only previously accepted routed experts that are cold in both tiers, capped to the tiny staging slice.
         if ((phase == DsExecPhase::Decode || phase == DsExecPhase::Verify) && dec_lookahead_ && l + 1 < le_)

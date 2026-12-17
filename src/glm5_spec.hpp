@@ -151,13 +151,16 @@ inline bool glm5_solospec_gate(const SoloDraft& d, const SoloSpecDrafter& s) {
     return cls >= 4 || (cls & 1) != 0;
 }
 
-// Zero-accept back-off. After kFailures consecutive rounds without an accepted draft the drafter sits out `cool`
-// rounds (8, then doubled on every further consecutive failure up to 64); any accepted draft resets it.
+// Zero-accept back-off. After `failures_` consecutive rounds without an accepted draft the drafter sits out
+// `cool` rounds (`first_cool_`, then doubled on every further consecutive failure up to `max_cool_`); any
+// accepted draft resets it.
 class Glm5SpecBackoff {
 public:
     static constexpr int kFailures = 2;
     static constexpr int kFirstCool = 8;
     static constexpr int kMaxCool = 64;
+    explicit Glm5SpecBackoff(int failures = kFailures, int first_cool = kFirstCool, int max_cool = kMaxCool)
+        : failures_(failures), first_cool_(first_cool), max_cool_(max_cool), next_cool_(first_cool) {}
     bool blocked() const { return cool_ > 0; }
     // One round passed while the drafter was blocked.
     void tick() {
@@ -166,18 +169,21 @@ public:
     void on_round(int accepted) {
         if (accepted > 0) {
             fails_ = 0;
-            next_cool_ = kFirstCool;
+            next_cool_ = first_cool_;
             cool_ = 0;
             return;
         }
-        if (++fails_ >= kFailures) {
+        if (++fails_ >= failures_) {
             cool_ = next_cool_;
-            next_cool_ = std::min(kMaxCool, next_cool_ * 2);
+            next_cool_ = std::min(max_cool_, next_cool_ * 2);
         }
     }
     int cool() const { return cool_; }
 
 private:
+    int failures_ = kFailures;
+    int first_cool_ = kFirstCool;
+    int max_cool_ = kMaxCool;
     int fails_ = 0;
     int cool_ = 0;
     int next_cool_ = kFirstCool;
@@ -263,7 +269,11 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
         solo->ingest_prompt(prompt.data(), n_prompt);
         solo->observe_step(first_argmax, gen[0]);
     }
-    Glm5SpecBackoff solo_bo, mtp_bo;
+    // Neural layer-45 MTP at T=1.0 naturally sees occasional 2-round zero-accept streaks even at 60% acceptance;
+    // require 5 consecutive zero-accept rounds before cooling off so a healthy drafter stays active while a
+    // broken 0% drafter still backs off promptly.
+    Glm5SpecBackoff solo_bo;
+    Glm5SpecBackoff mtp_bo(5, 4, 32);
 
     std::vector<int32_t> hist(prompt.begin(), prompt.end());  // committed tokens 0..pos, the pending token last
     hist.push_back(gen[0]);

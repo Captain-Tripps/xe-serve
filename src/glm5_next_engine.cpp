@@ -1061,10 +1061,12 @@ struct Glm5NextModel::Impl {
         if (const char* dp = std::getenv("XE_GLM5_DECODE_PROMOTE")) {
             if (dp[0] != '\0') {
                 const std::string v(dp);
-                if (v == "0") decode_promote_ = 0;
-                else if (v == "1") decode_promote_ = 1;
-                else if (v == "2") decode_promote_ = 2;
-                else throw std::runtime_error("Fail-closed: XE_GLM5_DECODE_PROMOTE must be 0, 1, or 2 (got '" + v + "')");
+                char* end = nullptr;
+                const long n = std::strtol(v.c_str(), &end, 10);
+                if (!end || *end != '\0' || n < 0 || n > 16) {
+                    throw std::runtime_error("Fail-closed: XE_GLM5_DECODE_PROMOTE must be 0..16 (got '" + v + "')");
+                }
+                decode_promote_ = (int)n;
             }
         }
         host_tier_mode_ = glm5_parse_inclusive_host_mode(std::getenv("XE_GLM5_INCLUSIVE_HOST"));
@@ -4253,10 +4255,9 @@ struct Glm5NextModel::Impl {
                 }
                 auto hit = can_stream ? host_slot_map.find(key) : host_slot_map.end();
                 bool promote = false;
-                if (hit != host_slot_map.end()) {
+                if (hit != host_slot_map.end() && decode_promote_ > 0) {
                     const uint32_t hits = host_slots[(size_t)hit->second].dec_hits;
-                    if (decode_promote_ == 1) promote = true;
-                    else if (decode_promote_ == 2) promote = hits >= 1;
+                    promote = (hits + 1u) >= (uint32_t)decode_promote_;
                 }
                 if (hit != host_slot_map.end() && !promote && (int)moe_stream_hosts_.size() < stream_slots) {
                     moe_stream_slots_.push_back(e);
