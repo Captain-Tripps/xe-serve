@@ -253,10 +253,10 @@ SUITES = [
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_xe_census"),
     py("test_xe_release_bench"),
-    py("test_extract_glm5_mtp_sidecar"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     # Python, needs torch (CPU wheel), numpy and safetensors.
+    py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_mxfp4_census", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_gemma4_gptq_cpu", "py-torch"),
