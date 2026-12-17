@@ -1320,7 +1320,9 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     look_pred_.assign((size_t)cfg_.n_layers, {});
     dec_promote_ = dsv41_parse_dec_promote(std::getenv("XE_DSV41_DEC_PROMOTE"));
     dec_cold_promote_ = dsv41_parse_dec_cold_promote(std::getenv("XE_DSV41_DEC_COLD_PROMOTE"));
-    dec_host_tie_ = ds_parse_env_flag("XE_DSV41_DEC_HOST_TIE", true);
+    dec_host_tie_ = ds_parse_env_flag("XE_DSV41_DEC_HOST_TIE", false);
+    prefill_stream_ = dsv41_parse_prefill_stream(std::getenv("XE_DSV41_PREFILL_STREAM"));
+    cold_weight_floor_ = dsv41_parse_cold_weight_floor(std::getenv("XE_DSV41_COLD_WEIGHT_FLOOR"));
     dec_stripe_fixed_ = ds_parse_dec_stripe(std::getenv("XE_DSV41_DEC_STRIPE_KB"));
     dspark_pin_vram_ = ds_parse_switch("XE_DSPARK_PIN_VRAM", std::getenv("XE_DSPARK_PIN_VRAM"), false);
     xmx_small_ = ds_parse_switch("XE_DSV41_XMX_SMALL", std::getenv("XE_DSV41_XMX_SMALL"), true);
@@ -2989,11 +2991,13 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                         }
                     }
                 }
-                // PASS 2: Allocate L1 victims, promote L2 hits, and demote displaced L1 residents using ONE shared LFU table.
-                // Long prompts traverse the pool in layer order. On a frequency tie, recycle
-                // already-scanned layers before evicting the next layer's working set. Use
-                // a temporary score for both tiers, never a synthetic decode hit.
-                const bool sweep = moe_off_.back() >= 2 * ep_layer_local_experts(y);
+                // PASS 2: Zero-Belady prefill tail-streaming when probation slots are available (XE_DSV41_PREFILL_STREAM=1):
+                // fill genuinely free persistent VRAM slots during cold warmup, and once persistent VRAM is full stream
+                // misses through probation slots without evicting warm VRAM or RAM decode residents (zero D2H demotions;
+                // cold misses still fill genuinely free host RAM slots via `saves`). Falls back to LFU victim replacement
+                // only when streaming is disabled or probation slots are exhausted.
+                const bool use_pstream = prefill_stream_ && ep.dec.prob.size() > 0;
+                const bool sweep = !use_pstream && (moe_off_.back() >= 2 * ep_layer_local_experts(y));
                 const int scan = sweep ? 4096 : 16;
                 std::vector<uint16_t> sweep_freq;
                 if (sweep) {
@@ -3005,6 +3009,54 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                 for (size_t mi = 0; mi < miss.size(); ++mi) {
                     const size_t i = miss[mi];
                     const int key = ep_layer_key(y, experts[i]);
+                    const int hs_hit = miss_hs[mi];
+                    const size_t copy_bytes = std::min(ep.slot_bytes, moe_align_up(y.exl3_meta[(size_t)experts[i]].total_bytes));
+                    if (use_pstream) {
+                        const int free_vs = ep.vram_idx->take_free_unpinned(epoch_);
+                        if (free_vs >= 0) {
+                            ep.vram_idx->assign(free_vs, key);
+                            ep.vram_idx->pin(free_vs, epoch_);
+                            slots[i] = free_vs;
+                            if (hs_hit >= 0) {
+                                ep.host_idx->evict_key(key);
+                                ++tc_.host_hit;
+                                promotes.push_back({free_vs, hs_hit, copy_bytes});
+                            } else {
+                                cold.push_back({experts[i], free_vs, i, false});
+                                for (const TensorView* tv : y.experts[(size_t)experts[i]]) if (tv) tc_.ckpt_bytes += tv->nbytes;
+                                ++tc_.ckpt_read;
+                            }
+                            continue;
+                        }
+                        const int ps = ep.dec.prob.take(epoch_);
+                        if (ps >= 0) {
+                            slots[i] = ps;
+                            if (hs_hit >= 0) {
+                                ep.host_idx->touch(hs_hit);
+                                ++tc_.host_hit;
+                                ++tc_.host_stream;
+                                ++prof_acc_.n_stream;
+                                promotes.push_back({ps, hs_hit, copy_bytes});
+                            } else {
+                                cold.push_back({experts[i], ps, i, false});
+                                for (const TensorView* tv : y.experts[(size_t)experts[i]]) if (tv) tc_.ckpt_bytes += tv->nbytes;
+                                ++tc_.ckpt_read;
+                                ++tc_.cold_stream;
+                                ++prof_acc_.n_cold_stream;
+                                if (ep.host_idx && ep.host_idx->free_count() > 0) {
+                                    const int hd = ep.host_idx->take_free_unpinned(epoch_);
+                                    if (hd >= 0) {
+                                        ep.host_idx->assign(hd, key);
+                                        ep.host_idx->pin(hd, epoch_);
+                                        saves.push_back({ps, hd, copy_bytes});
+                                        ++tc_.cold_saved;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        ++tc_.prob_full;
+                    }
                     int evicted_key = -1;
                     const int vs = ep.vram_idx->take_victim_lfu(epoch_, scan, &evicted_key, &shared_freq);
                     if (vs < 0) throw std::runtime_error("Fail-closed: every VRAM expert slot is pinned by this wave");
@@ -3012,7 +3064,6 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                     ep.vram_idx->pin(vs, epoch_);
                     slots[i] = vs;
 
-                    const int hs_hit = miss_hs[mi];
                     if (hs_hit >= 0) {
                         // Already pinned by Pass 1; evict_key moves slot to head of free list (protected by pin until next epoch).
                         ep.host_idx->evict_key(key);
@@ -3045,7 +3096,6 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                         }
                     }
                     if (hs_hit >= 0) {
-                        const size_t copy_bytes = std::min(ep.slot_bytes, moe_align_up(y.exl3_meta[(size_t)experts[i]].total_bytes));
                         promotes.push_back({vs, hs_hit, copy_bytes});
                     } else {
                         // Claimed per chunk in build_jobs (the staged prefetcher API has no per-expert has_expert probe).
@@ -4547,6 +4597,17 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
 
     const auto tg0 = pclock::now();
 
+    // Opt-in approximate NVMe-tail weight floor (XE_DSV41_COLD_WEIGHT_FLOOR > 0): skipped when 0 (default, bit-exact).
+    if (cold_weight_floor_ > 0.0f && !ep_layer && ep.vram_idx &&
+        (phase == DsExecPhase::Decode || phase == DsExecPhase::Verify)) {
+        dsv41_prune_cold_low_weight(h_router_idx_, h_router_w_, S, k, cold_weight_floor_, [&](int e) {
+            if (e < 0 || e >= E) return true;
+            const int key = ep_layer_key(y, e);
+            if (ep.vram_idx->lookup(key) >= 0) return true;
+            return ep.host_idx && ep.host_idx->lookup(key) >= 0;
+        });
+    }
+
     // Zero-alloc flat counting-sort grouping by ascending expert ID (tokens ascending within each expert)
     moe_cnt_.assign((size_t)E, 0);
     for (int f = 0; f < P; ++f) {
@@ -4655,9 +4716,12 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         prev_routed_[(size_t)y.layer_id] = experts;
     }
 
-    const int wave_max = ep.vram_idx
+    const bool prefill_stream_layer = phase == DsExecPhase::Prefill && prefill_stream_ && ep.vram_idx &&
+                                      ep.fmt == Layer::ExpertFmt::Exl3 && ep.dec.prob.size() > 0 && !experts.empty();
+    int wave_max = ep.vram_idx
         ? ((ep.fmt == Layer::ExpertFmt::Exl3 || ep.host_slots == 0) ? ep.vram_slots : std::min(ep.vram_slots, ep.host_slots))
         : (int)experts.size();
+    if (prefill_stream_layer) wave_max = std::min(wave_max, ep.dec.prob.size());
 
     if (ep_layer && experts.empty()) {
         // This rank owns no routed expert for any token of the call (e.g. every routed expert is on the peer's shard).
@@ -4668,6 +4732,57 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         rt_->launch(K("dsv41_moe_finish_bf16"), (uint32_t)((H + 15) / 16), (uint32_t)S, 1u, 16u, 1u, 1u,
                     moe_acc, ys, out, S, H);
         return;
+    }
+
+    auto permute32 = [&](int32_t* a, const std::vector<int32_t>& perm) {
+        moe_perm32_.resize((size_t)P_local);
+        for (int p = 0; p < P_local; ++p) moe_perm32_[(size_t)perm[(size_t)p]] = a[p];
+        std::copy(moe_perm32_.begin(), moe_perm32_.end(), a);
+    };
+    auto permutef = [&](float* a, const std::vector<int32_t>& perm) {
+        moe_permf_.resize((size_t)P_local);
+        for (int p = 0; p < P_local; ++p) moe_permf_[(size_t)perm[(size_t)p]] = a[p];
+        std::copy(moe_permf_.begin(), moe_permf_.end(), a);
+    };
+
+    // Zero-Belady prefill ordering: place VRAM-resident experts first (0-copy waves) and misses second (each wave
+    // <= prob.size() fits completely in probation slots with zero VRAM evictions and zero D2H demotions). Every
+    // token's combine order is remapped through h_moe_ord_, preserving exact ascending-expert accumulation.
+    if (prefill_stream_layer) {
+        std::vector<int>& hit_e = moe_hit_e_;
+        std::vector<int>& miss_e = moe_miss_e_;
+        std::vector<int>& hit_f = moe_hit_f_;
+        std::vector<int>& miss_f = moe_miss_f_;
+        hit_e.clear(); miss_e.clear(); hit_f.clear(); miss_f.clear();
+        for (size_t i = 0; i < experts.size(); ++i) {
+            const bool hit = ep.vram_idx->lookup(ep_layer_key(y, experts[i])) >= 0;
+            (hit ? hit_e : miss_e).push_back(experts[i]);
+            (hit ? hit_f : miss_f).push_back((int)i);
+        }
+        if (!hit_e.empty() && !miss_e.empty()) {
+            std::vector<int32_t>& perm = moe_split_perm_;
+            perm.resize((size_t)P_local);
+            std::vector<int>& nfirst = moe_nfirst_;
+            nfirst.clear();
+            nfirst.reserve(experts.size() + 1);
+            int np = 0;
+            for (const auto* part : {&hit_f, &miss_f}) {
+                for (const int i : *part) {
+                    nfirst.push_back(np);
+                    for (int p = first[(size_t)i]; p < first[(size_t)i + 1]; ++p) perm[(size_t)p] = np++;
+                }
+            }
+            nfirst.push_back(P_local);
+            permute32(h_moe_tok_, perm);
+            permutef(h_moe_pw_, perm);
+            for (int i = 0; i < P; ++i) {
+                const int v = h_moe_ord_[i];
+                if (v < P_local) h_moe_ord_[i] = perm[(size_t)v];
+            }
+            experts = hit_e;
+            experts.insert(experts.end(), miss_e.begin(), miss_e.end());
+            first = nfirst;
+        }
     }
 
     // Grouped EXL3 paths: every touched expert shares the bitrates (hence the slab offsets) of the first one.
@@ -4684,16 +4799,6 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         grouped_pre = dsv41_moe_plan(first, wave_max, H, I, bits, exl3_path_cfg(), kGroupedPrefillLimits, pplan) &&
                       (pplan.max_items == 0 || k_exl3_dp_gemm_i8_grp_ != nullptr);
     }
-    auto permute32 = [&](int32_t* a, const std::vector<int32_t>& perm) {
-        moe_perm32_.resize((size_t)P_local);
-        for (int p = 0; p < P_local; ++p) moe_perm32_[(size_t)perm[(size_t)p]] = a[p];
-        std::copy(moe_perm32_.begin(), moe_perm32_.end(), a);
-    };
-    auto permutef = [&](float* a, const std::vector<int32_t>& perm) {
-        moe_permf_.resize((size_t)P_local);
-        for (int p = 0; p < P_local; ++p) moe_permf_[(size_t)perm[(size_t)p]] = a[p];
-        std::copy(moe_permf_.begin(), moe_permf_.end(), a);
-    };
     if (grouped_pre) {
         // New pair numbering: pair tokens and weights move with their pair, the combine order follows the pair ids.
         permute32(h_moe_tok_, pplan.perm);

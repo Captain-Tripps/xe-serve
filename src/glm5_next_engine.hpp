@@ -109,6 +109,11 @@ public:
     // hist = committed tokens 0..pos inclusive (the pending token is hist[pos]; the target's next forward runs at
     // `pos`). Appends up to k greedy drafts for positions pos + 1 .. pos + k to out_drafts.
     int mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts);
+    // Sampled layer-45 drafts with per-step draft distributions (q_ids, q_probs) for lossless rejection sampling.
+    using MtpSampleFn = std::function<int(const float* logits, int vocab, std::vector<int>& q_ids, std::vector<float>& q_probs)>;
+    int mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const MtpSampleFn& sample_fn,
+                            std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
+                            std::vector<std::vector<float>>& out_q_probs);
     std::string mtp_stats() const;
     void prepare_prefill_rows(int rows);
     // Prefill scratch planning: whether `rows` fits in free VRAM plus a temporary loan of the
@@ -185,6 +190,9 @@ public:
     // Greedy layer-45 drafts for the positions after hist.back() (see Glm5NextModel::mtp_propose). Needs a prefill
     // with capture_mtp = true on this sequence. Returns the number of drafts appended to out_drafts (0..k).
     int mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts);
+    int mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const Glm5NextModel::MtpSampleFn& sample_fn,
+                            std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
+                            std::vector<std::vector<float>>& out_q_probs);
     std::string mtp_stats() const;
     std::string describe() const;
     std::string tier_stats() const;

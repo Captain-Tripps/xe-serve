@@ -229,6 +229,7 @@ SUITES = [
     cpp("test_dsv41_residency_ext_cpu", flags=PTHREAD),
     cpp("test_dsv41_cache_cpu"),
     cpp("test_dsv41_decode_residency_cpu"),
+    cpp("test_exl3_cpu_cold_moe_cpu", flags=["-pthread"]),
     cpp("test_dsv41_ep2_cpu", flags=PTHREAD),
     cpp("test_dsv41_decode_wait_cpu", flags=["-ffp-contract=off"]),
     cpp("test_dsv41_moe_prefill_plan_cpu"),

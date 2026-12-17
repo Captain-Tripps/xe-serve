@@ -222,6 +222,10 @@ struct Glm5SpecConfig {
     const std::set<int>* eos = nullptr;
     std::function<bool()> abort;      // polled once per round; true ends the session
     std::function<double()> clock_ms; // wall clock in ms (default steady_clock); tests inject a deterministic one
+    // Optional lossless Leviathan/Chen rejection sampling hooks for sampled mode (!greedy).
+    std::function<int(const std::vector<int32_t>&, int, int, std::vector<int32_t>&,
+                      std::vector<std::vector<int>>&, std::vector<std::vector<float>>&)> mtp_propose_dist;
+    std::function<bool(const float*, int, const int*, const float*, int, int&)> verify_dist;
 };
 
 namespace glm5_spec_detail {
@@ -281,6 +285,8 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
     int pos = n_prompt;
     std::vector<float> logits, vlogits;
     std::vector<int32_t> vtoks, m;
+    std::vector<std::vector<int>> m_q_ids;
+    std::vector<std::vector<float>> m_q_probs;
     std::vector<int> row_argmax;
 
     while (!hit_eos && (int)gen.size() < cfg.max_tokens && pos < cfg.max_seq) {
@@ -312,6 +318,8 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
         }
 
         m.clear();
+        m_q_ids.clear();
+        m_q_probs.clear();
         double mtp_ms = 0.0;
         if (plan.mtp_on() && cap >= 1) {
             if (mtp_bo.blocked()) {
@@ -320,7 +328,9 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
             } else if (!(have_solo && solo_len >= 4 && solo_len > plan.mtp_k)) {
                 const int k_req = std::min(plan.mtp_k, cap);
                 const double t0 = now_ms();
-                const int got = mtp.mtp_propose(hist, pos, k_req, m);
+                const int got = (!cfg.greedy && cfg.mtp_propose_dist && cfg.verify_dist)
+                    ? cfg.mtp_propose_dist(hist, pos, k_req, m, m_q_ids, m_q_probs)
+                    : mtp.mtp_propose(hist, pos, k_req, m);
                 mtp_ms = now_ms() - t0;
                 if (got < 0 || got > k_req || (int)m.size() != got)
                     throw std::logic_error("glm5 spec: mtp_propose broke its contract");
@@ -380,18 +390,46 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
         const double verify_ms = now_ms() - v0;
         if (vlogits.size() < (size_t)(k + 1) * (size_t)vocab)
             throw std::logic_error("glm5 spec: verify returned fewer than 1 + k logits rows");
-        row_argmax.resize((size_t)k + 1);
-        for (int i = 0; i <= k; ++i)
-            row_argmax[(size_t)i] = glm5_spec_detail::argmax_row(vlogits.data() + (size_t)i * (size_t)vocab, vocab);
-        const SoloVerdict verdict = solospec_verify(
-            drafts, k,
-            [&](int i) {
-                if (cfg.greedy) return row_argmax[(size_t)i];
-                return (int)pick((const float*)(vlogits.data() + (size_t)i * (size_t)vocab));
-            },
-            eos);
-        const int acc = verdict.accepted;
-        const int bonus = verdict.bonus;
+        if (cfg.greedy || solo) {
+            row_argmax.resize((size_t)k + 1);
+            for (int i = 0; i <= k; ++i)
+                row_argmax[(size_t)i] = glm5_spec_detail::argmax_row(vlogits.data() + (size_t)i * (size_t)vocab, vocab);
+        }
+        int acc = 0;
+        int bonus = 0;
+        const bool use_dist_verify = !cfg.greedy && !use_solo && cfg.verify_dist &&
+                                     (int)m_q_ids.size() == k && (int)m_q_probs.size() == k;
+        if (use_dist_verify) {
+            bool rejected = false;
+            for (int d = 0; d < k; ++d) {
+                const float* row = vlogits.data() + (size_t)d * (size_t)vocab;
+                int repl = 0;
+                if (cfg.verify_dist(row, drafts[d], m_q_ids[(size_t)d].data(), m_q_probs[(size_t)d].data(),
+                                    (int)m_q_ids[(size_t)d].size(), repl)) {
+                    ++acc;
+                    if (eos.count(drafts[d])) {
+                        bonus = drafts[d];
+                        rejected = true;
+                        break;
+                    }
+                } else {
+                    bonus = repl;
+                    rejected = true;
+                    break;
+                }
+            }
+            if (!rejected) bonus = (int)pick((const float*)(vlogits.data() + (size_t)k * (size_t)vocab));
+        } else {
+            const SoloVerdict verdict = solospec_verify(
+                drafts, k,
+                [&](int i) {
+                    if (cfg.greedy) return row_argmax[(size_t)i];
+                    return (int)pick((const float*)(vlogits.data() + (size_t)i * (size_t)vocab));
+                },
+                eos);
+            acc = verdict.accepted;
+            bonus = verdict.bonus;
+        }
 
         // Emit the accepted drafts, then the bonus. Only emitted tokens advance the stream.
         int emitted = 0;

@@ -46,12 +46,14 @@
 
 namespace xe2 {
 
-inline constexpr int kDsv41DecPromoteDefault = 2;
+inline constexpr int kDsv41DecPromoteDefault = 4;
+inline constexpr int kDsv41DecColdPromoteDefault = 6;
 inline constexpr int kDsv41DecPromoteMax = 16;
 inline constexpr int kDsv41DecLookaheadDefault = 4;
 inline constexpr int kDsv41DecLookaheadMax = 8;
-// Probation slots of a pool sized from free VRAM. A wave streams at most rows * top_k experts. Measured on 2x B70 at
-// 5 rows: 50 RAM-tier hits and 25 checkpoint misses over the 20 layers of a stage, under 4 misses per layer on average.
+inline constexpr float kDsv41ColdWeightFloorMax = 0.25f;
+// Probation slots of a pool sized from free VRAM. A wave streams at most rows * top_k experts in decode/verify,
+// or up to kDsv41DecProbSlots misses per wave in zero-Belady prefill tail-streaming.
 inline constexpr int kDsv41DecProbSlots = 32;
 
 // Decimal digits giving a whole number in [lo, hi] (0 <= lo), or `def` when the variable is unset or empty. Fails
@@ -71,11 +73,27 @@ inline int dsv41_parse_dec_promote(const char* value) {
     return dsv41_parse_env_int("XE_DSV41_DEC_PROMOTE", value, kDsv41DecPromoteDefault, 0, kDsv41DecPromoteMax);
 }
 inline int dsv41_parse_dec_cold_promote(const char* value) {
-    return dsv41_parse_env_int("XE_DSV41_DEC_COLD_PROMOTE", value, kDsv41DecPromoteDefault, 0, kDsv41DecPromoteMax);
+    return dsv41_parse_env_int("XE_DSV41_DEC_COLD_PROMOTE", value, kDsv41DecColdPromoteDefault, 0, kDsv41DecPromoteMax);
 }
 inline int dsv41_parse_dec_lookahead_max(const char* value) {
     return dsv41_parse_env_int("XE_DSV41_DEC_LOOKAHEAD_MAX", value, kDsv41DecLookaheadDefault, 1,
                                kDsv41DecLookaheadMax);
+}
+inline bool dsv41_parse_prefill_stream(const char* value) {
+    return dsv41_parse_env_int("XE_DSV41_PREFILL_STREAM", value, 1, 0, 1) != 0;
+}
+// Opt-in approximate NVMe-tail weight floor (XE_DSV41_COLD_WEIGHT_FLOOR): default 0.0 (disabled, 100% bit-exact).
+// When > 0 in [0.0, 0.25], decode/verify may skip a cold-NVMe expert whose routing weight < floor when resident
+// experts on that token already cover >= 50% of the token's routing mass, renormalizing kept weights.
+inline float dsv41_parse_cold_weight_floor(const char* value) {
+    if (!value || !*value) return 0.0f;
+    char* end = nullptr;
+    const bool ok0 = (value[0] >= '0' && value[0] <= '9') || value[0] == '.';
+    const double v = ok0 ? std::strtod(value, &end) : -1.0;
+    if (!ok0 || !end || *end != '\0' || !(v >= 0.0 && v <= (double)kDsv41ColdWeightFloorMax))
+        throw std::runtime_error(std::string("Fail-closed: XE_DSV41_COLD_WEIGHT_FLOOR must be a number in [0, 0.25] (got '") +
+                                 value + "')");
+    return (float)v;
 }
 
 // Probation slots for a pool of `pool_slots` slab slots that offloads to a host tier.
@@ -115,11 +133,11 @@ private:
 };
 
 struct Dsv41DecodePolicy {
-    int promote_min = kDsv41DecPromoteDefault;        // XE_DSV41_DEC_PROMOTE (RAM-tier hits)
-    int cold_promote_min = kDsv41DecPromoteDefault;   // XE_DSV41_DEC_COLD_PROMOTE (checkpoint misses)
-    bool host_tie = true;                             // XE_DSV41_DEC_HOST_TIE: an equally cold host entry is replaced
-    int scan = 256;                                   // LRU window of the persistent-slot victim scan (host tier: 2 * scan)
-    uint64_t decay = 32768;                           // MoeHostTier::note_hit decay interval
+    int promote_min = kDsv41DecPromoteDefault;           // XE_DSV41_DEC_PROMOTE (RAM-tier hits)
+    int cold_promote_min = kDsv41DecColdPromoteDefault;  // XE_DSV41_DEC_COLD_PROMOTE (checkpoint misses)
+    bool host_tie = false;                               // XE_DSV41_DEC_HOST_TIE: an equally cold host entry is replaced
+    int scan = 256;                                      // LRU window of the persistent-slot victim scan (host tier: 2 * scan)
+    uint64_t decay = 262144;                             // MoeHostTier::note_hit decay interval (8x longer Zipf memory)
 };
 
 struct Dsv41MissPlan {
@@ -223,7 +241,12 @@ inline void dsv41_plan_decode_misses(MoeHostTier& vram, MoeHostTier* host, Dsv41
                         p.src = Dsv41MissPlan::Src::ColdStream;
                         ++st.n.cold;
                         ++st.n.cold_stream;
-                        const int hd = host_admit(f);
+                        // Reject-proof speculative admission: on verify/draft passes (count_hits == false), an expert
+                        // with zero prior accepted hits may fill only a genuinely free host slot and never evict a
+                        // mapped RAM resident (nor spend D2H bandwidth on a potentially rejected draft row).
+                        const int hd = (!count_hits && f == 0)
+                            ? (host ? host->take_free_unpinned(epoch) : -1)
+                            : host_admit(f);
                         if (hd >= 0) {
                             host->assign(hd, key);
                             host->pin(hd, epoch);
@@ -455,6 +478,58 @@ inline std::string dsv41_format_dec_stats(const Dsv41DecodeSteps& steps, double 
     for (size_t k = 0; stages.size() > 1 && k < stages.size(); ++k)
         s += " | st" + std::to_string(k) + ": " + dsv41_format_stage_stats(stages[k], include_ep);
     return s;
+}
+
+// Opt-in approximate NVMe-tail weight pruning for decode/verify (XE_DSV41_COLD_WEIGHT_FLOOR > 0):
+// For each token row t in [0, S), drops any cold expert (is_resident(e) == false) whose relative share of the row's
+// routing mass (w / sum_all) is < floor, provided kept experts cover >= 50% of sum_all. Comparing against floor *
+// sum_all makes the threshold invariant to model routed_scaling_factor (e.g. DeepSeek-V4.1 scales weights by 2.5).
+// Each dropped slot is redirected to the row's highest-weight kept expert with weight 0.0f so total pair count
+// P = S * k stays unchanged, and kept weights are rescaled to preserve sum_all. Returns the number of slots pruned.
+template <class IsResident>
+inline size_t dsv41_prune_cold_low_weight(int32_t* router_idx, float* router_w, int S, int k, float floor,
+                                          IsResident&& is_resident) {
+    if (floor <= 0.0f || S <= 0 || k <= 1) return 0;
+    size_t pruned = 0;
+    for (int t = 0; t < S; ++t) {
+        int32_t* idx = router_idx + (size_t)t * (size_t)k;
+        float* w = router_w + (size_t)t * (size_t)k;
+        float sum_all = 0.0f;
+        for (int j = 0; j < k && j < 32; ++j) sum_all += w[j];
+        if (sum_all <= 0.0f) continue;
+        const float thresh = floor * sum_all;
+        float sum_kept = 0.0f;
+        int best_kept_e = -1;
+        float best_kept_w = -1.0f;
+        int n_drop = 0;
+        uint32_t drop_mask = 0;
+        for (int j = 0; j < k && j < 32; ++j) {
+            const float wj = w[j];
+            const bool res = is_resident(idx[j]);
+            if (!res && wj < thresh) {
+                drop_mask |= 1u << j;
+                ++n_drop;
+            } else {
+                sum_kept += wj;
+                if (wj > best_kept_w) {
+                    best_kept_w = wj;
+                    best_kept_e = idx[j];
+                }
+            }
+        }
+        if (n_drop == 0 || best_kept_e < 0 || sum_kept < 0.5f * sum_all) continue;
+        const float scale = sum_all / sum_kept;
+        for (int j = 0; j < k && j < 32; ++j) {
+            if (drop_mask & (1u << j)) {
+                idx[j] = best_kept_e;
+                w[j] = 0.0f;
+                ++pruned;
+            } else {
+                w[j] *= scale;
+            }
+        }
+    }
+    return pruned;
 }
 
 } // namespace xe2

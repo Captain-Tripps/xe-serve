@@ -1335,7 +1335,7 @@ static void test_track_b_env_and_telemetry() {
         try { fn(); } catch (const std::runtime_error&) { return true; } catch (...) { return false; }
         return false;
     };
-    CHECK(!dsv41_parse_cold_uring(nullptr) && !dsv41_parse_cold_uring(""), "cold uring default 0");
+    CHECK(dsv41_parse_cold_uring(nullptr) && dsv41_parse_cold_uring(""), "cold uring default 1");
     CHECK(!dsv41_parse_cold_uring("0") && dsv41_parse_cold_uring("1"), "cold uring 0/1");
     CHECK(!dsv41_parse_dec_lookahead(nullptr) && !dsv41_parse_dec_lookahead(""), "lookahead default 0");
     CHECK(!dsv41_parse_dec_lookahead("0") && dsv41_parse_dec_lookahead("1"), "lookahead 0/1");

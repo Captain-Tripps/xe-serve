@@ -74,14 +74,24 @@ struct Pool {
 
 static void test_env() {
     std::printf("[D1] environment parsing\n");
-    CHECK(dsv41_parse_dec_promote(nullptr) == 2, "unset is the default");
-    CHECK(dsv41_parse_dec_promote("") == 2, "empty is the default");
+    CHECK(dsv41_parse_dec_promote(nullptr) == kDsv41DecPromoteDefault, "unset is the default");
+    CHECK(dsv41_parse_dec_promote("") == kDsv41DecPromoteDefault, "empty is the default");
     CHECK(dsv41_parse_dec_promote("0") == 0 && dsv41_parse_dec_promote("1") == 1 && dsv41_parse_dec_promote("16") == 16, "valid values");
-    CHECK(dsv41_parse_dec_cold_promote(nullptr) == 2 && dsv41_parse_dec_cold_promote("0") == 0 && dsv41_parse_dec_cold_promote("16") == 16,
+    CHECK(dsv41_parse_dec_cold_promote(nullptr) == kDsv41DecColdPromoteDefault && dsv41_parse_dec_cold_promote("0") == 0 &&
+              dsv41_parse_dec_cold_promote("16") == 16,
           "cold promote: default and valid values");
     for (const char* bad : {"17", "-1", "abc", "2x", " 2", "1.5"}) {
         CHECK(throws([&] { dsv41_parse_dec_promote(bad); }), "'%s' must fail closed", bad);
         CHECK(throws([&] { dsv41_parse_dec_cold_promote(bad); }), "cold promote '%s' must fail closed", bad);
+    }
+    CHECK(dsv41_parse_prefill_stream(nullptr) && dsv41_parse_prefill_stream(""), "prefill stream defaults on");
+    CHECK(!dsv41_parse_prefill_stream("0") && dsv41_parse_prefill_stream("1"), "prefill stream 0/1");
+    CHECK(throws([] { (void)dsv41_parse_prefill_stream("2"); }), "prefill stream fails closed");
+    CHECK(dsv41_parse_cold_weight_floor(nullptr) == 0.0f && dsv41_parse_cold_weight_floor("") == 0.0f, "cold floor defaults 0");
+    CHECK(std::fabs(dsv41_parse_cold_weight_floor("0.08") - 0.08f) < 1e-6f && dsv41_parse_cold_weight_floor("0.25") == 0.25f,
+          "cold floor valid values");
+    for (const char* bad : {"-0.01", "0.26", "1.0", "abc", " 0.1", "0.1x"}) {
+        CHECK(throws([&] { (void)dsv41_parse_cold_weight_floor(bad); }), "cold floor '%s' fails closed", bad);
     }
     CHECK(dsv41_parse_env_int("XE_DSV41_DEC_STATS", "2", 0, 0, 2) == 2, "stats level 2");
     CHECK(dsv41_parse_env_int("XE_DSV41_DEC_STATS", nullptr, 0, 0, 2) == 0, "stats default off");
@@ -684,6 +694,45 @@ static void test_format() {
     CHECK(one.find("st0:") == std::string::npos, "a single stage prints no per-stage part");
 }
 
+static void test_cold_weight_floor_and_reject_proof() {
+    std::printf("[D17] cold weight floor & reject-proof speculative host admission\n");
+    // 1. Verify wave (count_hits == false) with a never-accepted cold expert (freq == 0) must NOT evict a mapped host slot
+    // even when host_tie == true, so rejected drafts never pollute the RAM tier.
+    {
+        Pool p(10, 2, 2, 4, /*promote_min=*/4, /*cold_promote_min=*/6, /*host_tie=*/true);
+        p.seed_vram(0); p.seed_vram(1);
+        p.seed_host(2); p.seed_host(3);   // mapped host slots with freq == 0
+        std::vector<Dsv41MissPlan> out;
+        int keys[1] = {7};
+        dsv41_plan_decode_misses(p.vram, &p.host, p.dec, keys, 1, 10, out, /*count_hits=*/false);
+        CHECK(out.size() == 1 && out[0].src == Src::ColdStream && out[0].save_to == -1,
+              "speculative f=0 cold miss does not displace mapped host resident");
+        CHECK(p.host.lookup(2) >= 0 && p.host.lookup(3) >= 0 && p.host.lookup(7) < 0, "mapped host residents preserved");
+    }
+    // 2. Opt-in cold weight floor: skips cold tail < floor * sum_all (invariant to routed_scaling_factor=2.5),
+    // conserves weight sum, respects 50% kept-mass floor.
+    {
+        int32_t idx[6] = {10, 11, 12, 13, 14, 15};
+        float w[6] = {0.875f, 0.625f, 0.50f, 0.25f, 0.15f, 0.10f};   // sum = 2.5 (DeepSeek routed_scaling_factor)
+        auto is_res = [](int e) { return e == 10 || e == 11 || e == 12; };   // 80% resident, 13=10%, 14=6%, 15=4%
+        const size_t n = dsv41_prune_cold_low_weight(idx, w, 1, 6, 0.08f, is_res);
+        CHECK(n == 2, "pruned 2 cold experts below 8%% share at scale=2.5 (got %zu)", n);
+        CHECK(idx[3] == 13 && w[3] > 0.25f, "high-weight cold expert 13 kept and scaled");
+        CHECK(idx[4] == 10 && w[4] == 0.0f && idx[5] == 10 && w[5] == 0.0f, "pruned slots redirected with 0 weight");
+        float sum = 0.0f;
+        for (int j = 0; j < 6; ++j) sum += w[j];
+        CHECK(std::fabs(sum - 2.5f) < 1e-5f, "scaled weight sum 2.5 conserved (got %.6f)", sum);
+    }
+    // 3. Floor disabled (0.0) leaves router untouched; <50% kept mass skips pruning.
+    {
+        int32_t idx[5] = {1, 2, 3, 4, 5};
+        float w[5] = {0.30f, 0.20f, 0.20f, 0.20f, 0.10f};
+        CHECK(dsv41_prune_cold_low_weight(idx, w, 1, 5, 0.0f, [](int) { return false; }) == 0, "floor=0 is no-op");
+        CHECK(dsv41_prune_cold_low_weight(idx, w, 1, 5, 0.25f, [](int e) { return e == 1; }) == 0,
+              "<50%% kept mass skips pruning");
+    }
+}
+
 int main() {
     test_env();
     test_slot_counts();
@@ -701,6 +750,7 @@ int main() {
     test_route_journal();
     test_verify_planner_no_durable_hits();
     test_format();
+    test_cold_weight_floor_and_reject_proof();
     std::printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

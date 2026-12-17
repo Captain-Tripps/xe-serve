@@ -93,7 +93,7 @@ public:
         head_ = tail_ = -1;
         for (int s = 0; s < slots(); ++s) push_tail(s);
     }
-    void note_hit(int key, uint64_t decay_interval = 8192) {
+    void note_hit(int key, uint64_t decay_interval = 65536) {
         uint16_t& f = freq_.at((size_t)key);
         if (f < 65000u) ++f;
         if (++freq_ops_ >= decay_interval) {
@@ -748,6 +748,7 @@ public:
             if (s >= 0) {
                 host_.touch(s);
                 host_.pin(s, epoch_);
+                host_.note_hit(key, 65536);
                 hs[(size_t)i] = s;
                 io.ready[(size_t)i] = 1;
                 ++dec_.t2_hits;
@@ -757,14 +758,16 @@ public:
         }
         try {
             for (int i : miss) {
-                const int s = host_.take_victim(epoch_);
+                const int key = layer * E_ + experts[i];
+                const int s = host_.take_victim_lfu(epoch_, 32);
                 if (s < 0) throw std::runtime_error("Fail-closed: every tier-2 host slot is pinned by this decode step");
                 io.host_mutated = true;   // take_victim may already have evicted a mapping
                 io.job_begin[(size_t)i] = io.jobs.size();
                 add_jobs(io.jobs, layer, experts[i], slot_base(s));
                 io.job_end[(size_t)i] = io.jobs.size();
-                host_.assign(s, layer * E_ + experts[i]);
+                host_.assign(s, key);
                 host_.pin(s, epoch_);
+                host_.note_hit(key, 65536);
                 hs[(size_t)i] = s;
                 ++io.n_t3;
             }

@@ -742,11 +742,13 @@ private:
         uint64_t n_dem = 0, n_prom = 0, n_cold = 0, n_stream = 0, n_cold_stream = 0, n_save = 0;
     };
     bool prof_ = false;
-    // XE_DSV41_DEC_PROMOTE, XE_DSV41_DEC_COLD_PROMOTE and XE_DSV41_DEC_HOST_TIE (src/dsv41_decode_residency.hpp), read
-    // once at construction.
+    // XE_DSV41_DEC_PROMOTE, XE_DSV41_DEC_COLD_PROMOTE, XE_DSV41_DEC_HOST_TIE, XE_DSV41_PREFILL_STREAM and
+    // XE_DSV41_COLD_WEIGHT_FLOOR (src/dsv41_decode_residency.hpp), read once at construction.
     int dec_promote_ = kDsv41DecPromoteDefault;
-    int dec_cold_promote_ = kDsv41DecPromoteDefault;
-    bool dec_host_tie_ = true;
+    int dec_cold_promote_ = kDsv41DecColdPromoteDefault;
+    bool dec_host_tie_ = false;
+    bool prefill_stream_ = true;
+    float cold_weight_floor_ = 0.0f;
     // Copy-engine events of the probation -> RAM copies of streamed cold experts (ensure_resident): the copy engine
     // waits on kEvColdRepack, which the compute list signals after the repacks; the last copy signals kEvColdSaved.
     // cold_save_live_: such a batch is queued and its events may not be reset before kEvColdSaved is signalled.

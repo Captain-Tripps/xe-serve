@@ -1469,7 +1469,8 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                                                                    q_ids[0], q_probs[0]);
                 } else {
                     engine.read_all_logits(logits_host.data(), 1);
-                    draft_toks[0] = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                    draft_toks[0] = sampler.sample_with_probs(logits_host.data(), vocab_size, sp,
+                                                              q_ids[0], q_probs[0]);
                 }
 
                 for (int d = 1; d < k_want; ++d) {
@@ -1486,7 +1487,8 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                                                                        q_ids[d], q_probs[d]);
                     } else {
                         engine.read_all_logits(logits_host.data(), 1);
-                        draft_toks[d] = sampler.sample_one(logits_host.data(), vocab_size, sp);
+                        draft_toks[d] = sampler.sample_with_probs(logits_host.data(), vocab_size, sp,
+                                                                  q_ids[d], q_probs[d]);
                     }
                 }
                 auto td1 = std::chrono::steady_clock::now();
@@ -4592,17 +4594,18 @@ private:
                 std::vector<int> draft_toks(k_want);
                 std::vector<std::vector<int>> q_ids(k_want);
                 std::vector<std::vector<float>> q_probs(k_want);
-                const bool sample_draft = do_sample && !j->req.sampling.has_penalties() && !j->req.structured;
+                const bool sample_draft = do_sample && !j->req.structured;
                 int d0_g = 0;
                 engine_.mtp_forward(j->mtp_last_toks.data(), j->mtp_last_pos.data(),
                                     (int)j->mtp_last_toks.size(), true, &d0_g, true, sample_draft && !j->full_vocab);
                 if (!sample_draft) {
                     draft_toks[0] = d0_g;
                 } else if (j->full_vocab) {
-                    // Draft from the shadow head's full logits; verification below is target-sample matching.
+                    // Draft from the shadow head's full logits and export (q_ids, q_probs) for lossless rejection sampling.
                     ensure_full_rows(1);
                     const int draft_vocab = engine_.read_mtp_logits(full_logits.data());
-                    draft_toks[0] = j->sampler.sample_one(full_logits.data(), draft_vocab, j->req.sampling);
+                    draft_toks[0] = j->sampler.sample_with_probs(full_logits.data(), draft_vocab, j->req.sampling,
+                                                                 q_ids[0], q_probs[0]);
                 } else {
                     engine_.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                     draft_toks[0] = j->sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64,
@@ -4615,7 +4618,8 @@ private:
                         draft_toks[d] = dg;
                     } else if (j->full_vocab) {
                         const int draft_vocab = engine_.read_mtp_logits(full_logits.data());
-                        draft_toks[d] = j->sampler.sample_one(full_logits.data(), draft_vocab, j->req.sampling);
+                        draft_toks[d] = j->sampler.sample_with_probs(full_logits.data(), draft_vocab, j->req.sampling,
+                                                                     q_ids[d], q_probs[d]);
                     } else {
                         engine_.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
                         draft_toks[d] = j->sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64,
@@ -4641,14 +4645,19 @@ private:
                     for (int d = 0; d < k_want; ++d) { if (v_next[d] == draft_toks[d]) ++n_acc; else break; }
                     bonus = v_next[n_acc];
                 } else if (j->full_vocab) {
-                    // Exact target-sample matching against full-vocab rows (drafts carry no q distribution here).
+                    // Lossless Leviathan/Chen rejection sampling against full-vocab target rows (including penalties & top_k=0).
                     ensure_full_rows(M_ver);
                     engine_.read_all_logits(full_logits.data(), M_ver);
                     bool rejected = false;
                     for (int d = 0; d < k_want; ++d) {
                         int repl = 0;
-                        if (j->sampler.verify_draft_token(full_logits.data() + (size_t)d * vocab_size, vocab_size, draft_toks[d],
-                                                          j->req.sampling, repl)) {
+                        const bool ok = (sample_draft && !q_ids[d].empty())
+                            ? j->sampler.verify_draft_token_dist(full_logits.data() + (size_t)d * vocab_size, vocab_size,
+                                                                 draft_toks[d], q_ids[d].data(), q_probs[d].data(),
+                                                                 (int)q_ids[d].size(), j->req.sampling, repl)
+                            : j->sampler.verify_draft_token(full_logits.data() + (size_t)d * vocab_size, vocab_size,
+                                                            draft_toks[d], j->req.sampling, repl);
+                        if (ok) {
                             ++n_acc;
                         } else {
                             bonus = repl; rejected = true; break;
@@ -5226,7 +5235,7 @@ static int run_qwen4_session(EngineT& engine,
             }
 
             // Produce draft_toks[0] from target's d_h_pre_mixer_[0..n_feed-1] + last_accepted_toks
-            const bool sample_draft = do_sample && !sp.has_penalties() && !io.structured;
+            const bool sample_draft = do_sample && !io.structured;
             int d0_greedy = 0;
             engine.mtp_forward(last_accepted_toks.data(), last_accepted_pos.data(),
                                (int)last_accepted_toks.size(), /*from_target_h=*/true,
@@ -5239,7 +5248,8 @@ static int run_qwen4_session(EngineT& engine,
                                                                q_ids[0], q_probs[0]);
             } else {
                 const int draft_vocab = engine.read_mtp_logits(logits_host.data());
-                draft_toks[0] = sampler.sample_one(logits_host.data(), draft_vocab, sp);
+                draft_toks[0] = sampler.sample_with_probs(logits_host.data(), draft_vocab, sp,
+                                                          q_ids[0], q_probs[0]);
             }
 
             // Chain draft_toks[1..k_want-1] using MTP's own d_mtp_h_
@@ -5257,7 +5267,8 @@ static int run_qwen4_session(EngineT& engine,
                                                                    q_ids[d], q_probs[d]);
                 } else {
                     const int draft_vocab = engine.read_mtp_logits(logits_host.data());
-                    draft_toks[d] = sampler.sample_one(logits_host.data(), draft_vocab, sp);
+                    draft_toks[d] = sampler.sample_with_probs(logits_host.data(), draft_vocab, sp,
+                                                              q_ids[d], q_probs[d]);
                 }
             }
             auto td1 = std::chrono::steady_clock::now();
@@ -5319,7 +5330,12 @@ static int run_qwen4_session(EngineT& engine,
                 for (int d = 0; d < k_want; ++d) {
                     const float* row = logits_host.data() + (size_t)d * vocab_size;
                     int repl = 0;
-                    if (sampler.verify_draft_token(row, vocab_size, draft_toks[d], sp, repl)) {
+                    const bool ok = (sample_draft && !q_ids[d].empty())
+                        ? sampler.verify_draft_token_dist(row, vocab_size, draft_toks[d],
+                                                          q_ids[d].data(), q_probs[d].data(),
+                                                          (int)q_ids[d].size(), sp, repl)
+                        : sampler.verify_draft_token(row, vocab_size, draft_toks[d], sp, repl);
+                    if (ok) {
                         ++n_acc;
                     } else {
                         bonus = repl;
@@ -6547,8 +6563,23 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
         cfg.abort = [&]() { return io.should_abort(); };
         auto pick = [&](const float* row) { return sampler.sample_one(row, vocab, sp); };
         auto emit = [&](int t, bool& hit) { emit_token_if_cb(io, t, hit, is_eos(t), stop_on_eos, nullptr); };
-        if (plan.mtp_k > 0) spec_stats = xe2::glm5_spec_decode(target, pipe, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
-        else {
+        if (plan.mtp_k > 0) {
+            if (do_sample) {
+                cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int p, int k_req,
+                                           std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
+                                           std::vector<std::vector<float>>& q_probs) {
+                    auto sample_fn = [&](const float* row, int v, std::vector<int>& ids, std::vector<float>& probs) {
+                        return sampler.sample_with_probs(row, v, sp, ids, probs);
+                    };
+                    return pipe.mtp_propose_sampled(hist, p, k_req, sample_fn, out_d, q_ids, q_probs);
+                };
+                cfg.verify_dist = [&](const float* row, int draft_tok, const int* q_ids, const float* q_probs,
+                                      int n_q, int& repl) {
+                    return sampler.verify_draft_token_dist(row, vocab, draft_tok, q_ids, q_probs, n_q, sp, repl);
+                };
+            }
+            spec_stats = xe2::glm5_spec_decode(target, pipe, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
+        } else {
             xe2::Glm5NoMtp no_mtp;
             spec_stats = xe2::glm5_spec_decode(target, no_mtp, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
         }

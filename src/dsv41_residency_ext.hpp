@@ -121,9 +121,10 @@ inline bool ds_parse_switch(const char* name, const char* value, bool dflt) {
     throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + value + "')");
 }
 
-// War-Room Track B opt-in switches (default 0 for A/B, fail-closed on anything but 0|1 or empty).
+// War-Room Track B switches (cold_uring defaults to 1 on Linux with automatic pread fallback when unsupported;
+// dec_lookahead stays opt-in default 0; both fail closed on anything other than 0|1 or empty).
 inline bool dsv41_parse_cold_uring(const char* value) {
-    return ds_parse_switch("XE_DSV41_COLD_URING", value, false);
+    return ds_parse_switch("XE_DSV41_COLD_URING", value, true);
 }
 inline bool dsv41_parse_dec_lookahead(const char* value) {
     return ds_parse_switch("XE_DSV41_DEC_LOOKAHEAD", value, false);

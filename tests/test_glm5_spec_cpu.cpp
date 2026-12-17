@@ -19,6 +19,7 @@
 //   4. MTP protocol on top of Glm5MtpSeq: ring capture, lazy catch-up, speculative rows that leave no trace,
 //      restart, cached, ring wrap, prefill chunking; hybrid stacking with SoloSpec.
 #include "../src/glm5_spec.hpp"
+#include "../src/sampler.hpp"
 
 #include <cstdio>
 #include <functional>
@@ -1208,6 +1209,77 @@ static void test_abort_and_stop() {
     if (g_failed == before) pass("abort probe, client stop inside a span, driver contracts");
 }
 
+static void test_mtp_rejection_sampling() {
+    const int before = g_failed;
+    Setup s;
+    s.lm = {Lm::Mixed, 777, 0};
+    s.prompt = {10, 11, 12, 13, 14, 15, 16, 17};
+    s.max_tokens = 80;
+    s.greedy = false;
+
+    MockTarget tg;
+    tg.lm = &s.lm;
+    tg.max_seq = 4096;
+    std::vector<float> logits;
+    const int argmax0 = prefill(tg, s, logits);
+    Sampler sampler(42);
+    SamplingParams sp;
+    sp.temperature = 1.0f;
+    sp.top_p = 0.95f;
+    sp.top_k = 0;
+
+    std::vector<int> gen{sampler.sample_one(logits.data(), V, sp)};
+    bool hit = false;
+    Glm5SpecConfig cfg;
+    cfg.plan.mode = Glm5SoloMode::Off;
+    cfg.plan.mtp_k = 3;
+    cfg.plan.have_block = true;
+    cfg.max_tokens = s.max_tokens;
+    cfg.max_seq = 4096;
+    cfg.vocab = V;
+    cfg.greedy = false;
+    cfg.clock_ms = [&] { return tg.clock; };
+    // Oracle drafter: drafts from the exact target logits distribution using sample_with_probs -> Leviathan
+    // rejection sampling must achieve 100.0% acceptance even at T=1.0!
+    cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int /*pos*/, int k_req,
+                               std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
+                               std::vector<std::vector<float>>& q_probs) {
+        std::vector<int32_t> cur(hist.begin(), hist.end());
+        std::vector<float> row(V);
+        for (int j = 0; j < k_req; ++j) {
+            uint64_t phv = 0;
+            for (int32_t t : cur) phv = ph_step(phv, t);
+            const size_t n = cur.size();
+            const int nx = s.lm.next(phv, cur[n - 1], n > 1 ? cur[n - 2] : 0);
+            for (int v = 0; v < V; ++v)
+                row[(size_t)v] = (float)((mix(phv ^ ((uint64_t)v << 17)) >> 40) & 0xFFFF) / 65536.0f;
+            row[(size_t)nx] += 3.0f;
+            std::vector<int> qi;
+            std::vector<float> qp;
+            const int dtok = sampler.sample_with_probs(row.data(), V, sp, qi, qp);
+            out_d.push_back(dtok);
+            q_ids.push_back(std::move(qi));
+            q_probs.push_back(std::move(qp));
+            cur.push_back(dtok);
+        }
+        return k_req;
+    };
+    cfg.verify_dist = [&](const float* row, int draft_tok, const int* q_ids, const float* q_probs,
+                          int n_q, int& repl) {
+        return sampler.verify_draft_token_dist(row, V, draft_tok, q_ids, q_probs, n_q, sp, repl);
+    };
+    Glm5NoMtp dummy_mtp;
+    auto pick = [&](const float* row) { return sampler.sample_one(row, V, sp); };
+    auto emit = [&](int, bool&) {};
+    const Glm5SpecStats st = glm5_spec_decode(tg, dummy_mtp, pick, emit, cfg, s.prompt, gen, hit, argmax0);
+    check(st.mtp_drafted > 30 && st.mtp_accepted == st.mtp_drafted,
+          "oracle Leviathan rejection sampling at T=1.0 accepts 100% (" + std::to_string(st.mtp_accepted) + "/" +
+              std::to_string(st.mtp_drafted) + ")");
+    check((int)gen.size() == s.max_tokens, "emitted exact requested token count");
+    check((int)tg.toks.size() == (int)s.prompt.size() + (int)gen.size() - 1, "committed state matches emitted tokens");
+    if (g_failed == before) pass("GLM-5.3 Layer-45 MTP lossless Leviathan rejection sampling");
+}
+
 int main() {
     test_plan();
     test_backoff_and_gate();
@@ -1218,6 +1290,7 @@ int main() {
     test_block_direct();
     test_hybrid();
     test_abort_and_stop();
+    test_mtp_rejection_sampling();
     std::printf("\n%d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

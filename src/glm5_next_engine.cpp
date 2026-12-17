@@ -533,7 +533,8 @@ struct Glm5NextModel::Impl {
     size_t loan_used_ = 0;
     size_t scratch_dev_bytes_ = 0;
     bool exl3_dp_enable_ = true;
-    int decode_promote_ = 2;
+    int decode_promote_ = 4;
+    float mtp_conf_min_ = 0.0f;
     void* ids = nullptr;
     void* positions = nullptr;
     void* x_hc = nullptr;
@@ -1067,6 +1068,18 @@ struct Glm5NextModel::Impl {
                     throw std::runtime_error("Fail-closed: XE_GLM5_DECODE_PROMOTE must be 0..16 (got '" + v + "')");
                 }
                 decode_promote_ = (int)n;
+            }
+        }
+        if (const char* mc = std::getenv("XE_GLM5_MTP_CONF")) {
+            if (mc[0] != '\0') {
+                const std::string v(mc);
+                char* end = nullptr;
+                const bool ok0 = (v[0] >= '0' && v[0] <= '9') || v[0] == '.';
+                const double c = ok0 ? std::strtod(v.c_str(), &end) : -1.0;
+                if (!ok0 || !end || *end != '\0' || !(c >= 0.0 && c <= 1.0)) {
+                    throw std::runtime_error("Fail-closed: XE_GLM5_MTP_CONF must be in [0, 1] (got '" + v + "')");
+                }
+                mtp_conf_min_ = (float)c;
             }
         }
         host_tier_mode_ = glm5_parse_inclusive_host_mode(std::getenv("XE_GLM5_INCLUSIVE_HOST"));
@@ -5546,12 +5559,32 @@ struct Glm5NextModel::Impl {
         }
     }
 
-    int mtp_propose_impl(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out) {
+    int mtp_sample_row(const void* h_row, const Glm5NextModel::MtpSampleFn& sample_fn,
+                       std::vector<int>& q_ids, std::vector<float>& q_probs, float& tok_prob_out) {
+        const int H = cfg.hidden;
+        mtp_rmsnorm_strided(h_row, mtp_head_norm_, x2, 1, H, H, H);
+        launch_linear(lm_head, x2, logits_dev, 1, true);
+        auto* host = static_cast<float*>(logits_host);
+        rt.d2h(host, logits_dev, (size_t)cfg.vocab * 4);
+        rt.sync();
+        const int tok = sample_fn(host, cfg.vocab, q_ids, q_probs);
+        tok_prob_out = 0.0f;
+        for (size_t i = 0; i < q_ids.size() && i < q_probs.size(); ++i) {
+            if (q_ids[i] == tok) { tok_prob_out = q_probs[i]; break; }
+        }
+        return tok;
+    }
+
+    int mtp_propose_impl(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out,
+                         const Glm5NextModel::MtpSampleFn* sample_fn = nullptr,
+                         std::vector<std::vector<int>>* out_q_ids = nullptr,
+                         std::vector<std::vector<float>>* out_q_probs = nullptr) {
         need(mtp_on_, "draft block not loaded");
         need(mtp_seq_.active(), "draft-block proposal needs prefill with capture_mtp=true on this sequence");
         need(pos >= 1 && (int)hist.size() == pos + 1, "draft-block history must hold pos + 1 tokens");
         k = std::min(std::clamp(k, 1, kGlm5MtpMaxK), opt.max_seq_len - pos - 1);
         if (k < 1) return 0;
+        const bool sampled = sample_fn != nullptr && *sample_fn && out_q_ids != nullptr && out_q_probs != nullptr;
         const auto t0 = std::chrono::steady_clock::now();
         const int H = cfg.hidden;
         ++mtp_stat_props_;
@@ -5562,9 +5595,16 @@ struct Glm5NextModel::Impl {
             ++mtp_stat_restarts_;
         }
         int d1 = -1;
+        float conf = 1.0f;
+        std::vector<int> qi;
+        std::vector<float> qp;
         if (plan.cached) {
             need(mtp_cache_pos_ == pos, "draft-block cached proposal is stale");
-            d1 = mtp_cache_d1_;
+            if (sampled) {
+                d1 = mtp_sample_row(mtp_hlast_, *sample_fn, qi, qp, conf);
+            } else {
+                d1 = mtp_cache_d1_;
+            }
             ++mtp_stat_cached_;
         } else {
             for (size_t bi = 0; bi < plan.batches.size(); ++bi) {
@@ -5580,14 +5620,23 @@ struct Glm5NextModel::Impl {
             // The last catch-up row is the committed position pos - 1: its output predicts the token after hist[pos].
             const uint8_t* last = (const uint8_t*)mtp_hout_ + (size_t)(plan.batches.back().rows - 1) * (size_t)H * 2;
             rt.d2d(mtp_hlast_, last, (size_t)H * 2);
-            d1 = mtp_argmax(mtp_hlast_);
+            if (sampled) {
+                d1 = mtp_sample_row(mtp_hlast_, *sample_fn, qi, qp, conf);
+            } else {
+                d1 = mtp_argmax(mtp_hlast_);
+                mtp_cache_d1_ = d1;
+            }
             mtp_seq_.commit(plan);
             mtp_cache_pos_ = pos;
-            mtp_cache_d1_ = d1;
         }
         out.push_back(d1);
+        if (sampled) {
+            out_q_ids->push_back(std::move(qi));
+            out_q_probs->push_back(std::move(qp));
+        }
         int produced = 1;
-        if (k > 1) {
+        const bool keep_drafting = !sampled || mtp_conf_min_ <= 0.0f || conf >= mtp_conf_min_;
+        if (k > 1 && keep_drafting) {
             // Speculative steps write rows past the committed ones from drafted hidden states and advance the indexer's
             // compression state; snapshot that state and restore it, so the next catch-up starts from the committed rows.
             auto& s = sparse_state[(size_t)cfg.layers];
@@ -5606,21 +5655,30 @@ struct Glm5NextModel::Impl {
             for (int step = 2; step <= k; ++step) {
                 mtp_run_rows(&tok, h_prev, 1, local0 + step - 2);
                 ++mtp_stat_steps_;
-                tok = mtp_argmax(mtp_hout_);
+                if (sampled) {
+                    qi.clear();
+                    qp.clear();
+                    tok = mtp_sample_row(mtp_hout_, *sample_fn, qi, qp, conf);
+                    out_q_ids->push_back(std::move(qi));
+                    out_q_probs->push_back(std::move(qp));
+                } else {
+                    tok = mtp_argmax(mtp_hout_);
+                }
+                out.push_back(tok);
+                ++produced;
+                if (sampled && mtp_conf_min_ > 0.0f && conf < mtp_conf_min_) break;
                 if (mtp_norm_recurrent_ && step < k) {
                     mtp_rmsnorm_strided(mtp_hout_, mtp_head_norm_, mtp_hprev_, 1, H, H, H);
                     h_prev = mtp_hprev_;
                 } else {
                     h_prev = mtp_hout_;
                 }
-                out.push_back(tok);
-                ++produced;
             }
+            // In-order CCS queue ensures these restores finish before the next forward/propose touches the indexer.
             rt.d2d(s.stage_k, mtp_tail_k_bak_, tail_rows * D * 2);
             rt.d2d(s.stage_g, mtp_tail_g_bak_, tail_rows * D * 4);
             s.tail_len = snap_tail;
             s.compressed_rows = snap_comp;
-            rt.sync();
         }
         mtp_stat_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return produced;
@@ -5884,6 +5942,12 @@ int Glm5NextModel::mtp_propose(const std::vector<int32_t>& hist, int pos, int k,
     return impl_->mtp_propose_impl(hist, pos, k, out_drafts);
 }
 
+int Glm5NextModel::mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const MtpSampleFn& sample_fn,
+                                       std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
+                                       std::vector<std::vector<float>>& out_q_probs) {
+    return impl_->mtp_propose_impl(hist, pos, k, out_drafts, &sample_fn, &out_q_ids, &out_q_probs);
+}
+
 std::string Glm5NextModel::mtp_stats() const { return impl_->mtp_stats_string(); }
 
 void Glm5NextModel::reset() { impl_->reset_state(); }
@@ -6123,13 +6187,24 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
     } else {
         if (devs.empty()) devs.push_back(opt.model.device);
         while ((int)devs.size() < pp) devs.push_back(devs.back());
+        const bool stage1_has_mtp = !opt.model.mtp_disable && (!opt.model.mtp_weights_dir.empty() || cfg.has_mtp());
         for (int stage = 0; stage < pp; ++stage) {
             runtimes_.push_back(std::make_unique<L0Runtime>(devs[(size_t)stage],
                                                              stage == 0 ? nullptr : runtimes_.front()->context_));
             runtimes_.back()->force_spirv_ = opt.force_spirv;
             Glm5NextOptions mo = opt.model;
             mo.device = devs[(size_t)stage];
-            if (opt.host_budget_bytes > 0) mo.expert_host_bytes = opt.host_budget_bytes / (uint64_t)pp;
+            if (opt.host_budget_bytes > 0) {
+                if (pp == 2) {
+                    // Balance host RAM to match per-stage VRAM expert deficit: without MTP stage 0 holds 3 dense MLPs
+                    // + embed (~1.2 GiB more weights than stage 1), so give stage 0 51.8%; with MTP on stage 1, stage 1
+                    // holds the extra draft block (~2.5 GiB EXL3), so give stage 1 51.8%. Total stays exact.
+                    const uint64_t s0_bytes = (opt.host_budget_bytes * (stage1_has_mtp ? 482ull : 518ull)) / 1000ull;
+                    mo.expert_host_bytes = (stage == 0) ? s0_bytes : (opt.host_budget_bytes - s0_bytes);
+                } else {
+                    mo.expert_host_bytes = opt.host_budget_bytes / (uint64_t)pp;
+                }
+            }
             mo.host_tier_disabled = opt.host_tier_disabled || opt.model.host_tier_disabled;
             mo.layer_begin = stage == 0 ? 0 : pp2_split;
             mo.layer_end = stage + 1 == pp ? cfg.layers : pp2_split;
@@ -6294,6 +6369,15 @@ bool Glm5NextPipeline::has_mtp() const {
 int Glm5NextPipeline::mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts) {
     if (!has_mtp()) throw std::runtime_error("Fail-closed glm5_next: no layer-45 draft block is loaded");
     return (ep_mode_ ? stages_.front() : stages_.back())->mtp_propose(hist, pos, k, out_drafts);
+}
+
+int Glm5NextPipeline::mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k,
+                                          const Glm5NextModel::MtpSampleFn& sample_fn,
+                                          std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
+                                          std::vector<std::vector<float>>& out_q_probs) {
+    if (!has_mtp()) throw std::runtime_error("Fail-closed glm5_next: no layer-45 draft block is loaded");
+    return (ep_mode_ ? stages_.front() : stages_.back())
+        ->mtp_propose_sampled(hist, pos, k, sample_fn, out_drafts, out_q_ids, out_q_probs);
 }
 
 std::string Glm5NextPipeline::mtp_stats() const {
