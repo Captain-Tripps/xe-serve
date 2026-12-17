@@ -71,9 +71,9 @@ Level-Zero pins host-tier pages via `zexDriverImportExternalPointer` (`L0Runtime
   - Always pass matching `--engram-dir <engram_dir>` (`1214` with `1214`, `1017` with `1017` — never mix). Keep Engram on NVMe.
   - **`--dspark 5`** is the optimal speculative depth when the checkpoint bundles `mtp.*` (omit `--dspark` if `mtp.*` is absent). Although `--dspark 0..15` supports chained multi-block drafting on 100%-resident / `128–256 GB` RAM rigs, **NEVER use `--dspark 10` on `64 GB` RAM offload** — rejected drafts pull extra cold experts over NVMe and hurt throughput.
   - **`--yoco-prefill-keep auto`** enables exact bounded decoder SWA replay (`128` tail) for long prompts.
-  - **Defaults already ON:** `XE_DSV41_COLD_URING=1` (raw `io_uring` cold NVMe reads with automatic `pread` fallback — shines on Gen4/Gen5 NVMe) and `XE_DSV41_PREFILL_STREAM=1` (zero-Belady prefill cold tail-streaming).
+  - **Defaults already ON (100% bit-exact `ndiff = 0`):** `XE_DSV41_COLD_URING=1` (raw `io_uring` cold NVMe reads with automatic `pread` fallback), `XE_DSV41_PRE_COLD=1` (3-way `VRAM -> RAM -> Cold NVMe` split with non-blocking `io_uring` pre-submit + arrival-order per-expert BCS/repack pipelining), `XE_DSV41_PREFILL_STREAM=1` (zero-Belady prefill cold tail-streaming), and `XE_DSPARK_CONF=0.15` on offload.
   - **Opt-in CPU offload:** `XE_DSV41_CPU_COLD=1..8` (portable self-tuning AVX2 CPU-in-RAM offload; default `0` = off on 4–8 core dual-channel CPUs; start with `2` or `--moe-cpu-cold auto` on `>= 16`-core 4–8 channel EPYC/Threadripper hosts).
-- **Verified `2× Arc Pro B70` (`64 GB` RAM, `T=1.0, P=0.95` real sampling, 100% bit-exact `ndiff = 0`):** **`20.77 tok/s`** decode (`1.00 s` warm TTFT, `15.33 tok/s` at `40K`, `4,930` permanent VRAM expert slots) · **`1,175–1,271 tok/s`** `40K` prefill.
+- **Verified `2× Arc Pro B70` (`64 GB` RAM, `T=1.0, P=0.95` real sampling, 100% bit-exact `ndiff = 0`):** **`33.06 tok/s`** peak decode (`27.8–33.06` sustained warm PP2, `84.4 ms/step`, `0.58 s` warm TTFT, `4,930` VRAM expert slots, `93.0%` VRAM / `99.22%` VRAM+RAM) · **`24.81–24.98 tok/s`** EP2 warm decode / **`15.92 tok/s`** EP2 at `40K` · **`1,183–1,271 tok/s`** `40K` PP2 prefill.
 
 ```bash
 # 2x Arc Pro B70 (64 GB VRAM) + 64 GB RAM (headless; use --moe-host-gb 36 on desktop) + Gen4/Gen5 NVMe

@@ -200,7 +200,7 @@ struct DsConfGate {
     bool reads(int i) const { return cum_min > 0.0f || (step_min > 0.0f && i >= 1); }   // needs the logit of draft i
     bool admit(int i, double logit);
 };
-// XE_DSPARK_CONF (step_min; default 0.35 when routed experts are offloaded, else 0), XE_DSPARK_CONF_CUM (cum_min,
+// XE_DSPARK_CONF (step_min; default 0.15 when routed experts are offloaded, else 0), XE_DSPARK_CONF_CUM (cum_min,
 // default kDsConfCumOffloadDefault when routed experts are offloaded, else 0; "0" turns it off) and
 // XE_DSPARK_CONF_TEMP (one temperature, or a comma list per draft position). The two new variables fail closed on
 // anything that is not a finite number in range.
@@ -770,9 +770,35 @@ private:
     // kEvProbBank0..1 / kEvPromBank0..1: 2-bank ping-pong probation events for zero-drain prefill tail-streaming.
     static constexpr uint32_t kEvColdRepack = 7, kEvColdSaved = 8, kEvRehydrate = 9,
                               kEvProbBank0 = 10, kEvProbBank1 = 11, kEvPromBank0 = 12, kEvPromBank1 = 13,
-                              kCopyEvents = 14;
+                              kEvPreColdBase = 14,
+                              kEvPreColdDemote = kEvPreColdBase + (uint32_t)kChunkExperts,
+                              kCopyEvents = kEvPreColdDemote + 1u;
     bool cold_save_live_ = false;
     bool prob_bank_live_[2] = {false, false};
+    bool pre_cold_io_ = true;                 // XE_DSV41_PRE_COLD=0|1 (default 1): 3-way split + async pre-submit cold io_uring
+    struct PreColdEntry {
+        int expert = -1;
+        size_t host_aligned_off = 0;
+        size_t host_off = 0;
+        size_t dev_off = 0;
+        size_t raw_bytes = 0;
+        std::array<size_t, 9> part_off{};
+        size_t rem_tasks = 0;
+        bool done = false;
+    };
+    struct PreColdState {
+        std::vector<PreColdEntry> entries;
+        std::vector<size_t> task_entry;
+        size_t host_bytes = 0;
+        size_t dev_bytes = 0;
+        bool submitted = false;
+        std::chrono::steady_clock::time_point t_submit{};
+#ifdef DSV41_HAVE_LINUX_IO_URING
+        Dsv41IoUring::AsyncBatch batch;
+#endif
+    };
+    PreColdState pre_cold_;
+    std::vector<int> moe_ram_e_, moe_ram_f_, moe_cold_e_, moe_cold_f_;
     // XE_DSV41_DEC_STRIPE_KB (0 = auto), XE_DSPARK_PIN_VRAM and XE_DSV41_LOAN_REHYDRATE (src/dsv41_residency_ext.hpp),
     // read once at construction.
     size_t dec_stripe_fixed_ = 0;
@@ -958,7 +984,8 @@ private:
     // new_epoch = false keeps the previous call's pins, so a second wave of the same layer cannot evict the slots an
     // earlier wave's queued kernels still read (lets that wave skip the CCS drain).
     void ensure_resident(Layer& y, const std::vector<int>& experts, std::vector<int>& slots, DsExecPhase phase, bool sync_wave,
-                         const std::function<void(size_t)>& ready_prefix = {}, bool new_epoch = true, int prob_bank = -1);
+                         const std::function<void(size_t)>& ready_prefix = {}, bool new_epoch = true, int prob_bank = -1,
+                         PreColdState* pre_cold = nullptr);
 };
 
 

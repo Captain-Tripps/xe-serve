@@ -139,14 +139,14 @@ int main() {
     std::printf("T4 variables\n");
     {
         DsConfGate g = ds_conf_gate(true, nullptr, nullptr, nullptr);
-        CHECK(g.step_min == 0.35f && g.cum_min == kDsConfCumOffloadDefault && g.cum_min == 0.35f && g.temp.empty(),
-              "offloaded experts: step 0.35, cumulative cutoff 0.35");
+        CHECK(g.step_min == 0.15f && g.cum_min == kDsConfCumOffloadDefault && g.cum_min == 0.35f && g.temp.empty(),
+              "offloaded experts: step 0.15, cumulative cutoff 0.35");
         g = ds_conf_gate(false, nullptr, nullptr, nullptr);
         CHECK(!g.active(), "resident experts: no gate");
         g = ds_conf_gate(true, "0", nullptr, nullptr);
         CHECK(g.step_min == 0.0f && g.cum_min == 0.35f && g.active(), "XE_DSPARK_CONF=0 turns only the step rule off");
         g = ds_conf_gate(true, nullptr, "0", nullptr);
-        CHECK(g.step_min == 0.35f && g.cum_min == 0.0f, "XE_DSPARK_CONF_CUM=0 is the cutoff's rollback");
+        CHECK(g.step_min == 0.15f && g.cum_min == 0.0f, "XE_DSPARK_CONF_CUM=0 is the cutoff's rollback");
         g = ds_conf_gate(true, "0", "0", nullptr);
         CHECK(!g.active(), "both 0: no gate");
         g = ds_conf_gate(true, nullptr, "", nullptr);

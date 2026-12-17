@@ -1355,6 +1355,7 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     dec_cold_promote_ = dsv41_parse_dec_cold_promote(std::getenv("XE_DSV41_DEC_COLD_PROMOTE"));
     dec_host_tie_ = ds_parse_env_flag("XE_DSV41_DEC_HOST_TIE", false);
     prefill_stream_ = dsv41_parse_prefill_stream(std::getenv("XE_DSV41_PREFILL_STREAM"));
+    pre_cold_io_ = ds_parse_switch("XE_DSV41_PRE_COLD", std::getenv("XE_DSV41_PRE_COLD"), true);
     cpu_cold_max_ = exl3_cpu_cold_parse_max("XE_DSV41_CPU_COLD", std::getenv("XE_DSV41_CPU_COLD"), 0);
     dec_stripe_fixed_ = ds_parse_dec_stripe(std::getenv("XE_DSV41_DEC_STRIPE_KB"));
     dspark_pin_vram_ = ds_parse_switch("XE_DSPARK_PIN_VRAM", std::getenv("XE_DSPARK_PIN_VRAM"), false);
@@ -2915,7 +2916,7 @@ void DeepseekV41Model::drain_prob_banks() {
 
 void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts, std::vector<int>& slots,
                                        DsExecPhase phase, bool sync_wave, const std::function<void(size_t)>& ready_prefix,
-                                       bool new_epoch, int prob_bank) {
+                                       bool new_epoch, int prob_bank, PreColdState* pre_cold) {
     const auto& c = cfg_;
     ExpertPool& ep = expert_pools_[(size_t)y.pool_id];
     const bool is_prefill = (phase == DsExecPhase::Prefill);
@@ -3197,7 +3198,9 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
             if (need_bcs_sync) {
                 const auto t_h2d0 = std::chrono::steady_clock::now();
                 if (use_bcs_) {
-                    ze_event_handle_t ev = rt_->copy_event((prob_bank >= 0) ? (size_t)(kEvPromBank0 + prob_bank) : 0u);
+                    ze_event_handle_t ev = rt_->copy_event(
+                        (prob_bank >= 0) ? (size_t)(kEvPromBank0 + prob_bank)
+                                         : ((pre_cold != nullptr) ? (size_t)kEvPreColdDemote : 0u));
                     rt_->event_host_reset(ev);
                     size_t op_i = 0;
                     auto tq = std::chrono::steady_clock::now();
@@ -3285,6 +3288,71 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
             if (!cold.empty()) {
                 const auto t_cold0 = std::chrono::steady_clock::now();
                 prof_acc_.n_cold += cold.size();
+#ifdef DSV41_HAVE_LINUX_IO_URING
+                // Bit-exact pre-submitted async io_uring decode path: cold O_DIRECT reads were kicked off BEFORE
+                // Wave 0 (VRAM hits) and Wave 1 (RAM hits BCS+compute), so here we reap completions in arrival order
+                // and immediately pipeline each expert's BCS H2D + GPU repack on its dedicated event!
+                bool used_pre_cold = false;
+                if (pre_cold && pre_cold->submitted && use_bcs_ && cold_ring_ && cold_ring_->valid() &&
+                    pre_cold->entries.size() == cold.size() && cold.size() <= kChunkExperts) {
+                    bool match = true;
+                    for (size_t ei = 0; ei < cold.size(); ++ei) {
+                        if (pre_cold->entries[ei].expert != cold[ei].expert) { match = false; break; }
+                    }
+                    if (match) {
+                        used_pre_cold = true;
+                        const size_t dev_lane = std::max(pre_cold->dev_bytes, kChunkExperts * moe_align_up(ep.slot_bytes, 256));
+                        void* d_stage0 = buf("exl3_gpu_stage_0", dev_lane);
+                        ze_kernel_handle_t k_repack = K("dsv41_exl3_repack_expert");
+                        std::exception_ptr proc_err;
+                        auto launch_one = [&](size_t ei) {
+                            const auto& pe = pre_cold->entries[ei];
+                            const auto& ce = cold[ei];
+                            const auto& em = y.exl3_meta[(size_t)ce.expert];
+                            const auto& parts = y.experts[(size_t)ce.expert];
+                            ze_event_handle_t ev = rt_->copy_event(kEvPreColdBase + (uint32_t)ei);
+                            rt_->event_host_reset(ev);
+                            rt_->h2d_bcs((uint8_t*)d_stage0 + pe.dev_off, h_exl3_stage_[0] + pe.host_off, pe.raw_bytes, ev);
+                            rt_->ccs_wait(ev);
+                            uint8_t* slab_dst = (uint8_t*)ep.slab + (size_t)ce.vs * ep.slot_bytes;
+                            const uint8_t* raw_dev = (const uint8_t*)d_stage0 + pe.dev_off;
+                            const Dsv41Repack3 rp = make_repack3(pe.part_off, em.off, em.bits2, parts, c.H, c.inter);
+                            rt_->launch(k_repack, dsv41_repack_groups(rp), 1u, 1u, 256u, 1u, 1u, raw_dev, slab_dst, rp);
+                        };
+                        std::string ring_err;
+                        const auto t_wait0 = std::chrono::steady_clock::now();
+                        cold_ring_->wait_async(
+                            pre_cold->batch,
+                            [&](size_t ti) {
+                                if (proc_err || ti >= pre_cold->task_entry.size()) return;
+                                const size_t ei = pre_cold->task_entry[ti];
+                                auto& pe = pre_cold->entries[ei];
+                                if (pe.rem_tasks > 0 && --pe.rem_tasks == 0 && !pe.done) {
+                                    pe.done = true;
+                                    try {
+                                        launch_one(ei);
+                                    } catch (...) {
+                                        proc_err = std::current_exception();
+                                    }
+                                }
+                            },
+                            nullptr, ring_err);
+                        pre_cold->submitted = false;
+                        tc_.nvme_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_wait0).count();
+                        if (proc_err) std::rethrow_exception(proc_err);
+                        if (!ring_err.empty()) throw std::runtime_error(ring_err);
+                        for (size_t ei = 0; ei < pre_cold->entries.size(); ++ei) {
+                            if (!pre_cold->entries[ei].done)
+                                throw std::runtime_error("deepseek_v41: pre-submitted cold io_uring expert incomplete");
+                        }
+                    } else {
+                        cold_ring_->drain_async_noexcept(pre_cold->batch);
+                        pre_cold->submitted = false;
+                    }
+                }
+                if (!used_pre_cold)
+#endif
+                {
                 struct StageEntry {
                     int expert;
                     int vs;
@@ -3705,6 +3773,7 @@ void DeepseekV41Model::ensure_resident(Layer& y, const std::vector<int>& experts
                     if (use_bcs_) rt_->sync_bcs();
                     rt_->sync();
                     prof_acc_.r_cold += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cold0).count();
+                }
                 }
             }
             if (!saves.empty()) {
@@ -5018,30 +5087,58 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
     }
     const bool use_cpu_cold = !cpu_cold_tasks_.empty();
 
-    // Grouped decode / verify / draft with both VRAM-resident and missing experts in one wave: run the resident
-    // experts as wave 0, so their kernels are queued before the misses' RAM -> VRAM copies and NVMe reads, and the
-    // misses as wave 1. Pairs are renumbered (resident experts first, each part in ascending expert order) and the
-    // combine order follows the pair ids, so every token still sums its experts in ascending expert order.
-    size_t split_at = 0;
+    // Grouped decode / verify / draft: partition into up to 3 disjoint ascending waves [VRAM hits | RAM hits | Cold NVMe].
+    // Pairs are renumbered (each part in ascending expert order) and h_moe_ord_ remaps every pair back so dsv41_moe_combine
+    // sums every token's top-k experts in exact ascending expert order (100% bit-exact ndiff = 0).
+    // When XE_DSV41_PRE_COLD=1 (default) and cold_e is non-empty, submit cold O_DIRECT io_uring SQEs non-blocking BEFORE
+    // Wave 0 (VRAM hits) and Wave 1 (RAM hits BCS H2D + compute) so NVMe DMA overlaps both waves completely!
+    size_t wave_ends[3] = {0, 0, 0};
+    int n_split_waves = 0;
+    int cold_wave_idx = -1;
+    pre_cold_.submitted = false;
+#ifdef DSV41_HAVE_LINUX_IO_URING
+    struct PreColdGuard {
+        Dsv41IoUring* ring = nullptr;
+        PreColdState* st = nullptr;
+        ~PreColdGuard() {
+            if (st && st->submitted && ring) {
+                ring->drain_async_noexcept(st->batch);
+                st->submitted = false;
+            }
+        }
+    } pre_cold_guard;
+#endif
     if (grouped && ep.vram_idx && experts.size() <= (size_t)wave_max) {
         std::vector<int>& hit_e = moe_hit_e_;
-        std::vector<int>& miss_e = moe_miss_e_;
+        std::vector<int>& ram_e = moe_ram_e_;
+        std::vector<int>& cold_e = moe_cold_e_;
         std::vector<int>& hit_f = moe_hit_f_;
-        std::vector<int>& miss_f = moe_miss_f_;
-        hit_e.clear(); miss_e.clear(); hit_f.clear(); miss_f.clear();
+        std::vector<int>& ram_f = moe_ram_f_;
+        std::vector<int>& cold_f = moe_cold_f_;
+        hit_e.clear(); ram_e.clear(); cold_e.clear();
+        hit_f.clear(); ram_f.clear(); cold_f.clear();
         for (size_t i = 0; i < experts.size(); ++i) {
-            const bool hit = ep.vram_idx->lookup(ep_layer_key(y, experts[i])) >= 0;
-            (hit ? hit_e : miss_e).push_back(experts[i]);
-            (hit ? hit_f : miss_f).push_back((int)i);
+            const int key = ep_layer_key(y, experts[i]);
+            if (ep.vram_idx->lookup(key) >= 0) {
+                hit_e.push_back(experts[i]);
+                hit_f.push_back((int)i);
+            } else if (pre_cold_io_ && ep.host_idx && ep.host_idx->lookup(key) >= 0) {
+                ram_e.push_back(experts[i]);
+                ram_f.push_back((int)i);
+            } else {
+                cold_e.push_back(experts[i]);
+                cold_f.push_back((int)i);
+            }
         }
-        if (!hit_e.empty() && !miss_e.empty()) {
+        const int non_empty = (!hit_e.empty() ? 1 : 0) + (!ram_e.empty() ? 1 : 0) + (!cold_e.empty() ? 1 : 0);
+        if (non_empty >= 2) {
             std::vector<int32_t>& perm = moe_split_perm_;
             perm.resize((size_t)P_gpu);
             std::vector<int>& nfirst = moe_nfirst_;
             nfirst.clear();
             nfirst.reserve(experts.size() + 1);
             int np = 0;
-            for (const auto* part : {&hit_f, &miss_f}) {
+            for (const auto* part : {&hit_f, &ram_f, &cold_f}) {
                 for (const int i : *part) {
                     nfirst.push_back(np);
                     for (int p = first[(size_t)i]; p < first[(size_t)i + 1]; ++p) perm[(size_t)p] = np++;
@@ -5059,11 +5156,104 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
                 const int v = h_moe_ord_[i];
                 if (v < P_gpu) h_moe_ord_[i] = perm[(size_t)v];
             }
-            split_at = hit_e.size();
-            experts = hit_e;
-            experts.insert(experts.end(), miss_e.begin(), miss_e.end());
+            experts.clear();
+            if (!hit_e.empty()) {
+                experts.insert(experts.end(), hit_e.begin(), hit_e.end());
+                wave_ends[n_split_waves++] = experts.size();
+            }
+            if (!ram_e.empty()) {
+                experts.insert(experts.end(), ram_e.begin(), ram_e.end());
+                wave_ends[n_split_waves++] = experts.size();
+            }
+            if (!cold_e.empty()) {
+                cold_wave_idx = n_split_waves;
+                experts.insert(experts.end(), cold_e.begin(), cold_e.end());
+                wave_ends[n_split_waves++] = experts.size();
+            }
             first = nfirst;
+        } else if (!cold_e.empty()) {
+            cold_wave_idx = 0;
+            wave_ends[n_split_waves++] = experts.size();
         }
+#ifdef DSV41_HAVE_LINUX_IO_URING
+        const bool can_pre_cold =
+            pre_cold_io_ && cold_wave_idx >= 0 && !cold_e.empty() && cold_e.size() <= kChunkExperts &&
+            use_bcs_ && !prof_ && !use_cpu_cold && ep.fmt == Layer::ExpertFmt::Exl3 &&
+            phase != DsExecPhase::Prefill && cold_uring_active() &&
+            !(dec_lookahead_ && prefetcher_ && lookahead_layer_active(y.layer_id));
+        if (can_pre_cold) {
+            bool all_contig = true;
+            for (int e : cold_e) {
+                if (!y.exl3_meta[(size_t)e].contiguous) { all_contig = false; break; }
+            }
+            if (all_contig) {
+                ensure_cold_ring();
+                if (cold_ring_ && cold_ring_->valid()) {
+                    pre_cold_.entries.clear();
+                    pre_cold_.task_entry.clear();
+                    pre_cold_.batch.reset();
+                    size_t host_pos = kMoeIoAlign;
+                    size_t dev_pos = 0;
+                    for (int e : cold_e) {
+                        const auto& em = y.exl3_meta[(size_t)e];
+                        PreColdEntry pe{};
+                        pe.expert = e;
+                        pe.raw_bytes = em.ext_bytes;
+                        pe.part_off = em.raw_off;
+                        const size_t skew = (shard_fd_dir_[em.ext_file_idx] >= 0)
+                            ? (size_t)(em.ext_file_off & (uint64_t)(kMoeIoAlign - 1)) : 0;
+                        pe.host_aligned_off = host_pos;
+                        pe.host_off = host_pos + skew;
+                        pe.dev_off = dev_pos;
+                        host_pos = moe_align_up(host_pos + skew + pe.raw_bytes + kMoeIoAlign);
+                        dev_pos = moe_align_up(dev_pos + pe.raw_bytes, 256);
+                        pre_cold_.entries.push_back(pe);
+                    }
+                    pre_cold_.host_bytes = host_pos;
+                    pre_cold_.dev_bytes = dev_pos;
+                    const size_t need_host = std::max(host_pos, kMoeIoAlign + kChunkExperts * moe_align_up(ep.slot_bytes + 2 * kMoeIoAlign));
+                    ensure_exl3_host_stage(0, need_host);
+                    if (h_exl3_stage_imported_[0]) {
+                        const size_t want = (dev_pos + 63) / 64;
+                        const size_t s = std::clamp<size_t>((want + kMoeIoAlign - 1) / kMoeIoAlign * kMoeIoAlign,
+                                                            kDsDecStripeMin, (size_t)(1ull << 20));
+                        const size_t stripe = dec_stripe_fixed_ != 0 ? dec_stripe_fixed_ : s;
+                        std::vector<MoePreadPool::Job> ejobs;
+                        for (size_t ei = 0; ei < pre_cold_.entries.size(); ++ei) {
+                            auto& pe = pre_cold_.entries[ei];
+                            const auto& em = y.exl3_meta[(size_t)pe.expert];
+                            ejobs.clear();
+                            ds_stripe_extent_jobs(shard_fd_dir_[em.ext_file_idx], shard_fd_buf_[em.ext_file_idx],
+                                                  em.ext_file_off, em.ext_bytes, stripe, /*zero_bounce=*/true,
+                                                  h_exl3_stage_[0] + pe.host_aligned_off,
+                                                  h_exl3_stage_[0] + pe.host_off, ejobs);
+                            pe.rem_tasks = ejobs.size();
+                            for (const auto& j : ejobs) {
+                                Dsv41ReadTask t;
+                                t.fd = j.fd;
+                                t.fd_buf = (j.direct && j.skew != 0) ? -1 : j.fd_buf;
+                                t.direct = j.direct;
+                                t.align = kMoeIoAlign;
+                                t.off = j.off;
+                                t.len = j.len;
+                                t.need = j.need;
+                                t.dst = j.dst;
+                                t.drop_cache = false;
+                                pre_cold_.batch.tasks.push_back(t);
+                                pre_cold_.task_entry.push_back(ei);
+                            }
+                        }
+                        if (!pre_cold_.batch.tasks.empty() && cold_ring_->submit_async(pre_cold_.batch)) {
+                            pre_cold_.submitted = true;
+                            pre_cold_.t_submit = std::chrono::steady_clock::now();
+                            pre_cold_guard.ring = cold_ring_.get();
+                            pre_cold_guard.st = &pre_cold_;
+                        }
+                    }
+                }
+            }
+        }
+#endif
     }
 
     if (ep_layer) {
@@ -5112,15 +5302,20 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
             void* d_grp = buf("moe_grp", (size_t)P * 3 * 4);
             int32_t* h_slot = h_moe_grp_;
             int32_t* h_grp = h_moe_grp_ + P;
+            int split_wi = 0;
             for (size_t w0 = 0; w0 < experts.size();) {
-                const size_t w1 = split_at > 0 ? (w0 == 0 ? split_at : experts.size())
-                                               : std::min(experts.size(), w0 + (size_t)wave_max);
+                const size_t w1 = (n_split_waves > 0 && split_wi < n_split_waves)
+                                      ? wave_ends[split_wi]
+                                      : std::min(experts.size(), w0 + (size_t)wave_max);
                 std::vector<int>& wave = moe_wave_;
                 wave.assign(experts.begin() + (long)w0, experts.begin() + (long)w1);
                 const auto tr0 = pclock::now();
-                // Miss wave of a split: same epoch keeps wave 0's slots pinned, so no CCS drain is needed.
-                const bool miss_wave = split_at > 0 && w0 > 0;
-                ensure_resident(y, wave, slots, phase, /*sync_wave=*/w0 > 0 && !miss_wave, {}, /*new_epoch=*/!miss_wave);
+                // Subsequent waves of a split keep wave 0's epoch pins, so no CCS drain is needed.
+                const bool split_tail = n_split_waves > 0 && split_wi > 0;
+                PreColdState* wave_pre = (split_wi == cold_wave_idx && pre_cold_.submitted) ? &pre_cold_ : nullptr;
+                ensure_resident(y, wave, slots, phase, /*sync_wave=*/w0 > 0 && !split_tail, {}, /*new_epoch=*/!split_tail,
+                                -1, wave_pre);
+                ++split_wi;
                 ++tc_.waves;
                 if (prof_) {
                     if (use_bcs_) rt_->sync_bcs();
@@ -7367,7 +7562,7 @@ bool DsConfGate::admit(int i, double logit) {
 
 DsConfGate ds_conf_gate(bool offloading, const char* step_env, const char* cum_env, const char* temp_env) {
     DsConfGate g;
-    g.step_min = offloading ? 0.35f : 0.0f;
+    g.step_min = offloading ? 0.15f : 0.0f;
     // Offloaded experts: every drafted token the verifier rejects still pulls its routed experts through RAM / NVMe, so
     // the cumulative cutoff defaults on (2x B70, 1214, --dspark 5, real sampling: cutoffs 0.25-0.40 cut checkpoint
     // reads by 28-32% and raised decode 11.4 -> 14.1-15.7 tok/s). XE_DSPARK_CONF_CUM=0 turns it off.
@@ -7781,7 +7976,16 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
             const uint64_t auto_cap = avail > reserve ? ((avail - reserve) * 3) / 4 : 0;
             host = (missing_ep_sum > 0) ? std::min(auto_cap, missing_ep_sum) : auto_cap;
         }
-        const uint64_t host_each = host / 2;
+        uint64_t host_r0 = host / 2;
+        uint64_t host_r1 = host - host_r0;
+        if (opt.model.load_dspark && host > 0 && missing_ep_sum > host) {
+            // Rank 0 hosts DSpark MTP (~700 MiB VRAM + small MTP host slice), leaving ~70-90 fewer backbone
+            // VRAM slots than rank 1. Shift half that deficit into rank 0's host tier (capped at 54% share)
+            // so rank 0 and rank 1 carry equal total VRAM+RAM backbone capacity and minimal EP2 NVMe skew.
+            const uint64_t shift = std::min<uint64_t>(480ull << 20, (uint64_t)((double)host * 0.04));
+            host_r0 = host / 2 + shift;
+            host_r1 = host > host_r0 ? (host - host_r0) : 0;
+        }
         ep_peer_.size = 2;
         ep_peer_.p2p = L0Runtime::can_access_peer(*rts_[0], *rts_[1]);
         if (const char* e = std::getenv("XE_PP_NO_P2P"); e && *e && std::string(e) != "0") ep_peer_.p2p = false;
@@ -7796,7 +8000,7 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
             o.load_dspark = (r == 0) && opt.model.load_dspark;   // DSpark MTP runs on rank 0 only
             o.host_tier_disabled = opt.host_tier_disabled || opt.model.host_tier_disabled;
             if (!o.host_tier_disabled && o.expert_host_slots < 0 && missing_ep_sum > 0) {
-                o.expert_host_bytes = host_each;
+                o.expert_host_bytes = (r == 0) ? host_r0 : host_r1;
                 o.host_tier_disabled = o.expert_host_bytes == 0;
             }
             if (!o.moe_hot_profile.empty()) o.moe_hot_profile += ".ep" + std::to_string(r);

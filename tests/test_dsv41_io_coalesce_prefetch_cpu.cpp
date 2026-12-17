@@ -1421,6 +1421,65 @@ static void test_sequential_order_benchmark(const fs::path& root) {
                 shuffled_ms, sorted_ms);
 }
 
+static void test_io_uring_async_split(const fs::path& root) {
+    std::printf("[ASYNC] Dsv41IoUring submit_async + wait_async + drain_async_noexcept\n");
+#ifdef DSV41_HAVE_LINUX_IO_URING
+    Dsv41IoUring ring(64);
+    if (!ring.valid()) {
+        std::printf("  (io_uring unavailable on this kernel — skipping async ring check)\n");
+        return;
+    }
+    const std::vector<uint8_t> data = pattern(1u << 20, 31);
+    const fs::path p = root / "async_split.bin";
+    write_bytes(p, data);
+    FdPair f = open_pair(p);
+    Dsv41AlignedBuffer out;
+    out.reset(data.size(), 4096);
+    std::memset(out.data(), 0, data.size());
+
+    Dsv41IoUring::AsyncBatch b;
+    const size_t stripe = 64u << 10;
+    for (size_t off = 0; off < data.size(); off += stripe) {
+        Dsv41ReadTask t{};
+        t.fd = (f.direct >= 0) ? f.direct : f.buffered;
+        t.fd_buf = f.buffered;
+        t.direct = (f.direct >= 0);
+        t.align = 4096;
+        t.off = off;
+        t.len = stripe;
+        t.need = stripe;
+        t.dst = out.data() + off;
+        b.tasks.push_back(t);
+    }
+    if (!ring.submit_async(b)) {
+        std::printf("  (io_uring_enter rejected — skipping async ring check)\n");
+        return;
+    }
+    CHECK(b.active && b.any_submitted, "submit_async started non-blocking batch");
+    std::vector<uint8_t> seen(b.tasks.size(), 0);
+    size_t n_done = 0;
+    std::string err;
+    ring.wait_async(b, [&](size_t ti) {
+        if (ti < seen.size() && !seen[ti]) {
+            seen[ti] = 1;
+            ++n_done;
+        }
+    }, nullptr, err);
+    CHECK(err.empty(), "wait_async completed without error (%s)", err.c_str());
+    CHECK(!b.active && n_done == b.tasks.size(), "every async stripe fired on_done once (%zu/%zu)", n_done, b.tasks.size());
+    CHECK(std::memcmp(out.data(), data.data(), data.size()) == 0, "async io_uring bytes match reference bit-for-bit");
+
+    // Verify exception-safe drain_async_noexcept leaves the ring clean for reuse.
+    Dsv41IoUring::AsyncBatch b2;
+    b2.tasks = b.tasks;
+    CHECK(ring.submit_async(b2), "second submit_async succeeded");
+    ring.drain_async_noexcept(b2);
+    CHECK(!b2.active && b2.outstanding == 0, "drain_async_noexcept drained every in-flight CQE");
+#else
+    (void)root;
+#endif
+}
+
 int main() {
     std::printf("=== DeepSeek-V4.1 Engram Coalesce + Async Expert Prefetch CPU Tests ===\n");
     const fs::path root = fs::temp_directory_path() / "xe_test_dsv41_io_coalesce_prefetch";
@@ -1441,6 +1500,7 @@ int main() {
         test_cold_uring_striped_assembly(root, fx);
         test_decode_lookahead_policy(fx);
         test_track_b_env_and_telemetry();
+        test_io_uring_async_split(root);
         test_sequential_order_benchmark(root);
     } catch (const std::exception& e) {
         std::printf("  FAIL exception: %s\n", e.what());
