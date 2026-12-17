@@ -8,6 +8,7 @@
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
 #include "sampler.hpp"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -74,6 +75,19 @@ struct LlamaLayerWeights {
     void* k_scale = nullptr; // [num_slots, max_seq, Hkv] FP32 when kv_int8_
     void* v_scale = nullptr; // [num_slots, max_seq, Hkv] FP32 when kv_int8_
 };
+
+// Split-KV decode geometry shared by the launcher and the CPU tests (same bucket boundaries as the kernels).
+inline int llama_split_bucket_for_pos(int p) noexcept {
+    return (p < 128) ? 0 : ((p < 1024) ? 1 : ((p < 4096) ? 2 : ((p < 16384) ? 3 : ((p < 65536) ? 4 : 5))));
+}
+inline int llama_num_splits_for_bucket(int b) noexcept {
+    static constexpr int ns[6] = {1, 16, 32, 64, 128, 128};
+    return ns[std::max(0, std::min(5, b))];
+}
+// Split-K partial scratch only needs the split count of the deepest bucket reachable up to max_seq.
+inline int llama_decode_alloc_splits(int max_seq) {
+    return llama_num_splits_for_bucket(llama_split_bucket_for_pos(std::max(0, max_seq - 1)));
+}
 
 // Generic dense Llama / Qwen2 / Qwen3 / Nanbeige / Mistral engine:
 // supports both XeBit4 (hf_int4_g16) and native zero-conversion EXL3 (mul1).
