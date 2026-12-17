@@ -1,6 +1,6 @@
 # Hardware Setup Guide (`xe-serve v0.15.0`)
 
-Pick your card and RAM, copy one recipe. Every number carries its provenance tag.
+Pick your card and RAM, copy one recipe. Every number carries its provenance tag. For the full universal GPU × RAM × CPU × storage decision engine (including `--moe-host-gb` safety formulas, DeepSeek-V4.1-Flash, GLM-5.3-Flash PP2 vs EP2, and all 7 model families), see **[`skills/xe-serve-rig-advisor/SKILL.md`](../skills/xe-serve-rig-advisor/SKILL.md)**.
 
 > **Provenance tags.** **Native B70**: `1×` / `2× Arc Pro B70` (`bmg_g31`, `30.30 GiB` usable, `608 GB/s`). **`VRAM-cap sim on B70`**: a B70 limited with `--vram-cap` (`15.0` / `11.2` / `9.2 GiB`). It checks VRAM residency, expert slots, hit rate, PCIe/NVMe cost and `ndiff = 0`, **not native card speed**. **Native community**: a real card, credited by issue. Real sampling (`T=1.0, P=0.95, K=20`) unless noted; `--greedy` is used only for `ndiff = 0` parity.
 
@@ -112,9 +112,9 @@ Capped-B70 reference (not native B580, `11.2 GiB`): `98.72 → 101.38 tok/s` ser
 Or skip manual flags completely: run **`xe-serve launcher --open`** (`http://127.0.0.1:8080`) to auto-detect your GPUs, RAM, and NVMe/SATA disk and get 1-click download + launch cards.
 
 ### How Memory & Disk Split (3 Simple Tiers)
-1. **GPU VRAM (automatic via `--pp auto --devices all`):** Dense backbone + KV cache + hottest routed experts across all selected Arc GPUs.
-2. **Host RAM (`--moe-host-gb <GiB>`):** Pinned RAM cache for warm routed experts. **Hard safety rule: set `--moe-host-gb` to `Total RAM − 24 GiB`** (`36` on `64 GB` desktop RAM / up to `40` headless · `96` on `128 GB` RAM · `208` on `256 GB` RAM — **never exceed `36–40` on a `64 GB` RAM machine even with `4× B70`!**).
-3. **Storage (`--engram-dir <dir>` + cold experts, automatic `O_DIRECT`):** Holds cold experts + the external FP8 Engram shards (`~189 GiB`). Keep Engram on NVMe (never host RAM). Repeat `--engram-dir /nvme1 --engram-dir /nvme2` to split across two drives.
+1. **GPU VRAM (automatic via `--pp auto --devices all`, or `--ep 2 --devices all` on 2 GPUs):** Dense backbone + KV cache + hottest routed experts across all selected Arc GPUs.
+2. **Host RAM (`--moe-host-gb <GiB>`):** Pinned RAM cache for warm routed experts. **Hard safety formula: `min(model_missing_gb, floor(host_ram_gb - max(12, host_ram_gb * 0.22)))`** — on `64 GB` (`~60.7 GiB` usable) RAM **never exceed `44`** (`36–40` desktop, `42` headless for DeepSeek, `44` for GLM-5.3); `96` on `128 GB` RAM; `112–208` on `256 GB` RAM. Run `xe-serve doctor --model <dir>` first so `RLIMIT_MEMLOCK` and Level-Zero `alloc_imported_host` stay healthy.
+3. **Storage (`--engram-dir <dir>` + cold experts, automatic `O_DIRECT` + `XE_DSV41_COLD_URING=1` + `XE_DSV41_PREFILL_STREAM=1`):** Holds cold experts + the external FP8 Engram shards (`~189 GiB`). Keep Engram on NVMe (never host RAM). Repeat `--engram-dir /nvme1 --engram-dir /nvme2` to split across two drives.
 
 > **Storage & `500 GB` disk guide (NVMe vs SATA SSD):**
 > - **Total disk needed:** `2.25 bpw` + Engram = **`~340 GiB`** (fits `500 GB` with `~160 GiB` spare) · `2.5 bpw` + Engram = **`~365 GiB`** · `2.9 bpw` + Engram = **`~390 GiB`** (fits `500 GB` tightly — pass `--local-dir` and keep `HF_HOME` on the same drive or clear cache so HF doesn't double-store shards).
@@ -168,12 +168,22 @@ python3 tools/xe_check_hf_quant.py Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX
 |---|---|---|---|
 | **1× 32 GB** (`B65`/`B70`) | `64 GB` | **`2.5 bpw` sweet spot** (`~365 GiB` disk) or `2.25 bpw` (`~340 GiB`) | `--moe-host-gb 36 --max-seq 65536 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
 | **1× 32 GB** (`B65`/`B70`) | `128 GB` | **`2.5 bpw` sweet spot** or `2.9 bpw` quality | `--moe-host-gb 96 --max-seq 65536 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
-| **2× 32 GB** (`64 GB` VRAM) | `64 GB` (DDR4/DDR5) | **`2.5 bpw` sweet spot** (`~365 GiB` disk) or `2.25 bpw` | `--pp auto --devices all --moe-host-gb 36 --max-seq 131072 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` *(up to `40` headless)* |
-| **2× 32 GB** (`64 GB` VRAM) | `128 GB` | `2.9 bpw` (quality) or **`2.5 bpw` sweet spot** (high residency) | `--pp auto --devices all --moe-host-gb 96 --max-seq 131072 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
-| **4× 32 GB** (`128 GB` VRAM) | `64 GB` | `2.25`/`2.5 bpw` (high VRAM+RAM residency) or `2.9 bpw` (~80% VRAM+RAM) | `--pp auto --devices all --moe-host-gb 36 --max-seq 131072 --dspark 5 --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` *(NEVER `> 36` on `64 GB` RAM!)* |
-| **4× 32 GB** (`128 GB` VRAM) | `128–256 GB` | `2.9 bpw` (100% resident) or official `FP8/MXFP4` | `--pp auto --devices all --moe-host-gb 96\|208 --max-seq 131072 --dspark 5 --compact-threshold 0.85` |
+| **2× 32 GB** (`64 GB` VRAM) | `64 GB` (DDR4/DDR5) | **`2.5 bpw` sweet spot** (`~365 GiB` disk) or `2.25 bpw` | `--pp auto --devices all --moe-host-gb 42 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` *(use `36` on desktop; NEVER `> 44` on `64 GB` RAM)* |
+| **2× 32 GB** (`64 GB` VRAM) | `128 GB` | `2.9 bpw` (quality) or **`2.5 bpw` sweet spot** (high residency) | `--pp auto --devices all --moe-host-gb 96 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` |
+| **4× 32 GB** (`128 GB` VRAM) | `64 GB` | `2.25`/`2.5 bpw` (high VRAM+RAM residency) or `2.9 bpw` (~80% VRAM+RAM) | `--pp auto --devices all --moe-host-gb 36 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --moe-hot-profile ~/.cache/xe-serve/dsv41.xeh1 --compact-threshold 0.85` *(NEVER `> 42` on `64 GB` RAM!)* |
+| **4× 32 GB** (`128 GB` VRAM) | `128–256 GB` | `2.9 bpw` (100% resident) or official `FP8/MXFP4` | `--pp auto --devices all --moe-host-gb 96\|208 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --compact-threshold 0.85` |
 
-> **DSpark (`--dspark`) note:** Omit `--dspark 5` if your checkpoint omits `mtp.*` (such as `joaosump` `1214 2.25bpw`). Among speculative depths (`K = 1..5`), `--dspark 5` is fastest (`14.56` vs `12.92–14.16 tok/s` for `K=1..4` on a 384-tok burst, scaling to **`20.54–21.08 tok/s`** sustained; `32K` prefill **`704–730 tok/s`**, `2× B70`, real sampling `T=1.0, P=0.95`). On short cold prompts or SATA SSDs, `--dspark 0` can be faster by avoiding disk reads on rejected draft tokens. `--moe-hot-profile` speeds up restarts **`2.0–2.8×`** (`15.30 → 5.51 s` TTFT).
+> **DSpark (`--dspark`), YOCO & speed modes:** Omit `--dspark 5` if your checkpoint omits `mtp.*` (such as `joaosump` `1214 2.25bpw`). **Never use `--dspark 10` on `64 GB` RAM offload** — rejected drafts pull extra cold experts over NVMe. Among speculative depths (`K = 1..5`), `--dspark 5` is fastest (`2× B70`, real sampling `T=1.0, P=0.95`: **`20.77 tok/s`** bit-exact `ndiff = 0`, **`1,271 tok/s`** `40K` prefill with `--yoco-prefill-keep auto`; optional approximate speed mode `XE_DSV41_COLD_WEIGHT_FLOOR=0.16` reaches **`30.24 tok/s`** by skipping low-weight cold NVMe tails — default `0.0` is bit-exact). Many-core hosts can also test opt-in `XE_DSV41_CPU_COLD=1..8`. On short cold prompts or SATA SSDs, `--dspark 0` can be faster. `--moe-hot-profile` speeds up restarts **`2.0–2.8×`** (`15.30 → 5.51 s` TTFT).
+
+### GLM-5.3-Flash (`318B` EXL3 `2.5 bpw` + Layer-45 MTP): PP2 vs EP2
+
+| GPU VRAM | Host RAM | Best Mode | Exact Flags (`xe-serve serve --model <dir> ...`) | Verified (`2× B70`, Real Sampling) |
+|---|---|---|---|---|
+| **2× 32 GB** (`64 GB` VRAM) | `64 GB` | **PP2 (`--pp auto`) — Decode Winner** | `--pp auto --devices all --moe-host-gb 44 --mtp-k 2 --max-seq 131072` *(use `40` desktop)* | **`20.84 tok/s`** decode (100% VRAM+RAM fit, `0` repeat NVMe) |
+| **2× 32 GB** (`64 GB` VRAM) | `64 GB` | **EP2 (`--ep 2`) — `16K–32K` Prefill Winner** | `--ep 2 --devices all --moe-host-gb 44 --mtp-k 2 --max-seq 131072` | **`1,283 tok/s`** `16K–32K` prefill (`144` experts/rank) |
+| **2× 32 GB** (`64 GB` VRAM) | `128+ GB` | **PP2 or EP2** (both 100% VRAM+RAM fit) | `--pp auto` or `--ep 2` + `--devices all --moe-host-gb 60 --mtp-k 2 --max-seq 131072` | Zero repeat NVMe reads in both modes |
+
+> **GLM-5.3-Flash speculative rule:** Use **`--mtp-k 2`** — it beats `--mtp-k 3` by **`+16.3%`** under real sampling on PCIe offload (and stacks with default `XE_GLM5_SOLOSPEC=auto`). **Never set `XE_GLM5_MTP_CONF=0.35` at `T=1.0`** (keep default `0.0`). If your repack stripped layer 45, extract it with `tools/extract_glm5_mtp_sidecar.py` and pass `--mtp-weights <dir>`.
 
 ## 7. Other models
 

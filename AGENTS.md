@@ -116,6 +116,7 @@ Repository-local contributor skills live under `skills/` and install with the re
 | Cross-engine Xe2/XMX hardware-ceiling optimization, GRF/0-spill, prefill tiling, decode launch elimination, sparse attention, measured dead ends | `skills/xe-serve-xe2-xmx-playbooks/SKILL.md` |
 | Shallow per-model routing index and focused playbooks for Qwen4, DeepSeek, GLM, LFM3, GPT-OSS, and Gemma-4 | `skills/xe-serve-model-playbooks/SKILL.md` |
 | Pre-download Hugging Face quant compatibility, quality/size ranking, hardware×RAM×disk fit, DeepSeek Engram and Qwen4 v3 sidecars | `skills/xe-serve-quant-finder/SKILL.md` |
+| Universal GPU × RAM × CPU × storage model, quant, `--tp`/`--pp`/`--ep`, `--moe-host-gb`, KV, and speculative flag advisor | `skills/xe-serve-rig-advisor/SKILL.md` |
 | OpenAI/Anthropic/Responses APIs, SSE, reasoning splitters, tools, structured outputs, metrics | `skills/xe-serve-serving-and-protocols/SKILL.md` |
 | `--tp`, `--pp`, P2P/host relay, command-list graphs, graph keys/invalidation, multi-slot batching | `skills/xe-serve-multi-gpu-and-graphs/SKILL.md` |
 | Adding a model architecture, checkpoint variant, tokenizer family, or conversion path | `skills/xe-serve-adding-a-model/SKILL.md` |

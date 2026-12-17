@@ -92,6 +92,7 @@ xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram
 ```
 
 > **Running DeepSeek-V4.1-Flash (`748B`/`763B`)?** Jump straight to **[`docs/HARDWARE-SETUP-GUIDE.md` §6](docs/HARDWARE-SETUP-GUIDE.md#6-deepseek-v41-flash-setup-guide-vram-ram-and-nvme)** for the exact VRAM × RAM × NVMe/SATA table and copy-paste download + launch commands — or run **`xe-serve launcher --open`** for 1-click auto-detection.
+> **Picking the right model, quant, parallelism (`--tp 2`, `--pp auto`, `--ep 2`), and flags for any Arc rig?** Follow **[`skills/xe-serve-rig-advisor/SKILL.md`](skills/xe-serve-rig-advisor/SKILL.md)**.
 
 ### 4. Connect Coding Agents Directly (OpenAI, Anthropic & Responses APIs)
 ```bash
