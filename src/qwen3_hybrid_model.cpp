@@ -1615,9 +1615,30 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
     d_mlp_act_   = l0_.alloc_device(M * per.mlp_act, 64);
     d_mlp_out_   = l0_.alloc_device(M * per.mlp_out, 64);
     if (is_exl3_) {
-        d_exl3_a_f16_ = l0_.alloc_device(std::max<size_t>(M, (size_t)kQ3MaxVerifyRows) * exl3_dims.max_k * 2, 64);
-        d_exl3_part_out_ = l0_.alloc_device(M * (size_t)exl3_dims.max_part_n * 2, 64);
-        exl3_part_out_rows_ = M;
+        // Shrink the prefill-only EXL3 activation / staging buffers when every loaded part is handled by the INT8 strip
+        // prefill path (bits2 <= 10 under the Auto/Int8 policy with strips enabled): chunks >= 256 rows never use
+        // these buffers, legacy prefill only runs below 256 rows, and decode/verify + the lm_head need at most
+        // max(kQ3MaxVerifyRows, max_decode_batch_) rows. The saved VRAM goes to the KV cache / drafter headroom.
+        size_t exl3_rows = M;
+        if (exl3_dp_enabled_ && exl3_dp_int8_ && exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16) {
+            bool all_i8_strip = true;
+            const auto note_part = [&](const Q3PackedLinear& lin) {
+                for (const auto& part : lin.exl3_parts) {
+                    if (!exl3_valid_bits2(part.bits2) || part.bits2 > 10 || !exl3_dp_shape_ok(part.N, part.K)) all_i8_strip = false;
+                }
+            };
+            const auto note_layer = [&](const Q3LayerWeights& lw) {
+                note_part(lw.in_proj_qkvz); note_part(lw.in_proj_ab); note_part(lw.gdn_out_proj);
+                note_part(lw.qkv_gate_proj); note_part(lw.attn_o_proj);
+                note_part(lw.mlp_gate_up); note_part(lw.mlp_down);
+            };
+            for (const auto& lw : layers_) note_layer(lw);
+            note_layer(mtp_layer_);
+            if (all_i8_strip) exl3_rows = std::max<size_t>({256u, (size_t)kQ3MaxVerifyRows, (size_t)max_decode_batch_});
+        }
+        d_exl3_a_f16_ = l0_.alloc_device(std::max<size_t>(exl3_rows, (size_t)kQ3MaxVerifyRows) * exl3_dims.max_k * 2, 64);
+        d_exl3_part_out_ = l0_.alloc_device(exl3_rows * (size_t)exl3_dims.max_part_n * 2, 64);
+        exl3_part_out_rows_ = exl3_rows;
         if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
             d_exl3_sx_ = l0_.alloc_device(M * (size_t)(exl3_dims.max_k / 128) * sizeof(float), 64);
             d_exl3_xhat_ = l0_.alloc_device(M * sizeof(float), 64);
