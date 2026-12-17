@@ -4,12 +4,12 @@
 #pragma once
 // Single source of the release version shown by --version, /health, /v1/capabilities and the
 // update check. Keep in sync with project(VERSION) in CMakeLists.txt.
-#define XE_SERVE_VERSION "0.16.0-rc.1"
+#define XE_SERVE_VERSION "0.16.0"
 
 // Kernel pack this binary is built for. Keep equal to KERNEL_PACK_VERSION / KERNELS_SHA256 in
 // install.sh (tests/audit_static.py enforces it). The binary does not verify the pack at runtime;
 // these values describe the compatible pack, not the files on disk.
-#define XE_SERVE_KERNEL_PACK_VERSION "v0.16.0-rc.1"
+#define XE_SERVE_KERNEL_PACK_VERSION "v0.16.0"
 #define XE_SERVE_KERNEL_PACK_SHA256 "426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899"
 #define XE_SERVE_KERNEL_PACK_SCHEMA 1
 

@@ -1,23 +1,23 @@
-# Upgrade Guide: `xe-serve v0.16.0-rc.1`
+# Upgrade Guide: `xe-serve v0.16.0`
 
 Plain-English upgrade guide for humans and coding agents.
 
-> **Pre-release (`v0.16.0-rc.1`) — new kernel pack required:** `99` required files (`33` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`, `102` total with optional `qwen3_verify_shared_kv`; `0 B` spill on `bmg_g21` & `bmg_g31`), SHA-256 `426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899`. A `v0.15.0` or older pack fails closed cleanly. Docker `:latest` remains on `v0.15.0` until stable `v0.16.0`.
+> **New kernel pack required:** `99` required files (`33` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`, `102` total with optional `qwen3_verify_shared_kv`; `0 B` spill on `bmg_g21` & `bmg_g31`), SHA-256 `426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899`. A `v0.15.0` or older pack fails closed cleanly.
 
 ## 1. How to Upgrade (Native or Docker)
 
 ```bash
-# Native Linux (downloads the verified 99-required-file v0.16.0-rc.1 kernel pack & compiles binary)
+# Native Linux (downloads the verified 99-required-file v0.16.0 kernel pack & compiles binary)
 git pull --ff-only && ./install.sh --install-bin
-xe-serve --version   # xe-serve 0.16.0-rc.1
+xe-serve --version   # xe-serve 0.16.0
 
-# Docker (GHCR pre-release tag — :latest stays on v0.15.0)
-docker pull ghcr.io/sergiiob/xe-serve:v0.16.0-rc.1
+# Docker (GHCR)
+docker pull ghcr.io/sergiiob/xe-serve:v0.16.0
 ```
 
 ---
 
-## 2. What Ships in `v0.16.0-rc.1`
+## 2. What Ships in `v0.16.0`
 
 1. **GLM-5.3-Flash (`318B`, `glm5_next`) native engine:**
    - Full hybrid KDA + NoPE MLA/DSA + mHC Sinkhorn architecture with EXL3 `mul1` & FP8 loaders, GLM tool calling, `--pp auto` & `--ep 2`, Compact Arena (`-1.70 GiB` prefill scratch, `0` loan evictions at `16K`), wide prefill (`--prefill-chunk` up to `32768`, chunkwise WY XMX KDA, XMX mHC, P2P stage hand-off), and lossless Layer-45 MTP (`--mtp-weights` / `--mtp-k 2`, `tools/extract_glm5_mtp_sidecar.py`) + SoloSpec (`ndiff = 0`).
