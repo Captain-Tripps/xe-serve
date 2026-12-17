@@ -270,6 +270,46 @@ void NemotronHEngine::read_verify_top64_and_mass(int row, float temperature, Gpu
     top64_and_mass_of_row(static_cast<float*>(d_vlogits_) + (size_t)row * cfg_.vocab_size, temperature, out);
 }
 
+void NemotronHEngine::read_verify_topk_batch(int n_rows, int K, float* out_val, int* out_idx) {
+    if (verify_m_ == 0 || n_rows < 1 || n_rows > verify_m_) nv_fail("read_verify_topk_batch n_rows outside the pending verify");
+    if (K < 1 || K > 64) nv_fail("read_verify_topk_batch needs K in [1, 64]");
+    const int num_wg = 128;
+    for (int r = 0; r < n_rows; ++r) {
+        void* logits = static_cast<float*>(d_vlogits_) + (size_t)r * cfg_.vocab_size;
+        l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, logits, d_topk_part_val_, d_topk_part_idx_,
+                   cfg_.vocab_size, K, num_wg);
+        l0_.launch(k_topk_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+                   num_wg * K, K, cfg_.vocab_size);
+        l0_.d2h(out_val + (size_t)r * (size_t)K, d_topk_val_, (size_t)K * 4);
+        l0_.d2h(out_idx + (size_t)r * (size_t)K, d_topk_idx_, (size_t)K * 4);
+    }
+    l0_.sync();
+}
+
+void NemotronHEngine::read_verify_top64_and_mass_batch(int n_rows, float temperature, GpuTop64Mass* out) {
+    if (verify_m_ == 0 || n_rows < 1 || n_rows > verify_m_) nv_fail("read_verify_top64_and_mass_batch n_rows outside the pending verify");
+    constexpr int K = GpuTop64Mass::K, num_wg = GpuTop64Mass::kMassWorkGroups;
+    std::vector<float> mass_out((size_t)n_rows * 2u, 0.0f);
+    for (int r = 0; r < n_rows; ++r) {
+        void* logits = static_cast<float*>(d_vlogits_) + (size_t)r * cfg_.vocab_size;
+        l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, logits, d_topk_part_val_, d_topk_part_idx_,
+                   cfg_.vocab_size, K, num_wg);
+        l0_.launch(k_topk_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+                   num_wg * K, K, cfg_.vocab_size);
+        l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u, logits, d_topk_val_, d_mass_part_, cfg_.vocab_size,
+                   temperature);
+        l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_mass_part_, d_mass_, num_wg);
+        l0_.d2h(out[r].val, d_topk_val_, (size_t)K * 4);
+        l0_.d2h(out[r].idx, d_topk_idx_, (size_t)K * 4);
+        l0_.d2h(mass_out.data() + (size_t)r * 2u, d_mass_, 8);
+    }
+    l0_.sync();
+    for (int r = 0; r < n_rows; ++r) {
+        out[r].mass = mass_out[(size_t)r * 2u];
+        out[r].row_has_nan = mass_out[(size_t)r * 2u + 1u] != 0.0f;
+    }
+}
+
 std::vector<uint8_t> NemotronHEngine::read_recurrent_state() {
     const size_t cs = (size_t)(cfg_.conv_kernel - 1) * cfg_.mamba_conv_dim() * 2;
     const size_t ss = (size_t)cfg_.mamba_inner() * cfg_.ssm_state_size * 4;

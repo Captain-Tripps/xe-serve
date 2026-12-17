@@ -7,6 +7,7 @@
 #include "glm5_host_tier.hpp"
 #include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
+#include "exl3_cpu_cold_moe.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "qwen4_exl3.hpp"
@@ -757,6 +758,18 @@ struct Glm5NextModel::Impl {
     bool cold_pop_live_ = false;
     Glm5HostTierMode host_tier_mode_ = Glm5HostTierMode::Auto;
     Glm5HostTierPolicy host_tier_;
+    Glm5FreqTable expert_freq_;
+    int cpu_cold_max_ = 0;   // XE_GLM5_CPU_COLD=0..8 (0 = off; portable self-tuning AVX2 CPU-in-RAM offload)
+    std::unique_ptr<Exl3CpuColdMoePool> cpu_cold_pool_;
+    Exl3CpuColdStats cpu_cold_stats_{};
+    double cpu_cold_ms_est_ = 2.2;
+    uint16_t* h_x_cpu_ = nullptr;
+    float* h_cpu_acc_ = nullptr;
+    void* d_cpu_acc_ = nullptr;
+    size_t d_cpu_acc_bytes_ = 0;
+    std::vector<Exl3CpuColdTask> cpu_cold_tasks_;
+    std::vector<int> moe_cpu_hosts_;
+    std::vector<int> moe_busy_hosts_;
     std::vector<HostSlot> host_slots;
     static constexpr int kHostChunkSlots = 256;
     std::vector<uint8_t*> host_chunks;
@@ -1087,6 +1100,7 @@ struct Glm5NextModel::Impl {
         swap_v2_ = glm5_parse_swap_v2(std::getenv("XE_GLM5_SWAP_V2")) != 0;
         cold_pipe_ = glm5_parse_cold_pipe(std::getenv("XE_GLM5_COLD_PIPE")) != 0;
         cold_stream_ = glm5_parse_cold_stream(std::getenv("XE_GLM5_COLD_STREAM")) != 0;
+        cpu_cold_max_ = exl3_cpu_cold_parse_max("XE_GLM5_CPU_COLD", std::getenv("XE_GLM5_CPU_COLD"), 0);
         mtp_norm_mode_ = glm5_mtp_parse_norm_mode(std::getenv("XE_GLM5_MTP_NORM"));
         mtp_norm_target_ = glm5_mtp_norm_target(mtp_norm_mode_);
         mtp_norm_recurrent_ = glm5_mtp_norm_recurrent(mtp_norm_mode_);
@@ -1113,8 +1127,25 @@ struct Glm5NextModel::Impl {
                          use_bcs ? "on" : "off", gpu_repack_ok ? "on" : "off",
                          swap_v2_ ? "on" : "off", cold_pipe_ ? "on" : "off");
         }
+        if (log_stats && cpu_cold_stats_.jobs > 0) {
+            std::fprintf(stderr,
+                         "[glm5_next] stage=[%d,%d) cpu_cold: jobs=%llu experts=%llu pairs=%llu "
+                         "total_cpu=%.1f ms avg_ms_per_exp=%.2f\n",
+                         lb, le, (unsigned long long)cpu_cold_stats_.jobs,
+                         (unsigned long long)cpu_cold_stats_.expert_tasks,
+                         (unsigned long long)cpu_cold_stats_.pair_rows,
+                         cpu_cold_stats_.total_cpu_ms,
+                         cpu_cold_stats_.expert_tasks ? cpu_cold_stats_.total_cpu_ms / (double)cpu_cold_stats_.expert_tasks : 0.0);
+        }
+        if (cpu_cold_pool_) {
+            cpu_cold_pool_->drain_noexcept();
+            cpu_cold_pool_.reset();
+        }
         if (use_bcs) rt.sync_bcs();
         rt.sync();
+        if (h_x_cpu_) { rt.free_host(h_x_cpu_); h_x_cpu_ = nullptr; }
+        if (h_cpu_acc_) { rt.free_host(h_cpu_acc_); h_cpu_acc_ = nullptr; }
+        if (d_cpu_acc_) { rt.free_device(d_cpu_acc_, d_cpu_acc_bytes_); d_cpu_acc_ = nullptr; d_cpu_acc_bytes_ = 0; }
         if (router_pool) {
             if (router_ev) zeEventDestroy(router_ev);
             if (router_ev_spare) zeEventDestroy(router_ev_spare);
@@ -1212,12 +1243,12 @@ struct Glm5NextModel::Impl {
         k_.moe_accum_block = kd("dsv41_moe_accum_block_bf16");
         k_.moe_finish_bf16 = kd("dsv41_moe_finish_bf16");
         k_.moe_combine = kd128("dsv41_moe_combine");
+        k_.moe_combine_f32 = rt.try_get_kernel(mod_ds, "dsv41_moe_combine_f32");
+        k_.ep_reduce = rt.try_get_kernel(mod_ds, "dsv41_ep2_reduce_f32");
         if (ep_size_ > 1) {
             // Zero-new-kernel --ep 2: reuse the four silicon-verified DeepSeek-V4.1 EP kernels from the same pack.
-            k_.moe_combine_f32 = rt.try_get_kernel(mod_ds, "dsv41_moe_combine_f32");
             k_.ep_ar_small = rt.try_get_kernel(mod_ds, "dsv41_ep2_ar_small_f32");
             k_.ep_barrier = rt.try_get_kernel(mod_ds, "dsv41_ep2_barrier_peer");
-            k_.ep_reduce = rt.try_get_kernel(mod_ds, "dsv41_ep2_reduce_f32");
             need(k_.moe_combine_f32 && k_.ep_ar_small && k_.ep_barrier && k_.ep_reduce,
                  "--ep 2 needs kernels dsv41_moe_combine_f32, dsv41_ep2_ar_small_f32, dsv41_ep2_barrier_peer and "
                  "dsv41_ep2_reduce_f32 (rebuild the kernel pack with kernels/build_all.sh)");
@@ -1660,6 +1691,7 @@ struct Glm5NextModel::Impl {
             }
         }
         dev_slot_map.reserve((size_t)slots * 2);
+        expert_freq_.reset((size_t)cfg.layers * (size_t)std::max(1, cfg.routed_experts));
 
         h_raw_lane_bytes_ = (uint64_t)stage_cap_slots * slab_slot_stride;
         h_raw_stage_bytes = h_raw_lane_bytes_ * (uint64_t)h_raw_lanes_;
@@ -1701,6 +1733,22 @@ struct Glm5NextModel::Impl {
                      reserve_slots,
                      use_bcs ? "on" : "off", gpu_repack_ok ? "on" : "off",
                      swap_v2_ ? "on" : "off", cold_pipe_ ? "on" : "off", h_raw_lanes_);
+
+        if (cpu_cold_max_ > 0 && exl3 && host_cap_slots > 0 && k_.moe_combine_f32 && k_.ep_reduce &&
+            k_.moe_finish_bf16 && (cfg.hidden % 256 == 0) && (cfg.moe_intermediate % 128 == 0)) {
+            const int nt = std::max(1, exl3_cpu_cold_default_threads() / std::max(1, ep_size_));
+            cpu_cold_pool_ = std::make_unique<Exl3CpuColdMoePool>(
+                cfg.hidden, cfg.moe_intermediate, nt, kExl3CpuColdMaxTokens, kExl3CpuColdMaxPairs,
+                Exl3CpuColdIsa::Auto);
+            h_x_cpu_ = static_cast<uint16_t*>(
+                rt.alloc_host((size_t)kExl3CpuColdMaxTokens * (size_t)cfg.hidden * 2u, 64));
+            d_cpu_acc_bytes_ = (size_t)kExl3CpuColdMaxTokens * (size_t)cfg.hidden * 4u;
+            h_cpu_acc_ = static_cast<float*>(rt.alloc_host(d_cpu_acc_bytes_, 64));
+            d_cpu_acc_ = rt.alloc_device(d_cpu_acc_bytes_, 64);
+            std::fprintf(stderr,
+                         "[glm5_next] stage=[%d,%d) cpu_cold: enabled (max=%d/layer, threads=%d, isa=%s)\n",
+                         lb, le, cpu_cold_max_, nt, exl3_cpu_cold_isa_name(cpu_cold_pool_->isa()));
+        }
     }
 
     // Thread-safe cold expert read straight into a staging slot (raw trellis for GPU repack, or CPU-packed fallback).
@@ -1788,9 +1836,10 @@ struct Glm5NextModel::Impl {
             return busy_host_slots.count(s) || host_inflight_.count(s) || host_pop_inflight_.count(s);
         };
         auto pick = [&]() {
-            return glm5_choose_slot(host_cap_slots, host_free_cursor, is_busy,
-                                    [&](int s) { return host_slots[(size_t)s].occupied; },
-                                    [&](int s) { return host_slots[(size_t)s].tick; });
+            return glm5_choose_slot_lfu(host_cap_slots, host_free_cursor, is_busy,
+                                        [&](int s) { return host_slots[(size_t)s].occupied; },
+                                        [&](int s) { return expert_freq_.get(host_slots[(size_t)s].key); },
+                                        [&](int s) { return host_slots[(size_t)s].tick; });
         };
         Glm5SlotPick p = pick();
         if (p.slot < 0 && (host_inflight_.size() || host_pop_inflight_.size() || cold_pop_live_ || bcs_demote_live)) {
@@ -1857,8 +1906,9 @@ struct Glm5NextModel::Impl {
             return reserved_slots.count(s) || pinned_keys.count(slab_slots[(size_t)s].key) != 0;
         };
         const auto occupied = [&](int s) { return slab_slots[(size_t)s].occupied; };
+        const auto freq = [&](int s) { return expert_freq_.get(slab_slots[(size_t)s].key); };
         const auto tick = [&](int s) { return slab_slots[(size_t)s].tick; };
-        const Glm5SlotPick p = glm5_choose_slot(cap, slab_free_cursor, busy, occupied, tick);
+        const Glm5SlotPick p = glm5_choose_slot_lfu(cap, slab_free_cursor, busy, occupied, freq, tick);
         if (p.slot < 0) {
             throw std::runtime_error("Fail-closed glm5_next: all VRAM expert slab slots are protected; cannot allocate");
         }
@@ -2858,7 +2908,7 @@ struct Glm5NextModel::Impl {
             push(P * I * 2);                          // moe_gp
             push(P * I * 2);                          // moe_up
             push(P * I * 2);                          // moe_a_d
-            push((P + (ep_size_ > 1 ? 1u : 0u)) * (size_t)H * 2); // moe_yp (+all-zero combine sentinel row for --ep 2)
+            push((P + 1u) * (size_t)H * 2); // moe_yp (+all-zero combine sentinel row for --ep 2 / cpu_cold)
             push(P * 4);                              // moe_tok
             push(P * 4);                              // moe_pw
             push(P * 4);                              // moe_ord
@@ -3201,7 +3251,11 @@ struct Glm5NextModel::Impl {
         };
         const std::vector<int> cands = glm5_hottest_slots(
             host_cap_slots, (int)target_slots.size(),
-            [&](int hs) { return host_slots[(size_t)hs].tick; }, eligible);
+            [&](int hs) {
+                const HostSlot& h = host_slots[(size_t)hs];
+                return ((uint64_t)expert_freq_.get(h.key) << 40) | (h.tick & ((1ULL << 40) - 1ULL));
+            },
+            eligible);
         if (cands.empty()) return;
         if (use_bcs) {
             finish_bcs_demote();
@@ -4200,6 +4254,11 @@ struct Glm5NextModel::Impl {
         auto* w_p = static_cast<float*>(route_w_h);
         rt.d2h(ids_p, route_ids, (size_t)P * 4);
         rt.d2h(w_p, route_w, (size_t)P * 4);
+        const bool cpu_cold_eligible =
+            cpu_cold_pool_ != nullptr && exl3 && M <= kExl3CpuColdMaxTokens && M <= kSmallRows;
+        if (cpu_cold_eligible) {
+            rt.d2h(h_x_cpu_, x, (size_t)M * (size_t)cfg.hidden * 2u);
+        }
         const bool router_async = router_ev != nullptr;
         if (router_async) {
             if (router_ev_armed) {
@@ -4260,33 +4319,130 @@ struct Glm5NextModel::Impl {
             moe_stream_slots_.clear();
             moe_stream_hosts_.clear();
             const bool can_stream = (stream_slots > 0) && use_bcs;
+            const int active_vram_cap = std::max(0, slab_cap_slots - loan_slots_);
+            int free_vram_left = std::max(0, active_vram_cap - (int)dev_slot_map.size());
+            int promoted_displacements = 0;
+            bool min_vram_freq_ready = false;
+            uint32_t min_vram_freq = 0;
+            // First pass: register VRAM hits and pin their keys before any LFU victim scan.
+            hit_keys_.clear();
             for (int e : moe_uniq_) {
                 const uint64_t key = expert_key(layer, e, E);
                 if (dev_slot_map.find(key) != dev_slot_map.end()) {
+                    expert_freq_.note_hit(key);
+                    hit_keys_.insert(key);
                     moe_hit_.push_back(e);
-                    continue;
                 }
+            }
+            for (int e : moe_uniq_) {
+                const uint64_t key = expert_key(layer, e, E);
+                if (hit_keys_.count(key)) continue;
                 auto hit = can_stream ? host_slot_map.find(key) : host_slot_map.end();
-                bool promote = false;
-                if (hit != host_slot_map.end() && decode_promote_ > 0) {
-                    const uint32_t hits = host_slots[(size_t)hit->second].dec_hits;
-                    promote = (hits + 1u) >= (uint32_t)decode_promote_;
-                }
-                if (hit != host_slot_map.end() && !promote && (int)moe_stream_hosts_.size() < stream_slots) {
-                    moe_stream_slots_.push_back(e);
-                    moe_stream_hosts_.push_back(hit->second);
-                    HostSlot& h = host_slots[(size_t)hit->second];
-                    if (h.dec_hits < UINT32_MAX) ++h.dec_hits;
+                if (hit != host_slot_map.end()) {
+                    const uint32_t cand_freq = expert_freq_.note_hit(key);
+                    bool promote = false;
+                    if (free_vram_left > 0) {
+                        promote = true;
+                    } else if (decode_promote_ > 0 && promoted_displacements < 2 &&
+                               (decode_promote_ == 1 || cand_freq >= (uint32_t)decode_promote_)) {
+                        if (decode_promote_ >= 2 && !min_vram_freq_ready) {
+                            min_vram_freq = glm5_min_vram_freq(
+                                active_vram_cap,
+                                [&](int s) { return hit_keys_.count(slab_slots[(size_t)s].key) != 0; },
+                                [&](int s) { return slab_slots[(size_t)s].occupied; },
+                                [&](int s) { return expert_freq_.get(slab_slots[(size_t)s].key); });
+                            min_vram_freq_ready = true;
+                        }
+                        promote = glm5_should_promote_lfu(cand_freq, min_vram_freq, false, decode_promote_);
+                    }
+                    if (!promote && (int)moe_stream_hosts_.size() < stream_slots) {
+                        moe_stream_slots_.push_back(e);
+                        moe_stream_hosts_.push_back(hit->second);
+                        HostSlot& h = host_slots[(size_t)hit->second];
+                        if (h.dec_hits < UINT32_MAX) ++h.dec_hits;
+                    } else {
+                        if (free_vram_left > 0) --free_vram_left;
+                        else ++promoted_displacements;
+                        moe_miss_.push_back(e);
+                    }
                 } else {
+                    expert_freq_.note_hit(key);
                     moe_miss_.push_back(e);
                 }
             }
             if ((int)(moe_hit_.size() + moe_stream_slots_.size() + moe_miss_.size()) <= slab_cap_slots + stream_slots) {
+                // Optional portable CPU-in-RAM EXL3 offload: peel off an optimal subset of RAM-hit experts
+                // onto host AVX2 workers overlapped with GPU VRAM-hit compute + remaining BCS transfers.
+                cpu_cold_tasks_.clear();
+                moe_cpu_hosts_.clear();
+                if (cpu_cold_eligible && !moe_stream_hosts_.empty() && !bcs_demote_live && !cold_pop_live_) {
+                    const double bcs_ms_est =
+                        ((double)slab_slot_stride / (1024.0 * 1024.0 * 1024.0)) / 12.0 * 1000.0;
+                    const int want_cpu = exl3_cpu_cold_pick_count(
+                        (int)moe_stream_hosts_.size(), cpu_cold_max_, cpu_cold_ms_est_, bcs_ms_est);
+                    if (want_cpu > 0) {
+                        std::vector<int> keep_e;
+                        std::vector<int> keep_h;
+                        keep_e.reserve(moe_stream_slots_.size());
+                        keep_h.reserve(moe_stream_hosts_.size());
+                        for (size_t i = 0; i < moe_stream_hosts_.size(); ++i) {
+                            const int e = moe_stream_slots_[i];
+                            const int hs = moe_stream_hosts_[i];
+                            const HostSlot& h = host_slots[(size_t)hs];
+                            const int nr = moe_off_[(size_t)e + 1] - moe_off_[(size_t)e];
+                            const bool ok = (int)cpu_cold_tasks_.size() < want_cpu &&
+                                            nr >= 1 && nr <= kExl3CpuColdMaxRowsPerExpert &&
+                                            !host_inflight_.count(hs) && !host_pop_inflight_.count(hs) &&
+                                            h.kind == G5Linear::Kind::EXL3 &&
+                                            exl3_cpu_cold_bits2_supported(h.g_bits2) &&
+                                            exl3_cpu_cold_bits2_supported(h.u_bits2) &&
+                                            exl3_cpu_cold_bits2_supported(h.d_bits2);
+                            if (ok) {
+                                Exl3CpuColdTask t{};
+                                t.slot = host_slot_ptr(hs);
+                                t.off = {slab_off_g_w, slab_off_g_aux, slab_off_g_svh,
+                                         slab_off_u_w, slab_off_u_aux, slab_off_u_svh,
+                                         slab_off_d_w, slab_off_d_aux, slab_off_d_svh};
+                                t.bits2 = {h.g_bits2, h.u_bits2, h.d_bits2};
+                                t.n_rows = nr;
+                                for (int r = 0; r < nr; ++r) {
+                                    const int p_orig = moe_flat_[(size_t)(moe_off_[(size_t)e] + r)];
+                                    t.rows[(size_t)r] = p_orig / topk;
+                                    t.weights[(size_t)r] = w_p[p_orig];
+                                }
+                                cpu_cold_tasks_.push_back(t);
+                                moe_cpu_hosts_.push_back(hs);
+                                host_slots[(size_t)hs].tick = ++expert_tick;
+                                ++stat_host_hits;
+                            } else {
+                                keep_e.push_back(e);
+                                keep_h.push_back(hs);
+                            }
+                        }
+                        if (!cpu_cold_tasks_.empty()) {
+                            moe_stream_slots_.swap(keep_e);
+                            moe_stream_hosts_.swap(keep_h);
+                        }
+                    }
+                }
+                struct CpuColdGuard {
+                    Exl3CpuColdMoePool* p = nullptr;
+                    ~CpuColdGuard() { if (p) p->drain_noexcept(); }
+                } cpu_guard;
+                const bool use_cpu_cold = !cpu_cold_tasks_.empty();
+                if (use_cpu_cold) {
+                    std::memset(h_cpu_acc_, 0, (size_t)M * (size_t)cfg.hidden * 4u);
+                    cpu_cold_pool_->submit_async(h_x_cpu_, M, cpu_cold_tasks_.data(), (int)cpu_cold_tasks_.size(),
+                                                 cfg.swiglu_limit, h_cpu_acc_);
+                    cpu_guard.p = cpu_cold_pool_.get();
+                }
+
                 moe_ordered_.clear();
                 moe_ordered_.insert(moe_ordered_.end(), moe_hit_.begin(), moe_hit_.end());
                 moe_ordered_.insert(moe_ordered_.end(), moe_stream_slots_.begin(), moe_stream_slots_.end());
                 moe_ordered_.insert(moe_ordered_.end(), moe_miss_.begin(), moe_miss_.end());
                 moe_first_.resize(moe_ordered_.size() + 1);
+                moe_pair_pos_.assign((size_t)P, -1);
                 int p_cur = 0;
                 for (size_t ei = 0; ei < moe_ordered_.size(); ++ei) {
                     moe_first_[ei] = p_cur;
@@ -4304,12 +4460,14 @@ struct Glm5NextModel::Impl {
                 for (int e : moe_uniq_) {
                     for (int idx = moe_off_[(size_t)e]; idx < moe_off_[(size_t)e + 1]; ++idx) {
                         const int p_orig = moe_flat_[(size_t)idx];
+                        const int pos = moe_pair_pos_[(size_t)p_orig];
+                        if (pos < 0) continue;   // handled on CPU
                         const int tok = p_orig / topk;
-                        h_moe_ord[tok * topk + moe_tok_ord_pos_[(size_t)tok]++] = moe_pair_pos_[(size_t)p_orig];
+                        h_moe_ord[tok * topk + moe_tok_ord_pos_[(size_t)tok]++] = pos;
                     }
                 }
-                if (ep_layer()) {
-                    // Local pairs are 0..p_cur-1; every unowned slot points at the all-zero row p_cur of moe_yp.
+                if (ep_layer() || use_cpu_cold) {
+                    // GPU pairs are 0..p_cur-1; unowned (--ep 2) or CPU-offloaded slots point at the all-zero row p_cur.
                     for (int t = 0; t < M; ++t)
                         for (int j = moe_tok_ord_pos_[(size_t)t]; j < topk; ++j)
                             h_moe_ord[t * topk + j] = p_cur;
@@ -4319,9 +4477,11 @@ struct Glm5NextModel::Impl {
                     }
                     rt.memset_zero((uint8_t*)moe_yp + (size_t)p_cur * (size_t)cfg.hidden * 2, (size_t)cfg.hidden * 2);
                 }
-                rt.h2d(moe_tok, h_moe_tok, (size_t)P * 4);
-                rt.h2d(moe_pw, h_moe_pw, (size_t)P * 4);
-                rt.h2d(moe_ord, h_moe_ord, (size_t)P * 4);
+                if (!moe_ordered_.empty()) {
+                    rt.h2d(moe_tok, h_moe_tok, (size_t)P * 4);
+                    rt.h2d(moe_pw, h_moe_pw, (size_t)P * 4);
+                    rt.h2d(moe_ord, h_moe_ord, (size_t)P * 4);
+                }
 
                 ++gpu_dispatch_epoch;
                 hit_keys_.clear();
@@ -4403,10 +4563,39 @@ struct Glm5NextModel::Impl {
                     run_wave_slots(moe_hit_.size(), moe_hit_.size() + moe_stream_hosts_.size(), moe_stream_slots_);
                 }
                 if (!moe_miss_.empty()) {
-                    prepare_expert_batch(layer, moe_miss_, moe_miss_slots_, &hit_keys_);
+                    const std::vector<int>* busy_hosts = &moe_stream_hosts_;
+                    if (use_cpu_cold) {
+                        moe_busy_hosts_ = moe_stream_hosts_;
+                        moe_busy_hosts_.insert(moe_busy_hosts_.end(), moe_cpu_hosts_.begin(), moe_cpu_hosts_.end());
+                        busy_hosts = &moe_busy_hosts_;
+                    }
+                    prepare_expert_batch(layer, moe_miss_, moe_miss_slots_, &hit_keys_, busy_hosts);
                     run_wave_slots(moe_hit_.size() + moe_stream_hosts_.size(), moe_ordered_.size(), moe_miss_slots_);
                 }
-                if (ep_layer()) {
+                if (use_cpu_cold) {
+                    cpu_cold_pool_->wait(&cpu_cold_stats_);
+                    cpu_guard.p = nullptr;
+                    if (cpu_cold_stats_.last_cpu_ms > 0.0 && !cpu_cold_tasks_.empty()) {
+                        const double sample = cpu_cold_stats_.last_cpu_ms / (double)cpu_cold_tasks_.size();
+                        cpu_cold_ms_est_ = 0.8 * cpu_cold_ms_est_ + 0.2 * sample;
+                    }
+                    if (!moe_ordered_.empty()) {
+                        rt.launch(k_.moe_combine_f32, (uint32_t)(cfg.hidden / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
+                                  moe_yp, moe_ord, moe_acc, cfg.hidden, topk);
+                    } else {
+                        rt.memset_zero(moe_acc, (size_t)M * (size_t)cfg.hidden * 4u);
+                    }
+                    const int n_elems = M * cfg.hidden;
+                    rt.h2d(d_cpu_acc_, h_cpu_acc_, (size_t)n_elems * 4u);
+                    const uint32_t gx = (uint32_t)(((size_t)(n_elems >> 2) + 255u) / 256u);
+                    rt.launch(k_.ep_reduce, gx, 1u, 1u, 256u, 1u, 1u, moe_acc, d_cpu_acc_, n_elems, 0);
+                    if (ep_layer()) {
+                        ep_allreduce_routed(moe_acc, x4, out, M);
+                    } else {
+                        rt.launch(k_.moe_finish_bf16, (uint32_t)((cfg.hidden + 15) / 16), (uint32_t)M, 1u, 16u, 1u, 1u,
+                                  moe_acc, x4, out, M, cfg.hidden);
+                    }
+                } else if (ep_layer()) {
                     // Local routed partial in FP32 (sentinel row p_cur reads as exact zero), pair AllReduce, then shared
                     // expert added once -> BF16 out identically on both ranks.
                     rt.launch(k_.moe_combine_f32, (uint32_t)(cfg.hidden / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
@@ -6153,11 +6342,11 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
                                                              r == 0 ? nullptr : runtimes_.front()->context_));
             runtimes_.back()->force_spirv_ = opt.force_spirv;
         }
-        // Pure Expert Parallelism: both ranks run the full layer stack with interleaved routed-expert shards. The host
-        // expert-tier budget splits 50/50 across the ranks (each owns half of the routed experts, no duplication);
-        // rank 0 additionally owns lm_head and the layer-N NextN draft block, rank 1 skips both.
+        // Pure Expert Parallelism: both ranks run the full layer stack with interleaved routed-expert shards.
+        // Rank 0 owns lm_head and (when enabled) the layer-N NextN draft block, so it has fewer VRAM expert slots
+        // than rank 1; balance the host RAM budget across ranks to equalize VRAM+RAM residency with exact sum.
         const uint64_t host_total = opt.host_budget_bytes > 0 ? opt.host_budget_bytes : opt.model.expert_host_bytes;
-        const uint64_t host_each = glm5_ep_host_budget_per_rank(host_total, 2);
+        const bool rank0_has_mtp = !opt.model.mtp_disable && (!opt.model.mtp_weights_dir.empty() || cfg.has_mtp());
         ep_peer_.size = 2;
         ep_peer_.p2p = L0Runtime::can_access_peer(*runtimes_[0], *runtimes_[1]);
         if (const char* e = std::getenv("XE_PP_NO_P2P"); e && *e && std::string(e) != "0") ep_peer_.p2p = false;
@@ -6169,7 +6358,7 @@ Glm5NextPipeline::Glm5NextPipeline(const std::string& model_dir, const Glm5NextP
             mo.ep_size = 2;
             mo.ep_rank = r;
             mo.ep_peer = &ep_peer_;
-            mo.expert_host_bytes = host_each;
+            mo.expert_host_bytes = glm5_ep2_host_budget_for_rank(host_total, r, rank0_has_mtp);
             mo.host_tier_disabled = opt.host_tier_disabled || opt.model.host_tier_disabled;
             if (r == 1) {
                 // Rank 0 owns lm_head and the layer-N NextN draft block; rank 1 keeps all VRAM for its expert shard.

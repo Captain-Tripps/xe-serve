@@ -174,6 +174,14 @@ inline uint64_t glm5_ep_host_budget_per_rank(uint64_t total_host_bytes, int ep_s
     if (ep_size < 1) throw std::runtime_error("Fail-closed: glm5_next ep_size must be >= 1");
     return total_host_bytes / (uint64_t)ep_size;
 }
+// EP2 host RAM balance: rank 0 holds lm_head (+ layer-N NextN MTP when enabled), leaving fewer VRAM
+// expert slots than rank 1. Skewing host RAM toward rank 0 equalizes VRAM+RAM coverage across ranks
+// while keeping the sum exact.
+inline uint64_t glm5_ep2_host_budget_for_rank(uint64_t total_host_bytes, int rank, bool rank0_has_mtp) {
+    if (rank != 0 && rank != 1) throw std::runtime_error("Fail-closed: glm5_next EP2 rank must be 0 or 1");
+    const uint64_t r0 = (total_host_bytes * (rank0_has_mtp ? 535ull : 512ull)) / 1000ull;
+    return rank == 0 ? r0 : (total_host_bytes - r0);
+}
 // --ep wins over XE_GLM5_EP (GLM-5.3's own alias), which wins over XE_DSV41_EP; only 1 and 2 are accepted.
 inline int glm5_ep_parse_flag(const std::string& flag, const char* glm5_env, const char* dsv41_env) {
     if (!flag.empty()) return dsv41_ep_parse_value(flag, "--ep");

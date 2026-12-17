@@ -28,6 +28,7 @@
 #include "dsv41_residency_ext.hpp"
 #include "dsv41_sa_split.hpp"
 #include "dsv41_spec_hybrid.hpp"
+#include "exl3_cpu_cold_moe.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "exl3_dense_prefill.hpp"
 #include "l0_runtime.hpp"
@@ -749,12 +750,25 @@ private:
     bool dec_host_tie_ = false;
     bool prefill_stream_ = true;
     float cold_weight_floor_ = 0.0f;
+    int cpu_cold_max_ = 0;   // XE_DSV41_CPU_COLD=0..8 (0 = off; portable self-tuning AVX2 CPU-in-RAM offload)
+    std::unique_ptr<Exl3CpuColdMoePool> cpu_cold_pool_;
+    Exl3CpuColdStats cpu_cold_stats_{};
+    double cpu_cold_ms_est_ = 3.2;
+    uint16_t* h_x_cpu_ = nullptr;
+    float* h_cpu_acc_ = nullptr;
+    void* d_cpu_acc_ = nullptr;
+    size_t d_cpu_acc_bytes_ = 0;
+    std::vector<Exl3CpuColdTask> cpu_cold_tasks_;
     // Copy-engine events of the probation -> RAM copies of streamed cold experts (ensure_resident): the copy engine
     // waits on kEvColdRepack, which the compute list signals after the repacks; the last copy signals kEvColdSaved.
     // cold_save_live_: such a batch is queued and its events may not be reset before kEvColdSaved is signalled.
     // kEvRehydrate: the last RAM -> VRAM copy of a loan rehydration (end_prefill_loan); the compute list waits on it.
-    static constexpr uint32_t kEvColdRepack = 7, kEvColdSaved = 8, kEvRehydrate = 9, kCopyEvents = 10;
+    // kEvProbBank0..1 / kEvPromBank0..1: 2-bank ping-pong probation events for zero-drain prefill tail-streaming.
+    static constexpr uint32_t kEvColdRepack = 7, kEvColdSaved = 8, kEvRehydrate = 9,
+                              kEvProbBank0 = 10, kEvProbBank1 = 11, kEvPromBank0 = 12, kEvPromBank1 = 13,
+                              kCopyEvents = 14;
     bool cold_save_live_ = false;
+    bool prob_bank_live_[2] = {false, false};
     // XE_DSV41_DEC_STRIPE_KB (0 = auto), XE_DSPARK_PIN_VRAM and XE_DSV41_LOAN_REHYDRATE (src/dsv41_residency_ext.hpp),
     // read once at construction.
     size_t dec_stripe_fixed_ = 0;
@@ -933,12 +947,14 @@ private:
                           void* kv_out = nullptr);
     void moe(Layer& y, int l_dbg, const void* x, void* out, int S, DsExecPhase phase);
     void moe_exl3_grouped_prefill(Layer& y, const void* x, int S, int k, DsExecPhase phase, const std::vector<int>& experts,
-                                  const Dsv41MoePlan& plan, int wave_max, void* d_tok, void* d_pw, void* d_ord, void* moe_acc);
+                                  const Dsv41MoePlan& plan, int wave_max, void* d_tok, void* d_pw, void* d_ord, void* moe_acc,
+                                  size_t hit_prefix = 0, bool ping_pong = false);
     void engram(int li, void* h, int S, const std::vector<int64_t>& rows, DsEngramPrefetch* pref);
+    void drain_prob_banks();
     // new_epoch = false keeps the previous call's pins, so a second wave of the same layer cannot evict the slots an
     // earlier wave's queued kernels still read (lets that wave skip the CCS drain).
     void ensure_resident(Layer& y, const std::vector<int>& experts, std::vector<int>& slots, DsExecPhase phase, bool sync_wave,
-                         const std::function<void(size_t)>& ready_prefix = {}, bool new_epoch = true);
+                         const std::function<void(size_t)>& ready_prefix = {}, bool new_epoch = true, int prob_bank = -1);
 };
 
 

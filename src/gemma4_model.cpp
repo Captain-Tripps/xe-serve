@@ -2204,11 +2204,34 @@ void Gemma4Engine::moe_cache_prefill(const Gemma4LayerWeights& lw, int M) {
         plans.push_back(std::move(pl));
     } else {
         if (!hits.empty()) { Plan pl; pl.experts = hits; pl.slots = hit_slots; plans.push_back(std::move(pl)); }
-        for (size_t i = 0; i < miss.size(); i += (size_t)K) {
-            const std::vector<int> block(miss.begin() + i, miss.begin() + std::min(miss.size(), i + (size_t)K));
+        // Zero-Belady prefill streaming: populate genuinely empty VRAM slots first, then stream any
+        // remaining misses through only the coldest streaming bank (<= 25% of K, widened only if needed
+        // to stay within the 64-wave cap) instead of wiping all K hot decode residents every wave.
+        size_t mi = 0;
+        std::vector<int> empty_slots;
+        for (int sl = 0; sl < K; ++sl) if (lc.expert_of[sl] < 0) empty_slots.push_back(sl);
+        if (!empty_slots.empty() && mi < miss.size()) {
+            const size_t n_fill = std::min(empty_slots.size(), miss.size() - mi);
+            const std::vector<int> block(miss.begin() + (ptrdiff_t)mi, miss.begin() + (ptrdiff_t)(mi + n_fill));
             Plan pl;
-            assign(pl, block, lru_order(nullptr));
+            assign(pl, block, empty_slots);
             plans.push_back(std::move(pl));
+            mi += n_fill;
+        }
+        if (mi < miss.size()) {
+            const size_t rem = miss.size() - mi;
+            const int max_miss_waves = std::max(1, 64 - (int)plans.size());
+            const int min_bank = (int)((rem + (size_t)max_miss_waves - 1u) / (size_t)max_miss_waves);
+            const int stream_k = std::min(K, std::max(std::min(16, std::max(1, K / 4)), min_bank));
+            std::vector<int> stream_slots = lru_order(nullptr);
+            stream_slots.resize((size_t)stream_k);
+            for (; mi < miss.size(); mi += (size_t)stream_k) {
+                const size_t nb = std::min((size_t)stream_k, miss.size() - mi);
+                const std::vector<int> block(miss.begin() + (ptrdiff_t)mi, miss.begin() + (ptrdiff_t)(mi + nb));
+                Plan pl;
+                assign(pl, block, stream_slots);
+                plans.push_back(std::move(pl));
+            }
         }
     }
     if (plans.size() > 64) throw std::runtime_error("Fail-closed: Gemma-4 MoE cache prefill needs more than 64 waves");

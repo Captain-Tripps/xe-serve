@@ -116,7 +116,12 @@ public:
         n_ = n_slots;
         reset();
     }
-    void reset() { used_ = 0; epoch_ = 0; }
+    void reset() {
+        used_ = 0;
+        epoch_ = 0;
+        bank_used_[0] = bank_used_[1] = 0;
+        bank_epoch_[0] = bank_epoch_[1] = 0;
+    }
     int first() const { return first_; }
     int size() const { return n_; }
     int used(uint64_t epoch) const { return epoch == epoch_ ? used_ : 0; }
@@ -126,10 +131,23 @@ public:
         if (used_ >= n_) return -1;
         return first_ + used_++;
     }
+    // Ping-pong banked allocation: bank 0 owns [first, first + bank_size), bank 1 owns
+    // [first + bank_size, first + 2 * bank_size). Disjoint across adjacent waves.
+    int take_bank(int bank, int bank_size, uint64_t epoch) {
+        if (bank < 0 || bank > 1 || bank_size <= 0 || 2 * bank_size > n_) return -1;
+        if (epoch != bank_epoch_[bank]) {
+            bank_epoch_[bank] = epoch;
+            bank_used_[bank] = 0;
+        }
+        if (bank_used_[bank] >= bank_size) return -1;
+        return first_ + bank * bank_size + bank_used_[bank]++;
+    }
 
 private:
     int first_ = 0, n_ = 0, used_ = 0;
     uint64_t epoch_ = 0;
+    int bank_used_[2] = {0, 0};
+    uint64_t bank_epoch_[2] = {0, 0};
 };
 
 struct Dsv41DecodePolicy {

@@ -532,6 +532,19 @@ static void test_async_and_validation() {
     std::vector<Exl3CpuColdTask> too_many_pairs(8, tasks[0]);
     expect_throw([&] { pv.submit_async(x.data(), M, too_many_pairs.data(), 8, 10.0f, vo.data()); }, "total pairs > max_pairs");
     CHECK(!pv.active(), "failed submit leaves pool inactive");
+    // Fail-closed XE_*_CPU_COLD parser and portable CPU/GPU split selector.
+    CHECK(exl3_cpu_cold_parse_max("XE_TEST_CPU_COLD", nullptr, 0) == 0, "null env keeps default");
+    CHECK(exl3_cpu_cold_parse_max("XE_TEST_CPU_COLD", "", 2) == 2, "empty env keeps default");
+    CHECK(exl3_cpu_cold_parse_max("XE_TEST_CPU_COLD", "3", 0) == 3, "valid env parses exact int");
+    expect_throw([] { (void)exl3_cpu_cold_parse_max("XE_TEST_CPU_COLD", "-1", 0); }, "negative cpu_cold");
+    expect_throw([] { (void)exl3_cpu_cold_parse_max("XE_TEST_CPU_COLD", "9", 0); }, "out-of-range cpu_cold");
+    expect_throw([] { (void)exl3_cpu_cold_parse_max("XE_TEST_CPU_COLD", "abc", 0); }, "non-numeric cpu_cold");
+    CHECK(exl3_cpu_cold_pick_count(0, 4, 2.0, 0.6) == 0, "zero RAM experts picks 0");
+    CHECK(exl3_cpu_cold_pick_count(8, 0, 2.0, 0.6) == 0, "max_cpu=0 picks 0");
+    CHECK(exl3_cpu_cold_pick_count(2, 4, 2.2, 0.6) == 0, "slow CPU skips small RAM batch");
+    CHECK(exl3_cpu_cold_pick_count(8, 4, 2.1, 0.6) == 2, "8 RAM experts at 2.1ms CPU / 0.6ms BCS picks 2");
+    CHECK(exl3_cpu_cold_pick_count(8, 4, 8.0, 0.6) == 0, "very slow CPU auto-backs off to 0");
+    CHECK(exl3_cpu_cold_pick_count(8, 4, 0.6, 0.6) == 4, "fast CPU scales up to max_cpu=4");
 }
 
 static void test_benchmark() {

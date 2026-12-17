@@ -119,6 +119,9 @@ public:
     void read_verify_logits(int row, float* dst);
     void read_verify_topk(int row, int K, float* out_val, int* out_idx);
     void read_verify_top64_and_mass(int row, float temperature, GpuTop64Mass& out);
+    // Batched variants: enqueue all n_rows in-order and pay one l0_.sync() instead of n_rows sequential syncs.
+    void read_verify_topk_batch(int n_rows, int K, float* out_val, int* out_idx);
+    void read_verify_top64_and_mass_batch(int n_rows, float temperature, GpuTop64Mass* out);
     // Debug / tests: every Mamba conv state then every SSM state, layer order (bytes as on the device).
     std::vector<uint8_t> read_recurrent_state();
     int next_pos() const { return next_pos_; }

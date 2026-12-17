@@ -194,6 +194,109 @@ inline Glm5SlotPick glm5_choose_slot(int cap, int cursor, BusyOf&& busy, Occupie
     return out;
 }
 
+// Shared per-expert decayed LFU table for glm5_next. Indexed by expert_key(layer, e, E).
+// Frequency survives VRAM<->host swaps and demotions so hot decode experts are never wiped to 0.
+struct Glm5FreqTable {
+    static constexpr uint64_t kDefaultDecay = 262144;
+    static constexpr uint16_t kMaxFreq = 65000;
+
+    std::vector<uint16_t> freq;
+    uint64_t hits_since_decay = 0;
+    uint64_t decay_interval = kDefaultDecay;
+
+    void reset(size_t n, uint64_t decay = kDefaultDecay) {
+        freq.assign(n, 0);
+        hits_since_decay = 0;
+        decay_interval = std::max<uint64_t>(1, decay);
+    }
+
+    uint16_t get(uint64_t key) const {
+        return key < freq.size() ? freq[(size_t)key] : 0u;
+    }
+
+    uint16_t note_hit(uint64_t key) {
+        if (key >= freq.size()) return 0u;
+        uint16_t& f = freq[(size_t)key];
+        if (f < kMaxFreq) ++f;
+        if (++hits_since_decay >= decay_interval) {
+            hits_since_decay = 0;
+            for (uint16_t& v : freq) v >>= 1;
+        }
+        return freq[(size_t)key];
+    }
+};
+
+// Free-slot-first LFU+LRU victim picker: genuinely free non-busy slots win across full capacity,
+// otherwise the unprotected occupied slot with the lowest (freq, tick) pair is evicted.
+template <class BusyOf, class OccupiedOf, class FreqOf, class TickOf>
+inline Glm5SlotPick glm5_choose_slot_lfu(int cap, int cursor, BusyOf&& busy, OccupiedOf&& occupied,
+                                         FreqOf&& freq_of, TickOf&& tick_of) {
+    Glm5SlotPick out;
+    if (cap <= 0) return out;
+    for (int p = 0; p < cap; ++p) {
+        const int s = (cursor + p) % cap;
+        if (busy(s)) continue;
+        if (!occupied(s)) {
+            out.slot = s;
+            out.evicts = false;
+            return out;
+        }
+    }
+    uint32_t best_freq = std::numeric_limits<uint32_t>::max();
+    uint64_t best_tick = std::numeric_limits<uint64_t>::max();
+    int best = -1;
+    for (int p = 0; p < cap; ++p) {
+        const int s = (cursor + p) % cap;
+        if (busy(s) || !occupied(s)) continue;
+        const uint32_t f = (uint32_t)freq_of(s);
+        const uint64_t t = tick_of(s);
+        if (f < best_freq || (f == best_freq && t < best_tick)) {
+            best_freq = f;
+            best_tick = t;
+            best = s;
+        }
+    }
+    if (best >= 0) {
+        out.slot = best;
+        out.evicts = true;
+    }
+    return out;
+}
+
+// Minimum frequency among unprotected occupied VRAM slots (returns 0 if any free slot exists, or
+// UINT32_MAX if every slot is busy).
+template <class BusyOf, class OccupiedOf, class FreqOf>
+inline uint32_t glm5_min_vram_freq(int cap, BusyOf&& busy, OccupiedOf&& occupied, FreqOf&& freq_of) {
+    uint32_t min_f = std::numeric_limits<uint32_t>::max();
+    for (int s = 0; s < cap; ++s) {
+        if (busy(s)) continue;
+        if (!occupied(s)) return 0u;
+        const uint32_t f = (uint32_t)freq_of(s);
+        if (f < min_f) {
+            min_f = f;
+            if (min_f == 0u) return 0u;
+        }
+    }
+    return min_f;
+}
+
+// LFU-gated decode promotion:
+//  - Free VRAM slot: always fill.
+//  - decode_promote_min <= 0: stream-only (never displace VRAM).
+//  - decode_promote_min == 1: legacy aggressive promote on first touch.
+//  - decode_promote_min >= 2: promote only when cand_freq >= decode_promote_min AND strictly beats
+//    the coldest unprotected VRAM resident by at least (decode_promote_min - 1) hits.
+inline bool glm5_should_promote_lfu(uint32_t cand_freq, uint32_t min_vram_freq, bool has_free_vram,
+                                    int decode_promote_min) {
+    if (has_free_vram) return true;
+    if (decode_promote_min <= 0) return false;
+    if (decode_promote_min == 1) return true;
+    if (min_vram_freq == std::numeric_limits<uint32_t>::max()) return false;
+    const uint32_t need = (uint32_t)decode_promote_min;
+    const uint32_t margin = need - 1u;
+    return cand_freq >= need && cand_freq >= min_vram_freq + margin;
+}
+
 // Adaptive indexer score tiling: wider tiles amortize key reads; very deep compressed histories
 // use narrower row tiles to keep the score scratch hot. Never exceeds the fixed kIxTileRows (64).
 inline int glm5_adaptive_indexer_rows(int M, int compressed_rows) {

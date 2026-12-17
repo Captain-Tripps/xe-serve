@@ -731,6 +731,19 @@ static void test_cold_weight_floor_and_reject_proof() {
         CHECK(dsv41_prune_cold_low_weight(idx, w, 1, 5, 0.25f, [](int e) { return e == 1; }) == 0,
               "<50%% kept mass skips pruning");
     }
+    // 4. Banked probation slots stay strictly disjoint between adjacent ping-pong waves.
+    {
+        Dsv41ProbationSlots ps;
+        ps.configure(100, 32);
+        std::vector<int> b0, b1;
+        for (int i = 0; i < 12; ++i) b0.push_back(ps.take_bank(0, 12, 1));
+        CHECK(ps.take_bank(0, 12, 1) == -1, "bank 0 caps cleanly at 12 slots");
+        for (int i = 0; i < 12; ++i) b1.push_back(ps.take_bank(1, 12, 2));
+        CHECK(ps.take_bank(1, 12, 2) == -1, "bank 1 caps cleanly at 12 slots");
+        CHECK(b0.front() == 100 && b0.back() == 111 && b1.front() == 112 && b1.back() == 123,
+              "bank 0 [100..111] and bank 1 [112..123] are strictly disjoint");
+        CHECK(ps.take_bank(0, 12, 3) == 100, "bank 0 resets on new epoch without disturbing bank 1");
+    }
 }
 
 int main() {

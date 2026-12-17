@@ -1206,19 +1206,28 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     bool hit_eos = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
     // The target's token at verify row r, chosen exactly as serial decode chooses it at that position.
+    // Batched top-k / top-64 readbacks collapse up to (1 + k) sequential l0_.sync() waits into one sync per round.
     int nucleus_fallbacks = 0;
+    const int k_max = std::min(draft_k, drafter.max_draft());
+    std::vector<float> batch_tk_v((size_t)(k_max + 1) * 64u);
+    std::vector<int> batch_tk_i((size_t)(k_max + 1) * 64u);
+    std::vector<xe2::GpuTop64Mass> batch_nuc((size_t)(k_max + 1));
+    bool batch_ready = false;
     auto target_choice = [&](int r, const int* greedy_rows) -> int {
         if (!do_sample) return greedy_rows[r];
         if (gpu_tk) {
+            if (batch_ready) {
+                return sampler.sample_from_topk(batch_tk_v.data() + (size_t)r * (size_t)sp.top_k,
+                                                batch_tk_i.data() + (size_t)r * (size_t)sp.top_k, sp.top_k, sp);
+            }
             float v[64];
             int ids[64];
             engine.read_verify_topk(r, sp.top_k, v, ids);
             return sampler.sample_from_topk(v, ids, sp.top_k, sp);
         }
         if (gpu_nucleus) {
-            xe2::GpuTop64Mass g;
             int tok = 0;
-            engine.read_verify_top64_and_mass(r, sp.temperature, g);
+            const xe2::GpuTop64Mass& g = batch_ready ? batch_nuc[(size_t)r] : (engine.read_verify_top64_and_mass(r, sp.temperature, batch_nuc[0]), batch_nuc[0]);
             if (sampler.sample_nucleus_from_topk(g, vocab_size, sp, tok)) return tok;
             nucleus_fallbacks += 1;
             engine.read_verify_logits(r, logits_host.data());
@@ -1231,7 +1240,6 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     int cur_tok = first_tok;
     int rounds = 0, total_drafted = 0, total_accepted = 0;
     double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
-    const int k_max = std::min(draft_k, drafter.max_draft());
     std::vector<int> drafts((size_t)k_max + 1), v_toks((size_t)k_max + 1), next_toks((size_t)k_max + 1);
     std::vector<int> accept_hist((size_t)k_max + 1, 0);
     const auto t_dec0 = now();
@@ -1246,6 +1254,14 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
         v_toks[0] = cur_tok;
         for (int i = 0; i < k; ++i) v_toks[(size_t)i + 1] = drafts[(size_t)i];
         engine.verify_rows(v_toks.data(), pos, 1 + k, next_toks.data());
+        batch_ready = false;
+        if (do_sample && gpu_tk) {
+            engine.read_verify_topk_batch(1 + k, sp.top_k, batch_tk_v.data(), batch_tk_i.data());
+            batch_ready = true;
+        } else if (do_sample && gpu_nucleus) {
+            engine.read_verify_top64_and_mass_batch(1 + k, sp.temperature, batch_nuc.data());
+            batch_ready = true;
+        }
         int n_acc = 0;
         int bonus = target_choice(0, next_toks.data());
         while (n_acc < k && bonus == drafts[(size_t)n_acc]) {

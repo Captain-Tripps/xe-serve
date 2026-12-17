@@ -109,6 +109,39 @@ inline int exl3_cpu_cold_default_threads(unsigned hw_concurrency = std::thread::
     return std::max(1, std::min(16, hw > 0 ? hw : 4));
 }
 
+// Fail-closed parser for XE_GLM5_CPU_COLD / XE_DSV41_CPU_COLD (0 = off, 1..8 = max RAM experts/layer on CPU).
+inline int exl3_cpu_cold_parse_max(const char* name, const char* v, int dflt = 0) {
+    if (!v || !*v) return dflt;
+    char* end = nullptr;
+    const bool digits = v[0] >= '0' && v[0] <= '9';
+    const long val = digits ? std::strtol(v, &end, 10) : -1;
+    if (!digits || !end || *end != '\0' || val < 0 || val > 8) {
+        throw std::runtime_error(std::string("Fail-closed: ") + name + " must be in [0, 8] (got '" + v + "')");
+    }
+    return static_cast<int>(val);
+}
+
+// Optimal portable CPU/GPU split for `n_ram` RAM-resident experts during decode/verify:
+// minimizes wall time max(k * cpu_ms, vram_ms + (n_ram - k) * bcs_ms) over k in [0, min(n_ram, max_cpu)].
+// Adapts automatically to any CPU speed and PCIe link bandwidth without hardware-specific hardcoding.
+inline int exl3_cpu_cold_pick_count(int n_ram, int max_cpu, double cpu_ms_per_exp, double bcs_ms_per_exp,
+                                    double vram_ms = 0.25) noexcept {
+    if (n_ram <= 0 || max_cpu <= 0 || cpu_ms_per_exp <= 0.0 || bcs_ms_per_exp <= 0.0) return 0;
+    int best_k = 0;
+    double best_t = vram_ms + static_cast<double>(n_ram) * bcs_ms_per_exp;
+    const int lim = std::min(n_ram, max_cpu);
+    for (int k = 1; k <= lim; ++k) {
+        const double t_cpu = static_cast<double>(k) * cpu_ms_per_exp;
+        const double t_gpu = vram_ms + static_cast<double>(n_ram - k) * bcs_ms_per_exp;
+        const double t = std::max(t_cpu, t_gpu);
+        if (t < best_t) {
+            best_t = t;
+            best_k = k;
+        }
+    }
+    return best_k;
+}
+
 // =========================================================================
 // Per-Bitrate Supertile -> Raw 16x16 Tile Map & Decode Tables
 // =========================================================================

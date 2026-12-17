@@ -318,6 +318,23 @@ void test_strip_byte_cap() {
               "small Strip block respects the byte cap");
 }
 
+void test_hit_prefix_waves() {
+    std::mt19937 rng(7777u);
+    const Routing r = route(384, 2048, 0.7, rng);
+    const int hit_prefix = 180;
+    const int bank_wave = 12;
+    Dsv41MoePlan plan;
+    check(dsv41_moe_plan(r.first, bank_wave, H, I, kBits4, kOn, kLim, plan, hit_prefix), "hit-prefix plan accepted");
+    for (const Dsv41MoeBlock& bl : plan.blocks) {
+        for (int ti = bl.t0; ti < bl.t1; ++ti) {
+            const int e = plan.tiles[(size_t)ti].expert;
+            const int exp_w = (e < hit_prefix) ? 0 : (1 + (e - hit_prefix) / bank_wave);
+            check(bl.wave == exp_w, "hit-prefix wave assignment exact");
+        }
+    }
+    check_accum_order(r, plan, rng);
+}
+
 }  // namespace
 
 int main() {
@@ -327,6 +344,7 @@ int main() {
     test_plan_reuse();
     test_scratch_bound();
     test_strip_byte_cap();
+    test_hit_prefix_waves();
     std::printf("test_dsv41_moe_prefill_plan_cpu: %d checks passed\n", g_pass);
     return 0;
 }

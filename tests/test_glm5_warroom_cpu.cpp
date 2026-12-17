@@ -8,6 +8,7 @@
 
 #include "../src/glm5_mtp_seq.hpp"
 #include "../src/glm5_host_tier.hpp"
+#include "../src/glm5_next_model.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -664,9 +665,9 @@ void test_source_contracts() {
                 "swap transaction stages A on BCS, signals B-ready and A-host-ready events");
         require(eng.find("for (size_t m0 = 0; m0 < moves.size(); m0 += stage_cap)") != std::string::npos,
                 "large demotion waves are chunked to d_demote_stage capacity (no sync fallback)");
-        require(eng.find("glm5_choose_slot(host_cap_slots, host_free_cursor") != std::string::npos &&
-                    eng.find("glm5_choose_slot(cap, slab_free_cursor") != std::string::npos,
-                "host and VRAM allocators use free-slot-first selection");
+        require(eng.find("glm5_choose_slot_lfu(host_cap_slots, host_free_cursor") != std::string::npos &&
+                    eng.find("glm5_choose_slot_lfu(cap, slab_free_cursor") != std::string::npos,
+                "host and VRAM allocators use free-slot-first LFU selection");
         require(eng.find("best = host_clock_hand % n") == std::string::npos &&
                     eng.find("best = slab_clock_hand % n") == std::string::npos,
                 "silent all-slots-protected fallback removed");
@@ -967,6 +968,47 @@ void test_zero_belady_cold_tail_streaming() {
             "cold tail-streaming cuts repeat cold reads 10x (20 vs 200) with 0 displacements");
 }
 
+void test_lfu_promotion_gate_and_ep2_balance() {
+    // 1. Glm5FreqTable preserves hotness across swaps and decays periodically.
+    Glm5FreqTable ft;
+    ft.reset(64, 16);
+    for (int i = 0; i < 10; ++i) ft.note_hit(3);
+    require(ft.get(3) == 10, "Glm5FreqTable tracks exact hit count before decay");
+    for (int i = 0; i < 6; ++i) ft.note_hit(4);  // 16th hit triggers halving
+    require(ft.get(3) == 5 && ft.get(4) == 3, "Glm5FreqTable halves counts at decay interval");
+
+    // 2. glm5_choose_slot_lfu prefers free slots, else evicts globally lowest (freq, tick).
+    std::vector<uint8_t> occ = {1, 1, 1, 1};
+    std::vector<uint16_t> fr = {50, 2, 100, 2};
+    std::vector<uint64_t> tk = {10, 30, 5, 20};
+    const auto p = glm5_choose_slot_lfu(
+        4, 0, [](int) { return false; }, [&](int s) { return occ[(size_t)s] != 0; },
+        [&](int s) { return fr[(size_t)s]; }, [&](int s) { return tk[(size_t)s]; });
+    require(p.slot == 3 && p.evicts, "LFU victim picker chooses lowest freq then oldest tick (slot 3)");
+    const uint32_t mf = glm5_min_vram_freq(
+        4, [](int) { return false; }, [&](int s) { return occ[(size_t)s] != 0; },
+        [&](int s) { return fr[(size_t)s]; });
+    require(mf == 2u, "min_vram_freq finds coldest resident frequency");
+
+    // 3. glm5_should_promote_lfu stops lukewarm RAM experts from evicting hotter VRAM residents.
+    require(glm5_should_promote_lfu(1, 50, true, 4), "free VRAM slot always admits");
+    require(!glm5_should_promote_lfu(100, 0, false, 0), "decode_promote=0 never displaces");
+    require(glm5_should_promote_lfu(1, 100, false, 1), "decode_promote=1 preserves legacy first-touch promote");
+    require(!glm5_should_promote_lfu(4, 2, false, 4), "cand=4 cannot displace min_vram=2 with margin=3");
+    require(glm5_should_promote_lfu(5, 2, false, 4), "cand=5 displaces min_vram=2 with margin=3");
+    require(!glm5_should_promote_lfu(10, 20, false, 4), "colder host expert never displaces hotter VRAM victim");
+
+    // 4. EP2 host RAM budget rebalance preserves exact total and skews toward rank 0.
+    const uint64_t tot = 44ULL << 30;
+    const uint64_t r0_mtp = glm5_ep2_host_budget_for_rank(tot, 0, true);
+    const uint64_t r1_mtp = glm5_ep2_host_budget_for_rank(tot, 1, true);
+    require(r0_mtp + r1_mtp == tot && r0_mtp > r1_mtp, "EP2+MTP host split sums exactly and favors rank 0");
+    const uint64_t r0_plain = glm5_ep2_host_budget_for_rank(tot, 0, false);
+    const uint64_t r1_plain = glm5_ep2_host_budget_for_rank(tot, 1, false);
+    require(r0_plain + r1_plain == tot && r0_plain > r1_plain && r0_mtp > r0_plain,
+            "EP2 without MTP still slightly favors rank 0 (lm_head) and sums exactly");
+}
+
 } // namespace
 
 int main() {
@@ -988,6 +1030,8 @@ int main() {
     test_loan_reserve_rehydration_and_cold_accounting();
     std::printf("[glm5_warroom_cpu] zero-Belady grouped cold tail-streaming\n");
     test_zero_belady_cold_tail_streaming();
+    std::printf("[glm5_warroom_cpu] LFU promotion gate and EP2 host RAM balance\n");
+    test_lfu_promotion_gate_and_ep2_balance();
     std::printf("[glm5_warroom_cpu] FP8 8-subgroup block_read2 kernel oracle\n");
     test_fp8_linear_block_read_oracle();
     std::printf("[glm5_warroom_cpu] source contracts (FP8 grid, b_in_bak, BCS, vproj, argmax, hc_split)\n");

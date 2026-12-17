@@ -84,20 +84,24 @@ struct Dsv41MoePlan {
 };
 
 // Splits the experts of a layer into the per-expert path's tiles and the tiles into blocks.
-//   first:     pair offsets of the touched experts (size n + 1, ascending expert id; first[n] = P)
-//   wave_max:  experts per residency wave (blocks never cross a wave)
-//   H, I:      hidden and expert intermediate sizes; bits2: w1, w3, w2 bitrates (shared by every touched expert)
+//   first:      pair offsets of the touched experts (size n + 1, ascending expert id; first[n] = P)
+//   wave_max:   experts per residency wave (blocks never cross a wave)
+//   H, I:       hidden and expert intermediate sizes; bits2: w1, w3, w2 bitrates (shared by every touched expert)
+//   hit_prefix: optional leading VRAM-resident experts placed together in wave 0 (miss waves follow in wave_max chunks)
 // Returns false when a tile would run a family the grouped path does not implement (FP16 prefill, FP16 strips, b3
 // above 16 rows) or when the three projections of a tile disagree; the caller keeps the per-expert path then.
 inline bool dsv41_moe_plan(const std::vector<int>& first, int wave_max, int H, int I, const int (&bits2)[3],
-                           const Dsv41Exl3PathCfg& cfg, const Dsv41MoeLimits& lim, Dsv41MoePlan& plan) {
+                           const Dsv41Exl3PathCfg& cfg, const Dsv41MoeLimits& lim, Dsv41MoePlan& plan,
+                           int hit_prefix = 0) {
     // Clear in place: callers reuse the plan across layers, keeping the tile / block / permutation capacity.
     plan.tiles.clear();
     plan.blocks.clear();
     plan.perm.clear();
     plan.max_np = plan.max_dec = plan.max_q = plan.max_items = 0;
     const int n = (int)first.size() - 1;
-    if (n < 1 || wave_max < 1 || lim.max_pairs < kDsv41MoeRowTile || lim.max_dec_rows < 16 || lim.max_strip_items < 1) return false;
+    if (n < 1 || wave_max < 1 || hit_prefix < 0 || hit_prefix > n || lim.max_pairs < kDsv41MoeRowTile ||
+        lim.max_dec_rows < 16 || lim.max_strip_items < 1)
+        return false;
     int max_ne = 0;
     for (int i = 0; i < n; ++i) max_ne = std::max(max_ne, first[(size_t)i + 1] - first[(size_t)i]);
     const int tile_cap = std::max(1, std::min(max_ne, kDsv41MoeRowTile));
@@ -136,7 +140,9 @@ inline bool dsv41_moe_plan(const std::vector<int>& first, int wave_max, int H, i
     };
     for (int ti = 0; ti < (int)plan.tiles.size(); ++ti) {
         const Dsv41MoeTile& t = plan.tiles[(size_t)ti];
-        const int wave = t.expert / wave_max;
+        const int wave = hit_prefix > 0
+            ? (t.expert < hit_prefix ? 0 : 1 + (t.expert - hit_prefix) / wave_max)
+            : (t.expert / wave_max);
         const bool new_item = t.fam == Dsv41MoeFam::Strip && t.expert != last_strip_expert;
         const int items_after = b.n_strip_items + (new_item ? 1 : 0);
         const bool strip_bytes_ok = !new_item || items_after <= 1 ||
