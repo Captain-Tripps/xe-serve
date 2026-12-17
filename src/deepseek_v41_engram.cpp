@@ -603,9 +603,9 @@ void DsEngramPrefetch::wait_rows(int li, size_t row_end) {
         throw std::runtime_error("Engram prefetch: engram layer " + std::to_string(li) + " was not requested");
     std::unique_lock<std::mutex> lk(s.m);
     s.cv.wait(lk, [&] { return s.done[sl] >= row_end || s.finished || s.stop; });
+    if (s.done[sl] >= row_end) return;
     if (s.err) std::rethrow_exception(s.err);
-    if (s.done[sl] < row_end)
-        throw std::runtime_error("Engram prefetch: worker stopped before the requested rows were fetched");
+    throw std::runtime_error("Engram prefetch: worker stopped before the requested rows were fetched");
 }
 
 size_t DsEngramPrefetch::done_rows(int li) const {
