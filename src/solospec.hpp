@@ -349,7 +349,7 @@ public:
 
     // Chain form: drafts[0 .. accepted) were accepted in order.
     void observe_chain(const SoloDraft& d, const int* row_argmax, int accepted, int bonus, bool forced) {
-        int path[kSoloSpecMaxDraft];
+        int path[kSoloSpecMaxDraft]{};
         for (int j = 0; j < accepted; ++j) path[j] = j + 1;
         observe_pass(d, row_argmax, path, accepted, bonus, forced);
     }

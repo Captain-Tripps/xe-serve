@@ -491,8 +491,8 @@ static void test_source_contracts() {
               "init_expert_slab sizes VRAM/host slots on the per-rank 144-expert shard");
         CHECK(eng.find("glm5_ep_local_experts(cfg.routed_experts, ep_rank_, ep_size_)") != std::string::npos,
               "init_expert_slab uses glm5_ep_local_experts for per-layer ownership");
-        CHECK(eng.find("glm5_ep_host_budget_per_rank(host_total, 2)") != std::string::npos,
-              "pipeline halves the host budget per rank");
+        CHECK(eng.find("glm5_ep2_host_budget_for_rank(host_total, r, rank0_has_mtp)") != std::string::npos,
+              "pipeline partitions the host budget per rank");
 
         // Rank 1 skips lm_head and the layer-N draft block; rank 0 owns both.
         CHECK(eng.find("if (ep_size_ <= 1 || ep_rank_ == 0) {") != std::string::npos,

@@ -658,7 +658,7 @@ inline const std::vector<std::string>& required_kernel_stems() {
         "qwen4_kv_manifold", "qwen4_kv_manifold_decode128", "qwen4_loop", "qwen4_vision",
         "qwen4_moe_kernels", "qwen4_moe_kernels_decode128", "qwen4_i8_tiers", "qwen4_i8_tiers_decode128",
         "qwen4_multislot", "qwen4_exl3", "qwen4_exl3_decode128", "exl3_dense_prefill_l2",
-        "deepseek_v41_ops", "deepseek_v41_ops_decode128",
+        "glm5_next_ops", "glm5_next_ops_decode128", "deepseek_v41_ops", "deepseek_v41_ops_decode128",
     };
     return stems;
 }
@@ -1205,7 +1205,8 @@ inline Report collect_report(const Options& input_opts) {
             if (!empty.empty()) what += (what.empty() ? "" : ", ") + std::to_string(empty.size()) + " empty/corrupt (first " + empty[0] + ")";
             add_check(r, "kernels.pack", "kernels", Status::Fail,
                       "Kernel pack is incomplete or corrupted",
-                      what + "; this checkout requires 93 files across 31 modules (bmg_g21, bmg_g31, SPIR-V).",
+                      what + "; this checkout requires " + std::to_string(required.size()) + " files across " +
+                          std::to_string(required_kernel_stems().size()) + " modules (bmg_g21, bmg_g31, SPIR-V).",
                       "./install.sh --install-bin");
         } else {
             fs::path manifest = fs::path(opt.kernel_dir) / "SHA256SUMS";
@@ -1218,7 +1219,7 @@ inline Report collect_report(const Options& input_opts) {
             }
             if (!fs::is_regular_file(manifest, ec)) {
                 add_check(r, "kernels.pack", "kernels", Status::Pass,
-                          "All 93 required kernel-pack files are present and non-empty",
+                          "All " + std::to_string(required.size()) + " required kernel-pack files are present and non-empty",
                           "No SHA256SUMS manifest is installed next to this kernel directory, so integrity verification is limited to presence and non-zero size.");
             } else {
                 std::ifstream mf(manifest);
@@ -1262,7 +1263,7 @@ inline Report collect_report(const Options& input_opts) {
                               "./install.sh --install-bin");
                 } else {
                     add_check(r, "kernels.pack", "kernels", Status::Pass,
-                              "All 93 required kernel-pack files match SHA256SUMS",
+                              "All " + std::to_string(required.size()) + " required kernel-pack files match SHA256SUMS",
                               "Verified " + std::to_string(verified) + " files (bmg_g21, bmg_g31, SPIR-V) against " + manifest.string() + ".");
                 }
             }
@@ -1539,7 +1540,7 @@ inline std::string usage() {
            "Diagnoses Intel Arc Battlemage Linux setup pitfalls: xe/i915 driver binding,\n"
            "render-node permissions, displays attached to the inference GPU (#29), PCIe link\n"
            "and Resizable BAR, power/thermal caps, host RAM/mmap/memlock hazards, model-disk\n"
-           "tier/free space/O_DIRECT, and the 93-file xe-serve kernel pack. It also reports CPU ISA,\n"
+           "tier/free space/O_DIRECT, and the 99-file xe-serve kernel pack. It also reports CPU ISA,\n"
            "cores, L3, host memory bandwidth, NVMe link generation, the --moe-cpu-cold decision and the\n"
            "recommended launch command for this GPU x RAM x CPU (--model <dir> tailors it to a checkpoint).\n"
            "Exit code is 1 when any check fails, otherwise 0 (warnings included).\n";
