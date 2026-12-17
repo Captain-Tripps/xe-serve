@@ -112,6 +112,18 @@ Use `--moe-host-gb 96` on `128 GB` RAM. Omit `--dspark 5` when the checkpoint ha
   - Blocking ALL prefill D2H when host RAM is empty leaves `48 GiB` RAM unused (`l2 = 0`); keep `take_free_unpinned()`.
   - Short P2P spin timeout (`2097152u`, ~5 ms) silently diverged under asymmetric cold NVMe misses; always keep `0x3FFFFFFFu` cap + `host_barrier(2)` before P2P AllReduce.
   - Strike 5 EXL3 `b5/b10/b12` kernel changes (`select()` for `if (ch == 0)`, `m8+m4+m8` + `+8/+16` prefetches) regressed `-11%` to `-18%` on B70 silicon; dropped.
+  - `XE_DSV41_DEC_LOOKAHEAD=1`: auto-throttle measured `6.8%` useful hit rate (`< 25%` gate) and paused; keep default `0` to avoid wasted cold NVMe reads.
+  - `--dspark 10` on `60 GiB` offloaded `2× B70`: slower than `--dspark 5` (`16.25` vs `19.20 tok/s`), triggered `prob_full=23`, and hit `0x70000001` at `40K`; keep `--dspark 5`.
+
+## Silicon-verified Gen4 NVMe war-room receipts (`2× Arc Pro B70`, `1214 2.5bpw`, `--moe-host-gb 42`, PCIe Gen4 x4 NVMe, `--yoco-prefill-keep auto --dspark 5`, real sampling `T = 1.0, P = 0.95`)
+
+- **4-way greedy parity (`ndiff = 0`):** `--pp 2` base == `--pp 2` turbo (`COLD_URING=1`, `DEC_LOOKAHEAD=1`, `FUSED_DOWN=1`) == `--pp 2 --dspark 5` == `--ep 2 --dspark 5` (`EP_BARRIER_SPIN=1`) with real `1214` `engram_meta.safetensors` (`129,280` vocab, `[384006168, 384016682]` rows).
+- **Gen4 `ds_pp2_base` -> `ds_pp2_turbo` (`XE_DSV41_COLD_URING=1`, `XE_DSV41_ASYNC_PREFETCH=1`, `XE_DS_MOE_FUSED_DOWN=1`, `S >= 512` whole-layer prefetch gate):**
+  - `Code-warm2` (`72` tok): TTFT **`4.92 s`** (`S >= 512` fixed the `13.25 s` `S >= 64` over-prefetch regression), decode **`17.06–19.20 tok/s`** (`+17.6%` vs Gen3 `16.33 tok/s`; `Code-post40` **`17.14–18.00 tok/s`**).
+  - `4K-warm` (`4,515` tok): TTFT **`19.82 s`** (`227.8 tok/s`), decode **`14.38–14.91 tok/s`** (`+13.6%` over Gen4 base `13.13`).
+  - `16K-warm` (`17,483` tok): prefill **`695.9–737.0 tok/s`** (`+18.6%` over Gen4 base `596.7`), decode **`13.43–16.19 tok/s`** (`+30.7%` over Gen4 base `12.39`).
+  - `40K-warm` (`41,135` tok): prefill **`1,212.8 tok/s`** (`33.92 s`, `+8.8%` over Gen4 base `1,114.2`), decode **`13.56 tok/s`** (`acc_rate = 89.7%`, `4.10 tok/step`).
+- **Telemetry:** `io_uring` Engram reads `72` rows in `~1.3 ms` (`18 µs/row`); `COLD_URING=1` reduced cold expert read latency `2.62 -> 2.40 ms/expert` (`4.63 GB/s`). `--pp 2` still beats `--ep 2` on `60 GiB` RAM (`19.20` vs `17.48 tok/s` `Code-warm2`, `1,212.8` vs `1,180.5 tok/s` `40K`) because replicating the 40L spine costs VRAM expert slots (`2,024` vs `2,343`).
 
 ## Prefill traps verified on `2× B70`
 

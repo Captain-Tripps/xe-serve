@@ -92,20 +92,22 @@ GLM tool calling is a protocol contract, not prompt decoration. The bring-up tar
 | Graph replay | Removes hundreds of eager launches | Key must include layer-cadence state, dtype, depth, slot, and speculative width. |
 | INT8/EXL3 XMX strips | Cuts weight bandwidth | Quality gate per architecture; do not copy Qwen defaults. |
 
-## Silicon-verified war-room receipts (`2× Arc Pro B70`, `60 GiB` RAM, `0` NVMe reads, real sampling `T = 1.0, P = 0.95`)
+## Silicon-verified war-room receipts (`2× Arc Pro B70`, `60 GiB` RAM, PCIe Gen4 x4 NVMe, `--moe-host-gb 42..44`, real sampling `T = 1.0, P = 0.95`)
 
-- **Pure serial decode (`--pp 2`):** **`15.30 tok/s`** (with `XE_GLM5_INCLUSIVE_HOST=auto` selecting exclusive mode on `60 GiB` RAM -> `0` NVMe spills; `XE_GLM5_DECODE_PROMOTE=2`).
-- **Layer-45 MTP norm-chain fix (`XE_GLM5_MTP_NORM=3`: `final_norm(hc_mean(x_hc))` + recurrent `shared_head.norm`):** real-checkpoint acceptance jumped **`41.4% -> 56.7%` (`K=3`) / `67.2%` (`K=2`)** with **`ndiff = 0`**; fixed `16×` FP8 grid bug (`l.N * 16u -> l.N`), `b_in_bak` `64×` copy bug, and `mtp_init_experts()` `0x70000003` TTM OOM (skip permanent `6.75 GiB` pinned host copy when `slots == E`, 288/288 VRAM resident).
-- **Verified dead ends (do not repeat):**
-  - `XE_GLM5_DECODE_PROMOTE=0` (freezing VRAM) dropped hit rate `78.7% -> 54.2%` and crashed decode `13.78 -> 2.83–8.03 tok/s`; always keep `DEC_PROMOTE=2`.
-  - Original `local=(16,1,1)` scalar 1-byte `glm5_fp8w128_linear_bf16` ran at `~11 GB/s` (vs `608 GB/s` GDDR6) plus `3×` CPU `619 KiB` logit D2H scans in `mtp_argmax()`, making `K=2` (despite `67.2%` acceptance) run `14.58` vs `15.30 tok/s` serial.
-
-## Implemented & CPU-verified (pending GPU silicon bench)
-
-Do not cite GPU speeds for these until measured on silicon:
-- **8-SG coalesced `glm5_fp8w128_linear_bf16`** (`local=128`, shared `x_slm[128]`, 128 B `intel_sub_group_block_read2`, single end-of-K `sub_group_reduce_add`) + **GPU `dsv41_argmax_rows` in `mtp_argmax()`** (4 B D2H vs `619 KiB`) + **`G=32` `dsv41_hc_mix_split_p1/_p2`** for `M <= 16`.
-- **32K 1-sweep prefill** (`kMaxPrefill = 32768`, VRAM-hits-first expert ordering, `<= 12 MiB` L2-strip cap) + **chunkwise WY XMX KDA** (`glm5_kda_chunk_prep` + `glm5_kda_chunk_recur`, `XE_GLM5_KDA_CHUNK=0` rollback) + **XMX `hc_mix`** (`XE_GLM5_HC_XMX=0` rollback) + **P2P prefill handoff**.
-- **Pure Expert Parallelism (`--ep 2`)** (`144` disjoint routed experts/GPU, 0 NVMe contention, doubling RAM streaming `12.6 -> 25.2 GB/s`).
+- **Greedy parity (`ndiff = 0`, 0-spill on `bmg_g21` + `bmg_g31`):** `test_glm53_prefill_gpu` `22/22` PASS (`P2P vs pinned relay ndiff = 0`), `test_glm53_gpu` `52/52` PASS, real `318B` `--pp 2` serial == `--ep 2` serial (`AllReduce p2p=on`) == `--pp 2` / `--ep 2` + `glm53-mtp-exl3-3bpw` (`K=3`, `84.6%` greedy acceptance) == `XE_GLM5_COLD_STREAM=0` vs `=1` (`ndiff = 0`).
+- **Zero-Belady grouped prefill cold tail-streaming (`XE_GLM5_COLD_STREAM=1`) + transactional exclusive swap (`XE_GLM5_SWAP_V2=1`) + dual cold pipe (`XE_GLM5_COLD_PIPE=1`) + fused down (`XE_DS_MOE_FUSED_DOWN=1`) + 32K 1-sweep chunkwise WY XMX KDA + hoisted `hc_presplit` + parallel `glm5_router_topk_sigmoid_par`:**
+  - `repeat_cold` across `32K` sweeps dropped **`3,527 / 3,515 -> 814 / 639`** (`-81%`, eliminating Belady cascade thrash when `VRAM_during_loan + RAM < 6,048`).
+  - **Pure serial (`--pp 2 --no-mtp`, `XE_GLM5_SOLOSPEC=0`, `--moe-host-gb 42`):** `Code-warm2` **`17.27 tok/s`** (up from `0.88 tok/s` bring-up -> **`19.6×`**; up from `11.99 tok/s` pre-warroom -> `+44%`), `32K-warm` (`31,032` tok) **`1,229.0 tok/s`** (`25.25 s`) prefill / `14.11 tok/s` decode.
+  - **Pure Expert Parallelism (`--ep 2`, `XE_EP_BARRIER_SPIN=1`, `144` disjoint experts/GPU):** `32K-warm` (`31,032` tok) **`1,310.4 tok/s`** (`23.68 s`, **`4.17×`** over `314 tok/s` baseline), `16K-warm` **`1,194.5 tok/s`**, `Code-warm2` serial `15.70 tok/s`.
+- **EXL3 `3.0 bpw` Layer-45 MTP sidecar (`tools/quantize_glm5_mtp_exl3.py`, `6.75 GiB FP8 -> 2.54 GiB EXL3`, median SNR `15.86 dB`, `288/288` VRAM resident, 0 host RAM, 5-launch batched `exl3_mul1_moe_dec_slab` + GPU `dsv41_argmax_rows` + calmer `Glm5SpecBackoff(5, 4, 32)`):**
+  - Draft latency dropped **`101.35 ms -> 10.11–10.43 ms` (`10×` faster)** with **identical `84.6%` greedy / `59.4%` sampled (`T=1.0, P=0.95`) acceptance** vs full FP8.
+  - **`--pp 2 --mtp-weights glm53-mtp-exl3-3bpw --mtp-k 2` (`XE_GLM5_DECODE_PROMOTE=4`, `XE_GLM5_SOLOSPEC=0`, `--moe-host-gb 44`):** `32K-warm` (`31,030` tok) **`1,251.3 tok/s`** prefill / **`16.15 tok/s` decode** (`+14.5%` over pure serial at `32K`!), `16K-warm` **`1,122.2 tok/s`** prefill / **`15.22 tok/s`** decode, `Code-postL` **`15.87 tok/s`** (`K=3` `Code-warm2`: `15.40 tok/s`).
+- **Verified dead ends & pitfalls (do not repeat):**
+  - `XE_GLM5_DECODE_PROMOTE=0` (freezing VRAM) dropped hit rate `78.7% -> 65.9%` (`54%` on `EP2`) and regressed decode (`17.27 -> 11.41 tok/s`); use `=2` for serial or `=4` for MTP verify.
+  - Never exceed `--moe-host-gb 44` on a `60 GiB` RAM host (`--moe-host-gb 48` + desktop triggers OOM).
+  - Combining `solospec=auto (k=7)` with `mtp-k >= 3` on a 50%-VRAM-resident `top-8/288` MoE triggers `M = 4..8` verify bursts (`24–48` unique experts/layer -> `31,864` swaps); prefer `--mtp-k 2` with `XE_GLM5_SOLOSPEC=0` and `XE_GLM5_DECODE_PROMOTE=4` for best long-context decode, or pure serial `--pp 2 --no-mtp` (`17.27 tok/s`) for short-context decode.
+  - Original `Glm5SpecBackoff(2, 8, 64)` disabled a healthy `60%` sampled MTP drafter for `69%` of decode steps; keep `mtp_bo(5, 4, 32)`.
+  - Original `local=(16,1,1)` scalar 1-byte `glm5_fp8w128_linear_bf16` ran at `~11 GB/s` (replaced by 8-SG `intel_sub_group_block_read2`, `7.15×` faster).
 
 ## Verification ladder
 
