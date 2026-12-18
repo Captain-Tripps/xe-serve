@@ -5,6 +5,7 @@
 #include "env_num.hpp"
 #include "json_mini.hpp"
 #include "qwen4_exl3.hpp"
+#include "webp_dynload.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -50,6 +51,13 @@ bool decode_image_rgb(const uint8_t* bytes, size_t len, int& out_w, int& out_h,
                       std::vector<uint8_t>& out_rgb, std::string& err) {
     if (!bytes || len == 0 || len > (size_t)INT32_MAX) {
         err = "Empty or oversized image buffer";
+        return false;
+    }
+    bool webp_handled = false;
+    if (webp::decode_webp_rgb_if_magic(bytes, len, out_w, out_h, out_rgb, webp_handled, err)) {
+        return true;
+    }
+    if (webp_handled) {
         return false;
     }
     int w = 0, h = 0, comp = 0;
@@ -1300,10 +1308,14 @@ bool Qwen4VisionEncoder::probe_image_tokens(const uint8_t* bytes, size_t len,
         return false;
     }
     int w = 0, h = 0, comp = 0;
-    if (!stbi_info_from_memory(bytes, (int)len, &w, &h, &comp)) {
-        const char* reason = stbi_failure_reason();
-        err = std::string("Unsupported or corrupt image: ") + (reason ? reason : "decode failed");
-        return false;
+    bool webp_handled = false;
+    if (!webp::probe_webp_info_if_magic(bytes, len, w, h, webp_handled, err)) {
+        if (webp_handled) return false;
+        if (!stbi_info_from_memory(bytes, (int)len, &w, &h, &comp)) {
+            const char* reason = stbi_failure_reason();
+            err = std::string("Unsupported or corrupt image: ") + (reason ? reason : "decode failed");
+            return false;
+        }
     }
     int rh = 0, rw = 0;
     if (!vision::smart_resize(h, w, cfg_.patch_size * cfg_.spatial_merge_size,

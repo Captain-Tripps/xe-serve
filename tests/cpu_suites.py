@@ -199,6 +199,7 @@ SUITES = [
     cpp("test_ngram_header_bounds_cpu"),
     cpp("test_safetensors_header_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_vision_config_cpu", srcs=VIS + TOK + ["src/safetensors.cpp", "src/l0_runtime.cpp"], flags=GC + PTHREAD),
+    cpp("test_webp_dynload_cpu", flags=PTHREAD),
     cpp("test_env_num_cpu"),
     cpp("test_nemotron_h_config_cpu"),
     cpp("test_nemotron_h_layout_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY + PTHREAD),
@@ -266,6 +267,7 @@ SUITES = [
     py("test_xe_exl3_allocate"),
     py("test_xe_release_bench"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
+    py("test_collapse_qwen4_moe_lora"),
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
