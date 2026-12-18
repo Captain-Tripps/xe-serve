@@ -92,9 +92,14 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | `--ngram-residency <auto\|ram\|nvme\|mmap>`, `--ngram-cache-mb <N>` | `auto`, `256` | `auto` = RAM if table + `4 GiB` margin fits `MemAvailable`, else NVMe (`O_DIRECT`); row cache applies `16..16384` only |
 | `--prefix-cache` / `--no-prefix-cache` | on | Bit-exact prefix caching ON by default across DeepSeek-V4.1-Flash & GLM-5.3-Flash (lineage live-slot + pre-think & system-prefix checkpoints), Qwen4 (live-slot + Tier-2 host LRU), Qwen3.5/3.8, Gemma-4 (live-slot + COW Tier-2 when no drafter), and Llama/Qwen3 dense |
 | `--prefix-cache-mb <0..262144>` | auto | Qwen4/Gemma-4 auto = up to `4096 MiB` (`<= 25%` `MemAvailable`, `0` below `8 GiB` free); DeepSeek-V4.1 / GLM-5.3 auto = `512 MiB` lineage checkpoints (`0` = live-slot only) |
-| `--prefix-cache-nvme-dir <dir>`, `--prefix-cache-nvme-gb <1..4096>` | off, `32` | Qwen4 Tier-3 NVMe `XEP3 v1` spill. Env `XE_PREFIX_CACHE_NVME_DIR` / `_GB` |
+| `--prefix-cache-nvme-dir <dir>` | off | Qwen4 MoE Tier-3 NVMe prefix spillover. Each server needs its own directory. A locked `xe-serve-xep3-v1/` subdirectory holds snapshots (`XEP3 v1`, `O_DIRECT` with buffered fallback, dual CRC32C). Cannot combine with `--no-prefix-cache`. Env: `XE_PREFIX_CACHE_NVME_DIR`. |
+| `--prefix-cache-nvme-gb <1..4096>` | default `32` | Shared GiB limit for all managed snapshots in the directory, across model revisions and KV layouts. Env: `XE_PREFIX_CACHE_NVME_GB`. |
 | `--prefix-cache-system-map <0..256>` | `0` (off) | Qwen4 MoE only: pin up to `N` distinct system-prompt base snapshots in Tier-2 RAM; pinned bases resist LRU eviction and spill immediately to Tier-3 when attached. Env `XE_PREFIX_CACHE_SYSTEM_MAP`; invalid/out-of-range values fail closed |
 | `--vram-cap <GiB>`, `--vram-reserve-mb <128..16384>` | off, `1024` | Simulate a smaller card (label results `VRAM-cap sim on B70`); driver headroom for sizing |
+
+**NVMe cache upgrades.** Files from older versions directly under the selected directory stay untouched and no longer load. On restart, reuse requires matching KV layout, state dtype and model identity. The identity includes input paths, Linux device and inode numbers, sizes, nanosecond change and modification times, and inference settings such as the LoRA scale and Hyper-Connection precision (`XE_HC_W8A8`, `XE_LEGACY_W8A8_HC`, `XE_BF16_HC`). This avoids rereading the entire checkpoint. Use a fresh cache directory after restoring filesystems or changing inputs on storage that cannot reliably distinguish file revisions.
+
+**Disk usage.** The server checks the shared limit on startup and before each spill. It orders snapshots by modification time on restart and updates recency on reuse during serving. Snapshots from other models or KV layouts count toward disk usage and can be evicted or cleared, even when the current model has zero indexed entries. Only files with valid XEP3 headers and matching names in the managed subdirectory join this pool. A change to the identity format causes a cold start.
 
 ## Speculative decoding
 
