@@ -402,6 +402,11 @@ public:
                         bool enable_chain = false);
     ~Qwen4DFlash2Drafter();
 
+    // 1-fork tree proposal populated by propose_finish() (<0.3 us CPU)
+    int   tree_d0_r2_     = -1;
+    int   tree_d1_cond_   = -1;
+    float tree_d0_margin_ = 1.0f;
+
     const Q4DFlash2Config& cfg() const { return cfg_; }
     bool is_xedraft() const { return is_xedraft_; }
     bool is_xedraft_v2() const { return is_xedraft_ && xedraft_cfg_.format_version == 2; }

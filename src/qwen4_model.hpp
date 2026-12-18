@@ -468,6 +468,7 @@ public:
     ze_kernel_handle_t k_qkv_gate_rope_mf_  = nullptr;
     ze_kernel_handle_t k_qkv_gate_mrope_mf_ = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_mf_    = nullptr;
+    ze_kernel_handle_t k_attn_dec_s2_mf_    = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_mf_  = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_mf_ = nullptr;
     // Asymmetric K = INT8 / V = Manifold4b (qwen4_kv_manifold / qwen4_kv_manifold_decode128), loaded only for --kv-quant k8v4.
@@ -478,6 +479,9 @@ public:
     // gqa = 12 single-pass variant (24 subgroups); nullptr with XE_QSA_G12_SINGLE_PASS=0.
     ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_g12_ = nullptr;
     bool k8v4_xmx_prefill_ = true;
+    ze_kernel_handle_t k_ms_qkv_rope_mf_    = nullptr;
+    ze_kernel_handle_t k_ms_attn_s1_mf_     = nullptr;
+    ze_kernel_handle_t k_ms_sparse_s1_mf_   = nullptr;
 
     // W8A16 INT8 tiers (qwen4_i8_tiers.cl). Both modules load lazily, only when a checkpoint actually
     // ships an i8_weight tensor (load_i8_tier_kernels): XeBit3 / XeBit3.6m / XeBit4 never pay for them.
@@ -487,6 +491,8 @@ public:
     ze_kernel_handle_t k_i8_g128_dec_ = nullptr;   // qwen4_i8_g128_decode: int8_g128 dense, M = 1..16 (VNNI)
     ze_kernel_handle_t k_i8_row_dec_  = nullptr;   // qwen4_i8_row_decode:  int8_had128 dense, M = 1..16 (VNNI)
     ze_kernel_handle_t k_i8_row_dec_nosplit_ = nullptr; // qwen4_i8_row_decode_nosplit: N >= 4096, 0-SLM 0-barrier (128-GRF)
+    ze_kernel_handle_t k_i8_row_dec_m4_ = nullptr;
+    ze_kernel_handle_t k_i8_row_dec_nosplit_m4_ = nullptr;
     ze_kernel_handle_t k_i8_row_dec_pf_      = nullptr; // qwen4_i8_row_decode_pf: every N, pipelined KS-split + L1 prefetch (128-GRF)
     ze_kernel_handle_t k_i8_g128_pre_ = nullptr;   // qwen4_i8_g128_prefill: int8_g128 dense, M > 16 (VNNI)
     ze_kernel_handle_t k_i8_row_pre_  = nullptr;   // qwen4_i8_row_prefill:  int8_had128 dense, M > 16 (VNNI)
@@ -606,6 +612,7 @@ public:
     ze_kernel_handle_t k_hc_silu_inj_ = nullptr;
     ze_kernel_handle_t k_hc_up_mix_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_inj_ = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_actq8_inj_ = nullptr;
     ze_kernel_handle_t k_hc_down_silu_inj_ = nullptr;
     ze_kernel_handle_t k_hc_up_mix_fused_  = nullptr;
     ze_kernel_handle_t k_i8_gemm_fast_        = nullptr;
@@ -622,6 +629,14 @@ public:
     ze_kernel_handle_t k_hc_up_vnni_pre_      = nullptr;
     ze_kernel_handle_t k_hc_down_vnni_dec_    = nullptr;
     ze_kernel_handle_t k_hc_up_vnni_dec_      = nullptr;
+    // Optional DFlash-2 1-fork tree verification kernels (qwen4_tree module).
+    ze_module_handle_t mod_qwen4_tree_        = nullptr;
+    ze_kernel_handle_t k_tree_ple_conv_       = nullptr;
+    ze_kernel_handle_t k_tree_gdn_conv_       = nullptr;
+    ze_kernel_handle_t k_tree_gdn_step_       = nullptr;
+    ze_kernel_handle_t k_tree_qkv_rope_       = nullptr;
+    ze_kernel_handle_t k_tree_attn_s1_        = nullptr;
+    bool               tree_verify_active_    = false;
     // XE_HC_FAST=1: split-K hc_down + early-load hc_up that also writes the FWHT-128 of its output for
     // the next XeBit4 consumer. XE_ATTN_PF=1: decode attention with a K/V prefetch ring.
     // XE_TOPK_FAST=1: per-lane top-5 chunk scan with an exact witness check. XE_ATTN_PF and XE_TOPK_FAST default on (=0 disables); XE_HC_FAST defaults off.
@@ -669,6 +684,8 @@ public:
     ze_kernel_handle_t k_moe_x4_dn_fast_m2_             = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_routed_ = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_routed_ = nullptr;
+    ze_kernel_handle_t k_moe_x3_gu_bf16_xmx_grp_routed_ = nullptr;
+    ze_kernel_handle_t k_moe_x3_dn_bf16_xmx_grp_routed_ = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_bf16_xmx_grp_routed_m16_ = nullptr;
     ze_kernel_handle_t k_moe_x4_dn_bf16_xmx_grp_routed_m16_ = nullptr;
     ze_kernel_handle_t k_moe_x4_gu_had128_fast_         = nullptr;
@@ -736,6 +753,7 @@ public:
     ze_kernel_handle_t k_router_group_m8_ = nullptr;
     ze_kernel_handle_t k_router_group_m16_ = nullptr;
     ze_kernel_handle_t k_router_gemv_m1_  = nullptr;
+    ze_kernel_handle_t k_router_gemv_grp_m4_ = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m8_ = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m16_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_gen_ = nullptr; // width-generic combine + grouped RMSNorm (H % 8 == 0, H <= 4096)
@@ -1221,6 +1239,7 @@ public:
     static constexpr int kMaxSingleVerifyM = kQ4ExactVerifyRows;
     ze_command_list_handle_t graph_m1_[kGraphSlots][6][2]{};
     ze_command_list_handle_t graph_verify_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
+    ze_command_list_handle_t graph_verify_tree_[kGraphSlots][kMaxSingleVerifyM + 1][6][2]{};
     ze_command_list_handle_t graph_commit_[kGraphSlots][32][kMaxSingleVerifyM + 1]{}; // slot, first verify row (0..31), committed rows (1..16)
     ze_command_list_handle_t graph_commit_batch_[kMsRows + 1]{}; // batched commit_verify_batch graph per n_slots (1..32)
     ze_command_list_handle_t graph_mtp1_[kGraphSlots][6][2]{};
@@ -1550,6 +1569,13 @@ public:
     // Forward a batch of M tokens starting at positions[0] (must be contiguous!).
     // Updates token_history_ automatically when !is_verify; for verify, caller commits via commit_accepted().
     // compute_topk=false skips the GPU top-64 (greedy callers); read_topk_logits then recomputes it.
+    bool has_tree_verify() const {
+        return k_tree_ple_conv_ != nullptr && k_tree_gdn_conv_ != nullptr &&
+               k_tree_gdn_step_ != nullptr && k_tree_qkv_rope_ != nullptr &&
+               k_tree_attn_s1_ != nullptr && !mrope_step_active_ && kv_sym(Q4KvQuant::Bf16);
+    }
+    void set_tree_verify(bool on) { tree_verify_active_ = on && has_tree_verify(); }
+    void promote_tree_fork(int pos0, int fork_idx, int n_fork_acc);
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
@@ -2145,6 +2171,9 @@ public:
     int last_unique_experts_layers() const { return ranks_.empty() ? 0 : ranks_[0]->last_unique_experts_layers(); }
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);
+    bool has_tree_verify() const { return false; }
+    void set_tree_verify(bool) {}
+    void promote_tree_fork(int, int, int) {}
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool is_verify = false,
@@ -2309,6 +2338,9 @@ public:
     void copy_slot_mtp_h(int, int) {}
     void forward_slots_batch(const int* slot_ids, const int* tok_ids, const int* positions, int M,
                              int* out_next_tokens, bool compute_topk = true, bool verify = false);
+    bool has_tree_verify() const { return false; }
+    void set_tree_verify(bool) {}
+    void promote_tree_fork(int, int, int) {}
     void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                        bool compute_lm_head = true, float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);

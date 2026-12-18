@@ -6277,15 +6277,35 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
 
         const uint64_t rec0 = adaptive ? graph_records(engine) : 0;
+        constexpr float kTreeMarginTh = 0.25f;
+        const bool use_tree_step = engine.has_tree_verify() && !do_sample && !io.structured &&
+                                   !used_suffix_first_step && !used_chain_step &&
+                                   k >= 3 && k <= 7 &&
+                                   df.tree_d0_r2_ >= 0 && df.tree_d1_cond_ >= 0 &&
+                                   df.tree_d0_margin_ < kTreeMarginTh;
         const int m_ver = 1 + k;
+        const int fork_idx = use_tree_step ? (m_ver - 2) : -1;
         v_toks[0] = cur_tok;
         v_pos[0] = pos;
-        for (int d = 0; d < k; ++d) {
-            v_toks[1 + d] = draft_toks[d];
-            v_pos[1 + d] = pos + 1 + d;
+        if (use_tree_step) {
+            for (int d = 0; d < fork_idx - 1; ++d) {
+                v_toks[1 + d] = draft_toks[d];
+                v_pos[1 + d] = pos + 1 + d;
+            }
+            v_toks[fork_idx]     = df.tree_d0_r2_;
+            v_pos[fork_idx]      = pos + 1;
+            v_toks[fork_idx + 1] = df.tree_d1_cond_;
+            v_pos[fork_idx + 1]  = pos + 2;
+        } else {
+            for (int d = 0; d < k; ++d) {
+                v_toks[1 + d] = draft_toks[d];
+                v_pos[1 + d] = pos + 1 + d;
+            }
         }
+        engine.set_tree_verify(use_tree_step);
         engine.forward_batch(v_toks.data(), v_pos.data(), m_ver, next_toks.data(),
                              /*compute_lm_head=*/true, nullptr, /*is_verify=*/true, /*compute_topk=*/use_gpu_topk);
+        engine.set_tree_verify(false);
         std::optional<xe2::HostScope> accept_phase(std::in_place, xe2::HostPhase::Accept);
         int n_acc = 0;
         int bonus = 0;
@@ -6296,8 +6316,31 @@ static int run_qwen4_dflash2_session(EngineT& engine,
             n_acc = verdict.accepted;
             bonus = verdict.bonus;
         } else if (!do_sample) {
-            while (n_acc < k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
-            bonus = next_toks[n_acc];
+            if (use_tree_step) {
+                const int spine_k = fork_idx - 1;
+                if (next_toks[0] == draft_toks[0]) {
+                    while (n_acc < spine_k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
+                    bonus = next_toks[n_acc];
+                } else if (next_toks[0] == df.tree_d0_r2_) {
+                    draft_toks[0] = df.tree_d0_r2_;
+                    v_toks[1] = df.tree_d0_r2_;
+                    n_acc = 1;
+                    bonus = next_toks[fork_idx];
+                    if (next_toks[fork_idx] == df.tree_d1_cond_) {
+                        draft_toks[1] = df.tree_d1_cond_;
+                        v_toks[2] = df.tree_d1_cond_;
+                        n_acc = 2;
+                        bonus = next_toks[fork_idx + 1];
+                    }
+                    engine.promote_tree_fork(pos, fork_idx, n_acc);
+                } else {
+                    n_acc = 0;
+                    bonus = next_toks[0];
+                }
+            } else {
+                while (n_acc < k && next_toks[n_acc] == draft_toks[n_acc]) ++n_acc;
+                bonus = next_toks[n_acc];
+            }
         } else {
             if (use_gpu_topk) engine.read_topk_logits(m_ver, 64, topk_vals.data(), topk_idxs.data());
             else engine.read_all_logits(logits_host.data(), m_ver);
@@ -7747,9 +7790,9 @@ static void print_usage() {
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--vision-residency vram|ram] [--image <path>] (Native Qwen4 Vision)\n"
         "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
-        "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_3b|manifold_4b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
+        "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_s4d2b|manifold_3b|manifold_4b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
-        "                                       int8 ~2.0x, k8v4 ~2.6x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_2b ~7.5x.\n"
+        "                                       int8 ~2.0x, k8v4 ~2.6x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_s4d2b/2b ~7.5x.\n"
         "                                       k8v4 (alias asym): K=int8 / V=manifold_4b, 1M context on one 32 GB card; --tp/--pp 1,\n"
         "                                       --max-concurrent 1 and no vision only.\n"
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
@@ -9011,9 +9054,13 @@ static int run_main(int argc, char** original_argv) {
         // serve renders every chat request with the C++ copy of the checkpoint's template: refuse a different one.
         if (serve_mode || !chat_text.empty()) xe2::nemotron_h_check_chat_template(model_dir);
     }
-    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && !glm5_type && !nemochonk_type && model_type != "nemotron_h" && prefill_chunk > 128) {
+    if (model_type == "inkling2_loop" && prefill_chunk > 2048) {
+        throw std::runtime_error("--prefill-chunk > 2048 is not supported on inkling2_loop (engine max_m = 2048)");
+    }
+    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && !glm5_type && !nemochonk_type && model_type != "nemotron_h" &&
+        model_type != "inkling2_loop" && prefill_chunk > 128) {
         // Gemma-4 and Llama/Qwen3 validate the chunk in the engine (E4B up to 4096, Gemma-4/Llama EXL3 up to 2048).
-        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, Gemma-4, deepseek_v41, glm53 and nemochonk");
+        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4, deepseek_v41, glm53 and nemochonk");
     }
     xe2::Q4KvLayout kv_layout = xe2::q4_kv_layout_from_cli(kv_quant_str);
     const xe2::Q4KvQuant kv_quant = kv_layout.asymmetric() ? xe2::Q4KvQuant::Bf16 : kv_layout.k_quant;
@@ -9078,12 +9125,12 @@ static int run_main(int argc, char** original_argv) {
         if (set_dflash_k && !set_draft_k) draft_k = dflash_k;
     }
     if (!mtp_model_dir.empty()) {
-        if (!gemma4_type) throw std::runtime_error("--mtp-model is only supported on Gemma-4 E4B");
+        if (!gemma4_type) throw std::runtime_error("--mtp-model is only supported on Gemma-4 E4B and 26B-A4B");
         if (mtp_k > 0 && (want_dflash || suffix_k > 0)) {
-            throw std::runtime_error("Gemma-4 E4B MTP cannot combine with --dflash or --suffix-draft");
+            throw std::runtime_error("Gemma-4 MTP cannot combine with --dflash or --suffix-draft");
         }
     } else if (gemma4_type && mtp_k > 0) {
-        throw std::runtime_error("Gemma-4 MTP requires --mtp-model <E4B Assistant directory>");
+        throw std::runtime_error("Gemma-4 MTP requires --mtp-model <Gemma-4 Assistant directory>");
     }
     if (want_dflash) {
         if (!qwen4_full_type && !gemma4_type && model_type != "nemotron_h") {
@@ -10305,7 +10352,8 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Inkling-2-Mini supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
         }
-        int chunk = (prefill_chunk > 0) ? prefill_chunk : 64;
+        // Prompt chunks of 2048 rows: the prefill MoE reads each expert once per 32-route tile (M > 16 path).
+        int chunk = (prefill_chunk > 0) ? prefill_chunk : 2048;
         xe2::Inkling2Engine engine(l0, kernel_dir, model_dir, max_seq);
         if (no_graph) engine.use_graph_replay_ = false;
 
