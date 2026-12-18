@@ -540,6 +540,23 @@ static void test_rollback_refusal_keeps_books() {
 static void test_vmem_slab_pool_success() {
     constexpr size_t chunk = 2ULL << 20;
     reject_nonzero_offsets.store(false, std::memory_order_relaxed);
+    // Default must keep 1:1 whole-handle (offset == 0) physical objects for Intel NEO unmap safety,
+    // and honor XE_VMEM_CHUNK_MB widening for low-VMA hosts (#139).
+    {
+        xe2::L0Runtime rt_default(0);
+        assert(rt_default.vmem_init(64 * chunk));
+        assert(rt_default.vmem_slab_chunks_ == 1);
+        assert(rt_default.vmem_chunk_bytes() == chunk);
+    }
+    {
+        setenv("XE_VMEM_CHUNK_MB", "8", 1);
+        xe2::L0Runtime rt_wide(0);
+        assert(rt_wide.vmem_init(64 * chunk));
+        assert(rt_wide.vmem_slab_chunks_ == 1);
+        assert(rt_wide.vmem_chunk_bytes() == (8ULL << 20));
+        unsetenv("XE_VMEM_CHUNK_MB");
+    }
+    setenv("XE_VMEM_MULTI_SLICE_SLAB", "1", 1);
     phys_create_calls.store(0, std::memory_order_relaxed);
     phys_destroy_calls.store(0, std::memory_order_relaxed);
     {
@@ -594,6 +611,7 @@ static void test_vmem_slab_pool_success() {
         assert(physical_objects.empty());
         assert(active_physical_maps.empty());
     }
+    unsetenv("XE_VMEM_MULTI_SLICE_SLAB");
     reject_nonzero_offsets.store(true, std::memory_order_relaxed);
 }
 

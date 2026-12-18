@@ -1186,11 +1186,28 @@ bool L0Runtime::vmem_init(size_t pool_bytes) {
         if (new_max > vmem_max_chunks_) vmem_max_chunks_ = new_max;
         return true;
     }
-    constexpr size_t kTargetChunk = 2ULL << 20; // 2 MiB: matches Xe2 2 MiB PPGTT pages & keeps handle count small
+    size_t target_chunk = 2ULL << 20; // 2 MiB: matches Xe2 2 MiB PPGTT pages & keeps handle count small
+    const long long env_chunk_mb = env_int("XE_VMEM_CHUNK_MB", 0, 0, 64);
+    if (env_chunk_mb > 0) {
+        target_chunk = static_cast<size_t>(env_chunk_mb) << 20;
+    } else if (pool_bytes > (4ULL << 30)) {
+        // Issue #139: stock Linux distros ship vm.max_map_count=65530. Widen 1:1 physical chunks on
+        // low-VMA hosts so multi-GiB KV pools stay well under the kernel VMA ceiling without slicing
+        // a single ze_physical_mem_handle_t across multiple mappings (which segfaults Intel NEO on unmap).
+        unsigned long long max_map_count = 0;
+        std::ifstream f("/proc/sys/vm/max_map_count");
+        if ((f >> max_map_count) && max_map_count > 0 && max_map_count < 131072ULL) {
+            target_chunk = (pool_bytes > (8ULL << 30)) ? (8ULL << 20) : (4ULL << 20);
+            std::fprintf(stderr,
+                         "[L0] VMEM auto-widened chunk 2 -> %zu MiB (vm.max_map_count=%llu; "
+                         "raise sysctl vm.max_map_count=1048576 for 2 MiB granularity)\n",
+                         target_chunk >> 20, max_map_count);
+        }
+    }
     size_t ps = 0;
-    const ze_result_t qr = vmem_result("zeVirtualMemQueryPageSize", zeVirtualMemQueryPageSize(context_, device_, kTargetChunk, &ps));
+    const ze_result_t qr = vmem_result("zeVirtualMemQueryPageSize", zeVirtualMemQueryPageSize(context_, device_, target_chunk, &ps));
     if (qr != ZE_RESULT_SUCCESS || ps == 0) return false;
-    const size_t chunk = ((kTargetChunk + ps - 1) / ps) * ps;
+    const size_t chunk = ((target_chunk + ps - 1) / ps) * ps;
     if (pool_bytes < chunk) return false;
     const size_t max_chunks = pool_bytes / chunk;
     size_t slab_chunks = 1;
@@ -1207,8 +1224,10 @@ bool L0Runtime::vmem_init(size_t pool_bytes) {
     vmem_chunk_bytes_ = chunk;
     vmem_max_chunks_ = max_chunks;
 
-    // Preferred backing object: two distinct, simultaneously mapped slices of one multi-chunk handle.
-    // The second slice is at a nonzero physical offset, which is the capability some drivers reject.
+    // Intel NEO libze_intel_gpu.so.1 returns ZE_RESULT_SUCCESS when mapping sub-offsets of a single
+    // ze_physical_mem_handle_t, then segfaults inside zeVirtualMemUnmap on the remaining slice.
+    // Keep 1:1 whole-handle (offset == 0) backing objects by default; multi-slice slabs are opt-in only.
+    const bool allow_multi_slice_slab = env_bool("XE_VMEM_MULTI_SLICE_SLAB");
     bool probe_cleanup_failed = false;
     auto probe = [&](size_t pages) -> bool {
         const bool slab = pages == 2;
@@ -1252,8 +1271,8 @@ bool L0Runtime::vmem_init(size_t pool_bytes) {
                             zeVirtualMemUnmap(context_, static_cast<uint8_t*>(test_va) + mapped * chunk, chunk)) != ZE_RESULT_SUCCESS)
                 cleanup_ok = false;
         }
-        if (test_pm && vmem_result(destroy_op, zePhysicalMemDestroy(context_, test_pm)) != ZE_RESULT_SUCCESS) cleanup_ok = false;
         if (test_va && vmem_result(free_op, zeVirtualMemFree(context_, test_va, pages * chunk)) != ZE_RESULT_SUCCESS) cleanup_ok = false;
+        if (test_pm && vmem_result(destroy_op, zePhysicalMemDestroy(context_, test_pm)) != ZE_RESULT_SUCCESS) cleanup_ok = false;
         if (!cleanup_ok) {
             probe_cleanup_failed = true;
             return false;
@@ -1261,7 +1280,7 @@ bool L0Runtime::vmem_init(size_t pool_bytes) {
         return driver_ok;
     };
 
-    if (max_chunks >= 16) {
+    if (allow_multi_slice_slab && max_chunks >= 16) {
         if (probe(2)) slab_chunks = 16;
         else if (probe_cleanup_failed) return false;
     }
@@ -1479,8 +1498,8 @@ int L0Runtime::vmem_reserve_elastic(size_t reserved_bytes, size_t fixed_bytes, v
                               zeVirtualMemUnmap(context_, static_cast<uint8_t*>(va) + start * chunk, len * chunk));
             r.mapped_chunks = start;
         }
-        for (auto pm : r.fixed_phys) (void)vmem_result("zePhysicalMemDestroy(elastic-rollback)", zePhysicalMemDestroy(context_, pm));
         (void)vmem_result("zeVirtualMemFree(elastic-rollback)", zeVirtualMemFree(context_, va, aligned));
+        for (auto pm : r.fixed_phys) (void)vmem_result("zePhysicalMemDestroy(elastic-rollback)", zePhysicalMemDestroy(context_, pm));
     };
     for (size_t c = 0; c < fixed; ++c) {
         ze_physical_mem_desc_t pd{};
