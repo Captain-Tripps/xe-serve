@@ -7391,7 +7391,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         void* out;
         int M;
         const int uncaught = std::uncaught_exceptions();
-        ~LoraMoeOutGuard() {
+        ~LoraMoeOutGuard() noexcept(false) {
             if (std::uncaught_exceptions() == uncaught) self.launch_lora_moe_out(lw, out, M);
         }
     } lora_moe_out_guard{*this, lw, out, M};
