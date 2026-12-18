@@ -24,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - PR `#124` (`@Danmoreng`): Isolate Qwen4 NVMe prefix snapshots in a locked cache subdirectory. Startup preserves unrelated files and rejects stale snapshots after changes to weights, adapters, LoRA scale or the PLE table. Existing top-level cache files are left untouched.
 - Enforce one NVMe quota across model revisions and KV layouts. Include Hyper-Connection precision and projection settings in the snapshot identity. Changing these settings starts a fresh lookup index while older snapshots remain subject to eviction.
 - Retry the NVMe I/O probe under a fresh name when a restart reuses the PID of an interrupted process.
+- PR `#119` (`@Danmoreng`): Qwen and Hermes tool calls preserve literal tags in JSON strings. Qwen4 distinguishes tool control IDs from ordinary text and accepts literal closing tags in multiline parameter values. Unknown names, malformed argument objects and incomplete parameters remain text.
 
 ---
 
