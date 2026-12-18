@@ -37,7 +37,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Paired adjacent equal-shape 5-bit EXL3 Split-K projections during single-token decode in Qwen4, Qwen3 hybrid, and Inkling-2.
   - Added opt-in per-layer projection bandwidth reporting (`XE_SERVE_TS_MBU_GBPS`) across all model families, exact CPU DP EXL3 routed bitrate planner (`tools/xe_exl3_allocate.py`), ZFS `recordsize > 16K` detection in `xe-serve doctor`, opt-in `--thinking-budget-message default|<text>` (and HTTP `"thinking_budget_message"`), and [Release Conditions](docs/RELEASE-CONDITIONS.md).
 
+### Changed
+- **`XE_EXL3_MTP_COLS` with LM-head `--lora` (Qwen4 EXL3, single GPU; `#173`):** draft proposals over the vocabulary prefix use the base head while target verification applies the full vocabulary and adapter (`ndiff = 0`).
+
 ### Fixed
+- **Truncated Qwen `<tool_call>` kept out of visible content (`#170`, `#203`):** incomplete `<tool_call>` blocks hit by `max_tokens` (`finish_reason: "length"`) are no longer leaked into visible `content`.
 - **Speculative post-EOS / `max_tokens` clamp (`#174`, `#189`) & thinking-budget `sampleable_rows` (`#117`):** clamped speculative accepted tokens at `eos_ids` and `max_tokens` before target, drafter, or prefix-cache commit across all speculative decode loops (`src/spec_adaptive_backoff.hpp`, `src/main.cpp`), and guarded speculative verify rows against thinking-budget over-sampling.
 - **NemoChonk HTTP `[THINK]` / `[/THINK]` reasoning splitter, PP2 P2P link event reset & engine hardening (`src/http_server.cpp`, `src/nemochonk_model.cpp`, `src/glm5_spec.hpp`, `src/glm5_next_engine.cpp`, `src/qwen4_model.cpp`, `src/tokenizer.cpp`, `src/launcher_server.cpp`, `src/deepseek_v41_model.cpp`, `src/xe_core/vmem_pool.hpp`, `tools/package_release_bundle.sh`):**
   - Preserved Tekken special tokens `[THINK]`/`[/THINK]` in `is_reasoning_tag_token()` for clean HTTP `reasoning_content` splitting; reset `link_ready` via `rt->event_host_reset()` before `ccs_barrier_signal()` on PP2 stage handoff (`ndiff = 0` Flash 422B `PP2` parity); fixed duplicate EOS emission under `--ignore-eos` in sampled MTP (`glm5_spec.hpp`); removed hardcoded `99`-file check in `tools/package_release_bundle.sh`.

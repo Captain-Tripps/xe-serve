@@ -81,6 +81,7 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--mtp-weights")
     parser.add_argument("--ngram-table")
+    parser.add_argument("--lora", help="PEFT adapter for the serial reference and every MTP run")
     parser.add_argument("--exl3-prefix", action="store_true",
                         help="check packed draft readback on single-GPU EXL3 instead of handoff counters")
     parser.add_argument("--device", type=int, default=0)
@@ -91,6 +92,8 @@ def main():
     parser.set_defaults(max_tokens=256, kv_quant="int8", prefill_chunk=1536, prefix_cache=False)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
+    if args.lora:
+        os.environ["XE_LORA"] = args.lora
     short = copy(args)
     short.max_tokens = args.max_tokens if args.exl3_prefix else 72
     with serve(args, None, 8192, args.out / "serial.log"):
