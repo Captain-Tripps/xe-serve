@@ -5,12 +5,14 @@ description: >
   (Battlemage Xe2, bmg_g21 & bmg_g31) and Intel XPU GPUs across xe-serve,
   vLLM XPU, TensorFold XPU, exl3xpu, llama.cpp SYCL, and Strata/XeStrata: single-user and concurrent decode
   tok/s, cold prefill tok/s and TTFT, speculative decoding (DFlash2, DSpark, MTP),
-  KV cache and SWA max-context tuning, 16-byte aligned packs, peer-store TP2, AOT
-  CUTLASS Xe2 kernels, and energy (J/token) under live VRAM, thermal, and 3-class
-  correctness gates. Computes Intel Xe2 silicon rooflines first, uses the xe-serve v0.14.0
-  26-module/78-file dual-target zero-spill kernel floor (plus load-time spillMemSize and VER-019
-  decode128 gates) as current primitives, checks closed arms
-  (DNR-001..DNR-057 plus v0.14.0 dead ends), runs noise-controlled AB/BA experiments with canary drift rejection,
+  KV cache and SWA max-context tuning, 16-byte aligned packs, peer-store TP2, heterogeneous
+  1..N PP=auto and EP=2 topologies, AOT CUTLASS/OpenCL Xe2 kernels (including 367 TOPS INT8
+  and 734 TOPS INT4xINT4 K=64 DPAS), and energy (J/token) under live VRAM, thermal, and 3-class
+  correctness gates. Computes Intel Xe2 silicon rooflines first, uses the xe-serve v0.16–v0.17
+  35+-module dual-target zero-spill kernel floor (-D*_DECODE128_ONLY lean 128-GRF twins,
+  load-time spillMemSize, VER-019, KernelDispatchCache, and dual-BCS full-duplex DMA) as
+  current primitives, checks closed arms
+  (DNR-001..DNR-068 plus verified v0.14–v0.17 dead ends), runs noise-controlled AB/BA experiments with canary drift rejection,
   and qualifies every winner with bit-exactness, realistic model-card sampling, and exact
   retrieval before publishing.
 ---
@@ -70,9 +72,9 @@ Read only the reference file needed for the current step:
 Run `scripts/b70_ceiling.py` before writing code or launching long sweeps (`references/ceilings.md`):
 
 - **Use measured sustained Battlemage constants, not marketing sheets:**
-  - Peak GDDR6 bandwidth across Battlemage SKUs: **B70 `608 GB/s`** (**~521–528 GB/s** sustained copy), **B60 / B580 `456 GB/s`**, **B570 `380 GB/s`**, **B50 `224 GB/s`**.
-  - Practical BF16 XMX compute: **~50% of ~157 TFLOPS** (~75–85 TFLOPS effective) on large GEMMs.
-  - **No native FP4 or FP8 DPAS on Xe2 Battlemage:** NVFP4 / MXFP8 / INT4 / EXL3 weights save memory bandwidth and unpack to BF16/FP16 in registers (`W4A16`/`W8A16`).
+  - Peak GDDR6 bandwidth across Battlemage SKUs: **B70 `608 GB/s`** (**~590 GB/s** sustained Level-Zero read roof; **~521–528 GB/s** sustained copy), **B60 / B580 `456 GB/s`**, **B570 `380 GB/s`**, **B50 `224 GB/s`**.
+  - Practical XMX DPAS compute on B70 (`~2.80 GHz`): **`183.5 TFLOPS` BF16/FP16 (`K=16`)** (~75–85 TFLOPS sustained large-GEMM floor at 230 W), **`367.0 TOPS` INT8 (`s8×s8` / `s8×u8`, `K=32`)**, and **`734.0 TOPS` INT4×INT4 (`s4×s4` / `u4×u4`, `K=64` via `intel_sub_group_i4_i4_matrix_mad_k64` or ESIMD)** when activations are Hadamard-rotated (`H128` group-64) in `W4A4` drafters or `StripInt4` L2-Strip prefill ($M \gtrsim 453$ GDDR6 break-even, $M \gtrsim 64$ L2 break-even).
+  - **No native FP4 or FP8 DPAS on Xe2 Battlemage:** NVFP4 / MXFP4 / FP8 / INT4 / EXL3 weights save memory bandwidth (`EXL3 mul1` reaches `564 GB/s = 95.6%` of the `590 GB/s` Level-Zero read roof on `lm_head`) and unpack in registers or once per L2 strip to BF16/FP16/INT8/INT4 DPAS.
 - **Decode ceiling (memory-bound):** `active_bytes_per_token / sustained_BW`. Include dense weights, routed experts (`top_k / n_experts`), loop passes (e.g. Inkling runs 24 stored layers across 48 visits), `lm_head`, and KV bytes at target depth.
 - **Speculative ceiling:** divides target bytes by mean accepted length `a`, plus `k` draft steps (draft `lm_head` and verify batch size `M = k+1` often dominate).
 - **Prefill ceiling (compute-bound):** `2 * active_params_per_token + attention_flops(context)` divided by practical XMX TFLOPS.
