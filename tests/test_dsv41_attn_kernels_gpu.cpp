@@ -10,6 +10,15 @@
 // above) and a 6-row verify; every row must equal the same row launched alone, bit for bit. Crossover: the 32-head
 // (256-GRF) and 16-head (128-GRF deepseek_v41_ops_decode128) builds agree bit for bit and are timed at S = 1..512
 // over compressed pools of 4K..128K rows.
+// Split-KV sparse attention (dsv41_sparse_attn_split + dsv41_sparse_attn_split_s2, src/dsv41_sa_split.hpp), the path of
+// calls of <= 16 rows:
+//   bit for bit: every row equals the same row launched alone; the 16-head and 32-head builds agree; a call of one
+//     segment, and a longer list whose indices sit in one tile, equal dsv41_sparse_attn; an all-empty row is +0;
+//     trailing empty slots (a shorter or longer -1 padded list) change nothing;
+//   within fp32 rounding: the output against the CPU contract (tests/dsv41_sa_split_ref.hpp), and stage 2 against
+//     the CPU merge of the partials stage 1 left on the device;
+//   timed against dsv41_sparse_attn at S = 1 / 6 / 16 over pools of 4K..128K rows (Level-Zero kernel timestamps),
+//     with the key rows in cache (one call repeated) and with another index list for every launch.
 //
 // Shapes follow a 32K prefill of DeepSeek-V4.1-Flash: ratio 1 (Tc = 32768, candidate mask from 2048 blocks of 8,
 // top-512) and ratio 2 (Tc = 16384), query tiles at the start, middle and end of the context, a decode/verify
@@ -21,7 +30,9 @@
 //
 // usage: test_dsv41_attn_kernels_gpu <kernel_dir> [device_idx=0] [baseline_kernel_dir]
 
+#include "../src/dsv41_sa_split.hpp"
 #include "../src/l0_runtime.hpp"
+#include "dsv41_sa_split_ref.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -482,6 +493,270 @@ int main(int argc, char** argv) {
                 }
                 rt.free_device(skb, hkb.size() * 2);
                 rt.free_device(sic, hic.size() * 4);
+            }
+        }
+        // Split-KV sparse attention: dsv41_sparse_attn_split + dsv41_sparse_attn_split_s2 against the CPU contract and
+        // against dsv41_sparse_attn, then timed against it.
+        {
+            namespace ref = dsv41_sa_ref;
+            ze_module_handle_t m16 = rt.load_module(kdir, "deepseek_v41_ops_decode128");
+            ze_kernel_handle_t k_mono16 = rt.get_kernel(m16, "dsv41_sparse_attn");
+            // [0]: 128-GRF build, 16 heads per stage 1 work-group (the engine's); [1]: 256-GRF build, 32 heads.
+            ze_kernel_handle_t k_s1[2] = {rt.get_kernel(m16, "dsv41_sparse_attn_split"), rt.get_kernel(m, "dsv41_sparse_attn_split")};
+            ze_kernel_handle_t k_s2[2] = {rt.get_kernel(m16, "dsv41_sparse_attn_split_s2"), rt.get_kernel(m, "dsv41_sparse_attn_split_s2")};
+            constexpr int AD = ref::AD;
+            struct DevCall {
+                void *q, *ka, *kb, *sink, *iw, *ic, *mid_o, *mid_ml, *out, *out2;
+                size_t bytes[10];
+            };
+            auto put = [&](const ref::Data& dd) {
+                const Dsv41SaSplitPlan sp = dsv41_sa_split_plan(dd.rows, dd.nh, AD, dd.nw + dd.nc);
+                DevCall c{};
+                const size_t ob = (size_t)dd.rows * dd.nh * AD * 2;
+                const size_t b[10] = {dd.q.size() * 2, dd.kv_a.size() * 2, dd.kv_b.size() * 2, dd.sink.size() * 4, dd.iw.size() * 4,
+                                      dd.ic.size() * 4, sp.o_bytes, sp.ml_bytes, ob, ob};
+                for (int i = 0; i < 10; ++i) c.bytes[i] = std::max<size_t>(b[i], 64);
+                c.q = d.up(dd.q.data(), b[0]); c.ka = d.up(dd.kv_a.data(), b[1]); c.kb = d.up(dd.kv_b.data(), b[2]);
+                c.sink = d.up(dd.sink.data(), b[3]); c.iw = d.up(dd.iw.data(), b[4]); c.ic = d.up(dd.ic.data(), b[5]);
+                c.mid_o = rt.alloc_device(c.bytes[6], 64); c.mid_ml = rt.alloc_device(c.bytes[7], 64);
+                c.out = rt.alloc_device(c.bytes[8], 64); c.out2 = rt.alloc_device(c.bytes[9], 64);
+                return c;
+            };
+            auto drop = [&](DevCall& c) {
+                void* ps[10] = {c.q, c.ka, c.kb, c.sink, c.iw, c.ic, c.mid_o, c.mid_ml, c.out, c.out2};
+                rt.sync();
+                for (int i = 0; i < 10; ++i) rt.free_device(ps[i], c.bytes[i]);
+            };
+            // Stage 1 + stage 2 of rows [r0, r0 + rows) of the call. poison: the partials start as NaN, so a stage 2 read
+            // of a partial stage 1 did not write reaches the output.
+            auto split = [&](const ref::Data& dd, const DevCall& c, int build, int r0, int rows, void* out, bool poison) {
+                const Dsv41SaSplitPlan sp = dsv41_sa_split_plan(rows, dd.nh, AD, dd.nw + dd.nc);
+                const int wg_heads = build ? 32 : kDsv41SaWgHeads;
+                if (poison) {
+                    const std::vector<float> nan_o(sp.o_bytes / 4, NAN), nan_ml(sp.ml_bytes / 4, NAN);
+                    rt.h2d(c.mid_o, nan_o.data(), sp.o_bytes);
+                    rt.h2d(c.mid_ml, nan_ml.data(), sp.ml_bytes);
+                    rt.sync();   // the two vectors are locals
+                }
+                void* q = (uint8_t*)c.q + (size_t)r0 * dd.nh * AD * 2;
+                void* iw = (uint8_t*)c.iw + (size_t)r0 * dd.nw * 4;
+                void* ic = dd.nc ? (void*)((uint8_t*)c.ic + (size_t)r0 * dd.nc * 4) : iw;
+                rt.launch(k_s1[build], (uint32_t)((dd.nh + wg_heads - 1) / wg_heads), sp.s1_gy, sp.s1_gz, 256u, 1u, 1u, q, c.ka, c.kb, iw,
+                          ic, c.mid_o, c.mid_ml, dd.nh, dd.n_a, dd.nw, dd.nc, sp.n_seg, 1.0f / std::sqrt((float)AD));
+                rt.launch(k_s2[build], sp.s2_gx, sp.s2_gy, 1u, 128u, 1u, 1u, c.mid_o, c.mid_ml, c.sink, out, dd.nh, sp.n_seg);
+            };
+            auto mono = [&](const ref::Data& dd, const DevCall& c, int rows, void* out) {
+                rt.launch(k_mono16, (uint32_t)((dd.nh + 15) / 16), (uint32_t)rows, 1u, 256u, 1u, 1u, c.q, c.ka, c.kb, c.sink, c.iw,
+                          dd.nc ? c.ic : c.iw, out, dd.nh, dd.n_a, dd.nw, dd.nc, 1.0f / std::sqrt((float)AD));
+            };
+            auto steps = [&](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {   // max |a - b| in bf16 steps at max |b|
+                double dm = 0, mag = 0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    dm = std::max(dm, std::fabs((double)ref::bf2f(a[i]) - (double)ref::bf2f(b[i])));
+                    mag = std::max(mag, std::fabs((double)ref::bf2f(b[i])));
+                }
+                return mag > 0 ? dm * 256.0 / mag : 0.0;
+            };
+            auto count_diff = [](const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+                size_t n = 0;
+                for (size_t i = 0; i < a.size(); ++i) n += a[i] != b[i];
+                return n;
+            };
+            struct Shape { const char* tag; int rows, nh, nw, nc, n_win, n_topk; float sq, sk; };
+            const Shape shapes[] = {
+                {"decode 128+512", 1, 64, 128, 512, 128, 512, 4.0f, 1.0f},
+                {"verify 6 rows", 6, 64, 128, 512, 128, 512, 4.0f, 1.0f},
+                {"verify 16 rows", 16, 64, 128, 512, 128, 512, 4.0f, 1.0f},
+                {"24 heads (masked)", 3, 24, 128, 512, 128, 512, 4.0f, 1.0f},
+                {"17 segments (2176)", 2, 64, 128, 2048, 128, 2048, 4.0f, 1.0f},
+                {"DSpark block 133", 5, 64, 133, 0, 133, 0, 4.0f, 1.0f},
+                {"early decode, 11 rows", 1, 64, 128, 0, 11, 0, 4.0f, 1.0f},
+                {"one tile, 64 rows", 64, 64, 128, 0, 128, 0, 4.0f, 1.0f},
+                {"short window, partial top-k", 2, 64, 128, 512, 70, 301, 4.0f, 1.0f},
+                {"flat scores", 2, 64, 128, 512, 128, 512, 0.35f, 0.35f},
+                {"one-hot scores", 2, 64, 128, 512, 128, 512, 300.0f, 1.0f},
+            };
+            for (const Shape& sh : shapes) {
+                const ref::Data dd = ref::make(20261216u + (uint32_t)(&sh - shapes), sh.rows, sh.nh, sh.nw, sh.nc, sh.n_win, sh.n_topk, sh.sq, sh.sk);
+                DevCall c = put(dd);
+                const size_t n_out = (size_t)sh.rows * sh.nh * AD;
+                const int n_seg = dsv41_sa_segments(sh.nw + sh.nc);
+                split(dd, c, 0, 0, sh.rows, c.out, /*poison=*/true);
+                const auto got = d.down<uint16_t>(c.out, n_out);
+                size_t nonfinite = 0;
+                for (auto v : got) nonfinite += ((v & 0x7F80) == 0x7F80);
+                CHECK(nonfinite == 0, "split %s: %zu non-finite outputs", sh.tag, nonfinite);
+                // CPU contract: fp32 with a fixed dot-product order, so the GPU may differ by fp32 rounding.
+                std::vector<uint16_t> want(n_out);
+                const ref::Inputs in = dd.in();
+                for (int s = 0; s < sh.rows; ++s)
+                    for (int h = 0; h < sh.nh; ++h) ref::split_contract(in, s, h, &want[((size_t)s * sh.nh + h) * AD]);
+                CHECK(steps(got, want) <= 2.0, "split %s: %.2f bf16 steps from the CPU contract", sh.tag, steps(got, want));
+                // Stage 2 alone: the CPU merge of the partials stage 1 left on the device.
+                const Dsv41SaSplitPlan sp = dsv41_sa_split_plan(sh.rows, sh.nh, AD, sh.nw + sh.nc);
+                const auto mo = d.down<float>(c.mid_o, sp.o_bytes / 4);
+                const auto ml = d.down<float>(c.mid_ml, sp.ml_bytes / 4);
+                std::vector<uint16_t> merged(n_out);
+                for (int s = 0; s < sh.rows; ++s)
+                    for (int h = 0; h < sh.nh; ++h) ref::split_s2_wg(mo.data(), ml.data(), dd.sink.data(), merged.data(), sh.nh, n_seg, h, s);
+                CHECK(steps(got, merged) <= 1.0 && count_diff(got, merged) * 100 <= n_out,
+                      "split %s: stage 2 is %.2f bf16 steps from the CPU merge of its partials, %zu values differ", sh.tag,
+                      steps(got, merged), count_diff(got, merged));
+                // Bit for bit: the 32-head build, each row alone, dsv41_sparse_attn for one segment.
+                split(dd, c, 1, 0, sh.rows, c.out2, true);
+                const auto g32 = d.down<uint16_t>(c.out2, n_out);
+                CHECK(g32 == got, "split %s: the 32-head build differs in %zu values", sh.tag, count_diff(g32, got));
+                size_t bad_rows = 0;
+                for (int r = 0; r < sh.rows; r += std::max(1, sh.rows / 4)) {
+                    split(dd, c, 0, r, 1, c.out2, true);
+                    const auto one = d.down<uint16_t>(c.out2, (size_t)sh.nh * AD);
+                    bad_rows += std::memcmp(one.data(), &got[(size_t)r * sh.nh * AD], one.size() * 2) != 0;
+                }
+                CHECK(bad_rows == 0, "split %s: %zu rows differ from their single-row launch", sh.tag, bad_rows);
+                mono(dd, c, sh.rows, c.out2);
+                const auto gm = d.down<uint16_t>(c.out2, n_out);
+                if (n_seg == 1) CHECK(gm == got, "split %s: one segment differs from dsv41_sparse_attn in %zu values", sh.tag, count_diff(gm, got));
+                std::printf("  split %-28s rows=%-2d heads=%-2d keys=%-4d seg=%-2d | CPU contract %.2f step(s) | vs dsv41_sparse_attn: %zu of %zu differ, %.2f step(s)\n",
+                            sh.tag, sh.rows, sh.nh, sh.nw + sh.nc, n_seg, steps(got, want), count_diff(gm, got), n_out, steps(got, gm));
+                drop(c);
+            }
+            // A 5-segment list whose indices sit in one tile equals dsv41_sparse_attn bit for bit, for every tile; a row
+            // without any index is +0.
+            {
+                const ref::Data base = ref::make(7u, 2, 64, 128, 512, 128, 512, 4.0f, 1.0f);
+                size_t bad = 0;
+                for (int tile = 0; tile < 5; ++tile) {
+                    ref::Data dd = base;
+                    for (int s = 0; s < dd.rows; ++s)
+                        for (int pos = 0; pos < 640; ++pos)
+                            if (pos / ref::TK != tile) (pos < 128 ? dd.iw[(size_t)s * 128 + pos] : dd.ic[(size_t)s * 512 + pos - 128]) = -1;
+                    DevCall c = put(dd);
+                    split(dd, c, 0, 0, dd.rows, c.out, true);
+                    mono(dd, c, dd.rows, c.out2);
+                    const size_t n_out = (size_t)dd.rows * dd.nh * AD;
+                    bad += d.down<uint16_t>(c.out, n_out) != d.down<uint16_t>(c.out2, n_out);
+                    drop(c);
+                }
+                CHECK(bad == 0, "split: %zu of 5 single-tile lists differ from dsv41_sparse_attn", bad);
+                ref::Data dd = base;
+                std::fill(dd.iw.begin() + 128, dd.iw.end(), -1);
+                std::fill(dd.ic.begin() + 512, dd.ic.end(), -1);
+                DevCall c = put(dd);
+                split(dd, c, 0, 0, dd.rows, c.out, true);
+                const auto got = d.down<uint16_t>(c.out, (size_t)dd.rows * dd.nh * AD);
+                size_t nz = 0;
+                for (size_t i = (size_t)dd.nh * AD; i < got.size(); ++i) nz += got[i] != 0;
+                CHECK(nz == 0, "split: a row without an index has %zu outputs that are not +0", nz);
+                drop(c);
+            }
+            // Trailing empty slots: the same 300 top-k ids in -1 padded lists of other lengths (4 to 7 segments) give the
+            // same bits. A verify batch pads every row to the list length of its last row.
+            {
+                const ref::Data base = ref::make(41u, 2, 64, 128, 512, 128, 300, 4.0f, 1.0f);
+                std::vector<uint16_t> want;
+                size_t bad = 0;
+                for (const int nc : {512, 300, 301, 384, 385, 513, 712}) {
+                    ref::Data dd = base;
+                    dd.nc = nc;
+                    dd.ic.assign((size_t)2 * nc, -1);
+                    for (int s = 0; s < 2; ++s) std::copy_n(base.ic.begin() + (size_t)s * 512, 300, dd.ic.begin() + (size_t)s * nc);
+                    DevCall c = put(dd);
+                    split(dd, c, 0, 0, dd.rows, c.out, true);
+                    const auto got = d.down<uint16_t>(c.out, (size_t)dd.rows * dd.nh * AD);
+                    if (want.empty()) want = got;
+                    bad += got != want;
+                    drop(c);
+                }
+                CHECK(bad == 0, "split: %zu of 6 padded list lengths change the output", bad);
+            }
+            // Timing against dsv41_sparse_attn (128-GRF build, the engine's kernel for every row count before the split).
+            // us = Level-Zero global kernel timestamps, median of 40: one launch of dsv41_sparse_attn; for the split, from
+            // the start of stage 1 to the end of stage 2 (the gap between the two launches counts).
+            //   hot:  every launch repeats one call, so its key rows stay in the GPU caches;
+            //   cold: every launch reads another index list (a fresh random top-k subset of the pool), so the top-k
+            //         key rows of a pool larger than the caches come from memory. The window rows stay hot, as in decode.
+            {
+                rt.ts_init(256);
+                // Index rows [0, SMAX) serve the hot runs; every cold run then takes ITERS_TS * S rows of its own.
+                constexpr int NH = 64, NW = 128, NC = kTopk, SMAX = 16, ITERS_TS = 42, IDX_ROWS = SMAX + 2 * ITERS_TS * (1 + 6 + 16);
+                std::printf("  split-KV sparse attention (us; sub-groups on the scan: dsv41_sparse_attn | split, 16-head stage 1)\n");
+                std::printf("  %7s %3s | %5s %5s | %8s %8s %7s %7s %7s | %8s %8s %7s | %10s\n", "pool", "S", "sg", "sg", "hot:uns", "split",
+                            "stage1", "stage2", "speedup", "cold:uns", "split", "speedup", "32-head s1");
+                for (const int Tc : {4096, 8192, 16384, 32768, 65536, 131072}) {
+                    ref::Data dd = ref::make(31u + (uint32_t)Tc, SMAX, NH, NW, NC, NW, NC, 4.0f, 1.0f);
+                    // Index lists of IDX_ROWS rows over a pool of Tc key rows (the generator's pool is small).
+                    dd.pool = Tc;
+                    dd.kv_b.resize((size_t)Tc * AD);
+                    std::mt19937 prng(77u + (uint32_t)Tc);
+                    for (auto& v : dd.kv_b) v = (uint16_t)(0x3C00u + (prng() & 0x3FFu));
+                    dd.iw.resize((size_t)IDX_ROWS * NW);
+                    dd.ic.resize((size_t)IDX_ROWS * NC);
+                    std::vector<int32_t> pick((size_t)Tc);
+                    std::iota(pick.begin(), pick.end(), dd.n_a);
+                    for (int s = 0; s < IDX_ROWS; ++s) {
+                        for (int j = 0; j < NW; ++j) dd.iw[(size_t)s * NW + j] = (s + j) % dd.n_a;
+                        for (int j = 0; j < NC; ++j) std::swap(pick[(size_t)j], pick[(size_t)j + prng() % (size_t)(Tc - j)]);
+                        std::copy(pick.begin(), pick.begin() + NC, dd.ic.begin() + (size_t)s * NC);
+                        std::sort(dd.ic.begin() + (size_t)s * NC, dd.ic.begin() + (size_t)(s + 1) * NC);
+                    }
+                    DevCall c = put(dd);
+                    // Rows [0, S) of q against the index lists of rows [ir0, ir0 + S).
+                    auto idx_at = [&](void* p, int ir0, int width) { return (void*)((uint8_t*)p + (size_t)ir0 * (size_t)width * 4); };
+                    auto t_mono = [&](int S, int ir0) {
+                        rt.launch(k_mono16, (uint32_t)((NH + 15) / 16), (uint32_t)S, 1u, 256u, 1u, 1u, c.q, c.ka, c.kb, c.sink,
+                                  idx_at(c.iw, ir0, NW), idx_at(c.ic, ir0, NC), c.out2, NH, dd.n_a, NW, NC, 1.0f / std::sqrt((float)AD));
+                    };
+                    auto t_split = [&](int S, int ir0, int build) {
+                        const Dsv41SaSplitPlan sp = dsv41_sa_split_plan(S, NH, AD, NW + NC);
+                        const int wg_heads = build ? 32 : kDsv41SaWgHeads;
+                        rt.launch(k_s1[build], (uint32_t)((NH + wg_heads - 1) / wg_heads), sp.s1_gy, sp.s1_gz, 256u, 1u, 1u, c.q, c.ka, c.kb,
+                                  idx_at(c.iw, ir0, NW), idx_at(c.ic, ir0, NC), c.mid_o, c.mid_ml, NH, dd.n_a, NW, NC, sp.n_seg,
+                                  1.0f / std::sqrt((float)AD));
+                        rt.launch(k_s2[build], sp.s2_gx, sp.s2_gy, 1u, 128u, 1u, 1u, c.mid_o, c.mid_ml, c.sink, c.out, NH, sp.n_seg);
+                    };
+                    int cold_row = SMAX;   // next unused index row
+                    for (const int S : {1, 6, 16}) {
+                        const Dsv41SaSplitPlan sp = dsv41_sa_split_plan(S, NH, AD, NW + NC);
+                        // launch(it) is called ITERS_TS times; returns the median us of each launch position of an
+                        // iteration and of the span first start .. last end (the first two iterations are dropped).
+                        auto ts = [&](int per_iter, auto&& launch, double* each, double& span) {
+                            rt.sync();
+                            rt.ts_begin();
+                            for (int it = 0; it < ITERS_TS; ++it) launch(it);
+                            rt.sync();
+                            std::vector<std::vector<double>> us((size_t)per_iter);
+                            std::vector<double> sp_us;
+                            for (size_t i = (size_t)2 * per_iter; i + per_iter <= rt.ts_cursor_; i += (size_t)per_iter) {
+                                uint64_t t0 = 0, t1 = 0;
+                                bool ok = true;
+                                for (int j = 0; j < per_iter; ++j) {
+                                    ze_kernel_timestamp_result_t tr{};
+                                    if (zeEventQueryKernelTimestamp(rt.ts_events_[i + (size_t)j], &tr) != ZE_RESULT_SUCCESS) { ok = false; break; }
+                                    us[(size_t)j].push_back((double)((tr.global.kernelEnd - tr.global.kernelStart) & rt.ts_mask_) * rt.ts_ns_per_tick_ * 1e-3);
+                                    if (j == 0) t0 = tr.global.kernelStart;
+                                    t1 = tr.global.kernelEnd;
+                                }
+                                if (ok) sp_us.push_back((double)((t1 - t0) & rt.ts_mask_) * rt.ts_ns_per_tick_ * 1e-3);
+                            }
+                            rt.ts_recording_ = false;
+                            for (int j = 0; j < per_iter; ++j) each[j] = us[(size_t)j].empty() ? 0.0 : median(us[(size_t)j]);
+                            span = sp_us.empty() ? 0.0 : median(sp_us);
+                        };
+                        double e1[1], e2[2], e3[2], h_mono = 0, h_split = 0, h_split32 = 0, c_mono = 0, c_split = 0;
+                        ts(1, [&](int) { t_mono(S, 0); }, e1, h_mono);
+                        ts(2, [&](int) { t_split(S, 0, 0); }, e2, h_split);
+                        ts(2, [&](int) { t_split(S, 0, 1); }, e3, h_split32);
+                        // Cold: every launch of either path reads index rows no launch has read before.
+                        ts(1, [&](int it) { t_mono(S, cold_row + it * S); }, e1, c_mono);
+                        cold_row += ITERS_TS * S;
+                        ts(2, [&](int it) { t_split(S, cold_row + it * S, 0); }, e3, c_split);
+                        cold_row += ITERS_TS * S;
+                        std::printf("  %7d %3d | %5d %5llu | %8.2f %8.2f %7.2f %7.2f %6.2fx | %8.2f %8.2f %6.2fx | %10.2f\n", Tc, S, 4 * S * 16,
+                                    (unsigned long long)sp.s1_sub_groups(), h_mono, h_split, e2[0], e2[1], h_split > 0 ? h_mono / h_split : 0.0,
+                                    c_mono, c_split, c_split > 0 ? c_mono / c_split : 0.0, h_split32);
+                    }
+                    drop(c);
+                }
             }
         }
     } catch (const std::exception& e) {

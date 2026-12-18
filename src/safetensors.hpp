@@ -57,6 +57,8 @@ public:
         H2DStream& operator=(const H2DStream&) = delete;
 
         void upload(const SafetensorsStore& st, const TensorView& tv, void* dst_dev);
+        // O_DIRECT/bounded-page-cache variant of read_tensor() for cold expert-tier fills.
+        void read_host(const SafetensorsStore& st, const TensorView& tv, void* dst_host);
 
     private:
         struct Fds { int dir = -1, buf = -1; };

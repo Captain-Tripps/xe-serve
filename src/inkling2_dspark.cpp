@@ -482,8 +482,10 @@ void Inkling2DSparkDrafter::propose_sampled(int anchor_tok, int pos_anchor, int 
         int tok = sampler.sample_topk_with_probs(h_vals, h_idxs, K_top, sp, q_ids_out[s], q_probs_out[s]);
         draft_out[s] = tok;
         if (s + 1 < K) {
-            l0_.h2d(prev_tok_dev_, &tok, sizeof(int));
-            l0_.sync();
+            // Stage the next Markov step's token straight from the caller's draft_out entry (valid for the whole
+            // call) instead of a stack local, so no per-step host sync is needed: the next step's readback sync
+            // (at the latest the final one) drains this H2D on the same in-order list.
+            l0_.h2d(prev_tok_dev_, draft_out + s, sizeof(int));
         }
     }
 }

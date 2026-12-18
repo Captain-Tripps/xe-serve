@@ -1141,9 +1141,9 @@ public:
     void* d_moe_sx_ = nullptr;      // [M*8] FP32
 
     // Dense DPAS scratch
-    void* d_xi8_ = nullptr;         // [2*M, 8192] I8
+    void* d_xi8_ = nullptr;         // [max(M, 16), 8192] I8 (2*M row digit-split only runs for M <= 8)
     void* d_sx_ = nullptr;          // [sx_rows_] FP32
-    int sx_rows_ = 0;               // M, or hc_count * M with MTP (mtp_fc_hid_ runs 4 * M rows)
+    int sx_rows_ = 0;               // max(M or hc_count * M with MTP, 16) rows
     void* d_ci32_dummy_ = nullptr;
     // int8_had128 prefill (M > 16) rotations: [max_batch_, 8192] BF16 (4 * max_batch_ rows of K = 2048 for
     // mtp_fc_hid). Only allocated for a checkpoint that ships int8_had128 tensors.
@@ -1406,6 +1406,13 @@ public:
     int moe_slots_ = 0;                   // total slots over all classes (0: every expert resident)
     bool moe_global_ = true;
     bool moe_rrip_ = false;
+    // XE_QWEN4_PREFILL_STREAM (default 1, fail-closed 0 rollback): zero-Belady prefill tail-streaming through a carved
+    // probation window, LFU decode victim gate, and accepted-row-only verify/commit accounting.
+    bool moe_prefill_stream_ = false;
+    bool moe_step_is_verify_ = false;     // the forward being enqueued is a speculative verify step
+    bool moe_journal_live_ = false;       // verify rows recorded, waiting for commit_verify (accepted-row mask)
+    void moe_journal_begin();
+    void moe_commit_verify_rows(uint32_t row_mask);
     MoeStats moe_stats_;
     std::string moe_cache_summary() const;
     VramBreakdown vram_breakdown(int device_idx, uint64_t vision_vram_bytes = 0, uint64_t drafter_vram_bytes = 0) const;

@@ -6,6 +6,7 @@
 #include "kernel_spill_gate.hpp"
 #include "host_profile.hpp"
 #include <level_zero/ze_api.h>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -351,8 +352,9 @@ public:
     uint64_t synced_seq_ = 0;
     uint64_t deferred_seq_ = 0;
     uint64_t records_ = 0; // begin_record*() calls: a step that recorded a graph is not a clean timing sample
-    // XE_L0_SPIN_SYNC=1: sync()/sync_queue() poll with a zero timeout (spin, then yield) before they block.
-    bool spin_sync_ = false;
+    // XE_L0_SPIN_SYNC=0 disables it (default on): sync()/sync_queue()/event_host_sync()/sync_bcs() poll with a zero
+    // timeout (bounded pause spin, then yield) before they block.
+    bool spin_sync_ = true;
     std::optional<HostScope> record_phase_; // XE_SERVE_HOST_PROFILE "record", open from begin_record* to the end
     // Drops a recording that failed: later appends go to the immediate list again.
     void abort_record() noexcept { active_cl_ = cmdlist_; record_phase_.reset(); }
@@ -376,7 +378,16 @@ public:
                 uint32_t lx, uint32_t ly, uint32_t lz,
                 const Args&... args) {
         drain_before_imm_append();
-        ze_check(zeKernelSetGroupSize(k, lx, ly, lz), "zeKernelSetGroupSize");
+        // Skip redundant zeKernelSetGroupSize calls across ~1,900 launches/step (group size is per kernel handle).
+        auto gs = group_size_cache_.find(k);
+        if (gs == group_size_cache_.end() || gs->second[0] != lx || gs->second[1] != ly || gs->second[2] != lz) {
+            auto it = kernel_names_.find(k);
+            const std::string what = std::string("zeKernelSetGroupSize ") +
+                (it != kernel_names_.end() ? it->second : "?") + " local " + std::to_string(lx) + "," +
+                std::to_string(ly) + "," + std::to_string(lz);
+            ze_check(zeKernelSetGroupSize(k, lx, ly, lz), what.c_str());
+            group_size_cache_[k] = {lx, ly, lz};
+        }
         uint32_t idx = 0;
         (set_one_arg(k, idx++, args), ...);
         ze_group_count_t gc{gx, gy, gz};
@@ -392,6 +403,7 @@ public:
     }
 
 private:
+    std::unordered_map<ze_kernel_handle_t, std::array<uint32_t, 3>> group_size_cache_;
     void register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel);
     void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);

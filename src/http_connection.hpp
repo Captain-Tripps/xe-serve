@@ -92,12 +92,26 @@ int read_chunk_trailers(std::string& stream, std::string& read_ahead, size_t lim
 
 template <class Stop, class Read, class Handle, class ReadError>
 void run_http_connection(int fd, const Stop& stop, Read read, const Handle& handle, const ReadError& read_error,
-                         double keep_alive_idle_seconds = 15.0) {
-    timeval timeout{30, 0};
+                         double keep_alive_idle_seconds = 60.0) {
+    timeval timeout{60, 0};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     int no_delay = 1;
     ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay));
+    int keep_alive = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keep_alive, sizeof(keep_alive));
+#ifdef TCP_KEEPIDLE
+    int keep_idle = 30;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &keep_idle, sizeof(keep_idle));
+#endif
+#ifdef TCP_KEEPINTVL
+    int keep_intvl = 10;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keep_intvl, sizeof(keep_intvl));
+#endif
+#ifdef TCP_KEEPCNT
+    int keep_cnt = 3;
+    ::setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keep_cnt, sizeof(keep_cnt));
+#endif
 
     constexpr int max_requests = 100;
     std::string read_ahead;

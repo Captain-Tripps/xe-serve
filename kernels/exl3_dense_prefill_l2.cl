@@ -858,7 +858,8 @@ kernel void exl3_dp_gemm_i8(
 }
 
 // ---- B.1g Grouped INT8 strip GEMM over dequantized routed experts (DeepSeek-V4.1) ----
-//   Row tile u = (item RT[4u], slot RT[4u+1], first row RT[4u+2], rows RT[4u+3] in 1..WG_TM) multiplies rows
+//   Logical row tile tile = swizzled group y: RT[4*tile] = item, RT[4*tile+1] = slot, RT[4*tile+2] = first row,
+//   RT[4*tile+3] = rows (1..WG_TM). It multiplies rows
 //   [r0, r0 + rows) of A_i8 [P, K] (Sx [K/128, P], Xhat_sum [P]) by all N columns of item's weights at
 //   Wq + item * (N / 16) * K * 4 (exl3_dp_strip_i8_slab_b*), with svh from Slab + slot * slot_bytes + svh_off, and writes
 //   the same rows of Out [P, N]. Every row gets the arithmetic of exl3_dp_gemm_i8 (same K loop and epilogue; rows are
@@ -878,12 +879,11 @@ kernel void exl3_dp_gemm_i8_grp(
     const int P, const int N, const int K, const int apply_out_h128
 ) {
     local float slm_epi[EXL3_DP_NSG][2][8][16];
-    const int wg_x   = (int)get_group_id(0);
-    const int u      = (int)get_group_id(1);
-    const int item   = RT[4 * u + 0];
-    global const half* Svh = (global const half*)(Slab + (ulong)RT[4 * u + 1] * slot_bytes + svh_off);
-    const int r0     = RT[4 * u + 2];
-    const int M      = r0 + RT[4 * u + 3];   // store limit: rows of this tile only
+    EXL3_DP_WG_SWIZZLE(wg_x, tile)
+    const int item   = RT[4 * tile + 0];
+    global const half* Svh = (global const half*)(Slab + (ulong)RT[4 * tile + 1] * slot_bytes + svh_off);
+    const int r0     = RT[4 * tile + 2];
+    const int M      = r0 + RT[4 * tile + 3];   // store limit: rows of this tile only
     const int ldc    = N;
     const int sg     = (int)get_sub_group_id();
     const int lane   = (int)get_sub_group_local_id();
@@ -902,52 +902,54 @@ kernel void exl3_dp_gemm_i8_grp(
     const int n_grp = K >> 7;
     const bool sx_full = (rm0 + 32 <= P);
 
-    for (int g = 0; g < n_grp; ++g) {
-        const int kb = g * 4;
-        int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+    if (rm0 < M) {
+        for (int g = 0; g < n_grp; ++g) {
+            const int kb = g * 4;
+            int8 c0 = (int8)(0), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
 #ifdef EXL3_DP_PREFETCH
-        if (g + EXL3_DP_PF_DIST < n_grp) {
-            const int kp = kb + 4 * EXL3_DP_PF_DIST;
-            if (sgn == 0) {
-                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, P, K, (int2)(kp * 16,       rm0));
-                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, P, K, (int2)((kp + 2) * 16, rm0));
+            if (g + EXL3_DP_PF_DIST < n_grp) {
+                const int kp = kb + 4 * EXL3_DP_PF_DIST;
+                if (sgn == 0) {
+                    intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, P, K, (int2)(kp * 16,       rm0));
+                    intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A_i8, K, P, K, (int2)((kp + 2) * 16, rm0));
+                }
+                if (sgm == 0) {
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, (kp + 2) * 8));
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                    intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, (kp + 2) * 8));
+                }
             }
-            if (sgm == 0) {
-                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
-                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, (kp + 2) * 8));
-                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
-                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, (kp + 2) * 8));
-            }
-        }
 #endif
-        #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const exl3_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
-                (long)A_i8, K - 1, P - 1, K - 1, (int2)((kb + 2 * h) * 16, rm0));
-            const int8 b00 = EXL3_DP_LDB(wt0, kb + 2 * h),     b01 = EXL3_DP_LDB(wt1, kb + 2 * h);
-            const int8 b10 = EXL3_DP_LDB(wt0, kb + 2 * h + 1), b11 = EXL3_DP_LDB(wt1, kb + 2 * h + 1);
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 0), b00, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 0), b01, d0);
-            c1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 1), b00, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 1), b01, d1);
-            c2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 2), b00, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 2), b01, d2);
-            c3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 3), b01, d3);
-            c0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 4), b10, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 4), b11, d0);
-            c1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 5), b10, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 5), b11, d1);
-            c2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 6), b10, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 6), b11, d2);
-            c3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 7), b11, d3);
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const exl3_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+                    (long)A_i8, K - 1, P - 1, K - 1, (int2)((kb + 2 * h) * 16, rm0));
+                const int8 b00 = EXL3_DP_LDB(wt0, kb + 2 * h),     b01 = EXL3_DP_LDB(wt1, kb + 2 * h);
+                const int8 b10 = EXL3_DP_LDB(wt0, kb + 2 * h + 1), b11 = EXL3_DP_LDB(wt1, kb + 2 * h + 1);
+                c0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 0), b00, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 0), b01, d0);
+                c1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 1), b00, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 1), b01, d1);
+                c2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 2), b00, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 2), b01, d2);
+                c3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 3), b00, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 3), b01, d3);
+                c0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 4), b10, c0); d0 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 4), b11, d0);
+                c1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 5), b10, c1); d1 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 5), b11, d1);
+                c2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 6), b10, c2); d2 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 6), b11, d2);
+                c3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 7), b10, c3); d3 = intel_sub_group_i8_i8_matrix_mad_k32(EXL3_DP_AROW(x, 7), b11, d3);
+            }
+            global const float* sxg = Sx + (long)g * P + rm0;
+            float8 s0, s1, s2, s3;
+            if (sx_full) {
+                s0 = vload8(0, sxg);      s1 = vload8(0, sxg + 8);
+                s2 = vload8(0, sxg + 16); s3 = vload8(0, sxg + 24);
+            } else {
+                s0 = exl3_load_sx8(sxg, 0,  P - rm0); s1 = exl3_load_sx8(sxg, 8,  P - rm0);
+                s2 = exl3_load_sx8(sxg, 16, P - rm0); s3 = exl3_load_sx8(sxg, 24, P - rm0);
+            }
+            f0 = fma(convert_float8(c0), s0, f0); f1 = fma(convert_float8(c1), s1, f1);
+            f2 = fma(convert_float8(c2), s2, f2); f3 = fma(convert_float8(c3), s3, f3);
+            f4 = fma(convert_float8(d0), s0, f4); f5 = fma(convert_float8(d1), s1, f5);
+            f6 = fma(convert_float8(d2), s2, f6); f7 = fma(convert_float8(d3), s3, f7);
         }
-        global const float* sxg = Sx + (long)g * P + rm0;
-        float8 s0, s1, s2, s3;
-        if (sx_full) {
-            s0 = vload8(0, sxg);      s1 = vload8(0, sxg + 8);
-            s2 = vload8(0, sxg + 16); s3 = vload8(0, sxg + 24);
-        } else {
-            s0 = exl3_load_sx8(sxg, 0,  P - rm0); s1 = exl3_load_sx8(sxg, 8,  P - rm0);
-            s2 = exl3_load_sx8(sxg, 16, P - rm0); s3 = exl3_load_sx8(sxg, 24, P - rm0);
-        }
-        f0 = fma(convert_float8(c0), s0, f0); f1 = fma(convert_float8(c1), s1, f1);
-        f2 = fma(convert_float8(c2), s2, f2); f3 = fma(convert_float8(c3), s3, f3);
-        f4 = fma(convert_float8(d0), s0, f4); f5 = fma(convert_float8(d1), s1, f5);
-        f6 = fma(convert_float8(d2), s2, f6); f7 = fma(convert_float8(d3), s3, f7);
     }
 
     const int colx0 = nt0 * 16;

@@ -3,12 +3,17 @@
 
 #include "deepseek_v41_engram.hpp"
 #include "cpu_cache_info.hpp"
+#include "dsv41_engram_coalesce.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <fcntl.h>
 #include <filesystem>
 #include <limits>
@@ -31,7 +36,7 @@ void DsEngramHash::hash(const int32_t* ids, int n, int start, std::vector<int64_
     }
     const int C = cols();
     out.assign((size_t)n * n_layers * C, 0);
-    std::vector<int64_t> tok((size_t)max_ngram);
+    tok.resize((size_t)max_ngram);
     for (int t = 0; t < n; ++t) {
         const int pos = start + t;
         bool blocked = false;
@@ -90,11 +95,109 @@ static int open_or_throw(const std::string& path, int flags, bool allow_fail) {
     return fd;
 }
 
+static bool engram_env_flag(const char* name, bool def) {
+    const char* e = std::getenv(name);
+    if (!e || !*e) return def;
+    const std::string es(e);
+    if (es == "0") return false;
+    if (es == "1") return true;
+    throw std::runtime_error(std::string("Fail-closed: ") + name + " must be 0 or 1 (got '" + es + "')");
+}
+
+static Dsv41EngramGeometry engram_geometry_for(const DsEngramStore::Table& t) {
+    Dsv41EngramGeometry g;
+    g.file_offset = t.w_off;
+    g.row_bytes = (uint32_t)t.payload;
+    g.scale_bytes = (uint32_t)DsEngramStore::kScaleBytes;
+    if (t.fmt == DsEngramFormat::Lm4) {
+        g.split_scale = false;
+        g.row_stride = (uint32_t)t.payload + (uint32_t)DsEngramStore::kScaleBytes;
+        g.align_bytes = (uint32_t)t.align_w;
+    } else {
+        g.split_scale = true;
+        g.scale_file_offset = t.s_off;
+        g.align_bytes = (uint32_t)std::max(t.align_w, t.align_s);
+    }
+    g.num_rows = (uint64_t)t.rows;
+    g.drop_cache = false;
+    return g;
+}
+
+// O_DIRECT alignment of one open file: probe a 512 B aligned read at offset 0 (the logical sector of 512e and 4Kn
+// devices) and keep the 4 KiB default when the file system refuses it. Any probe that does not return 512 B keeps
+// 4096, so a read never relies on an alignment the file system has not accepted.
+static size_t probe_direct_align(int fd) {
+    if (fd < 0) return kMoeIoAlign;
+    void* buf = nullptr;
+    if (posix_memalign(&buf, kMoeIoAlign, 512) != 0) return kMoeIoAlign;
+    ssize_t n = -1;
+    do { n = ::pread(fd, buf, 512, 0); } while (n < 0 && errno == EINTR);
+    std::free(buf);
+    return n == 512 ? 512 : kMoeIoAlign;
+}
+
+// Persistent worker for DsEngramPrefetch: one thread per store, reused by every forward step instead of spawning and
+// joining a std::thread per call. Jobs run one at a time (the store row cache is single-writer); a prefetch
+// destructor cancels its job and waits for finished before the Impl is destroyed.
+class DsEngramWorker {
+public:
+    DsEngramWorker() : thread_([this] { loop(); }) {}
+    ~DsEngramWorker() {
+        {
+            std::lock_guard<std::mutex> g(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+    DsEngramWorker(const DsEngramWorker&) = delete;
+    DsEngramWorker& operator=(const DsEngramWorker&) = delete;
+    void submit(std::function<void()> job) {
+        {
+            std::lock_guard<std::mutex> g(m_);
+            if (stop_) throw std::runtime_error("Engram: background worker is stopped");
+            queue_.push_back(std::move(job));
+        }
+        cv_.notify_one();
+    }
+
+private:
+    void loop() {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
+                if (queue_.empty()) {
+                    if (stop_) return;
+                    continue;
+                }
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            try {
+                job();
+            } catch (...) {
+                // Jobs report their own errors through the prefetch Impl; a throw here must not kill the worker.
+            }
+        }
+    }
+    std::thread thread_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    bool stop_ = false;
+};
+
 DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores, const std::vector<std::string>& dirs,
                              const std::vector<int>& layers, const std::vector<int64_t>& rows_per_layer,
-                             DsEngramFormat fmt, size_t cache_rows, int threads)
+                             DsEngramFormat fmt, size_t cache_rows, int threads, size_t direct_align)
     : cap_(std::max<size_t>(cache_rows, 1024)) {
+    coalesce_ = engram_env_flag("XE_DSV41_ENGRAM_COALESCE", true);
+    io_stats_ = engram_env_flag("XE_DSV41_ENGRAM_STATS", false);
     if (layers.size() != rows_per_layer.size()) throw std::invalid_argument("Engram: layer / row count mismatch");
+    if (direct_align != 0 && direct_align != 512 && direct_align != kMoeIoAlign)
+        throw std::invalid_argument("Engram: direct_align must be 0 (probe), 512 or 4096");
     for (size_t i = 0; i < layers.size(); ++i) {
         const int L = layers[i];
         const std::string wn = "layers." + std::to_string(L) + ".engram.embed.weight";
@@ -146,6 +249,8 @@ DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores,
             owned_fds_.push_back(t.sfd_buf);
             t.sfd_dir = open_or_throw(sp, O_RDONLY | O_DIRECT, true);
             if (t.sfd_dir >= 0) owned_fds_.push_back(t.sfd_dir);
+            t.align_w = direct_align ? direct_align : probe_direct_align(t.fd_dir);
+            t.align_s = direct_align ? direct_align : probe_direct_align(t.sfd_dir);
             direct_ = direct_ && t.fd_dir >= 0 && t.sfd_dir >= 0;
         } else {
             if (!have_lm4) throw std::runtime_error("Fail-closed: --engram-format lm4 but " + ds_engram_lm4_filename(L) + " is in none of the searched directories");
@@ -163,10 +268,12 @@ DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores,
             t.where = lm4;
             t.fd_dir = open_or_throw(lm4, O_RDONLY | O_DIRECT, true);
             if (t.fd_dir >= 0) owned_fds_.push_back(t.fd_dir);
+            t.align_w = direct_align ? direct_align : probe_direct_align(t.fd_dir);
             direct_ = direct_ && t.fd_dir >= 0;
         }
         tables_.push_back(t);
     }
+    io_totals_.assign(tables_.size(), DsEngramIoTotals{});
     cache_.resize(cap_ * kSlot);
     key_of_.assign(cap_, std::numeric_limits<uint64_t>::max());
     stamp_.assign(cap_, 0);
@@ -182,9 +289,16 @@ DsEngramStore::DsEngramStore(const std::vector<const SafetensorsStore*>& stores,
         }
     }
     pool_ = std::make_unique<MoePreadPool>(std::max(1, threads));
+    if (coalesce_) {
+        coalescers_.reserve(tables_.size());
+        for (const auto& t : tables_)
+            coalescers_.push_back(std::make_unique<Dsv41EngramCoalescer>(engram_geometry_for(t), std::max(1, threads), true));
+    }
+    pworker_ = std::make_unique<DsEngramWorker>();
 }
 
 DsEngramStore::~DsEngramStore() {
+    pworker_.reset();
     pool_.reset();
     for (int fd : owned_fds_) ::close(fd);
 }
@@ -210,16 +324,16 @@ uint32_t DsEngramStore::take_slot() {
     return (uint32_t)best;
 }
 
-static MoePreadPool::Job row_job(int fd_dir, int fd_buf, uint64_t off, size_t need, uint8_t* dst) {
+static MoePreadPool::Job row_job(int fd_dir, int fd_buf, uint64_t off, size_t need, uint8_t* dst, size_t align) {
     MoePreadPool::Job j;
     if (fd_dir >= 0) {
-        const uint64_t a = off & ~(uint64_t)(kMoeIoAlign - 1);
+        const DsEngramDirectSpan sp = ds_engram_direct_span(off, need, align);
         j.fd = fd_dir;
         j.fd_buf = fd_buf;
         j.direct = true;
-        j.off = a;
-        j.skew = (size_t)(off - a);
-        j.len = moe_align_up(j.skew + need);
+        j.off = sp.off;
+        j.skew = sp.skew;
+        j.len = sp.len;
         j.dst = nullptr;
         j.copy_to = dst - j.skew;
     } else {
@@ -236,13 +350,32 @@ static inline size_t l3_hot_index(uint64_t key, size_t mask) noexcept {
     return (size_t)((key * 0x9E3779B97F4A7C15ull) >> 32) & mask;
 }
 
-void DsEngramStore::fetch(int li, const int64_t* rows, size_t n, uint8_t* codes, uint8_t* scales) {
+void DsEngramStore::submit_worker_job(std::function<void()> job) { pworker_->submit(std::move(job)); }
+
+void DsEngramStore::fetch(int li, const int64_t* rows, size_t n, uint8_t* codes, uint8_t* scales, int n_tokens_hint) {
     const Table& t = tables_.at((size_t)li);
     const size_t pb = (size_t)t.payload;
     const bool use_l3 = !l3_hot_.empty();
+    const bool use_coalesce = coalesce_ && (n >= dsv41_engram_coalesce_min_rows || n_tokens_hint >= (int)dsv41_engram_coalesce_min_rows);
+    // Full-prompt prefill coalesces every token's rows into one plan: n can exceed the default cache capacity (45K
+    // tokens x 24 hashes = 1.08M > 1M). Grow the row cache (slot indices stay valid) so one coalesced call can hold
+    // all of its distinct rows; the default cache still bounds memory for all normal calls.
+    if (use_coalesce && n > cap_) {
+        cache_.resize(n * kSlot);
+        key_of_.resize(n, std::numeric_limits<uint64_t>::max());
+        stamp_.resize(n, 0);
+        where_.reserve(n * 2);
+        cap_ = n;
+    }
     std::vector<MoePreadPool::Job> jobs;
     std::vector<std::pair<size_t, uint32_t>> fill;   // (output index, slot)
     std::unordered_map<uint64_t, uint32_t> pending;  // misses already queued in this call
+    std::vector<int64_t> coal_rows;
+    std::vector<uint32_t> coal_slots;
+    if (use_coalesce) {
+        coal_rows.reserve(n);
+        coal_slots.reserve(n);
+    }
     ++clock_;
     for (size_t i = 0; i < n; ++i) {
         const int64_t r = rows[i];
@@ -273,14 +406,53 @@ void DsEngramStore::fetch(int li, const int64_t* rows, size_t n, uint8_t* codes,
         where_[key] = s;
         pending[key] = s;
         ++misses_;
-        uint8_t* dst = cache_.data() + (size_t)s * kSlot;   // [payload][8 scales]
-        if (t.fmt == DsEngramFormat::Lm4) {
-            jobs.push_back(row_job(t.fd_dir, t.fd_buf, t.w_off + (uint64_t)r * (pb + kScaleBytes), pb + kScaleBytes, dst));
+        if (use_coalesce) {
+            coal_rows.push_back(r);
+            coal_slots.push_back(s);
         } else {
-            jobs.push_back(row_job(t.fd_dir, t.fd_buf, t.w_off + (uint64_t)r * pb, pb, dst));
-            jobs.push_back(row_job(t.sfd_dir, t.sfd_buf, t.s_off + (uint64_t)r * kScaleBytes, kScaleBytes, dst + pb));
+            uint8_t* dst = cache_.data() + (size_t)s * kSlot;   // [payload][8 scales]
+            if (t.fmt == DsEngramFormat::Lm4) {
+                jobs.push_back(row_job(t.fd_dir, t.fd_buf, t.w_off + (uint64_t)r * (pb + kScaleBytes), pb + kScaleBytes, dst,
+                                       t.align_w));
+            } else {
+                jobs.push_back(row_job(t.fd_dir, t.fd_buf, t.w_off + (uint64_t)r * pb, pb, dst, t.align_w));
+                jobs.push_back(row_job(t.sfd_dir, t.sfd_buf, t.s_off + (uint64_t)r * kScaleBytes, kScaleBytes, dst + pb,
+                                       t.align_s));
+            }
         }
         fill.push_back({i, s});
+    }
+    if (use_coalesce && !coal_rows.empty()) {
+        std::vector<uint8_t> tmp_codes(coal_rows.size() * pb);
+        std::vector<uint8_t> tmp_scales(coal_rows.size() * kScaleBytes);
+        Dsv41EngramCoalescer& co = *coalescers_.at((size_t)li);
+        Dsv41EngramIoStats st;
+        if (t.fmt == DsEngramFormat::Lm4) {
+            const bool direct = t.fd_dir >= 0;
+            st = co.fetch_combined(coal_rows.data(), coal_rows.size(), direct ? t.fd_dir : t.fd_buf,
+                                   direct ? t.fd_buf : -1, direct, tmp_codes.data(), tmp_scales.data());
+        } else {
+            const bool p_direct = t.fd_dir >= 0, s_direct = t.sfd_dir >= 0;
+            st = co.fetch(coal_rows.data(), coal_rows.size(), p_direct ? t.fd_dir : t.fd_buf, p_direct ? t.fd_buf : -1,
+                          p_direct, s_direct ? t.sfd_dir : t.sfd_buf, s_direct ? t.sfd_buf : -1, s_direct,
+                          tmp_codes.data(), tmp_scales.data());
+        }
+        DsEngramIoTotals& io = io_totals_.at((size_t)li);
+        ++io.fetches;
+        io.raw_rows += st.raw_rows;
+        io.unique_rows += st.unique_rows;
+        io.merged_reads += st.merged_reads;
+        io.useful_bytes += st.useful_bytes;
+        io.submitted_bytes += st.actual_bytes_read;
+        io.read_ms += st.read_ms;
+        io.scatter_ms += st.scatter_ms;
+        io.fetch_ms += st.fetch_ms;
+        io.io_uring = st.io_uring;
+        for (size_t j = 0; j < coal_rows.size(); ++j) {
+            uint8_t* dst = cache_.data() + (size_t)coal_slots[j] * kSlot;
+            std::memcpy(dst, tmp_codes.data() + j * pb, pb);
+            std::memcpy(dst + pb, tmp_scales.data() + j * kScaleBytes, kScaleBytes);
+        }
     }
     if (!jobs.empty()) pool_->run(jobs);
     for (const auto& [i, s] : fill) {
@@ -294,6 +466,13 @@ void DsEngramStore::fetch(int li, const int64_t* rows, size_t n, uint8_t* codes,
             std::memcpy(hs.data, src, pb + kScaleBytes);
         }
     }
+}
+
+DsEngramIoTotals DsEngramStore::take_io_totals(int li) {
+    DsEngramIoTotals& io = io_totals_.at((size_t)li);
+    const DsEngramIoTotals out = io;
+    io = DsEngramIoTotals{};
+    return out;
 }
 
 std::string DsEngramStore::describe() const {
@@ -319,7 +498,6 @@ struct DsEngramPrefetch::Impl {
     std::vector<size_t> done;   // per layers[] entry
     bool stop = false, finished = false;
     std::exception_ptr err;
-    std::thread worker;
 
     bool stopped() {
         std::lock_guard<std::mutex> g(m);
@@ -329,11 +507,12 @@ struct DsEngramPrefetch::Impl {
     void run() {
         try {
             std::vector<int64_t> r;
-            for (size_t sl = 0; sl < layers.size(); ++sl) {
+            bool aborted = false;
+            for (size_t sl = 0; sl < layers.size() && !aborted; ++sl) {
                 const Layer& L = layers[sl];
                 const size_t pb = (size_t)store->table(L.li).payload;
                 for (int t0 = 0; t0 < n_tokens; t0 += tile) {
-                    if (stopped()) return;
+                    if (stopped()) { aborted = true; break; }
                     const int nt = std::min(tile, n_tokens - t0);
                     const size_t nrows = (size_t)nt * (size_t)cols;
                     r.resize(nrows);
@@ -343,12 +522,26 @@ struct DsEngramPrefetch::Impl {
                                 rows[((size_t)(t0 + t) * (size_t)n_layers + (size_t)L.li) * (size_t)cols + (size_t)j];
                     const size_t row0 = (size_t)t0 * (size_t)cols;
                     store->fetch(L.li, r.data(), nrows, L.codes + row0 * pb,
-                                 L.scales + row0 * DsEngramStore::kScaleBytes);
+                                 L.scales + row0 * DsEngramStore::kScaleBytes, nt);
                     {
                         std::lock_guard<std::mutex> g(m);
                         done[sl] = row0 + nrows;
                     }
                     cv.notify_all();
+                }
+                if (store->io_stats()) {
+                    const DsEngramIoTotals io = store->take_io_totals(L.li);
+                    if (io.fetches > 0)
+                        std::fprintf(stderr,
+                                     "[deepseek_v41] engram L%d I/O: backend=%s, %llu fetches, rows %llu -> %llu unique -> "
+                                     "%llu reads, useful %.2f MiB, submitted %.2f MiB (%.2fx), read %.1f ms, scatter "
+                                     "%.1f ms, total %.1f ms\n",
+                                     store->table(L.li).layer, io.io_uring ? "io_uring" : "pread",
+                                     (unsigned long long)io.fetches, (unsigned long long)io.raw_rows,
+                                     (unsigned long long)io.unique_rows, (unsigned long long)io.merged_reads,
+                                     (double)io.useful_bytes / 1048576.0, (double)io.submitted_bytes / 1048576.0,
+                                     io.useful_bytes ? (double)io.submitted_bytes / (double)io.useful_bytes : 0.0,
+                                     io.read_ms, io.scatter_ms, io.fetch_ms);
                 }
             }
         } catch (...) {
@@ -387,17 +580,17 @@ DsEngramPrefetch::DsEngramPrefetch(DsEngramStore& store, std::vector<Layer> laye
     s.tile = tile_tokens;
     s.done.assign(s.layers.size(), 0);
     Impl* raw = impl_.get();
-    s.worker = std::thread([raw] { raw->run(); });
+    store.submit_worker_job([raw] { raw->run(); });
 }
 
 DsEngramPrefetch::~DsEngramPrefetch() {
     if (!impl_) return;
     {
-        std::lock_guard<std::mutex> g(impl_->m);
+        std::unique_lock<std::mutex> lk(impl_->m);
         impl_->stop = true;
+        impl_->cv.notify_all();
+        impl_->cv.wait(lk, [&] { return impl_->finished; });
     }
-    impl_->cv.notify_all();
-    if (impl_->worker.joinable()) impl_->worker.join();
 }
 
 void DsEngramPrefetch::wait_rows(int li, size_t row_end) {
@@ -410,9 +603,9 @@ void DsEngramPrefetch::wait_rows(int li, size_t row_end) {
         throw std::runtime_error("Engram prefetch: engram layer " + std::to_string(li) + " was not requested");
     std::unique_lock<std::mutex> lk(s.m);
     s.cv.wait(lk, [&] { return s.done[sl] >= row_end || s.finished || s.stop; });
+    if (s.done[sl] >= row_end) return;
     if (s.err) std::rethrow_exception(s.err);
-    if (s.done[sl] < row_end)
-        throw std::runtime_error("Engram prefetch: worker stopped before the requested rows were fetched");
+    throw std::runtime_error("Engram prefetch: worker stopped before the requested rows were fetched");
 }
 
 size_t DsEngramPrefetch::done_rows(int li) const {

@@ -9,6 +9,7 @@
 #include "gemma4_prefix_cache.hpp"
 #include "l0_runtime.hpp"
 #include "safetensors.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <memory>
@@ -16,6 +17,64 @@
 #include <vector>
 
 namespace xe2 {
+
+// ---- Gemma-4 routed-expert cache policy (pure host index helpers, no device calls) ----
+//
+// The routed experts are mirrored in pinned host RAM once at load; VRAM holds K slots per layer. Every load is a
+// host -> device copy from that mirror, and an eviction only drops a slot mapping: the host copy is authoritative,
+// so no D2H overwrite is ever issued (and none may be added).
+//
+// Victim selection is LFU with periodic decay (ties by oldest stamp), not plain LRU: decoded tokens keep reusing a
+// hot expert every step, and plain LRU wipes that set on the first prefill wave. Frequencies are counts of routed
+// uses (decode steps and prefill chunks); every kGemma4MoeLfuDecayOps uses every entry is halved so a once-hot
+// expert eventually fades and cannot pin a slot forever.
+inline constexpr uint32_t kGemma4MoeLfuCap = 65000u;
+inline constexpr uint32_t kGemma4MoeLfuDecayOps = 2048u;
+
+inline void gemma4_moe_lfu_add(std::vector<uint16_t>& freq, uint32_t& ops, int expert, uint32_t weight = 1u,
+                               uint32_t decay_ops = kGemma4MoeLfuDecayOps) {
+    if (expert < 0 || expert >= (int)freq.size()) return;
+    uint16_t& f = freq[(size_t)expert];
+    const uint64_t sum = (uint64_t)f + weight;
+    f = (uint16_t)std::min<uint64_t>(sum, kGemma4MoeLfuCap);
+    ops += weight;
+    if (decay_ops != 0 && ops >= decay_ops) {
+        for (uint16_t& x : freq) x >>= 1;
+        ops = 0;
+    }
+}
+
+// Colder slot: lower expert frequency first, then older stamp, then lower slot index (deterministic).
+inline bool gemma4_moe_lfu_colder(int slot_a, int slot_b, const std::vector<uint64_t>& stamp,
+                                  const std::vector<int32_t>& expert_of, const std::vector<uint16_t>& freq) {
+    const auto f = [&](int s) -> uint16_t {
+        const int e = expert_of[(size_t)s];
+        return (e >= 0 && e < (int)freq.size()) ? freq[(size_t)e] : (uint16_t)0;
+    };
+    const uint16_t fa = f(slot_a), fb = f(slot_b);
+    if (fa != fb) return fa < fb;
+    if (stamp[(size_t)slot_a] != stamp[(size_t)slot_b]) return stamp[(size_t)slot_a] < stamp[(size_t)slot_b];
+    return slot_a < slot_b;
+}
+
+// Victim slot for a load: slots touched at/after protect_tick belong to the current step and are never evicted.
+// Returns -1 when every slot is protected (the caller fails closed).
+inline int gemma4_moe_lfu_victim(const std::vector<uint64_t>& stamp, const std::vector<int32_t>& expert_of,
+                                 const std::vector<uint16_t>& freq, int slots, uint64_t protect_tick) {
+    int best = -1;
+    for (int s = 0; s < slots; ++s) {
+        if (stamp[(size_t)s] >= protect_tick) continue;
+        if (best < 0 || gemma4_moe_lfu_colder(s, best, stamp, expert_of, freq)) best = s;
+    }
+    return best;
+}
+
+// Split-K partial scratch only needs the split count of the deepest bucket reachable up to max_seq (sliding layers
+// never exceed 16 splits); allocating 128 for a 32K context wastes ~25 MiB on 12-16 GB cards.
+inline int gemma4_decode_alloc_splits(int max_seq) {
+    if (max_seq <= 0) return 16;
+    return std::max(16, gemma4_decode_split_shape(max_seq - 1).ns_full);
+}
 
 enum class KvDtype { BF16 = 0, BF16_SHARED = 1, INT8_SHARED = 2 };
 
@@ -322,6 +381,8 @@ public:
         std::vector<int32_t> expert_of;      // [K] -> expert, -1 = empty
         std::vector<uint64_t> stamp;         // [K] tick of last use
         std::vector<uint64_t> mark;          // [num_experts] tick that last counted this expert in a step
+        std::vector<uint16_t> freq;          // [num_experts] decayed LFU routed-use frequency
+        uint32_t freq_ops = 0;               // routed uses since the last frequency halving
     };
     struct MoeWave { int rows0 = 0, rows1 = 0, tiles0 = 0, tiles1 = 0; std::vector<std::pair<int,int>> loads; };
     struct MoeCacheStats {
@@ -348,6 +409,10 @@ public:
     int* h_moe_tiles_ = nullptr;   // pinned [max_tiles * 3] prefill (slot, start, len)
     int* h_moe_nt_ = nullptr;      // pinned [64] tiles per wave
     std::vector<MoeWave> moe_waves_;
+    // Reused host staging for moe_cache_route_range (no per-layer heap allocations in decode).
+    std::vector<uint8_t> moe_route_seen_;
+    std::vector<int> moe_route_uniq_;
+    std::vector<std::pair<int,int>> moe_route_loads_;
     MoeCacheStats moe_stats_;
 
     // DFlash target taps (enable_dflash_taps): every forward copies the hidden state AFTER target layer L

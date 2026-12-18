@@ -393,14 +393,34 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
         return p;
     };
     d_tok_ = dev(R * 4); d_pos_ = dev(R * 4);
-    d_hidden_ = dev(R * H * 2); d_norm_ = dev(R * H * 2); d_xr_ = dev(R * wide * 2);
-    d_zx_ = dev(R * zx_n_ * 2); d_conv_ = dev(R * CD * 2); d_y_ = dev(R * I * 2); d_g_ = dev(R * wide * 2);
-    d_gr_ = dev(R * wide * 2); d_delta_ = dev(R * H * 2);
-    d_qkv_ = dev(R * QKV * 2); d_q_ = dev(R * c.q_dim() * 2); d_attn_ = dev(R * c.q_dim() * 2);
+    d_hidden_ = dev(R * H * 2); d_norm_ = dev(R * H * 2);
+    // Overlay layer-local scratch buffers whose live ranges never overlap (all same command list, in order):
+    //   d_gr_ <- d_xr_   : fwht writes the rotated output only after the last read of the previous d_xr_ (Mamba/Attention).
+    //   d_g_  <- d_conv_ : the SSM scan consumes d_conv_ before gnorm writes d_g_ (Mamba only).
+    //   d_y_  <- d_qkv_  : d_y_ is Mamba-only, d_qkv_ Attention-only; layers are strictly sequential.
+    //   shared expert scratch (d_su_/d_sa_/d_sar_) <- routed act arena: shared expert finishes into d_sh_ before
+    //   the routed experts run; d_sar_ is also the fwht destination of d_sa_ after d_su_ is dead (ping-pong).
+    d_xr_ = dev(R * wide * 2);
+    d_gr_ = d_xr_;
+    const size_t conv_ctx_bytes = std::max<size_t>(R * CD * 2, R * wide * 2);
+    d_conv_ = dev(conv_ctx_bytes);
+    d_g_ = d_conv_;
+    const size_t qkv_y_bytes = std::max<size_t>(R * QKV * 2, R * I * 2);
+    d_qkv_ = dev(qkv_y_bytes);
+    d_y_ = d_qkv_;
+    d_zx_ = dev(R * zx_n_ * 2); d_delta_ = dev(R * H * 2);
+    d_q_ = dev(R * c.q_dim() * 2); d_attn_ = dev(R * c.q_dim() * 2);
     d_mid_o_ = dev((size_t)Hq * 128 * D * 4); d_mid_ml_ = dev((size_t)Hq * 128 * 2 * 4);
     d_rlogits_ = dev(R * E * 4); d_ids_ = dev(R * TK * 4); d_wts_ = dev(R * TK * 4);
-    d_su_ = dev(R * S * 2); d_sa_ = dev(R * S * 2); d_sar_ = dev(R * S * 2); d_sh_ = dev(R * H * 2);
-    d_act_ = dev(R * TK * Kp * 2); d_actr_ = dev(R * TK * Kp * 2);
+    d_sh_ = dev(R * H * 2);
+    const size_t shared_tile_bytes = R * (size_t)S * 2;
+    const size_t routed_tile_bytes = R * (size_t)TK * (size_t)Kp * 2;
+    void* d_moe_arena = dev(std::max<size_t>(2 * routed_tile_bytes, 2 * shared_tile_bytes));
+    d_act_ = d_moe_arena;
+    d_actr_ = static_cast<uint8_t*>(d_moe_arena) + routed_tile_bytes;
+    d_su_ = d_moe_arena;
+    d_sa_ = static_cast<uint8_t*>(d_moe_arena) + shared_tile_bytes;
+    d_sar_ = d_su_;
     {
         const size_t P = R * TK, nb = (P + kBucketChunk - 1) / kBucketChunk, max_tiles = P / kMoeTile + E + 1;
         d_bk_counts_ = dev(nb * (E + 1) * 4); d_bk_tiles_ = dev(max_tiles * 3 * 4); d_bk_ntiles_ = dev(4);
@@ -416,7 +436,7 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     num_lm_wg_ = (V + 1023) / 1024;
     d_wg_val_ = dev((size_t)num_lm_wg_ * 4); d_wg_idx_ = dev((size_t)num_lm_wg_ * 4); d_out_tok_ = dev(4);
     d_topk_part_val_ = dev((size_t)128 * 64 * 4); d_topk_part_idx_ = dev((size_t)128 * 64 * 4);
-    d_topk_val_ = dev(64 * 4); d_topk_idx_ = dev(64 * 4);
+    d_topk_val_ = dev((size_t)kMaxVerifyRows * 64 * 4); d_topk_idx_ = dev((size_t)kMaxVerifyRows * 64 * 4);
     d_mass_part_ = dev(2 * GpuTop64Mass::kMassWorkGroups * 4); d_mass_ = dev(2 * 4);
     zero_inv_freq_ = dev((size_t)D / 2 * 4);
     dummy_ = dev(256);
@@ -430,8 +450,8 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     h_graph_pos_ = static_cast<int*>(l0_.alloc_host(64, 64));
     h_graph_out_ = static_cast<int*>(l0_.alloc_host(64, 64));
     h_out_ = static_cast<int*>(l0_.alloc_host(64, 64));
-    h_chunk_tok_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
-    h_chunk_pos_ = static_cast<int*>(l0_.alloc_host(R * sizeof(int), 64));
+    h_chunk_tok_ = static_cast<int*>(l0_.alloc_host((size_t)kChunkStaging * R * sizeof(int), 64));
+    h_chunk_pos_ = static_cast<int*>(l0_.alloc_host((size_t)kChunkStaging * R * sizeof(int), 64));
     reset_state();
 }
 
@@ -775,15 +795,21 @@ void NemotronHEngine::forward_batch(const int* tok_ids, const int* positions, in
     if (positions[0] == 0) reset_state();
 
     if (M >= 2) {
-        // Prompt chunks: immediate command list, synchronized per chunk (the pinned staging is reused).
-        l0_.sync();
-        for (int i0 = 0; i0 < M; i0 += kMaxChunk) {
+        // Prompt chunks on the immediate in-order list. The host token/position staging is a 4-slot ring: chunks run
+        // back-to-back with no host wait between them; a sync is issued only when a slot is reused (and once at the
+        // end for the head D2H / return contract, or per chunk under XE_SERVE_TS_PROFILE).
+        int chunk_idx = 0;
+        for (int i0 = 0; i0 < M; i0 += kMaxChunk, ++chunk_idx) {
             const int n = std::min(kMaxChunk, M - i0);
             const bool head = compute_lm_head && i0 + n == M;
-            std::memcpy(h_chunk_tok_, tok_ids + i0, (size_t)n * sizeof(int));
-            std::memcpy(h_chunk_pos_, positions + i0, (size_t)n * sizeof(int));
-            l0_.h2d(d_tok_, h_chunk_tok_, (size_t)n * sizeof(int));
-            l0_.h2d(d_pos_, h_chunk_pos_, (size_t)n * sizeof(int));
+            const int sslot = chunk_stage_++ % kChunkStaging;
+            if (chunk_idx >= kChunkStaging) l0_.sync();  // the H2D of this ring slot from 4 chunks ago must be done
+            int* htok = h_chunk_tok_ + (size_t)sslot * kMaxChunk;
+            int* hpos = h_chunk_pos_ + (size_t)sslot * kMaxChunk;
+            std::memcpy(htok, tok_ids + i0, (size_t)n * sizeof(int));
+            std::memcpy(hpos, positions + i0, (size_t)n * sizeof(int));
+            l0_.h2d(d_tok_, htok, (size_t)n * sizeof(int));
+            l0_.h2d(d_pos_, hpos, (size_t)n * sizeof(int));
             const auto t0 = std::chrono::steady_clock::now();
             if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times
             if (n == 1) {
@@ -792,19 +818,20 @@ void NemotronHEngine::forward_batch(const int* tok_ids, const int* positions, in
                 chunk_body(n, head);
             }
             if (head) l0_.d2h(h_out_, d_out_tok_, 4);
-            l0_.sync();
             if (l0_.ts_enabled_) {
+                l0_.sync();
                 const std::string tag = "nemotron_h chunk M=" + std::to_string(n) + " pos0=" + std::to_string(positions[i0]);
                 l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             }
             next_pos_ = positions[i0 + n - 1] + 1;
         }
-        if (!compute_lm_head) return;
-        if (out_next_tokens) out_next_tokens[M - 1] = h_out_[0];
-        if (dump_last_logits) {
-            l0_.d2h(dump_last_logits, d_logits_, (size_t)cfg_.vocab_size * 4);
-            l0_.sync();
+        if (!compute_lm_head) {
+            l0_.sync();  // leave the recurrent state / KV writes complete for the next call
+            return;
         }
+        if (dump_last_logits) l0_.d2h(dump_last_logits, d_logits_, (size_t)cfg_.vocab_size * 4);
+        l0_.sync();
+        if (out_next_tokens) out_next_tokens[M - 1] = h_out_[0];
         return;
     }
 

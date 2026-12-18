@@ -113,3 +113,20 @@ All figures below cite the `xe-serve` release checkout (`docs/AGENT-UPGRADE-v0.1
 - **Multi-slot exact & TP=2 prefill frontiers (`v0.14.0`):** under real model-card sampling (`T=1.0, P=0.95, K=20, seed=42`), exact pointer-table XMX multi-slot decode reaches **`515.2 tok/s` (`C=16`) and `536.1 tok/s` (`C=32`)** (`ndiff = 0` vs `C=1` on greedy parity); `C=16` DFlash-2 swarm reaches **`329.7 tok/s`** aggregate (`4x` concurrency vs `v0.13`); INT8 SP RS/AG TP=2 prefill collectives (`M > 32` only, `1.94x` computed wire reduction) lift 2× B70 prefill **`+9.36%`** P2P (`12,021 -> 13,145 tok/s` @ 11.1K) and **`+14.28%`** Host-USM (`11,433 -> 13,066 tok/s`).
 - **Prefill-stall latency frontier (`v0.14.0`):** `--prefill-layer-slice 2` drops concurrent decode `p99 TBT` **`9.25x`** (`118.5 -> 12.8 ms`, worst `280.5 -> 18.4 ms`) with exact output.
 - **Measurement arithmetic:** report `achieved_GB_s = bytes / median_us / 1e3`, `pct_of_peak = achieved_GB_s / 525 * 100`, and compare kernel medians only under controlled interleaving. Single-shot invocation order is not evidence (see `references/kernels-xe2.md` measurement protocol).
+
+## 7. Host-side ceilings: PCIe BCS, CPU-cold decode, NVMe (`xe-serve v0.15.0`)
+
+Cold experts cost whichever of these three paths is slowest for the bytes they must cross. Compute each before blaming a kernel.
+
+| Path | Ceiling | Source |
+|---|---:|---|
+| PCIe BCS host->device copy engine (Gen5 x16 Pro B70) | about `15 GB/s` | measured |
+| PCIe link, per direction (`GT/s * 128/130 / 8 * width`) | Gen3 x16 `15.8`, Gen4 x16 `31.5`, Gen5 x16 `63` GB/s | arithmetic |
+| CPU EXL3 `mul1` expert decode, AVX2+F16C, 8 physical cores | about `5 GB/s` (`0.6 GB/s` per core) | measured |
+| CPU EXL3 decode, many-core host | `0.6 GB/s x cores`, capped at `0.8 x` measured streaming read | estimate (`20–60 GB/s` class) |
+| NVMe Gen3 x4 sequential model reads | `2.4 GB/s` | measured |
+| NVMe Gen4 x4 sequential model reads | `6.5 GB/s` | measured |
+
+- **Decision rule:** CPU-cold on when `cpu_GB_s >= 1.25 x pcie_bcs_GB_s`, the model format supports it, and cold experts are RAM-resident. Otherwise PCIe BCS stays primary.
+- **Miss-bound decode:** `tok/s <= read_GB_s / cold_GB_per_token`. Compare against the measured `tok/s` before touching kernels; a gap to this ceiling is tier policy, a result at the ceiling needs a faster drive or more RAM.
+- **`2× Arc Pro B70` receipts (real sampling `T = 1.0, P = 0.95`):** DeepSeek-V4.1-Flash `1214` `2.5bpw`: `1,426.4 tok/s` prefill at `45.4K` with `--yoco-prefill-keep 128 --yoco-prefill-mode exact` (`+73.5%` over `822`), `15.85 tok/s` warm decode (Split-KV). `Glm5Next` `318B` `2.5bpw`: `15.20 tok/s` pure serial decode (`17.3x` over the first working build at `0.88`), `719.5 tok/s` prefill at `32K` (`48.6x` over the `14.8 tok/s` auto-chunk trap).

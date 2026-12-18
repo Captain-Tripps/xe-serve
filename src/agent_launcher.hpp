@@ -1321,7 +1321,13 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
         if (dry_run) {
             cap.model = served_model_name.empty() ? im.default_name : served_model_name;
             cap.max_seq = chosen_max_seq;
-            cap.prefix_cache = (!no_prefix_cache && im.kv.model_type == "qwen4_moe");
+            const bool family_has_pc =
+                im.kv.model_type == "qwen4_moe" || im.kv.model_type == "qwen3_5" ||
+                im.kv.model_type == "qwen3_5_text" || im.kv.model_type == "gemma4" ||
+                im.kv.model_type == "deepseek_v41" || im.kv.model_type == "deepseek_v41_text" ||
+                im.kv.model_type == "glm5_next" || im.kv.model_type == "glm5_next_text" ||
+                im.kv.model_type == "llama" || im.kv.model_type == "qwen3";
+            cap.prefix_cache = (!no_prefix_cache && family_has_pc);
             std::printf("# Would spawn detached server:\n#  ");
             for (const auto& s : srv_args) std::printf(" %s", s.c_str());
             std::printf("\n");

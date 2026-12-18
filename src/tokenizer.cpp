@@ -524,6 +524,132 @@ std::vector<std::string_view> pretokenize_qwen2(std::string_view s) {
     return out;
 }
 
+
+// GPT-2 / GLM regex pre-tokenizer:
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+std::vector<std::string_view> pretokenize_gpt2(std::string_view s) {
+    std::vector<std::string_view> out;
+    out.reserve(s.size() / 4 + 8);
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        // 1. Contraction
+        if (size_t clen = match_contraction(s, i)) {
+            out.push_back(s.substr(i, clen));
+            i += clen;
+            continue;
+        }
+        size_t p = i;
+        uint32_t cp = utf8_next(s, p);
+
+        // 2. [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+        if (is_unicode_letter(cp)) {
+            while (p < n) {
+                size_t np = p;
+                uint32_t ncp = utf8_next(s, np);
+                if (is_unicode_letter(ncp)) p = np;
+                else break;
+            }
+            out.push_back(s.substr(i, p - i));
+            i = p;
+            continue;
+        }
+        if (cp != '\r' && cp != '\n' && !is_unicode_number(cp) && p < n) {
+            size_t np = p;
+            uint32_t ncp = utf8_next(s, np);
+            if (is_unicode_letter(ncp)) {
+                p = np;
+                while (p < n) {
+                    size_t np2 = p;
+                    uint32_t ncp2 = utf8_next(s, np2);
+                    if (is_unicode_letter(ncp2)) p = np2;
+                    else break;
+                }
+                out.push_back(s.substr(i, p - i));
+                i = p;
+                continue;
+            }
+        }
+
+        // 3. \p{N}{1,3}
+        if (is_unicode_number(cp)) {
+            int cnt = 1;
+            while (cnt < 3 && p < n) {
+                size_t np = p;
+                if (!is_unicode_number(utf8_next(s, np))) break;
+                p = np;
+                ++cnt;
+            }
+            out.push_back(s.substr(i, p - i));
+            i = p;
+            continue;
+        }
+
+        // 4.  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+        auto is_punct_other = [](uint32_t c) {
+            return !is_unicode_space(c) && !is_unicode_letter(c) && !is_unicode_number(c);
+        };
+        if (is_punct_other(cp) || (cp == ' ' && p < n && [&]() {
+            size_t tmp = p;
+            return is_punct_other(utf8_next(s, tmp));
+        }())) {
+            if (cp == ' ') utf8_next(s, p);
+            while (p < n) {
+                size_t np = p;
+                uint32_t ncp = utf8_next(s, np);
+                if (is_punct_other(ncp)) p = np;
+                else break;
+            }
+            while (p < n && (s[p] == '\r' || s[p] == '\n')) ++p;
+            out.push_back(s.substr(i, p - i));
+            i = p;
+            continue;
+        }
+
+        // 5/6/7. \s*[\r\n]+ | \s+(?!\S) | \s+
+        if (is_unicode_space(cp)) {
+            // Collect maximal whitespace run
+            size_t ws_end = p;
+            size_t last_nl_end = (cp == '\r' || cp == '\n') ? p : 0;
+            while (ws_end < n) {
+                size_t np = ws_end;
+                uint32_t ncp = utf8_next(s, np);
+                if (!is_unicode_space(ncp)) break;
+                ws_end = np;
+                if (ncp == '\r' || ncp == '\n') last_nl_end = ws_end;
+            }
+            if (last_nl_end > 0) {
+                // \s*[\r\n]+
+                out.push_back(s.substr(i, last_nl_end - i));
+                i = last_nl_end;
+                continue;
+            }
+            // No newline in whitespace run. If followed by non-space and >1 space char,
+            // \s+(?!\S) leaves the LAST space char for the next token!
+            if (ws_end < n && ws_end > p) {
+                // Find start of last space char in [i, ws_end)
+                size_t prev = i, cur = i;
+                while (cur < ws_end) {
+                    prev = cur;
+                    utf8_next(s, cur);
+                }
+                if (prev > i) {
+                    out.push_back(s.substr(i, prev - i));
+                    i = prev;
+                    continue;
+                }
+            }
+            out.push_back(s.substr(i, ws_end - i));
+            i = ws_end;
+            continue;
+        }
+
+        // Fallback single codepoint
+        out.push_back(s.substr(i, p - i));
+        i = p;
+    }
+    return out;
+}
+
 // DeepSeek-V3/V4 pre-tokenizer: a Sequence of three isolating splits (tokenizer.json "pre_tokenizer"):
 //   1. \p{N}{1,3}
 //   2. [一-龥぀-ゟ゠-ヿ]+
@@ -1071,8 +1197,10 @@ bool Tokenizer::load(const std::string& model_dir) {
         mode_ = Mode::ReplaceSpace;
     } else if (pretok_raw.find("][A-Za-z]+") != std::string::npos && pretok_raw.find("\\p{N}{1,3}") != std::string::npos) {
         mode_ = Mode::ByteLevelDeepseek;
-    } else if (pretok_raw.find("\\p{N}{1,3}") != std::string::npos || pretok_raw.find("p{Lu}") != std::string::npos) {
+    } else if (pretok_raw.find("p{Lu}") != std::string::npos) {
         mode_ = Mode::ByteLevelO200k;
+    } else if (pretok_raw.find("\\p{N}{1,3}") != std::string::npos) {
+        mode_ = Mode::ByteLevelGpt2;
     } else {
         mode_ = Mode::ByteLevelQwen2;
     }
@@ -1231,7 +1359,8 @@ void Tokenizer::bpe_encode_bytelevel_piece(std::string_view raw_piece, BpeWorksp
 
 void Tokenizer::encode_segment_bytelevel(std::string_view seg, BpeWorkspace& ws, std::vector<int32_t>& out) const {
     auto pieces = (mode_ == Mode::ByteLevelO200k) ? pretokenize_o200k(seg)
-                : (mode_ == Mode::ByteLevelDeepseek) ? pretokenize_deepseek(seg) : pretokenize_qwen2(seg);
+                : (mode_ == Mode::ByteLevelDeepseek) ? pretokenize_deepseek(seg)
+                : (mode_ == Mode::ByteLevelGpt2) ? pretokenize_gpt2(seg) : pretokenize_qwen2(seg);
     for (std::string_view pc : pieces) {
         if (pc.empty()) continue;
         if (pc.size() <= 64) {
@@ -1328,7 +1457,7 @@ void Tokenizer::encode_into(std::string_view text, bool add_bos, bool allow_spec
     auto flush_seg = [&](size_t from, size_t to) {
         if (from >= to) return;
         std::string_view seg = text.substr(from, to - from);
-        if (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelO200k || mode_ == Mode::ByteLevelDeepseek) {
+        if (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelGpt2 || mode_ == Mode::ByteLevelO200k || mode_ == Mode::ByteLevelDeepseek) {
             encode_segment_bytelevel(seg, ws, out);
         } else if (mode_ == Mode::MetaspaceFirst) {
             encode_segment_metaspace(seg, /*prepend_space=*/(from == 0), ws, out);
@@ -1414,7 +1543,7 @@ std::string Tokenizer::decode_token_bytes(int32_t id, bool skip_special) const {
     // Special tokens (when skip_special==false) emit verbatim
     if (special_ids_.count(id) > 0) return tok;
 
-    if (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelO200k || mode_ == Mode::ByteLevelDeepseek) {
+    if (mode_ == Mode::ByteLevelQwen2 || mode_ == Mode::ByteLevelGpt2 || mode_ == Mode::ByteLevelO200k || mode_ == Mode::ByteLevelDeepseek) {
         std::string out;
         out.reserve(tok.size());
         size_t i = 0;
@@ -1688,6 +1817,7 @@ bool Tokenizer::supports_tool_calling(const std::string& model_family) const {
     // nemotron_h: the template's tool block and <tool_call> XML are not rendered yet (refused, fail-closed).
     if (model_family == "inkling2_loop" || model_family == "inkling2" || model_family == "nemotron_h") return false;
     return model_family == "gemma4" || model_family == "deepseek_v41" || model_family == "deepseek_v41_text" ||
+           model_family == "glm5_next" || model_family == "glm5_next_text" ||
            model_family == "qwen4_moe" || model_family == "qwen4_moe_text" || model_family == "qwen4_exp" || model_family == "qwen4_exp_text" ||
            model_family == "qwen4" || model_family == "qwen3_5" || model_family == "qwen3_5_text" ||
            model_family == "qwen3_next" || token_to_id("<|im_start|>") >= 0;
@@ -1949,6 +2079,67 @@ void render_deepseek_v41(const std::vector<ChatMessage>& messages, const ChatTem
 
 } // namespace
 
+
+// GLM-5.3 (glm5_next) chat_template.jinja helpers. The schema block unwraps OpenAI's {"type","function"}
+// envelope, drops defer_loading/strict and writes the function object with Python/Jinja `tojson` spacing.
+inline std::string glm_tool_schema(const std::string& tool_json, bool& defer_loading) {
+    defer_loading = false;
+    JsonVal tool;
+    if (!JsonParser::try_parse_strict(tool_json, tool, false, JsonParser::Order::All) || tool.type != JsonVal::Object)
+        throw std::invalid_argument("glm5_next chat template: a tool is not a JSON object");
+    const JsonVal& fn = tool.has("function") && tool.at("function").type == JsonVal::Object ? tool.at("function") : tool;
+    if (!fn.has("name") || fn.at("name").type != JsonVal::String || fn.at("name").str.empty())
+        throw std::invalid_argument("glm5_next chat template: a tool has no function name");
+    if (fn.has("defer_loading") && fn.at("defer_loading").type == JsonVal::Bool && fn.at("defer_loading").b) {
+        defer_loading = true;
+        return "";
+    }
+    JsonVal schema = fn;
+    schema.obj.erase("defer_loading");
+    schema.obj.erase("strict");
+    std::erase(schema.key_order, std::string("defer_loading"));
+    std::erase(schema.key_order, std::string("strict"));
+    return json_stringify_py_ordered(schema);
+}
+
+inline std::string glm_visible_text(const ChatMessage& m) {
+    if (m.parts.empty()) return m.content;
+    if (std::ranges::any_of(m.parts, [](const ChatContentPart& p) { return p.kind == ChatContentPart::Kind::Image; }))
+        throw std::invalid_argument("glm5_next image content is not supported by this text engine path");
+    std::string out;
+    for (const auto& p : m.parts)
+        if (p.kind == ChatContentPart::Kind::Text) out += p.text;
+    return out;
+}
+
+template <class Sp, class Dt>
+void render_glm_tool_call(const ChatToolCall& tc, Sp&& sp, Dt&& dt) {
+    if (tc.name.empty()) throw std::invalid_argument("glm5_next chat template: tool call is missing a function name");
+    JsonVal args;
+    if (!JsonParser::try_parse_strict(tc.arguments_json.empty() ? "{}" : tc.arguments_json, args, false,
+                                      JsonParser::Order::All) ||
+        args.type != JsonVal::Object)
+        throw std::invalid_argument("glm5_next chat template: tool call arguments are not a JSON object");
+    std::vector<const std::string*> keys;
+    for (const auto& k : args.key_order)
+        if (args.obj.count(k) &&
+            std::ranges::find_if(keys, [&](const std::string* x) { return *x == k; }) == keys.end())
+            keys.push_back(&args.obj.find(k)->first);
+    for (const auto& kv : args.obj)
+        if (std::ranges::find(args.key_order, kv.first) == args.key_order.end()) keys.push_back(&kv.first);
+    sp("<tool_call>");
+    dt(tc.name);
+    for (const std::string* key : keys) {
+        const JsonVal& v = args.obj.at(*key);
+        sp("<arg_key>");
+        dt(*key);
+        sp("</arg_key><arg_value>");
+        dt((v.type == JsonVal::String) ? v.str : json_stringify_py_ordered(v));
+        sp("</arg_value>");
+    }
+    sp("</tool_call>");
+}
+
 void Tokenizer::render_chat_spans(const std::string& model_family, const std::vector<ChatMessage>& messages,
                                   const ChatTemplateOptions& opt, std::vector<ChatSpan>& spans,
                                   std::vector<const ChatMessage*>& image_msgs) const {
@@ -2020,6 +2211,126 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             ? xe2::GemmaToolTags{"<|call>", "<call|>", "<|response>", "<response|>"}
             : xe2::GemmaToolTags{};
         xe2::render_gemma_chat(messages, opt, tags, thinking, sp, dt, gemma4_native_thinking_);
+        return;
+    }
+
+    if (model_family == "glm5_next" || model_family == "glm5_next_text") {
+        // zai-org/GLM-5.3-Flash chat_template.jinja. Roles are adjacent control tokens (no newline separators);
+        // reasoning is kept unless preserve_thinking=false clears everything before the last user turn.
+        sp("[gMASK]<sop>");
+        const char* effort_word = !opt.effort_explicit              ? "Max"
+                                  : (opt.effort == ThinkEffort::Low || opt.effort == ThinkEffort::Off) ? "Low"
+                                  : (opt.effort == ThinkEffort::High && !opt.is_medium_effort)         ? "High"
+                                                                                                       : "Max";
+        sp("<|system|>");
+        dt(std::string("Reasoning Effort: ") + effort_word);
+        if (!opt.tools_json.empty()) {
+            sp("<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+               "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+            for (const auto& tj : opt.tools_json) {
+                bool defer = false;
+                const std::string schema = glm_tool_schema(tj, defer);
+                if (!defer) dt(schema + "\n");
+            }
+            sp("</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n"
+               "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>"
+               "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>");
+        }
+
+        int last_user = -1;
+        for (size_t i = 0; i < messages.size(); ++i)
+            if (messages[i].role == "user") last_user = (int)i;
+        std::vector<bool> tool_done(messages.size(), false);
+        for (size_t i = 0; i < messages.size(); ++i) {
+            const auto& m = messages[i];
+            if (m.role == "user") {
+                sp("<|user|>");
+                dt(glm_visible_text(m));
+            } else if (m.role == "system" || m.role == "developer") {
+                sp("<|system|>");
+                dt(glm_visible_text(m));
+            } else if (m.role == "assistant") {
+                sp("<|assistant|>");
+                std::string content = glm_visible_text(m);
+                std::string reasoning = m.reasoning;
+                bool reasoning_defined = !m.reasoning.empty();
+                if (!reasoning_defined) {
+                    const size_t close = content.find("</think>");
+                    if (close != std::string::npos) {
+                        const size_t open = content.rfind("<think>", close);
+                        reasoning = open == std::string::npos ? content.substr(0, close)
+                                                              : content.substr(open + 7, close - (open + 7));
+                        content = content.substr(close + 8);
+                        reasoning_defined = true;
+                    }
+                }
+                if ((opt.preserve_thinking || (int)i > last_user) && reasoning_defined) {
+                    sp("<think>");
+                    dt(reasoning);
+                    sp("</think>");
+                } else {
+                    sp("<think></think>");
+                }
+                const std::string trimmed = py_strip(content);
+                if (!trimmed.empty()) dt(trimmed);
+                for (const auto& tc : m.tool_calls) render_glm_tool_call(tc, sp, dt);
+            } else if (m.role == "tool") {
+                if (tool_done[i]) continue;
+                size_t end = i;
+                while (end < messages.size() && messages[end].role == "tool") ++end;
+                std::vector<size_t> order;
+                for (size_t j = i; j < end; ++j) {
+                    order.push_back(j);
+                    tool_done[j] = true;
+                }
+                bool can_sort = false;
+                std::vector<std::string> call_ids;
+                if (i > 0 && messages[i - 1].role == "assistant" && !messages[i - 1].tool_calls.empty()) {
+                    can_sort = true;
+                    for (const auto& tc : messages[i - 1].tool_calls) {
+                        if (tc.id.empty() || std::ranges::find(call_ids, tc.id) != call_ids.end()) can_sort = false;
+                        else call_ids.push_back(tc.id);
+                    }
+                    std::unordered_set<std::string> seen_results;
+                    for (size_t j : order) {
+                        const std::string& id = messages[j].tool_call_id;
+                        if (id.empty() || !seen_results.insert(id).second ||
+                            std::ranges::find(call_ids, id) == call_ids.end()) {
+                            can_sort = false;
+                            break;
+                        }
+                    }
+                }
+                if (can_sort) {
+                    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                        const auto pa = std::ranges::find(call_ids, messages[a].tool_call_id) - call_ids.begin();
+                        const auto pb = std::ranges::find(call_ids, messages[b].tool_call_id) - call_ids.begin();
+                        return pa < pb;
+                    });
+                }
+                sp("<|observation|>");
+                for (size_t j : order) {
+                    sp("<tool_response>");
+                    dt(glm_visible_text(messages[j]));
+                    sp("</tool_response>");
+                }
+            } else {
+                throw std::invalid_argument("glm5_next chat template: unsupported role '" + m.role + "'");
+            }
+        }
+        if (add_gen) {
+            sp("<|assistant|><think>");
+            const bool forced = !opt.tools_json.empty() &&
+                                (opt.tool_choice_mode == "required" ||
+                                 (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty()));
+            if (!thinking || forced) {
+                sp("</think>");
+                if (forced) {
+                    sp("<tool_call>");
+                    if (opt.tool_choice_mode == "function") dt(opt.tool_choice_name);
+                }
+            }
+        }
         return;
     }
 
@@ -2750,6 +3061,14 @@ xe2::ReasoningBlock Tokenizer::reasoning_block(const std::string& model_family) 
 
 std::string Tokenizer::chat_tool_choice_prefill(const std::string& model_family, const ChatTemplateOptions& opt) const {
     if (!opt.add_generation_prompt || opt.tools_json.empty()) return "";
+    if (model_family == "glm5_next" || model_family == "glm5_next_text") {
+        // GLM's official template always opens <think>; for a forced tool choice xe-serve closes that empty block in
+        // the scaffold and this prefill is the already-open call. Required leaves the function name to the model.
+        if (opt.tool_choice_mode == "function" && !opt.tool_choice_name.empty())
+            return "<tool_call>" + opt.tool_choice_name;
+        if (opt.tool_choice_mode == "required") return "<tool_call>";
+        return "";
+    }
     // With thinking on the template opens a reasoning block (render_chat_spans), which the model closes before any call.
     if (opt.enable_thinking && opt.effort != ThinkEffort::Off && (model_family == "gemma4" || token_to_id("<think>") >= 0))
         return "";
