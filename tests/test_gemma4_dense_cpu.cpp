@@ -82,6 +82,23 @@ std::string e4b_cfg() {
            "\"layer_types\":" + layer_types_json(42, 6) + "}";
 }
 
+std::string dense31_cfg() {
+    return "{\"hidden_size\":5376,\"num_hidden_layers\":60,\"num_attention_heads\":32,\"num_key_value_heads\":16,"
+           "\"num_global_key_value_heads\":4,\"head_dim\":256,\"global_head_dim\":512,\"sliding_window\":1024,"
+           "\"intermediate_size\":21504,\"vocab_size\":262144,\"rms_norm_eps\":1e-6,\"final_logit_softcapping\":30.0,"
+           "\"attention_k_eq_v\":true,\"enable_moe_block\":false,\"num_experts\":null,\"top_k_experts\":null,"
+           "\"layer_types\":" + layer_types_json(60, 6) + "}";
+}
+
+std::string e2b_cfg() {
+    return "{\"hidden_size\":1536,\"num_hidden_layers\":35,\"num_attention_heads\":8,\"num_key_value_heads\":1,"
+           "\"num_global_key_value_heads\":null,\"head_dim\":256,\"global_head_dim\":512,\"sliding_window\":512,"
+           "\"intermediate_size\":6144,\"vocab_size\":262144,\"enable_moe_block\":false,\"attention_k_eq_v\":false,"
+           "\"rms_norm_eps\":1e-6,\"final_logit_softcapping\":30.0,"
+           "\"hidden_size_per_layer_input\":256,\"vocab_size_per_layer_input\":262144,\"num_kv_shared_layers\":20,"
+           "\"layer_types\":" + layer_types_json(35, 6) + "}";
+}
+
 xe2::Gemma4Config parse(const std::string& txt) { return xe2::parse_gemma4_text_config(JsonParser::parse(txt)); }
 
 // Replace the one occurrence of `from` in `s` (a config field) with `to`.
@@ -116,22 +133,68 @@ void test_config() {
         kv_owners_ok &= e4b.kv_source[l] == expected;
     }
     check(kv_owners_ok, "E4B shares KV with the last owner of its own attention type");
-    check(throws_with([] { parse(sub(e4b_cfg(), "\"num_kv_shared_layers\":18", "\"num_kv_shared_layers\":19")); },
-                      "supported configuration"), "unsupported KV-sharing layout is rejected");
+    {
+        const auto d31 = parse(dense31_cfg());
+        check(d31.hidden_size == 5376 && d31.num_heads == 32 && d31.num_kv_heads_sliding == 16 &&
+              d31.num_kv_heads_full == 4 && d31.intermediate_size == 21504 && d31.num_layers == 60,
+              "synthetic dense 31B geometry H=5376 I=21504 Q=32 KV=16/4 L=60 is accepted");
+        const auto e2b = parse(e2b_cfg());
+        check(e2b.hidden_size == 1536 && e2b.num_layers == 35 && e2b.num_heads == 8 &&
+              e2b.num_kv_heads_sliding == 1 && e2b.num_kv_heads_full == 1 && e2b.per_layer_input == 256 &&
+              e2b.num_kv_shared_layers == 20,
+              "synthetic E2B geometry H=1536 L=35 Q=8 KV=1 PLE=256 shared=20 is accepted");
+    }
+    check(throws_with([] { parse(sub(e2b_cfg(), "\"num_kv_shared_layers\":20", "\"num_kv_shared_layers\":35")); },
+                      "num_kv_shared_layers"), "shared-KV count equal to num_layers is rejected");
+    check(throws_with([] { parse(sub(e2b_cfg(), "\"num_kv_shared_layers\":20", "\"num_kv_shared_layers\":-1")); },
+                      "num_kv_shared_layers"), "negative shared-KV count is rejected");
+    check(throws_with([] { parse(sub(e2b_cfg(), "\"num_hidden_layers\":35", "\"num_hidden_layers\":15")); },
+                      "layer_types size mismatch"), "E2B layer-count mismatch is rejected");
+    check(throws_with([] { parse(sub(e2b_cfg(), "\"num_key_value_heads\":1", "\"num_key_value_heads\":3")); },
+                      "unsupported geometry"), "query heads not divisible by sliding KV heads are rejected");
+    {
+        // Put the only full-attention layer in the shared suffix: it has no earlier full-attention owner.
+        std::string layers = "[";
+        for (int i = 0; i < 35; ++i) {
+            if (i) layers += ",";
+            layers += i == 34 ? "\"full_attention\"" : "\"sliding_attention\"";
+        }
+        layers += "]";
+        const std::string no_owner = sub(e2b_cfg(), "\"layer_types\":" + layer_types_json(35, 6), "\"layer_types\":" + layers);
+        check(throws_with([&] { parse(no_owner); }, "no earlier owner"), "shared KV layer with no earlier owner is rejected");
+    }
+    check(throws_with([] { parse(sub(dense_cfg(), "\"hidden_size\":3840", "\"hidden_size\":-128")); },
+                      "unsupported geometry"), "negative hidden_size is rejected");
+    check(throws_with([] { parse(sub(dense_cfg(), "\"hidden_size\":3840", "\"hidden_size\":3840.5")); },
+                      "needs integer hidden_size"), "nonintegral hidden_size is rejected");
+    check(throws_with([] { parse(sub(dense_cfg(), "\"hidden_size\":3840", "\"hidden_size\":2147483648")); },
+                      "needs integer hidden_size"), "overflowing hidden_size is rejected");
+    check(parse(sub(e4b_cfg(), "\"num_kv_shared_layers\":18", "\"num_kv_shared_layers\":19")).num_kv_shared_layers == 19,
+          "shared-KV layouts are bounded by count and owner validity, not one exact checkpoint shape");
 
     // Fail-closed cases.
     check(throws_with([] { parse(dense_cfg("\"enable_moe_block\":true,")); }, "num_experts"),
           "enable_moe_block=true without numeric num_experts is rejected (no silent dense fallback)");
     check(throws_with([] { parse(dense_cfg("\"enable_moe_block\":1,")); }, "enable_moe_block must be a bool"),
           "non-bool enable_moe_block is rejected");
-    check(throws_with([] { parse(sub(moe_cfg(), "\"hidden_size\":2816", "\"hidden_size\":3840")); }, "unsupported geometry"),
+    check(throws_with([] { parse(sub(moe_cfg(), "\"hidden_size\":2816", "\"hidden_size\":3840")); }, "unsupported MoE geometry"),
           "MoE geometry with H=3840 (> 2816 MoE scratch) is rejected");
-    check(throws_with([] { parse(sub(dense_cfg(), "\"intermediate_size\":15360", "\"intermediate_size\":16448")); }, "unsupported geometry"),
-          "dense I=16448 (> 16384 scratch) is rejected");
-    check(throws_with([] { parse(sub(dense_cfg(), "\"hidden_size\":3840", "\"hidden_size\":4224")); }, "unsupported geometry"),
-          "dense H=4224 (> 4096) is rejected");
+    {
+        const auto wide = parse(sub(dense_cfg(), "\"intermediate_size\":15360", "\"intermediate_size\":16448"));
+        check(wide.intermediate_size == 16448, "dense I=16448 fits the dynamic activation scratch");
+        const auto deep = parse(sub(dense_cfg(), "\"hidden_size\":3840", "\"hidden_size\":4224"));
+        check(deep.hidden_size == 4224, "dense H=4224 fits the dynamic activation scratch");
+    }
+    check(throws_with([] { parse(sub(dense_cfg(), "\"hidden_size\":3840", "\"hidden_size\":3970")); }, "unsupported geometry"),
+          "hidden_size not divisible by 128 is rejected");
+    check(throws_with([] { parse(sub(dense_cfg(), "\"intermediate_size\":15360", "\"intermediate_size\":15425")); }, "unsupported geometry"),
+          "intermediate_size not divisible by 64 is rejected");
     check(throws_with([] { parse(sub(dense_cfg(), "\"num_hidden_layers\":48", "\"num_hidden_layers\":47")); }, "layer_types size mismatch"),
           "layer_types / num_hidden_layers mismatch is rejected");
+    check(throws_with([] {
+              parse(sub(sub(dense_cfg(), "\"num_hidden_layers\":48", "\"num_hidden_layers\":0"),
+                        "\"layer_types\":" + layer_types_json(48, 6), "\"layer_types\":[]"));
+          }, "unsupported geometry"), "zero num_hidden_layers is rejected");
     check(throws_with([] { parse(sub(sub(dense_cfg(), "\"num_hidden_layers\":48", "\"num_hidden_layers\":1"), "\"layer_types\":" + layer_types_json(48, 6), "\"layer_types\":[\"chunked_attention\"]")); },
                       "unknown layer type"),
           "unknown layer type is rejected (no silent full-attention fallback)");

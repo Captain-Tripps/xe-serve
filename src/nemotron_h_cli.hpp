@@ -36,7 +36,7 @@ inline std::string nemotron_h_cli_refusal(const NemotronHCliRequest& r) {
     if (r.images) return "--image is not supported (text-only model)";
     if (r.suffix_k > 0) return "--suffix-draft is not supported (the Mamba state cannot rewind a rejected draft)";
     if (r.moe_cache) return "--moe-cache-slots is not supported yet (every expert is resident)";
-    if (r.prefix_cache) return "--prefix-cache and --prefix-cache-mb > 0 are not supported (no prefix cache; --no-prefix-cache is accepted)";
+    if (r.prefix_cache && (!r.serve || r.dflash)) return "--prefix-cache and --prefix-cache-mb > 0 need serial serve mode (no prefix cache with --dflash or CLI; --no-prefix-cache is accepted)";
     if (r.kv_dtype != "bf16" || r.kv_quant != "bf16") return "only BF16 KV is supported (--kv-dtype bf16, no --kv-quant)";
     if (r.tp != 1 || r.pp != 1 || r.max_concurrent != 1) {
         return std::string("one GPU, one sequence only (--tp, --pp and --max-concurrent are refused") +

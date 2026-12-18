@@ -94,8 +94,9 @@ ENGINES = {
             "src/nemotron_h_model.hpp",
             "src/nemotron_h_verify.cpp",
             "src/nemotron_h_dflash.cpp",
+            "src/nemotron_h_prefix_cache.hpp",
         ),
-        "sessions": ("run_nemotron_h_dflash_session",),
+        "sessions": ("run_nemotron_h_dflash_session", "run_llama_session"),
         "tok_family": "nemotron_h",
     },
     "llama": {
@@ -135,10 +136,6 @@ WAIVERS = {
     ("glm5_next", "gpu_topk"): (
         "GLM-5.3 currently dispatches GPU argmax (dsv41_argmax_rows) and host sampling; "
         "GPU top-64 extraction is tracked separately."
-    ),
-    ("nemotron_h", "prefix_cache"): (
-        "NemotronH Mamba-2 recurrent SSM prefix cache is not wired yet; fail-closed refusal "
-        "is enforced via nemotron_h_prefix_cache_requested()."
     ),
     ("nemotron_h", "tool_calling"): (
         "Tokenizer::supports_tool_calling() explicitly refuses nemotron_h fail-closed until "
@@ -269,7 +266,7 @@ def main() -> int:
             ),
             "prefix_cache": bool(
                 re.search(
-                    r"\b(?:Q4PrefixCache|DsLineageCache|Glm5LineageCache|NcLineageCache|"
+                    r"\b(?:Q4PrefixCache|DsLineageCache|Glm5LineageCache|NcLineageCache|NemotronHCache|LineagePrefixCache|"
                     r"SimpleLivePrefixState|prefix_cache|t2_cache_|Gemma4PrefixCache|capture_kv_snapshot)\b",
                     eng_blob + "\n" + sess_blob,
                 )
