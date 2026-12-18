@@ -324,6 +324,7 @@ public:
     void* d_aux_taps_ = nullptr;                    // BF16 [max_batch_, num_taps * H]
     std::string model_dir_;
     std::string mtp_weights_path_;
+    bool checkpoint_mtp_ = false;
     std::vector<uint16_t> h_embed_tokens_;          // lazy-loaded host BF16 embed_tokens [vocab_size * H] (rank 0)
     void* lm_head_i8_w_ = nullptr;                  // lazy-built INT8 VNNI lm_head weights (rank 0)
     void* lm_head_i8_sc_ = nullptr;                 // lazy-built F32 lm_head scales (rank 0)

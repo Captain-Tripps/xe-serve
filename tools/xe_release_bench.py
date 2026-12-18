@@ -244,6 +244,16 @@ def detect_model_family(model_dir: str) -> Dict[str, Any]:
         "native_mtp_layers": 0,
         "mtp_weights_present": None,
     }
+    params_path = Path(model_dir) / "params.json"
+    if params_path.is_file():
+        try:
+            params = json.loads(params_path.read_text(encoding="utf-8"))
+            if (isinstance(params, dict) and "hybrid_layer_pattern" in params and "gdp" in params
+                    and isinstance(params.get("residual"), dict) and "wide_residual" in params["residual"]):
+                info["model_type"] = "nemochonk"
+                return info
+        except (OSError, ValueError):
+            pass
     if not cfg_path.is_file():
         return info
     try:
@@ -1117,15 +1127,31 @@ def run_ctx_sweep_scenario(
     return out
 
 
-def build_base_args(args: argparse.Namespace) -> List[str]:
-    """xe-serve argv shared by every scenario. Without --tp this is exactly the pre-TP argv."""
+def topology_args(args: argparse.Namespace) -> List[str]:
+    """Keep requested pools distinct from concrete GPU IDs; the engine resolves auto."""
     tp = int(getattr(args, "tp", 1) or 1)
-    base: List[str] = ["--model", args.model]
+    ep = getattr(args, "ep", 1)
+    pp = getattr(args, "pp", None)
+    devices = getattr(args, "devices", None)
+    flags = []
     if tp > 1:
-        devices = getattr(args, "devices", "") or ",".join(str(args.device + r) for r in range(tp))
-        base += ["--tp", str(tp), "--devices", devices]
-    else:
-        base += ["--device", str(args.device)]
+        flags = ["--tp", str(tp)]
+    elif ep > 1:
+        flags = ["--ep", str(ep)]
+    elif pp is not None:
+        flags = ["--pp", str(pp)]
+    if devices:
+        return flags + ["--devices", devices]
+    if flags and args.device is None:
+        return flags
+    if tp > 1:
+        return flags + ["--devices", ",".join(str(args.device + r) for r in range(tp))]
+    return flags + ["--device", str(args.device or 0)]
+
+
+def build_base_args(args: argparse.Namespace) -> List[str]:
+    """xe-serve argv shared by every scenario."""
+    base = ["--model", args.model, *topology_args(args)]
     if args.kernels:
         base += ["--kernels", args.kernels]
     if args.no_vision:
@@ -1153,49 +1179,62 @@ def cmd_run(args: argparse.Namespace) -> int:
     model_type = str(model_info.get("model_type") or "").lower()
     is_qwen4 = "qwen4" in model_type
     # --max-concurrent > 1 is accepted for exactly these types (xe-serve fails closed otherwise).
-    multi_slot = model_type in ("qwen4_moe", "qwen4")
+    multi_slot = model_type in ("qwen4_moe", "qwen4", "qwen4_exp", "qwen4_exp_text")
     extra_tokens = (args.extra_args or "").split()
     extra_flags = {t.split("=", 1)[0] for t in extra_tokens}  # "--tp=2" is the flag "--tp"
     mtp_weights = getattr(args, "mtp_weights", "") or ""
     qwen3_mtp = (bool(model_info.get("is_qwen3_hybrid"))
                  and ((int(model_info.get("native_mtp_layers") or 0) > 0 and model_info.get("mtp_weights_present") is not False)
                       or bool(mtp_weights)))
-    mtp_capable = args.mtp_k > 0 and (is_qwen4 or qwen3_mtp)
     tp = getattr(args, "tp", 1)
     tp = 1 if tp is None else int(tp)
+    ep = getattr(args, "ep", 1)
+    pp = getattr(args, "pp", None)
     devices = getattr(args, "devices", None)
     if devices is not None and not devices.strip():
         # An empty value (e.g. an unset shell variable) must not fall back to GPUs 0..tp-1.
-        print("ERROR: --devices is empty; omit it to use --device .. --device+tp-1", file=sys.stderr)
+        print("ERROR: --devices is empty; omit it for automatic selection", file=sys.stderr)
         return 2
     devices = devices or ""
-    if tp < 1:
-        print("ERROR: --tp must be >= 1", file=sys.stderr)
+    if tp not in (1, 2, 4):
+        print("ERROR: --tp must be 1, 2 or 4", file=sys.stderr)
         return 2
-    if args.device < 0 or args.mtp_k < 0:
+    if (args.device is not None and args.device < 0) or args.mtp_k < 0:
         print("ERROR: --device and --mtp-k must be >= 0", file=sys.stderr)
         return 2
-    if devices and tp == 1:
-        print("ERROR: --devices is for --tp > 1; use --device N for a single GPU", file=sys.stderr)
+    if sum((tp > 1, ep > 1, pp is not None)) > 1:
+        print("ERROR: choose one of --tp, --ep or --pp", file=sys.stderr)
         return 2
-    if devices:
-        canonical = canonical_devices(devices, tp)
+    if args.device is not None and (devices or ep > 1 or pp not in (None, "1")):
+        print("ERROR: use --devices instead of --device for a GPU pool", file=sys.stderr)
+        return 2
+    auto_pipeline_family = model_type.startswith(("glm5_next", "deepseek_v41", "nemochonk"))
+    if (devices == "all" or (devices == "auto" and auto_pipeline_family)) and tp == ep == 1 and pp is None:
+        args.pp = pp = "auto"
+    pipeline = pp not in (None, "1")
+    if pipeline and args.dflash:
+        print("ERROR: --dflash cannot be used with pipeline parallelism", file=sys.stderr)
+        return 2
+    mtp_capable = args.mtp_k > 0 and not pipeline and (is_qwen4 or qwen3_mtp)
+    if devices and devices not in ("all", "auto"):
+        count = None if pp == "auto" else max(tp, ep, int(pp or 1))
+        canonical = canonical_devices(devices, count)
         if not canonical:
-            print(f"ERROR: --devices {devices!r} must list exactly --tp {tp} distinct GPU indices", file=sys.stderr)
+            print(f"ERROR: --devices {devices!r} must list distinct GPU indices matching the topology", file=sys.stderr)
             return 2
         # Normalized ("2, 03" -> "2,3") so the receipt and xe-serve see the same GPUs.
         args.devices = devices = canonical
     # These have their own options: through --extra-args they would bypass the validation above, reach
     # scenarios that cannot take them (--mtp-weights with --no-mtp), or hide a VRAM-cap simulation.
-    clash = sorted(extra_flags & {"--tp", "--devices", "--device", "--pp", "--pp-split", "--model",
+    clash = sorted(extra_flags & {"--tp", "--ep", "--devices", "--device", "--pp", "--pp-split", "--model",
                                   "--vram-cap", "--mtp-weights"})
     if clash:
         print(f"ERROR: --extra-args must not set {clash[0]}; use the tool's own options", file=sys.stderr)
         return 2
     # xe-serve reads these from the environment, which every scenario inherits.
-    inherited = [v for v in ("XE_VRAM_CAP_GIB", "XE_MTP_WEIGHTS") if v in os.environ]
+    inherited = [v for v in ("XE_VRAM_CAP_GIB", "XE_MTP_WEIGHTS", "XE_DSV41_EP", "XE_GLM5_EP") if v in os.environ]
     if inherited:
-        print(f"ERROR: unset {inherited[0]}; use --vram-cap / --mtp-weights so the receipt records it", file=sys.stderr)
+        print(f"ERROR: unset {inherited[0]}; use --vram-cap / --mtp-weights / --ep so the receipt records it", file=sys.stderr)
         return 2
     if mtp_weights and not mtp_capable:
         print("ERROR: --mtp-weights needs --mtp-k > 0 and a Qwen4 or Qwen3.5/3.8 hybrid checkpoint", file=sys.stderr)
@@ -1238,6 +1277,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         ]
 
     base_args = build_base_args(args)
+    topology = topology_args(args)
+    requested_devices = (topology[topology.index("--devices") + 1] if "--devices" in topology
+                         else topology[topology.index("--device") + 1] if "--device" in topology else "auto")
 
     max_seq = args.max_seq
     repeats = 1 if args.profile == "quick" else 2
@@ -1318,21 +1360,21 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     # S4: Long-context prefill + decode (BF16 / INT8 KV + v0.14 k8v4 & BF16 GDN S_state)
     long_prompt = make_long_prompt(long_toks)
-    print(f"[S4a] Long-context ({long_toks} tok) INT8 KV...", flush=True)
-    s4_i8 = run_cli_scenario(
-        bin_path,
-        base_args,
-        ["--max-seq", str(max(max_seq, long_toks + 2048)), "--kv-quant", "int8", "--no-mtp"],
-        long_prompt,
-        128,
-        sampling_args,
-        repeats=repeats,
-    )
-    scenarios["S4a_long_int8_kv"] = s4_i8
-    print(f"      -> pre={s4_i8.get('prefill_tps_median')} tok/s | dec={s4_i8.get('decode_tps_median')} tok/s | VRAM={s4_i8.get('vram_allocated_gib')} GiB", flush=True)
+    if auto_pipeline_family or ep > 1:
+        scenarios["S4a_long_int8_kv"] = {"status": "unsupported", "note": "engine does not support --kv-quant int8"}
+    else:
+        print(f"[S4a] Long-context ({long_toks} tok) INT8 KV...", flush=True)
+        s4_i8 = run_cli_scenario(
+            bin_path, base_args,
+            ["--max-seq", str(max(max_seq, long_toks + 2048)), "--kv-quant", "int8", "--no-mtp"],
+            long_prompt, 128, sampling_args, repeats=repeats,
+        )
+        scenarios["S4a_long_int8_kv"] = s4_i8
+        print(f"      -> pre={s4_i8.get('prefill_tps_median')} tok/s | dec={s4_i8.get('decode_tps_median')} tok/s | VRAM={s4_i8.get('vram_allocated_gib')} GiB", flush=True)
 
-    if is_qwen4 and caps["k8v4"] and tp > 1:
-        scenarios["S4b_long_k8v4_1m"] = {"status": "unsupported", "note": "--kv-quant k8v4 requires --tp 1"}
+    if is_qwen4 and caps["k8v4"] and (tp > 1 or pipeline):
+        scenarios["S4b_long_k8v4_1m"] = {"status": "unsupported",
+                                          "note": "--kv-quant k8v4 requires " + ("--pp 1" if pipeline else "--tp 1")}
     elif is_qwen4 and caps["k8v4"] and not args.moe_cache_slots:
         print(f"[S4b] Long-context ({long_toks} tok) 1M-capable k8v4 asymmetric KV (v0.14+)...", flush=True)
         k8v4_seq = 1048576 if gpu_vram_gib >= 28.0 else max(max_seq, long_toks + 2048)
@@ -1391,7 +1433,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             scenarios["S5a_serve_plain_concurrent"] = s5a
             print(f"      -> agg={s5a.get('aggregate_tps')} tok/s | p95 SSE gap={fmt_sse_p95(s5a)}", flush=True)
 
-        if args.dflash and is_qwen4:
+        if args.dflash and is_qwen4 and (tp > 2 or args.moe_cache_slots not in ("", "off", "0")):
+            scenarios["S5b_serve_dflash_concurrent"] = {
+                "status": "unsupported", "note": "batched DFlash requires resident weights and TP=1 or TP=2"}
+        elif args.dflash and is_qwen4:
             df_c = 8 if (caps["dflash_c16"] and gpu_vram_gib >= 22.0) else (4 if gpu_vram_gib >= 20.0 else 2)
             print(f"[S5b] Concurrent HTTP serve C={df_c} DFlash-2 swarm...", flush=True)
             s5b = run_serve_concurrent_scenario(
@@ -1417,9 +1462,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             scenarios["S6a_tbt_stall_default"] = s6_off
             print(f"      -> p95={s6_off.get('tbt_p95_ms')} ms | p99={s6_off.get('tbt_p99_ms')} ms | max={s6_off.get('tbt_max_ms')} ms", flush=True)
 
-            if caps["prefill_layer_slice"] and tp > 1:
+            if caps["prefill_layer_slice"] and (tp > 1 or pipeline):
                 scenarios["S6b_tbt_stall_layer_slice2"] = {"status": "unsupported",
-                                                           "note": "--prefill-layer-slice requires --tp 1"}
+                                                           "note": "--prefill-layer-slice requires a single GPU"}
             elif caps["prefill_layer_slice"]:
                 print("[S6b] SSE gaps during concurrent prefill (--prefill-layer-slice 2, v0.14+)...", flush=True)
                 s6_on = run_layer_slice_tbt_scenario(
@@ -1476,7 +1521,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         }
 
     vram_summary = {}
-    if is_qwen4 and gpu_vram_gib > 0 and weights_gib > 0:
+    if is_qwen4 and not pipeline and tp == 1 and gpu_vram_gib > 0 and weights_gib > 0:
         vram_summary = estimate_qwen4_vram_capacity(
             gpu_vram_gib=gpu_vram_gib,
             weights_gib=weights_gib,
@@ -1519,7 +1564,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             "vram_cap": args.vram_cap,
             "moe_cache_slots": args.moe_cache_slots,
             "tp": tp,
-            "devices": (devices or ",".join(str(args.device + r) for r in range(tp))) if tp > 1 else str(args.device),
+            "ep": ep,
+            "pp": "auto" if pp == "auto" else int(pp or 1),
+            "devices": requested_devices,
             "mtp_k": args.mtp_k,
             "mtp_weights": bool(mtp_weights),
             "ctx_sweep": sweep_depths,
@@ -1607,14 +1654,25 @@ def _fmt_point(p: Optional[Dict[str, Any]], field: str, digits: int, missing: st
     return f"{val:.{digits}f}" if type(val) in (int, float) and math.isfinite(val) else "n/a"
 
 
+def public_topology(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Allow only numeric ordinals and known selection modes into public reports."""
+    clean = {key: cfg[key] for key in ("tp", "pp", "ep") if type(cfg.get(key)) is int and cfg[key] >= 1}
+    if cfg.get("pp") == "auto":
+        clean["pp"] = "auto"
+    count = None if clean.get("pp") == "auto" else max(clean.values(), default=1)
+    raw = cfg.get("devices")
+    dev = raw if raw in ("all", "auto") else canonical_devices(raw, count)
+    if dev:
+        clean["devices"] = dev
+    return clean
+
+
 def topology_label(cfg: Dict[str, Any]) -> str:
-    """'TP=2 over GPUs 2,3' or 'single GPU 0' from a receipt config (receipts before --tp: single GPU).
-    GPU lists that are not plain indices, or do not match the TP size, are shown as '?'."""
-    tp = cfg.get("tp")
-    tp = tp if type(tp) is int and tp >= 1 else 1
-    dev = canonical_devices(cfg.get("devices"), tp)
-    if tp > 1:
-        return f"TP={tp} over GPUs {dev or '?'} (throughput is the whole group, VRAM is per GPU)"
+    topology = public_topology(cfg)
+    dev = topology.get("devices")
+    for key in ("tp", "pp", "ep"):
+        if topology.get(key, 1) != 1:
+            return f"{key.upper()}={topology[key]} over GPUs {dev or '?'} (throughput is the whole group, VRAM is per GPU)"
     return f"single GPU {dev}" if dev else "single GPU"
 
 
@@ -2007,14 +2065,9 @@ def sanitize_receipt_for_public(receipt: Dict[str, Any]) -> Dict[str, Any]:
     raw_cfg = receipt.get("config") or {}
     clean["config"] = fields(raw_cfg, "profile sampling moe_cache_slots",
                              "temp top_p top_k seed max_seq dflash vram_cap mtp_weights")
-    # Topology: exact integers and a plain index list only (no free text, no booleans).
-    if type(raw_cfg.get("tp")) is int and raw_cfg["tp"] >= 1:
-        clean["config"]["tp"] = raw_cfg["tp"]
+    clean["config"].update(public_topology(raw_cfg))
     if type(raw_cfg.get("mtp_k")) is int and raw_cfg["mtp_k"] >= 0:
         clean["config"]["mtp_k"] = raw_cfg["mtp_k"]
-    devices = canonical_devices(raw_cfg.get("devices"), clean["config"].get("tp"))
-    if devices:
-        clean["config"]["devices"] = devices
     host = receipt.get("host") or {}
     clean["host"] = fields(host, "os kernel arch gpu_name gpu_arch", "gpu_vram_gib")
     hw = host.get("hardware_inventory")
@@ -2220,6 +2273,8 @@ def cmd_report(args: argparse.Namespace) -> int:
             extra_args=args.extra_args,
             label=args.label,
             tp=args.tp,
+            pp=args.pp,
+            ep=args.ep,
             devices=args.devices,
             ctx_sweep=args.ctx_sweep,
             ctx_sweep_tokens=args.ctx_sweep_tokens,
@@ -2270,7 +2325,7 @@ def main() -> int:
         p.add_argument("--dflash", default="", help="Optional DFlash / DFlash-2 drafter directory")
         p.add_argument("--bin", default="", help="Path to xe-serve binary (default: xe-serve in PATH or ./build/xe-serve)")
         p.add_argument("--kernels", default="", help="Optional kernel pack directory")
-        p.add_argument("--device", type=int, default=0, help="GPU device index (default: 0)")
+        p.add_argument("--device", type=int, help="Single GPU index (default: 0) or first index of a contiguous TP group")
         p.add_argument("--profile", choices=["quick", "standard", "monster"], default="quick" if not model_required else "standard")
         p.add_argument("--sampling", choices=["model-card", "greedy"], default="model-card")
         p.add_argument("--temp", type=float, default=DEFAULT_TEMP)
@@ -2288,9 +2343,10 @@ def main() -> int:
         p.add_argument("--extra-args", default="", help="Extra CLI args forwarded to xe-serve")
         p.add_argument("--label", default="", help="Optional version label override for pre-release receipts")
         p.add_argument("--tp", type=int, default=1,
-                       help="Tensor-parallel GPU count: passes --tp N --devices ... instead of --device (default: 1)")
-        p.add_argument("--devices", default=None,
-                       help="Comma-separated GPU indices for --tp (default: --device .. --device+tp-1)")
+                       help="Tensor-parallel GPU count: 1, 2 or 4 (default: 1; automatic selection for groups)")
+        p.add_argument("--pp", choices=["auto", *map(str, range(1, 9))], help="Pipeline stages or auto")
+        p.add_argument("--ep", type=int, choices=(1, 2), default=1, help="Expert-parallel GPU count")
+        p.add_argument("--devices", help="GPU index, comma-separated indices, all or auto")
         p.add_argument("--ctx-sweep", default=None,
                        help="Opt-in S8 context-depth sweep over HTTP serve, e.g. 4096,16384,32768,65536,131072,262144 "
                             "(points are fitted to the model's chat template and capped at max_position_embeddings)")

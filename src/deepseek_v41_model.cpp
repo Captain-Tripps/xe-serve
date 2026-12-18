@@ -5,6 +5,7 @@
 #include "dsv41_moe_prefill.hpp"
 #include "dsv41_repack.hpp"
 #include "dsv41_woa_group.hpp"
+#include "qwen4_pp_split.hpp"
 #include "cpu_cache_info.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
@@ -7739,21 +7740,35 @@ DsPipelinePlan ds_plan_pipeline(const DsPipelinePlanInput& in, int pp, int split
         }
         double total = 0;
         for (auto b : in.layer_bytes) total += (double)b;
-        // cut where the cumulative layer bytes cross each stage's cumulative capacity share; >= 1 layer per stage
-        int l = 0;
-        double acc = 0, share = 0;
-        for (int k = 0; k < N; ++k) {
-            share += eff[(size_t)k] / eff_sum;
-            const int b = l;
-            const int max_end = L - (N - 1 - k);
-            if (k == N - 1) l = L;
-            else if (split != 0) l = split;   // a forced cut always builds two stages
-            else {
-                do { acc += (double)in.layer_bytes[(size_t)l]; ++l; }
-                while (l < max_end && acc + 0.5 * (double)in.layer_bytes[(size_t)l] <= share * total);
+        bool heterogeneous = false;
+        for (int k = 1; k < N; ++k) heterogeneous = heterogeneous || in.device_cap[(size_t)k] != in.device_cap[0];
+        std::vector<int> bounds;
+        if (split == 0 && N >= 2 && heterogeneous) {
+            bounds = pp_capacity_bounds(in.layer_bytes, in.first_extra, in.last_extra,
+                                        std::vector<uint64_t>(in.device_cap.begin(), in.device_cap.begin() + N));
+        }
+        if (!bounds.empty()) {
+            for (int k = 0; k < N; ++k) {
+                p.begin.push_back(bounds[(size_t)k]);
+                p.end.push_back(bounds[(size_t)k + 1]);
             }
-            p.begin.push_back(b);
-            p.end.push_back(l);
+        } else {
+            // cut where the cumulative layer bytes cross each stage's cumulative capacity share; >= 1 layer per stage
+            int l = 0;
+            double acc = 0, share = 0;
+            for (int k = 0; k < N; ++k) {
+                share += eff[(size_t)k] / eff_sum;
+                const int b = l;
+                const int max_end = L - (N - 1 - k);
+                if (k == N - 1) l = L;
+                else if (split != 0) l = split;   // a forced cut always builds two stages
+                else {
+                    do { acc += (double)in.layer_bytes[(size_t)l]; ++l; }
+                    while (l < max_end && acc + 0.5 * (double)in.layer_bytes[(size_t)l] <= share * total);
+                }
+                p.begin.push_back(b);
+                p.end.push_back(l);
+            }
         }
         for (int k = 0; k < N; ++k) {
             uint64_t need = 0, dense = 0;

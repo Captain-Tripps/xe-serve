@@ -390,8 +390,6 @@ public:
     int gdn_hv_local_ = 32;
     int qsa_hq_local_ = 16;
     int qsa_hkv_local_ = 2;
-    int moe_i_local_ = 512;
-    int shared_i_local_ = 512;
     int vocab_start_ = 0;
     int vocab_local_ = 248320;
     bool tp_peer_p2p_ = false;
