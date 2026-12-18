@@ -735,7 +735,11 @@ def test_cmd_run_rejects_bad_topology() -> None:
         stub, model, argv_log = _stub_env(td)
         base = ["run", "--bin", str(stub), "--model", str(model), "--profile", "quick", "--out", str(Path(td) / "r.json")]
         env = {"STUB_ARGV_LOG": str(argv_log)}
-        assert _run_main(base + ["--devices", "2"], env) == 2                      # --devices needs --tp > 1
+        for invalid in (["--tp", "3"], ["--devices", "2,3"], ["--pp", "3", "--devices", "0,1"],
+                        ["--ep", "2", "--devices", "1,1"], ["--tp", "2", "--pp", "auto"],
+                        ["--ep", "2", "--tp", "2"], ["--device", "0", "--devices", "1"],
+                        ["--extra-args=--ep 2"]):
+            assert _run_main(base + invalid, env) == 2
         assert _run_main(base + ["--tp", "0"], env) == 2
         assert _run_main(base + ["--tp", "2", "--devices", "2"], env) == 2         # count mismatch
         assert _run_main(base + ["--tp", "2", "--devices", "2,3", "--extra-args", "--devices 0,1"], env) == 2
@@ -762,6 +766,35 @@ def test_cmd_run_rejects_bad_topology() -> None:
         assert not argv_log.exists() or not [c for c in argv_log.read_text().splitlines() if "--model" in c]
         assert _run_main(base + ["--ctx-sweep", "4096", "--ctx-sweep-tokens", "1"], env) == 2
         assert not (Path(td) / "r.json").exists()
+
+
+def test_pipeline_and_expert_topology() -> None:
+    for family, flags, label in (
+        ("qwen4_moe", ["--pp", "auto", "--devices", "all"], "PP=auto over GPUs all"),
+        ("qwen4_moe", ["--pp", "3", "--devices", "2,0,1"], "PP=3 over GPUs 2,0,1"),
+        ("glm5_next", ["--ep", "2", "--devices", "2,1"], "EP=2 over GPUs 2,1"),
+        ("deepseek_v41", ["--pp", "auto", "--devices", "auto"], "PP=auto over GPUs auto"),
+        ("nemochonk", ["--devices", "auto"], "PP=auto over GPUs auto"),
+        ("qwen3_5", ["--devices", "2"], "single GPU 2"),
+        ("qwen3_5", ["--tp", "2"], "TP=2 over GPUs auto"),
+    ):
+        with tempfile.TemporaryDirectory() as td:
+            stub, model, log = _stub_env(td, model_type=family)
+            if family == "nemochonk":
+                (model / "config.json").unlink()
+                (model / "params.json").write_text(json.dumps({
+                    "hybrid_layer_pattern": "G", "gdp": {}, "residual": {"wide_residual": True}}))
+            out = Path(td) / "run.json"
+            assert _run_main(["run", "--bin", str(stub), "--model", str(model), "--profile", "quick",
+                              "--out", str(out), *flags], {"STUB_ARGV_LOG": str(log)}) == 0
+            runs = [line for line in log.read_text().splitlines() if "--model" in line]
+            assert runs and all(" ".join(flags) in line and "--device " not in line for line in runs)
+            receipt = rb.sanitize_receipt_for_public(json.loads(out.read_text()))
+            assert rb.topology_label(receipt["config"]).startswith(label)
+            if family == "qwen4_moe":
+                assert all("--mtp-k" not in line and "k8v4" not in line for line in runs)
+            if family in ("glm5_next", "deepseek_v41", "nemochonk"):
+                assert all("--kv-quant" not in line for line in runs)
 
 
 def test_cmd_run_tp_mtp_sweep_end_to_end() -> None:
@@ -944,6 +977,7 @@ if __name__ == "__main__":
     test_detect_mtp_weights_and_root_max_pos()
     test_topology_and_old_receipt_compare()
     test_cmd_run_rejects_bad_topology()
+    test_pipeline_and_expert_topology()
     test_cmd_run_tp_mtp_sweep_end_to_end()
     test_cmd_run_standard_profile_without_mtp_drafts()
     test_cmd_run_external_mtp_weights()

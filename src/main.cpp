@@ -39,6 +39,7 @@
 #include "qwen4_suffix_cascade.hpp"
 #include "sampler.hpp"
 #include "checkpoint_inspect.hpp"
+#include "device_topology.hpp"
 #include "deepseek_v41_model.hpp"
 #include "glm5_next_engine.hpp"
 #include "nemochonk_model.hpp"
@@ -75,6 +76,7 @@
 #include <deque>
 #include <fstream>
 #include <future>
+#include <iomanip>
 #include <memory>
 #include <mutex>
 #include <limits>
@@ -84,6 +86,7 @@
 #include <string>
 #include <type_traits>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -3278,7 +3281,7 @@ private:
     }
 
     bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
-                          std::vector<int>& free_slots) requires std::is_same_v<EngineT, xe2::Qwen4Engine> {
+                          std::vector<int>& free_slots) requires (!std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
         const int slots = (int)indices.size();
         if (slots < 1 || slots > xe2::kSwarmMaxSlots) return false;
         const int drafting_slots = (int)std::count_if(indices.begin(), indices.end(),
@@ -3321,7 +3324,7 @@ private:
             const char* e = std::getenv("XE_DFLASH_SWARM_M32");
             return e != nullptr && std::string(e) == "1";
         }();
-        if (engine_.is_exl3_ && slots >= 2 && !force_swarm_m32) {
+        if (engine_.is_exl3() && slots >= 2 && !force_swarm_m32) {
             // Keep EXL3 multi-slot speculative verify within one exact grouped M <= 16 pass (avoids 2x slice reads);
             // at C > 8 (budget 16 leaves < 1 draft/slot), fall back cleanly to pointer-table plain multi-slot.
             if (slots > 8) return false;
@@ -4594,7 +4597,7 @@ private:
                                         engine_.forward_batch(f_toks, f_pos, fm, nullptr, true, out_last_logits, /*is_verify=*/true);
                                         engine_.commit_verify(f_toks, f_pos[0], fm, /*defer=*/false);
                                     }
-                                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                                    if constexpr (!std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
                                         if (j->dflash) {
                                             j->dflash->ingest_context(f_pos[0], fm, 0, /*defer=*/false);
                                             j->dflash->commit_xedraft_history(f_pos[0], f_toks, fm);
@@ -4648,7 +4651,7 @@ private:
                     continue;
                 }
             }
-            if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            if constexpr (!std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
                 if (drafters_[0] && run_dflash_round(active, dec_indices, free_slots)) continue;
             }
             engine_.drain_deferred();
@@ -4991,7 +4994,7 @@ private:
                 active_slice_.abort();
                 sliced_job_.reset();
                 engine_.abort_prefill_layer_slice();
-                if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                if constexpr (!std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
                     try { engine_.drain_deferred(); } catch (...) {}
                 }
                 for (auto& aj : active) {
@@ -7641,7 +7644,7 @@ static void print_usage() {
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
         "           [--vision <file_or_dir> | --no-vision] [--vision-residency vram|ram] [--image <path>] (Native Qwen4 Vision)\n"
-        "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
+        "           [--kernels <dir>] [--device 0] [--pp N|auto [--pp-split a[,b..]] [--devices csv|all|auto]] [--max-seq 32768] [--kv-dtype bf16|bf16-shared|int8-shared]\n"
         "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_3b|manifold_4b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
         "                                       int8 ~2.0x, k8v4 ~2.6x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_2b ~7.5x.\n"
@@ -7735,23 +7738,27 @@ static void print_usage() {
         "                                fallback, CRC32C fail-closed reload). Cold snapshots evicted from Tier-2 RAM spill here at zero RAM\n"
         "                                cost. Default OFF (zero disk I/O, zero threads). Env: XE_PREFIX_CACHE_NVME_DIR.\n"
         "  --prefix-cache-nvme-gb N      Max disk quota in GiB for Tier-3 NVMe prefix cache (1..4096, default 32). Env: XE_PREFIX_CACHE_NVME_GB.\n"
-        "  --pp N|auto                   Qwen4 MoE only: pipeline parallelism, N stages on N GPUs (--devices csv|all, default 0..N-1). Stage s runs a\n"
-        "                                layer range and passes the 4H hyper-connection state to stage s+1 (P2P copy, pinned-host fallback). Gives\n"
-        "                                capacity, not speed: stages run one after another. Output is bit-identical to --pp 1. Works with resident\n"
-        "                                weights, --moe-cache-slots (per stage), --kv-quant int8|int4, the prefix cache and --max-concurrent. Rejects --tp > 1,\n"
-        "                                --loop, --dflash and --mtp-k > 0. Default split balances resident bytes (non-expert bytes with the cache on).\n"
+        "  --pp N|auto                   Pipeline parallelism on Qwen4 MoE, DeepSeek-V4.1, GLM-5.3 and NemoChonk: N stages on N GPUs\n"
+        "                                (--devices csv|all|auto; automatic picks the strongest N). Qwen4 MoE stage s runs a layer range and passes\n"
+        "                                the 4H hyper-connection state to stage s+1 (P2P copy, pinned-host fallback). Gives capacity, not speed:\n"
+        "                                stages run one after another. Qwen4 output is bit-identical to --pp 1 and works with resident weights,\n"
+        "                                --moe-cache-slots (per stage), --kv-quant int8|int4, the prefix cache and --max-concurrent. Qwen4 rejects\n"
+        "                                --tp > 1, --loop, --dflash and --mtp-k > 0. Default split balances resident bytes (non-expert bytes with the cache on).\n"
         "  --pp-split a[,b..]            First layer of stages 1..N-1 (N-1 increasing indices) instead of the balanced split.\n"
-        "  --ep N                        DeepSeek-V4.1 / GLM-5.3 only: pure expert parallelism, N = 1|2 (default 1; env XE_DSV41_EP,\n"
+        "  --ep N                        DeepSeek-V4.1 / GLM-5.3 / NemoChonk only: pure expert parallelism, N = 1|2 (default 1; env XE_DSV41_EP,\n"
         "                                or XE_GLM5_EP for GLM-5.3). --ep 2 runs the full layer stack on 2 GPUs (--devices csv of 2, or\n"
-        "                                first 2 visible), each owning routed experts e%%2==rank with no expert duplication in\n"
+        "                                strongest 2 visible by default), each owning routed experts e%%2==rank with no expert duplication in\n"
         "                                VRAM/RAM, and all-reduces the routed MoE partial over P2P each layer. MTP (DSpark /\n"
         "                                GLM-5.3 layer-N NextN) runs on rank 0. Rejects --pp > 1, --pp-split, --tp > 1 and --device.\n"
-        "  --pp auto                     Zero-config topology for Qwen4 MoE, picked from each GPU's real VRAM (the candidates are --devices, default\n"
-        "                                all visible GPUs): pp 1 when the model fits one GPU; else the fewest GPUs that hold it resident, split in\n"
-        "                                proportion to usable VRAM (a 30.3 GiB and a 22.5 GiB card get 57 : 43); else every candidate GPU runs a\n"
-        "                                stage and --moe-cache-slots auto turns on (--moe-cache-slots off forbids that and fails closed). An explicit\n"
-        "                                --moe-cache-slots keeps your setting. Prints one 'topology' line. Ignores --device. Rejects --pp-split, --tp > 1, --loop.\n"
-        "  --devices csv|all             GPUs for --tp / --pp. all = every visible GPU (0..n-1). `--devices all` alone means --pp auto.\n"
+        "  --pp auto                     Zero-config topology for the pipeline families, picked from each GPU's real VRAM and bandwidth\n"
+        "                                (the candidates are --devices, default all visible supported GPUs). Qwen4 MoE chooses pp 1 when the model fits\n"
+        "                                one GPU; else the fewest GPUs that hold it resident, split in proportion to usable VRAM (a 30.3 GiB and a\n"
+        "                                22.5 GiB card get 57 : 43); else every candidate GPU runs a stage and --moe-cache-slots auto turns on\n"
+        "                                (--moe-cache-slots off forbids that and fails closed). An explicit --moe-cache-slots keeps your setting.\n"
+        "                                Prints one 'topology' line. Ignores --device. Rejects --pp-split, --tp > 1, --loop.\n"
+        "  --devices csv|all|auto        GPUs for --tp / --pp / --ep. all = choose from every visible supported GPU; auto = omit. A singleton selects\n"
+        "                                one GPU without a parallel mode. A fixed parallel size picks the strongest matching cards; an explicit CSV keeps its\n"
+        "                                order except under --pp auto, which may order stronger cards at the pipeline ends. `--devices all` alone means --pp auto.\n"
         "  --tp-ratio A:B|auto           Qwen4 MoE --tp 2: rank0:rank1 share of each split dimension (128-aligned). Only 1:1 (the default)\n"
         "                                runs today; other ratios and auto fail closed before model load until per-rank sharding lands.\n"
         "  --tp-collective-dtype bf16|int8  Qwen4 MoE --tp 2: dtype of prefill (M > 32 rows) all-reduce and SP RS/AG collectives. int8 sends\n"
@@ -7925,6 +7932,117 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
     return 0;
 }
 
+struct MainTopologyDevice {
+    xe2::TopologyGpu topo;
+    uint32_t device_id = 0;
+    std::string arch_tag;
+};
+
+static std::string topology_bdf_string(uint32_t domain, uint32_t bus, uint32_t device, uint32_t function) {
+    std::ostringstream os;
+    os << std::hex << std::nouppercase << std::setfill('0')
+       << std::setw(4) << domain << ':' << std::setw(2) << bus << ':'
+       << std::setw(2) << device << '.' << function;
+    return os.str();
+}
+
+// Enumerate GPUs in exactly L0Runtime's driver/device order without constructing a runtime.
+// Peer edges are retained only when Level Zero reports access in both directions. Display
+// ownership is matched by PCI BDF, never by assuming DRM cardN and Level Zero ordinal N agree.
+static std::vector<MainTopologyDevice> discover_topology_devices() {
+    std::vector<MainTopologyDevice> out;
+    std::vector<ze_device_handle_t> handles;
+    if (zeInit(ZE_INIT_FLAG_GPU_ONLY) != ZE_RESULT_SUCCESS) return out;
+    uint32_t drv_count = 0;
+    if (zeDriverGet(&drv_count, nullptr) != ZE_RESULT_SUCCESS || drv_count == 0) return out;
+    std::vector<ze_driver_handle_t> drivers(drv_count);
+    if (zeDriverGet(&drv_count, drivers.data()) != ZE_RESULT_SUCCESS) return out;
+    for (auto drv : drivers) {
+        uint32_t dc = 0;
+        xe2::ze_check(zeDeviceGet(drv, &dc, nullptr), "zeDeviceGet(count)");
+        if (dc == 0) continue;
+        std::vector<ze_device_handle_t> devs(dc);
+        xe2::ze_check(zeDeviceGet(drv, &dc, devs.data()), "zeDeviceGet");
+        for (auto dev : devs) {
+            ze_device_properties_t props{};
+            props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
+            xe2::ze_check(zeDeviceGetProperties(dev, &props), "zeDeviceGetProperties");
+            if (props.type != ZE_DEVICE_TYPE_GPU) continue;
+            uint64_t vram = 0;
+            uint32_t mc = 0;
+            xe2::ze_check(zeDeviceGetMemoryProperties(dev, &mc, nullptr), "zeDeviceGetMemoryProperties(count)");
+            if (mc > 0) {
+                std::vector<ze_device_memory_properties_t> mp(mc);
+                for (auto& m : mp) m.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
+                xe2::ze_check(zeDeviceGetMemoryProperties(dev, &mc, mp.data()), "zeDeviceGetMemoryProperties");
+                vram = mp[0].totalSize;
+            }
+            MainTopologyDevice d;
+            d.topo.index = (int)out.size();
+            d.topo.vram_bytes = vram;
+            d.topo.bandwidth_gbps = xe2::gpu_bandwidth_gbps(props.deviceId);
+            d.device_id = props.deviceId;
+            d.arch_tag = xe2::doctor::battlemage_arch(props.deviceId);
+            if (d.arch_tag.empty()) d.arch_tag = "spirv-jit";
+            out.push_back(d);
+            handles.push_back(dev);
+        }
+    }
+    for (size_t i = 0; i < handles.size(); ++i) {
+        for (size_t j = i + 1; j < handles.size(); ++j) {
+            ze_bool_t forward = 0, backward = 0;
+            const bool both = zeDeviceCanAccessPeer(handles[i], handles[j], &forward) == ZE_RESULT_SUCCESS && forward != 0 &&
+                              zeDeviceCanAccessPeer(handles[j], handles[i], &backward) == ZE_RESULT_SUCCESS && backward != 0;
+            if (both) {
+                out[i].topo.peers.push_back((int)j);
+                out[j].topo.peers.push_back((int)i);
+            }
+        }
+    }
+
+    const auto drm_gpus = xe2::doctor::scan_intel_gpus("/sys");
+    for (size_t i = 0; i < handles.size(); ++i) {
+        ze_pci_ext_properties_t pci{};
+        pci.stype = ZE_STRUCTURE_TYPE_PCI_EXT_PROPERTIES;
+        if (zeDevicePciGetPropertiesExt(handles[i], &pci) != ZE_RESULT_SUCCESS) continue;
+        const std::string bdf = topology_bdf_string(pci.address.domain, pci.address.bus, pci.address.device, pci.address.function);
+        for (const auto& g : drm_gpus) {
+            if (g.bdf != bdf) continue;
+            out[i].topo.has_display = !xe2::doctor::connected_connectors("/sys", g.card).empty();
+            break;
+        }
+    }
+    return out;
+}
+
+static std::vector<xe2::TopologyGpu> topology_public_devices(const std::vector<MainTopologyDevice>& devices) {
+    std::vector<xe2::TopologyGpu> out;
+    out.reserve(devices.size());
+    for (const auto& d : devices) out.push_back(d.topo);
+    return out;
+}
+
+static std::vector<xe2::TopologyGpu> topology_battlemage_preferred_devices(const std::vector<MainTopologyDevice>& devices) {
+    bool has_bmg = false;
+    for (const auto& d : devices) has_bmg = has_bmg || !xe2::doctor::battlemage_arch(d.device_id).empty();
+    std::vector<xe2::TopologyGpu> out;
+    out.reserve(devices.size());
+    for (const auto& d : devices) {
+        if (!has_bmg || !xe2::doctor::battlemage_arch(d.device_id).empty()) out.push_back(d.topo);
+    }
+    return out;
+}
+
+static std::vector<xe2::TopologyGpu> topology_doctor_devices(const std::vector<MainTopologyDevice>& devices) {
+    std::vector<xe2::TopologyGpu> out = topology_battlemage_preferred_devices(devices);
+    for (auto& topo : out) {
+        if (topo.index < 0 || topo.index >= (int)devices.size()) continue;
+        const uint64_t known = xe2::doctor::known_vram_bytes(devices[(size_t)topo.index].device_id);
+        if (known > 0) topo.vram_bytes = known;   // informational recipes use nominal marketing capacity
+    }
+    return out;
+}
+
 static int run_main(int argc, char** original_argv) {
     if (argc >= 2) {
         const std::string cmd = original_argv[1];
@@ -7937,6 +8055,8 @@ static int run_main(int argc, char** original_argv) {
                     if (!xe2::doctor::battlemage_arch(d.device_id).empty()) ++battlemage_visible;
                 }
                 return battlemage_visible;
+            }, nullptr, nullptr, [] {
+                return topology_doctor_devices(discover_topology_devices());
             });
         }
         if (cmd == "quickstart") {
@@ -8064,6 +8184,7 @@ static int run_main(int argc, char** original_argv) {
     double keep_alive_timeout_s = HttpServerConfig{}.keep_alive_idle_seconds;
     double request_timeout_s = HttpServerConfig{}.request_timeout_seconds;
     std::string devices_csv;
+    bool devices_set = false;
     int max_seq = 32768;
     int max_tokens = 128;
     int default_max_tokens = 0;
@@ -8214,7 +8335,7 @@ static int run_main(int argc, char** original_argv) {
                 throw std::runtime_error("--moe-cache-bias must be in [0.0, 1.0) (0.0 = off / exact ndiff=0)");
             }
         }
-        else if (a == "--devices") devices_csv = next_val(a, i);
+        else if (a == "--devices") { devices_csv = next_val(a, i); devices_set = true; }
         else if (a == "--max-concurrent") max_concurrent = parse_int(a, next_val(a, i));
         else if (a == "--kv-unified") kv_unified_flag = 1;
         else if (a == "--no-kv-unified") kv_unified_flag = 0;
@@ -8455,10 +8576,16 @@ static int run_main(int argc, char** original_argv) {
     if (repl_mode) serve_mode = true;
 
     if (device_idx < 0) throw std::runtime_error("--device must be >= 0");
+    if (tp_size < 1) throw std::runtime_error("--tp must be >= 1 (got " + std::to_string(tp_size) + ")");
+    if (devices_set && devices_csv.empty()) throw std::runtime_error("--devices must not be empty (use auto, all, or a CSV of GPU ordinals)");
+    if (devices_csv == "auto") devices_csv.clear();   // auto is identical to omitting --devices
+    if (device_set && devices_set)
+        throw std::runtime_error("--device and --devices cannot be combined; use --devices for multi-GPU topology");
     ep_size = xe2::dsv41_ep_parse_flag(ep_arg, std::getenv("XE_DSV41_EP"));
     // Validate the topology CSVs before any model or GPU work so a typo in --devices / --pp-split fails
-    // immediately instead of after the checkpoint has been opened.
-    if (!devices_csv.empty() && devices_csv != "all") (void)parse_csv_ints_named(devices_csv, "--devices");
+    // immediately instead of after the checkpoint has been opened. The strict device parser also rejects
+    // trailing commas, negative ordinals and duplicates before the checkpoint is opened.
+    const auto device_ids = devices_csv.empty() || devices_csv == "all" ? std::vector<int>{} : xe2::parse_device_ids(devices_csv);
     if (!pp_split_arg.empty()) (void)parse_csv_ints_named(pp_split_arg, "--pp-split");
     // API key (--api-key wins over XE_API_KEY). Fail closed: a key that is set but empty or malformed
     // must never start an unauthenticated server (e.g. XE_API_KEY=${UNSET_VAR} in a compose file).
@@ -8646,7 +8773,8 @@ static int run_main(int argc, char** original_argv) {
     const bool qwen4_dense_type = (model_type == "qwen4" || model_type == "qwen4_text");
     const bool qwen4_moe_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text" || qwen4_dense_type);
-    const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4"); // --tp, --max-concurrent, --dflash
+    const bool qwen4_full_type = (model_type == "qwen4_moe" || model_type == "qwen4" ||
+                                  model_type == "qwen4_exp" || model_type == "qwen4_exp_text"); // --tp, --max-concurrent, --dflash
     const bool dsv41_type = (model_type == "deepseek_v41" || model_type == "deepseek_v41_text");
     const bool glm5_type = (model_type == "glm5_next" || model_type == "glm5_next_text");
     const bool nemochonk_type = (model_type == "nemochonk");
@@ -8669,7 +8797,7 @@ static int run_main(int argc, char** original_argv) {
         int ep_nd = 0;
         bool ep_explicit = false;
         if (!devices_csv.empty() && devices_csv != "all") {
-            ep_nd = (int)parse_csv_ints_named(devices_csv, "--devices").size();
+            ep_nd = (int)device_ids.size();
             ep_explicit = true;
         } else {
             ep_nd = (int)xe2::L0Runtime::probe_devices().size();
@@ -8995,11 +9123,21 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --dflash and --mtp-k are mutually exclusive\n");
             return 1;
         }
-        if (serve_mode && max_concurrent > 1 &&
-            (max_concurrent > (moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots) || tp_size != 1 || pp_size != 1 || !loop_dir.empty())) {
-            std::fprintf(stderr, "Error: batched --dflash requires 2..%d slots on one GPU without --loop\n",
-                         moe_cache.enabled ? 2 : xe2::kSwarmMaxSlots);
-            return 1;
+        if (serve_mode && max_concurrent > 1) {
+            const int slot_cap = xe2::kSwarmMaxSlots;
+            const bool tp2_swarm_off = xe2::env_flag_on("XE_NO_TP2_SWARM");
+            const char* bad = nullptr;
+            if (tp_size > 2) bad = "batched --dflash supports --tp 1 or --tp 2 only";
+            else if (pp_auto || pp_size != 1) bad = "batched --dflash cannot combine with pipeline parallelism";
+            else if (want_loop) bad = "batched --dflash cannot combine with --loop";
+            else if (moe_cache.enabled) bad = "batched --dflash cannot combine with --moe-cache-slots";
+            else if (tp_size == 2 && tp2_swarm_off) bad = "XE_NO_TP2_SWARM=1 disables batched --dflash on --tp 2";
+            else if (max_concurrent > slot_cap) bad = "batched --dflash exceeds its concurrent-slot limit";
+            if (bad) {
+                std::fprintf(stderr, "Error: %s (use 2..%d slots on %s without --loop)\n", bad, slot_cap,
+                             tp_size == 2 ? "two TP GPUs" : "one GPU");
+                return 1;
+            }
         }
     }
     if (model_type != "inkling2_loop" && !dsv41_type && dspark_k > 0) {
@@ -9294,6 +9432,117 @@ static int run_main(int argc, char** original_argv) {
         }
     };
 
+    // Unified topology selection. The ordinals are Level Zero ordinals end to end; automatic
+    // choices prefer Battlemage, capacity, bandwidth and display-free cards without assuming DRM order.
+    std::vector<MainTopologyDevice> topology_devices = discover_topology_devices();
+    std::vector<xe2::TopologyGpu> topology_pool = topology_public_devices(topology_devices);
+    std::vector<xe2::TopologyGpu> topology_auto_pool = topology_battlemage_preferred_devices(topology_devices);
+    const double topology_cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
+    const uint64_t topology_cap_bytes = topology_cap_gib > 0.0 ? (uint64_t)(topology_cap_gib * 1073741824.0) : 0;
+    auto stage_fit_vram = [&](uint64_t physical) {
+        return topology_cap_bytes ? std::min(physical, topology_cap_bytes) : physical;
+    };
+
+    const bool moe_pp_family = dsv41_type || nemochonk_type || glm5_type;
+    const bool implicit_moe_pp = moe_pp_family && !pp_set && !device_set && devices_csv.empty();
+    const bool fixed_parallel = tp_size > 1 || ep_size > 1 || (pp_set && !pp_auto && pp_size > 1);
+    const bool parallel_topology = fixed_parallel || pp_auto || implicit_moe_pp;
+    std::vector<int> explicit_topology_ids;
+    if (device_set && !pp_auto) explicit_topology_ids.push_back(device_idx);   // --pp auto ignores --device, as documented
+    else if (!devices_csv.empty() && devices_csv != "all") explicit_topology_ids = device_ids;
+    if (explicit_topology_ids.size() > 1 && !parallel_topology) {
+        throw std::runtime_error("--devices lists multiple GPUs but no parallel mode was requested (use --tp N, --ep 2, --pp N, or --pp auto)");
+    }
+
+    int topology_count = 1;
+    bool topology_tp = false;
+    if (tp_size > 1) {
+        topology_count = tp_size;
+        topology_tp = true;
+    } else if (ep_size > 1) {
+        topology_count = ep_size;
+    } else if (pp_set && !pp_auto) {
+        topology_count = pp_size;
+    } else if (pp_auto || implicit_moe_pp) {
+        topology_count = 0;
+    }
+    auto choose_topology = [&](int count, bool tp) {
+        const bool explicit_ids = !explicit_topology_ids.empty();
+        return xe2::select_devices(explicit_ids ? topology_pool : topology_auto_pool,
+                                   explicit_ids ? explicit_topology_ids : std::vector<int>{}, count, tp);
+    };
+    std::vector<int> selected = choose_topology(topology_count, topology_tp);
+    const bool automatic_moe_pp = implicit_moe_pp || (pp_auto && moe_pp_family && explicit_topology_ids.empty());
+
+    if (automatic_moe_pp && (dsv41_type || nemochonk_type) && selected.size() >= 3) {
+        bool homogeneous = true;
+        for (size_t i = 1; i < selected.size(); ++i) {
+            const auto& a = topology_devices[(size_t)selected[0]].topo;
+            const auto& b = topology_devices[(size_t)selected[i]].topo;
+            homogeneous = homogeneous && a.vram_bytes == b.vram_bytes && a.bandwidth_gbps == b.bandwidth_gbps;
+        }
+        if (!homogeneous) {
+            // `selected` is already strongest-first; rotating it puts the second-strongest card at the
+            // front, keeps smaller cards inside, and moves the strongest card to the heavier tail end.
+            std::rotate(selected.begin(), selected.begin() + 1, selected.end());
+        }
+    }
+    if (glm5_type && (pp_auto || implicit_moe_pp) && selected.size() > 2) {
+        // GLM auto uses at most the two strongest candidates. Explicit CSVs still keep their
+        // relative order after the weaker candidates are dropped.
+        std::vector<int> strongest = selected;
+        std::stable_sort(strongest.begin(), strongest.end(), [&](int a, int b) {
+            return xe2::topology_stronger(topology_devices[(size_t)a].topo, topology_devices[(size_t)b].topo);
+        });
+        strongest.resize(2);
+        std::vector<int> glm_selected;
+        for (int id : selected) {
+            if (std::find(strongest.begin(), strongest.end(), id) != strongest.end()) glm_selected.push_back(id);
+        }
+        selected = std::move(glm_selected);
+    }
+
+    if (pp_auto && !qwen4_moe_type && !moe_pp_family) {
+        std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3 and NemoChonk only)\n", model_type.c_str());
+        pp_auto = false;
+        pp_size = 1;
+        selected = explicit_topology_ids.empty() ? choose_topology(1, false) : std::vector<int>{explicit_topology_ids.front()};
+    } else if (pp_auto && qwen4_moe_type) {
+        std::vector<xe2::PPDevice> cand;
+        cand.reserve(selected.size());
+        for (int id : selected) {
+            const auto& d = topology_devices[(size_t)id];
+            cand.push_back({id, stage_fit_vram(d.topo.vram_bytes), d.topo.bandwidth_gbps});
+        }
+        const std::vector<int> candidate_ids = selected;
+        const xe2::PPCacheMode mode = (moe_cache_arg == "off" || moe_cache_arg == "0") ? xe2::PPCacheMode::Off
+                                      : (moe_cache.enabled ? xe2::PPCacheMode::On : xe2::PPCacheMode::Auto);
+        const xe2::PPCensus census = xe2::qwen4_pp_census(model_dir);
+        const xe2::PPPlan plan = xe2::pp_auto_plan(census, cand, mode);
+        pp_size = plan.pp();
+        if (plan.moe_cache) moe_cache.enabled = true;   // slots stay auto (0) and --moe-host-gb stays auto unless the user set them
+        selected = plan.devices;
+        if (pp_size > 1) {
+            pp_split_arg = xe2::topology_ids(std::vector<int>(plan.bounds.begin() + 1, plan.bounds.end() - 1));
+        }
+        auto g = [](uint64_t b) { char t[32]; std::snprintf(t, sizeof(t), "%.1f", (double)b / 1073741824.0); return std::string(t); };
+        std::string gpus, stages;
+        for (size_t i = 0; i < candidate_ids.size(); ++i) {
+            const auto& d = topology_devices[(size_t)candidate_ids[i]];
+            gpus += (i ? ", " : "") + std::to_string(candidate_ids[i]) + ":" + g(stage_fit_vram(d.topo.vram_bytes)) + " GiB " + d.arch_tag;
+        }
+        for (int k = 0; k < plan.pp(); ++k)
+            stages += (k ? " + " : "") + std::string("gpu") + std::to_string(plan.devices[(size_t)k]) + " layers [" + std::to_string(plan.bounds[(size_t)k]) + "," +
+                      std::to_string(plan.bounds[(size_t)k + 1]) + ") " + g(plan.stage_bytes[(size_t)k]) + "/" + g(plan.stage_usable[(size_t)k]) + " GiB";
+        const char* experts = plan.moe_cache ? (mode == xe2::PPCacheMode::On ? "experts: cached per --moe-cache-slots"
+                                                                             : "experts: streamed from host RAM (--moe-cache-slots auto, --moe-host-gb auto)")
+                                             : "experts: resident in VRAM";
+        std::fprintf(stderr, "[xe-serve] topology (--pp auto): %zu GPU%s [%s] -> pp=%d | %s | %s\n", candidate_ids.size(), candidate_ids.size() == 1 ? "" : "s",
+                     gpus.c_str(), pp_size, stages.c_str(), experts);
+    }
+    if (selected.empty()) throw std::runtime_error("Fail-closed: GPU topology selection produced no device");
+    device_idx = selected.front();
+
     // Serving body shared by the tensor-parallel and pipeline-parallel groups: both expose the surface the Qwen4
     // serving templates use (forward_batch, slots, prefix snapshots, logits readback).
     auto serve_qwen4_group = [&](auto& tp_engine, int chunk, const char* par_label, int par_size) -> int {
@@ -9301,6 +9550,8 @@ static int run_main(int argc, char** original_argv) {
         if (no_graph) tp_engine.set_use_graph_replay(false);
         if (!loop_dir.empty() && loop_depth > 1) tp_engine.attach_loop_adapter(kernel_dir, loop_dir, loop_depth);
         std::unique_ptr<xe2::Qwen4DFlash2Drafter> dflash;
+        std::array<xe2::Qwen4DFlash2Drafter*, xe2::kSwarmMaxSlots> drafter_ptrs{};
+        std::vector<std::unique_ptr<xe2::Qwen4DFlash2Drafter>> extra_dflash;
         std::vector<uint64_t> drafter_vram_by_rank(tp_engine.l0s_.size(), 0ULL);
         if (!dflash_dir.empty()) {
             std::vector<uint64_t> before(tp_engine.l0s_.size(), 0ULL);
@@ -9315,6 +9566,24 @@ static int run_main(int argc, char** original_argv) {
             } else {
                 dflash = std::make_unique<xe2::Qwen4DFlash2Drafter>(*tp_engine.ranks_[0], kernel_dir, dflash_dir, model_dir,
                                                                     dflash_vocab_map, nullptr, q4_enable_chain);
+            }
+            drafter_ptrs[0] = dflash.get();
+            if constexpr (std::is_same_v<GroupT, xe2::Qwen4TPGroup>) {
+                if (max_concurrent > 1) {
+                    // The leader has already resolved a non-EXL3 sharded vocabulary to the copied compact head;
+                    // propagate that environment before followers initialize, while leaving EXL3 behavior unchanged.
+                    const auto& target = *tp_engine.ranks_.front();
+                    if (dflash->is_xedraft() && !target.lm_head_exl3_.is_exl3 && target.vocab_local_ < target.cfg_.vocab_size &&
+                        ::setenv("XE_DFLASH_HEAD_INPLACE", "0", 1) != 0) {
+                        throw std::runtime_error("Cannot propagate copied XeDraft head for sharded vocabulary");
+                    }
+                    const int n_df = std::min(max_concurrent, xe2::kSwarmMaxSlots);
+                    for (int slot = 1; slot < n_df; ++slot) {
+                        extra_dflash.push_back(std::make_unique<xe2::Qwen4DFlash2Drafter>(
+                            tp_engine, kernel_dir, dflash_dir, model_dir, dflash_vocab_map, dflash.get()));
+                        drafter_ptrs[(size_t)slot] = extra_dflash.back().get();
+                    }
+                }
             }
             for (size_t r = 0; r < tp_engine.l0s_.size(); ++r) {
                 const uint64_t after = tp_engine.l0s_[r]->alloc_device_bytes_.load(std::memory_order_relaxed);
@@ -9351,7 +9620,8 @@ static int run_main(int argc, char** original_argv) {
             uint64_t moe_host_total = 0;
             for (size_t r = 0; r < tp_engine.ranks_.size(); ++r) {
                 const uint64_t vis_b = (r == 0) ? vision_vram_bytes : 0ULL;
-                ms.devices.push_back(tp_engine.ranks_[r]->vram_breakdown((int)r, vis_b, drafter_vram_by_rank[r]));
+                const int physical_id = r < selected.size() ? selected[r] : (int)r;
+                ms.devices.push_back(tp_engine.ranks_[r]->vram_breakdown(physical_id, vis_b, drafter_vram_by_rank[r]));
                 moe_host_total += tp_engine.ranks_[r]->moe_pinned_bytes_;
             }
             ms.ram.available_bytes = xe2::read_host_mem_available_bytes();
@@ -9466,7 +9736,8 @@ static int run_main(int argc, char** original_argv) {
                         t3_note.c_str());
             if (max_concurrent > 1) {
                 Qwen4BatchScheduler<GroupT> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
-                                                  &prefix_cache, vision_enc.get(), decode_steps_per_prefill);
+                                                  &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
+                                                  drafter_ptrs, std::min(dflash_k, 7));
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 hcfg.queue_wait = sched.queue_wait_stats();
                 sched.set_request_log(log_requests);
@@ -9500,27 +9771,17 @@ static int run_main(int argc, char** original_argv) {
         return rc;
     };
 
-    auto split_csv = [](const std::string& csv, const char* what) { return parse_csv_ints_named(csv, what); };
-
     if (dsv41_type) {
         xe2::DeepseekV41PipelineOptions po;
         po.force_spirv = force_spirv;
         po.ep = ep_size;
         if (ep_size > 1) {
             po.pp = 1;
-            if (!devices_csv.empty() && devices_csv != "all") po.devices = split_csv(devices_csv, "--devices");
         } else {
-            if (pp_auto || (!pp_set && !device_set && devices_csv.empty())) po.pp = 0;
+            if (pp_auto || implicit_moe_pp) po.pp = 0;
             else po.pp = pp_size;
-            if (devices_csv == "all") {
-                const int nd = (int)xe2::L0Runtime::probe_devices().size();
-                for (int d = 0; d < nd; ++d) po.devices.push_back(d);
-            } else if (!devices_csv.empty()) {
-                po.devices = split_csv(devices_csv, "--devices");
-            } else if (po.pp == 1) {
-                po.devices = {device_idx};
-            }
         }
+        po.devices = selected;
         po.host_tier_disabled = moe_host_off;
         if (!moe_host_off && moe_cache.host_gb > 0.0) po.host_budget_bytes = (uint64_t)(moe_cache.host_gb * 1073741824.0);
         po.model.kernel_dir = kernel_dir;
@@ -9621,23 +9882,11 @@ static int run_main(int argc, char** original_argv) {
         po.tp = tp_size;
         if (tp_size > 1 || ep_size > 1) {
             po.pp = 1;
-            if (!devices_csv.empty() && devices_csv != "all") po.devices = split_csv(devices_csv, "--devices");
         } else {
-            if (pp_auto || (!pp_set && !device_set && devices_csv.empty())) po.pp = 0;
+            if (pp_auto || implicit_moe_pp) po.pp = 0;
             else po.pp = pp_size;
-            if (devices_csv == "all") {
-                const int nd = (int)xe2::L0Runtime::probe_devices().size();
-                for (int d = 0; d < nd; ++d) po.devices.push_back(d);
-            } else if (!devices_csv.empty()) {
-                po.devices = split_csv(devices_csv, "--devices");
-            } else if (po.pp == 1) {
-                po.devices = {device_idx};
-            } else {
-                const int nd = (int)xe2::L0Runtime::probe_devices().size();
-                for (int d = 0; d < nd; ++d) po.devices.push_back(d);
-                if (po.devices.empty()) po.devices = {device_idx};
-            }
         }
+        po.devices = selected;
         po.host_tier_disabled = moe_host_off;
         if (!moe_host_off && moe_cache.host_gb > 0.0) po.host_budget_bytes = (uint64_t)(moe_cache.host_gb * 1073741824.0);
         po.model.kernel_dir = kernel_dir;
@@ -9715,26 +9964,12 @@ static int run_main(int argc, char** original_argv) {
         po.force_spirv = force_spirv;
         po.ep = ep_size;
         if (ep_size > 1) {
-            // --ep 2 runs every layer on two GPUs: first 2 visible cards, or an explicit --devices list of exactly 2.
             po.pp = 1;
-            if (!devices_csv.empty() && devices_csv != "all") po.devices = split_csv(devices_csv, "--devices");
         } else {
-            if (pp_auto || (!pp_set && !device_set && devices_csv.empty())) po.pp = 0;
+            if (pp_auto || implicit_moe_pp) po.pp = 0;
             else po.pp = pp_size;
-            if (devices_csv == "all") {
-                const int nd = (int)xe2::L0Runtime::probe_devices().size();
-                for (int d = 0; d < nd; ++d) po.devices.push_back(d);
-            } else if (!devices_csv.empty()) {
-                po.devices = split_csv(devices_csv, "--devices");
-            } else if (po.pp == 1) {
-                po.devices = {device_idx};
-            } else {
-                // glm5_next --pp auto/2 means pipeline parallelism over visible cards by default (unlike --tp).
-                const int nd = (int)xe2::L0Runtime::probe_devices().size();
-                for (int d = 0; d < nd; ++d) po.devices.push_back(d);
-                if (po.devices.empty()) po.devices = {device_idx};
-            }
         }
+        po.devices = selected;
         po.host_tier_disabled = moe_host_off;
         if (!moe_host_off && moe_cache.host_gb > 0.0) po.host_budget_bytes = (uint64_t)(moe_cache.host_gb * 1073741824.0);
         po.model.kernel_dir = kernel_dir;
@@ -9822,60 +10057,6 @@ static int run_main(int argc, char** original_argv) {
                                   dump_logits_path, glm5_plan, io);
         finish_cli_io(dec);
         return rc;
-    }
-
-    auto join_csv = [](const std::vector<int>& v) {
-        std::string out;
-        for (size_t i = 0; i < v.size(); ++i) out += (i ? "," : "") + std::to_string(v[i]);
-        return out;
-    };
-    // --devices all expands to every visible GPU; --pp auto asks the planner (src/qwen4_pp_split.hpp) for the topology.
-    if (devices_csv == "all" || pp_auto) {
-        std::vector<xe2::L0Runtime::GpuDeviceInfo> visible = xe2::L0Runtime::probe_devices();
-        if (visible.empty()) throw std::runtime_error("--devices all / --pp auto found no Level Zero GPU (check /dev/dri/renderD* permissions)");
-        {   // same simulated cap L0Runtime applies per device, parsed the same strict way
-            const double cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
-            if (cap_gib > 0.0)
-                for (auto& d : visible) d.vram_bytes = std::min<uint64_t>(d.vram_bytes ? d.vram_bytes : UINT64_MAX, (uint64_t)(cap_gib * 1073741824.0));
-        }
-        std::vector<int> pool;
-        if (devices_csv.empty() || devices_csv == "all") for (int r = 0; r < (int)visible.size(); ++r) pool.push_back(r);
-        else pool = split_csv(devices_csv, "--devices");
-        for (int d : pool)
-            if (d < 0 || d >= (int)visible.size())
-                throw std::runtime_error("--devices lists GPU " + std::to_string(d) + " but only " + std::to_string((int)visible.size()) + " are visible (0.." + std::to_string((int)visible.size() - 1) + ")");
-        if (devices_csv == "all") devices_csv = join_csv(pool);
-        if (pp_auto && !qwen4_moe_type) {
-            std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE only)\n", model_type.c_str());
-            pp_auto = false;
-            pp_size = 1;
-        } else if (pp_auto) {
-            std::vector<xe2::PPDevice> cand;
-            for (int d : pool) cand.push_back({d, visible[(size_t)d].vram_bytes});
-            const xe2::PPCacheMode mode = (moe_cache_arg == "off" || moe_cache_arg == "0") ? xe2::PPCacheMode::Off
-                                          : (moe_cache.enabled ? xe2::PPCacheMode::On : xe2::PPCacheMode::Auto);
-            const xe2::PPCensus census = xe2::qwen4_pp_census(model_dir);
-            const xe2::PPPlan plan = xe2::pp_auto_plan(census, cand, mode);
-            pp_size = plan.pp();
-            if (plan.moe_cache) moe_cache.enabled = true;   // slots stay auto (0) and --moe-host-gb stays auto unless the user set them
-            if (pp_size == 1) device_idx = plan.devices[0];
-            else {
-                devices_csv = join_csv(plan.devices);
-                pp_split_arg = join_csv(std::vector<int>(plan.bounds.begin() + 1, plan.bounds.end() - 1));
-            }
-            auto g = [](uint64_t b) { char t[32]; std::snprintf(t, sizeof(t), "%.1f", (double)b / 1073741824.0); return std::string(t); };
-            std::string gpus, stages;
-            for (size_t i = 0; i < pool.size(); ++i)
-                gpus += (i ? ", " : "") + std::to_string(pool[i]) + ":" + g(visible[(size_t)pool[i]].vram_bytes) + " GiB " + visible[(size_t)pool[i]].arch_tag;
-            for (int k = 0; k < plan.pp(); ++k)
-                stages += (k ? " + " : "") + std::string("gpu") + std::to_string(plan.devices[(size_t)k]) + " layers [" + std::to_string(plan.bounds[(size_t)k]) + "," +
-                          std::to_string(plan.bounds[(size_t)k + 1]) + ") " + g(plan.stage_bytes[(size_t)k]) + "/" + g(plan.stage_usable[(size_t)k]) + " GiB";
-            const char* experts = plan.moe_cache ? (mode == xe2::PPCacheMode::On ? "experts: cached per --moe-cache-slots"
-                                                                                 : "experts: streamed from host RAM (--moe-cache-slots auto, --moe-host-gb auto)")
-                                                 : "experts: resident in VRAM";
-            std::fprintf(stderr, "[xe-serve] topology (--pp auto): %zu GPU%s [%s] -> pp=%d | %s | %s\n", pool.size(), pool.size() == 1 ? "" : "s",
-                         gpus.c_str(), pp_size, stages.c_str(), experts);
-        }
     }
 
     if (kv_layout.asymmetric()) {
@@ -9998,12 +10179,7 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "%s supports --kv-dtype bf16 only\n", qwen3_hybrid_type ? "Qwen3Hybrid engine" : "Qwen4 MoE engine");
             return 1;
         }
-        std::vector<int> dev_list;
-        if (!devices_csv.empty()) {
-            dev_list = parse_csv_ints_named(devices_csv, "--devices");
-        } else {
-            for (int r = 0; r < tp_size; ++r) dev_list.push_back(r);
-        }
+        std::vector<int> dev_list = selected;
         if ((int)dev_list.size() != tp_size) {
             throw std::runtime_error("--devices count must match --tp " + std::to_string(tp_size));
         }
@@ -10024,13 +10200,10 @@ static int run_main(int argc, char** original_argv) {
             // Auto-upgrade TP=2 to 4096-token prefill chunks when per-GPU VRAM leaves >= 2.5 GiB headroom
             // (enables full-layer BCS/CCS overlap + doubles MoE rows/expert; keeps 2x B50 16 GiB safe at 2048).
             try {
-                auto visible = xe2::L0Runtime::probe_devices();
-                const double cap_gib = xe2::env_double("XE_VRAM_CAP_GIB", 0.0, 0.0, 1048576.0, xe2::EmptyIs::Error);
                 uint64_t min_vram = UINT64_MAX;
                 for (int d : dev_list) {
-                    if (d < 0 || d >= (int)visible.size()) { min_vram = 0; break; }
-                    uint64_t vb = visible[(size_t)d].vram_bytes;
-                    if (cap_gib > 0.0) vb = std::min<uint64_t>(vb ? vb : UINT64_MAX, (uint64_t)(cap_gib * 1073741824.0));
+                    if (d < 0 || d >= (int)topology_devices.size()) { min_vram = 0; break; }
+                    const uint64_t vb = stage_fit_vram(topology_devices.at((size_t)d).topo.vram_bytes);
                     min_vram = std::min(min_vram, vb);
                 }
                 if (min_vram != UINT64_MAX && min_vram >= (20ULL << 30)) {
@@ -10039,7 +10212,7 @@ static int run_main(int argc, char** original_argv) {
                     for (uint64_t b : census.layer_bytes) layer_sum += b;
                     // Conservative per-rank weight estimate (replicated norms/HC/embeddings + sharded layers/lm_head).
                     uint64_t est_bytes = census.front_extra + census.back_extra / (uint64_t)tp_size +
-                                         layer_sum / (uint64_t)tp_size + (1024ULL << 20);
+                                         layer_sum / (uint64_t)tp_size;
                     const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_layout, !xe2::env_flag_on("XE_NO_MTP")) / (uint64_t)tp_size;
                     const uint64_t kv_all_slots = kv_slot_bytes * (uint64_t)std::max(1, max_concurrent);
                     est_bytes += !kv_unified ? kv_all_slots
@@ -10064,6 +10237,11 @@ static int run_main(int argc, char** original_argv) {
         if (q4_ext_k > 7) {
             req_decode_batch = std::max(req_decode_batch, std::min(16, q4_ext_k + 1));
         }
+        req_decode_batch = std::max(req_decode_batch, df_block);
+        if (!dflash_dir.empty() && max_concurrent > 1) {
+            req_decode_batch = std::max(req_decode_batch,
+                                        std::min(xe2::kMaxMultiSlotVerifyM, max_concurrent * (std::min(dflash_k, 7) + 1)));
+        }
         req_decode_batch = std::clamp(req_decode_batch, 8, std::min(32, chunk));
         xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_quant,
                                     kv_unified, kv_pool_bytes, req_decode_batch);
@@ -10086,11 +10264,9 @@ static int run_main(int argc, char** original_argv) {
         }
         if (!dflash_dir.empty()) throw std::runtime_error("--pp > 1 cannot combine with --dflash: speculative verify needs one engine");
         if (mtp_k > 0) throw std::runtime_error("--pp > 1 cannot combine with --mtp-k > 0: the MTP head needs the embedding and the last hidden state on one GPU");
-        std::vector<int> dev_list;
-        if (!devices_csv.empty()) dev_list = split_csv(devices_csv, "--devices");
-        else for (int r = 0; r < pp_size; ++r) dev_list.push_back(r);
+        std::vector<int> dev_list = selected;
         if ((int)dev_list.size() != pp_size) throw std::runtime_error("--devices count must match --pp " + std::to_string(pp_size));
-        const std::vector<int> pp_split = pp_split_arg.empty() ? std::vector<int>{} : split_csv(pp_split_arg, "--pp-split");
+        const std::vector<int> pp_split = pp_split_arg.empty() ? std::vector<int>{} : parse_csv_ints_named(pp_split_arg, "--pp-split");
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
         const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && max_concurrent > 1 && !moe_cache.enabled);
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;

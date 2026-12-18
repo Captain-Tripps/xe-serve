@@ -607,15 +607,15 @@ struct Glm5NextModel::Impl {
     // Pipeline hand-off over P2P (link_producer / link_consumer).
     Glm5NextModel* link_next_ = nullptr;
     const L0Runtime* link_peer_ = nullptr;
-    ze_event_handle_t link_ready_ev_ = nullptr;   // producer -> consumer: the inbox holds a complete chunk
-    ze_event_handle_t link_free_ev_ = nullptr;    // consumer -> producer: the inbox was copied out and can be refilled
+    ze_event_handle_t link_ready_ev_ = nullptr;   // producer -> consumer: x_hc holds complete rows
+    ze_event_handle_t link_free_ev_ = nullptr;    // consumer -> producer: x_hc is no longer being read
     bool link_producer_ = false;
     std::atomic<bool> link_consumer_{false};
     bool link_pending_ = false;       // producer: a push was made; the consumer's free signal is awaited before the next
     // Direct P2P hand-off: with two pipeline stages the producer writes a prefill chunk straight into the consumer
     // stage's own x_hc (no duplicate inbox buffer, no device copy-out), holding the consumer's free event until the
-    // consumer's previous chunk has finished reading x_hc. The consumer publishes the x_hc capacity and arena rows of
-    // its stable grouped arena through these atomics; zero when no wide arena is live (relay path).
+    // consumer's previous chunk has finished reading x_hc. The consumer publishes the x_hc capacity and rows of its
+    // stable wide or decode-sized arena through these atomics; zero means no direct target is live (relay path).
     std::atomic<size_t> direct_xhc_bytes_{0};
     std::atomic<size_t> direct_rows_{0};
     bool direct_input_this_call_ = false;   // consumer: x_hc was written by the peer; signal free after this forward
@@ -3059,9 +3059,9 @@ struct Glm5NextModel::Impl {
         pre_tab_dev_cap_ = grouped ? prefill_tab_cap(M) : 0;
         pre_pairs_cap_ = grouped ? (size_t)M * (size_t)cfg.experts_per_token : 0;
         x_hc_bytes_ = plan.regions[kGabXhc].bytes;
-        // Publish the direct P2P hand-off target for a wide grouped arena (the producer writes x_hc straight into
-        // this stage; see link_push / link_take).
-        if (grouped) {
+        // Publish the direct P2P hand-off target for a wide grouped arena and for the stable
+        // decode-sized arena (the producer writes x_hc straight into this stage; see link_push / link_take).
+        if (grouped || M == kSmallRows) {
             direct_xhc_bytes_.store(x_hc_bytes_, std::memory_order_release);
             direct_rows_.store((size_t)M, std::memory_order_release);
         }
@@ -3257,17 +3257,12 @@ struct Glm5NextModel::Impl {
     }
 
     // ---- pipeline hand-off over P2P ------------------------------------------------------------------------------
-    // With two pipeline stages the first stage hands its residual stream to the second one. Over pinned host memory
-    // that is a device-to-host copy plus a sync of the producing stage on every chunk. When both devices sit in one
-    // Level Zero context and can reach each other, the producer copies a prefill chunk straight into an inbox in the
-    // consumer's VRAM and returns without a sync; the consumer's command list waits for the copy, moves the rows into
-    // its own scratch and signals the inbox free. Two events carry the handshake:
-    //   link_ready_ev_: signalled by the producer's list after its copy; the consumer's list waits for it first;
-    //   link_free_ev_:  signalled by the consumer's list after the copy-out; the producer's host thread waits for
-    //                   it before refilling the inbox (the previous chunk was copied out long before, at the start of
-    //                   the consumer's previous forward, so this never blocks in the steady state).
-    // Decode and verify calls (a few rows) keep the pinned host relay exactly as before. Any missing piece (no peer
-    // access, XE_PP_NO_P2P=1, no free VRAM for the inbox) keeps the relay for prefill too.
+    // Direct P2P hand-off writes the producer's residual rows straight into the consumer's x_hc when both
+    // stages publish the same stable arena shape. Two events carry the ready/free handshake: the producer
+    // signals link_ready_ev_ after its copy and the consumer signals link_free_ev_ when its forward no longer
+    // reads x_hc. The producer waits for free only before reusing the target, so the steady-state pipeline does
+    // not serialize on the copy. Missing peer access, XE_PP_NO_P2P=1, shape changes during arena rebuilds, or
+    // XE_GLM5_PP_HOST_BOUNCE=1 fall back to the synchronized pinned-host relay.
     static bool link_env_ok() { return glm5_link_env_ok(); }
     void disable_link_consumer(const char* why) {
         if (link_consumer_.exchange(false)) {
@@ -3282,8 +3277,8 @@ struct Glm5NextModel::Impl {
         link_producer_ = next && ready && free_ev;
         link_pending_ = false;
     }
-    // Consumer side: direct hand-off writes into this stage's own x_hc, which is published through the arena
-    // atomics; the decode arena stays as it is (no wide-arena hand-off).
+    // Consumer side: direct hand-off writes into this stage's own x_hc. The arena atomics publish either the
+    // wide grouped prefill arena or the stable decode-sized arena, whichever shape is currently live.
     void link_consumer(const L0Runtime* peer, ze_event_handle_t ready, ze_event_handle_t free_ev) {
         link_peer_ = peer;
         link_ready_ev_ = ready;
@@ -3301,17 +3296,23 @@ struct Glm5NextModel::Impl {
         link_pending_ = false;
     }
     // Producer, last step of a non-final stage: the residual stream of this chunk is written straight into the
-    // consumer's x_hc when the consumer's wide grouped arena is live and large enough (direct P2P, no inbox copy and
-    // no duplicate buffer), else it goes to the caller's pinned buffer, followed by a sync (the relay needs complete
-    // data before the stage returns).
+    // consumer's x_hc when the consumer publishes the same arena shape (direct P2P, no inbox copy and no duplicate
+    // buffer), else it goes to the caller's pinned buffer, followed by a sync (the relay needs complete data before
+    // the stage returns). Small prefill tails must bounce while a wide arena rebuild is pending; ordinary decode
+    // keeps the stable kSmallRows arena. XE_GLM5_PP_HOST_BOUNCE=1 forces the small-row relay for diagnosis.
     void link_push(int M, Glm5StageState* io) {
         const size_t bytes = (size_t)M * kHc * (size_t)cfg.hidden * 2;
         io->via_p2p = false;
-        if (M > kSmallRows && link_producer_ && link_next_ != nullptr) {
+        static const bool host_bounce = [] {
+            const char* e = std::getenv("XE_GLM5_PP_HOST_BOUNCE");
+            return e && std::strcmp(e, "1") == 0;
+        }();
+        if ((M > kSmallRows || (M >= 1 && !host_bounce)) && link_producer_ && link_next_ != nullptr) {
             Impl& nx = *link_next_->impl_;
             const size_t nx_cap = nx.direct_xhc_bytes_.load(std::memory_order_acquire);
             const size_t nx_rows = nx.direct_rows_.load(std::memory_order_acquire);
-            if (nx.link_consumer_.load() && nx_cap >= bytes && (size_t)M <= nx_rows && nx.x_hc != nullptr) {
+            if (nx.link_consumer_.load() && nx_cap >= bytes && (size_t)M <= nx_rows && nx.x_hc != nullptr &&
+                ((M > kSmallRows) == (nx_rows > (size_t)kSmallRows))) {
                 if (link_pending_) rt.event_host_sync(link_free_ev_);
                 link_pending_ = true;
                 rt.event_host_reset(link_ready_ev_);
@@ -6345,7 +6346,7 @@ void Glm5NextModel::link_consumer(const L0Runtime* peer, ze_event_handle_t ready
 void Glm5NextModel::link_reset() { impl_->link_reset(); }
 
 bool Glm5NextModel::link_inbox_ready(size_t bytes) const {
-    // Direct P2P hand-off target: the consumer's own x_hc inside its stable wide grouped arena.
+    // Legacy name: reports whether the consumer's direct x_hc target is published for this hand-off size.
     const size_t rows = impl_->direct_rows_.load(std::memory_order_acquire);
     const size_t cap = impl_->direct_xhc_bytes_.load(std::memory_order_acquire);
     const size_t row_bytes = (size_t)kHc * (size_t)impl_->cfg.hidden * 2;
