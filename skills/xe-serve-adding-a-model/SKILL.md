@@ -1,297 +1,84 @@
 ---
 name: xe-serve-adding-a-model
-description: Step-by-step contributor playbook for adding a model architecture or checkpoint variant to xe-serve: fail-closed model_type detection, inspect support, streaming safetensors loading, engine wiring, tokenizer/chat-template/reasoning integration, tests, audits, release smoke, documentation, and changelog.
+description: Step-by-step contributor playbook for adding a model architecture or checkpoint variant to xe-serve: fail-closed model_type detection, Day-0 universal Xe2 defaults, EXL3-first loading, 1x->Nx multi-GPU baseline, tokenizer/tools/reasoning, tests, roofline audit, and independent pre-publish gate.
 ---
 
 # xe-serve adding a model
 
-Adding a model is a compatibility contract, not a shape-guessing exercise. A mergeable PR makes the checkpoint self-describing, fails closed on every unsupported field, keeps host memory bounded during load, wires tokenizer/protocol behavior deliberately, and proves correctness with CPU tests before GPU smoke.
+Adding a model is a compatibility and roofline contract, not a shape-guessing exercise. Classify the change first: (1) new architecture, (2) dimension/cadence variant of an existing family, (3) new quantization packaging, (4) tokenizer/chat-template variant, or (5) drafter/MTP/loop/vision sidecar. Keep categories separate.
 
-Use this skill together with the architecture/contracts skills. Load the quantization, KV, speculative, or protocol skill for the specific subsystem the model touches.
+## 1. Day-0 universal engine defaults (mandatory for every family)
 
-## 0. Classify the work before writing code
+Every new engine inherits these shared defaults on Day 0 — never reinvent slow per-model paths:
 
-Decide which of these you are adding:
+1. **Shared high-MBU kernel primitives:** reuse `qwen4_exl3*.cl` (`mul1` decode/verify/paired Split-K/MoE slab), `exl3_dense_prefill_l2.cl` (SKU-capped `2/9/12 MiB` L2-Strip dense prefill), `attn_gqa_slm_{bf16,i8}_d{128,256,512}` (`xe2_ops_decode128`), and multi-row XMX DPAS FP8/INT8/BF16 kernels. Upgrade the **shared** primitive when missing a capability.
+2. **Lean `128-GRF` decode / `256-GRF` prefill split:** dispatch `M <= 16` kernels from `-D<MOD>_DECODE128_ONLY`-guarded `*_decode128` modules (`0 B` spill on `bmg_g21` & `bmg_g31`, `VER-019`). Use `[TS-PROFILE]` Pareto filtering so wide-register XMX/HC/router winners stay on `256-GRF`.
+3. **MBU floor & `[TS-MBU]` instrumentation:** wire `src/ts_mbu.hpp` (`XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>`) into decode projections. Target **`>= 85–90%` MBU** on dense, MoE, HC/mixer, and `lm_head` linears (`>= 75%` on narrow routers).
+4. **Zero-host-overhead runtime & speculation:** recorded command-list replay ON by default, all launches via `L0Runtime::launch()` (`KernelDispatchCache`), GPU top-64 sampling (with `min_p`), `clamp_spec_accepted_tokens()` (`#189`) + `SpecAdaptiveBackoff` (`src/spec_adaptive_backoff.hpp`), and default-ON bit-exact prefix caching (`LineagePrefixCache` or Tier-2 COW, `// h2d-batch-synced` restore).
+5. **`1× → N×` multi-GPU baseline & opt-in CPU-cold:** scale `--pp auto` across `1..N` GPUs (`2×`, `4×`, `8×`+) with per-hop GPU-Direct P2P (automatic pinned-host fallback across root complexes) and `N`-stage wave-pipelined chunk prefill (`2*(S-1)` double-buffered handoff buffers). Wire into `src/hardware_policy.hpp`, `src/hardware_doctor.hpp`, `src/launcher_catalog.hpp`, and `skills/xe-serve-rig-advisor/SKILL.md`. Keep CPU-cold / AVX2 offload strictly opt-in (`--moe-cpu-cold auto|on|off`), with runtime CPUID + scalar fallback.
 
-1. a genuinely new architecture;
-2. a variant of an existing family with different dimensions or layer types;
-3. a new quantization/checkpoint packaging of an existing architecture;
-4. a tokenizer/chat-template-only variant;
-5. a drafter, MTP head, loop adapter, or vision tower attached to an existing target.
+## 2. Eight banned first-pass anti-patterns (NemoChonk post-mortem)
 
-Do not blur these categories. A quantization variant normally belongs in the loader/quant path; a new recurrence or attention shape belongs in an engine; a chat-format-only difference may not need a new engine at all.
+No model ships until all eight are eliminated:
 
-### Day-0 Universal Engine Defaults (Mandatory for EVERY Model — Never One-Offs)
+1. **Arbitrary dimension guards disabling FP8 dense weights** (e.g. `dim >= 4096` left `35%` of Nano 95B decode bytes in BF16). Audit bytes via `[TS-MBU]`; never leave `> 25%` of decode bytes in BF16 when FP8 `1×32 UE8M0` passes KL/top-1.
+2. **Scalar `for (t = 0; t < M)` linear-attention prefill** (`77.8 ms / 1K`). Ship **chunkwise WY XMX DPAS** (`~6–10 ms / 1K`) for every DeltaNet/GDN/GDP/Mamba mixer.
+3. **Host-synced CPU counting-sort MoE grouping or undersized prefill chunks (`step < 4096`).** Resident MoE prefill requires 100% GPU-side zero-sync grouping and `step >= 4096` (`>= 64` tok/expert).
+4. **Scalar `uint4` B-matrix loads in dense XMX GEMMs** (`90.9 ms / 1K`). Use Xe2 hardware 2D block reads (`0 B` spill on `bmg_g21` & `bmg_g31`).
+5. **Verified `ndiff = 0` speedups left behind opt-in env vars + `~100` unfused launches/tok.** Enable verify-width MoE grouping and hot decode fusions by default.
+6. **Multi-sweep NVMe prefill on `> VRAM` MoE** (`step = 4096` forced `8×` `122 GiB` sweeps). Adopt `glm5_next_engine.cpp`'s **1-sweep strip-layered `16K–32K` prefill + Prefill Slab Loans**, raw `io_uring` (`128-QD O_DIRECT` + `PRE_COLD`), and `--moe-hot-profile` warm starts (`>= 1,000 tok/s` @ `32K`).
+7. **Unverified showcase media / disabled reasoning on complex demos.** Keep reasoning enabled on shader/coding demos and gate media on automated `errors == 0`, non-black luminance, and frame-diff motion across `100%` of quadrants.
+8. **Hardcoding a 2-GPU cap or defaulting AVX2 CPU-cold ON.** Always scale `--pp auto` `1× → N×` and keep CPU-cold strictly opt-in.
 
-Every model family in `xe-serve` must ship with these engine-wide defaults on Day 0 instead of patching them in later per model:
+## 3. EXL3-first format & multi-GPU rules
 
-1. **Shared high-MBU kernel primitives first:** Reuse the shared `qwen4_exl3*.cl` (`mul1` decode/verify/paired Split-K/MoE slab), `exl3_dense_prefill_l2.cl` (SKU-capped `2/9/12 MiB` L2-Strip dense prefill), `attn_gqa_slm_{bf16,i8}_d{128,256,512}` (128-GRF cooperative SLM FlashDecoding in `xe2_ops.cl`), and multi-row XMX DPAS FP8/INT8/BF16 primitives instead of writing bespoke 1-row/WG or scalar per-model linears or attention. If a shared primitive is missing a capability or underperforming, upgrade the **shared** primitive so all engines benefit automatically.
-2. **Lean 128-GRF decode / 256-GRF prefill split:** Dispatch `M <= 16` decode/verify/MoE/attention kernels from `*_decode128` (`0 B` spill on `bmg_g21` & `bmg_g31`, covered by `VER-019`) using `-D<MOD>_DECODE128_ONLY` preprocessor guards so `_decode128` twins stay lean (no duplicate dead prefill kernels). Use per-kernel `[TS-PROFILE]` Pareto filtering when splitting `128-GRF` vs `256-GRF` so wide-register XMX/HC/router winners stay in `256-GRF`.
-3. **Per-layer MBU floor & `[TS-MBU]` instrumentation:** Wire `src/ts_mbu.hpp` (`XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>`) into every new engine's decode projections and audit `[TS-MBU]` before release. Target **`>= 85–90%` MBU** on dense, routed MoE, HC/mixer, and `lm_head` projections and **`>= 75%` MBU** on narrow routers; treat any `< 85%` linear as a bring-up defect.
-4. **Zero-host-overhead runtime & speculative defaults:** Enable recorded Level-Zero command-list replay for stable decode/verify shapes, route all launches through `L0Runtime::launch()` (universal `KernelDispatchCache`), use certified GPU top-64 sampling (including `min_p`), wire `clamp_spec_accepted_tokens` + history-only `SpecAdaptiveBackoff` (`src/spec_adaptive_backoff.hpp`) on every speculative path, keep lineage prefix caching ON by default (`ndiff = 0`, single-sync `// h2d-batch-synced` restore), and pass `docs/RELEASE-CONDITIONS.md` before declaring speeds.
+Target native **EXL3 (`mul1`)** first for new checkpoints (`src/*_exl3.hpp`, `docs/EXL3-CONVERSION-GUIDE.md`):
 
-### Day-0 Xe2 Bring-Up Checklist: Dense vs Sparse MoE / Hybrid (`v0.14.0`, `docs/DRAFTING-ARCHITECTURE.md`)
+- **Fail-closed checks:** `mul1` codebook only; expert bitrates in `2.0 / 2.5 / 3.0 / 3.5 / 4.0 / 5.0 / 6.0`; matching `q/k/v` storage; load-time `spillMemSize == 0`; auto-disable incompatible embedded non-BF16 vision / EXL3 MTP sidecars cleanly.
+- **L2-Strip dense prefill:** register `--exl3-prefill-dtype auto` per engine (INT8 on Qwen3.8-27B & Llama-3.1 8B; exact FP16 on Gemma-4 12B where 48L residual + softcap amplifies INT8 noise). Gate any INT8 default on `3 × 2048` KL vs FP16 (`<= 2.0e-3`).
+- **Kernel manifest:** add any new `.cl` module to `kernels/build_all.sh` and `install.sh` `KERNEL_STEMS` (`35` required + `2` optional modules in `v0.16.1`+; never hardcode stale `29`/`87` counts).
+- **`--tp 2` support:** currently wired for **Qwen4 (`qwen4_moe`, `qwen4_exp` / `Qwen3.8-180B`)**, **Qwen3.5/3.8 Hybrid**, and **Mistral 5 / NemoChonk**. Other engines reject unsupported `--tp` / `--pp` / `--ep` combinations cleanly at CLI validation (`src/main.cpp`).
 
-Apply these silicon-proven priorities on Day 0 instead of rediscovering them:
+## 4. Dense vs Sparse MoE / Hybrid bring-up checklist
 
-- **Measure `V(M)` and `U(M)` first:** before choosing `K`, drafter depth, or block size, measure verify scaling `V(M)/V(1)` at `M = 1, 4, 8, 16` — and for MoE run `XE_LOG_UNIQUE_EXPERTS=1` to measure real expert union `U(M)` (e.g. Qwen4 live B70 `U(8) = 28–35`, `ρ ≈ 0.54`, `V(8)/V(1) ≈ 1.60x`).
-- **New Dense model (e.g. `Qwen4-27B Dense`, `Gemma-4`, `Llama`):**
-  1. Quantize with `XeBit4` / `XeBit4.9` (`tools/xe_census.py` + `tools/quantize_*`), and verify exact 64-bit `long acc64` digit recombination (`((long)c_hi << 8) + (long)c_lo`) whenever `K > 1024`.
-  2. Ship a `decode128` twin + XMX BF16 decode attention (default ON), passing both build-time `0 B` spill (`bmg_g21` + `bmg_g31`), `VER-019` `_decode128` coverage, and the load-time `zeKernelGetProperties().spillMemSize` gate.
-  3. Wire the KV ladder: `bf16` -> `int8` (`2x` capacity, as in Llama `d128`) -> asymmetric `k8v4` (`2.6x` capacity + native XMX prefill if `head_dim = 256` and `1M` single-card target).
-  4. **Priority #1 accelerator:** ensure dense verify scales flat (`V(16)/V(1) ~ 1.1x`), then pair with a `DSpine B=16` / `XeDraft 5L` INT8 block drafter (`K = 7..15`) using a **compact 32K INT8 head** (or 16-row block-aligned in-place head with `<= 1.25x` read amplification) — **never** a `2 GB` full-vocab BF16 draft head.
-  5. Wire Tier-2 COW prefix cache (default ON), `--prefill-layer-slice N` for zero-stall serving, and INT8 TP=2 prefill collectives (`M > 32`) for `2×` setups.
-- **New Sparse MoE or Hybrid GDN/Mamba model (e.g. `Qwen4-Next`, `Qwen3.8`, `Nemotron-H`):**
-  1. Wire unified 2 MiB paged KV + `k8v4` (if full-attn `D=256`) + **`BF16` recurrent state** (`XE_GDN_SSTATE=bf16` pattern: `2x` less state VRAM with FP32 accumulators and dtype-tagged snapshots/graph keys) + 3-tier MoE cache (`VRAM -> pinned RAM -> O_DIRECT NVMe`) for `10–16 GB` cards.
-  2. Tier drafting by card VRAM: **MTP (`K=2..3`) + Suffix** on `10–16 GB` cards (zero extra drafter VRAM, maximizing MoE cache slots); **DFlash-2 / XeDraft (`5L` W8A16, independent drafter graph replay, engine-as-teacher)** + `C=16` Swarm on `24–32 GB` & `2× TP=2`. Skip GDN tree drafting (adaptive chains beat 16-row GDN trees by `12–37%`).
-  3. Qualify with `--eval-prefill-logits` full-vocab KL + `--nc2-known-bad` (`tests/quality_gate_suite.py`) and cross-release real-sampling benchmarks (`tools/xe_release_bench.py`).
+Measure `V(M)/V(1)` at `M = 1, 4, 8, 16` first (plus `XE_LOG_UNIQUE_EXPERTS=1` for MoE union `U(M)`):
 
-### First-Pass Anti-Patterns (NemoChonk / Mistral 5 Post-Mortem — NEVER Repeat)
+- **Dense model:** XeBit4/EXL3 (`long acc64` digit recombination for `K > 1024`), `decode128` twin + XMX attention, KV ladder (`bf16 -> int8 -> k8v4`), compact `32K` INT8 block drafter (`DSpine B=16` / `XeDraft 5L`, never a `2 GB` BF16 draft head), Tier-2 COW prefix cache, `--prefill-layer-slice N`.
+- **Sparse MoE / Hybrid:** unified 2 MiB paged KV (or compact FP8 DSA KV), `BF16` recurrent state option (`XE_GDN_SSTATE=bf16` pattern), 3-tier MoE (`VRAM -> <= 2 GiB pinned RAM slabs -> O_DIRECT/io_uring NVMe`), drafter tiered by VRAM (`MTP K=2..3` + `SuffixDrafter` on `10–16 GB`; `DFlash-2` / `Glimpse v1` / `DSpark` on `24–32 GB` & `2×`).
 
-A new model family is **not** ready to publish when it merely produces tokens; it must hit peak Xe2 silicon on Day 0. Every failure below happened in the NemoChonk first pass and is permanently banned:
+## 5. Step-by-step wiring contract
 
-1. **Arbitrary dimension guards disabling FP8 dense weights:** Gating `fp8_large_dense` on `dim >= 4096` left Nano 95B's `32` GDP projections (`1.82 GiB/GPU/tok`) in BF16 (`4.12 ms`, `35%` of decode), throwing away `~2×` decode bandwidth and `4.3 GiB/GPU` VRAM. *Rule: Audit every dense projection's byte traffic via `[TS-MBU]` on Day 0; never leave `> 25%` of decode bytes in BF16 when FP8 `1×32 UE8M0` passes KL/top-1 fidelity gates.*
-2. **Scalar serial recurrence for linear-attention prefill:** Running a token-by-token `for (t = 0; t < M)` scalar recurrence during prefill (`77.8 ms / 1K tok` on GDP `H=3`) instead of **Chunkwise WY XMX DPAS** (`~6–10 ms / 1K tok`, `8–10×` faster). *Rule: Every linear-attention / DeltaNet / GDP / Mamba mixer MUST ship a chunkwise XMX DPAS prefill kernel before publishing.*
-3. **Host-synced CPU counting-sort MoE grouping + undersized prefill chunk:** Doing `d2h(topk_ids) + rt->sync()` on every MoE layer (`28` syncs/chunk -> `~95 ms` gaps + TP2 rank skew) and capping `step = 1024` (only `~20` tok/expert -> half-empty XMX tiles and `4×` redundant expert weight reads). *Rule: Resident MoE prefill MUST use 100% GPU-side zero-sync grouping + wide `step >= 4096` chunks so each expert amortizes weights over `>= 64` tokens.*
-4. **Scalar `uint4` weight loads in XMX GEMM:** Loading B-matrix tiles with scalar `uint4` reads (`90.9 ms / 1K tok`) instead of Xe2 hardware 2D block reads (`intel_sub_group_2d_block_read_16b_32r16x2c` / `64M×128N`). *Rule: All dense prefill GEMMs MUST use hardware 2D block reads verified `0 B` spill on both `bmg_g21` and `bmg_g31`.*
-5. **Shipping MTP verify optimizations disabled behind opt-in env vars + leaving ~100 unfused launches/tok:** Leaving `XE_NC_SMALL_GROUP` off by default wasted `2×` MoE weight reads during MTP-K3 verify, and unfused `moe_reduce + tp2_ar_latent`, `add + tp2_ar`, and `wide_write + wide_read` burned `~1 ms/tok` in launch + DRAM round-trips. *Rule: Enable verified `ndiff = 0` verify-width grouping and hot decode fusions by default — never ship core speedups behind off-by-default env flags.*
-6. **Multi-sweep NVMe prefill & missing 3-tier playbooks on `> VRAM` MoE (Flash 422B):** Capping `step = 4096` forced `8` full `122 GiB` NVMe sweeps on a `32K` prompt (`~200 tok/s`) instead of reusing `glm5_next_engine.cpp`'s **1-sweep strip-layered `16K–32K` prefill + Prefill Slab Loans**, raw-syscall `io_uring` (`128-QD O_DIRECT` + `PRE_COLD`), and `--moe-hot-profile` warm starts from `deepseek_v41_model.cpp`. *Rule: Any `> VRAM` MoE model MUST adopt 1-sweep strip-layered prefill, slab loans, `io_uring` `O_DIRECT`, and hot-profile preloading on Day 0.*
-7. **Unverified showcase videos & crippled reasoning mode:** Generating 3D showcase videos with `reasoning_effort: "off"` caused GLSL syntax/black-screen failures in `3` of `4` quadrants, yet videos went out without an automated fail-closed check confirming every quadrant had `0` JS/WebGL errors, non-black frames, and measurable motion. *Rule: Never disable reasoning on complex shader/coding demos without verifying quality, and gate every published showcase clip/screenshot on automated error, luminance, and frame-diff motion checks across `100%` of quadrants.*
-8. **Hardcoding a 2-GPU cap or enabling AVX2 CPU-cold by default (PERMANENT ALL-ENGINE BASELINE):** Capping `--pp auto` / P2P links / wave-pipelined prefill at `2` GPUs strands `4×` / `8×` multi-GPU workstations, and defaulting AVX2 CPU-cold hurts VRAM-rich rigs and non-AVX2/low-bandwidth CPUs. *Rule (Day-0 baseline for EVERY engine):*
-   - **Scale `--pp auto` cleanly from `1×` to `N×` GPUs (`2×`, `4×`, `8×`+)** with per-hop GPU-Direct P2P chains (automatic pinned-host fallback across PCIe root complexes) and `N`-stage wave-pipelined chunk prefill (`2*(S-1)` double-buffered handoff slots).
-   - **Map user hardware first on Day 0:** wire the engine into `src/hardware_policy.hpp`, `src/hardware_doctor.hpp` (`xe-serve doctor --model <dir>`), `src/launcher_catalog.hpp`, and `skills/xe-serve-rig-advisor/SKILL.md`.
-   - **Keep CPU-Cold / AVX2 offload strictly OPT-IN (`--moe-cpu-cold auto|on|off` / `XE_*_CPU_COLD`), NEVER default:** require runtime CPUID + scalar fallback, and only enable it when explicitly requested or when the hardware policy confirms CPU exceeds PCIe BCS by `>= 1.25×` on a 3-tier RAM-bound workload.
+1. **Detection & inspect (`src/main.cpp`, `src/checkpoint_inspect.*`):** reject GGUF, malformed/missing `config.json` (or `params.json` for NemoChonk), and unsupported `model_type` fail-closed. Add `--json` / `--verify-sha256` support in `xe-serve inspect`.
+2. **Inventory (`tools/xe_census.py`):** record embeddings/head sharing, dense/MoE/recurrent geometry, norms, RoPE/MRoPE/NoPE, residual streams, vision, auxiliary heads, and per-tensor quant/scale layouts.
+3. **Streaming load (`src/safetensors.hpp`):** use `SafetensorsStore::H2DStream` (two aligned 16 MiB banks, `O_DIRECT` + fallback, `POSIX_FADV_DONTNEED`). Reject missing tensors, wrong dtypes, malformed scales, and byte-range overflow naming the exact tensor.
+4. **Engine invariants (`src/*_model.*`):** follow the closest existing engine without copying wholesale. Document and test config validation, scratch sizing, KV/state layout, batch/depth shapes, sampling, slot reset, and explicit rejection of unsupported TP/PP/EP/spec/vision/batching flags.
+5. **Performance & hygiene guardrails:** zero scalar XVE matmuls or 1-SG attention; zero per-layer `sync()` storms or redundant `IN_ORDER` barriers; `max_m_ >= 512` (map `chunk <= 0` to `kMaxPrefill`); persistent worker pools (no per-chunk `std::async`); `ensure_cold_ring()` before `cold_uring_active()`; gate PP2 micro-chunking on `nvme_expert_offloading()`; zero per-token heap churn (reuse `JsonGrammar` DFA/mask caches); wire `decode_slots`/drafters into `serve` or fail closed.
+6. **Tokenizer, reasoning, tools & EOS (`src/tokenizer.*`, `src/eos_ids.hpp`):** wire `canonical_model_family`, `encode_chat`, `supports_tool_calling()`, `chat_tool_choice_prefill`, `reasoning_block`, and `ReasoningSplitter` (never reuse Qwen `<think>` for repeated/different control tags). **Native tool calling ships whole:** render (token-for-token vs official `chat_template.jinja`) + streaming/non-streaming parse across OpenAI Chat, Anthropic Messages, and OpenAI Responses before setting `supports_tool_calling() == true`.
+7. **HTTP pipeline (`src/http_server.cpp`):** route through shared `prepare_openai_request` / `run_generation`. Validate unsupported knobs as HTTP 400 before SSE headers.
+8. **CPU-first tests (`tests/cpu_suites.py`):** add config, layout, quant/packing, KV/state, tokenizer/template/reasoning, tool-calling (`tests/test_tool_calling.py`), and fail-closed regression tests. Register every test in `tests/cpu_suites.py` (CI-wiring gate 9).
 
-### EXL3 (`mul1`) checkpoints (`v0.15.0`)
-
-A model that ships as an open EXL3 checkpoint needs no converter: wire the loader (`src/*_exl3.hpp`) and keep these gates.
-
-- **`mul1` only.** Reject any other codebook, an expert bitrate outside `2.0 / 2.5 / 3.0 / 3.5 / 4.0 / 5.0 / 6.0`, and mixed `q/k/v` storage with a message that names the tensor. Never read the format from a filename or shape.
-- **Load-time spill gate.** Every new EXL3 kernel passes the build-time 0-spill check on `bmg_g21` and `bmg_g31`, plus `zeKernelGetProperties().spillMemSize == 0` when the module loads. Add the module to the required list in the kernel manifest (`29` required modules, `87` files in `v0.15.0`).
-- **L2-Strip dense prefill.** Dense prefill goes through `exl3_dense_prefill_l2` (dequantize once into L2, one XMX GEMM). Pick the dtype per engine and register it in `--exl3-prefill-dtype auto`: INT8 on Qwen3.8-27B and Llama-3.1 8B, exact FP16 on Gemma-4 12B (its `48`-layer residual + softcap amplifies INT8 noise). Gate any new engine on a KL check against the FP16 path before choosing INT8.
-- **Vision.** Embedded non-BF16 `model.visual.*` tensors auto-disable vision (`[Vision] Auto-disabled ...`); a BF16 sidecar re-enables it.
-- **`--tp 2`** stays Qwen4-only; other engines reject it at CLI validation.
-- Add the family to `docs/EXL3-CONVERSION-GUIDE.md` (ready checkpoint, launch recipe, prefill dtype row).
-
-## 1. Fail-closed `config.json` / `model_type` detection
-
-`src/main.cpp` owns CLI model detection. Current behavior:
-
-- GGUF files are rejected explicitly; xe-serve expects a HuggingFace-style checkpoint directory with `config.json`;
-- missing or malformed `config.json` fails closed;
-- missing or non-string `model_type` fails closed;
-- unsupported `model_type` fails closed with the DNR-014 message instead of falling back to a near-match;
-- feature flags are validated against the detected type before engine construction.
-
-Follow that pattern. If the model has text and multimodal `model_type` aliases, normalize them in one place and use explicit booleans for family capabilities. Do not scatter string comparisons through runtime code.
-
-Add or update `xe-serve inspect` support in `src/checkpoint_inspect.cpp` / `src/checkpoint_inspect.hpp`. The inspector reads config and safetensors metadata without constructing an engine. It should report the declared model type, tensor inventory/format implications, and manifest/hash support where available. `--verify-sha256` and `--json` must remain machine-usable.
-
-## 2. Inventory the checkpoint before touching the engine
-
-Use `python3 tools/xe_census.py <model-dir>` to inventory tensors and effective bpw. Then inspect actual tensor names and dtypes. Write down:
-
-- embedding / lm-head sharing or separation;
-- dense attention and MLP projections;
-- MoE gate/shared/routed expert layout;
-- recurrent/state-space/convolution state;
-- normalization and epsilon values;
-- rope / partial-rope / MRoPE parameters;
-- hyper-connection or residual width multipliers;
-- vision tower interface dimensions;
-- MTP/DFlash/auxiliary head tensors;
-- per-tensor quantization format and scale layout.
-
-Do not infer quantization from filenames, tensor shapes, byte counts, or a few sample tensors. The checkpoint must declare it through the existing manifest/config/tensor naming contract, or the loader must reject it.
-
-## 3. Streaming safetensors loading
-
-`src/safetensors.hpp` is the loading boundary. `SafetensorsStore` opens/maps checkpoint shards and exposes `TensorView` records containing dtype, shape, shard index, and byte offset.
-
-Large resident tensors should use `SafetensorsStore::H2DStream`:
-
-- two aligned 16 MiB host banks alternate pread and H2D copy;
-- `O_DIRECT` is used when accepted, with buffered fallback;
-- `POSIX_FADV_DONTNEED` limits page-cache pollution;
-- the stream returns only after the tensor's final DMA completes;
-- one stream should be reused across large tensors.
-
-Do not add unbounded whole-shard host copies. Do not return/free a host staging vector while an async H2D copy may still read it. `tests/audit_static.py` specifically checks unsafe `h2d(.data())` host-vector lifetime patterns.
-
-Loader validation must cover missing tensors, duplicate/inconsistent shapes, unsupported dtype, malformed scale shapes, byte-range overflow, and unsupported quantization combinations. Error messages should name the tensor and expected contract.
-
-## 4. Engine wiring
-
-Existing engines are the pattern examples:
-
-- `src/qwen4_model.hpp` / `src/qwen4_model.cpp` — hybrid MoE, hardware-MMU KV, MTP/DFlash, TP/PP, graph replay;
-- `src/qwen3_hybrid_model.hpp` / `src/qwen3_hybrid_model.cpp` — hybrid recurrent architecture with separate geometry;
-- `src/gemma4_model.hpp` / `src/gemma4_model.cpp` — dense Gemma-family engine;
-- `src/inkling2_model.hpp` / `src/inkling2_model.cpp` — Inkling architecture;
-- `src/llama_model.hpp` / `src/llama_model.cpp` — dense baseline.
-
-Do not copy Qwen4 wholesale. Extract only what is truly shared; geometry, scratch sizing, recurrence state, KV layout, and graph keys must be model-correct.
-
-When wiring an engine, document and test:
-
-1. config parsing and fail-closed validation;
-2. exact tensor inventory;
-3. device allocation sizes and lifetimes;
-4. scratch reuse rules;
-5. KV/state layout per token/layer/slot;
-6. batch-width and position-dependent shapes;
-7. sampling output contract;
-8. reset/select-slot semantics;
-9. support or explicit rejection of TP, PP, prefix cache, MTP, DFlash, structured output, vision, and multi-slot batching.
-
-Unsupported combinations must fail at CLI/config validation time where possible. “Silently ignored” is not acceptable.
-
-## 4b. Quantization format priority: EXL3-first (`v0.15.0+`)
-
-**Every new model family added to `xe-serve` should target native `EXL3 (mul1)` first** (not a bespoke scalar converter):
-- Reuse `qwen4_exl3` / `qwen4_exl3_decode128` (`0 B` spill) for decode and `src/exl3_dense_prefill.hpp` (`exl3_dense_prefill_l2`) for L2-Strip dense prefill (`auto` INT8 strips for `<= 5 bpw` when `3 × 2048` KL vs exact FP16 is `<= 2.0e-3`; keep exact FP16 on `auto` if deep BF16 residual + logit softcap amplifies INT8 noise, as on Gemma-4 12B).
-- Enforce fail-closed checks: `mul1` codebook only, supported bitrates (`2.0/2.5/3.0/3.5/4.0/5.0/6.0`), matched `q/k/v` storage, load-time `spillMemSize == 0`, and clean auto-disable of incompatible embedded vision/MTP sidecars when not explicitly requested.
-- See `skills/xe-serve-quantization-and-moe-offload/SKILL.md` for the full EXL3-first rationale (27-checkpoint Pareto across 6 formats) and measured dead ends to avoid.
-
-## 4c. Mandatory Engine Performance & Hygiene Guardrails (Zero Regression Policy)
-
-Every new or updated engine MUST obey these eight universal rules:
-1. **Zero scalar XVE matmul or 1-SG attention fallbacks:** Never ship scalar byte/nibble FP8/MXFP4/BF16 linear/MoE kernels (`0` DPAS) or 1-SG scalar GQA decode loops; reuse shared XMX DPAS macro-tiled primitives (gating multi-row FP8 XMX at `M >= 17` to preserve verify `M`-invariance), `src/exl3_dense_prefill.hpp` (SKU-capped L2-Strip), and `attn_gqa_slm_*` (`xe2_ops_decode128`).
-2. **Zero per-layer `sync()` storms & zero redundant `IN_ORDER` barriers:** Batch caller-owned `h2d()` snapshot uploads with `// h2d-batch-synced` + one final `sync()`, use `CLK_LOCAL_MEM_FENCE` (not `CLK_GLOBAL_MEM_FENCE`) for SLM-only kernel barriers, and never emit explicit `rt.barrier()` calls between sequential kernels on an `IN_ORDER` command list.
-3. **Lean `128-GRF` decode/verify dispatch & coherent `KernelDispatchCache`:** Route `M <= 16` decode/verify kernels through `-D<MOD>_DECODE128_ONLY`-guarded `*_decode128` modules (verified by `[TS-PROFILE]` Pareto check), keep `L0Runtime::launch()` as the sole argument-binding path, and never bypass `L0Runtime::free_*()` (which clears `KernelDispatchCache` on USM pointer reuse).
-4. **Never starve prefill chunking:** Keep `max_m_ >= 512` (or dynamic), map `chunk <= 0` to `kMaxPrefill` before clamping, and set default EXL3 dense chunks `>= kExl3DpMinRowsFp16` (e.g. `1536`) so L2-Strip and grouped MoE XMX tiles fire cleanly instead of sweeping weights 64× per 4K prompt.
-5. **NVMe-aware multi-GPU & persistent workers:** Replace per-chunk `std::async` spawns with persistent worker pools, gate PP2 prefill micro-chunking on `nvme_expert_offloading()` (so NVMe-offloaded MoEs never multiply cold NVMe passes), and initialize `io_uring` rings (`ensure_cold_ring()`) before checking `cold_uring_active()`.
-6. **Speculative safety built in:** Clamp accepted draft spans with `clamp_spec_accepted_tokens()` BEFORE committing KV/state/drafter taps (`#189`), check EOS before `++acc` in sampled verify loops, and wire history-only `SpecAdaptiveBackoff` (`src/spec_adaptive_backoff.hpp`).
-7. **No dead `serve` features & no dead kernels:** If the engine implements `decode_slots` or `--dflash` / `--mtp-k`, wire it cleanly into `serve` (or fail closed with an explicit architectural reason). Never leave unreferenced kernels in `kernels/*.cl`.
-8. **Zero per-token heap churn:** Pre-allocate scratch `std::string` / `std::vector` / flat tables outside the decode loop; reuse shared `JsonGrammar` DFA/mask caches across requests (`src/structured_output.cpp`); never allocate `std::unordered_map` or full-document strings per token.
-
-## 5. Kernels and static gates
-
-If the model needs new OpenCL kernels:
-
-- add sources under `kernels/` and wire them into the existing build/AOT system;
-- use fixed argument order shared by C++ launch sites;
-- keep the zero-spill requirement on both Battlemage targets;
-- avoid device-dependent assumptions hidden in host constants;
-- build reference CPU math before optimizing.
-
-`tests/audit_static.py` checks preprocessed OpenCL macro self-shadowing, kernel/C++ launch argument-count mismatches, warnings, install script syntax, hygiene, unsafe async H2D lifetimes, and release/Docker parity. `tests/test_kernel_manifest.py` validates the release kernel manifest. Run both before asking for review.
-
-## 6. Tokenizer, chat template, and reasoning integration
-
-`src/tokenizer.hpp` / `src/tokenizer.cpp` own tokenizer loading and chat rendering. Wire the model family explicitly into:
-
-- `Tokenizer::load` behavior for tokenizer files;
-- `encode_chat` span construction/rendering;
-- system/developer role handling;
-- generation prompt behavior;
-- tool capability through `supports_tool_calling`;
-- tool-choice prefill through `chat_tool_choice_prefill`;
-- image message ordering if multimodal;
-- `Tokenizer::reasoning_block` (the tags `Tokenizer::prompt_reasoning` reads from the prompt ids) and `Tokenizer::ReasoningSplitter`;
-- a new `model_type` spelling of an existing family goes in `canonical_model_family`, never in per-site string checks.
-
-Reasoning tags are structural protocol. Do not reuse Qwen `<think>` semantics for a family whose control tokens repeat or nest differently. Gemma-4 repeated thought channels, Inkling content tags, and Qwen/DeepSeek literal tags intentionally behave differently.
-
-EOS loading is fail-closed through `src/eos_ids.hpp`: generation config first, then config/tokenizer config as implemented. A model without a discoverable EOS contract must not silently generate forever.
-
-## 7. Protocol and server integration
-
-A new family should pass through the same `prepare_openai_request` / `run_generation` pipeline in `src/http_server.cpp`. Add family-specific behavior only where protocol semantics genuinely differ.
-
-Check:
-
-- OpenAI chat/completions rendering;
-- Anthropic adapter behavior if tools/system blocks are supported;
-- Responses API input conversion;
-- reasoning split SSE fields;
-- tool-call streaming;
-- structured-output compatibility or explicit rejection;
-- stop strings and EOS behavior;
-- tokenize/detokenize endpoints;
-- capabilities endpoint advertisement.
-
-If the model cannot support a feature, the server should reject it clearly before generation.
-
-## 8. CPU-first tests are mandatory
-
-Add tests closest to the logic changed. At minimum, a new model/variant normally needs:
-
-1. config validation tests for missing/wrong fields;
-2. tensor layout/shape reference tests;
-3. tokenizer/chat-template/reasoning tests;
-4. quantization or packing reference tests when applicable;
-5. KV/state layout tests when applicable;
-6. protocol tests when tool or reasoning behavior differs;
-7. regression tests for every fail-closed branch added.
-
-Useful patterns already in the tree include:
-
-- `tests/test_reasoning_splitter_cpu.cpp` for reasoning-state edge cases;
-- `tests/test_tool_calling.py` for protocol-visible tool behavior;
-- `tests/test_inspect_and_templates.cpp` for checkpoint-inspect and chat-template coverage;
-- model-specific CPU tests such as `tests/test_gemma4_dense_cpu.cpp` or `tests/test_qwen3_hybrid_layout_cpu.cpp`;
-- `tests/audit_static.py` for cross-repository static checks.
-
-Do not make a GPU required to catch layout or validation mistakes.
-
-## 9. Live verification ladder & mandatory pre-publish gate
-
-After CPU tests pass, run the static, manifest, CPU, and `0 B` spill gates:
+## 6. Verification, roofline & pre-publish gate
 
 ```bash
 python3 tests/audit_static.py
 python3 tests/test_kernel_manifest.py
 python3 tests/cpu_suites.py --group cpp,py
-./kernels/build_all.sh    # confirms 0 B spill on BOTH bmg_g21 and bmg_g31
+./tools/sync_xpu_skill.sh --check
+./kernels/build_all.sh                                   # 0 B spill on bmg_g21 & bmg_g31
+python3 tests/release_smoke_matrix.py --model <dir>      # live ndiff = 0 smoke
 ```
 
-Then run the smallest live smoke:
+Before pushing or announcing a new model family:
 
-```bash
-python3 tests/release_smoke_matrix.py --model <model-dir>
-```
+1. **Roofline audit (`XE_SERVE_TS_PROFILE=1`):** `[TS-MBU]` decode (`>= 80%` major projections, `<= 25%` avoidable BF16 bytes, zero host syncs) + `[TS-PROFILE]` prefill (`M = 1024 / 4096`: zero CPU syncs, XMX + 2D block reads, `>= 1,000 tok/s` @ `32K` on `> VRAM` MoE).
+2. **Independent adversarial verifier pass:** `ndiff = 0` parity (spec, multi-GPU, chunkwise vs scalar, FP8 KL/top-1), **`>= 70%` achievable roofline**, media `errors == 0` / luminance / motion check if publishing visuals, and full repo gates green.
+3. **Docs & privacy:** update `README.md` (keep `<= 200` lines), `AGENTS.md` picker (measured figures only), `CHANGELOG.md`, focused playbook in `skills/xe-serve-model-playbooks/`, and verify zero private paths/IPs/hostnames/attribution.
 
-Add flags only as supported and relevant, such as a drafter directory or `--tp2`. For a model claiming speculative decoding, compare serial greedy and speculative token streams (`ndiff = 0`). For quantized formats, compare reference outputs and report `tools/xe_census.py` effective-bpw accounting.
+## PR checklist
 
-### 9b. Mandatory Silicon Roofline Audit (`[TS-MBU]` — Decode AND Prefill)
-
-Before pushing or announcing any new model family, profile BOTH decode and prefill on target Battlemage silicon (`XE_SERVE_TS_PROFILE=1`):
-
-- **Decode (`[TS-MBU]`):** inspect per-kernel `GB/s` and `% MBU`. No major projection may sit `< 80%` MBU; no avoidable BF16 weight traffic (`> 25%` of decode bytes when FP8 `1×32 UE8M0` passes KL/top-1 fidelity); zero per-layer host syncs; recorded/zero-gap command submission; verify-width grouping and hot decode fusions ON by default.
-- **Prefill (`[TS-PROFILE]` at `M = 1024 / 4096`):** zero CPU syncs on resident MoE; XMX DPAS + hardware 2D block reads on all dense/attention/linear-attention/MoE prefill (including chunkwise WY XMX DPAS for linear-attention/DeltaNet/GDP/Mamba mixers); wide `step >= 4096` chunks (`>= 64` tok/expert) on resident MoE; and **1-sweep strip-layered prefill (`>= 1,000 tok/s` @ `32K`)** + Prefill Slab Loans + `io_uring` `O_DIRECT` + `--moe-hot-profile` on `> VRAM` MoE models.
-
-### 9c. Mandatory Independent Adversarial Verification Gate BEFORE Publishing
-
-Run an **independent verifier pass** (fresh reviewer or independent checklist pass — not the same loop that wrote the bring-up code) and fail closed on any miss:
-
-1. **Parity (`ndiff = 0`):** greedy serial vs MTP/speculative, `1`-GPU vs multi-GPU (`--tp`/`--pp`/`--ep`), scalar reference vs chunkwise XMX prefill, and BF16 vs FP8 KL/top-1 fidelity gates.
-2. **Hardware roofline check:** compare measured `tok/s` against theoretical GDDR6 / XMX / NVMe roofline. **Flag and block publication if `< 70%` of achievable roofline** — never ship a first-pass engine early.
-3. **Media & showcase check:** every side-by-side video or screenshot must pass automated `errors == 0` (JS/WebGL/console), non-black luminance check, and frame-to-frame diff animation check across **`100%` of quadrants**, plus human-level visual inspection of every frame.
-4. **Full repo gates:** `python3 tests/audit_static.py`, `python3 tests/test_kernel_manifest.py`, `python3 tests/cpu_suites.py`, and `0 B` spill on **both** `bmg_g21` and `bmg_g31`.
-
-## 10. Documentation, picker, and changelog
-
-A model is not contributor-complete until users and agents can discover its contract:
-
-- update `README.md` / model support documentation when support is user-visible;
-- update the `AGENTS.md` quick-card picker only with measured or clearly qualified expectations;
-- update `CHANGELOG.md` on every user-visible change;
-- document unsupported combinations explicitly;
-- keep public hygiene: no private paths, LAN addresses, hostnames, credentials, or tool/agent attribution.
-
-If the model needs a conversion tool, document the exact input checkpoint, output tensor contract, validation command, and failure modes.
-
-## PR review checklist
-
-1. `model_type` detection is explicit and unsupported types fail closed.
-2. `xe-serve inspect` understands the checkpoint or rejects it cleanly.
-3. No filename/shape quant guessing exists anywhere in the loader.
-4. Large tensor loading is streaming/bounded and DMA lifetimes are safe.
-5. Engine scratch/KV/state layout is documented by tests.
-6. Tokenizer, chat template, reasoning, tools, and EOS are wired deliberately.
-7. Unsupported TP/PP/speculative/prefix-cache/multimodal combinations fail closed.
-8. CPU tests cover layout, config validation, reference math, and protocol behavior.
-9. Static gates, kernel manifest, `cpu_suites.py`, `0 B` spill (`bmg_g21` + `bmg_g31`), and release smoke pass.
-10. `[TS-MBU]` decode + `[TS-PROFILE]` prefill roofline audit passes (`>= 70%` achievable roofline, zero first-pass anti-patterns) and independent adversarial verification (including 100%-quadrant showcase checks, if publishing media) signs off.
-11. Docs, model playbook, quick-card guidance, and changelog are accurate and privacy-clean.
+- [ ] Explicit `model_type` detection & fail-closed `xe-serve inspect`.
+- [ ] Streaming bounded load, DMA-safe `h2d`, zero filename/shape quant guessing.
+- [ ] Day-0 universal defaults + zero NemoChonk anti-patterns + `1× → N×` `--pp auto` + opt-in CPU-cold.
+- [ ] Complete tokenizer/reasoning/tools (Chat + Messages + Responses) + fail-closed EOS.
+- [ ] CPU tests in `cpu_suites.py`, static/manifest/0-spill gates green, `[TS-MBU]` + independent verifier sign-off.
+- [ ] Docs, focused model playbook, `CHANGELOG.md` updated and privacy-clean.
