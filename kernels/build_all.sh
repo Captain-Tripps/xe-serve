@@ -36,10 +36,10 @@ TARGETS = [
     ("xe2_ops_decode128", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE2_OPS_DECODE128_ONLY",
      8, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1")),
-    # 40 = 39 live kernels (removed 6 dead kernels) + 1 Intel_Symbol_Table_Void_Program entry.
+    # 61 = 40 (39 pruned live kernels + 1 Intel_Symbol_Table_Void_Program) + 21 (Inkling-2 XMX prefill & decode kernels, #126).
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     40, True, None),
+     61, True, None),
     ("inkling2_ops_decode128", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DINKLING2_DECODE128_ONLY",
      26, False, (
