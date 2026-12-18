@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **DeepSeek-V4.1-Flash `--ep 4` (`src/dsv41_ep.hpp`, `src/deepseek_v41_model.cpp`, `src/main.cpp`, `kernels/deepseek_v41_ops.cl`):** runs the full layer stack on 4 GPUs. Rank 0 owns 84 of each 384 routed experts and ranks 1-3 own 100 each. Attention, the shared expert, and Engram shard across the 4 ranks by default (`XE_EP_SHARD_ATTN`, `XE_EP_SHARD_SHARED`, `XE_EP_SHARD_ENGRAM`; `0` replicates them). Decode and verify all-reduce the routed MoE partial in FP32 through a host-USM kernel (`XE_EP_HOST_USM_AR=0` restores the device peer path). Prefill uses the tiled peer reduce. GLM-5.3-Flash still accepts `--ep 1` or `--ep 2` only.
+
 ### Changed
 - **DeepSeek-V4.1-Flash decode path (`src/deepseek_v41_model.cpp`, `kernels/deepseek_v41_ops.cl`):** scratch buffers grow by up to 2x instead of reallocating on every size bump, and router token/expert metadata stays in host USM by default (`XE_MOE_HOST_META=0` restores the device copies). Small BF16 linears with BF16 output use `dsv41_bf16_linear_sm8` (`XE_BF16_SM8=0` restores the previous kernel). `dsv41_hc_mix_split_p1_b8` is bit-exact and opt-in with `XE_HC_BATCH=1`; the default stays on the per-token split.
 
