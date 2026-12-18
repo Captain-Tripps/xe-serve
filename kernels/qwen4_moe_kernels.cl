@@ -474,9 +474,7 @@ kernel void qwen4_moe_silu_actq8_had128(
         float u = intel_convert_as_bfloat16_float(uraw[j]);
         float act = (g / (1.0f + exp(-g))) * u;
         // Round through BF16 to match exact k_silu_mul_ numerics!
-        uint bits = as_uint(act);
-        uint lsb  = (bits >> 16) & 1u;
-        ushort bf = (ushort)((bits + 0x7FFFu + lsb) >> 16);
+        ushort bf = intel_convert_bfloat16_as_ushort(act);
         v[j] = intel_convert_as_bfloat16_float(bf) * (float)(char)sraw[j];
     }
     q4_fwht128_sg16(v, lane);
@@ -3455,8 +3453,7 @@ kernel void qwen4_moe_w4a8_dpas_tile128_bf16(
                     const float  gv   = intel_convert_as_bfloat16_float(g_bf);                               \
                     const float  uv   = intel_convert_as_bfloat16_float(u_bf);                               \
                     const float  av   = (gv / (1.0f + exp(-gv))) * uv;                                       \
-                    const uint   bu_i = as_uint(av);                                                         \
-                    act_slm[m][cg]    = (ushort)((bu_i + 0x7FFFu + ((bu_i >> 16) & 1u)) >> 16);              \
+                    act_slm[m][cg]    = intel_convert_bfloat16_as_ushort(av);                                \
                 }                                                                                            \
             }                                                                                                \
         }                                                                                                    \
