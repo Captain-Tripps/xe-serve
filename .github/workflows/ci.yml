@@ -107,7 +107,7 @@ jobs:
       - name: Run lock-free, pool, pipeline & concurrent cache suites under TSan
         run: |
           python3 tests/cpu_suites.py --group cpp --sanitizer tsan --jobs "$(nproc)" \
-            --only test_kv_pool_concurrency_cpu,test_glm5_cold_read_pool_cpu,test_host_pipeline_cpu,test_queue_wait_stats,test_ngram_nvme_cpu,test_moe_tiers_cpu,test_nvme_prefix_cache_cpu,test_dsv41_io_coalesce_prefetch_cpu
+            --only test_kv_pool_concurrency_cpu,test_glm5_cold_read_pool_cpu,test_host_pipeline_cpu,test_queue_wait_stats,test_ngram_nvme_cpu,test_moe_tiers_cpu,test_nvme_prefix_cache_cpu,test_dsv41_io_coalesce_prefetch_cpu,test_moe_cpu_cold_cpu,test_dsv41_engram_prefetch_cpu
 
   python-torch-cpu:
     runs-on: ubuntu-latest
