@@ -18,7 +18,7 @@ static std::string report(const TsMbuRange& row, double ceiling) {
     row.print(f, us, ceiling);
     std::rewind(f);
     char line[256]{};
-    std::fgets(line, sizeof(line), f);
+    if (!std::fgets(line, sizeof(line), f)) line[0] = '\0';
     std::fclose(f);
     return line;
 }
