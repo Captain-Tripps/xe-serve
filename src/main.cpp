@@ -4534,7 +4534,7 @@ private:
                 }
                 parked_.erase(parked_.begin() + (ptrdiff_t)pi);
             }
-            if (active.empty() && !parked_.empty()) {
+            if (active.empty() && uploads.empty() && !parked_.empty()) {
                 auto j = parked_.front();
                 parked_.erase(parked_.begin());
                 try {
@@ -4551,13 +4551,17 @@ private:
                 auto growth_target = [&](const Job& j) {
                     return kv_pool_job_headroom_tokens(j, engine_.max_seq_);
                 };
+                const auto upload_targets = kv_active_targets(uploads);
                 auto growth_admit = [&](const std::vector<xe2::KvSlotTarget>& others, const xe2::KvSlotTarget& incoming) {
-                    return engine_.kv_pool_admit(others, incoming);
+                    if (upload_targets.empty()) return engine_.kv_pool_admit(others, incoming);
+                    std::vector<xe2::KvSlotTarget> all = others;
+                    all.insert(all.end(), upload_targets.begin(), upload_targets.end());
+                    return engine_.kv_pool_admit(all, incoming);
                 };
                 const size_t victim = xe2::kv_growth_victim(active, growth_target, growth_admit);
-                if (victim != active.size() && active.size() == 1)
+                if (victim != active.size() && active.size() == 1 && uploads.empty())
                     throw std::runtime_error("Unified KV pool: single-slot growth exceeds usable capacity");
-                if (victim != active.size() && active.size() > 1) {
+                if (victim != active.size()) {
                     auto j = active[victim];
                     if (park_decoder(j)) parked_.push_back(j);
                     active.erase(active.begin() + (ptrdiff_t)victim);

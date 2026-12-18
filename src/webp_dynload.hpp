@@ -156,8 +156,12 @@ inline bool decode_webp_if_magic(const uint8_t* bytes, size_t len, int desired_c
     uint8_t* raw = (desired_channels == 4)
         ? api.decode_rgba(bytes, len, &dec_w, &dec_h)
         : api.decode_rgb(bytes, len, &dec_w, &dec_h);
+    struct WebpFreeGuard {
+        uint8_t* ptr = nullptr;
+        void (*free_fn)(void*) = nullptr;
+        ~WebpFreeGuard() { if (ptr && free_fn) free_fn(ptr); }
+    } raw_guard{raw, api.free_fn};
     if (!raw || dec_w <= 0 || dec_h <= 0) {
-        if (raw) api.free_fn(raw);
         err = "Failed to decode WebP image payload";
         return false;
     }
@@ -165,7 +169,6 @@ inline bool decode_webp_if_magic(const uint8_t* bytes, size_t len, int desired_c
     out_h = dec_h;
     const size_t nbytes = static_cast<size_t>(dec_w) * static_cast<size_t>(dec_h) * static_cast<size_t>(desired_channels);
     out_pixels.assign(raw, raw + nbytes);
-    api.free_fn(raw);
     return true;
 }
 

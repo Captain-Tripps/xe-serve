@@ -7385,6 +7385,16 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     const int I = lw.exp_down.K;
     const int P = M * cfg_.top_k;
     const int moe_dec_max = m16_sp ? kMaxSingleVerifyM : 8;
+    struct LoraMoeOutGuard {
+        Qwen4Engine& self;
+        const Q4LayerWeights& lw;
+        void* out;
+        int M;
+        const int uncaught = std::uncaught_exceptions();
+        ~LoraMoeOutGuard() {
+            if (std::uncaught_exceptions() == uncaught) self.launch_lora_moe_out(lw, out, M);
+        }
+    } lora_moe_out_guard{*this, lw, out, M};
 
     // MoE cache: this layer keeps K < num_experts expert slots; the routed kernels run on slot ids (decode)
     // or on host-built waves of <= K experts (prefill). Experts and slots never reach a recorded graph.
@@ -7783,13 +7793,11 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                     l0_.launch(k_exl3_moe_red_, (uint32_t)((H + 15) / 16), (uint32_t)M, 1, 16, 1, 1,
                                d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, M, H, cfg_.top_k);
                 }
-                launch_lora_moe_out(lw, out, M);
                 return;
             }
             moe_cache_prefill(lw, x, M, I, M >= 256 && moe_tile_kernel(eg, true) != nullptr && moe_tile_kernel(ed, true) != nullptr);
             l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                        d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
-            launch_lora_moe_out(lw, out, M);
             return;
         }
         moe_cache_wait_loads(); // the routed kernels below read the slots the copy engine just filled
@@ -7798,7 +7806,6 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     if (eg.is_exl3) {
         const int exl3_gmode = exl3_grp_m32 ? 2 : (exl3_grp_m16 ? 1 : 0);
         launch_exl3_moe(lw, x, out, M, exact_m1, exl3_grp_m8 || exl3_grp_m16 || exl3_grp_m32, exl3_gmode, gs, ids_p, rs);
-        launch_lora_moe_out(lw, out, M);
         return;
     }
 
@@ -8105,7 +8112,6 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         l0_.launch(k_moe_red_sh_, (uint32_t)(((H + 7) / 8 + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
                    d_exp_out_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k);
     }
-    launch_lora_moe_out(lw, out, M);
 }
 
 // =========================================================================
