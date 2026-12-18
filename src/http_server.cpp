@@ -953,7 +953,7 @@ public:
         return out;
     }
 
-    ToolParseOut finish() {
+    ToolParseOut finish(bool length_limited = false) {
         ToolParseOut out;
         if (format_ == ToolFormat::DeepSeekDsml) {
             finish_dsml(out);
@@ -965,7 +965,7 @@ public:
                 tc.index = next_index_++;
                 tc.id = make_tool_call_id();
                 out.calls.push_back(std::move(tc));
-            } else {
+            } else if (!(length_limited && format_ == ToolFormat::Qwen)) {
                 out.content += open_ + hold_;
             }
             hold_.clear();
@@ -2223,7 +2223,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             if (!rem.empty()) emit_safe_content(rem);
         }
         if (tools_enabled && !r.client_disconnected) {
-            ToolParseOut fin = tool_parser.finish();
+            ToolParseOut fin = tool_parser.finish(r.stats.finish_reason == "length");
             if (!fin.content.empty()) emit_delta(ReasoningDelta{"", fin.content});
             if (!fin.calls.empty()) emit_tool_calls(fin.calls);
         }

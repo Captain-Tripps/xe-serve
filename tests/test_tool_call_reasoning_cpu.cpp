@@ -42,6 +42,7 @@ constexpr int32_t kThinkEnd = 248069;
 constexpr int32_t kPlan = 0;   // "Let me check the weather."
 constexpr int32_t kNl = 1;     // "\n"
 constexpr int32_t kBody = 2;   // "\n<function=get_weather>\n<parameter=city>\nMadrid\n</parameter>\n</function>\n"
+constexpr int32_t kPartial = 4; // cut inside the city value
 constexpr int32_t kAnswer = 3; // "Sunny."
 
 Tokenizer make_tokenizer() {
@@ -50,7 +51,8 @@ Tokenizer make_tokenizer() {
     std::ofstream(dir / "tokenizer.json") << R"({
       "model":{"type":"BPE","vocab":{
         "LetĠmeĠcheckĠtheĠweather.":0,"Ċ":1,
-        "Ċ<function=get_weather>Ċ<parameter=city>ĊMadridĊ</parameter>Ċ</function>Ċ":2,"Sunny.":3},"merges":[]},
+        "Ċ<function=get_weather>Ċ<parameter=city>ĊMadridĊ</parameter>Ċ</function>Ċ":2,"Sunny.":3,
+        "Ċ<function=get_weather>Ċ<parameter=city>ĊMad":4},"merges":[]},
       "added_tokens":[
         {"id":248045,"content":"<|im_start|>","special":true},{"id":248046,"content":"<|im_end|>","special":true},
         {"id":248058,"content":"<tool_call>","special":true},{"id":248059,"content":"</tool_call>","special":true},
@@ -74,7 +76,7 @@ struct Outcome {
     GenResult r;
 };
 
-Outcome run(const Tokenizer& tok, bool tools, bool thinking, const std::vector<int32_t>& script) {
+Outcome run(const Tokenizer& tok, bool tools, bool thinking, const std::vector<int32_t>& script, const char* reason = "stop") {
     HttpServerConfig cfg;
     cfg.model_family = "qwen4_moe";
     cfg.max_seq = 1 << 16;
@@ -95,7 +97,7 @@ Outcome run(const Tokenizer& tok, bool tools, bool thinking, const std::vector<i
             if (!cb(t, nullptr)) break;
             ++st.completion_tokens;
         }
-        st.finish_reason = "stop";
+        st.finish_reason = reason;
         return st;
     };
     xe2::HttpMetricsRegistry metrics;
@@ -110,9 +112,30 @@ bool is_weather_call(const GenResult& r) {
            tc.arguments_json.find("Madrid") != std::string::npos;
 }
 
+void test_issue170() {
+    const Tokenizer tok = make_tokenizer();
+    auto limited = [&](const std::vector<int32_t>& ids) {
+        const auto out = run(tok, true, false, ids, "length");
+        check(out.prepared && out.r.stats.finish_reason == "length", "#170: preserve length");
+        return out.r;
+    };
+    const auto cut = limited({kAnswer, kToolCall, kPartial});
+    check(cut.full_content == "Sunny." && cut.tool_calls.empty(), "#170: keep preceding text only");
+    const auto empty = limited({kToolCall, kNl});
+    check(empty.full_content.empty() && empty.tool_calls.empty(), "#170: no preceding text");
+    const auto partial = limited({kToolCall, kPartial});
+    check(partial.full_content.empty() && partial.tool_calls.empty(), "#170: drop cut parameter");
+    const auto prior = limited({kToolCall, kBody, kToolCallEnd, kToolCall, kPartial});
+    check(prior.full_content.empty() && is_weather_call(prior), "#170: keep prior complete call");
+    const auto recovered = limited({kToolCall, kBody});
+    check(recovered.full_content.empty() && is_weather_call(recovered), "#170: recover closed function");
+    const auto stopped = run(tok, true, false, {kAnswer, kToolCall, kPartial});
+    check(stopped.r.full_content.find("<tool_call>") != std::string::npos &&
+              stopped.r.full_content.ends_with("Mad"), "#170: normal stop retains malformed text");
+}
+
 void test_issue48() {
     const Tokenizer tok = make_tokenizer();
-
     // The bug: reasoning, then <tool_call> without </think>.
     const Outcome bug = run(tok, true, true, {kPlan, kNl, kToolCall, kBody, kToolCallEnd, kImEnd});
     check(bug.prepared, "request with tools and thinking prepares (" + bug.prep_error + ")");
@@ -153,6 +176,7 @@ void test_issue48() {
 
 int main() {
     test_issue48();
+    test_issue170();
     std::printf("%s: %d checks passed, %d failed\n", g_fail ? "FAILED" : "ALL PASSED", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
