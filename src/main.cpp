@@ -2945,7 +2945,7 @@ public:
         }
 
         Job(const GenerateRequest& r, TokenCallback cb)
-            : req(r), on_token(std::move(cb)), t_start(std::chrono::steady_clock::now()),
+            : req(r), on_token(std::move(cb)),
               rep_guard(r.sampling.repetition_guard_window), sampler(r.sampling, r.prompt_ids) {
             // top_k 0 (disabled) or > 64 must not be silently truncated to the top 64 candidates.
             full_vocab = (r.structured != nullptr) || (r.sampling.needs_cpu_selection() && !r.sampling.uses_gpu_topk());
@@ -7763,7 +7763,7 @@ static void print_usage() {
         "           [--repetition-guard | --no-repetition-guard] [--repetition-guard-window N (>= 16)]\n"
         "           [--max-generation-seconds S (0 = unlimited)]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
-        "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
+        "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 15, 0 disables)\n"
         "  --response-history-mb N        Retained Responses history in MiB (default 512, 0 disables history)\n"
         "  --response-history-max-responses N  Retained response IDs (default 128, 0 disables history)\n"
         "  --response-history-max-expanded-mb N  Expanded input per stateful request in MiB (default 128)\n"
