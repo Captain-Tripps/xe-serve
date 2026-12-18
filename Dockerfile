@@ -3,41 +3,59 @@
 # Multi-stage build: compiles native C++20 binary + prepares Xe2 AOT & SPIR-V kernels,
 # then ships a minimal Level Zero runtime image (no Python, no PyTorch, no compiler).
 
-FROM ubuntu:26.04 AS builder
+FROM ubuntu:26.04 AS base
 
 ARG DEBIAN_FRONTEND=noninteractive
-ARG XE_SERVE_VERSION=""
-ARG KERNEL_PACK_VERSION=""
-ARG KERNELS_SHA256=""
-ARG BUILD_KERNELS="auto"
 
+# Keep downloaded packages in the BuildKit cache instead of clearing them on install.
 RUN rm -f /etc/apt/apt.conf.d/docker-clean \
     && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends \
+
+FROM base AS builder
+RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=xe-serve-resolute-lists,target=/var/lib/apt/lists,sharing=locked \
+    apt-get --error-on=any -o Acquire::Retries=3 update \
+    && apt-get install -y --no-install-recommends \
         build-essential \
-        ca-certificates \
         ccache \
         cmake \
-        curl \
-        intel-ocloc \
-        libigc2 \
-        libigdfcl2 \
         libze-dev \
-        libze1 \
         lld \
-        ninja-build \
-        python3
+        ninja-build
 
 ENV CCACHE_DIR=/ccache \
     CCACHE_MAXSIZE=4G \
     CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
 
 WORKDIR /src
+RUN --mount=type=cache,target=/ccache \
+    --mount=type=bind,source=CMakeLists.txt,target=/src/CMakeLists.txt \
+    --mount=type=bind,source=src,target=/src/src \
+    --mount=type=bind,source=third_party,target=/src/third_party \
+    cmake -S . -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /build --target xe-serve --parallel "$(nproc)" \
+    && ccache -s
+COPY --link LICENSE NOTICE ./
 
-# 1. Rarely changing kernel layer first so C++ and CMake edits reuse cached kernel packs/builds.
-COPY kernels ./kernels
+FROM base AS kernels
+RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=xe-serve-resolute-lists,target=/var/lib/apt/lists,sharing=locked \
+    apt-get --error-on=any -o Acquire::Retries=3 update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        intel-ocloc \
+        libigc2 \
+        libigdfcl2 \
+        python3
+
+ARG XE_SERVE_VERSION=""
+ARG KERNEL_PACK_VERSION=""
+ARG KERNELS_SHA256=""
+ARG BUILD_KERNELS="auto"
+
+WORKDIR /src
+COPY kernels/*.cl kernels/*.h kernels/build_all.sh ./kernels/
 
 RUN set -eux; \
     used_pack=0; \
@@ -57,19 +75,23 @@ RUN set -eux; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
     test "${count}" -ge 105
 
-# 2. Third-party headers, build config, and license files before fast-changing C++ sources.
-COPY third_party ./third_party
-COPY CMakeLists.txt LICENSE NOTICE ./
-COPY src ./src
+FROM base AS runtime
+RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=xe-serve-resolute-lists,target=/var/lib/apt/lists,sharing=locked \
+    apt-get --error-on=any -o Acquire::Retries=3 update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        libigc2 \
+        libze-intel-gpu1 \
+        libze1
 
-RUN --mount=type=cache,target=/ccache \
-    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build build --parallel "$(nproc)" \
-    && ccache -s
+WORKDIR /opt/xe-serve
+COPY --link --from=builder /build/xe-serve /opt/xe-serve/build/xe-serve
+COPY --link --from=kernels /src/kernels/*.bin /src/kernels/*.spv /opt/xe-serve/kernels/
+COPY --from=builder /src/LICENSE /src/NOTICE /opt/xe-serve/
+RUN ln -sf /opt/xe-serve/build/xe-serve /usr/local/bin/xe-serve
 
-FROM ubuntu:26.04 AS runtime
-
-ARG DEBIAN_FRONTEND=noninteractive
 ARG XE_SERVE_VERSION="dev"
 
 LABEL org.opencontainers.image.title="xe-serve" \
@@ -78,20 +100,6 @@ LABEL org.opencontainers.image.title="xe-serve" \
       org.opencontainers.image.source="https://github.com/SergiioB/xe-serve" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${XE_SERVE_VERSION}"
-
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates \
-        libigc2 \
-        libze-intel-gpu1 \
-        libze1
-
-WORKDIR /opt/xe-serve
-COPY --from=builder /src/build/xe-serve /opt/xe-serve/build/xe-serve
-COPY --from=builder /src/kernels/*.bin /src/kernels/*.spv /opt/xe-serve/kernels/
-COPY --from=builder /src/LICENSE /src/NOTICE /opt/xe-serve/
-RUN ln -sf /opt/xe-serve/build/xe-serve /usr/local/bin/xe-serve
 
 EXPOSE 8000
 ENTRYPOINT ["/usr/local/bin/xe-serve"]

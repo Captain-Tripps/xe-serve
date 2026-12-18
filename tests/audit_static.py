@@ -370,26 +370,31 @@ def check_docker_and_release_parity():
         if not re.search(r"^COPY\s+(?!--from)[^\n]*\s" + name + r"\s", df_txt, re.M):
             raise AssertionError(f"Dockerfile builder stage does not COPY {name} into /src")
 
-    # 4. Verify CMake configures cleanly using ONLY the files/dirs COPY'd into Dockerfile's builder stage.
-    builder_stage = df_txt.split("FROM ", 2)[1] if df_txt.count("FROM ") >= 2 else df_txt
-    copied = []
-    for line in builder_stage.splitlines():
+    # 4. Verify CMake configures with only the inputs available in the Docker builder stage.
+    builder_stage = re.search(
+        r"^FROM[ \t]+[^\n]+[ \t]+AS[ \t]+builder[ \t]*\n(.*?)(?=^FROM[ \t]|\Z)",
+        df_txt, re.M | re.S | re.I,
+    )
+    if not builder_stage:
+        raise AssertionError("No builder stage found in Dockerfile")
+    builder_inputs = re.findall(r"--mount=type=bind,source=([^,\s]+)", builder_stage.group(1))
+    for line in builder_stage.group(1).splitlines():
         s = line.strip()
         if s.startswith("COPY ") and "--from=" not in s:
-            parts = s.split()[1:]
+            parts = [part for part in s.split()[1:] if not part.startswith("--")]
             if len(parts) >= 2:
-                copied.extend(parts[:-1])
-    if not copied:
-        raise AssertionError("No COPY instructions found in Dockerfile builder stage")
+                builder_inputs.extend(parts[:-1])
+    if not builder_inputs:
+        raise AssertionError("No source inputs found in Dockerfile builder stage")
     if shutil.which("cmake"):
         with tempfile.TemporaryDirectory(prefix="xe_docker_ctx_") as tmp:
             ctx = os.path.join(tmp, "src")
             bld = os.path.join(tmp, "build")
             os.makedirs(ctx)
-            for item in copied:
+            for item in dict.fromkeys(builder_inputs):
                 src_p = os.path.join(ROOT, item)
                 if not os.path.exists(src_p):
-                    raise AssertionError(f"Dockerfile COPY source missing from repo: {item}")
+                    raise AssertionError(f"Dockerfile builder source missing from repo: {item}")
                 os.symlink(src_p, os.path.join(ctx, os.path.basename(item)))
             r = subprocess.run(
                 ["cmake", "-S", ctx, "-B", bld, "-DCMAKE_BUILD_TYPE=Release"],
@@ -398,7 +403,7 @@ def check_docker_and_release_parity():
             )
             if r.returncode != 0:
                 raise AssertionError(
-                    "CMake configure failed inside minimal Dockerfile COPY context (missing file or unguarded test target):\n"
+                    "CMake configure failed inside minimal Dockerfile builder context (missing file or unguarded test target):\n"
                     + (r.stderr or r.stdout)[-1500:]
                 )
     print(
