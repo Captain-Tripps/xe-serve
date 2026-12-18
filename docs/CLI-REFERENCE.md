@@ -179,6 +179,10 @@ Per-request HTTP overrides (OpenAI Chat, Completions, Responses, and Anthropic M
 | `--header-timeout <s>`, `--keep-alive-timeout <s>`, `--request-timeout <s>` | `60`, `60`, `300` | HTTP read budgets (headers, idle keep-alive reuse, full body upload); streams are unbounded |
 | `--update-check` / `--no-update-check` | on | Cached release notice |
 
+### Stop sequences and token probabilities
+
+On `/v1/completions` and `/v1/chat/completions`, requests with both `stop` and `logprobs` receive a token report once the stop filter releases the whole token. When a stop begins within a token, the response includes its visible prefix and omits that token's report. The same rule applies to streaming and buffered responses.
+
 ### Local model residency
 
 A trusted local controller can release the GPU for another process while keeping the HTTP listener,
