@@ -240,9 +240,9 @@ need_kernels=0
 if [ -n "$(missing_kernel)" ]; then
   need_kernels=1
 fi
-# Every kernel source, plus the shared GLM prefill bodies that glm5_next_ops.cl includes.
+# Every kernel source and shared OpenCL header (including xe2_common.h and glm5_next_ops_prefill.h).
 required_sources=()
-for source in kernels/*.cl kernels/glm5_next_ops_prefill.h; do
+for source in kernels/*.cl kernels/*.h; do
   stem="${source##*/}"
   [[ " $OPTIONAL_KERNEL_STEMS " == *" ${stem%.cl} "* ]] || required_sources+=("$source")
 done

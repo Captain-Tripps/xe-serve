@@ -10852,7 +10852,8 @@ kernel void qwen4_gdn_decode_core_m1_bf16s(
 //     barriers and 0 extra atomics.
 //     100% bit-exact with qwen4_bf16_gemv_s8_m1 + qwen4_router_topk8_from_logits +
 //     qwen4_fwht128_bf16.
-//     Grid: (65, 1, 1), Local: (256, 1, 1) [N = 257, K % 128 == 0, K <= 8192]
+//     Grid: (64, 1, 1) [2 full waves on 32-core B70, 0 straggler wave] or legacy (65, 1, 1),
+//     Local: (256, 1, 1) [N = 257, K % 128 == 0]
 // =========================================================================
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_router_gemv_topk8_m1(
@@ -10867,7 +10868,8 @@ kernel void qwen4_router_gemv_topk8_m1(
     global ushort*       restrict x_rot_out,     // [1, K] BF16 rotated or 0
     const int K
 ) {
-    const int wg    = (int)get_group_id(0);      // 0..64
+    const uint nwg  = (uint)get_num_groups(0);   // 64 (2-wave optimal) or legacy 65
+    const int wg    = (int)get_group_id(0);      // 0..63 (or 0..64)
     const int sg    = (int)get_sub_group_id();   // 0..15
     const int lane  = (int)get_sub_group_local_id();
     const int r_loc = sg >> 3;                   // 0..1
@@ -10875,6 +10877,7 @@ kernel void qwen4_router_gemv_topk8_m1(
 
     local float slm0[2][8];
     local float slm1[2][8];
+    local float slm_sh[8];
 
     if (wg < 64) {
         const int col0 = wg * 4 + r_loc;
@@ -10929,28 +10932,38 @@ kernel void qwen4_router_gemv_topk8_m1(
             router_logits[col1] = intel_convert_bfloat16_as_ushort(s1);
             atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
         }
-    } else {
-        if (r_loc == 0) {
-            global const ushort* wrs = W + 256L * K;
-            float ash = 0.0f;
-            for (int k = ksg * 128; k < K; k += (8 * 128)) {
-                ushort8 xv  = intel_sub_group_block_read_us8(X + k);
-                ushort8 wvs = intel_sub_group_block_read_us8(wrs + k);
-                ash = fma(intel_convert_as_bfloat16_float(xv.s0), intel_convert_as_bfloat16_float(wvs.s0), ash);
-                ash = fma(intel_convert_as_bfloat16_float(xv.s1), intel_convert_as_bfloat16_float(wvs.s1), ash);
-                ash = fma(intel_convert_as_bfloat16_float(xv.s2), intel_convert_as_bfloat16_float(wvs.s2), ash);
-                ash = fma(intel_convert_as_bfloat16_float(xv.s3), intel_convert_as_bfloat16_float(wvs.s3), ash);
-                ash = fma(intel_convert_as_bfloat16_float(xv.s4), intel_convert_as_bfloat16_float(wvs.s4), ash);
-                ash = fma(intel_convert_as_bfloat16_float(xv.s5), intel_convert_as_bfloat16_float(wvs.s5), ash);
-                ash = fma(intel_convert_as_bfloat16_float(xv.s6), intel_convert_as_bfloat16_float(wvs.s6), ash);
-                ash = fma(intel_convert_as_bfloat16_float(xv.s7), intel_convert_as_bfloat16_float(wvs.s7), ash);
-            }
-            float rs = sub_group_reduce_add(ash);
-            if (lane == 0) slm0[0][ksg] = rs;
-        } else if (x_rot_out != 0) {
-            // 8 otherwise-idle SGs in WG 64 compute Sign x FWHT-128 of X in parallel with WGs 0..63!
+    }
+
+    // Shared-expert scalar gate row 256 + Sign x FWHT-128 of X:
+    //   - 64-WG mode (nwg == 64): folded into WG 0 (row 256, exact s8_m1 K-order) and sg == 8 across
+    //     WGs 0..(K/128-1) (1 block per WG from L1-hot X) — eliminates the 65th straggler WG!
+    //   - Legacy 65-WG mode (nwg == 65): runs on WG 64 identically to before.
+    const int is_64 = (nwg == 64u);
+    const int do_sh_row = is_64 ? (wg == 0) : (wg == 64);
+    if (do_sh_row && r_loc == 0) {
+        global const ushort* wrs = W + 256L * K;
+        float ash = 0.0f;
+        for (int k = ksg * 128; k < K; k += (8 * 128)) {
+            ushort8 xv  = intel_sub_group_block_read_us8(X + k);
+            ushort8 wvs = intel_sub_group_block_read_us8(wrs + k);
+            ash = fma(intel_convert_as_bfloat16_float(xv.s0), intel_convert_as_bfloat16_float(wvs.s0), ash);
+            ash = fma(intel_convert_as_bfloat16_float(xv.s1), intel_convert_as_bfloat16_float(wvs.s1), ash);
+            ash = fma(intel_convert_as_bfloat16_float(xv.s2), intel_convert_as_bfloat16_float(wvs.s2), ash);
+            ash = fma(intel_convert_as_bfloat16_float(xv.s3), intel_convert_as_bfloat16_float(wvs.s3), ash);
+            ash = fma(intel_convert_as_bfloat16_float(xv.s4), intel_convert_as_bfloat16_float(wvs.s4), ash);
+            ash = fma(intel_convert_as_bfloat16_float(xv.s5), intel_convert_as_bfloat16_float(wvs.s5), ash);
+            ash = fma(intel_convert_as_bfloat16_float(xv.s6), intel_convert_as_bfloat16_float(wvs.s6), ash);
+            ash = fma(intel_convert_as_bfloat16_float(xv.s7), intel_convert_as_bfloat16_float(wvs.s7), ash);
+        }
+        float rs = sub_group_reduce_add(ash);
+        if (lane == 0) slm_sh[ksg] = rs;
+    } else if (x_rot_out != 0 && r_loc == 1) {
+        const int do_rot = is_64 ? (ksg == 0) : (wg == 64);
+        if (do_rot) {
             const int n_blks = K >> 7;
-            for (int blk = ksg; blk < n_blks; blk += 8) {
+            const int blk0   = is_64 ? wg : ksg;
+            const int bstep  = is_64 ? 64 : 8;
+            for (int blk = blk0; blk < n_blks; blk += bstep) {
                 const int rbase = blk << 7;
                 ushort8 xraw = intel_sub_group_block_read_us8(X + rbase);
                 float rv[8];
@@ -10963,14 +10976,15 @@ kernel void qwen4_router_gemv_topk8_m1(
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) yr[j * 16 + lane] = intel_convert_bfloat16_as_ushort(rv[j]);
             }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (sg == 0 && lane == 0) {
-            float ssh = slm0[0][0] + slm0[0][1] + slm0[0][2] + slm0[0][3]
-                      + slm0[0][4] + slm0[0][5] + slm0[0][6] + slm0[0][7];
-            router_logits[256] = intel_convert_bfloat16_as_ushort(ssh);
             atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
         }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (do_sh_row && sg == 0 && lane == 0) {
+        float ssh = slm_sh[0] + slm_sh[1] + slm_sh[2] + slm_sh[3]
+                  + slm_sh[4] + slm_sh[5] + slm_sh[6] + slm_sh[7];
+        router_logits[256] = intel_convert_bfloat16_as_ushort(ssh);
+        atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sg != 0) return;
@@ -10979,7 +10993,7 @@ kernel void qwen4_router_gemv_topk8_m1(
     if (lane == 0) {
         uint old = atomic_fetch_add_explicit((volatile global atomic_uint*)cnt, 1u,
                                              memory_order_acq_rel, memory_scope_device);
-        if (old == 64u) {
+        if (old == nwg - 1u) {
             atomic_store_explicit((volatile global atomic_uint*)cnt, 0u,
                                   memory_order_relaxed, memory_scope_device);
             is_last = 1;

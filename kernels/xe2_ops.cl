@@ -360,6 +360,10 @@ kernel void NAME(                                                               
     int row_splits;                                                                                 \
     if (sliding_window > 0) {                                                                       \
         row_splits = (pos < 128) ? 1 : 16;                                                          \
+    } else if ((N_VEC) == 1) {                                                                      \
+        /* D=128 split ladder matching llama_split_bucket_for_pos and attn_gqa_slm_bf16_d128. */    \
+        row_splits = (pos < 128) ? 1 : ((pos < 1024) ? 16 : ((pos < 4096) ? 32 :                    \
+                     ((pos < 16384) ? 64 : 128)));                                                  \
     } else {                                                                                        \
         row_splits = (pos < 128) ? 1 : ((pos < 2048) ? 8 : ((pos < 8192) ? 16 :                     \
                      ((pos < 32768) ? 32 : ((pos < 65536) ? 64 : 128))));                           \
