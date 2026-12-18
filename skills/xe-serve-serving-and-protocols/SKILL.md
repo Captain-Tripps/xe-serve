@@ -17,7 +17,7 @@ All protocols converge into one validated pipeline (`prepare_openai_request` →
 | Tools & reasoning | `src/proto_common.hpp`, `src/gemma_tool_format.hpp`, `src/tokenizer.{hpp,cpp}` | Incremental `ToolCallStreamParser`, `ReasoningSplitter`, `PromptReasoning`, `partial_tag_suffix`. |
 | Thinking budgets | `src/thinking_budget.hpp` | `--thinking-token-budget` + `--thinking-budget-message default|<text>|none` (and JSON aliases). |
 | Structured output | `src/structured_output.{hpp,cpp}`, `src/structured_speculative.hpp` | Shared `JsonGrammar` DFA/`CachedMask` cache, opt-in `XE_STRUCTURED_SPEC=1` Agentic Turbo (`M <= 8`). |
-| Schedulers & gate | `src/main.cpp` (`Qwen4BatchScheduler`), `src/http_worker_pool.hpp` (`GpuRequestGate`) | Zero-stall `--prefill-layer-slice N` on single-GPU Qwen4 (`~9×` lower `p99 TBT`). *Target (`v0.17.0`):* `DenseBatchScheduler` for multi-slot `Llama`/`Inkling-2`. |
+| Schedulers & gate | `src/main.cpp` (`Qwen4BatchScheduler`), `src/dense_batch_scheduler.hpp` (`DenseBatchScheduler`), `src/http_worker_pool.hpp` (`GpuRequestGate`) | Zero-stall `--prefill-layer-slice N` on single-GPU Qwen4 (`~9×` lower `p99 TBT`), `DenseBatchScheduler` for multi-slot `Llama` (`C=1..32`) and `Inkling-2` (`C=1..16`), and FIFO `GpuRequestGate`. |
 | Telemetry & bench | `src/http_metrics.hpp`, `src/http_observability.hpp`, `src/queue_wait_stats.hpp`, `tools/xe_release_bench.py` | Prometheus `/metrics`, cache-miss inspector, `X-Xe-*` headers, `--log-requests`. |
 
 ## 2. Anti-`408` hardening, `15s` SSE keep-alive & request gate
@@ -27,7 +27,7 @@ All protocols converge into one validated pipeline (`prepare_openai_request` →
 - **Pre-header validation:** every client-input check runs in `prepare_openai_request` and returns real HTTP **400** (wrong JSON types, out-of-range sampling, bad grammar, tool schema errors, `prompt > max_seq` or `> kv_pool_capacity_tokens`, `n`/`best_of != 1`, `echo`, `suffix`, unsupported `logit_bias`, legacy `functions`). Parse request bodies with `JsonParser::parse_document`; check `--api-key` (401) before buffering body. Clamp `max_tokens` to remaining room (`finish_reason: "length"`).
 - **Post-header errors:** emit one protocol error event (`data: {"error":...}` with no `[DONE]`, `event: error`, or `response.failed`) and increment `xe_serve_requests_failed_total`.
 - **Mid-prefill cancellation:** DeepSeek-V4.1 and GLM-5.3 poll client disconnect at layer boundaries and abort cleanly instead of finishing the full prompt.
-- **`GpuRequestGate` (`src/http_worker_pool.hpp`):** serializes single-sequence engines via mutex+CV (`200 ms` wait checking `stop()` / `peer_disconnected(fd)`). *Target (`v0.17.0`):* zero-poll strict **FIFO** `GpuRequestGate` queue to eliminate wake jitter and starvation under contention.
+- **`GpuRequestGate` (`src/http_worker_pool.hpp`):** serializes single-sequence engines via a strict **FIFO** waiter queue with clean shutdown wake and client-disconnect cancellation (`peer_disconnected(fd)`), eliminating wake jitter and starvation under contention.
 
 ## 3. Reasoning tags, multi-effort & thinking budgets (all 9 families)
 

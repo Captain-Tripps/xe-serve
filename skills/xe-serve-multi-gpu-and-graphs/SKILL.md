@@ -20,16 +20,16 @@ Multi-GPU and graph replay are correctness systems built on fixed memory pointer
 
 ## 2. Universal `1× → N×` multi-GPU modes
 
-Use `--devices <id0,id1,...|all>` *(Target `v0.17.0`: `--devices auto` topology-aware clique auto-selection)* to bind exact GPUs. Never hardcode a 2-GPU cap on any new engine:
+Use `--devices <id0,id1,...|all|auto>` (`src/device_topology.hpp`: physical Level-Zero ordinals, topology-aware homogeneous clique auto-selection for `--tp`, P2P preference, and `>15%` VRAM mismatch rejection) to bind exact GPUs. Never hardcode a 2-GPU cap on any new engine:
 
-| Mode | Supported engines (at `c777642`) | When to pick |
+| Mode | Supported engines (`v0.17.0`+) | When to pick |
 |---|---|---|
 | **Homogeneous `--tp 2`** | **Qwen4 (`qwen4_moe`, `qwen4_exp` / `Qwen3.8-180B`)**, **Qwen3.5/3.8 Hybrid**, **Mistral 5 / NemoChonk** | Identical fast GPUs (`2× B580`, `2× B60`, `2× B70`) holding model 100% resident. Combined GDDR6 bandwidth (`2×`) beats `--pp` on latency/decode. |
 | **Heterogeneous / N-stage `--pp auto`** (`2..8` GPUs) | **Qwen4 MoE**, **DeepSeek-V4.1-Flash**, **GLM-5.3-Flash**, **Mistral 5 / NemoChonk** | Mixed-VRAM or multi-slot/PCIe4 `x4` rigs (e.g. `2× B70 + 1× B580` unified `76 GB`): `--pp` transfers only **`~8–16 KiB/tok`** across stage boundaries instead of full per-layer TP collectives! |
 | **Pure Expert Parallelism `--ep 2`** | **DeepSeek-V4.1-Flash**, **GLM-5.3-Flash** | Splits routed experts `50/50` across 2 GPUs; removes PP bubble and wins `16K–32K` prefill (excludes `--pp > 1`). |
 | **Dual-server split fleet** | Any model pair | Run two independent servers on mixed rigs (e.g. `--devices 0,1` on `2× B70` + `--devices 2` on `1× B580`) to serve a giant model alongside a fast resident coding/draft model with zero cross-GPU stall. |
 
-**Target (`v0.17.0`) heterogeneous `--pp auto` weighting:** evolve `pp_capacity_bounds` from VRAM-only cuts to **VRAM + bandwidth + head-weighted** stage placement so slower/narrower GPUs (e.g. PCIe4 `x4` B580 beside `2× B70`) receive balanced memory and compute loads, plus automatic clique selection for `--devices auto`.
+**Heterogeneous `--pp auto` weighting (`v0.17.0`, `src/qwen4_pp_split.hpp`):** stage placement balances **VRAM + GDDR6 bandwidth + heavy endpoints (`lm_head`/MTP)** so slower/narrower GPUs (e.g. PCIe4 `x4` B580 beside `2× B70`) sit on proportional interior layer slices while stronger GPUs anchor endpoints.
 
 ## 3. Homogeneous `--tp 2` invariants
 
@@ -38,7 +38,7 @@ Use `--devices <id0,id1,...|all>` *(Target `v0.17.0`: `--devices auto` topology-
 - **Fused MoE reduce + INT8 RS quant (`qwen4_moe_reduce_add_shared_inv_w_rs_i8_bf16`):** must reside in `-cl-fp32-correctly-rounded-divide-sqrt` (`qwen4_ops.cl`) for `0-ULP` parity (`XE_NO_TP_RS_FUSE=1` rollback).
 - **TP=2 overlap safety:** record all ranks before submitting any rank. On `!use_full_overlap`, compute `nk.qsa0` from `next_end1` before swapping `active_stage_bank_`. Use `std::jthread` with explicit `.join()` and RAII `StateGuard` around bank mutations (`XE_NO_BCS_REPLAY=1`, `XE_NO_TP_GATHER_OVERLAP=1`, `XE_NO_TP_PRERECORD=1`).
 - **TP=2 MTP parity (`#159`):** keep `Qwen3.8` / `Qwen4` TP2 MTP logging honest (`prefill=all-reduce (MTP reads every prompt row)`) and preserve `ndiff = 0` parity against serial greedy. Note `XE_EXL3_DENSE_I8=0` restores exact 1-GPU ↔ TP=2 token identity on long EXL3 generations.
-- **Batched DFlash-2 / Glimpse on `--tp 2`:** `XE_DFLASH_TP=1` shards drafter Q/K/V/gate/up column-parallel and o/down row-parallel (`df_partition_compact_head` + deterministic `df_merge_vocab_topk`, `B=16` fails closed on 8-row AR slots); without it, rank 0 drafts with zero cross-GPU traffic. *Target (`v0.17.0`):* full multi-slot batched DFlash-2/Glimpse swarm across `--tp 2`.
+- **Batched DFlash-2 / Glimpse on `--tp 2` (`v0.17.0`):** resident multi-slot batched DFlash-2/Glimpse swarm (`2..16` slots, shared-weight per-slot drafters) is **enabled by default** on `--tp 2` (`XE_NO_TP2_SWARM=1` rollback). `XE_DFLASH_TP=1` optionally shards drafter Q/K/V/gate/up column-parallel and o/down row-parallel (`df_partition_compact_head` + deterministic `df_merge_vocab_topk`, `B=16` fails closed on 8-row AR slots); without it, rank 0 drafts with zero cross-GPU traffic.
 - **`--tp-ratio`:** only symmetric `1:1` executes today; asymmetric ratios fail closed before load.
 
 ## 4. Pipeline parallelism (`--pp auto`) & direct P2P hand-off
@@ -56,7 +56,7 @@ Use `--devices <id0,id1,...|all>` *(Target `v0.17.0`: `--devices auto` topology-
 - **Independent drafter replay:** `Qwen4DFlash2::use_graph_` stays decoupled from target `use_graph_replay_` (honors `--no-graph` / `XE_NO_GRAPH=1` / `XE_DFLASH_NO_GRAPH=1`) so drafter graphs stay ON under MoE cache, `--pp`, and `XE_ADAPTIVE_K_U=1`.
 - **Eviction & exception safety:** `make_room_for_graph` waits for submission retirement before destroying any list. Partial recording failure destroys partial lists and clears transient state before rethrowing.
 - **Replay bypasses:** `ts_enabled_` profiling, image-dependent MRoPE, host-dependent MoE cache routing, or `imm_dirty_` (sync before replay).
-- **In-graph sampled top-K replay:** keep sampling candidates on GPU via `read_top64_and_mass` (1 compact D2H per step on `M == 1`). *Target (`v0.17.0`):* single-sync in-graph top-K sampling inside recorded decode replay.
+- **In-graph sampled top-K replay (`v0.17.0`):** single-sync `M == 1` recorded command lists record `topk_s1/s2` (+ `mass_s1/s2`) and compact `512 B` pinned D2H directly inside the graph across Qwen4, Llama, Gemma-4, and Inkling-2 (`2 → 1` host syncs/tok, zero full-vocab D2H).
 - **Multi-slot XMX attention (`qwen4_ms_attn_gqa_xmx_d256_s1`):** `256-GRF` (`0 B` spill; `128-GRF` spilled `7,296 B`), `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE`, exact across bucket `0`, bucket `1`, and mixed `0+1` (`C=8/16/32` == `C=1`). `MultiSlotGraphKey` includes `M`, flags, every slot ID, and every row's depth bucket.
 
 ## 6. Runtime dispatch, `BCS1` & bounded waits

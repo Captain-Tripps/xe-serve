@@ -17,7 +17,7 @@ Speculation is strictly a proposal system. Target verification owns every emitte
 | **Layer-45 NextN MTP + SoloSpec** | `src/glm5_spec.hpp`, `src/glm5_mtp_seq.hpp` | GLM-5.3-Flash (`--mtp-k 0..4`, `XE_GLM5_SOLOSPEC=auto|1|0`). Keep `--mtp-k 2` and `XE_GLM5_MTP_CONF=0.0` at `T=1.0` on offload. |
 | **Depth-3 MoE MTP** | `src/nemochonk_model.*` | Mistral 5 / NemoChonk built-in `--mtp-k 3` (`shortcut_moe` on Nano, dense-latent MoE on Flash) with default-ON small-M grouped verify. |
 | **DSpark** | `src/inkling2_dspark.*`, `src/deepseek_v41_model.*` | Inkling-2 (`--dspark 1..7`) and DeepSeek-V4.1 (`--dspark 5` optimal on offload; never `10` on `64 GB` RAM). |
-| **Suffix / Echo Lookup** | `src/drafter.hpp` (`SuffixDrafter`) | Zero-VRAM exact n-gram lookup (FNV-1a + exact token compare). *Target (`v0.17.0`):* bounded O(1) open-addressed table replacing `std::unordered_map` to eliminate per-token heap churn. |
+| **Suffix / Echo Lookup** | `src/drafter.hpp` (`SuffixDrafter`) | Zero-VRAM exact n-gram lookup (FNV-1a + exact token compare) using a bounded O(1) open-addressed table (zero per-token heap churn). |
 | **Adaptive K & locality** | `src/qwen4_adaptive_k.hpp` | Exact stopping rule (`M=2..16`); opt-in `XE_ADAPTIVE_K_U=1` prices verify rows by device-side 16-byte expert-union popcount (`ρ`). |
 | **Agentic Turbo (structured)** | `src/structured_speculative.hpp` | Opt-in `XE_STRUCTURED_SPEC=1` exact forced-run jump-forward (`|A| == 1`, `M <= 8`, exact RNG sync). |
 | **Universal clamp & backoff** | `src/spec_adaptive_backoff.hpp`, `src/qwen4_spec_commit.hpp` | Pre-commit `clamp_spec_accepted_tokens()` (`#189`) + history-only `SpecAdaptiveBackoff` (`XE_SPEC_NO_BACKOFF=1`). |
@@ -37,7 +37,7 @@ Speculation is strictly a proposal system. Target verification owns every emitte
 
 - **Independent drafter graph replay:** keep `Qwen4DFlash2::use_graph_` decoupled from target `use_graph_replay_` (honoring `--no-graph` / `XE_NO_GRAPH=1` / `XE_DFLASH_NO_GRAPH=1`) so drafter graphs stay recorded under MoE cache, `--pp`, and `XE_ADAPTIVE_K_U=1`.
 - **Compact draft head:** never ship a `2 GB` full-vocab BF16 draft head; use `dflash_vocab_map.i32` (`tools/build_dflash_vocab_map.py`, `--dflash-vocab-map auto`) or `compact-int8-inplace` (`xedraft_config` / `dspine_config` fail-closed allowlists).
-- **`--tp 2` DFlash-2 / Glimpse:** `XE_DFLASH_TP=1` shards Q/K/V/gate/up column-parallel and o/down row-parallel (`df_partition_compact_head` + deterministic `df_merge_vocab_topk`; `B=16` fails closed on 8-row AR slots). Without it, rank 0 drafts with zero cross-GPU traffic. *Target (`v0.17.0`):* full batched DFlash-2/Glimpse swarm across `--tp 2`.
+- **`--tp 2` DFlash-2 / Glimpse (`v0.17.0`):** resident multi-slot batched DFlash-2/Glimpse swarm (`2..16` slots) is enabled by default on `--tp 2` (`XE_NO_TP2_SWARM=1` rollback). `XE_DFLASH_TP=1` optionally shards Q/K/V/gate/up column-parallel and o/down row-parallel (`df_partition_compact_head` + deterministic `df_merge_vocab_topk`; `B=16` fails closed on 8-row AR slots); without it, rank 0 drafts with zero cross-GPU traffic.
 - **Know `K`, `M`, and `C`:** `K` = draft tokens, `M` = verify batch rows (`K+1` single-slot), `C` = concurrent slots. Batched verify multiplies rows (`C × (K+1)`); always disclose all three.
 - **Draft acceptance is diagnostic only:** never substitute acceptance rate for `ndiff = 0` parity or real-sampling E2E `tok/s`.
 - **NemotronH `serve --dflash`:** wired directly into `serve` (`run_nemotron_h_dflash_session`); use only when acceptance `> ~25%`.

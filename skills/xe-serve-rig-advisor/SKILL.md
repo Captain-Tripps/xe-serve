@@ -50,7 +50,7 @@ On mixed-card rigs where one card sits on narrower PCIe (e.g. PCIe4 `x4`), choos
 
 | Pattern | Command Pattern | Why it wins |
 |---|---|---|
-| **Unified `76 GB` `--pp auto`** | `--pp auto --devices 0,1,2 --max-seq 131072` | `--pp` transfers only **`~8–16 KiB/tok`** across stage boundaries, avoiding PCIe4 `x4` TP collective stalls. *(Target `v0.17.0`: VRAM + bandwidth + head-weighted cuts automatically balance the B580 stage.)* |
+| **Unified `76 GB` `--pp auto`** | `--pp auto --devices 0,1,2 --max-seq 131072` | `--pp` transfers only **`~8–16 KiB/tok`** across stage boundaries, avoiding PCIe4 `x4` TP collective stalls; VRAM + bandwidth + endpoint-weighted cuts automatically balance the B580 stage while stronger cards anchor endpoints. |
 | **Dual-server split fleet** | Server A: `--devices 0,1 --port 8000` (`2× B70`, `64 GB`)<br>Server B: `--devices 2 --port 8001` (`1× B580`, `12 GB`) | Serves a giant model (`NemoChonk Nano 95B --tp 2`, `DeepSeek-V4.1`, `GLM-5.3`, or `Qwen3.8-180B --tp 2`) on `2× B70` alongside a fast resident coding/utility model (`Qwen4-35B-A3B EXL3 3.65` or `Gemma-4 12B`) on the `B580` with zero cross-GPU contention. |
 
 ## Step 4 — Model × Rig Decision Matrix (All 9 Families)
@@ -125,7 +125,7 @@ xe-serve serve --model ~/models/Qwen4-35B-A3B-exl3-4.17 --ngram-table $PLE/ngram
 | **Qwen3.8 `27B`** (EXL3 / Hybrid) | `1× B60/B65/B70` | `xe-serve serve --model <dir> --exl3-prefill-dtype auto --kv-quant int8 --prefix-cache --max-seq 131072 --port 8000` | INT8 L2-Strip auto (`2,561` prefill / `28.99` decode at `4K` `1× B70`). |
 | **Gemma-4 `E4B/12B/26B/31B`** | `10–32 GB` (`12B` EXL3 fits `B570`!) | `xe-serve serve --model <dir> --dflash <drafter> --dflash-k 4 --kv-dtype bf16-shared --prefix-cache --max-seq 32768 --port 8000` | Exact FP16 L2-Strip auto on `12B`; standalone enables Tier-2 COW prefix cache. |
 | **NemotronH `30B-A3B`** | `1× B70` (`32 GB`) | `xe-serve serve --model <dir> --dflash <drafter> --dflash-k 7 --port 8000` *(CLI also supported)* | Single GPU, single sequence; **`serve --dflash` wired**. Use `--dflash` only above `~25%` acceptance. |
-| **Llama-3.1/3.3 (`8B`+) & Inkling-2** | `10–32 GB` | `xe-serve serve --model <dir> --exl3-prefill-dtype auto --kv-quant int8 --prefix-cache --max-seq 131072 --port 8000` *(Inkling-2: `--dspark 5 --max-seq 32768`)* | *Target (`v0.17.0`):* pass `--max-concurrent` via `DenseBatchScheduler` for multi-slot `Llama`/`Inkling-2` serving. |
+| **Llama-3.1/3.3 (`8B`+) & Inkling-2** | `10–32 GB` | `xe-serve serve --model <dir> --exl3-prefill-dtype auto --kv-quant int8 --prefix-cache --max-seq 131072 --port 8000` *(Inkling-2: `--dspark 5 --max-seq 32768`; multi-slot: `--max-concurrent 4..32`)* | Multi-slot `--max-concurrent > 1` runs `DenseBatchScheduler` (`Llama C=1..32`, `Inkling-2 C=1..16`). |
 
 ## Step 5 — Verify Before Recommending
 

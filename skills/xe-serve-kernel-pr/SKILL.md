@@ -26,7 +26,7 @@ Use this sequence for any OpenCL kernel, launch geometry, command-list replay, o
 | **Decode `ALU1` vs GDDR6 budget** | **Pro B60** (`bmg_g21`, `20 Xe @ 2.40 GHz`, `456 GB/s`) is tightest on dequant ALU: `3.37` pin / `3.92` sustained `ALU1` ops/wt at `2.0 bpw` (vs B70 `4.72`/`5.46`). Use explicit `ushort` (`16×32`) `mul` (never 3-cycle `u32×u32`), 1-cycle `dp4a` (`dot_acc_sat`), and zero SLM LUTs. |
 | **INT8 XMX unpack hiding** | On `256-GRF`, `128M × 16N/SG` unpacks half as many weights/lane per 256-clock INT8 DPAS step as `64M × 32N/SG`, doubling `ALU1` budget from `2.00` to `4.00 ops/wt` (`0 B` spill). |
 | **IGC `dot_acc_sat` hazard** | Enforced by static gate 15 in `tests/audit_static.py`: avoid non-uniform `uchar4` `dot_acc_sat` patterns that trigger IGC miscompiles. |
-| **Shared OpenCL header** | *Target (`v0.17.0`):* consolidate shared Xe2 helpers/constants into `kernels/xe2_common.h` instead of duplicating bit-unpack/DPAS macros across `.cl` files. |
+| **Shared OpenCL header** | Consolidate shared Xe2 helpers/constants into `kernels/xe2_common.h` (`xe2_f32_to_bf16_rne`, `xe2_fwht128_sg16`, `xe2_dpas_s4_s4_8x8_k64`; hashed by `install.sh` alongside `kernels/*.cl`) instead of duplicating bit-unpack/DPAS macros across `.cl` files. |
 | **Exactness & ABI** | Subgroup size, kernel signature, and reduction order are ABI. Never reorder NemotronH `add_rmsnorm_bf16` (flips near-tied MoE routing). Fuse TP INT8 block-128 quant only inside `-cl-fp32-correctly-rounded-divide-sqrt` modules (`qwen4_ops.cl`). Recombine INT8 digit DPAS above `K > 1024` in exact 64-bit `((long)c_hi << 8) + (long)c_lo`. |
 
 ## 3. Lean `-D<MOD>_DECODE128_ONLY` twins & dynamic kernel manifest
@@ -38,7 +38,7 @@ Do **not** hardcode historical module/file counts inside kernel PR checklists. T
 python3 tests/test_kernel_manifest.py
 ```
 
-At `v0.16.1`+, `KERNEL_STEMS` tracks **`35` required + `2` optional modules** (`105` required / `111` total files across `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`). Rules:
+At `v0.17.0`+, `KERNEL_STEMS` tracks **`35` required + `3` optional modules** (`105` required / `114` total files across `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`). Rules:
 
 - **Hard `0 B` spill gate:** every dispatched kernel must compile with `0 B` spill on **both** `bmg_g21` and `bmg_g31`, and pass load-time `zeKernelGetProperties().spillMemSize == 0` (`src/kernel_spill_gate.hpp`; `XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
 - **Lean twins:** guard prefill-only kernels out of `*_decode128` builds with `-D<MOD>_DECODE128_ONLY` so AOT packs stay compact and parallel `ocloc` builds stay fast.

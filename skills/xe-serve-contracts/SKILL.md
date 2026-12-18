@@ -69,7 +69,7 @@ Every dispatched kernel must compile with **0 B spill on both `bmg_g21` and `bmg
 14. `README.md` structure hygiene (`<= 200` lines, Cascadia signpost `<= 35`, Quick Start `<= 50`, no changelog walls).
 15. IGC `dot_acc_sat` compiler-bug regression check.
 
-**Target `v0.17.0` `G1–G8` gate checklist** *(apply on every engine/runtime PR; enforce in CI as checks land)*:
+**Shipped `v0.17.0` `G1–G8` gate checklist** *(enforced in `tests/audit_static.py`, `tests/test_engine_parity_matrix.py`, `tests/test_hot_path_zero_alloc_cpu.cpp`, and `tests/test_kernel_spill_gate.py`)*:
 
 | Gate | Requirement |
 |---|---|
