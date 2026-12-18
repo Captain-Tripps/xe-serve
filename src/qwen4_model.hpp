@@ -1094,8 +1094,9 @@ public:
 
     // QSA scratch
     void* d_qkv_gate_ = nullptr;    // [M, 9216] BF16
-    void* d_lora_h_ = nullptr;      // [M, 64] FP32 LoRA hidden scratch (allocated only when --lora is active)
-    bool  has_lora_ = false;          // runtime PEFT LoRA active (--lora)
+    void* d_lora_h_ = nullptr;      // [M, lora_max_rank_] FP32 LoRA hidden scratch (allocated only when --lora is active)
+    int   lora_max_rank_ = 0;       // max active LoRA rank across loaded projections and lm_head (1..128)
+    bool  has_lora_ = false;        // runtime PEFT LoRA active (--lora with non-zero effective scale)
     // lm_head LoRA (--lora with an lm_head pair): A [rank, H] and BT [rank, V] FP32 on device. Rank 0 = no delta,
     // and enqueue_lm_head then launches exactly the kernels it launched before this feature existed.
     void* lm_lora_a_  = nullptr;
@@ -1894,10 +1895,12 @@ private:
     // QSA top-512 over `rows` score rows of `score_stride` floats (the stride the score kernel used).
     void launch_qsa_topk512(void* scores, void* positions, void* sel, int rows, int score_stride);
     void launch_lora_gdn_in(const Q4LayerWeights& lw, const void* x, int M);
+    void launch_lora_gdn_ab(const Q4LayerWeights& lw, const void* x, int M);
     void launch_lora_attn_out(const Q4LayerWeights& lw, void* out, int M);
     void launch_lora_gdn_out(const Q4LayerWeights& lw, void* out, int M);
     void launch_lora_shared_gu(const Q4LayerWeights& lw, const void* x, int M);
     void launch_lora_shared_down(const Q4LayerWeights& lw, void* dst, int M);
+    void launch_lora_moe_out(const Q4LayerWeights& lw, void* out, int M);
     // QSA shape of the staged step; `replayable` is the form recorded into a cached command list.
     Q4QsaChunkShape step_qsa_shape(int M, int bucket, bool replayable, bool is_verify) const {
         const int max_g = (max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio;
