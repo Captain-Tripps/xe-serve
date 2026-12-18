@@ -9,8 +9,8 @@
 // Kernel pack this binary is built for. Keep equal to KERNEL_PACK_VERSION / KERNELS_SHA256 in
 // install.sh (tests/audit_static.py enforces it). The binary does not verify the pack at runtime;
 // these values describe the compatible pack, not the files on disk.
-#define XE_SERVE_KERNEL_PACK_VERSION "v0.16.0"
-#define XE_SERVE_KERNEL_PACK_SHA256 "426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899"
+#define XE_SERVE_KERNEL_PACK_VERSION "v0.16.1"
+#define XE_SERVE_KERNEL_PACK_SHA256 "91487e82e8723971c4a2924fc89399427a8b77d68f7de2b1da08735061e03158"
 #define XE_SERVE_KERNEL_PACK_SCHEMA 1
 
 // Frozen HTTP API major version and the feature bits --version reports. Removing or renaming an

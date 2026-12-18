@@ -124,15 +124,15 @@ void test_l0_runtime_routing() {
 
     const std::string bcs = function_body(cpp, "void L0Runtime::sync_bcs()");
     CHECK(!bcs.empty(), "sync_bcs body found");
-    CHECK(count_of(bcs, "host_wait(") == 2, "sync_bcs routes both the copy list and the replay queue through host_wait()");
+    CHECK(count_of(bcs, "host_wait(") >= 2, "sync_bcs routes copy list(s) and the replay queue through host_wait()");
     CHECK(bcs.find("UINT64_MAX") == std::string::npos, "sync_bcs has no hardcoded blocking wait");
 
     const std::string launch = function_body(hpp, "void launch(ze_kernel_handle_t k,");
     CHECK(!launch.empty(), "launch() body found");
-    CHECK(launch.find("group_size_cache_.find(k)") != std::string::npos &&
-              launch.find("group_size_cache_.find(k)") < launch.find("ze_check(zeKernelSetGroupSize"),
+    CHECK(launch.find("kernel_dispatch_cache_[k]") != std::string::npos &&
+              launch.find("kernel_dispatch_cache_[k]") < launch.find("ze_check(zeKernelSetGroupSize"),
           "launch() checks the cached group size before zeKernelSetGroupSize");
-    CHECK(hpp.find("group_size_cache_;") != std::string::npos, "group size cache member declared");
+    CHECK(hpp.find("kernel_dispatch_cache_;") != std::string::npos, "kernel dispatch cache member declared");
 }
 
 void test_xmx_small_and_kernels() {

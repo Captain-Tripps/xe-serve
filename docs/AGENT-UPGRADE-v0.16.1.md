@@ -1,7 +1,7 @@
 # Agent Upgrade Guide — `xe-serve v0.16.1`
 
-> **New kernel pack required (`nemochonk_ops` + `nemochonk_ops_decode128`, `0 B` spill on `bmg_g21` & `bmg_g31`).**
-> Run `./install.sh --install-bin` (or `bash kernels/build_all.sh` locally with `ocloc`) to install the updated `v0.16.1` kernel pack alongside the new Mistral 5 / NemoChonk engine.
+> **New lean 0-spill kernel pack required (`xe-serve-kernels-v0.16.1.tar.gz`, SHA-256 `91487e82e8723971c4a2924fc89399427a8b77d68f7de2b1da08735061e03158`):** `105` required files (`35` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`; `111` files total with optional `qwen3_verify_shared_kv` and `xe2_ops_decode128`; `0 B` spill on `bmg_g21` & `bmg_g31`; `49 MiB` after dead-kernel pruning).
+> Run `./install.sh --install-bin` (or `bash kernels/build_all.sh` locally with `ocloc`) to install the updated `v0.16.1` kernel pack alongside the Mistral 5 / NemoChonk engine and universal Xe2/XMX upgrades.
 
 ---
 
@@ -64,6 +64,12 @@ xe-serve serve --model ~/models/NemoChonk.2026.Flash.422BA24B.MXFP4-MiSTRAL \
 - **Eliminates spurious `408 Request Timeout` on large agent prompts over WiFi / busy LANs:** raised default `--header-timeout` (`15s -> 60s`), `--keep-alive-timeout` (`15s -> 60s`), socket `SO_RCVTIMEO`/`SO_SNDTIMEO` (`30s -> 60s`), and HTTP read buffer (`4 KiB -> 64 KiB`), and enabled Linux TCP `SO_KEEPALIVE` (`TCP_KEEPIDLE=30`, `TCP_KEEPINTVL=10`, `TCP_KEEPCNT=3`).
 - **Faster & safer SSE keep-alive heartbeats:** lowered default `--sse-keep-alive-interval` (`30s -> 15s`) so proxies and SDKs stay alive during long `30K–128K` prefills, and hardened partial non-blocking heartbeat writes so momentary WiFi backpressure drains cleanly instead of shutting down the stream.
 - **Per-layer mid-prefill abort checks** on DeepSeek-V4.1-Flash and GLM-5.3-Flash (`--pp 1/2`): if a client disconnects or retries mid-prefill, the GPU stops at the next layer boundary instead of grinding through the full prompt.
+
+### 3. Universal Xe2/XMX MBU Gains, Thinking-Budget Cue & Community PRs
+- **Qwen4 EXL3 (`1× B70`, `ndiff = 0`):** paired unequal QKV+Z `b10` projections + GDN M1 EXL3 unblocking + `b10` L2-Strip prefill (`-150` launches/token; `+13.0%–17.8%` prefill, `+4.0%–4.5%` decode) and cached-MoE route overlap ON by default (`+3.8%` in `11.2 GiB` VRAM-cap sim on B70).
+- **Universal 128-GRF SLM GQA FlashDecoding & Qwen3.8 fused GDN M1 (`xe2_ops_decode128`, `0 B` spill):** `2.02×–3.43×` cold-L2 KV-decode across Llama, Qwen3.8, and Gemma-4 (`gemma-4-12B-it` `32K` decode `+17.1%` to `48.43 tok/s`, DFlash-K4 `+16.2%` to `64.02 tok/s`).
+- **GLM-5.3 & DeepSeek-V4.1 128-GRF dispatch + multi-row FP8 XMX GEMM + PP2 overlap (`2× B70`, `ndiff = 0`):** `18.55–20.90 TFLOP/s` FP8 XMX (`+3.5%–4.8%` `16K/32K` PP2 prefill), universal `KernelDispatchCache` (`-75%` `zeKernelSetArgumentValue`), shared `JsonGrammar` DFA cache, GPU `min_p` top-64 sampling, SKU-aware L2-Strip caps, and opt-in `--thinking-budget-message default|<text>` (and HTTP `"thinking_budget_message"`).
+- **Merged community PRs & fixes:** `#173` (`XE_EXL3_MTP_COLS` + `lm_head` LoRA), `#178` (XEP3 SSE4.2 CRC32C `20.6×`), `#182` (`/v1/models` `meta.n_ctx` / `meta.n_ctx_train` / modalities), `#183` (3-stage BuildKit Docker kernel reuse), `#189` / `#174` (speculative commit-to-stop on EOS), `#203` / `#170` (truncated Qwen `<tool_call>` kept out of visible content), plus `#177`, `#192`, `#198`, `#199`.
 
 ---
 

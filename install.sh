@@ -6,10 +6,10 @@ set -euo pipefail
 # (reusing complete local kernels, building with ocloc+python3, or downloading
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
-# Release version and compatible prebuilt kernel pack (105 files across 35 required modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
+# Release version and compatible prebuilt kernel pack (105 required / 111 total files across 35 required + 2 optional modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
 XE_SERVE_VERSION="v0.16.1"
-KERNEL_PACK_VERSION="v0.16.0"
-KERNELS_SHA256="426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899"
+KERNEL_PACK_VERSION="v0.16.1"
+KERNELS_SHA256="91487e82e8723971c4a2924fc89399427a8b77d68f7de2b1da08735061e03158"
 PREBUILT_BUNDLE_SHA256=""
 INSTALL_BIN=0
 PREBUILT=0
@@ -246,7 +246,7 @@ for source in kernels/*.cl kernels/glm5_next_ops_prefill.h; do
   stem="${source##*/}"
   [[ " $OPTIONAL_KERNEL_STEMS " == *" ${stem%.cl} "* ]] || required_sources+=("$source")
 done
-SRC_SHA="v0.16.0-abi1:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.16.1-abi1:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then
@@ -297,6 +297,11 @@ download_kernels() {
   for stem in $KERNEL_STEMS; do
     cp -f "${tmp_dir}/${stem}.spv" "${tmp_dir}/${stem}_bmg_g21.bin" "${tmp_dir}/${stem}_bmg_g31.bin" kernels/
   done
+  for stem in $OPTIONAL_KERNEL_STEMS; do
+    if [ -f "${tmp_dir}/${stem}.spv" ] && [ -f "${tmp_dir}/${stem}_bmg_g21.bin" ] && [ -f "${tmp_dir}/${stem}_bmg_g31.bin" ]; then
+      cp -f "${tmp_dir}/${stem}.spv" "${tmp_dir}/${stem}_bmg_g21.bin" "${tmp_dir}/${stem}_bmg_g31.bin" kernels/
+    fi
+  done
   echo "$SRC_SHA" > kernels/.src_sha256
   rm -rf "$tmp_tar" "$tmp_dir"
   trap - RETURN
@@ -304,7 +309,7 @@ download_kernels() {
 
 if [ "$need_kernels" -eq 1 ]; then
   if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-    echo "==> Building all 33 Xe2 kernel modules locally with ocloc (0-spill verified)..."
+    echo "==> Building all 35 required Xe2 kernel modules locally with ocloc (0-spill verified)..."
     if ONLY_STEMS="${KERNEL_STEMS// /,}" bash kernels/build_all.sh; then
       echo "$SRC_SHA" > kernels/.src_sha256
     else
