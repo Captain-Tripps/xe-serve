@@ -161,6 +161,7 @@ SUITES = [
     cpp("test_structured_output", srcs=TOK + STRUCT),
     cpp("test_structured_output_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
+    cpp("test_hot_path_zero_alloc_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
     # Include src/http_server.cpp or link the HTTP stack.
     cpp("test_cli_serving", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_boundary_cpu", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD),
@@ -265,6 +266,7 @@ SUITES = [
     py("test_xe_release_bench"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
+    py("test_engine_parity_matrix"),  # G5: universal 9-engine feature parity matrix gate
     # Python, needs torch (CPU wheel), numpy and safetensors.
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
@@ -358,60 +360,123 @@ def run(cmd, timeout, env=None):
         return 124, out + f"\nTIMEOUT after {timeout}s", time.time() - t0
 
 
-def _compile_flags(flags):
-    """Subset of flags that affect .cpp -> .o compilation (drops link-only -l* and -Wl,*)."""
-    return tuple(f for f in flags if not f.startswith("-l") and not f.startswith("-Wl,"))
+_CPU_ONLY_SENSITIVE_SRCS = frozenset({"src/safetensors.cpp"})
 
 
-def _precompile_shared_objects(chosen, build_dir, jobs, compile_timeout):
+def _cxx_cmd():
+    cxx = os.environ.get("CXX") or "g++"
+    if os.environ.get("XE_NO_CCACHE") == "1" or " " in cxx:
+        return cxx.split()
+    for launcher in ("ccache", "sccache"):
+        path = shutil.which(launcher)
+        if path:
+            return [path, cxx]
+    return [cxx]
+
+
+def _effective_opt(s, sanitizer):
+    if sanitizer == "none":
+        return tuple(s.opt)
+    kept = [
+        f for f in s.opt
+        if not f.startswith("-O")
+        and not f.startswith("-fsanitize=")
+        and not f.startswith("-fno-sanitize-recover")
+        and f != "-g"
+    ]
+    if sanitizer == "asan":
+        return tuple(["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                      "-fno-omit-frame-pointer"] + kept)
+    if sanitizer == "tsan":
+        kept = [f for f in kept if f != "-Werror"]
+        return tuple(["-O1", "-g", "-fsanitize=thread", "-fno-omit-frame-pointer"] + kept)
+    raise ValueError(f"unknown sanitizer mode: {sanitizer}")
+
+
+def _shared_obj_key(src, opt, flags):
+    """Canonical compile key for a shared src/*.cpp object.
+
+    Normalizes link-only flags, always enables -ffunction-sections/-fdata-sections and -pthread
+    (ABI-compatible with all consumers), and scopes -DXE_SAFETENSORS_CPU_ONLY strictly to
+    src/safetensors.cpp so tokenizer.cpp / structured_output.cpp / qwen4_vision.cpp /
+    deepseek_v41_engram.cpp / l0_runtime.cpp compile once instead of 2-4x.
+    """
+    norm = []
+    for f in flags:
+        if f.startswith("-l") or f.startswith("-Wl,"):
+            continue
+        if f in ("-ffunction-sections", "-fdata-sections", "-pthread"):
+            continue
+        if f == "-DXE_SAFETENSORS_CPU_ONLY" and src not in _CPU_ONLY_SENSITIVE_SRCS:
+            continue
+        norm.append(f)
+    cf = tuple(sorted(set(norm)) + ["-ffunction-sections", "-fdata-sections", "-pthread"])
+    return (src, tuple(opt), cf)
+
+
+def _precompile_shared_objects(chosen, build_dir, jobs, compile_timeout, sanitizer="none"):
     """Compile any s.srcs .cpp used by >=2 chosen suites once into a shared .o cache."""
     counts = {}
     for s in chosen:
         if s.kind != "cpp":
             continue
-        cf_flags = _compile_flags(s.flags)
+        opt = _effective_opt(s, sanitizer)
         for src in s.srcs:
-            key = (src, tuple(s.opt), cf_flags)
+            key = _shared_obj_key(src, opt, s.flags)
             counts[key] = counts.get(key, 0) + 1
-    shared_keys = [k for k, n in counts.items() if n >= 2]
+    shared_keys = sorted((k for k, n in counts.items() if n >= 2), key=lambda k: (-counts[k], k[0]))
     if not shared_keys:
         return {}
     obj_dir = Path(build_dir) / "_shared_objs"
     obj_dir.mkdir(parents=True, exist_ok=True)
-    cxx = os.environ.get("CXX") or "g++"
+    cxx = _cxx_cmd()
 
     def build_one(idx_key):
         idx, (src, opt, cf_flags) = idx_key
         obj = str(obj_dir / f"s{idx}_{Path(src).stem}.o")
-        cmd = [cxx, "-std=c++20", *opt, "-Isrc", "-c", src, *cf_flags, "-o", obj]
+        cmd = [*cxx, "-std=c++20", *opt, "-Isrc", "-c", src, *cf_flags, "-o", obj]
         rc, out, _ = run(cmd, compile_timeout)
         return (src, opt, cf_flags), (obj if rc == 0 else None), out
 
+    t0 = time.time()
     obj_map = {}
     with cf.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         for key, obj, _out in pool.map(build_one, enumerate(shared_keys)):
             if obj is not None:
                 obj_map[key] = obj
+    saved = sum(counts[k] - 1 for k in obj_map)
+    if obj_map:
+        print(
+            f"cpu_suites: precompiled {len(obj_map)} shared .o object(s) in {time.time() - t0:.1f}s "
+            f"(eliminating {saved} duplicate src/*.cpp compiles)",
+            flush=True,
+        )
     return obj_map
 
 
-def run_suite(s, build_dir, compile_timeout, run_timeout, shared_objs=None):
+def run_suite(s, build_dir, compile_timeout, run_timeout, shared_objs=None, sanitizer="none"):
     """Returns (ok, seconds, log). A compile failure and a failed run both count as failures."""
     log, t0 = [], time.time()
     if s.kind == "cpp":
         exe = str(Path(build_dir) / s.name)
-        cf_flags = _compile_flags(s.flags)
+        opt = _effective_opt(s, sanitizer)
         inputs = []
         for src in s.srcs:
-            key = (src, tuple(s.opt), cf_flags)
+            key = _shared_obj_key(src, opt, s.flags)
             inputs.append(shared_objs[key] if shared_objs and key in shared_objs else src)
-        cmd = [os.environ.get("CXX") or "g++", "-std=c++20", *s.opt, "-Isrc", f"tests/{s.name}.cpp",
-               *inputs, *s.flags, "-o", exe]
+        cxx = _cxx_cmd()
+        cmd = [*cxx, "-std=c++20", *opt, "-Isrc", f"tests/{s.name}.cpp", *inputs, *s.flags, "-o", exe]
         rc, out, _ = run(cmd, compile_timeout)
         if rc != 0:
             return False, time.time() - t0, "COMPILE FAILED: " + " ".join(cmd) + "\n" + out[-3000:]
+        san_env = {}
+        if sanitizer == "asan":
+            san_env["ASAN_OPTIONS"] = os.environ.get("ASAN_OPTIONS", "halt_on_error=1:detect_leaks=1")
+            san_env["UBSAN_OPTIONS"] = os.environ.get("UBSAN_OPTIONS", "halt_on_error=1:print_stacktrace=1")
+        elif sanitizer == "tsan":
+            san_env["TSAN_OPTIONS"] = os.environ.get("TSAN_OPTIONS", "halt_on_error=1")
         for extra in s.env_runs:
-            rc, out, _ = run([exe], run_timeout, {**os.environ, **extra})
+            rc, out, _ = run([exe], run_timeout, {**os.environ, **san_env, **extra})
             tag = f" [{' '.join(f'{k}={v}' for k, v in extra.items())}]" if extra else ""
             if rc != 0:
                 return False, time.time() - t0, f"RUN FAILED rc={rc}{tag}\n" + out[-3000:]
@@ -430,6 +495,8 @@ def main():
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--compile-timeout", type=int, default=300)
     ap.add_argument("--run-timeout", type=int, default=120)
+    ap.add_argument("--sanitizer", choices=("none", "asan", "tsan"), default="none",
+                    help="override C++ suites to run under ASan+UBSan or TSan")
     ap.add_argument("--list", action="store_true", help="print suites and exclusions, run nothing")
     args = ap.parse_args()
 
@@ -442,7 +509,8 @@ def main():
         ap.error("unknown suite: " + ", ".join(sorted(unknown)))
     chosen = [s for s in SUITES if s.kind in groups and (not only or s.name in only)]
 
-    print(f"cpu_suites: {len(chosen)} suites, groups={','.join(sorted(groups))}, jobs={args.jobs}", flush=True)
+    san_tag = f", sanitizer={args.sanitizer}" if args.sanitizer != "none" else ""
+    print(f"cpu_suites: {len(chosen)} suites, groups={','.join(sorted(groups))}, jobs={args.jobs}{san_tag}", flush=True)
     for name, why in EXCLUDED.items():
         if why.startswith("KNOWN FAILING"):
             print(f"[WARN] {name} is excluded and failing: {why}", flush=True)
@@ -456,9 +524,16 @@ def main():
     build_dir = tempfile.mkdtemp(prefix="xe_cpu_suites_")
     failed, t0 = [], time.time()
     try:
-        shared_objs = _precompile_shared_objects(chosen, build_dir, args.jobs, args.compile_timeout)
+        shared_objs = _precompile_shared_objects(
+            chosen, build_dir, args.jobs, args.compile_timeout, sanitizer=args.sanitizer
+        )
         with cf.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            futs = {pool.submit(run_suite, s, build_dir, args.compile_timeout, args.run_timeout, shared_objs): s for s in chosen}
+            futs = {
+                pool.submit(
+                    run_suite, s, build_dir, args.compile_timeout, args.run_timeout, shared_objs, args.sanitizer
+                ): s
+                for s in chosen
+            }
             for fut in cf.as_completed(futs):
                 s = futs[fut]
                 ok, dt, log = fut.result()
