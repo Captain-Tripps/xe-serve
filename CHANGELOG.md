@@ -8,6 +8,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Optional DFlash-2 1-fork tree verification for Qwen4 (`#146`, `kernels/qwen4_tree_kernels.cl`, `src/qwen4_model.hpp`, `src/qwen4_model.cpp`, `src/qwen4_dflash2.hpp`, `src/qwen4_dflash2.cpp`, `src/main.cpp`):** adds 5 `128-GRF` `0 B`-spill kernels in optional module `qwen4_tree` (`OPTIONAL_KERNEL_STEMS`), `promote_tree_fork()`, and `graph_verify_tree_` replay with clean fallback when absent (`ndiff = 0` greedy parity).
+- **Explicit `RLIMIT_MEMLOCK` warning for Qwen4 PLE table (`#146`, `src/qwen4_ngram.hpp`):** prints a clear stderr warning with `ulimit -l unlimited` remediation when `mlock()` fails.
+
 ### Changed
 - **Grouped `M=2..8` XMX `dpas.8x8` verify kernels for `XeBit3` routed MoE (`#145`, `kernels/qwen4_moe_kernels.cl`, `src/qwen4_model.hpp`, `src/qwen4_model.cpp`):** adds `qwen4_moe_x3_gu_silu_bf16_xmx_grp_routed` and `qwen4_moe_x3_down_bf16_xmx_grp_routed` (`128-GRF`, `0 B` spills) with optional `try_get_kernel` dispatch and ungrouped fallback.
 - DeepSeek-V4.1 native MXFP4 experts now unpack pairs of E2M1 weights and E4M3 activations and reuse row addresses over K (`#200`, `kernels/deepseek_v41_ops.cl`, `tests/bench_dsv41_fp4.cpp`).

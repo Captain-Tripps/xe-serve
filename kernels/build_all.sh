@@ -245,6 +245,10 @@ TARGETS = [
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
      59, False, ("nc_",)),
+    # Optional DFlash-2 1-fork tree verification kernels (kernels/qwen4_tree_kernels.cl): pure 128-GRF, 0-spill gated.
+    ("qwen4_tree", "qwen4_tree_kernels.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     5, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:
