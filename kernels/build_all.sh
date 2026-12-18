@@ -65,10 +65,10 @@ TARGETS = [
     ("qwen4_loop", "qwen4_loop.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      8, True, None),
-    # 10 vision/M-RoPE kernels + Intel_Symbol_Table_Void_Program.
+    # 11 vision/M-RoPE kernels (incl. single-launch vis_sdpa_xmx_bf16) + Intel_Symbol_Table_Void_Program.
     ("qwen4_vision", "qwen4_vision.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     11, True, None),
+     12, True, None),
     # 38 = 35 + masked/row-pos multi-slot propose kernels (gconv_masked, post_inj_masked, qkv_norm_rope_pos).
     ("qwen4_dflash2", "qwen4_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -88,10 +88,11 @@ TARGETS = [
          "q4df_gconv_post_add_rmsnorm_inj_bf16",
          "q4df_i8_dpas_m8_", "q4df_i8_dpas_m16_", "q4df_i8_lm_head_inplace_",
      )),
-    # Loaded only for the drafter XMX/W4 switches; install.sh still requires it in every pack.
+    # Loaded only for the drafter XMX/W4 switches (11 = 9 + q4df_w4a4_actq_g128, q4df_w4a4_dpas_k64);
+    # install.sh still requires it in every pack.
     ("dflash_xmx", "dflash_xmx.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     9, False, ("q4df_",)),
+     11, False, ("q4df_",)),
     ("inkling2_dspark", "inkling2_dspark.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      15, True, None),
@@ -231,11 +232,12 @@ TARGETS = [
      )),
     # L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): decode a 128-multiple column strip of the
     # trellis weights into an L2-resident VNNI scratch once, then run a pure XMX GEMM with a fused H128/svh/bias epilogue.
-    # 24 = 6 INT8 strip dequant (b4,b5,b6,b7,b8,b10) + 9 exact FP16 strip dequant (b4..b16) + INT8 g128 GEMM + FP16 GEMM
+    # 32 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
+    #    + INT8 g128 GEMM + FP16 GEMM + INT4 g64 actq + INT4 K=64 DPAS GEMM
     #    + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM (DeepSeek-V4.1 routed-expert prefill).
     ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     24, True, None),
+     32, True, None),
     # Mistral 5 / NemoChonk (Nano 95B-A7B & Flash 422B-A24B): Wide Residual, GDP H=3, Shortcut Latent MXFP4 MoE,
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",

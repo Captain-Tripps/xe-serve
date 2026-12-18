@@ -6,6 +6,7 @@
 #include "exl3_dense_dec_sk.hpp"
 #include "qwen4_exl3.hpp"
 #include "safetensors.hpp"
+#include "sampler.hpp"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -151,8 +152,13 @@ public:
     // Kernels
     ze_module_handle_t mod_ = nullptr;
     ze_module_handle_t mod_dec128_ = nullptr;
+    ze_module_handle_t mod_xe2_ = nullptr;
     ze_module_handle_t mod_exl3_ = nullptr;
     ze_module_handle_t mod_exl3_128_ = nullptr;
+    ze_kernel_handle_t k_topk_s1_ = nullptr;
+    ze_kernel_handle_t k_topk_s2_ = nullptr;
+    ze_kernel_handle_t k_mass_s1_ = nullptr;
+    ze_kernel_handle_t k_mass_s2_ = nullptr;
     bool use_dec128_ = false;
     ze_kernel_handle_t k_embed_norm_128_ = nullptr;
     ze_kernel_handle_t k_rms_norm_128_ = nullptr;
@@ -321,6 +327,12 @@ public:
     void* moe_w2_part_ = nullptr;        // BF16 [max_m * 8, 2304]
     void* moe_out_ = nullptr;            // BF16 [max_m, 2304]
     void* logits_buf_ = nullptr;         // F32  [16, unpadded_vocab_size]
+    void* d_topk_part_val_ = nullptr;
+    void* d_topk_part_idx_ = nullptr;
+    void* d_topk_val_ = nullptr;
+    void* d_topk_idx_ = nullptr;
+    void* d_mass_part_ = nullptr;
+    void* d_mass_ = nullptr;
     void* target_taps_buf_ = nullptr;    // BF16 [max_m, 4, 2304]
 
     // EXL3 scratch buffers
@@ -344,9 +356,21 @@ public:
     void* moe_xmx_ntiles_ = nullptr;     // I32  [1]
     void* moe_xmx_xg_ = nullptr;         // BF16 [max_m * 8, 2304] gathered MoE inputs (sorted order)
     void* moe_xmx_act_ = nullptr;        // BF16 [max_m * 8, 1152] SwiGLU output (sorted order)
+    float* h_topk_val_ = nullptr;        // pinned host [16 * 64]
+    int*   h_topk_idx_ = nullptr;        // pinned host [16 * 64]
+    float* h_mass_ = nullptr;            // pinned host [16 * 2]
+    float* h_logits_pinned_ = nullptr;   // pinned host [unpadded_vocab_size] for single-sync full-logits graph replay
 
     std::unordered_map<int, ze_command_list_handle_t> replay_graphs_;
     std::unordered_map<int, ze_command_list_handle_t> slot_graphs_;
+    ze_command_list_handle_t graph_m1_mass_[2]{}; // indexed by capture_taps (0/1)
+    float graph_m1_mass_temp_ = 0.0f;
+    int   m1_sample_hint_ = 0;           // 0 = argmax, 1 = topk64, 2 = topk64+mass
+    float m1_mass_hint_temp_ = 0.0f;
+    bool  m1_topk_ready_ = false;
+    bool  m1_mass_ready_ = false;
+    float m1_mass_ready_temp_ = 0.0f;
+    bool  m1_topk_consumed_ = false;
 
     Inkling2Engine(L0Runtime& l0,
                    const std::string& kernel_dir,
@@ -359,7 +383,7 @@ public:
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* next_toks_out, bool all_logits = false,
                        float* logits_out = nullptr, bool is_verify = false,
-                       bool capture_taps = false);
+                       bool capture_taps = false, bool compute_topk = false);
 
     // Multi-slot concurrent inference API (slots 0 .. num_slots-1, bit-exact ndiff=0 vs C=1).
     void prefill_slot(int slot, const int* tok_ids, const int* positions, int M,
@@ -369,6 +393,8 @@ public:
                       const int* positions, int* next_toks_out,
                       float* logits_out = nullptr);
 
+    void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
+    void read_top64_and_mass(float temperature, GpuTop64Mass& out);
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, logits_buf_, (size_t)rows * cfg_.unpadded_vocab_size * sizeof(float));
         l0_.sync();
@@ -381,10 +407,18 @@ private:
     void upload_weights(const SafetensorsStore& st, const Exl3Config* ecfg);
     void alloc_state_and_scratch();
     void pre_record_m1_graph();
+    ze_command_list_handle_t get_or_record_m1_mass_graph(bool capture_taps, float temperature);
     void launch_exl3_linear(const Ink2Exl3Linear& lin, void* x, void* out, int M, int out_stride = 0);
     void launch_exl3_moe(const Inkling2LayerWeights& lw, int M);
-    void encode_forward(int M, bool compute_all_logits, bool capture_taps, int slot = 0);
+    void encode_forward(int M, bool compute_all_logits, bool capture_taps, int slot = 0,
+                        int out_mode = 0, float mass_temp = 0.0f);
     void encode_slots_forward(int C, const int* slot_ids);
+    void invalidate_m1_sample_cache() noexcept {
+        if (m1_topk_ready_ && !m1_topk_consumed_) m1_sample_hint_ = 0;
+        m1_topk_ready_ = false;
+        m1_mass_ready_ = false;
+        m1_topk_consumed_ = false;
+    }
 };
 
 } // namespace xe2

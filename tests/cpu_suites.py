@@ -147,6 +147,7 @@ SUITES = [
     cpp("test_spec_adaptive_backoff_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_spec_commit_clamp_cpu"),
     cpp("test_thinking_budget_cpu"),
+    cpp("test_track3_xe2_kernels_cpu", flags=["-ffp-contract=off"]),
     cpp("test_vram_reserve_cpu"),
     cpp("test_w3a8_unpack_cpu"),
     cpp("test_wave3_cpu"),

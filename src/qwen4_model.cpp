@@ -7450,7 +7450,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                                  lw.exp_gate_up.K == H);
         void* rsigns = fuse_x_rot ? (lw.exp_gate_up.signs ? lw.exp_gate_up.signs : signs_by_k_.at(H)) : nullptr;
         void* rx_dst = fuse_x_rot ? d_moe_x_rot_ : nullptr;
-        l0_.launch(k_router_gemv_m1_, 65u, 1u, 1u, 256u, 1u, 1u,
+        l0_.launch(k_router_gemv_m1_, 64u, 1u, 1u, 256u, 1u, 1u,
                    x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
                    d_router_cnt_, rsigns, rx_dst, H);
         if (moe_debug_env && l0_.active_cl_ == l0_.cmdlist_) {
@@ -10988,7 +10988,7 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         uint32_t nwg = (uint32_t)((eff_V + 127) / 128);
         const int H = cfg_.hidden_size;
         if (k_ms_lmh_row_ && M > 8 && M <= kMsRows && !env_flag_on("XE_LEGACY_W8A8_LMH")) {
-            l0_.launch(k_ms_lmh_row_, nwg, (uint32_t)((M + 7) / 8), 1, 128, 1, 1,
+            l0_.launch(k_ms_lmh_row_, nwg, (uint32_t)((M + 31) / 32), 1, 128, 1, 1,
                        h_final, lm_head_i8_w_, lm_head_i8_sc_, d_logits_, d_wg_max_val_, d_wg_max_idx_,
                        M, eff_V, H);
         } else if (k_i8_lmh_row_ && !env_flag_on("XE_LEGACY_W8A8_LMH")) {

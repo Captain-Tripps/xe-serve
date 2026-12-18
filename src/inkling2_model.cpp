@@ -474,6 +474,11 @@ void Inkling2Engine::load_kernels(const std::string& kernel_dir) {
     k_moe_build_tiles32_  = l0_.get_kernel(mod_, "ink2_moe_build_tiles32");
     k_gather_f16_rows_    = l0_.get_kernel(mod_, "ink2_gather_f16_rows");
     k_argmax_             = l0_.get_kernel(mod_, "ink2_argmax");
+    mod_xe2_              = l0_.load_module(kernel_dir, "xe2_ops", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+    k_topk_s1_            = l0_.get_kernel(mod_xe2_, "topk_f32_stage1");
+    k_topk_s2_            = l0_.get_kernel(mod_xe2_, "topk_f32_stage2");
+    k_mass_s1_            = l0_.get_kernel(mod_xe2_, "logit_mass_f32_stage1");
+    k_mass_s2_            = l0_.get_kernel(mod_xe2_, "logit_mass_f32_stage2");
     if (cfg_.is_exl3) {
         k_exl3_swiglu_sc_ = l0_.get_kernel(mod_, "ink2_exl3_swiglu_softcap_had128_f16");
         k_logit_softcap_  = l0_.get_kernel(mod_, "ink2_logit_softcap_f32");
@@ -1053,6 +1058,12 @@ void Inkling2Engine::alloc_state_and_scratch() {
     moe_w2_part_       = l0_.alloc_device((size_t)max_m_ * 8 * D * 2);
     moe_out_           = l0_.alloc_device((size_t)max_m_ * D * 2);
     logits_buf_        = l0_.alloc_device((size_t)16 * cfg_.unpadded_vocab_size * 4);
+    d_topk_part_val_   = l0_.alloc_device((size_t)16 * 128 * 64 * sizeof(float), 64);
+    d_topk_part_idx_   = l0_.alloc_device((size_t)16 * 128 * 64 * sizeof(int), 64);
+    d_topk_val_        = l0_.alloc_device((size_t)16 * 64 * sizeof(float), 64);
+    d_topk_idx_        = l0_.alloc_device((size_t)16 * 64 * sizeof(int), 64);
+    d_mass_part_       = l0_.alloc_device((size_t)16 * GpuTop64Mass::kMassWorkGroups * 2 * sizeof(float), 64);
+    d_mass_            = l0_.alloc_device((size_t)16 * 2 * sizeof(float), 64);
     target_taps_buf_   = l0_.alloc_device((size_t)max_m_ * 4 * D * 2);
 
     if (cfg_.is_exl3) {
@@ -1071,17 +1082,22 @@ void Inkling2Engine::alloc_state_and_scratch() {
         }
     }
 
-    h_slot_toks_ = static_cast<int*>(l0_.alloc_host(16 * sizeof(int), 64));
-    h_slot_pos_  = static_cast<int*>(l0_.alloc_host(16 * sizeof(int), 64));
-    h_slot_out_  = static_cast<int*>(l0_.alloc_host(16 * sizeof(int), 64));
-    moe_xmx_sorted_ = l0_.alloc_device((size_t)max_m_ * 8 * sizeof(int));
-    moe_xmx_tiles_  = l0_.alloc_device((size_t)(max_m_ * 8 / 32 + 128) * 4 * sizeof(int));
-    moe_xmx_ntiles_ = l0_.alloc_device(sizeof(int));
-    moe_xmx_xg_     = l0_.alloc_device((size_t)max_m_ * 8 * D * 2);
-    moe_xmx_act_    = l0_.alloc_device((size_t)max_m_ * 8 * 1152 * 2);
+    h_slot_toks_     = static_cast<int*>(l0_.alloc_host(16 * sizeof(int), 64));
+    h_slot_pos_      = static_cast<int*>(l0_.alloc_host(16 * sizeof(int), 64));
+    h_slot_out_      = static_cast<int*>(l0_.alloc_host(16 * sizeof(int), 64));
+    h_topk_val_      = static_cast<float*>(l0_.alloc_host((size_t)16 * 64 * sizeof(float), 64));
+    h_topk_idx_      = static_cast<int*>(l0_.alloc_host((size_t)16 * 64 * sizeof(int), 64));
+    h_mass_          = static_cast<float*>(l0_.alloc_host((size_t)16 * 2 * sizeof(float), 64));
+    h_logits_pinned_ = static_cast<float*>(l0_.alloc_host((size_t)cfg_.unpadded_vocab_size * sizeof(float), 64));
+    moe_xmx_sorted_  = l0_.alloc_device((size_t)max_m_ * 8 * sizeof(int));
+    moe_xmx_tiles_   = l0_.alloc_device((size_t)(max_m_ * 8 / 32 + 128) * 4 * sizeof(int));
+    moe_xmx_ntiles_  = l0_.alloc_device(sizeof(int));
+    moe_xmx_xg_      = l0_.alloc_device((size_t)max_m_ * 8 * D * 2);
+    moe_xmx_act_     = l0_.alloc_device((size_t)max_m_ * 8 * 1152 * 2);
 }
 
 void Inkling2Engine::reset_slot(int slot) {
+    invalidate_m1_sample_cache();
     if (slot < 0 || slot >= num_slots_) {
         throw std::runtime_error("Inkling2Engine::reset_slot slot out of range");
     }
@@ -1102,15 +1118,34 @@ void Inkling2Engine::reset_state() {
 }
 
 void Inkling2Engine::pre_record_m1_graph() {
-    const int key = (1 << 2);
+    const int key = (1 << 5);
     if (replay_graphs_.count(key) > 0) return;
     ze_command_list_handle_t cl = l0_.begin_record();
     l0_.h2d(tok_ids_dev_, h_slot_toks_, sizeof(int));
     l0_.h2d(pos_dev_, h_slot_pos_, sizeof(int));
-    encode_forward(1, false, false, 0);
+    encode_forward(1, false, false, 0, /*out_mode=*/0, 0.0f);
     l0_.d2h(h_slot_out_, out_tok_dev_, sizeof(int));
     l0_.end_record(cl);
     replay_graphs_.emplace(key, cl);
+}
+
+ze_command_list_handle_t Inkling2Engine::get_or_record_m1_mass_graph(bool capture_taps, float temperature) {
+    if (graph_m1_mass_temp_ != temperature) {
+        for (auto& cl : graph_m1_mass_) { l0_.destroy_recorded(cl); cl = nullptr; }
+        graph_m1_mass_temp_ = temperature;
+    }
+    const int idx = capture_taps ? 1 : 0;
+    if (graph_m1_mass_[idx] != nullptr) return graph_m1_mass_[idx];
+    ze_command_list_handle_t cl = l0_.begin_record();
+    l0_.h2d(tok_ids_dev_, h_slot_toks_, sizeof(int));
+    l0_.h2d(pos_dev_, h_slot_pos_, sizeof(int));
+    encode_forward(1, false, capture_taps, 0, /*out_mode=*/2, temperature);
+    l0_.d2h(h_topk_val_, d_topk_val_, (size_t)GpuTop64Mass::K * sizeof(float));
+    l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)GpuTop64Mass::K * sizeof(int));
+    l0_.d2h(h_mass_,     d_mass_,     2 * sizeof(float));
+    l0_.end_record(cl);
+    graph_m1_mass_[idx] = cl;
+    return cl;
 }
 
 void Inkling2Engine::launch_exl3_linear(const Ink2Exl3Linear& lin, void* x, void* out, int M, int out_stride) {
@@ -1257,7 +1292,8 @@ void Inkling2Engine::launch_exl3_moe(const Inkling2LayerWeights& lw, int M) {
                router_ids_, null_ptr, P, D, I, E, cfg_.top_k, 0, 0, apply_h128);
 }
 
-void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture_taps, int slot) {
+void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture_taps, int slot,
+                                    int out_mode, float mass_temp) {
     const int D = cfg_.hidden_size;
     const float eps = cfg_.rms_norm_eps;
     const int64_t stack_stride_elems = (int64_t)M * D;
@@ -1756,9 +1792,32 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
         const size_t bytes = unembed_exl3_.is_exl3 ? exl3_parts_bytes(unembed_exl3_.parts) : size_t(cfg_.unpadded_vocab_size) * D * 2;
         l0_.ts_mbu_.push_back({head_begin, l0_.ts_cursor_, "lm_head", bytes});
     }
-    l0_.launch(k_argmax_part_, 64, (uint32_t)lm_M, 1, 256, 1, 1,
-               logits_buf_, argmax_pv_, argmax_pi_, cfg_.unpadded_vocab_size);
-    l0_.launch(k_argmax_final_, (uint32_t)lm_M, 1, 1, 64, 1, 1, argmax_pv_, argmax_pi_, out_tok_dev_);
+    if (out_mode == 1 || out_mode == 2) {
+        constexpr int K = GpuTop64Mass::K;
+        constexpr int num_wg = GpuTop64Mass::kMassWorkGroups;
+        const int V = cfg_.unpadded_vocab_size;
+        l0_.launch(k_topk_s1_, (uint32_t)num_wg, (uint32_t)lm_M, 1u, 256u, 1u, 1u,
+                   logits_buf_, d_topk_part_val_, d_topk_part_idx_, V, K, num_wg);
+        l0_.launch(k_topk_s2_, 1u, (uint32_t)lm_M, 1u, 256u, 1u, 1u,
+                   d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+                   num_wg * K, K, V);
+        if (out_mode == 2) {
+            for (int r = 0; r < lm_M; ++r) {
+                void* logits_row = static_cast<float*>(logits_buf_) + (size_t)r * (size_t)V;
+                void* top_row    = static_cast<float*>(d_topk_val_) + (size_t)r * K;
+                void* mpart_row  = static_cast<float*>(d_mass_part_) + (size_t)r * (size_t)(2 * num_wg);
+                void* mass_row   = static_cast<float*>(d_mass_) + (size_t)r * 2;
+                l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u,
+                           logits_row, top_row, mpart_row, V, mass_temp);
+                l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u,
+                           mpart_row, mass_row, num_wg);
+            }
+        }
+    } else {
+        l0_.launch(k_argmax_part_, 64, (uint32_t)lm_M, 1, 256, 1, 1,
+                   logits_buf_, argmax_pv_, argmax_pi_, cfg_.unpadded_vocab_size);
+        l0_.launch(k_argmax_final_, (uint32_t)lm_M, 1, 1, 64, 1, 1, argmax_pv_, argmax_pi_, out_tok_dev_);
+    }
 }
 
 void Inkling2Engine::encode_slots_forward(int C, const int* slot_ids) {
@@ -2062,7 +2121,8 @@ void Inkling2Engine::encode_slots_forward(int C, const int* slot_ids) {
 void Inkling2Engine::forward_batch(const int* tok_ids, const int* positions, int M,
                                    int* next_toks_out, bool all_logits,
                                    float* logits_out, bool is_verify,
-                                   bool capture_taps) {
+                                   bool capture_taps, bool compute_topk) {
+    invalidate_m1_sample_cache();
     if (M <= 0 || M > max_m_) {
         throw std::runtime_error("Inkling2Engine::forward_batch invalid M=" + std::to_string(M));
     }
@@ -2083,30 +2143,61 @@ void Inkling2Engine::forward_batch(const int* tok_ids, const int* positions, int
     }
 
     int lm_M = all_logits ? M : 1;
-    int graph_key = (M << 2) | (all_logits ? 2 : 0) | (capture_taps ? 1 : 0);
     const bool profile = l0_.ts_enabled_ || l0_.ts_mbu_decode(M);
     if (use_graph_replay_ && M <= 16 && !profile) {
         std::memcpy(h_slot_toks_, tok_ids, (size_t)M * sizeof(int));
         h_slot_pos_[0] = pos;
+        const bool topk_ok = (M == 1) && !all_logits && (logits_out == nullptr) &&
+                             (cfg_.unpadded_vocab_size <= 128 * 256 * 12);
+        int out_mode = 0;
+        if (logits_out != nullptr) {
+            out_mode = 3; // single-sync in-graph pinned full-logits D2H for legacy logits_out callers
+        } else if (topk_ok) {
+            if (m1_sample_hint_ == 2 && m1_mass_hint_temp_ > 0.0f) out_mode = 2;
+            else if (compute_topk || m1_sample_hint_ == 1) out_mode = 1;
+        }
+        if (out_mode == 2) {
+            l0_.execute_recorded(get_or_record_m1_mass_graph(capture_taps, m1_mass_hint_temp_));
+            if (next_toks_out) next_toks_out[0] = h_topk_idx_[0];
+            m1_topk_ready_ = true;
+            m1_mass_ready_ = true;
+            m1_mass_ready_temp_ = m1_mass_hint_temp_;
+            m1_topk_consumed_ = compute_topk;
+            return;
+        }
+        const int graph_key = (M << 5) | (all_logits ? 16 : 0) | (capture_taps ? 8 : 0) | (out_mode & 7);
         auto it = replay_graphs_.find(graph_key);
         if (it == replay_graphs_.end()) {
             ze_command_list_handle_t cl = l0_.begin_record();
             l0_.h2d(tok_ids_dev_, h_slot_toks_, (size_t)M * sizeof(int));
             l0_.h2d(pos_dev_, h_slot_pos_, sizeof(int));
-            encode_forward(M, all_logits, capture_taps, 0);
-            l0_.d2h(h_slot_out_, out_tok_dev_, (size_t)lm_M * sizeof(int));
+            encode_forward(M, all_logits, capture_taps, 0, (out_mode == 1) ? 1 : 0, 0.0f);
+            if (out_mode == 1) {
+                l0_.d2h(h_topk_val_, d_topk_val_, (size_t)GpuTop64Mass::K * sizeof(float));
+                l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)GpuTop64Mass::K * sizeof(int));
+            } else {
+                l0_.d2h(h_slot_out_, out_tok_dev_, (size_t)lm_M * sizeof(int));
+                if (out_mode == 3) {
+                    const float* src = static_cast<const float*>(logits_buf_) +
+                                       (size_t)(lm_M - 1) * cfg_.unpadded_vocab_size;
+                    l0_.d2h(h_logits_pinned_, src, (size_t)cfg_.unpadded_vocab_size * sizeof(float));
+                }
+            }
             l0_.end_record(cl);
             it = replay_graphs_.emplace(graph_key, cl).first;
         }
         l0_.execute_recorded(it->second);
+        if (out_mode == 1) {
+            if (next_toks_out) next_toks_out[0] = h_topk_idx_[0];
+            m1_topk_ready_ = true;
+            m1_topk_consumed_ = compute_topk;
+            return;
+        }
         if (next_toks_out) {
             std::memcpy(next_toks_out, h_slot_out_, (size_t)lm_M * sizeof(int));
         }
         if (logits_out) {
-            const float* src = static_cast<const float*>(logits_buf_) +
-                               (size_t)(lm_M - 1) * cfg_.unpadded_vocab_size;
-            l0_.d2h(logits_out, src, (size_t)cfg_.unpadded_vocab_size * sizeof(float));
-            l0_.sync();
+            std::memcpy(logits_out, h_logits_pinned_, (size_t)cfg_.unpadded_vocab_size * sizeof(float));
         }
         return;
     }
@@ -2145,6 +2236,7 @@ void Inkling2Engine::prefill_slot(int slot, const int* tok_ids, const int* posit
         forward_batch(tok_ids, positions, M, next_toks_out, all_logits, logits_out, false, false);
         return;
     }
+    invalidate_m1_sample_cache();
     if (M <= 0 || M > max_m_) {
         throw std::runtime_error("Inkling2Engine::prefill_slot invalid M=" + std::to_string(M));
     }
@@ -2200,6 +2292,7 @@ void Inkling2Engine::decode_slots(int num_active, const int* slot_ids, const int
         forward_batch(tok_ids, positions, 1, next_toks_out, false, logits_out, false, false);
         return;
     }
+    invalidate_m1_sample_cache();
 
     if (use_graph_replay_ && canonical) {
         auto it = slot_graphs_.find(num_active);
@@ -2239,6 +2332,79 @@ void Inkling2Engine::decode_slots(int num_active, const int* slot_ids, const int
         l0_.d2h(logits_out, logits_buf_, (size_t)num_active * (size_t)cfg_.unpadded_vocab_size * sizeof(float));
     }
     l0_.sync();
+}
+
+void Inkling2Engine::read_topk_logits(int rows, int K, float* out_val, int* out_idx) {
+    if (rows < 1 || rows > 16 || K < 1 || K > 64) {
+        throw std::runtime_error("Inkling2 read_topk_logits invalid rows/K");
+    }
+    const int V = cfg_.unpadded_vocab_size;
+    if (V > 128 * 256 * 12) {
+        throw std::runtime_error("GPU top-K supports vocab_size <= 393216 (got " + std::to_string(V) + ")");
+    }
+    if (rows == 1 && m1_topk_ready_) {
+        m1_topk_consumed_ = true;
+        std::memcpy(out_val, h_topk_val_, (size_t)K * sizeof(float));
+        std::memcpy(out_idx, h_topk_idx_, (size_t)K * sizeof(int));
+        return;
+    }
+    if (rows == 1 && use_graph_replay_) {
+        m1_sample_hint_ = 1;
+    }
+    const int num_wg = 128;
+    l0_.launch(k_topk_s1_, (uint32_t)num_wg, (uint32_t)rows, 1u, 256u, 1u, 1u,
+               logits_buf_, d_topk_part_val_, d_topk_part_idx_, V, K, num_wg);
+    l0_.launch(k_topk_s2_, 1u, (uint32_t)rows, 1u, 256u, 1u, 1u,
+               d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+               num_wg * K, K, V);
+    l0_.d2h(out_val, d_topk_val_, (size_t)rows * (size_t)K * sizeof(float));
+    l0_.d2h(out_idx, d_topk_idx_, (size_t)rows * (size_t)K * sizeof(int));
+    l0_.sync();
+}
+
+void Inkling2Engine::read_top64_and_mass(float temperature, GpuTop64Mass& out) {
+    const int V = cfg_.unpadded_vocab_size;
+    if (V > 128 * 256 * 12) {
+        throw std::runtime_error("GPU top-64 supports vocab_size <= 393216 (got " + std::to_string(V) + ")");
+    }
+    constexpr int K = GpuTop64Mass::K;
+    if (m1_mass_ready_ && m1_mass_ready_temp_ == temperature) {
+        m1_topk_consumed_ = true;
+        std::memcpy(out.val, h_topk_val_, K * sizeof(float));
+        std::memcpy(out.idx, h_topk_idx_, K * sizeof(int));
+        out.mass        = h_mass_[0];
+        out.row_has_nan = h_mass_[1] != 0.0f;
+        return;
+    }
+    if (use_graph_replay_ && temperature > 0.0f) {
+        m1_sample_hint_ = 2;
+        m1_mass_hint_temp_ = temperature;
+    }
+    constexpr int num_wg = GpuTop64Mass::kMassWorkGroups;
+    const bool reuse_topk = m1_topk_ready_;
+    if (!reuse_topk) {
+        l0_.launch(k_topk_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u,
+                   logits_buf_, d_topk_part_val_, d_topk_part_idx_, V, K, num_wg);
+        l0_.launch(k_topk_s2_, 1u, 1u, 1u, 256u, 1u, 1u,
+                   d_topk_part_val_, d_topk_part_idx_, d_topk_val_, d_topk_idx_,
+                   num_wg * K, K, V);
+    } else {
+        m1_topk_consumed_ = true;
+    }
+    l0_.launch(k_mass_s1_, (uint32_t)num_wg, 1u, 1u, 256u, 1u, 1u,
+               logits_buf_, d_topk_val_, d_mass_part_, V, temperature);
+    l0_.launch(k_mass_s2_, 1u, 1u, 1u, 256u, 1u, 1u,
+               d_mass_part_, d_mass_, num_wg);
+    if (!reuse_topk) {
+        l0_.d2h(h_topk_val_, d_topk_val_, (size_t)K * sizeof(float));
+        l0_.d2h(h_topk_idx_, d_topk_idx_, (size_t)K * sizeof(int));
+    }
+    l0_.d2h(h_mass_, d_mass_, 2 * sizeof(float));
+    l0_.sync();
+    std::memcpy(out.val, h_topk_val_, K * sizeof(float));
+    std::memcpy(out.idx, h_topk_idx_, K * sizeof(int));
+    out.mass        = h_mass_[0];
+    out.row_has_nan = h_mass_[1] != 0.0f;
 }
 
 } // namespace xe2

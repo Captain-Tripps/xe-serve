@@ -9,6 +9,7 @@
 #include "gemma4_prefix_cache.hpp"
 #include "l0_runtime.hpp"
 #include "safetensors.hpp"
+#include "sampler.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <string>
@@ -249,6 +250,8 @@ public:
     ze_kernel_handle_t k_argmax_s2_ = nullptr;
     ze_kernel_handle_t k_topk_s1_ = nullptr;
     ze_kernel_handle_t k_topk_s2_ = nullptr;
+    ze_kernel_handle_t k_mass_s1_ = nullptr;
+    ze_kernel_handle_t k_mass_s2_ = nullptr;
     ze_kernel_handle_t k_dpas_m8_sk4_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m8_sk8_128_ = nullptr;
     ze_kernel_handle_t k_dpas_m16_sk4_128_ = nullptr;
@@ -323,6 +326,8 @@ public:
     void* d_topk_part_idx_ = nullptr;
     void* d_topk_val_ = nullptr;
     void* d_topk_idx_ = nullptr;
+    void* d_mass_part_ = nullptr;
+    void* d_mass_ = nullptr;
 
     // Pre-allocated XMX prefill & bucketed-MoE scratch (zero per-chunk allocs!)
     void* d_xi8_ = nullptr;          // int8[max_batch, 8192]
@@ -365,11 +370,23 @@ public:
     // bucket 2: 2048..8191 (16/16); bucket 3: 8192..32767 (16/32);
     // bucket 4: 32768..65535 (16/64); bucket 5: >= 65536 (16/128).
     ze_command_list_handle_t graph_m1_[6] = {};
+    ze_command_list_handle_t graph_m1_topk_[6] = {};
+    ze_command_list_handle_t graph_m1_mass_[6] = {};
+    float graph_m1_mass_temp_ = 0.0f;
+    int   m1_sample_hint_ = 0;       // 0 = argmax, 1 = topk64, 2 = topk64+mass
+    float m1_mass_hint_temp_ = 0.0f;
+    bool  m1_topk_ready_ = false;
+    bool  m1_mass_ready_ = false;
+    float m1_mass_ready_temp_ = 0.0f;
+    bool  m1_topk_consumed_ = false;
     ze_command_list_handle_t graph_verify_[9][6] = {};
     ze_command_list_handle_t graph_verify_inv_[9][6] = {}; // m_invariant verify graphs
     int* h_graph_tok_ = nullptr;
     int* h_graph_pos_ = nullptr;
     int* h_graph_out_ = nullptr;
+    float* h_topk_val_ = nullptr;
+    int*   h_topk_idx_ = nullptr;
+    float* h_mass_ = nullptr;
     bool use_graph_replay_ = true;
     bool imm_dirty_ = true;
 
@@ -454,7 +471,7 @@ public:
     void forward_batch(const int* tok_ids, const int* positions, int M,
                        int* out_next_tokens, bool compute_lm_head = true,
                        float* dump_last_logits = nullptr, bool force_prefill_w4a8 = false,
-                       bool m_invariant = false);
+                       bool m_invariant = false, bool compute_topk = false);
     // Split-KV bucket of a decode step whose last row sits at position p (graph_m1_ / graph_verify_ index).
     static int decode_bucket(int p) { return gemma4_decode_bucket(p); }
     // Full-attention decode / verify (M <= 8) of one layer into `out`: the split-K XMX kernel for E4B
@@ -465,6 +482,7 @@ public:
     void launch_dpas_preq(const PackedLinear& lin, void* out, int M);
     void launch_full_attn_decode(const Gemma4LayerWeights& lw, void* q, void* positions, void* out, int M, int Hq, int ns_full);
     void read_topk_logits(int rows, int K, float* out_val, int* out_idx);
+    void read_top64_and_mass(float temperature, GpuTop64Mass& out);
     void read_all_logits(float* dst, int rows) {
         l0_.d2h(dst, d_logits_, (size_t)rows * cfg_.vocab_size * sizeof(float));
         l0_.sync();
@@ -497,9 +515,20 @@ private:
     void moe_cache_prefill(const Gemma4LayerWeights& lw, int M);
     int moe_cache_victim(MoeLayerCache& lc) const;
     void record_m1_graphs();
+    ze_command_list_handle_t get_or_record_m1_topk_graph(int bucket);
+    ze_command_list_handle_t get_or_record_m1_mass_graph(int bucket, float temperature);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket, bool m_inv);
     void enqueue_step_body(int M, int ns_sliding, int ns_full, bool compute_lm_head, void* logits_ptr, bool force_w4a8 = false,
-                           bool m_inv = false);
+                           bool m_inv = false, int out_mode = 0, float mass_temp = 0.0f);
+    void invalidate_m1_sample_cache() noexcept {
+        if (m1_topk_ready_ && !m1_topk_consumed_) m1_sample_hint_ = 0;
+        m1_topk_ready_ = false;
+        m1_mass_ready_ = false;
+        m1_topk_consumed_ = false;
+    }
+    bool exl3_deferred_softcap() const noexcept {
+        return lm_head_exl3_.is_exl3 && cfg_.final_logit_softcapping > 0.0f;
+    }
 };
 
 } // namespace xe2
