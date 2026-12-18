@@ -1981,9 +1981,9 @@ EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b16, 32, EXL3_BLK_STEP_b16, exl3_b16_t
     } \
 }
 
-#define EXL3_DENSE_DEC_SK_BODY(ROWS_PER_BLK, BLK_MACRO, TILE_FN) \
+#define EXL3_DENSE_DEC_SK_BODY(ROWS_PER_BLK, BLK_MACRO, TILE_FN, EPI_M1, WG_N0) \
     local float slm_part[4][8][8][16]; \
-    const int wg_n0   = (int)get_group_id(0) * 128; \
+    const int wg_n0   = (WG_N0); \
     const int sk_id   = (int)get_group_id(1); \
     const int sk_num  = (int)get_num_groups(1); \
     const int sg      = (int)get_sub_group_id(); \
@@ -2015,7 +2015,7 @@ EXL3_DEFINE_DENSE_DEC(exl3_mul1_dense_dec_b16, 32, EXL3_BLK_STEP_b16, exl3_b16_t
             BLK_MACRO(W_pack, total_rows, blk, TILE_FN, EXL3_DEC_M1_STEP); \
         } \
         asum = sub_group_reduce_add(asum); \
-        EXL3_DEC_SK_EPI_M1(acc, asum, Part); \
+        EPI_M1(acc, asum, Part); \
         return; \
     } \
     float8 acc0 = (float8)(0.0f), asum0 = (float8)(0.0f); \
@@ -2048,7 +2048,7 @@ kernel void KNAME( \
     global float*      restrict Part, \
     const int M, const int N, const int K, const int apply_out_h128 \
 ) { \
-    EXL3_DENSE_DEC_SK_BODY(ROWS_PER_BLK, BLK_MACRO, TILE_FN) \
+    EXL3_DENSE_DEC_SK_BODY(ROWS_PER_BLK, BLK_MACRO, TILE_FN, EXL3_DEC_SK_EPI_M1, (int)get_group_id(0) * 128) \
 }
 
 EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b3,   6, EXL3_BLK_STEP_b3,  exl3_tile_f16_raw_from_v4)
@@ -2063,14 +2063,7 @@ EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b14, 28, EXL3_BLK_STEP_b14, exl3
 EXL3_DEFINE_DENSE_DEC_SK(exl3_mul1_dense_dec_sk_b16, 32, EXL3_BLK_STEP_b16, exl3_b16_tile_f16_raw)
 
 // Pass 2: deterministic Split-K reduction + H8 + Svh -> BF16 or FP32 (Grid: (ceil(N/128), M, 1), Local: (128, 1, 1))
-#define EXL3_DEFINE_DENSE_DEC_SK_REDUCE(KNAME, OUT_T, STORE_FN) \
-__attribute__((intel_reqd_sub_group_size(16))) \
-kernel void KNAME( \
-    global const float* restrict Part, \
-    global const half*  restrict Svh, \
-    global OUT_T*       restrict Out, \
-    const int M, const int N, const int SK, const int apply_out_h128 \
-) { \
+#define EXL3_SK_REDUCE_BODY(STORE_FN) \
     local float slm_r[8][16]; \
     const int wg_n0 = (int)get_group_id(0) * 128; \
     const int m     = (int)get_group_id(1); \
@@ -2094,12 +2087,80 @@ kernel void KNAME( \
             res = acc; \
         } \
         STORE_FN(Out + (long)m * N, col, res * (float)Svh[col]); \
-    } \
+    }
+
+#define EXL3_DEFINE_DENSE_DEC_SK_REDUCE(KNAME, OUT_T, STORE_FN) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void KNAME( \
+    global const float* restrict Part, \
+    global const half*  restrict Svh, \
+    global OUT_T*       restrict Out, \
+    const int M, const int N, const int SK, const int apply_out_h128 \
+) { \
+    EXL3_SK_REDUCE_BODY(STORE_FN) \
 }
 
+#ifdef EXL3_DECODE128_ONLY
+// Each z plane owns one independent projection. Never share the rotated input:
+// the two Suh vectors can differ even when both projections read the same X.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void exl3_pair_rot(global const ushort* X, global const half* Suh0, global const half* Suh1,
+                          global half* A, int K) {
+    const int z = (int)get_group_id(2);
+    const int k = (int)get_group_id(0) * 128;
+    const ushort8 x = intel_sub_group_block_read_us8(X + k);
+    const ushort8 s = intel_sub_group_block_read_us8((global const ushort*)((z ? Suh1 : Suh0) + k));
+    float v[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = intel_convert_as_bfloat16_float(x[j]) * (float)as_half(s[j]);
+    exl3_fwht128_sg16(v, (int)get_sub_group_local_id());
+    ushort8 h;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) h[j] = as_ushort((half)v[j]);
+    intel_sub_group_block_write_us8((global ushort*)(A + z * K + k), h);
+}
+
+// Flatten the two grids: wide parts need neither padding WGs nor a reduce launch.
+#define EXL3_PAIR_EPI_M1(ACC, ASUM, PART) { \
+    if (sk_num == 1) { \
+        EXL3_DEC_EPI_M1_TYPED(ACC, ASUM, Out, Svh, EXL3_DEC_STORE_BF16); \
+    } else { \
+        EXL3_DEC_SK_EPI_M1(ACC, ASUM, PART); \
+    } \
+}
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void exl3_pair_dec_b10(global const half* A_f16, global const uint* W0, global const uint* W1,
+                            global float* Part, global const half* Svh0, global const half* Svh1,
+                            global ushort* Out, int N0, int N1, int K) {
+    const int M = 1, apply_out_h128 = 1;
+    const int tile = (int)get_group_id(0) * 128;
+    const int second = tile >= N0;
+    const int N = second ? N1 : N0;
+    global const uint* W_pack = second ? W1 : W0;
+    global const half* Svh = second ? Svh1 : Svh0;
+    if (second) {
+        A_f16 += K;
+        if (get_num_groups(1) != 1) Part += N0 * get_num_groups(1);
+        Out += N0;
+    }
+    EXL3_DENSE_DEC_SK_BODY(20, EXL3_BLK_STEP_b10, exl3_tile_f16_raw_from_v4, EXL3_PAIR_EPI_M1, second ? tile - N0 : tile)
+}
+#undef EXL3_PAIR_EPI_M1
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void exl3_pair_reduce(global const float* Part, global const half* Svh0, global const half* Svh1,
+                            global ushort* Out, int N, int SK) {
+    const int M = 1, apply_out_h128 = 1;
+    global const half* Svh = get_group_id(2) ? Svh1 : Svh0;
+    Part += get_group_id(2) * N * SK;
+    Out += get_group_id(2) * N;
+    EXL3_SK_REDUCE_BODY(EXL3_DEC_STORE_BF16)
+}
+#endif
 EXL3_DEFINE_DENSE_DEC_SK_REDUCE(exl3_mul1_dense_dec_sk_reduce_bf16, ushort, EXL3_DEC_STORE_BF16)
 // FP32 out (the lm_head kernels' output type): DeepSeek-V4.1 compressor wkv / wgate.
 EXL3_DEFINE_DENSE_DEC_SK_REDUCE(exl3_mul1_dense_dec_sk_reduce_f32, float, EXL3_DEC_STORE_F32)
+#undef EXL3_SK_REDUCE_BODY
 
 // 4 lm_head FP32 Logits Decode Kernels (b8, b10, b12, b16 -> FP32 output)
 EXL3_DEFINE_DENSE_DEC(exl3_mul1_lmhead_dec_b8,  16, EXL3_BLK_STEP_b8,  exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)

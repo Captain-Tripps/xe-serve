@@ -58,6 +58,9 @@ inline void g5_slm_write8(G5_LOCAL float* p, float8 v) {
 inline void g5_barrier() {
     barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
 }
+inline void g5_slm_barrier() {
+    barrier(CLK_LOCAL_MEM_FENCE);
+}
 inline float g5_reduce_add(float v) {
     return sub_group_reduce_add(v);
 }
@@ -73,6 +76,9 @@ inline float g5_exp(float x) {
 #define G5_UNROLL
 inline float g5_exp(float x) {
     return std::exp(x);
+}
+inline void g5_slm_barrier() {
+    g5_barrier();
 }
 #endif
 
@@ -201,7 +207,7 @@ static inline void g5_kda_chunk_prep_body(
         (void)s_hi;
         (void)s_lo;
     }
-    g5_barrier();
+    g5_slm_barrier();
 
     // 2. Elementwise tiles.
     for (int idx = lid; idx < 64 * 128; idx += 128) {
@@ -295,7 +301,7 @@ static inline void g5_kda_chunk_prep_body(
             }
         }
     }
-    g5_barrier();
+    g5_slm_barrier();
 
     // 4. T = (I + L)^-1: exact FP32 block-16 inversion in SLM (zero private arrays to stay 0-spill on Xe2).
     if (sg < 4) {
@@ -311,26 +317,26 @@ static inline void g5_kda_chunk_prep_body(
             out_d[i * 16 + lane] = s;
         }
     }
-    g5_barrier();
+    g5_slm_barrier();
     if (sg < 4) {
         G5_LOCAL float* diag = t_slm + ((sg * (sg + 3)) >> 1) * 256;
         G5_LOCAL float* out_d = t_slm + (10 + sg) * 256;
         for (int r = 0; r < 16; ++r) diag[r * 16 + lane] = out_d[r * 16 + lane];
     }
-    g5_barrier();
+    g5_slm_barrier();
     if (sg < 3) {
         // Scratch slots 11, 13, 14 are unused during this stage; finish writes to 1, 10, 12 after a barrier.
         if (sg == 0) g5_blk_acc_to_slot(t_slm, 1, 0, 11, 0, 16, lane, false);
         else if (sg == 1) g5_blk_acc_to_slot(t_slm, 4, 2, 13, 0, 16, lane, false);
         else g5_blk_acc_to_slot(t_slm, 8, 5, 14, 0, 16, lane, false);
     }
-    g5_barrier();
+    g5_slm_barrier();
     if (sg < 3) {
         if (sg == 0) g5_blk_finish_slot(t_slm, 2, 11, 1, 0, 16, lane);       // X10 = -X11^-1 T10 X00 -> slot 1
         else if (sg == 1) g5_blk_finish_slot(t_slm, 5, 13, 10, 0, 16, lane); // X21 = -X22^-1 T21 X11 -> slot 10
         else g5_blk_finish_slot(t_slm, 9, 14, 12, 0, 16, lane);              // X32 = -X33^-1 T32 X22 -> slot 12
     }
-    g5_barrier();
+    g5_slm_barrier();
     {
         // X20 rows (sg < 4) and X31 rows (sg >= 4): T20 X00 + T21 X10, resp. T31 X11 + T32 X21, into scratch 13/14.
         const int r0 = (sg < 4 ? sg : sg - 4) * 4;
@@ -342,19 +348,19 @@ static inline void g5_kda_chunk_prep_body(
             g5_blk_acc_to_slot(t_slm, 8, 10, 14, r0, 4, lane, true);
         }
     }
-    g5_barrier();
+    g5_slm_barrier();
     if (sg < 4) g5_blk_finish_slot(t_slm, 5, 13, 3, sg * 4, 4, lane);      // X20 = -X22^-1 (T20 X00 + T21 X10) -> slot 3
     else g5_blk_finish_slot(t_slm, 9, 14, 11, (sg - 4) * 4, 4, lane);     // X31 = -X33^-1 (T31 X11 + T32 X21) -> slot 11
-    g5_barrier();
+    g5_slm_barrier();
     {
         // X30 rows sg * 2..: T30 X00 + T31 X10 + T32 X20 into scratch 13.
         g5_blk_acc_to_slot(t_slm, 6, 0, 13, sg * 2, 2, lane, false);
         g5_blk_acc_to_slot(t_slm, 7, 1, 13, sg * 2, 2, lane, true);
         g5_blk_acc_to_slot(t_slm, 8, 3, 13, sg * 2, 2, lane, true);
     }
-    g5_barrier();
+    g5_slm_barrier();
     g5_blk_finish_slot(t_slm, 9, 13, 6, sg * 2, 2, lane);            // X30 = -X33^-1 (...) -> slot 6
-    g5_barrier();
+    g5_slm_barrier();
 
     // 5. Dense T: lower blocks from their slots, upper blocks zero.
     for (int p = sg; p < 16; p += 8) {
@@ -413,7 +419,7 @@ static inline void g5_kda_chunk_recur_body(
         s_hi_slm[idx] = sh;
         s_lo_slm[idx] = g5_f2bf(sv - g5_bf2f(sh));
     }
-    g5_barrier();
+    g5_slm_barrier();
 
     for (int c = 0; c < n_chunks; ++c) {
         const int L = min(64, rows - c * 64);
@@ -465,7 +471,7 @@ static inline void g5_kda_chunk_recur_body(
                 y_lo[(size_t)lb * 72 + i0 + e] = g5_f2bf(yb - g5_bf2f(ybh));
             }
         }
-        g5_barrier();
+        g5_slm_barrier();
 
         // 3. delta = T y for this sub-group's 8 token rows: 32-token tiles (two 16-wide blocks each) up to row i0 + 7;
         //    T is zero above the diagonal, so the tail of the last tile contributes nothing.
@@ -505,7 +511,7 @@ static inline void g5_kda_chunk_recur_body(
             d_hi[(size_t)lb * 72 + i0 + e] = dbh;
             d_lo[(size_t)lb * 72 + i0 + e] = g5_f2bf(d_b[e] - g5_bf2f(dbh));
         }
-        g5_barrier();
+        g5_slm_barrier();
 
         // 4. o += QK delta over the token tiles that reach these rows (one 2D read covers two tiles).
         const int nt = (i0 + 8 + 15) / 16;
@@ -590,7 +596,7 @@ static inline void g5_kda_chunk_recur_body(
             s_hi_slm[bb + k1] = h11;
             s_lo_slm[bb + k1] = g5_f2bf(x11 - g5_bf2f(h11));
         }
-        g5_barrier();
+        g5_slm_barrier();
     }
 
     // Store the updated 32x128 FP32 state slice back to global VRAM ONCE per strip.

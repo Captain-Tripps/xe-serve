@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <set>
 #include <span>
@@ -26,7 +28,15 @@ struct StructuredConstraintSpec {
     std::shared_ptr<const JsonGrammar> grammar;
 };
 
+struct StructuredGrammarStats {
+    size_t dfa_states = 0;
+    size_t cached_masks = 0;
+    uint64_t mask_hits = 0;
+    uint64_t mask_misses = 0;
+};
+
 StructuredConstraintSpec parse_response_format(const JsonVal& body);
+StructuredGrammarStats grammar_cache_stats(const StructuredConstraintSpec& spec);
 std::shared_ptr<const StructuredVocabulary> build_structured_vocabulary(const Tokenizer& tokenizer);
 
 class StructuredOutput {

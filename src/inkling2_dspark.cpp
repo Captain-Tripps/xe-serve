@@ -292,6 +292,9 @@ Inkling2DSparkDrafter::Inkling2DSparkDrafter(Inkling2Engine& engine,
         l0_.h2d(base_logits_buf_, hw_t.data(), hw_t.size() * 2);
         l0_.sync();
 
+        if (!engine_.w_unembed_) {
+            throw std::runtime_error("Fail-closed: Inkling2 DSpark drafter requires a dense BF16 unembed weight (not supported on EXL3 unembed yet)");
+        }
         ze_device_mem_alloc_desc_t ddesc{}; ddesc.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
         void* tmp_fold_bf16 = nullptr;
         ze_check(zeMemAllocDevice(l0_.context_, &ddesc, (size_t)V_ * 256 * 2, 64, l0_.device_, &tmp_fold_bf16),

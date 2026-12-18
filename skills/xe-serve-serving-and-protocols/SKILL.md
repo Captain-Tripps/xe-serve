@@ -141,6 +141,7 @@ The server builds `StructuredVocabulary` once per process/cache and rejects inva
 Never re-introduce full-vocabulary `O(V)` CPU work, per-token string allocations, or full `V`-wide sorts on the decode/prefill hot path:
 
 - **Structured output (`src/structured_output.{hpp,cpp}`):**
+  - Share syntax-only lazy `dfa_`, per-vocabulary `CachedMask`, and `ForcedSummary` across requests on `JsonGrammar` (guarded by `JsonGrammar::cache_mu_` with `std::weak_ptr<const StructuredVocabulary>` bucket isolation, singleton `"json_object"` grammar, and bounded 64-entry canonical-schema LRU in `parse_response_format`; warm mask latency `7.48 µs/mask`, `0` misses on repeated requests, `0` TSan races, `tests/test_structured_output_cpu.cpp`). Keep per-request parser state (`thinking`, `pending`, `text`, `current`) strictly separate in `StructuredOutput::State`.
   - Never cache full-vocabulary `vector<uint8_t>` masks (`248 KB`/state × 32 slots); use compact `CachedMask` (`Sparse <= 4096` allowed token IDs, `FreeString` storing only the small `non_string_body_ids` delta, `Dense` fallback capped at `64` entries).
   - Deduplicate `status == 2` (`documents_match`) evaluations per mask call via `trim_json_ws_right` + `doc_memo`, skip non-finite logits (`-inf`), and precompute `raw_tokens` / `reasoning_tail_by_id` once in `StructuredVocabulary`.
   - While `StructuredOutput::is_thinking()` is true, use `thinking_topk_unblocked()` with the GPU `read_top64_and_mass` fast path so reasoning tokens do not trigger a `1–8 MB` full-vocab D2H + 248K CPU sampling pass per token unless a top-k candidate is blocked or carries a reasoning close tag.
@@ -150,6 +151,7 @@ Never re-introduce full-vocabulary `O(V)` CPU work, per-token string allocations
   - For SentencePiece/Gemma `MetaspaceFirst`/`ReplaceSpace`, enable word splitting + caching only when `can_split_before_metaspace_` proves at load time that no merge can cross a `▁` boundary.
   - Use `Tokenizer::encode_chat_with_prefix()` in `src/http_server.cpp` so system/breakpoint prefixes are never tokenized twice.
 - **Sampler & GPU logits D2H (`src/sampler.hpp`, `src/sampler_logprobs.hpp`, `src/main.cpp`):**
+  - Positive `min_p` is eligible for the certified GPU top-64 fast path (exact filtered nucleus with RNG-preserving fallback; `27,648` randomized draws `ndiff = 0`), and the CPU fallback uses 4-wide SSE2 vectorization (`7.50×`).
   - When `!has_penalties() && !reports_logprobs()`, pass `suppressed_token_id` directly to `Sampler::build_dist()` without copying all `V` logits into `scratch_`.
   - Use the exact monotonicity top-k min-heap in `Sampler::build_dist()` for `top_k <= 256` (`36.7×` faster than full `std::sort` on `V = 248,320`, `0.55 ms` vs `20.19 ms`): **invariant:** delay `std::make_heap` until the `(K+1)`-th survivor arrives, gate replacement on both `v > heap.front().logit` AND `ew > heap.front().ew` (avoiding FP32 `exp` rounding ties), and only sort `active_` when `heapified || top_p < 1.0f` so ascending token-ID draw order stays bit-identical (`tests/test_sampler_partial_sort_cpu.cpp`, 4,320/4,320 exact).
   - Skip `std::exp(shifted)` when `shifted < -40.0` in `set_token_logprobs()`.

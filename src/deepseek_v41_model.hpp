@@ -392,6 +392,13 @@ public:
         for (const auto& ep : expert_pools_) if (ep.vram_idx) return true;
         return false;
     }
+    // True when routed experts spill past VRAM + persistent host RAM onto checkpoint NVMe I/O.
+    bool nvme_expert_offloading() const {
+        for (const auto& ep : expert_pools_) {
+            if (ep.total_experts > ep.vram_slots + ep.host_slots) return true;
+        }
+        return false;
+    }
     // Per-row argmax of the last All-logits call (one entry per output row; empty for other calls).
     const std::vector<int32_t>& last_row_argmax() const { return last_row_argmax_; }
     // Device bytes this stage allocated after setup, at their peak: scratch outside a loan, plus anything allocated late.
@@ -419,6 +426,12 @@ private:
         // EXL3 only: suh is byte-equal to the suh of the projection the forward pass runs just before this one on the
         // same input (sw1 -> sw3, c_wkv -> c_wgate, wq_b -> i_wq_b), so that call's rotated input can be reused.
         bool suh_as_pair = false;
+        size_t weight_bytes() const {
+            if (kind == Kind::Exl3) return exl3_weight_bytes(K, N, exl3.bits2);
+            if (kind == Kind::Bf16) return size_t(N) * K * 2;
+            if (kind == Kind::Fp8) return size_t(N) * K + size_t((N + 31) / 32) * ((K + 31) / 32);
+            return 0;
+        }
     };
     // The last EXL3 input rotation (exl3_input_had128_*) exl3_linear_raw ran: which input, which scratch.
     enum class Exl3Prep { None, F16, I8, StripF16, StripI8 };
@@ -957,7 +970,13 @@ private:
     // Kernel and scratch lookups run ~100 times per layer: both key a front cache by the address of the name literal
     // (no std::string built and hashed per call); the by-name maps behind them keep one entry per name.
     ze_kernel_handle_t K(const char* name);
+    ze_kernel_handle_t try_K(const char* name);
     std::unordered_map<const char*, ze_kernel_handle_t> k_fast_;
+    ze_kernel_handle_t k_fp8_xmx_ = nullptr;
+    bool decode128_enable_ = true;
+    bool fp8_xmx_enable_ = true;
+    int fp8_xmx_min_m_ = 17;
+    uint32_t arg_rebind_mask_ = 0;
     // Per-call scratch by name, grown on demand. lendable == false keeps it out of a slab loan (pointer outlives the call).
     void* buf(const char* name, size_t bytes, bool lendable = true);
     void* upload(const TensorView& tv);

@@ -650,6 +650,7 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t bf16_to_f32 = nullptr;
         ze_kernel_handle_t fp8_linear_small = nullptr;
         ze_kernel_handle_t fp8_linear = nullptr;
+        ze_kernel_handle_t fp8_xmx = nullptr;
         ze_kernel_handle_t router_topk_small = nullptr;
         ze_kernel_handle_t router_topk = nullptr;
         ze_kernel_handle_t router_topk_par_small = nullptr;
@@ -1003,6 +1004,11 @@ struct Glm5NextModel::Impl {
     uint64_t stat_swaps = 0, stat_vram_displacements = 0, stat_host_displacements = 0, stat_loan_evictions = 0;
     double stat_cold_ms = 0.0, stat_h2d_ms = 0.0;
     bool log_stats = false;
+    bool decode128_enable_ = true;
+    bool fp8_xmx_enable_ = true;
+    int fp8_xmx_min_m_ = 17;
+    int mla_xmx_min_m_ = kMaxVerify + 1;
+    uint32_t arg_rebind_mask_ = 0;
 
     // XE_GLM5_PROF=1: wall time per prefill phase. Each phase is bracketed by rt.sync() so the number is the real
     // GPU+host time of that phase; this serializes the pipeline, so totals run slower than an unprofiled call.
@@ -1204,7 +1210,13 @@ struct Glm5NextModel::Impl {
         if (sa_mid_ml) { rt.free_device(sa_mid_ml, sa_mid_ml_bytes); sa_mid_ml = nullptr; sa_mid_ml_bytes = 0; }
         if (lmhead_tmp) { rt.free_device(lmhead_tmp, lmhead_tmp_elems * 2); lmhead_tmp = nullptr; lmhead_tmp_elems = 0; }
         for (auto& a : scratch_allocs_) {
-            if (a.p && !a.loaned) rt.free_device(a.p, a.bytes);
+            if (a.p && !a.loaned) {
+                rt.free_device(a.p, a.bytes);
+                // Prevent L0Runtime KernelDispatchCache stale GraphicsAllocation* UAF across USM VA reuse
+                // when L0Runtime::free_device does not flush kernel_dispatch_cache_.
+                rt.arg_cache_enabled_ = false;
+                arg_rebind_mask_ = 0x7u;
+            }
         }
         scratch_allocs_.clear();
         if (h_moe_meta) { rt.free_host(h_moe_meta); h_moe_meta = nullptr; }
@@ -1225,30 +1237,35 @@ struct Glm5NextModel::Impl {
 
     void load_kernels() {
         auto kg = [&](const char* n) { return rt.get_kernel(mod_glm, n); };
-        auto kg128 = [&](const char* n) { return mod_glm128 ? rt.get_kernel(mod_glm128, n) : rt.get_kernel(mod_glm, n); };
+        auto kg128 = [&](const char* n) {
+            return (decode128_enable_ && mod_glm128) ? rt.get_kernel(mod_glm128, n) : rt.get_kernel(mod_glm, n);
+        };
         auto kd = [&](const char* n) { return rt.get_kernel(mod_ds, n); };
-        auto kd128 = [&](const char* n) { return mod_ds128 ? rt.get_kernel(mod_ds128, n) : rt.get_kernel(mod_ds, n); };
+        auto kd128 = [&](const char* n) {
+            return (decode128_enable_ && mod_ds128) ? rt.get_kernel(mod_ds128, n) : rt.get_kernel(mod_ds, n);
+        };
         auto kdt = [&](const char* n) { return rt.try_get_kernel(mod_ds, n); };
         auto kg_try = [&](const char* n) { return mod_glm ? rt.try_get_kernel(mod_glm, n) : nullptr; };
         auto kg128_try = [&](const char* n) {
-            ze_kernel_handle_t h = mod_glm128 ? rt.try_get_kernel(mod_glm128, n) : nullptr;
+            ze_kernel_handle_t h = (decode128_enable_ && mod_glm128) ? rt.try_get_kernel(mod_glm128, n) : nullptr;
             return h ? h : kg_try(n);
         };
         auto kd128_try = [&](const char* n) {
-            ze_kernel_handle_t h = mod_ds128 ? rt.try_get_kernel(mod_ds128, n) : nullptr;
+            ze_kernel_handle_t h = (decode128_enable_ && mod_ds128) ? rt.try_get_kernel(mod_ds128, n) : nullptr;
             return h ? h : kdt(n);
         };
         k_.bf16_linear_xmx = kd("dsv41_bf16_linear_xmx");
         k_.bf16_linear_xmx_blk = kdt("dsv41_bf16_linear_xmx_blk");
         k_.bf16_linear_r4 = kd128("dsv41_bf16_linear_r4");
-        k_.bf16_to_f32 = kd("dsv41_bf16_to_f32");
+        k_.bf16_to_f32 = kd128("dsv41_bf16_to_f32");
         k_.fp8_linear_small = kg128("glm5_fp8w128_linear_bf16");
         k_.fp8_linear = kg("glm5_fp8w128_linear_bf16");
+        k_.fp8_xmx = kg128_try("glm5_fp8w128_xmx_bf16");
         k_.router_topk_small = kg128("glm5_router_topk_sigmoid");
         k_.router_topk = kg("glm5_router_topk_sigmoid");
         k_.router_topk_par_small = kg128_try("glm5_router_topk_sigmoid_par");
         k_.router_topk_par = kg_try("glm5_router_topk_sigmoid_par");
-        k_.swiglu_rot_actq = kdt("dsv41_moe_swiglu_rot_actq_slab");
+        k_.swiglu_rot_actq = kd128_try("dsv41_moe_swiglu_rot_actq_slab");
         k_.hc_mix_small = kd128("dsv41_hc_mix_sinkhorn");
         k_.hc_mix = kd("dsv41_hc_mix_sinkhorn");
         k_.hc_mix_x4_small = kd128("dsv41_hc_mix_sinkhorn_x4");
@@ -1266,21 +1283,21 @@ struct Glm5NextModel::Impl {
         k_.swiglu_small = kd128("dsv41_swiglu");
         k_.swiglu = kd("dsv41_swiglu");
         k_.moe_swiglu_rot_slab = kd128("dsv41_moe_swiglu_rot_slab");
-        k_.moe_accum_block = kd("dsv41_moe_accum_block_bf16");
-        k_.moe_finish_bf16 = kd("dsv41_moe_finish_bf16");
+        k_.moe_accum_block = kd128("dsv41_moe_accum_block_bf16");
+        k_.moe_finish_bf16 = kd128("dsv41_moe_finish_bf16");
         k_.moe_combine = kd128("dsv41_moe_combine");
-        k_.moe_combine_f32 = rt.try_get_kernel(mod_ds, "dsv41_moe_combine_f32");
-        k_.ep_reduce = rt.try_get_kernel(mod_ds, "dsv41_ep2_reduce_f32");
+        k_.moe_combine_f32 = kd128_try("dsv41_moe_combine_f32");
+        k_.ep_reduce = kd128_try("dsv41_ep2_reduce_f32");
         if (ep_size_ > 1) {
             // Zero-new-kernel --ep 2: reuse the four silicon-verified DeepSeek-V4.1 EP kernels from the same pack.
-            k_.ep_ar_small = rt.try_get_kernel(mod_ds, "dsv41_ep2_ar_small_f32");
-            k_.ep_barrier = rt.try_get_kernel(mod_ds, "dsv41_ep2_barrier_peer");
+            k_.ep_ar_small = kd128_try("dsv41_ep2_ar_small_f32");
+            k_.ep_barrier = kd128_try("dsv41_ep2_barrier_peer");
             need(k_.moe_combine_f32 && k_.ep_ar_small && k_.ep_barrier && k_.ep_reduce,
                  "--ep 2 needs kernels dsv41_moe_combine_f32, dsv41_ep2_ar_small_f32, dsv41_ep2_barrier_peer and "
                  "dsv41_ep2_reduce_f32 (rebuild the kernel pack with kernels/build_all.sh)");
         }
-        k_.moe_acc_expert = kg("glm5_moe_acc_expert_bf16");
-        k_.moe_finish_shared = kg("glm5_moe_finish_shared_bf16");
+        k_.moe_acc_expert = kg128("glm5_moe_acc_expert_bf16");
+        k_.moe_finish_shared = kg128("glm5_moe_finish_shared_bf16");
         k_.kda_conv_silu_small = kg128("glm5_kda_conv_silu_bf16");
         k_.kda_conv_silu = kg("glm5_kda_conv_silu_bf16");
         k_.kda_conv_commit_small = kg128("glm5_kda_conv_commit_bf16");
@@ -1297,27 +1314,27 @@ struct Glm5NextModel::Impl {
         k_.kda_chunk_recur = kg_try("glm5_kda_chunk_recur");
         k_.kda_norm_gate_small = kg128("glm5_kda_norm_gate_bf16");
         k_.kda_norm_gate = kg("glm5_kda_norm_gate_bf16");
-        k_.index_compress4 = kg("glm5_index_compress4_bf16");
-        k_.layernorm = kg("glm5_layernorm_bf16");
-        k_.index_expand4 = kg("glm5_index_expand4_bf16");
+        k_.index_compress4 = kg128("glm5_index_compress4_bf16");
+        k_.layernorm = kg128("glm5_layernorm_bf16");
+        k_.index_expand4 = kg128("glm5_index_expand4_bf16");
         k_.mla_qback_small = kg128("glm5_mla_qback_bf16");
         k_.mla_qback = kg("glm5_mla_qback_bf16");
         k_.mla_vproj_small = kg128("glm5_mla_vproj_bf16");
         k_.mla_vproj = kg("glm5_mla_vproj_bf16");
-        k_.mla_qback_xmx = kg_try("glm5_mla_qback_xmx_bf16");
-        k_.mla_vproj_xmx = kg_try("glm5_mla_vproj_xmx_bf16");
+        k_.mla_qback_xmx = kg128_try("glm5_mla_qback_xmx_bf16");
+        k_.mla_vproj_xmx = kg128_try("glm5_mla_vproj_xmx_bf16");
         static const char* kHcSplitP1Name = "dsv41_hc_mix_split_p1";
         static const char* kHcSplitP2Name = "dsv41_hc_mix_split_p2";
         k_.hc_mix_split_p1 = kd128_try(kHcSplitP1Name);
         k_.hc_mix_split_p2 = kd128_try(kHcSplitP2Name);
         k_.hc_mean_small = kg128("glm5_hc_mean_bf16");
         k_.hc_mean = kg("glm5_hc_mean_bf16");
-        k_.embed_expand = kd("dsv41_embed_expand");
-        k_.indexer_score = kd("dsv41_indexer_score");
-        k_.ix_q_tiles = kdt("dsv41_ix_q_tiles");
-        k_.indexer_score_xmx = kdt("dsv41_indexer_score_xmx");
-        k_.topk_sorted = kd("dsv41_topk_sorted");
-        k_.exl3_repack_expert = kdt("dsv41_exl3_repack_expert");
+        k_.embed_expand = kd128("dsv41_embed_expand");
+        k_.indexer_score = kd128("dsv41_indexer_score");
+        k_.ix_q_tiles = kd128_try("dsv41_ix_q_tiles");
+        k_.indexer_score_xmx = kd128_try("dsv41_indexer_score_xmx");
+        k_.topk_sorted = kd128("dsv41_topk_sorted");
+        k_.exl3_repack_expert = kd128_try("dsv41_exl3_repack_expert");
         k_.argmax_rows = kd128_try("dsv41_argmax_rows");
         ze_module_handle_t ds128 = mod_ds128 ? mod_ds128 : mod_ds;
         k_.sparse_attn = rt.try_get_kernel(ds128, "dsv41_sparse_attn");
@@ -1327,6 +1344,12 @@ struct Glm5NextModel::Impl {
 
     static uint64_t expert_key(int layer, int e, int E) { return (uint64_t)layer * (uint64_t)E + (uint64_t)e; }
     static uint64_t align256(uint64_t x) { return (x + 255ULL) & ~255ULL; }
+
+    int ts_layer_ = -1;
+    void project(const char* name, const G5Linear& w, const void* x, void* y, int M, bool out_f32 = false) {
+        rt.ts_project(M, ts_layer_, name, [&] { return w.bytes; },
+                      [&] { launch_linear(w, x, y, M, out_f32); });
+    }
 
     void launch_linear(const G5Linear& l, const void* x, void* y, int M, bool out_f32 = false) {
         need(M >= 1 && M <= kMaxPrefill, "internal linear row count outside 1.." + std::to_string(kMaxPrefill));
@@ -1343,9 +1366,14 @@ struct Glm5NextModel::Impl {
                           64u, 1u, 1u, x, l.w, y, M, l.N, l.K, l.K, out_f32 ? 1 : 0);
             }
         } else if (l.kind == G5Linear::Kind::FP8) {
-            need(!out_f32, "FP8 linear helper currently outputs BF16");
-            rt.launch(M <= 16 ? k_.fp8_linear_small : k_.fp8_linear,
-                      (uint32_t)((l.N + 7) / 8), (uint32_t)M, 1u, 128u, 1u, 1u, x, l.w, l.scales, y, M, l.N, l.K, 0);
+            if (fp8_xmx_enable_ && k_.fp8_xmx != nullptr && M >= fp8_xmx_min_m_) {
+                rt.launch(k_.fp8_xmx, (uint32_t)((l.N + 63) / 64), (uint32_t)((M + 31) / 32), 1u,
+                          128u, 1u, 1u, x, l.w, l.scales, y, M, l.N, l.K, out_f32 ? 1 : 0);
+            } else {
+                need(!out_f32, "FP8 linear helper currently outputs BF16");
+                rt.launch(M <= 16 ? k_.fp8_linear_small : k_.fp8_linear,
+                          (uint32_t)((l.N + 7) / 8), (uint32_t)M, 1u, 128u, 1u, 1u, x, l.w, l.scales, y, M, l.N, l.K, 0);
+            }
         } else if (l.kind == G5Linear::Kind::EXL3) {
             const int slot = exl3_bits2_index(l.bits2);
             need(slot >= 0, "missing EXL3 decode kernel bits2=" + std::to_string(l.bits2));
@@ -3048,7 +3076,11 @@ struct Glm5NextModel::Impl {
         finish_bcs_demote();
         rt.sync();
         for (auto& a : scratch_allocs_) {
-            if (a.p && !a.loaned) rt.free_device(a.p, a.bytes);
+            if (a.p && !a.loaned) {
+                rt.free_device(a.p, a.bytes);
+                // Fallback UAF guard until L0Runtime::free_device clears kernel_dispatch_cache_.
+                rt.arg_cache_enabled_ = false;
+            }
         }
         scratch_allocs_.clear();
         scratch_dev_bytes_ = 0;
@@ -3434,6 +3466,20 @@ struct Glm5NextModel::Impl {
         kda_chunk_enable_ = env_flag("XE_GLM5_KDA_CHUNK", true);
         hc_xmx_enable_ = env_flag("XE_GLM5_HC_XMX", true);
         mla_xmx_enable_ = env_flag("XE_GLM5_MLA_XMX", true);
+        decode128_enable_ = env_flag("XE_GLM5_DECODE128", true);
+        fp8_xmx_enable_ = env_flag("XE_GLM5_FP8_XMX", true);
+        auto env_int_range = [](const char* name, int def, int lo, int hi) {
+            const char* v = std::getenv(name);
+            if (!v || v[0] == '\0') return def;
+            char* end = nullptr;
+            const long n = std::strtol(v, &end, 10);
+            if (!end || *end != '\0' || n < lo || n > hi) {
+                throw std::runtime_error(std::string("Fail-closed: ") + name + " out of range (got '" + v + "')");
+            }
+            return (int)n;
+        };
+        fp8_xmx_min_m_ = env_int_range("XE_GLM5_FP8_XMX_MIN_M", 17, 1, 4096);
+        mla_xmx_min_m_ = env_int_range("XE_GLM5_MLA_XMX_MIN_M", kMaxVerify + 1, 1, 64);
         kda_nobar_enable_ = env_flag("XE_GLM5_KDA_NOBAR", true);
         sa32_enable_ = env_flag("XE_GLM5_SA32", true);
         hc_split_enable_ = env_flag("XE_DSV41_HC_SPLIT", true);
@@ -3669,18 +3715,18 @@ struct Glm5NextModel::Impl {
 
     void dense_mlp(const LayerW& lw, const void* x, void* out, int M) {
         const int I = cfg.dense_intermediate;
-        launch_linear(lw.mlp.gate, x, big1, M);
-        launch_linear(lw.mlp.up, x, big2, M);
+        project("mlp.gate", lw.mlp.gate, x, big1, M);
+        project("mlp.up", lw.mlp.up, x, big2, M);
         swiglu(big1, big2, big3, M, I);
-        launch_linear(lw.mlp.down, big3, out, M);
+        project("mlp.down", lw.mlp.down, big3, out, M);
     }
 
     void shared_mlp(const LayerW& lw, const void* x, void* out, int M) {
         const int I = cfg.moe_intermediate;
-        launch_linear(lw.mlp.shared_gate, x, big1, M);
-        launch_linear(lw.mlp.shared_up, x, big2, M);
+        project("mlp.shared_gate", lw.mlp.shared_gate, x, big1, M);
+        project("mlp.shared_up", lw.mlp.shared_up, x, big2, M);
         swiglu(big1, big2, big3, M, I);
-        launch_linear(lw.mlp.shared_down, big3, out, M);
+        project("mlp.shared_down", lw.mlp.shared_down, big3, out, M);
     }
 
     // The same in strips of kLayerStripRows rows: the gate / up / activation scratch is strip-sized.
@@ -4168,7 +4214,8 @@ struct Glm5NextModel::Impl {
         const int topk = cfg.experts_per_token;
         const int P = M * topk;
         const int E = cfg.routed_experts;
-        launch_router(x, route_logits, M, lw);
+        rt.ts_project(M, layer, "router.bf16", [&] { return size_t(E) * cfg.hidden * 2; },
+                      [&] { launch_router(x, route_logits, M, lw); });
         auto* ids_p = static_cast<int32_t*>(route_ids_h);
         auto* w_p = static_cast<float*>(route_w_h);
         rt.d2h(ids_p, route_ids, (size_t)P * 4);
@@ -4429,6 +4476,7 @@ struct Glm5NextModel::Impl {
                         }
                     }
                     const int ng = grp_cursor - g0;
+                    const size_t begin = rt.ts_cursor_;
                     if (uniform && exl3_bits2_index(bg) >= 0 && exk.moe_dec_slab[(size_t)exl3_bits2_index(bg)] != nullptr) {
                         launch_batched_exl3_moe_wave(x, pa, np, g0, ng, bg, bu, bd);
                     } else {
@@ -4440,6 +4488,16 @@ struct Glm5NextModel::Impl {
                             launch_batched_exl3_moe_wave(x, a, b - a, gi, sg, de.g.bits2, de.u.bits2, de.d.bits2);
                             gi += sg;
                         }
+                    }
+                    if (M == 1 && rt.ts_mbu_active()) {
+                        size_t bytes = 0;
+                        for (int slot : wslots) {
+                            const auto& e = slab_slots[(size_t)slot].dev;
+                            bytes += exl3_weight_bytes(cfg.hidden, cfg.moe_intermediate, e.g.bits2)
+                                   + exl3_weight_bytes(cfg.hidden, cfg.moe_intermediate, e.u.bits2)
+                                   + exl3_weight_bytes(cfg.moe_intermediate, cfg.hidden, e.d.bits2);
+                        }
+                        rt.ts_mbu_.push_back({begin, rt.ts_cursor_, ts_projection_name(layer, "routed.exl3"), bytes});
                     }
                 };
                 // Host-resident experts stream through the tail slab slots over BCS while Wave 0 computes on CCS:
@@ -4665,7 +4723,7 @@ struct Glm5NextModel::Impl {
             rt.d2d(stt.state_bak, stt.state, (size_t)cfg.linear_num_heads * 128 * 128 * 4);
             rt.d2d(stt.conv_bak, stt.conv_ring, (size_t)16 * C * 2);
         }
-        launch_linear(lw.kda.qkv, x, big1, M);   // raw fused q|k|v [M,C]
+        project("kda.qkv", lw.kda.qkv, x, big1, M);   // raw fused q|k|v [M,C]
         if (rollback_snapshot_this_call_) {
             rt.d2d(stt.raw_bak, big1, (size_t)M * C * 2);
         }
@@ -4679,11 +4737,11 @@ struct Glm5NextModel::Impl {
                   big3, stt.conv_ring, C, M, pos);
         if (rollback_snapshot_this_call_) rt.d2d(stt.qkv_conv_bak, big2, (size_t)M * C * 2);
 
-        launch_linear(lw.kda.f_a, x, big1, M);     // low-rank forget projection input
-        launch_linear(lw.kda.f_b, big1, big3, M);  // a_in [M,qd]
+        project("kda.f_a", lw.kda.f_a, x, big1, M);     // low-rank forget projection input
+        project("kda.f_b", lw.kda.f_b, big1, big3, M);  // a_in [M,qd]
         if (rollback_snapshot_this_call_) rt.d2d(stt.a_in_bak, big3, (size_t)M * (size_t)qd * 2);
         // x1 is dead after the input rmsnorm: it is the [M,H] projection scratch. x is the live normalized input and is never written.
-        launch_linear(lw.kda.b, x, x1, M);
+        project("kda.b", lw.kda.b, x, x1, M);
         if (rollback_snapshot_this_call_) rt.d2d(stt.b_in_bak, x1, (size_t)M * (size_t)cfg.linear_num_heads * 2);
         if (kda_prep_enable_ && k_.kda_prep_small && k_.kda_prep &&
             k_.kda_step_prepped_small && k_.kda_step_prepped &&
@@ -4737,12 +4795,12 @@ struct Glm5NextModel::Impl {
                       M, cfg.linear_num_heads, cfg.linear_lower_bound, 1, 1);
         }
 
-        launch_linear(lw.kda.g_a, x, x1, M);
-        launch_linear(lw.kda.g_b, x1, big3, M);    // gate [M,qd]
+        project("kda.g_a", lw.kda.g_a, x, x1, M);
+        project("kda.g_b", lw.kda.g_b, x1, big3, M);    // gate [M,qd]
         rt.launch(M <= 16 ? k_.kda_norm_gate_small : k_.kda_norm_gate,
                   (uint32_t)cfg.linear_num_heads, (uint32_t)M, 1u, 16u, 1u, 1u,
                   big1, big3, lw.kda.o_norm, big2, cfg.linear_num_heads, cfg.rms_norm_eps);
-        launch_linear(lw.kda.o, big2, out, M);
+        project("kda.o", lw.kda.o, big2, out, M);
         prof_end(kPhKda, M);
     }
 
@@ -4796,22 +4854,22 @@ struct Glm5NextModel::Impl {
         auto& stt = sparse_state[(size_t)layer];
 
         prof_begin(M);
-        launch_linear(lw.sparse.q_a, x, x1, M);
+        project("sparse.q_a", lw.sparse.q_a, x, x1, M);
         rmsnorm(x1, lw.sparse.q_norm, x3, M, cfg.q_lora_rank);
-        launch_linear(lw.sparse.q_b, x3, big1, M);       // q_nope [M,H*256]
-        launch_linear(lw.sparse.ix_wq, x3, big2, M);     // indexer q [M,32*128]
+        project("sparse.q_b", lw.sparse.q_b, x3, big1, M);       // q_nope [M,H*256]
+        project("sparse.ix_wq", lw.sparse.ix_wq, x3, big2, M);     // indexer q [M,32*128]
 
-        launch_linear(lw.sparse.kv_a, x, x1, M);
+        project("sparse.kv_a", lw.sparse.kv_a, x, x1, M);
         rmsnorm(x1, lw.sparse.kv_norm, x3, M, Dlat);
         rt.d2d((uint8_t*)stt.kv + (size_t)pos * Dlat * 2, x3, (size_t)M * Dlat * 2);
         prof_end(kPhMlaProj, M);
 
         // Indexer keys and compression gates are projections of the same normalized attention input.
         prof_begin(M);
-        launch_linear(lw.sparse.ix_wk, x, x1, M);
+        project("sparse.ix_wk", lw.sparse.ix_wk, x, x1, M);
         rt.launch(k_.layernorm, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
                   x1, lw.sparse.ix_knorm_w, lw.sparse.ix_knorm_b, x4, cfg.index_head_dim, 1e-6f);
-        launch_linear(lw.sparse.ix_gate, x, gate_f32, M, true);
+        project("sparse.ix_gate", lw.sparse.ix_gate, x, gate_f32, M, true);
         if (rollback_snapshot_this_call_) {
             const size_t D = (size_t)cfg.index_head_dim;
             const size_t tail_rows = (size_t)std::max(1, cfg.index_kpool - 1);
@@ -4822,7 +4880,7 @@ struct Glm5NextModel::Impl {
         }
         update_indexer_keys_impl(layer, lw, x4, gate_f32, M);
 
-        launch_linear(lw.sparse.ix_weights, x, x1, M);
+        project("sparse.ix_weights", lw.sparse.ix_weights, x, x1, M);
         const int Tc = stt.compressed_rows;
         const int kg = cfg.index_topk / cfg.index_kpool;
         const float wscale = (float)(std::pow((double)cfg.index_head_dim, -0.5) * std::pow((double)cfg.index_heads, -0.5));
@@ -4865,7 +4923,7 @@ struct Glm5NextModel::Impl {
 
         // MLA algebraic latent attention. qback turns per-head 256-dim q_nope into a 512-dim latent-space
         // query using the k half of kv_b; the sparse kernel then treats latent rows as both K and V exactly.
-        const bool mla_xmx = mla_xmx_enable_ && M >= 8 && k_.mla_qback_xmx != nullptr &&
+        const bool mla_xmx = mla_xmx_enable_ && M >= mla_xmx_min_m_ && k_.mla_qback_xmx != nullptr &&
                              k_.mla_vproj_xmx != nullptr;
         prof_begin(M);
         if (mla_xmx) {
@@ -4909,7 +4967,7 @@ struct Glm5NextModel::Impl {
                       16u, (uint32_t)Hh, (uint32_t)M, 256u, 1u, 1u,
                       big1, lw.sparse.kv_b, big2, Hh);
         }
-        launch_linear(lw.sparse.o, big2, out, M);
+        project("sparse.o", lw.sparse.o, big2, out, M);
         prof_end(kPhVproj, M);
     }
 
@@ -5016,7 +5074,7 @@ struct Glm5NextModel::Impl {
             rt.launch(k_.hc_mean_small, (uint32_t)((cfg.hidden + 255) / 256), 1u, 1u, 256u, 1u, 1u,
                       x_hc_last, x3, cfg.hidden, kHc);
             rmsnorm(x3, final_norm, x2, 1, cfg.hidden);
-            launch_linear(lm_head, x2, logits_dev, 1, true);
+            project("lm_head", lm_head, x2, logits_dev, 1, true);
             auto* host = static_cast<float*>(logits_host);
             rt.d2h(host, logits_dev, (size_t)cfg.vocab * 4);
             rt.sync();
@@ -5032,7 +5090,7 @@ struct Glm5NextModel::Impl {
         rt.launch(k_.hc_mean, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)M, 1u, 256u, 1u, 1u,
                   x_hc, x3, cfg.hidden, kHc);
         rmsnorm(x3, final_norm, x2, M, cfg.hidden);
-        launch_linear(lm_head, x2, logits_dev, M, true);
+        project("lm_head", lm_head, x2, logits_dev, M, true);
         const size_t n_logits = (size_t)M * (size_t)cfg.vocab;
         need(n_logits <= logits_host_elems, "logits host scratch overflow");
         auto* host = static_cast<float*>(logits_host);
@@ -5627,7 +5685,7 @@ struct Glm5NextModel::Impl {
     int mtp_argmax(const void* h_row) {
         const int H = cfg.hidden;
         mtp_rmsnorm_strided(h_row, mtp_head_norm_, x2, 1, H, H, H);
-        launch_linear(lm_head, x2, logits_dev, 1, true);
+        project("lm_head", lm_head, x2, logits_dev, 1, true);
         if (k_.argmax_rows != nullptr && mtp_argmax_dev_ != nullptr && mtp_argmax_host_ != nullptr) {
             rt.launch(k_.argmax_rows, 1u, 1u, 1u, 256u, 1u, 1u, logits_dev, mtp_argmax_dev_, cfg.vocab);
             rt.d2h(mtp_argmax_host_, mtp_argmax_dev_, sizeof(int32_t));
@@ -5679,7 +5737,7 @@ struct Glm5NextModel::Impl {
                        std::vector<int>& q_ids, std::vector<float>& q_probs, float& tok_prob_out) {
         const int H = cfg.hidden;
         mtp_rmsnorm_strided(h_row, mtp_head_norm_, x2, 1, H, H, H);
-        launch_linear(lm_head, x2, logits_dev, 1, true);
+        project("lm_head", lm_head, x2, logits_dev, 1, true);
         auto* host = static_cast<float*>(logits_host);
         rt.d2h(host, logits_dev, (size_t)cfg.vocab * 4);
         rt.sync();
@@ -5699,6 +5757,16 @@ struct Glm5NextModel::Impl {
         // A draft proposal is a tiny decode-shaped forward: never run it inside a wide prefill arena (the wide
         // arena overlays decode-only buffers and may hold a slab loan).
         if (scratch_rows_ > kSmallRows || scratch_has_grouped_ || loan_slots_ > 0) end_prefill_loan();
+        struct ArgCacheGuard {
+            L0Runtime& r;
+            bool saved;
+            bool active;
+            ~ArgCacheGuard() { if (active) r.arg_cache_enabled_ = saved; }
+        };
+        const bool rebind_mtp = (arg_rebind_mask_ & 4u) != 0u;
+        if (rebind_mtp) arg_rebind_mask_ &= ~4u;
+        ArgCacheGuard mtp_arg_guard{rt, rt.arg_cache_enabled_, rebind_mtp};
+        if (rebind_mtp) rt.arg_cache_enabled_ = false;
         need(mtp_seq_.active(), "draft-block proposal needs prefill with capture_mtp=true on this sequence");
         need(pos >= 1 && (int)hist.size() == pos + 1, "draft-block history must hold pos + 1 tokens");
         k = std::min(std::clamp(k, 1, kGlm5MtpMaxK), opt.max_seq_len - pos - 1);
@@ -5854,6 +5922,17 @@ struct Glm5NextModel::Impl {
             end_prefill_loan();
         }
         ensure_scratch_for(M);
+        struct ArgCacheGuard {
+            L0Runtime& r;
+            bool saved;
+            bool active;
+            ~ArgCacheGuard() { if (active) r.arg_cache_enabled_ = saved; }
+        };
+        const uint32_t m_bit = (M == 1) ? 1u : ((M <= kSmallRows) ? 2u : 0u);
+        const bool force_rebind = (M > kSmallRows) || ((arg_rebind_mask_ & m_bit) != 0u);
+        if (m_bit != 0u && (arg_rebind_mask_ & m_bit) != 0u) arg_rebind_mask_ &= ~m_bit;
+        ArgCacheGuard fwd_arg_guard{rt, rt.arg_cache_enabled_, force_rebind};
+        if (force_rebind) rt.arg_cache_enabled_ = false;
         rollback_snapshot_this_call_ = rollback_enabled_ && start_pos > 0 && M >= 2 && M <= kMaxVerify;
         if (rollback_snapshot_this_call_) {
             snap_start_ = start_pos;
@@ -5897,6 +5976,18 @@ struct Glm5NextModel::Impl {
         for (int i = 0; i < M; ++i) ph[i] = start_pos + i;
         rt.h2d(positions, ph, (size_t)M * 4);
         if (prof_on(M)) prof_rows_ += (uint64_t)M;
+        const bool profile = rt.ts_mbu_decode(M);
+        std::chrono::steady_clock::time_point start;
+        if (profile) {
+            rt.ts_begin();
+            start = std::chrono::steady_clock::now();
+        }
+        auto finish_profile = [&] {
+            if (!profile) return;
+            rt.sync();
+            rt.ts_dump("glm5 M=1", std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count());
+        };
         for (int l = lb; l < le; ++l) {
             if (abort_fn && *abort_fn && ep_size_ <= 1 && M > 64 && (*abort_fn)()) {
                 rt.sync();
@@ -5905,9 +5996,12 @@ struct Glm5NextModel::Impl {
                 snap_valid_ = false;
                 return -2;
             }
+            if (profile) ts_layer_ = l;
             layer_forward(l, layers[(size_t)l], M, start_pos);
         }
+        if (profile) ts_layer_ = -1;
         if (le != cfg.layers) {
+            finish_profile();
             prof_begin(M);
             link_push(M, io);
             prof_end(kPhHandoff, M);
@@ -5922,6 +6016,7 @@ struct Glm5NextModel::Impl {
         // An intermediate prompt chunk needs neither logits nor its argmax: skip the LM head and its sync. Under --ep 2
         // only rank 0 owns lm_head and produces tokens; rank 1 runs the layer stack and join the AllReduces.
         const int tok = (skip_logits || (ep_size_ > 1 && ep_rank_ != 0)) ? -1 : finish_logits(M, logits, all_logits);
+        finish_profile();
         release_direct();
         if (rollback_snapshot_this_call_) {
             snap_valid_ = true;
@@ -6078,9 +6173,8 @@ struct Glm5NextModel::Impl {
                 throw std::runtime_error("Fail-closed: glm5_next prefix snapshot KDA mismatch");
             }
             auto& s = kda_state[(size_t)src.layer];
-            rt.h2d(s.state, src.state.data(), kda_state_b);
-            rt.h2d(s.conv_ring, src.conv_ring.data(), conv_b);
-            rt.sync();
+            rt.h2d(s.state, src.state.data(), kda_state_b);      // h2d-batch-synced
+            rt.h2d(s.conv_ring, src.conv_ring.data(), conv_b);   // h2d-batch-synced
         }
         for (const auto& src : snap.sparse) {
             if (src.layer < lb || src.layer >= le || cfg.is_linear_attention(src.layer) ||
@@ -6096,9 +6190,8 @@ struct Glm5NextModel::Impl {
                 if (src.stage_k.size() != kb || src.stage_g.size() != gb) {
                     throw std::runtime_error("Fail-closed: glm5_next prefix snapshot sparse tail size mismatch");
                 }
-                rt.h2d(s.stage_k, src.stage_k.data(), kb);
-                rt.h2d(s.stage_g, src.stage_g.data(), gb);
-                rt.sync();
+                rt.h2d(s.stage_k, src.stage_k.data(), kb);       // h2d-batch-synced
+                rt.h2d(s.stage_g, src.stage_g.data(), gb);       // h2d-batch-synced
             }
         }
         if (mtp_on_ && snap.has_mtp && !snap.mtp_ring.empty() && mtp_ring_ != nullptr) {
@@ -6106,10 +6199,9 @@ struct Glm5NextModel::Impl {
             if (snap.mtp_ring.size() != mb) {
                 throw std::runtime_error("Fail-closed: glm5_next prefix snapshot MTP ring size mismatch");
             }
-            rt.h2d(mtp_ring_, snap.mtp_ring.data(), mb);
-            rt.sync();
+            rt.h2d(mtp_ring_, snap.mtp_ring.data(), mb);         // h2d-batch-synced
         }
-        // Complete all host-to-device uploads before returning (caller owns snap buffers).
+        // Complete all host-to-device uploads in one final sync before returning (caller owns snap buffers).
         rt.sync();
         snap_valid_ = false;
         rollback_snapshot_this_call_ = false;
@@ -6529,6 +6621,7 @@ void Glm5NextPipeline::ensure_decode_pinned(size_t elems) {
     if (decode_pinned_ && decode_pinned_elems_ >= elems) return;
     if (decode_pinned_) {
         runtimes_.front()->free_host(decode_pinned_);
+        for (auto& r : runtimes_) if (r) r->arg_cache_enabled_ = false;
         decode_pinned_ = nullptr;
         decode_pinned_elems_ = 0;
     }
@@ -6539,8 +6632,12 @@ void Glm5NextPipeline::ensure_decode_pinned(size_t elems) {
 
 void Glm5NextPipeline::ensure_prefill_pinned(size_t slots, size_t elems) {
     if (pinned_ring_.size() >= slots && pinned_ring_elems_ >= elems) return;
+    bool freed = false;
     for (void* p : pinned_ring_) {
-        if (p) runtimes_.front()->free_host(p);
+        if (p) { runtimes_.front()->free_host(p); freed = true; }
+    }
+    if (freed) {
+        for (auto& r : runtimes_) if (r) r->arg_cache_enabled_ = false;
     }
     pinned_ring_.clear();
     pinned_ring_elems_ = 0;
@@ -6552,8 +6649,12 @@ void Glm5NextPipeline::ensure_prefill_pinned(size_t slots, size_t elems) {
 
 void Glm5NextPipeline::release_prefill_pinned() {
     if (!runtimes_.empty()) {
+        bool freed = false;
         for (void* p : pinned_ring_) {
-            if (p) runtimes_.front()->free_host(p);
+            if (p) { runtimes_.front()->free_host(p); freed = true; }
+        }
+        if (freed) {
+            for (auto& r : runtimes_) if (r) r->arg_cache_enabled_ = false;
         }
     }
     pinned_ring_.clear();

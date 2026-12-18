@@ -815,10 +815,7 @@ inline std::string join_cmd(const std::string& bin, const std::vector<std::strin
 inline std::string download_cmd(const DownloadPart& d, const std::string& models_dir) {
     std::vector<std::string> a = {"download", d.repo};
     if (!d.revision.empty()) a.insert(a.end(), {"--revision", d.revision});
-    if (!d.include.empty()) {
-        a.push_back("--include");
-        a.insert(a.end(), d.include.begin(), d.include.end());
-    }
+    for (const auto& i : d.include) a.insert(a.end(), {"--include", i});
     for (const auto& x : d.exclude) a.insert(a.end(), {"--exclude", x});
     a.insert(a.end(), {"--local-dir", (fs::path(models_dir) / d.target_subdir).string()});
     return join_cmd("hf", a);

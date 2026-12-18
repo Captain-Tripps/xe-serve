@@ -195,7 +195,10 @@ kernel void dsv41_fp8_linear(const global uchar* xq, const global uchar* xs, con
             float wf[16];
             const uint wwv[4] = {wv.x, wv.y, wv.z, wv.w};
             for (int j = 0; j < 4; ++j)
-                for (int b = 0; b < 4; ++b) wf[j * 4 + b] = e4m3_to_f((wwv[j] >> (8 * b)) & 0xFFu);
+                for (int b = 0; b < 4; ++b) {
+                    const uint c = (wwv[j] >> (8 * b)) & 0xFFu;
+                    wf[j * 4 + b] = convert_float(as_half((ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8))));
+                }
             for (int i = 0; i < LIN_MT; ++i) {
                 const int m = m0 + i;
                 if (m < M) {
@@ -204,9 +207,12 @@ kernel void dsv41_fp8_linear(const global uchar* xq, const global uchar* xs, con
                     const uint xxv[4] = {xv.x, xv.y, xv.z, xv.w};
                     float p = 0.0f;
                     for (int j = 0; j < 4; ++j)
-                        for (int b = 0; b < 4; ++b) p += e4m3_to_f((xxv[j] >> (8 * b)) & 0xFFu) * wf[j * 4 + b];
+                        for (int b = 0; b < 4; ++b) {
+                            const uint c = (xxv[j] >> (8 * b)) & 0xFFu;
+                            p += convert_float(as_half((ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8)))) * wf[j * 4 + b];
+                        }
                     const float xsc = e8m0_to_f(xs[(size_t)m * (x_stride / 32) + kcol0 / 32 + kb]);
-                    acc[i] += p * (xsc * wsc);
+                    acc[i] += p * ((xsc * wsc) * 65536.0f);
                 }
             }
         }
@@ -217,6 +223,181 @@ kernel void dsv41_fp8_linear(const global uchar* xq, const global uchar* xs, con
         if (lane == 0 && m < M) y[(size_t)m * y_stride + n] = f2bf(t);
     }
 }
+
+inline ushort dsv41_e4m3_raw_bf16(uint c) {
+    ushort h = (ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8));
+    return (ushort)(as_uint(convert_float(as_half(h))) >> 16);
+}
+
+// Multi-row Xe2 XMX DPAS FP8 x FP8 block-scaled GEMM (1x32 xs ue8m0 x 32x32 ws ue8m0):
+//   32M x 64N workgroup tile (8 subgroups, Local=128, 13.0 KiB double-buffered SLM -> 8 WGs/XeCore at 128-GRF),
+//   2D L2 group swizzling (GROUP_M=8), exact 0-ULP E4M3->BF16 unpack, and per-32-K FP32 block scale multiply.
+//   Requires K % 32 == 0 and (group_n == 0 || group_n % 64 == 0). Grid: (ceil(N/64), ceil(M/32), 1), Local: (128, 1, 1).
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(SG)))
+kernel void dsv41_fp8_xmx_gemm(const global uchar* restrict xq, const global uchar* restrict xs,
+                               const global uchar* restrict w, const global uchar* restrict ws,
+                               global ushort* restrict y,
+                               const int M, const int N, const int K, const int x_stride, const int group_n,
+                               const int y_stride) {
+    const int num_pid_n = (N + 63) >> 6;
+    const int num_pid_m = (M + 31) >> 5;
+    const int pid = (int)get_group_id(0) + (int)get_group_id(1) * num_pid_n;
+    const int GROUP_M = 8;
+    const int num_pid_in_group = GROUP_M * num_pid_n;
+    const int group_id = pid / num_pid_in_group;
+    const int first_pid_m = group_id * GROUP_M;
+    const int group_size_m = min(num_pid_m - first_pid_m, GROUP_M);
+    const int pid_m = first_pid_m + (pid % group_size_m);
+    const int pid_n = (pid % num_pid_in_group) / group_size_m;
+    const int n_base = pid_n << 6;
+    const int m_base = pid_m << 5;
+    if (n_base >= N || m_base >= M) return;
+
+    local ushort a_slm[2][32][34];
+    local uint b_slm[2][4][16][17];
+    local float xs_slm[2][32];
+
+    const int lid = (int)get_local_id(0);
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int sg_n = sg >> 1;
+    const int sg_m = sg & 1;
+    const bool two_m = (M - m_base) > 16;
+    const int r0 = two_m ? (sg_m << 4) : (sg_m << 3);
+
+    const int ar = lid >> 2;
+    const int ac = (lid & 3) << 3;
+    const int gm = m_base + ar;
+
+    const int br = lid >> 1;
+    const int bh = lid & 1;
+    const int gn = n_base + br;
+    const int bsg = br >> 4;
+    const int blane = br & 15;
+    const int bp0 = bh << 3;
+
+    const int KB = K >> 5;
+    const int xs_row_stride = x_stride >> 5;
+    const int kcol0 = group_n > 0 ? (n_base / group_n) * K : 0;
+    const int kblk0 = kcol0 >> 5;
+    const int sg_col0 = n_base + (sg_n << 4);
+    const global uchar* wsr_sg = (sg_col0 < N) ? (ws + (size_t)(sg_col0 >> 5) * (size_t)KB) : ws;
+
+    float8 acc0 = (float8)(0.0f);
+    float8 acc1 = (float8)(0.0f);
+
+    for (int kb = 0; kb < KB; ++kb) {
+        const int bank = kb & 1;
+        const int k0 = kb << 5;
+
+        if (gm < M) {
+            const uchar8 qv = vload8(0, xq + (size_t)gm * (size_t)x_stride + (size_t)(kcol0 + k0 + ac));
+            a_slm[bank][ar][ac + 0] = dsv41_e4m3_raw_bf16((uint)qv.s0);
+            a_slm[bank][ar][ac + 1] = dsv41_e4m3_raw_bf16((uint)qv.s1);
+            a_slm[bank][ar][ac + 2] = dsv41_e4m3_raw_bf16((uint)qv.s2);
+            a_slm[bank][ar][ac + 3] = dsv41_e4m3_raw_bf16((uint)qv.s3);
+            a_slm[bank][ar][ac + 4] = dsv41_e4m3_raw_bf16((uint)qv.s4);
+            a_slm[bank][ar][ac + 5] = dsv41_e4m3_raw_bf16((uint)qv.s5);
+            a_slm[bank][ar][ac + 6] = dsv41_e4m3_raw_bf16((uint)qv.s6);
+            a_slm[bank][ar][ac + 7] = dsv41_e4m3_raw_bf16((uint)qv.s7);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) a_slm[bank][ar][ac + j] = (ushort)0;
+        }
+
+        if (lid < 32) {
+            const int sm = m_base + lid;
+            xs_slm[bank][lid] = (sm < M)
+                ? (e8m0_to_f(xs[(size_t)sm * (size_t)xs_row_stride + (size_t)(kblk0 + kb)]) * 65536.0f)
+                : 0.0f;
+        }
+
+        const int wk0 = k0 + (bh << 4);
+        if (gn < N) {
+            const uchar16 wv = vload16(0, w + (size_t)gn * (size_t)K + (size_t)wk0);
+            const uchar wb[16] = {
+                wv.s0, wv.s1, wv.s2, wv.s3, wv.s4, wv.s5, wv.s6, wv.s7,
+                wv.s8, wv.s9, wv.sa, wv.sb, wv.sc, wv.sd, wv.se, wv.sf
+            };
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const uint lo = (uint)dsv41_e4m3_raw_bf16((uint)wb[2 * p]);
+                const uint hi = (uint)dsv41_e4m3_raw_bf16((uint)wb[2 * p + 1]);
+                b_slm[bank][bsg][bp0 + p][blane] = lo | (hi << 16);
+            }
+        } else {
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) b_slm[bank][bsg][bp0 + p][blane] = 0u;
+        }
+
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        const float wsc = (sg_col0 < N) ? e8m0_to_f(wsr_sg[kb]) : 0.0f;
+        const int8 b0 = (int8)(
+            (int)b_slm[bank][sg_n][0][lane], (int)b_slm[bank][sg_n][1][lane],
+            (int)b_slm[bank][sg_n][2][lane], (int)b_slm[bank][sg_n][3][lane],
+            (int)b_slm[bank][sg_n][4][lane], (int)b_slm[bank][sg_n][5][lane],
+            (int)b_slm[bank][sg_n][6][lane], (int)b_slm[bank][sg_n][7][lane]);
+        const int8 b1 = (int8)(
+            (int)b_slm[bank][sg_n][8][lane],  (int)b_slm[bank][sg_n][9][lane],
+            (int)b_slm[bank][sg_n][10][lane], (int)b_slm[bank][sg_n][11][lane],
+            (int)b_slm[bank][sg_n][12][lane], (int)b_slm[bank][sg_n][13][lane],
+            (int)b_slm[bank][sg_n][14][lane], (int)b_slm[bank][sg_n][15][lane]);
+
+        const short8 a00 = (short8)(
+            (short)a_slm[bank][r0 + 0][lane], (short)a_slm[bank][r0 + 1][lane],
+            (short)a_slm[bank][r0 + 2][lane], (short)a_slm[bank][r0 + 3][lane],
+            (short)a_slm[bank][r0 + 4][lane], (short)a_slm[bank][r0 + 5][lane],
+            (short)a_slm[bank][r0 + 6][lane], (short)a_slm[bank][r0 + 7][lane]);
+        const short8 a01 = (short8)(
+            (short)a_slm[bank][r0 + 0][16 + lane], (short)a_slm[bank][r0 + 1][16 + lane],
+            (short)a_slm[bank][r0 + 2][16 + lane], (short)a_slm[bank][r0 + 3][16 + lane],
+            (short)a_slm[bank][r0 + 4][16 + lane], (short)a_slm[bank][r0 + 5][16 + lane],
+            (short)a_slm[bank][r0 + 6][16 + lane], (short)a_slm[bank][r0 + 7][16 + lane]);
+        float8 p0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a00, b0, (float8)(0.0f));
+        p0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a01, b1, p0);
+        const float8 s0 = vload8(0, &xs_slm[bank][r0]) * wsc;
+        acc0 = fma(p0, s0, acc0);
+
+        if (two_m) {
+            const int r1 = r0 + 8;
+            const short8 a10 = (short8)(
+                (short)a_slm[bank][r1 + 0][lane], (short)a_slm[bank][r1 + 1][lane],
+                (short)a_slm[bank][r1 + 2][lane], (short)a_slm[bank][r1 + 3][lane],
+                (short)a_slm[bank][r1 + 4][lane], (short)a_slm[bank][r1 + 5][lane],
+                (short)a_slm[bank][r1 + 6][lane], (short)a_slm[bank][r1 + 7][lane]);
+            const short8 a11 = (short8)(
+                (short)a_slm[bank][r1 + 0][16 + lane], (short)a_slm[bank][r1 + 1][16 + lane],
+                (short)a_slm[bank][r1 + 2][16 + lane], (short)a_slm[bank][r1 + 3][16 + lane],
+                (short)a_slm[bank][r1 + 4][16 + lane], (short)a_slm[bank][r1 + 5][16 + lane],
+                (short)a_slm[bank][r1 + 6][16 + lane], (short)a_slm[bank][r1 + 7][16 + lane]);
+            float8 p1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a10, b0, (float8)(0.0f));
+            p1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a11, b1, p1);
+            const float8 s1 = vload8(0, &xs_slm[bank][r1]) * wsc;
+            acc1 = fma(p1, s1, acc1);
+        }
+    }
+
+    const int col = sg_col0 + lane;
+    if (col < N) {
+        const float v0[8] = {acc0.s0, acc0.s1, acc0.s2, acc0.s3, acc0.s4, acc0.s5, acc0.s6, acc0.s7};
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m_base + r0 + r;
+            if (row < M) y[(size_t)row * (size_t)y_stride + (size_t)col] = f2bf(v0[r]);
+        }
+        if (two_m) {
+            const float v1[8] = {acc1.s0, acc1.s1, acc1.s2, acc1.s3, acc1.s4, acc1.s5, acc1.s6, acc1.s7};
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int row = m_base + r0 + 8 + r;
+                if (row < M) y[(size_t)row * (size_t)y_stride + (size_t)col] = f2bf(v1[r]);
+            }
+        }
+    }
+}
+
 
 // ------------------------------------------------------------------------------------------------------------
 // MXFP4 x FP8 linear (fp4_gemm): w packed [N, K/2] (low nibble = even k), ws ue8m0 [N, K/32].

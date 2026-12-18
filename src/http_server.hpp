@@ -121,6 +121,7 @@ struct HttpServerConfig {
     bool default_effort_explicit = false;
     bool default_effort_medium = false;
     int default_thinking_token_budget = -1;
+    std::string default_thinking_budget_message;
     // Set by a serve path whose sessions apply GenerateRequest::thinking_budget. Off, a positive budget is
     // refused with HTTP 400 (xe2::thinking_budget_supported) instead of being ignored.
     bool thinking_budget_enforced = false;
@@ -172,13 +173,20 @@ struct HttpServerConfig {
 // request path, the REPL and CLI prompts. false sets err (HTTP 400 before headers, or a CLI / startup error): a budget
 // is applied exactly or refused, never accepted and ignored.
 inline bool request_thinking_budget(const Tokenizer& tok, const std::string& family, PromptReasoning prompt, int budget,
-                                    bool path_enforces, xe2::ThinkingBudget& out, std::string& err, int tool_call_id = -1) {
+                                    bool path_enforces, xe2::ThinkingBudget& out, std::string& err, int tool_call_id = -1,
+                                    const std::string& close_message = "") {
     if (prompt == PromptReasoning::Unknown && budget >= 0) {
         err = "thinking budget " + std::to_string(budget) + " cannot be enforced: the prompt ends inside the '" + family +
               "' reasoning open tag; end the prompt before or after the whole tag, or omit the budget";
         return false;
     }
-    out = xe2::ThinkingBudget(budget, prompt == PromptReasoning::Open, tok.reasoning_block(family), tool_call_id);
+    std::vector<int> prefix_toks;
+    const std::string norm_msg = xe2::normalize_thinking_budget_message(close_message);
+    if (budget > 0 && !norm_msg.empty()) {
+        prefix_toks = tok.encode(norm_msg, /*add_special=*/false);
+    }
+    out = xe2::ThinkingBudget(budget, prompt == PromptReasoning::Open, tok.reasoning_block(family), tool_call_id,
+                              std::move(prefix_toks));
     return xe2::thinking_budget_supported(out, path_enforces, family, err);
 }
 

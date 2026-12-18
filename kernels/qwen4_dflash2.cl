@@ -44,6 +44,7 @@ inline float q4df_fma8(float8 a, float8 b, float acc) {
 // 1. Target-feature tap gather: taps [n_taps][tap_rows][H] -> out [n_rows][n_taps * H] (row r = tap row r0 + r).
 //    The engine copies d_mixed_ (HC-mixed attention input of layer L+1) into tap slot j for target layer L.
 //    Grid: (ceil(n_taps * H / 8 / 64), n_rows, 1), Local: (64, 1, 1); each work-item moves 8 BF16 (16 B).
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 kernel void q4df_taps_gather_bf16(
     global const ushort* restrict taps,
     global ushort*       restrict out,
@@ -63,6 +64,7 @@ kernel void q4df_taps_gather_bf16(
     global uint4* dst = (global uint4*)(out + (long)r * n_taps * H + col);
     *dst = *src;
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // 2. Sliding-window block attention, split over keys (flash-decode style partials).
 //    Block row b sits at position p = anchor_pos + b. Keys: context positions [max(0, p - window + 1), anchor_pos)
@@ -70,6 +72,7 @@ kernel void q4df_taps_gather_bf16(
 //    q: [B, Hq, 128]; k_ctx/v_ctx: [ring_cap, Hkv, 128]; k_blk/v_blk: [B, Hkv, 128] (all BF16).
 //    part_o: [B, Hq, S, 128] FP32 (unnormalized); part_ml: [B, Hq, S, 2] FP32 (running max, sum).
 //    Grid: (Hkv, B, S), Local: (16 * G, 1, 1) with G = Hq / Hkv <= 16: one subgroup per query head of the group.
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void q4df_block_attn_split_bf16(
     global const ushort* restrict q,
@@ -140,10 +143,12 @@ kernel void q4df_block_attn_split_bf16(
         part_ml[base * 2 + 1] = l;
     }
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // 2a'. XeDraft open-key scalar block attention fallback (XE_DFLASH_NO_XMX_ATTN=1).
 //      Context keys [max(0, anchor_pos - window), anchor_pos) are visible to all block rows; block key j is
 //      visible to row b iff ((open_key_mask[0] >> j) & 1u) || (j <= b). Grid: (Hkv, B, S), Local: (16 * G, 1, 1).
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void q4df_block_attn_split_open_bf16(
     global const ushort* restrict q,
@@ -214,6 +219,7 @@ kernel void q4df_block_attn_split_open_bf16(
         part_ml[base * 2 + 1] = l;
     }
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // 2b. XMX BF16 DPAS sliding-window block attention (split-KV stage 1). Dispatched from the 256-GRF build.
 //     Drop-in replacement for q4df_block_attn_split_bf16 (same 15-arg ABI; feeds q4df_attn_merge_actq8 /
@@ -270,6 +276,7 @@ inline uint q4df_xmx_open_key_mask(
     return all_rows & ~((1u << j) - 1u);
 }
 
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void q4df_block_attn_xmx_bf16(
     global const ushort* restrict q,
@@ -496,6 +503,7 @@ kernel void q4df_block_attn_xmx_bf16(
         #undef Q4DF_STORE_PART
     }
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // 2c. 16-row sibling of q4df_block_attn_xmx_bf16 (DSpine / DFlash block rows B in 1..16). Same grid, same split-KV
 //     partial layout, same 32 KiB SLM; the 8-row kernel stays the default for B <= 8.
@@ -804,6 +812,7 @@ inline void q4df_block_attn_m16_body(
     }
 }
 
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void q4df_block_attn_xmx_m16_bf16(
     global const ushort* restrict q,
@@ -830,8 +839,10 @@ kernel void q4df_block_attn_xmx_m16_bf16(
                              B, Hq, Hkv, window, ring_cap, causal, (global const uint*)0, 0, scale, 0,
                              k_slm, v_slm, x_slm);
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // k_ctx8 / v_ctx8: INT8 [ring_cap, Hkv, 128]; k_sc / v_sc: FP32 [ring_cap, Hkv] (q4df_ctx_kv_norm_rope_store_dev_i8).
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void q4df_block_attn_xmx_m16_i8kv(
     global const ushort* restrict q,
@@ -860,8 +871,10 @@ kernel void q4df_block_attn_xmx_m16_i8kv(
                              B, Hq, Hkv, window, ring_cap, causal, (global const uint*)0, 0, scale, 1,
                              k_slm, v_slm, x_slm);
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // XeDraft open-key XMX m16 block attention (BF16 context KV ring). Reads device open_key_mask[0].
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void q4df_block_attn_xmx_m16_open_bf16(
     global const ushort* restrict q,
@@ -888,8 +901,10 @@ kernel void q4df_block_attn_xmx_m16_open_bf16(
                              B, Hq, Hkv, window, ring_cap, 1, open_key_mask, 1, scale, 0,
                              k_slm, v_slm, x_slm);
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // XeDraft open-key XMX m16 block attention (INT8 context KV ring). Reads device open_key_mask[0].
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void q4df_block_attn_xmx_m16_open_i8kv(
     global const ushort* restrict q,
@@ -918,9 +933,11 @@ kernel void q4df_block_attn_xmx_m16_open_i8kv(
                              B, Hq, Hkv, window, ring_cap, 1, open_key_mask, 1, scale, 1,
                              k_slm, v_slm, x_slm);
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // 3. Merge S key-split partials -> attn_out [B, Hq * 128] BF16 (o_proj input layout).
 //    Grid: (Hq, B, 1), Local: (16, 1, 1)
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void q4df_attn_merge_bf16(
     global const float* restrict part_o,
@@ -956,10 +973,12 @@ kernel void q4df_attn_merge_bf16(
     pk.w = (uint)q4df_f32_to_bf16(acc.s6) | ((uint)q4df_f32_to_bf16(acc.s7) << 16);
     ((global uint4*)(out + ((long)b * Hq + hq) * 128))[lane] = pk;
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // 4. Block QKV split + plain Q/K RMSNorm + full 128-dim NeoX RoPE (scratch K/V only).
 //    qwen3_dflash2.cl dflash2_qkv_norm_rope_bf16 with anchor_pos read from anchor[0]; same expressions in the
 //    same order. qkv_in layout: [B, (Hq + 2*Hkv) * 128]. Grid: (Hq + Hkv, B, 1), Local: (64, 1, 1)
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void q4df_qkv_norm_rope_bf16(
     global const ushort* restrict qkv_in,   // [B, (Hq + 2*Hkv)*128]
@@ -1026,10 +1045,12 @@ kernel void q4df_qkv_norm_rope_bf16(
         vb_out[ko + lid + 64] = vs[lid + 64];
     }
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // 5. CandidateSelector edge scorer, all K steps x top_k predecessors x top_k successors in one launch.
 //    qwen3_dflash2.cl dflash2_score_all_edges_f32 with anchor_tok read from anchor[1]; same products and the
 //    same fma order. Grid: (K, top_k, 1), Local: (16, 1, 1) [1 subgroup = 16 lanes x 16 dims = rank 256]
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void q4df_score_all_edges_f32(
     global const ushort* restrict pred_cb,      // [V, 256] BF16
@@ -1063,6 +1084,7 @@ kernel void q4df_score_all_edges_f32(
         }
     }
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // =========================================================================
 // 6. Exact top-16 in two passes for the candidate selector (selector_top_k <= 16).
@@ -1146,6 +1168,7 @@ inline float4 q4df_load4(global const float* row, const int i0, const int V) {
 // Pass 1: top-16 of each Q4DF_TK16_CHUNK-logit chunk, one sub-group per chunk. In 64-logit group g lane l
 // reads logits g + 4 l .. g + 4 l + 3; three groups are in flight. Grid: (ceil(n_chunks / 4), M, 1),
 // Local: (64, 1, 1). part: [M, n_chunks, 16], each list sorted.
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void q4df_topk16_s1(
     global const float* restrict logits,   // [M, V]
@@ -1182,10 +1205,12 @@ kernel void q4df_topk16_s1(
     part_val[o] = lv;
     part_idx[o] = li;
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // Pass 2: merges one row's chunk lists (SG s takes chunks s, s+16, ... with 8 loads in flight, then a
 // 4-level SLM tree) and writes the first k_out <= 16 entries. Lists are read reversed for the merge; a
 // list whose best entry cannot beat entry 15 is skipped. Grid: (1, M, 1), Local: (256, 1, 1). out: [M, k_out].
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void q4df_topk16_s2(
     global const float* restrict part_val, // [M, n_chunks * 16]
@@ -1239,6 +1264,7 @@ kernel void q4df_topk16_s2(
         out_idx[(long)m * k_out + lane] = (lv > -INFINITY) ? li : 0;
     }
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // 7. Compact draft head row gather (XE_DFLASH_COMPACT_V / --dflash-vocab-map): copy n INT8 lm-head rows into
 //    compact head slots. pairs [n][2] = {slot, id}. Row id < split comes from w0/sc0 (the target head on this
@@ -1246,6 +1272,7 @@ kernel void q4df_topk16_s2(
 //    k-block kb of row v sits at ((v >> 4) * kb_tot + kb) * 128 + r * 16 + (v & 15), so t = kb * 8 + r walks
 //    one row with a stride of 16 dwords. The host passes distinct slots: no two work-groups write one row.
 //    Grid: (n, 1, 1), Local: (64, 1, 1)
+#ifndef QWEN4_DFLASH2_DECODE128_ONLY
 kernel void q4df_head_gather_rows(
     global const uint*  restrict w0,       // [split/16, H/32, 8, 16]
     global const float* restrict sc0,      // [split]
@@ -1273,6 +1300,7 @@ kernel void q4df_head_gather_rows(
         head_ids[slot] = id;
     }
 }
+#endif // QWEN4_DFLASH2_DECODE128_ONLY
 
 // =========================================================================
 // 8. ingest_context() device-arg & fused INT8 kernels (L0 graph replay for n <= 8).

@@ -61,7 +61,13 @@ Explicit `--pp N` uses `pp_balanced_bounds`: a byte-balanced deterministic split
 
 The 4H hyper-connection state is part of the stage handoff. Do not pipeline only the final hidden state and assume the hyper-connection can be reconstructed later. `--pp > 1` is currently Qwen4 MoE-only and incompatible with MTP because the MTP head needs embedding and last hidden state on one GPU; `src/main.cpp` enforces that.
 
-`DeepseekV41Pipeline` (`--pp`) uses device-linked stage hand-off for decode/verify (`S <= kMaxVerify`, `XE_PP_NO_P2P=1` / `XE_DSV41_LINK_SYNC=1` rollbacks) and keeps host hand-off for prefill wavefronts.
+`DeepseekV41Pipeline` (`--pp`) uses device-linked stage hand-off for decode/verify (`S <= kMaxVerify`, `XE_PP_NO_P2P=1` / `XE_DSV41_LINK_SYNC=1` rollbacks) and persistent `Dsv41EpWorkers` threads (never per-chunk `std::async`) for prefill wavefronts. Prefill micro-chunking branches on `nvme_expert_offloading()` (`XE_DSV41_PP_PREFILL_OVERLAP=0` rollback, `ndiff = 0`): `C = 4` (`>= 2K`) / `C = 8` (`>= 16K`) when VRAM+RAM-resident, and `C = 1` (`< 45K`) / `C = 2` (`>= 45K`) when streaming cold experts from NVMe so NVMe sweeps are never multiplied.
+
+## L0Runtime dispatch, dual-BCS & restore sync invariants
+
+- **Universal `KernelDispatchCache` (`src/l0_runtime.{hpp,cpp}`, opt-out `XE_L0_NO_ARG_CACHE=1`):** Caches group size and dirty kernel arguments (`-75%` `zeKernelSetArgumentValue` calls, `tests/test_l0_arg_cache_cpu.cpp`). Every `free_device()`, `free_host()`, and `free_imported_host()` MUST call `kernel_dispatch_cache_.clear()` so recycled USM pointer addresses never bind stale cached arguments.
+- **Full-duplex dual-queue `BCS1` (`copy_cl2_`, opt-out `XE_L0_SINGLE_BCS=1`):** Exposed via `has_dual_copy_engine()`, `h2d_bcs2()`, `d2h_bcs2()`, and `bcs2_wait()` when the device provides `>= 2` copy queues, draining cleanly in `sync_bcs()` and `~L0Runtime()` without altering existing `BCS0` `IN_ORDER` semantics.
+- **Zero per-layer prefix-restore `sync()` storms:** Batch caller-owned `h2d()` restore uploads with `// h2d-batch-synced` and issue one final `sync()` (`~79 → 1` on GLM-5.3, `~70 → 1` on DeepSeek-V4.1).
 
 ## Command-list graph replay
 

@@ -14,6 +14,9 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace xe2 {
 
@@ -93,17 +96,38 @@ class Sampler {
         return best;
     }
 
+    static float finite_max(const float* logits, int V, int suppress_id) {
+        float mx = -std::numeric_limits<float>::infinity();
+        int i = 0;
+#if defined(__SSE2__)
+        const __m128 inf = _mm_set1_ps(std::numeric_limits<float>::infinity());
+        __m128 best = _mm_set1_ps(mx);
+        for (; i <= V - 4; i += 4) {
+            if (suppress_id >= i && suppress_id < i + 4) {
+                for (int j = i; j < i + 4; ++j)
+                    if (j != suppress_id && std::isfinite(logits[j])) mx = std::max(mx, logits[j]);
+                continue;
+            }
+            const __m128 v = _mm_loadu_ps(logits + i);
+            // MAXPS returns its second operand on NaN. Map +inf to -inf before reducing.
+            const __m128 sign = _mm_and_ps(_mm_cmpeq_ps(v, inf), _mm_set1_ps(-0.0f));
+            best = _mm_max_ps(_mm_or_ps(v, sign), best);
+        }
+        float lanes[4];
+        _mm_storeu_ps(lanes, best);
+        for (float v : lanes) mx = std::max(mx, v);
+#endif
+        for (; i < V; ++i)
+            if (i != suppress_id && std::isfinite(logits[i])) mx = std::max(mx, logits[i]);
+        return mx;
+    }
+
     // Build normalized target distribution over finite logits > max - 30*T
     // (exp(-30) ~= 9.36e-14, well below FP32 mantissa precision).
     // Applies optional top_k and top_p filtering identically to HuggingFace/vLLM.
     void build_dist(const float* logits, int V, const SamplingParams& p, int suppress_id = -1) {
         active_.clear();
-        float mx = -std::numeric_limits<float>::infinity();
-        for (int i = 0; i < V; ++i) {
-            if (i == suppress_id) continue;
-            float v = logits[i];
-            if (std::isfinite(v) && v > mx) mx = v;
-        }
+        const float mx = finite_max(logits, V, suppress_id);
         if (!std::isfinite(mx)) {
             active_.emplace_back(0, 1.0f);
             return;
@@ -136,6 +160,15 @@ class Sampler {
                 return (a.ew != b.ew) ? (a.ew > b.ew) : (a.id < b.id);
             };
             for (int i = 0; i < V; ++i) {
+#if defined(__SSE2__)
+                // Only skip after truncation is certain: exactly K survivors must retain ID order.
+                if (heapified) {
+                    const __m128 floor = _mm_set1_ps(heap.front().logit);
+                    while (i <= V - 4 && !_mm_movemask_ps(_mm_cmpgt_ps(_mm_loadu_ps(logits + i), floor)))
+                        i += 4;
+                    if (i == V) break;
+                }
+#endif
                 if (i == suppress_id) continue;
                 const float v = logits[i];
                 if (!std::isfinite(v) || !(min_p_enabled ? v >= threshold : v > threshold)) continue;
@@ -428,7 +461,7 @@ public:
     }
 
     // Top-p sampling from the GPU top-64 instead of the whole vocabulary. Valid only for the settings below: there
-    // sample_one keeps every finite logit v > max - 30 T, sorts them by (weight exp((v - max) / T) desc, id asc),
+    // without min_p, sample_one keeps every finite logit v > max - 30 T, sorts by (weight exp((v - max) / T) desc, id asc),
     // cuts at the first prefix whose double sum reaches top_p x (the double sum of all kept weights) and draws once.
     // This builds the same weights for the 64 listed logits in the same order and draws only when both facts below
     // are proven; otherwise it draws nothing and returns false, and the caller runs sample_one on the full row.
@@ -440,7 +473,7 @@ public:
     //     64th weight: none of them, and no weight tie with a lower token id, can enter that prefix. This holds
     //     whatever order the top-k kernel gives equal logits.
     static bool nucleus_from_topk_ok(const SamplingParams& p) {
-        return p.temperature > 0.0f && p.top_k == 0 && p.top_p > 0.0f && p.top_p < 1.0f && p.min_p <= 0.0f && !p.has_penalties() &&
+        return p.temperature > 0.0f && p.top_k == 0 && p.top_p > 0.0f && p.top_p < 1.0f && p.min_p >= 0.0f && p.min_p <= 1.0f && !p.has_penalties() &&
                !p.reports_logprobs() && p.suppressed_token_id < 0;
     }
     bool sample_nucleus_from_topk(const GpuTop64Mass& g, int V, const SamplingParams& p, int& out_token) {
@@ -453,6 +486,17 @@ public:
         const float mx = g.val[0];
         const float cutoff = mx - 30.0f * p.temperature;
         active_.clear();
+        if (p.min_p > 0.0f) {
+            // GPU mass is unfiltered. Rebuild the exact nucleus only if no unseen token can survive.
+            const float threshold = std::max(cutoff, mx + p.temperature * std::log(p.min_p));
+            if (V > GpuTop64Mass::K && g.val[GpuTop64Mass::K - 1] >= threshold) return false;
+            for (int i = 0; i < GpuTop64Mass::K && g.val[i] >= threshold; ++i)
+                active_.emplace_back(g.idx[i], std::exp((g.val[i] - mx) * inv_t));
+            const float inv_sum = static_cast<float>(1.0 / keep_nucleus(p.top_p));
+            for (auto& kv : active_) kv.second *= inv_sum;
+            out_token = record(draw_from_active(), p);
+            return true;
+        }
         for (int i = 0; i < GpuTop64Mass::K; ++i) {
             if (g.val[i] > cutoff) active_.emplace_back(g.idx[i], std::exp((g.val[i] - mx) * inv_t));
         }

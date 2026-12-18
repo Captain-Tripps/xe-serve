@@ -117,8 +117,9 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 |---|---|---|
 | `--chat [text]`, `--system <t>`, `--prompt <t>`, `--prompt-ids <csv>`, `--prompt-file <p>` | none | CLI inputs |
 | `--max-tokens <N>` | `128` | CLI cap |
-| `--think` / `--no-think`, `--reasoning-effort <tier>` | on, `high` | Tiers `off`, `low`, `high`, `xhigh` (aliases accepted) |
-| `--thinking-token-budget <N>` | `-1` | Force end of thinking after `N` tokens; `0` disables |
+| `--think` / `--no-think`, `--reasoning-effort <tier>` | on, `high` | Tiers `off`, `low`, `medium`, `high`, `xhigh` (aliases accepted; DeepSeek-V4.1 also accepts numeric `1..100` in HTTP) |
+| `--thinking-token-budget <N>` | `-1` (unlimited) | Cap reasoning tokens at `N` before forcing close (`0` disables thinking, `-1` disables the cap). Enforced on CLI, REPL, `xe-serve agent`, and HTTP (`thinking_token_budget`, `reasoning_budget`, `reasoning.budget_tokens`, `reasoning.max_tokens`, Anthropic `thinking.budget_tokens`) |
+| `--thinking-budget-message <text\|default\|none>` | off (`""`) | Optional wrap-up cue injected right before the closing tag (`</think>`, `<channel\|>`, `<\|content_text\|>`) when a positive thinking budget is hit. Pass `default` for the built-in cue (`\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n`), any custom text, or `none`/`""` for immediate single-token force close |
 | `--greedy`, `--temp <T>` | model default | Use `--greedy` only for `ndiff = 0` parity, never for a published speed |
 | `--top-p <P>`, `--top-k <K>`, `--min-p <P>`, `--seed <S>` | model, `42` | Sampled Qwen4 DFlash needs `--top-k 1..64` without penalties |
 | `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `0`, `0`, `1` | `[-2,2]`, `[-2,2]`, `(0,10]` |
@@ -132,6 +133,32 @@ The window starts with the current generation and applies to presence
 and frequency. Repetition uses the prompt and generated history.
 The Messages API uses the server setting and returns HTTP 400 for a
 non-null request override.
+
+### Thinking budget & reasoning effort
+
+Control reasoning depth from the CLI, `xe-serve agent`, or per HTTP request:
+
+```bash
+# Server default: hard-cap thinking at 2048 tokens (forces </think> immediately)
+xe-serve serve --model <dir> --thinking-token-budget 2048
+
+# Cap at 2048 tokens + inject the built-in wrap-up cue (or custom text) right before </think>
+xe-serve serve --model <dir> --thinking-token-budget 2048 --thinking-budget-message default
+xe-serve serve --model <dir> --thinking-token-budget 1024 --thinking-budget-message "\n\nTime is up — give the final answer now.\n"
+
+# Lower effort or disable thinking completely
+xe-serve serve --model <dir> --reasoning-effort low
+xe-serve serve --model <dir> --no-think
+
+# Forward the same flags through xe-serve agent
+xe-serve agent claude --model <dir> --thinking-token-budget 2048 --thinking-budget-message default
+```
+
+Per-request HTTP overrides (OpenAI Chat, Completions, Responses, and Anthropic Messages):
+
+- Budget: `"thinking_token_budget": 1024` (aliases: `"reasoning_budget"`, `"reasoning": {"budget_tokens": 1024}`, `"reasoning": {"max_tokens": 1024}`, `"chat_template_kwargs": {"thinking_token_budget": 1024}`, Anthropic `"thinking": {"type": "enabled", "budget_tokens": 1024}`). Send `0` to disable thinking or `-1` for unlimited.
+- Wrap-up cue: `"thinking_budget_message": "default"` or custom text (aliases: `"reasoning": {"budget_message": "..."}`, `"chat_template_kwargs": {"thinking_budget_message": "..."}`). Send `""` or `"none"` to disable injection and force-close immediately.
+- Effort: `"reasoning_effort": "off"|"low"|"medium"|"high"|"xhigh"` (DeepSeek-V4.1 also accepts integer `1..100`).
 
 ## Serving
 
@@ -233,6 +260,7 @@ Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-h
 | `XE_EMBED_HOST` | DeepSeek-V4.1 & GLM-5.3 BF16 `embed_tokens` / `embed.weight` mmap host-gather (`1` default on MoE offload, `0` forces VRAM): reclaims `~1.21–1.26 GiB` VRAM (`+159` GLM / `+118` DeepSeek Stage-0 expert slots) with zero extra host RAM and bit-exact `ndiff = 0` output |
 | `XE_QWEN4_PREFILL_STREAM` | Qwen4 / Qwen3.8-Flash-Next `180B` zero-Belady prefill tail-streaming (`1` default, `0` legacy LRU): streams prefill misses through probation slots without evicting hot decode experts |
 | `XE_DSV41_TS_CALL` | DeepSeek-V4.1 profiling: `1` with `XE_SERVE_TS_PROFILE=1` prints GPU busy time, idle gaps and host prologue for each stage call |
+| `XE_SERVE_TS_MBU_GBPS` | With `XE_SERVE_TS_PROFILE=1`, set a positive reference bandwidth in decimal GB/s (`0` default, off). Prints [single-row projection weight bandwidth](EXL3-CONVERSION-GUIDE.md#projection-bandwidth), not hardware traffic counters. |
 | `XE_HC_G32` | Qwen4 INT8 group-32 Hyper-Connections (`1` default; set `0` on native Arc B580 to recover `~5%` MTP-K2 decode speed while keeping `ndiff = 0`) |
 | `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: Qwen4 recurrent state `60 → 30 MiB/slot` |
 | `XE_API_KEY`, `XE_SERVE_API_KEY`; `XE_NO_UPDATE_CHECK`, `XE_SERVE_NO_UPDATE_CHECK`; `XE_COMPACT_THRESHOLD` | Auth key when `--api-key` is absent (`XE_API_KEY` wins); opt out of update checks (`DO_NOT_TRACK`, `CI` too); soft compaction threshold (`--compact-threshold`) |

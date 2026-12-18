@@ -5,6 +5,7 @@
 #include "env_flag.hpp"
 #include "kernel_spill_gate.hpp"
 #include "host_profile.hpp"
+#include "ts_mbu.hpp"
 #include <level_zero/ze_api.h>
 #include <array>
 #include <atomic>
@@ -105,7 +106,8 @@ public:
     UncompressedPolicy uncompressed_policy_ = UncompressedPolicy::Peer;
     bool has_compression_hints_ext_ = false;
 
-    ze_command_list_handle_t copy_cl_   = nullptr; // immediate list on the copy-only queue group (BCS)
+    ze_command_list_handle_t copy_cl_   = nullptr; // immediate list on the copy-only queue group (BCS0)
+    ze_command_list_handle_t copy_cl2_  = nullptr; // optional second immediate list on BCS1 (full-duplex link copy)
     ze_command_queue_handle_t copy_queue_ = nullptr; // regular queue on the copy-only queue group (BCS replay)
     uint32_t                 copy_ord_  = UINT32_MAX;
     bool                     bcs_replay_submitted_ = false;
@@ -255,6 +257,28 @@ public:
     std::vector<ze_event_handle_t> ts_events_;
     std::vector<std::string> ts_launch_names_;
     size_t ts_cursor_ = 0;
+    double ts_mbu_gbps_ = 0;
+    std::vector<TsMbuRange> ts_mbu_;
+    bool ts_mbu_active() const { return ts_recording_ && ts_mbu_gbps_ > 0; }
+    bool ts_mbu_decode(int rows) const { return rows == 1 && ts_mbu_gbps_ > 0 && ts_enabled_; }
+    void ts_last_bf16(int rows, int layer, const char* name, int n, int k) {
+        if (rows == 1 && ts_mbu_active() && ts_cursor_ != 0)
+            ts_mbu_.push_back({ts_cursor_ - 1, ts_cursor_, ts_projection_name(layer, name), size_t(n) * k * 2});
+    }
+
+    // Keep label construction and weight accounting out of ordinary command recording.
+    template<class Payload, class Launch>
+    void ts_project(int rows, int layer, const char* name, Payload payload, Launch launch) {
+        if (rows != 1 || !ts_mbu_active()) [[likely]] {
+            launch();
+            return;
+        }
+        const size_t begin = ts_cursor_;
+        launch();
+        if (begin == ts_cursor_) return;
+        const size_t bytes = payload();
+        if (bytes) ts_mbu_.push_back({begin, ts_cursor_, ts_projection_name(layer, name), bytes});
+    }
 
     void ts_init(size_t max_events = 4096);
     void ts_begin();
@@ -306,6 +330,7 @@ public:
     // Waiting on an event before its signal is queued is legal. Events 0..n_events-1 are copy_event(i).
     bool init_copy_engine(uint32_t n_events, bool all_devices = false);
     bool has_copy_engine() const { return copy_cl_ != nullptr; }
+    bool has_dual_copy_engine() const { return copy_cl_ != nullptr && copy_cl2_ != nullptr; }
     bool has_bcs_replay() const { return copy_queue_ != nullptr && copy_ord_ != UINT32_MAX; }
     ze_command_list_handle_t begin_record_bcs();
     void append_bcs_copy(ze_command_list_handle_t cl, void* dst, const void* src, size_t bytes,
@@ -320,6 +345,13 @@ public:
                   uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null);
     void d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null);
+    // Secondary full-duplex copy queue (BCS1 when exposed by hardware, else transparent fallback to BCS0).
+    // Always pass explicit event dependencies when ordering against BCS0/CCS work.
+    void h2d_bcs2(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null,
+                  uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
+    void d2h_bcs2(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null,
+                  uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
+    void bcs2_wait(ze_event_handle_t ev);
     bool create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1);
     void bcs_wait(ze_event_handle_t ev);
     void ccs_wait(ze_event_handle_t ev);
@@ -355,6 +387,9 @@ public:
     // XE_L0_SPIN_SYNC=0 disables it (default on): sync()/sync_queue()/event_host_sync()/sync_bcs() poll with a zero
     // timeout (bounded pause spin, then yield) before they block.
     bool spin_sync_ = true;
+    bool arg_cache_enabled_ = !env_flag_on("XE_L0_NO_ARG_CACHE");
+    uint64_t arg_cache_hits_ = 0;
+    uint64_t arg_cache_misses_ = 0;
     std::optional<HostScope> record_phase_; // XE_SERVE_HOST_PROFILE "record", open from begin_record* to the end
     // Drops a recording that failed: later appends go to the immediate list again.
     void abort_record() noexcept { active_cl_ = cmdlist_; record_phase_.reset(); }
@@ -362,13 +397,49 @@ public:
     void wait_submission(uint64_t seq) { if (seq > synced_seq_) sync_queue(); }
     void drain_deferred() { wait_submission(deferred_seq_); }
 
+    struct KernelDispatchCache {
+        std::array<uint32_t, 3> group_size{0, 0, 0};
+        static constexpr uint32_t kMaxCachedArgs = 32;
+        std::array<uint64_t, kMaxCachedArgs> arg_val{};
+        std::array<uint8_t, kMaxCachedArgs> arg_size{}; // 0 = unset/uncacheable, 1..8 = cached byte width
+    };
+
     template <typename T>
-    static void set_one_arg(ze_kernel_handle_t k, uint32_t idx, const T& v) {
+    void set_one_arg(ze_kernel_handle_t k, KernelDispatchCache& cache, uint32_t idx, const T& v) {
         if constexpr (std::is_pointer_v<T>) {
             const void* p = static_cast<const void*>(v);
+            uint64_t bits = 0;
+            static_assert(sizeof(p) <= sizeof(bits));
+            std::memcpy(&bits, &p, sizeof(p));
+            if (arg_cache_enabled_ && idx < KernelDispatchCache::kMaxCachedArgs &&
+                cache.arg_size[idx] == sizeof(void*) && cache.arg_val[idx] == bits) {
+                ++arg_cache_hits_;
+                return;
+            }
             ze_check(zeKernelSetArgumentValue(k, idx, sizeof(void*), &p), "zeKernelSetArgumentValue(ptr)");
+            if (idx < KernelDispatchCache::kMaxCachedArgs) {
+                cache.arg_val[idx] = bits;
+                cache.arg_size[idx] = static_cast<uint8_t>(sizeof(void*));
+            }
+            ++arg_cache_misses_;
+        } else if constexpr (sizeof(T) <= sizeof(uint64_t) && std::is_trivially_copyable_v<T>) {
+            uint64_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(T));
+            if (arg_cache_enabled_ && idx < KernelDispatchCache::kMaxCachedArgs &&
+                cache.arg_size[idx] == sizeof(T) && cache.arg_val[idx] == bits) {
+                ++arg_cache_hits_;
+                return;
+            }
+            ze_check(zeKernelSetArgumentValue(k, idx, sizeof(T), &v), "zeKernelSetArgumentValue(scalar)");
+            if (idx < KernelDispatchCache::kMaxCachedArgs) {
+                cache.arg_val[idx] = bits;
+                cache.arg_size[idx] = static_cast<uint8_t>(sizeof(T));
+            }
+            ++arg_cache_misses_;
         } else {
             ze_check(zeKernelSetArgumentValue(k, idx, sizeof(T), &v), "zeKernelSetArgumentValue(scalar)");
+            if (idx < KernelDispatchCache::kMaxCachedArgs) cache.arg_size[idx] = 0;
+            ++arg_cache_misses_;
         }
     }
 
@@ -378,18 +449,18 @@ public:
                 uint32_t lx, uint32_t ly, uint32_t lz,
                 const Args&... args) {
         drain_before_imm_append();
-        // Skip redundant zeKernelSetGroupSize calls across ~1,900 launches/step (group size is per kernel handle).
-        auto gs = group_size_cache_.find(k);
-        if (gs == group_size_cache_.end() || gs->second[0] != lx || gs->second[1] != ly || gs->second[2] != lz) {
+        // Skip redundant zeKernelSetGroupSize and unchanged zeKernelSetArgumentValue calls across ~1,200+ launches/step.
+        auto& cache = kernel_dispatch_cache_[k];
+        if (cache.group_size[0] != lx || cache.group_size[1] != ly || cache.group_size[2] != lz) {
             auto it = kernel_names_.find(k);
             const std::string what = std::string("zeKernelSetGroupSize ") +
                 (it != kernel_names_.end() ? it->second : "?") + " local " + std::to_string(lx) + "," +
                 std::to_string(ly) + "," + std::to_string(lz);
             ze_check(zeKernelSetGroupSize(k, lx, ly, lz), what.c_str());
-            group_size_cache_[k] = {lx, ly, lz};
+            cache.group_size = {lx, ly, lz};
         }
         uint32_t idx = 0;
-        (set_one_arg(k, idx++, args), ...);
+        (set_one_arg(k, cache, idx++, args), ...);
         ze_group_count_t gc{gx, gy, gz};
         ze_event_handle_t sig_ev = nullptr;
         if (ts_recording_ && ts_cursor_ < ts_events_.size()) {
@@ -403,7 +474,7 @@ public:
     }
 
 private:
-    std::unordered_map<ze_kernel_handle_t, std::array<uint32_t, 3>> group_size_cache_;
+    std::unordered_map<ze_kernel_handle_t, KernelDispatchCache> kernel_dispatch_cache_;
     void register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel);
     void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);

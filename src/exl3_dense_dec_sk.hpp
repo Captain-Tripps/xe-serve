@@ -13,6 +13,7 @@
 // of up to 16 rows, so speculative decoding keeps ndiff = 0. Against the single-pass kernel only the FP32 summation
 // order of the K blocks differs. XE_EXL3_NO_SK=1 (exact string) restores the single-pass kernel everywhere.
 
+#include "exl3_dense_prefill.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_exl3.hpp"
 
@@ -49,6 +50,10 @@ constexpr size_t exl3_dec_sk_max_part_bytes(int target_wgs) noexcept {
 }
 
 struct Exl3DecSk {
+    Exl3DpKernels prefill{};
+    void* strip = nullptr;
+    ze_kernel_handle_t pair_dec = nullptr;
+    ze_kernel_handle_t pair_rot = nullptr, pair_sk = nullptr, pair_reduce = nullptr;
     std::array<ze_kernel_handle_t, kExl3NumAllBitrates> pass1{};  // exl3_mul1_dense_dec_sk_b4 .. b16
     ze_kernel_handle_t pass1_b3 = nullptr;                         // exl3_mul1_dense_dec_sk_b3 (DeepSeek-V4.1 1.5 bpw)
     ze_kernel_handle_t reduce = nullptr;                           // exl3_mul1_dense_dec_sk_reduce_bf16
@@ -68,6 +73,13 @@ inline bool exl3_dec_sk_env_disabled() {
 inline Exl3DecSk exl3_dec_sk_load(L0Runtime& l0, ze_module_handle_t mod_decode128) {
     Exl3DecSk s;
     if (exl3_dec_sk_env_disabled()) return s;
+    // Older packs still support the original per-part path.
+    s.pair_dec = l0.try_get_kernel(mod_decode128, "exl3_pair_dec_b10");
+    s.pair_rot = l0.try_get_kernel(mod_decode128, "exl3_pair_rot");
+    // Only pre-flattening packs export this six-argument ABI.
+    constexpr const char* legacy_pair_sk = "exl3_pair_sk_b10";
+    s.pair_sk = l0.try_get_kernel(mod_decode128, legacy_pair_sk);
+    s.pair_reduce = l0.try_get_kernel(mod_decode128, "exl3_pair_reduce");
     for (size_t i = 0; i < s.pass1.size(); ++i) {
         const std::string nm = "exl3_mul1_dense_dec_sk_b" + std::to_string(kExl3AllBits2[i]);
         s.pass1[i] = l0.get_kernel(mod_decode128, nm);
@@ -85,6 +97,34 @@ inline Exl3DecSk exl3_dec_sk_load(L0Runtime& l0, ze_module_handle_t mod_decode12
     s.part = l0.alloc_device(exl3_dec_sk_max_part_bytes(s.target_wgs), 64);
     s.enabled = true;
     return s;
+}
+
+// Two adjacent 5-bit projections, each with its own rotation and unchanged Split-K order.
+// M=1 has contiguous output halves. Keep verify batches on the original strided path.
+inline bool exl3_dec_pair_m1(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Part& a, const Q4Exl3Part& b,
+                            const void* x, void* out, int width) {
+    if (!s.enabled || !s.pair_rot) return false;
+    const int N = a.N, K = a.K;
+    if (a.bits2 != 10 || b.bits2 != 10 || b.N <= 0 || b.N % 128 || b.K != K || N <= 0 || K <= 0 ||
+        N % 128 || K % 128 || a.col_offset != 0 || b.col_offset != N || width != N + b.N) return false;
+    const int sk = exl3_dec_sk_split(N, K, s.target_wgs);
+    if (sk == 1) {
+        if (!s.pair_dec || exl3_dec_sk_split(b.N, K, s.target_wgs) != 1) return false;
+    } else if (b.N != N || (!s.pair_dec && !s.pair_sk) || !s.pair_reduce) return false;
+    // M=1 leaves room for both rotated inputs after the two FP32 partial planes.
+    const size_t bytes = sk == 1 ? 0 : exl3_dec_sk_part_bytes(sk, 2, N);
+    if (bytes + 2 * size_t(K) * sizeof(uint16_t) > exl3_dec_sk_max_part_bytes(s.target_wgs)) return false;
+    void* rotated = static_cast<char*>(s.part) + bytes;
+    l0.launch(s.pair_rot, K / 128, 1, 2, 16, 1, 1, x, a.suh, b.suh, rotated, K);
+    if (s.pair_dec) {
+        l0.launch(s.pair_dec, width / 128, sk, 1, 512, 1, 1, rotated, a.w_pack, b.w_pack, s.part,
+                  a.svh, b.svh, out, N, b.N, K);
+        if (sk == 1) return true;
+    } else {
+        l0.launch(s.pair_sk, N / 128, sk, 2, 512, 1, 1, rotated, a.w_pack, b.w_pack, s.part, N, K);
+    }
+    l0.launch(s.pair_reduce, N / 128, 1, 2, 128, 1, 1, s.part, a.svh, b.svh, out, N, sk);
+    return true;
 }
 
 // One dense part, M = 1..16, out [M, N] (row pitch N) in BF16, or FP32 with out_f32. k_dec is the engine's

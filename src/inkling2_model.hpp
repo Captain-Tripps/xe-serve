@@ -142,7 +142,7 @@ public:
     Inkling2Config cfg_;
     int max_seq_ = 32768;
     int ring_cap_ = 1216;
-    int max_m_ = 64;
+    int max_m_ = 512; // >= 256 so b10 L2-Strip prefill fires and 4K prefill takes 8 sweeps instead of 64
     int num_slots_ = 1;
     bool use_graph_replay_ = true;
 

@@ -557,6 +557,7 @@ inline uint qsa3_tile_mask(const int J, const int tl, const int is_sparse, const
     return am;
 }
 
+#ifndef QWEN4_KV_INT4_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_qsa_xmx_prefill_v2_i4(
     global const ushort* restrict q_in,       // [M, Hq, 256]
@@ -817,3 +818,4 @@ kernel void qwen4_qsa_xmx_prefill_v2_i4(
 #undef QSA3_XT
 #undef QSA3_VT
 #undef QSA3_KT
+#endif // QWEN4_KV_INT4_DECODE128_ONLY

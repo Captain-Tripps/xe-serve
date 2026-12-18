@@ -68,6 +68,7 @@ SUITES = [
     cpp("test_eos_ids_cpu"),
     cpp("test_exl3_dense_prefill_cpu"),
     cpp("test_exl3_dec_sk_cpu"),
+    cpp("test_ts_mbu_cpu"),
     cpp("test_gdn_bf16_sstate_cpu"),
     cpp("test_gdn_wy_recur_slm_cpu"),
     cpp("test_gemma4_exl3_cpu", flags=PTHREAD),
@@ -141,6 +142,7 @@ SUITES = [
     cpp("test_glm5_spec_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_glm5_spec_asan_cpu",
         opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_spec_adaptive_backoff_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_thinking_budget_cpu"),
     cpp("test_vram_reserve_cpu"),
     cpp("test_w3a8_unpack_cpu"),
@@ -156,6 +158,7 @@ SUITES = [
     cpp("test_reasoning_splitter_cpu", srcs=TOK),
     cpp("test_unicode_number_cpu"),
     cpp("test_structured_output", srcs=TOK + STRUCT),
+    cpp("test_structured_output_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
     # Include src/http_server.cpp or link the HTTP stack.
     cpp("test_cli_serving", srcs=HTTP_SRC, flags=GC + PTHREAD),
@@ -249,10 +252,12 @@ SUITES = [
     cpp("test_dsv41_engram_prefetch_cpu", srcs=["src/deepseek_v41_engram.cpp", "src/safetensors.cpp"],
         flags=CPU_ONLY + PTHREAD),
     cpp("test_cpu_cache_info_cpu"),
+    cpp("test_l0_arg_cache_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_xe_census"),
+    py("test_xe_exl3_allocate"),
     py("test_xe_release_bench"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_nemotron_h_logit_gate_cpu"),  # manifest and decision rules of the NemotronH logit gate
@@ -281,6 +286,8 @@ EXCLUDED = {
     "test_qwen38_kernels_gpu": "needs a GPU (Level Zero device, compares kernels with CPU references)",
     "test_exl3_dense_prefill_gpu": "needs a GPU and the kernel pack (L2-strip EXL3 prefill kernels vs the per-tile EXL3 prefill kernels)",
     "test_exl3_dec_sk_gpu": "needs a GPU and the kernel pack (Split-K EXL3 dense decode: M invariance, parity with the single-pass kernels, timing)",
+    "test_gqa_flash_decode_gpu": "needs a GPU and the kernel pack (128-GRF cooperative SLM FlashDecoding & Qwen3 GDN M1 parity and cold-L2 microbenchmark)",
+    "test_fp8_xmx_gpu": "needs a GPU and the kernel pack (multi-row FP8 block-scale XMX GEMM parity and cold-L2 B70 microbenchmark for GLM-5.3 and DeepSeek-V4.1)",
     "test_qwen3_tp_gpu": "needs a GPU pair and a Qwen3 model directory",
     "test_non_p2p_tp_host": "needs a GPU (Host-USM TP collectives)",
     "test_qwen4_qsa_top512": "needs a GPU (QSA top-512 radix selector)",
@@ -347,13 +354,55 @@ def run(cmd, timeout, env=None):
         return 124, out + f"\nTIMEOUT after {timeout}s", time.time() - t0
 
 
-def run_suite(s, build_dir, compile_timeout, run_timeout):
+def _compile_flags(flags):
+    """Subset of flags that affect .cpp -> .o compilation (drops link-only -l* and -Wl,*)."""
+    return tuple(f for f in flags if not f.startswith("-l") and not f.startswith("-Wl,"))
+
+
+def _precompile_shared_objects(chosen, build_dir, jobs, compile_timeout):
+    """Compile any s.srcs .cpp used by >=2 chosen suites once into a shared .o cache."""
+    counts = {}
+    for s in chosen:
+        if s.kind != "cpp":
+            continue
+        cf_flags = _compile_flags(s.flags)
+        for src in s.srcs:
+            key = (src, tuple(s.opt), cf_flags)
+            counts[key] = counts.get(key, 0) + 1
+    shared_keys = [k for k, n in counts.items() if n >= 2]
+    if not shared_keys:
+        return {}
+    obj_dir = Path(build_dir) / "_shared_objs"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    cxx = os.environ.get("CXX") or "g++"
+
+    def build_one(idx_key):
+        idx, (src, opt, cf_flags) = idx_key
+        obj = str(obj_dir / f"s{idx}_{Path(src).stem}.o")
+        cmd = [cxx, "-std=c++20", *opt, "-Isrc", "-c", src, *cf_flags, "-o", obj]
+        rc, out, _ = run(cmd, compile_timeout)
+        return (src, opt, cf_flags), (obj if rc == 0 else None), out
+
+    obj_map = {}
+    with cf.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        for key, obj, _out in pool.map(build_one, enumerate(shared_keys)):
+            if obj is not None:
+                obj_map[key] = obj
+    return obj_map
+
+
+def run_suite(s, build_dir, compile_timeout, run_timeout, shared_objs=None):
     """Returns (ok, seconds, log). A compile failure and a failed run both count as failures."""
     log, t0 = [], time.time()
     if s.kind == "cpp":
         exe = str(Path(build_dir) / s.name)
+        cf_flags = _compile_flags(s.flags)
+        inputs = []
+        for src in s.srcs:
+            key = (src, tuple(s.opt), cf_flags)
+            inputs.append(shared_objs[key] if shared_objs and key in shared_objs else src)
         cmd = [os.environ.get("CXX") or "g++", "-std=c++20", *s.opt, "-Isrc", f"tests/{s.name}.cpp",
-               *s.srcs, *s.flags, "-o", exe]
+               *inputs, *s.flags, "-o", exe]
         rc, out, _ = run(cmd, compile_timeout)
         if rc != 0:
             return False, time.time() - t0, "COMPILE FAILED: " + " ".join(cmd) + "\n" + out[-3000:]
@@ -403,8 +452,9 @@ def main():
     build_dir = tempfile.mkdtemp(prefix="xe_cpu_suites_")
     failed, t0 = [], time.time()
     try:
+        shared_objs = _precompile_shared_objects(chosen, build_dir, args.jobs, args.compile_timeout)
         with cf.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            futs = {pool.submit(run_suite, s, build_dir, args.compile_timeout, args.run_timeout): s for s in chosen}
+            futs = {pool.submit(run_suite, s, build_dir, args.compile_timeout, args.run_timeout, shared_objs): s for s in chosen}
             for fut in cf.as_completed(futs):
                 s = futs[fut]
                 ok, dt, log = fut.result()

@@ -562,6 +562,15 @@ void* upload_rope_inv_freq(L0Runtime& l0, int rotary_dim, double rope_theta) {
     return dev;
 }
 
+std::mutex g_q3_gdn_m1_mu;
+std::unordered_map<const Qwen3HybridEngine*, ze_kernel_handle_t> g_q3_gdn_m1;
+
+bool q3_is_slm_attn(const L0Runtime& rt, ze_kernel_handle_t k) {
+    if (!k) return false;
+    auto it = rt.kernel_names_.find(k);
+    return it != rt.kernel_names_.end() && it->second.rfind("attn_gqa_slm_", 0) == 0;
+}
+
 } // namespace
 
 Q3PackedLinear upload_q3_i8_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K) {
@@ -613,19 +622,53 @@ Qwen3HybridEngine::~Qwen3HybridEngine() {
         l0_.wait_submission(commit_seq_);
         commit_seq_ = 0;
     }
+    std::lock_guard<std::mutex> lk(g_q3_gdn_m1_mu);
+    g_q3_gdn_m1.erase(this);
 }
 
 void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     mod_xe2_ = l0_.load_module(kernel_dir, "xe2_ops", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+    ze_module_handle_t mod_xe2_128 = mod_xe2_;
+    const bool allow_slm_attn = !env_flag_on("XE_NO_SLM_ATTN");
+    const bool allow_gdn_m1   = !env_flag_on("XE_NO_GDN_FUSED_M1");
+    if (allow_slm_attn || allow_gdn_m1) {
+        try {
+            mod_xe2_128 = l0_.load_module(kernel_dir, "xe2_ops_decode128",
+                                          "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+        } catch (...) {
+            mod_xe2_128 = mod_xe2_;
+        }
+    }
     mod_gdn_ = l0_.load_module(kernel_dir, "qwen3_gdn", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_dec_ = l0_.load_module(kernel_dir, "hf_int4_kernels_decode128", "-cl-std=CL3.0 -cl-mad-enable");
     mod_xmx_ = l0_.load_module(kernel_dir, "hf_int4_kernels", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
 
     k_embed_           = l0_.get_kernel(mod_xe2_, "embed_lookup_scale_bf16");
     k_res_add_         = l0_.get_kernel(mod_xe2_, "residual_add_bf16");
+    auto require_zero_spill = [](ze_kernel_handle_t k, const char* kname) {
+        if (!k) return;
+        ze_kernel_properties_t zp{};
+        zp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+        ze_check(zeKernelGetProperties(k, &zp), kname);
+        if (zp.spillMemSize != 0) {
+            throw std::runtime_error(std::string("Fail-closed: kernel ") + kname +
+                                     " violated 0-spill gate (spillMemSize=" + std::to_string(zp.spillMemSize) + ")");
+        }
+    };
     const char* pf_env = std::getenv("XE_ATTN_PF");
     const bool use_attn_pf = !(pf_env != nullptr && std::string(pf_env) == "0");
-    k_attn_dec_        = l0_.get_kernel(mod_xe2_, use_attn_pf ? "attn_gqa_bf16_d256_pf" : "attn_gqa_bf16_d256");
+    if (allow_slm_attn) k_attn_dec_ = l0_.try_get_kernel(mod_xe2_128, "attn_gqa_slm_bf16_d256");
+    require_zero_spill(k_attn_dec_, "attn_gqa_slm_bf16_d256");
+    if (!k_attn_dec_) {
+        k_attn_dec_ = l0_.get_kernel(mod_xe2_, use_attn_pf ? "attn_gqa_bf16_d256_pf" : "attn_gqa_bf16_d256");
+    }
+    ze_kernel_handle_t k_gdn_core_m1 = nullptr;
+    if (allow_gdn_m1) k_gdn_core_m1 = l0_.try_get_kernel(mod_xe2_128, "qwen3_gdn_decode_core_m1");
+    require_zero_spill(k_gdn_core_m1, "qwen3_gdn_decode_core_m1");
+    if (k_gdn_core_m1) {
+        std::lock_guard<std::mutex> lk(g_q3_gdn_m1_mu);
+        g_q3_gdn_m1[this] = k_gdn_core_m1;
+    }
     k_attn_s2_         = l0_.get_kernel(mod_xe2_, "attn_gqa_bf16_stage2");
     k_silu_mul_        = l0_.get_kernel(mod_xe2_, "silu_mul_bf16");
     k_lm_head_xmx_     = l0_.get_kernel(mod_xe2_, "lm_head_bf16_xmx_f32");
@@ -657,7 +700,9 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     k_gdn_step_m8_     = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_step_m8_f32");
     if (kv_quant_ == Q3KvQuant::Int8) {
         k_qkv_gate_rope_i8_ = l0_.get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8");
-        k_attn_dec_i8_      = l0_.get_kernel(mod_q4_128_, "qwen4_attn_gqa_i8_d256");
+        if (allow_slm_attn) k_attn_dec_i8_ = l0_.try_get_kernel(mod_xe2_128, "attn_gqa_slm_i8_d256");
+        require_zero_spill(k_attn_dec_i8_, "attn_gqa_slm_i8_d256");
+        if (!k_attn_dec_i8_) k_attn_dec_i8_ = l0_.get_kernel(mod_q4_128_, "qwen4_attn_gqa_i8_d256");
         k_attn_pre_i8_      = l0_.get_kernel(mod_q4_, "qwen4_qsa_xmx_prefill_v2_i8");
     }
     if (shard_.size > 1) {
@@ -1949,6 +1994,8 @@ void Qwen3HybridEngine::launch_exl3_linear(const Q3PackedLinear& lin, void* x, v
     const bool use_dec = M <= max_decode_batch_;
     const bool multi_part = lin.exl3_parts.size() > 1;
     const int apply_h128 = 1;
+    if (M == 1 && lin.exl3_parts.size() == 2 &&
+        exl3_dec_pair_m1(l0_, exl3_sk_, lin.exl3_parts[0], lin.exl3_parts[1], x, out, lin.N)) return;
     for (const Q4Exl3Part& part : lin.exl3_parts) {
         const int slot = exl3_bits2_index(part.bits2);
         if (slot < 0) throw std::runtime_error("Fail-closed: launch_exl3_linear invalid bits2=" + std::to_string(part.bits2));
@@ -2266,8 +2313,18 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
         return (int64_t)lin.K * bound <= (int64_t)INT32_MAX;
     };
 
+    ze_kernel_handle_t k_gdn_core_m1 = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_q3_gdn_m1_mu);
+        auto it = g_q3_gdn_m1.find(this);
+        if (it != g_q3_gdn_m1.end()) k_gdn_core_m1 = it->second;
+    }
+
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const auto& lw = layers_[l];
+        auto project = [&](const char* name, const auto& weight, auto launch) {
+            l0_.ts_project(M, l, name, [&] { return packed_linear_bytes(weight); }, launch);
+        };
         int tap_idx = -1;
         if (l > 0 && d_aux_taps_ != nullptr) {
             for (int ti = 0; ti < (int)aux_tap_layers_.size(); ++ti) {
@@ -2301,28 +2358,50 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
         }
 
         if (lw.is_linear) {
+            const int Hk = local_.Hk;
+            const bool fuse_gdn = can_fuse_pre && lw.gdn_out_proj.had_block == 128 && dpas_safe_lin(lw.gdn_out_proj);
+            const bool can_fuse_gdn_m1 = (k_gdn_core_m1 != nullptr) && (M == 1) && !is_verify && !chunked_gdn && !fuse_gdn &&
+                                         (cfg_.gdn_k_head_dim == 128) && (cfg_.gdn_v_head_dim == 128) &&
+                                         (Hk > 0) && (Hv > 0) && ((Hv % Hk) == 0);
+            const bool fuse_vnni_ab = can_fuse_gdn_m1 && !lw.ab_fused && !lw.in_proj_ab.is_exl3() &&
+                                      (q3_i8_kind(lw.in_proj_ab.bits, lw.in_proj_ab.had_block) == Q3I8Kind::Vnni) &&
+                                      (lw.in_proj_ab.K == H) && (lw.in_proj_ab.N == 2 * Hv) &&
+                                      (H <= 8192) && ((H % 128) == 0) && (((2 * Hv) % 16) == 0);
+
             int qkvz_stride = c_qkv_ + hv_d;
             void* ab_ptr = nullptr;
             int ab_stride = 2 * Hv;
             int conv_ab_off = 0, conv_ab_dim = 0;
             if (lw.ab_fused) {
                 qkvz_stride = c_qkv_ + hv_d + 2 * Hv;
-                if (fuse_in) launch_dense_linear_prequant(lw.in_proj_qkvz, d_qkvz_, M);
-                else         launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0);
+                if (fuse_in) project("in_proj_qkvz", lw.in_proj_qkvz, [&] { launch_dense_linear_prequant(lw.in_proj_qkvz, d_qkvz_, M); });
+                else         project("in_proj_qkvz", lw.in_proj_qkvz, [&] { launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0); });
                 ab_ptr = static_cast<uint16_t*>(d_qkvz_) + (c_qkv_ + hv_d);
                 ab_stride = qkvz_stride;
                 conv_ab_off = c_qkv_ + hv_d;
                 conv_ab_dim = 2 * Hv;
             } else {
-                launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0);
+                project("in_proj_qkvz", lw.in_proj_qkvz, [&] { launch_from_norm(lw.in_proj_qkvz, d_qkvz_, M, sp && l > 0); });
                 ab_ptr = is_verify ? lw.ab_save : d_ab_;
-                launch_dense_linear(lw.in_proj_ab, d_norm_, ab_ptr, M);
+                if (!fuse_vnni_ab) {
+                    project("in_proj_ab", lw.in_proj_ab, [&] { launch_dense_linear(lw.in_proj_ab, d_norm_, ab_ptr, M); });
+                }
             }
 
-            const bool fuse_gdn = can_fuse_pre && lw.gdn_out_proj.had_block == 128 && dpas_safe_lin(lw.gdn_out_proj);
-            if (chunked_gdn) {
+            if (can_fuse_gdn_m1) {
+                const int use_vnni_ab = fuse_vnni_ab ? 1 : 0;
+                void* w_ab_q  = fuse_vnni_ab ? lw.in_proj_ab.q_pack : d_dummy_;
+                void* w_ab_sc = fuse_vnni_ab ? lw.in_proj_ab.d_row  : d_dummy_;
+                void* ab_in   = fuse_vnni_ab ? d_dummy_             : ab_ptr;
+                l0_.launch(k_gdn_core_m1, (uint32_t)Hv, 1u, 1u, 512u, 1u, 1u,
+                           d_norm_, w_ab_q, w_ab_sc, ab_in, d_qkvz_,
+                           lw.conv1d_w, lw.conv_ring, lw.A_log, lw.dt_bias, lw.S_state,
+                           lw.gdn_norm_w, d_gdn_y_, d_positions_,
+                           H, Hk, Hv, use_vnni_ab, commit_flag, cfg_.rms_norm_eps);
+                project("gdn_out_proj", lw.gdn_out_proj, [&] { launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, false, sp); });
+            } else if (chunked_gdn) {
                 enqueue_gdn_chunked(lw, M, ab_ptr, ab_stride, qkvz_stride, fuse_gdn);
-                launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp);
+                project("gdn_out_proj", lw.gdn_out_proj, [&] { launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp); });
             } else {
                 if (is_verify) {
                     l0_.launch(k_gdn_conv_verify_, (uint32_t)((c_qkv_ + 255) / 256), (uint32_t)M, 1, 256, 1, 1,
@@ -2347,11 +2426,11 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                     l0_.launch(k_gdn_norm_gate_, (uint32_t)Hv, (uint32_t)M, 1, 16, 1, 1,
                                d_gdn_o_, d_qkvz_, lw.gdn_norm_w, d_gdn_y_, c_qkv_, qkvz_stride, Hv, cfg_.rms_norm_eps);
                 }
-                launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp);
+                project("gdn_out_proj", lw.gdn_out_proj, [&] { launch_row_proj_and_comm(lw.gdn_out_proj, d_gdn_y_, d_o_out_, M, fuse_gdn, sp); });
             }
         } else {
-            if (fuse_in) launch_dense_linear_prequant(lw.qkv_gate_proj, d_qkv_gate_, M);
-            else         launch_from_norm(lw.qkv_gate_proj, d_qkv_gate_, M, sp && l > 0);
+            if (fuse_in) project("qkv_gate_proj", lw.qkv_gate_proj, [&] { launch_dense_linear_prequant(lw.qkv_gate_proj, d_qkv_gate_, M); });
+            else         project("qkv_gate_proj", lw.qkv_gate_proj, [&] { launch_from_norm(lw.qkv_gate_proj, d_qkv_gate_, M, sp && l > 0); });
 
             const bool kv_int8 = kv_quant_ == Q3KvQuant::Int8;
             if (kv_int8) {
@@ -2382,27 +2461,42 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             } else {
                 // One launch for all M causal query rows; each row splits its own history the way serial decode does.
                 const int sliding_window = 0, ring_cap = 0;
+                int ns_eff = num_splits;
                 if (kv_int8) {
-                    l0_.launch(k_attn_dec_i8_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
-                               (uint32_t)(gqa * 16), 1, 1,
+                    const bool slm_i8 = q3_is_slm_attn(l0_, k_attn_dec_i8_);
+                    if (slm_i8 && Hkv <= 4 && num_splits > 1) {
+                        ns_eff = std::min(max_splits_, num_splits * 4);
+                    }
+                    const uint32_t lx_i8 = slm_i8
+                                               ? (uint32_t)(std::max(8, gqa) * 16)
+                                               : (uint32_t)(gqa * 16);
+                    l0_.launch(k_attn_dec_i8_, (uint32_t)ns_eff, (uint32_t)Hkv, (uint32_t)M,
+                               lx_i8, 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_positions_,
                                d_mid_o_, d_mid_ml_, d_attn_out_,
-                               Hq, Hkv, D, num_splits, sliding_window, ring_cap, attn_scale);
+                               Hq, Hkv, D, ns_eff, sliding_window, ring_cap, attn_scale);
                 } else if (is_verify && M >= 2 && M <= 8 && k_attn_verify_shared_kv_ != nullptr) {
-                    l0_.launch(k_attn_verify_shared_kv_, (uint32_t)num_splits, (uint32_t)Hkv,
+                    l0_.launch(k_attn_verify_shared_kv_, (uint32_t)ns_eff, (uint32_t)Hkv,
                                (uint32_t)((M + 1) / 2), 96, 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, d_positions_,
-                               d_mid_o_, d_mid_ml_, d_attn_out_, M, num_splits, attn_scale);
+                               d_mid_o_, d_mid_ml_, d_attn_out_, M, ns_eff, attn_scale);
                 } else {
-                    l0_.launch(k_attn_dec_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
-                               (uint32_t)(gqa * 16), 1, 1,
+                    const bool slm_bf = q3_is_slm_attn(l0_, k_attn_dec_);
+                    if (slm_bf && k_attn_verify_shared_kv_ == nullptr && Hkv <= 4 && num_splits > 1) {
+                        ns_eff = std::min(max_splits_, num_splits * 4);
+                    }
+                    const uint32_t lx_bf = slm_bf
+                                               ? (uint32_t)(std::max(8, gqa) * 16)
+                                               : (uint32_t)(gqa * 16);
+                    l0_.launch(k_attn_dec_, (uint32_t)ns_eff, (uint32_t)Hkv, (uint32_t)M,
+                               lx_bf, 1, 1,
                                d_q_, lw.k_cache, lw.v_cache, d_positions_,
                                d_mid_o_, d_mid_ml_, d_attn_out_,
-                               Hq, Hkv, D, num_splits, sliding_window, ring_cap, attn_scale);
+                               Hq, Hkv, D, ns_eff, sliding_window, ring_cap, attn_scale);
                 }
-                if (num_splits > 1) {
+                if (ns_eff > 1) {
                     l0_.launch(k_attn_s2_, (uint32_t)Hq, (uint32_t)M, 1, 256, 1, 1,
-                               d_mid_o_, d_mid_ml_, d_attn_out_, Hq, D, num_splits);
+                               d_mid_o_, d_mid_ml_, d_attn_out_, Hq, D, ns_eff);
                 }
             }
 
@@ -2415,7 +2509,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                 l0_.launch(k_attn_gate_mul_, (uint32_t)((Hq * D + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
                            d_attn_out_, d_gate_, Hq * D);
             }
-            launch_row_proj_and_comm(lw.attn_o_proj, d_attn_out_, d_o_out_, M, fuse_attn, sp);
+            project("attn_o_proj", lw.attn_o_proj, [&] { launch_row_proj_and_comm(lw.attn_o_proj, d_attn_out_, d_o_out_, M, fuse_attn, sp); });
         }
 
         const bool fuse_mlp_in = can_fuse_pre && !sp && lw.mlp_gate_up.had_block == 128 &&
@@ -2424,11 +2518,11 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             l0_.launch(k_add_rmsnorm_1pw_fwht_, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_hidden_, d_o_out_, lw.post_attention_layernorm, lw.mlp_gate_up.signs,
                        d_xi8_, d_sx_, H, cfg_.rms_norm_eps);
-            launch_dense_linear_prequant(lw.mlp_gate_up, d_mlp_gu_, M);
+            project("mlp_gate_up", lw.mlp_gate_up, [&] { launch_dense_linear_prequant(lw.mlp_gate_up, d_mlp_gu_, M); });
         } else {
             l0_.launch(k_add_rmsnorm_1pw_, (uint32_t)own.count, 1, 1, 256, 1, 1,
                        own_hidden, row_ptr(d_o_out_, own.begin, H), lw.post_attention_layernorm, own_norm, H, cfg_.rms_norm_eps);
-            launch_from_norm(lw.mlp_gate_up, d_mlp_gu_, M, sp);
+            project("mlp_gate_up", lw.mlp_gate_up, [&] { launch_from_norm(lw.mlp_gate_up, d_mlp_gu_, M, sp); });
         }
 
         const bool fuse_mlp_act = can_fuse_pre && lw.mlp_down.had_block == 128 &&
@@ -2440,7 +2534,7 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
             l0_.launch(k_silu_mul_, (uint32_t)((I + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
                        d_mlp_gu_, d_mlp_act_, I);
         }
-        launch_row_proj_and_comm(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, fuse_mlp_act, sp);
+        project("mlp_down", lw.mlp_down, [&] { launch_row_proj_and_comm(lw.mlp_down, d_mlp_act_, d_mlp_out_, M, fuse_mlp_act, sp); });
     }
 
     if (!compute_lm_head) {
@@ -2464,7 +2558,10 @@ void Qwen3HybridEngine::enqueue_step_body(int M, int num_splits, bool compute_lm
                    d_hidden_, d_mlp_out_, H);
     }
     if (sp) enqueue_gather(1); // floor partition: last rank owns the single final row.
-    project_head(d_norm_, d_logits_, lm_M);
+    l0_.ts_project(M, -1, "lm_head", [&] {
+        if (lm_head_exl3_.is_exl3()) return exl3_parts_bytes(lm_head_exl3_.exl3_parts);
+        return size_t(vocab_.count) * (lm_scales_ ? H + 4 : H * 2);
+    }, [&] { project_head(d_norm_, d_logits_, lm_M); });
     if (shard_.size > 1) {
         enqueue_top64(d_logits_, lm_M);
     } else {
@@ -2938,14 +3035,21 @@ void Qwen3HybridEngine::enqueue_mtp_body(int M, int num_splits, bool from_target
                        d_positions_, d_attn_out_, M, Hq, Hkv, attn_scale, dense, head_base);
         }
     } else {
-        l0_.launch(k_attn_dec_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
-                   (uint32_t)(gqa * 16), 1, 1,
+        const bool slm_mtp = q3_is_slm_attn(l0_, k_attn_dec_);
+        const int ns_mtp = (slm_mtp && Hkv <= 4 && num_splits > 1)
+                               ? std::min(max_splits_, num_splits * 4)
+                               : num_splits;
+        const uint32_t lx_mtp = slm_mtp
+                                    ? (uint32_t)(std::max(8, gqa) * 16)
+                                    : (uint32_t)(gqa * 16);
+        l0_.launch(k_attn_dec_, (uint32_t)ns_mtp, (uint32_t)Hkv, (uint32_t)M,
+                   lx_mtp, 1, 1,
                    d_q_, mtp_layer_.k_cache, mtp_layer_.v_cache, d_positions_,
                    d_mid_o_, d_mid_ml_, d_attn_out_,
-                   Hq, Hkv, D, num_splits, 0, 0, attn_scale);
-        if (num_splits > 1) {
+                   Hq, Hkv, D, ns_mtp, 0, 0, attn_scale);
+        if (ns_mtp > 1) {
             l0_.launch(k_attn_s2_, (uint32_t)Hq, (uint32_t)M, 1, 256, 1, 1,
-                       d_mid_o_, d_mid_ml_, d_attn_out_, Hq, D, num_splits);
+                       d_mid_o_, d_mid_ml_, d_attn_out_, Hq, D, ns_mtp);
         }
     }
     l0_.launch(k_attn_gate_mul_, (uint32_t)((Hq * D + 255) / 256), (uint32_t)M, 1, 256, 1, 1,

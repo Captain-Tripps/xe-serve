@@ -325,6 +325,12 @@ int num_splits_for_bucket(int b) noexcept {
     return llama_num_splits_for_bucket(b);
 }
 
+bool llama_is_slm_attn(const L0Runtime& rt, ze_kernel_handle_t k) {
+    if (!k) return false;
+    auto it = rt.kernel_names_.find(k);
+    return it != rt.kernel_names_.end() && it->second.rfind("attn_gqa_slm_", 0) == 0;
+}
+
 } // namespace
 
 LlamaDenseEngine::LlamaDenseEngine(L0Runtime& l0, const std::string& kernel_dir,
@@ -515,17 +521,44 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
         throw std::runtime_error("Unsupported GQA group ratio > 16 (" + std::to_string(gqa) + ")");
     }
 
-    // Bind attention kernels for exact head_dim
+    // Bind attention kernels for exact head_dim (prefer 128-GRF cooperative SLM Split-KV decode unless XE_NO_SLM_ATTN=1)
+    const bool allow_slm_attn = !env_flag_on("XE_NO_SLM_ATTN");
+    ze_module_handle_t mod_xe2_128 = mod_xe2_;
+    if (allow_slm_attn) {
+        try {
+            mod_xe2_128 = l0_.load_module(kernel_dir, "xe2_ops_decode128",
+                                          "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+        } catch (...) {
+            mod_xe2_128 = mod_xe2_;
+        }
+    }
+    auto require_zero_spill = [](ze_kernel_handle_t k, const char* kname) {
+        if (!k) return;
+        ze_kernel_properties_t zp{};
+        zp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+        ze_check(zeKernelGetProperties(k, &zp), kname);
+        if (zp.spillMemSize != 0) {
+            throw std::runtime_error(std::string("Fail-closed: kernel ") + kname +
+                                     " violated 0-spill gate (spillMemSize=" + std::to_string(zp.spillMemSize) + ")");
+        }
+    };
     if (cfg_.head_dim == 128) {
-        k_attn_dec_ = l0_.get_kernel(mod_xe2_, "attn_gqa_bf16_d128");
+        if (allow_slm_attn) k_attn_dec_ = l0_.try_get_kernel(mod_xe2_128, "attn_gqa_slm_bf16_d128");
+        require_zero_spill(k_attn_dec_, "attn_gqa_slm_bf16_d128");
+        if (!k_attn_dec_) k_attn_dec_ = l0_.get_kernel(mod_xe2_, "attn_gqa_bf16_d128");
         k_attn_pre_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_bf16_d128");
         k_attn_pre_xmx_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_xmx_d128");
         if (kv_int8_) {
-            k_attn_dec_i8_ = l0_.get_kernel(mod_xe2_, "attn_gqa_i8_d128");
+            const bool use_slm_i8 = allow_slm_attn && env_flag_on("XE_LLAMA_SLM_I8");
+            if (use_slm_i8) k_attn_dec_i8_ = l0_.try_get_kernel(mod_xe2_128, "attn_gqa_slm_i8_d128");
+            require_zero_spill(k_attn_dec_i8_, "attn_gqa_slm_i8_d128");
+            if (!k_attn_dec_i8_) k_attn_dec_i8_ = l0_.get_kernel(mod_xe2_, "attn_gqa_i8_d128");
             k_attn_pre_i8_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_i8_d128");
         }
     } else {
-        k_attn_dec_ = l0_.get_kernel(mod_xe2_, "attn_gqa_bf16_d256");
+        if (allow_slm_attn) k_attn_dec_ = l0_.try_get_kernel(mod_xe2_128, "attn_gqa_slm_bf16_d256");
+        require_zero_spill(k_attn_dec_, "attn_gqa_slm_bf16_d256");
+        if (!k_attn_dec_) k_attn_dec_ = l0_.get_kernel(mod_xe2_, "attn_gqa_bf16_d256");
         k_attn_pre_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_bf16_d256");
         k_attn_pre_xmx_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_xmx_d256");
     }
@@ -1124,6 +1157,9 @@ void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const auto& lw = layers_[l];
+        auto project = [&](const char* name, const auto& weight, auto launch) {
+            l0_.ts_project(M, l, name, [&] { return packed_linear_bytes(weight); }, launch);
+        };
         void* kc = k_cache_ptr(lw, slot);
         void* vc = v_cache_ptr(lw, slot);
         void* ks = k_scale_ptr(lw, slot);
@@ -1137,7 +1173,7 @@ void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_
                        d_hidden_, d_mlp_out_, lw.input_layernorm, d_norm_, H, cfg_.rms_norm_eps);
         }
 
-        launch_dense_linear(lw.qkv_proj, d_norm_, d_qkv_, M);
+        project("qkv_proj", lw.qkv_proj, [&] { launch_dense_linear(lw.qkv_proj, d_norm_, d_qkv_, M); });
 
         void* qn = cfg_.has_qk_norm ? lw.q_norm : d_dummy_;
         void* kn = cfg_.has_qk_norm ? lw.k_norm : d_dummy_;
@@ -1173,35 +1209,41 @@ void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_
                            M, Hq, Hkv, D, 0, 0, attn_scale);
             }
         } else {
+            ze_kernel_handle_t k_dec_active = kv_int8_ ? k_attn_dec_i8_ : k_attn_dec_;
+            const bool slm_dec = llama_is_slm_attn(l0_, k_dec_active);
+            const uint32_t lx_dec = slm_dec ? (uint32_t)(std::max(8, gqa) * 16) : (uint32_t)(gqa * 16);
+            const int ns_dec = (slm_dec && D == 256 && Hkv <= 4 && num_splits > 1)
+                                   ? std::min(max_splits_, num_splits * 4)
+                                   : num_splits;
             if (kv_int8_) {
-                l0_.launch(k_attn_dec_i8_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
-                           (uint32_t)(gqa * 16), 1, 1,
+                l0_.launch(k_attn_dec_i8_, (uint32_t)ns_dec, (uint32_t)Hkv, (uint32_t)M,
+                           lx_dec, 1, 1,
                            d_q_, kc, vc, ks, vs, d_positions_,
                            d_mid_o_, d_mid_ml_, d_attn_out_,
-                           Hq, Hkv, D, num_splits, 0, 0, attn_scale);
+                           Hq, Hkv, D, ns_dec, 0, 0, attn_scale);
             } else {
-                l0_.launch(k_attn_dec_, (uint32_t)num_splits, (uint32_t)Hkv, (uint32_t)M,
-                           (uint32_t)(gqa * 16), 1, 1,
+                l0_.launch(k_attn_dec_, (uint32_t)ns_dec, (uint32_t)Hkv, (uint32_t)M,
+                           lx_dec, 1, 1,
                            d_q_, kc, vc, d_positions_,
                            d_mid_o_, d_mid_ml_, d_attn_out_,
-                           Hq, Hkv, D, num_splits, 0, 0, attn_scale);
+                           Hq, Hkv, D, ns_dec, 0, 0, attn_scale);
             }
-            if (num_splits > 1) {
+            if (ns_dec > 1) {
                 uint32_t lx_s2 = (D < 256) ? (uint32_t)D : 256u;
                 l0_.launch(k_attn_s2_, (uint32_t)Hq, (uint32_t)M, 1, lx_s2, 1, 1,
-                           d_mid_o_, d_mid_ml_, d_attn_out_, Hq, D, num_splits);
+                           d_mid_o_, d_mid_ml_, d_attn_out_, Hq, D, ns_dec);
             }
         }
 
-        launch_dense_linear(lw.o_proj, d_attn_out_, d_o_out_, M);
+        project("o_proj", lw.o_proj, [&] { launch_dense_linear(lw.o_proj, d_attn_out_, d_o_out_, M); });
 
         l0_.launch(k_add_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
                    d_hidden_, d_o_out_, lw.post_attention_layernorm, d_norm_, H, cfg_.rms_norm_eps);
 
-        launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M);
+        project("mlp_gate_up", lw.mlp_gate_up, [&] { launch_dense_linear(lw.mlp_gate_up, d_norm_, d_mlp_gu_, M); });
         l0_.launch(k_silu_mul_, (uint32_t)((cfg_.intermediate_size + 2047) / 2048), (uint32_t)M, 1, 256, 1, 1,
                    d_mlp_gu_, d_mlp_act_, cfg_.intermediate_size);
-        launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M);
+        project("mlp_down", lw.mlp_down, [&] { launch_dense_linear(lw.mlp_down, d_mlp_act_, d_mlp_out_, M); });
     }
 
     if (!compute_lm_head) {
@@ -1220,7 +1262,9 @@ void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_
     l0_.launch(k_add_rmsnorm_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
                lm_hid, lm_mlp, final_norm_, d_norm_, H, cfg_.rms_norm_eps);
     void* lm_out = logits_ptr ? logits_ptr : d_logits_;
-    launch_lm_head(d_norm_, lm_out, lm_M);
+    l0_.ts_project(M, -1, "lm_head", [&] {
+        return lm_head_exl3_.is_exl3 ? exl3_parts_bytes(lm_head_exl3_.exl3_parts) : size_t(cfg_.vocab_size) * H * 2;
+    }, [&] { launch_lm_head(d_norm_, lm_out, lm_M); });
     l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, (uint32_t)lm_M, 1, 256, 1, 1,
                lm_out, d_wg_max_val_, d_wg_max_idx_, cfg_.vocab_size, num_lm_wg_);
     l0_.launch(k_argmax_s2_, (uint32_t)lm_M, 1, 1, 256, 1, 1,
@@ -1271,30 +1315,36 @@ void LlamaDenseEngine::enqueue_slots_slice(int slice_off, int slice_cnt, const i
             void* q_i   = static_cast<uint16_t*>(d_q_) + (size_t)i * q_n;
             void* att_i = static_cast<uint16_t*>(d_attn_out_) + (size_t)i * q_n;
 
+            ze_kernel_handle_t k_dec_active = kv_int8_ ? k_attn_dec_i8_ : k_attn_dec_;
+            const bool slm_dec = llama_is_slm_attn(l0_, k_dec_active);
+            const uint32_t lx_dec = slm_dec ? (uint32_t)(std::max(8, gqa) * 16) : (uint32_t)(gqa * 16);
+            const int ns_dec = (slm_dec && D == 256 && Hkv <= 4 && num_splits > 1)
+                                   ? std::min(max_splits_, num_splits * 4)
+                                   : num_splits;
             if (kv_int8_) {
                 l0_.launch(k_qkv_rope_i8_, (uint32_t)(Hq + Hkv), 1u, 1u, (uint32_t)(D / 2), 1u, 1u,
                            qkv_i, pos_i, d_inv_freq_, qn, kn,
                            q_i, kc, vc, ks, vs,
                            Hq, Hkv, D, has_qkn, cfg_.rms_norm_eps);
-                l0_.launch(k_attn_dec_i8_, (uint32_t)num_splits, (uint32_t)Hkv, 1u,
-                           (uint32_t)(gqa * 16), 1u, 1u,
+                l0_.launch(k_attn_dec_i8_, (uint32_t)ns_dec, (uint32_t)Hkv, 1u,
+                           lx_dec, 1u, 1u,
                            q_i, kc, vc, ks, vs, pos_i,
                            d_mid_o_, d_mid_ml_, att_i,
-                           Hq, Hkv, D, num_splits, 0, 0, attn_scale);
+                           Hq, Hkv, D, ns_dec, 0, 0, attn_scale);
             } else {
                 l0_.launch(k_qkv_rope_, (uint32_t)(Hq + Hkv), 1u, 1u, (uint32_t)(D / 2), 1u, 1u,
                            qkv_i, pos_i, d_inv_freq_, qn, kn,
                            q_i, kc, vc, Hq, Hkv, D, has_qkn, cfg_.rms_norm_eps);
-                l0_.launch(k_attn_dec_, (uint32_t)num_splits, (uint32_t)Hkv, 1u,
-                           (uint32_t)(gqa * 16), 1u, 1u,
+                l0_.launch(k_attn_dec_, (uint32_t)ns_dec, (uint32_t)Hkv, 1u,
+                           lx_dec, 1u, 1u,
                            q_i, kc, vc, pos_i,
                            d_mid_o_, d_mid_ml_, att_i,
-                           Hq, Hkv, D, num_splits, 0, 0, attn_scale);
+                           Hq, Hkv, D, ns_dec, 0, 0, attn_scale);
             }
-            if (num_splits > 1) {
+            if (ns_dec > 1) {
                 uint32_t lx_s2 = (D < 256) ? (uint32_t)D : 256u;
                 l0_.launch(k_attn_s2_, (uint32_t)Hq, 1u, 1u, lx_s2, 1u, 1u,
-                           d_mid_o_, d_mid_ml_, att_i, Hq, D, num_splits);
+                           d_mid_o_, d_mid_ml_, att_i, Hq, D, ns_dec);
             }
         }
 
@@ -1364,7 +1414,7 @@ void LlamaDenseEngine::prefill_slot(int slot, const int* tok_ids, const int* pos
         }
     }
 
-    if (slot == 0 && use_graph_replay_ && M == 1 && compute_lm_head) {
+    if (slot == 0 && use_graph_replay_ && M == 1 && compute_lm_head && !l0_.ts_mbu_decode(M)) {
         if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }
         int p = positions[0];
         int b = split_bucket_for_pos(p);
@@ -1417,7 +1467,7 @@ void LlamaDenseEngine::prefill_slot(int slot, const int* tok_ids, const int* pos
     void* logits_ptr = compute_lm_head ? d_logits_ : nullptr;
 
     imm_dirty_ = true;
-    const bool ts_prof = l0_.ts_enabled_ && (M > max_decode_batch_);
+    const bool ts_prof = (l0_.ts_enabled_ && M > max_decode_batch_) || l0_.ts_mbu_decode(M);
     auto t_ts0 = std::chrono::steady_clock::now();
     if (ts_prof) l0_.ts_begin();
     enqueue_step_body(M, num_splits, compute_lm_head, logits_ptr, slot);

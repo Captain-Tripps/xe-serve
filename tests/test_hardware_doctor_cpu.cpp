@@ -191,6 +191,34 @@ static void expect_status(const Report& r, const std::string& id, Status want) {
     if (c) check(c->status == want, id + " status is " + std::string(status_name(want)) + " (got " + status_name(c->status) + ": " + c->summary + ")");
 }
 
+static void test_zfs_recordsize() {
+    Fixture f("zfs");
+    Options o = opts_for(f);
+    const auto mounts = f.proc / "mounts";
+    const std::string dataset = "pool/models " + f.models.string() + " zfs rw 0 0\n";
+    write_file(mounts, dataset);
+    uint64_t bytes = 131072;
+    o.block_size_probe = [&](const std::string&) { return bytes; };
+    const auto large = collect_report(o);
+    expect_status(large, "storage.zfs_recordsize", Status::Warn);
+    const auto* c = find_check(large, "storage.zfs_recordsize");
+    check(c && c->fix.find("zfs create -o recordsize=4K") != std::string::npos, "ZFS remedy");
+    for (bytes = 4096; bytes <= 16384; bytes *= 4)
+        expect_status(collect_report(o), "storage.zfs_recordsize", Status::Pass);
+    make_mounts(f, "/dev/nvme0n1p2");
+    bytes = 4096;
+    check(!find_check(collect_report(o), "storage.zfs_recordsize"), "ext4 has no ZFS advisory");
+
+    o.ngram_table = (f.models / "tables" / "ple.bin").string();
+    write_file(o.ngram_table, "table");
+    write_file(mounts, "pool/ple " + (f.models / "tables").string() + " zfs rw 0 0\n"
+                       "/dev/nvme0n1p2 " + f.models.string() + " ext4 rw 0 0\n");
+    bytes = 131072;
+    const auto nested = collect_report(o);
+    expect_status(nested, "storage.zfs_ngram", Status::Warn);
+    check(!find_check(nested, "storage.zfs_recordsize"), "large ext4 block is not a ZFS warning");
+}
+
 static void test_sha256_vector() {
     check(sha256_hex_text("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
           "SHA-256 known answer for empty input");
@@ -392,6 +420,7 @@ static void test_battlemage_pci_ids() {
 }
 
 int main() {
+    test_zfs_recordsize();
     test_sha256_vector();
     test_battlemage_pci_ids();
     test_healthy_dual_b70_nvme();

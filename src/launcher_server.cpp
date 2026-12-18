@@ -925,14 +925,8 @@ void LauncherServer::download_worker(std::string tool, std::vector<LauncherCallb
     for (const auto& s : specs) {
         std::vector<std::string> argv{tool, "download", s.repo};
         if (!s.revision.empty()) argv.insert(argv.end(), {"--revision", s.revision});
-        if (!s.include.empty()) {
-            argv.push_back("--include");
-            argv.insert(argv.end(), s.include.begin(), s.include.end());
-        }
-        if (!s.exclude.empty()) {
-            argv.push_back("--exclude");
-            argv.insert(argv.end(), s.exclude.begin(), s.exclude.end());
-        }
+        for (const auto& p : s.include) argv.insert(argv.end(), {"--include", p});
+        for (const auto& p : s.exclude) argv.insert(argv.end(), {"--exclude", p});
         const std::string local_dir = resolve_subpath(cfg_.models_dir, s.target_dir);
         argv.insert(argv.end(), {"--local-dir", local_dir});
 

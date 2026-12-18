@@ -5,6 +5,7 @@
 #include "llama_inkling2_exl3_helpers.hpp"
 #include "json_mini.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1082,6 +1083,8 @@ void Inkling2Engine::launch_exl3_linear(const Ink2Exl3Linear& lin, void* x, void
     const bool use_dec = (M <= 16);
     const int stride = (out_stride > 0) ? out_stride : lin.N;
     const bool need_pack_out = (lin.parts.size() > 1) || (stride != lin.N);
+    if (M == 1 && lin.parts.size() == 2 &&
+        exl3_dec_pair_m1(l0_, exl3_sk_, lin.parts[0].base, lin.parts[1].base, x, out, lin.N)) return;
     const int apply_h128 = 1;
     bool prev_used_i8 = false;
 
@@ -1256,6 +1259,9 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
         const int pass_idx = v.pass_idx;
         const bool looped = (pass_idx > 0);
         const auto& lw = layers_[i];
+        auto project = [&](const char* name, const auto& weight, auto launch) {
+            l0_.ts_project(M, i, name, [&] { return exl3_parts_bytes(weight.parts); }, launch);
+        };
 
         if (i == cfg_.core_start && !looped) {
             prelude_blocks = num_blocks;
@@ -1316,13 +1322,13 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
             void* in_q = inputs_bf16_;
             void* in_k = is_3in ? static_cast<void*>(static_cast<uint8_t*>(inputs_bf16_) + slot_bytes) : inputs_bf16_;
             void* in_v = is_3in ? static_cast<void*>(static_cast<uint8_t*>(inputs_bf16_) + 2 * slot_bytes) : inputs_bf16_;
-            launch_exl3_linear(lw.qside_exl3, in_q, qside_buf_, M, QSIDE_N);
+            project("qside_exl3", lw.qside_exl3, [&] { launch_exl3_linear(lw.qside_exl3, in_q, qside_buf_, M, QSIDE_N); });
             l0_.launch(k_bf16_gemv_bf16_, 24 / 4, m_tiles, 1, 64, 1, 1,
                        in_q, lw.w_sink_bf16, sink_tmp_buf_, M, 24, D);
             l0_.d2d_2d(qside_buf_, (size_t)QSIDE_N * 2, (size_t)QSIDE_S_OFF * 2,
                        sink_tmp_buf_, (size_t)24 * 2, (size_t)24 * 2, (size_t)M);
-            launch_exl3_linear(lw.wk_exl3, in_k, k_buf_, M);
-            launch_exl3_linear(lw.wv_exl3, in_v, v_buf_, M);
+            project("wk_exl3", lw.wk_exl3, [&] { launch_exl3_linear(lw.wk_exl3, in_k, k_buf_, M); });
+            project("wv_exl3", lw.wv_exl3, [&] { launch_exl3_linear(lw.wv_exl3, in_v, v_buf_, M); });
             if (!lw.is_local) {
                 l0_.launch(k_bf16_gemv_bf16_, 32 / 4, m_tiles, 1, 64, 1, 1,
                            in_k, lw.w_dk_bf16, dk_buf_, M, 32, D);
@@ -1336,6 +1342,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                        lw.is_local ? dummy_dev_ : dk_buf_,
                        lw.is_local ? dummy_dev_ : dv_buf_,
                        M, lw.n_all_qkv, D, is_3in);
+            l0_.ts_last_bf16(M, i, "qkv.bf16", lw.n_all_qkv, D);
         }
 
         // KV conv/clip/norm/cache + Q clip + R clip + rel_bias
@@ -1371,10 +1378,11 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
 
         // wo_ud: EXL3 OR BF16 XMX
         if (lw.attn_is_exl3) {
-            launch_exl3_linear(lw.wo_exl3, attn_gated_buf_, attn_partial_buf_, M);
+            project("wo_exl3", lw.wo_exl3, [&] { launch_exl3_linear(lw.wo_exl3, attn_gated_buf_, attn_partial_buf_, M); });
         } else {
             l0_.launch(k_bf16_xmx_bf16_32_, (uint32_t)((D + 31) / 32), m_xmx, 1, 16, 1, 1,
                        attn_gated_buf_, lw.wo_ud, attn_partial_buf_, M, D, 3072);
+            l0_.ts_last_bf16(M, i, "wo.bf16", D, 3072);
         }
 
         // attn_sconv + MLP AttnRes mix
@@ -1420,6 +1428,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
         // MoE Router
         l0_.launch(kd(k_bf16_gemv_f32_, k_bf16_gemv_f32_128_), 128 / 4, m_tiles, 1, 64, 1, 1,
                    mlp_in_bf16_, lw.gate_w, router_logits_, M, 128, D, 0.0f);
+        l0_.ts_last_bf16(M, i, "router.bf16", 128, D);
         l0_.launch(kd(k_router_topk_, k_router_topk_128_), (uint32_t)M, 1, 1, 128, 1, 1,
                    router_logits_, lw.gate_bias, router_ids_, router_w_, cfg_.route_scale);
 
@@ -1446,7 +1455,12 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
         }
 
         if (lw.moe_exl3.is_exl3) {
-            launch_exl3_moe(lw, M);
+            l0_.ts_project(M, i, "routed.exl3", [&] {
+                const int I = cfg_.intermediate_size;
+                const auto& e = lw.moe_exl3;
+                return cfg_.top_k * (exl3_weight_bytes(D, I, e.bg) + exl3_weight_bytes(D, I, e.bu)
+                                     + exl3_weight_bytes(I, D, e.bd));
+            }, [&] { launch_exl3_moe(lw, M); });
             if (M == 1 && (next_restarts || next_q == 1)) {
                 int do_ar = next_restarts ? 0 : 1;
                 l0_.launch(kd(k_moe_red_sconv_ar_m1_, k_moe_red_sconv_ar_m1_128_), (uint32_t)(do_ar ? next_q : 1), 1, 1, 256, 1, 1,
@@ -1586,6 +1600,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
     void* lm_in = compute_all_logits
                       ? inputs_bf16_
                       : static_cast<uint8_t*>(inputs_bf16_) + (size_t)(M - 1) * D * 2;
+    const size_t head_begin = l0_.ts_cursor_;
     if (unembed_exl3_.is_exl3) {
         const auto& part = unembed_exl3_.parts[0].base;
         const int bslot = exl3_bits2_index(part.bits2);
@@ -1613,6 +1628,10 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
                    64, 1, 1,
                    lm_in, w_unembed_, logits_buf_,
                    lm_M, cfg_.unpadded_vocab_size, D, cfg_.final_logit_softcapping);
+    }
+    if (M == 1 && l0_.ts_mbu_active()) {
+        const size_t bytes = unembed_exl3_.is_exl3 ? exl3_parts_bytes(unembed_exl3_.parts) : size_t(cfg_.unpadded_vocab_size) * D * 2;
+        l0_.ts_mbu_.push_back({head_begin, l0_.ts_cursor_, "lm_head", bytes});
     }
     l0_.launch(kd(k_argmax_, k_argmax_128_), (uint32_t)lm_M, 1, 1, 256, 1, 1,
                logits_buf_, out_tok_dev_, cfg_.unpadded_vocab_size);
@@ -1941,7 +1960,8 @@ void Inkling2Engine::forward_batch(const int* tok_ids, const int* positions, int
 
     int lm_M = all_logits ? M : 1;
     int graph_key = (M << 2) | (all_logits ? 2 : 0) | (capture_taps ? 1 : 0);
-    if (use_graph_replay_ && M <= 16) {
+    const bool profile = l0_.ts_mbu_decode(M);
+    if (use_graph_replay_ && M <= 16 && !profile) {
         std::memcpy(h_slot_toks_, tok_ids, (size_t)M * sizeof(int));
         h_slot_pos_[0] = pos;
         auto it = replay_graphs_.find(graph_key);
@@ -1969,6 +1989,12 @@ void Inkling2Engine::forward_batch(const int* tok_ids, const int* positions, int
 
     l0_.h2d(tok_ids_dev_, tok_ids, (size_t)M * sizeof(int));
     l0_.h2d(pos_dev_, &pos, sizeof(int));
+    std::chrono::steady_clock::time_point start;
+    if (profile) {
+        l0_.sync();
+        l0_.ts_begin();
+        start = std::chrono::steady_clock::now();
+    }
     encode_forward(M, all_logits, capture_taps, 0);
     if (next_toks_out) {
         l0_.d2h(next_toks_out, out_tok_dev_, (size_t)lm_M * sizeof(int));
@@ -1979,6 +2005,8 @@ void Inkling2Engine::forward_batch(const int* tok_ids, const int* positions, int
         l0_.d2h(logits_out, src, (size_t)cfg_.unpadded_vocab_size * sizeof(float));
     }
     l0_.sync();
+    if (profile) l0_.ts_dump("inkling2 M=1", std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count());
 }
 
 void Inkling2Engine::prefill_slot(int slot, const int* tok_ids, const int* positions, int M,

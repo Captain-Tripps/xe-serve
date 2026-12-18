@@ -76,6 +76,11 @@ One unified metric computed by `python3 tools/xe_census.py <dir|gguf> --int8-run
 ## Invariants & verification
 
 - **0-spill kernel gate:** Every dispatched OpenCL kernel must compile with 0 spills on both `bmg_g21` and `bmg_g31`.
+- **Universal engine-wide MBU & shared-primitive defaults (ALL models, never per-model one-offs):** Every model engine—existing and newly added—must inherit the engine-wide Xe2 defaults automatically instead of reinventing slow per-model paths:
+  - Reuse shared high-MBU kernel primitives (`qwen4_exl3*.cl` for EXL3 `mul1`, `exl3_dense_prefill_l2.cl` for dense EXL3 L2-Strip, shared 128-GRF `_decode128` modules for all `M <= 16` decode/verify kernels, and 256-GRF modules for `M > 16` prefill).
+  - Target **>= 85–90% decode MBU** on every dense/EXL3/MoE linear and `lm_head` (and `>= 75%` on narrow routers/mixers), wire `[TS-MBU]` projection ranges (`src/ts_mbu.hpp`, `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>`) into every engine, keep recorded Level-Zero command-list replay ON by default for stable shapes, and use GPU top-K sampling (no per-token full-vocab D2H on eligible requests).
+  - Never fix a shared bottleneck (router GEMV, HC mixer, EXL3/INT8/FP8 linear, sampling, prefix cache, or replay) inside only one model when it belongs in a shared primitive used by all families.
+- **Release measurement standard:** Follow [`docs/RELEASE-CONDITIONS.md`](docs/RELEASE-CONDITIONS.md) on every release (plain decode + MBU floor, real model-card sampling across full context curves, `ndiff = 0`, multi-domain KL vs BF16, long-context retrieval + loop checks, and full disclosure tuple).
 - **Fail closed:** Never infer tensor quant format from filenames or shapes; reject unknown formats, mismatched loop depths, or unsupported penalties cleanly.
 - **DMA safety:** Never return or free a host vector before `l0_.sync()` after `l0_.h2d()`.
 - **Public hygiene:** No private host paths, LAN IPs, credentials, or tool/agent attribution in commits, code, or docs.

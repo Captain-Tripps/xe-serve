@@ -48,28 +48,34 @@ def check_macro_self_shadowing():
 
 def check_kernel_abi():
     k_sigs = {}
+    cl_flags = {}
+    for _stem, cl_file, opts, *_ in _parse_build_all_targets():
+        defs = [tok for tok in opts.split() if tok.startswith("-D")]
+        cl_flags.setdefault(cl_file, set()).add(tuple(defs))
     for path in sorted(glob.glob(f"{ROOT}/kernels/*.cl")):
         bn = os.path.basename(path)
-        r = subprocess.run(["gcc", "-E", "-P", "-x", "c", path], capture_output=True, text=True)
-        for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)", r.stdout):
-            args = [a.strip() for a in m.group(2).split(",") if a.strip()]
-            k_sigs[m.group(1)] = (bn, len(args))
+        flag_sets = cl_flags.get(bn, {()})
+        for defs in sorted(flag_sets):
+            r = subprocess.run(["gcc", "-E", "-P", "-x", "c", *defs, path], capture_output=True, text=True)
+            for m in re.finditer(r"\b(?:__)?kernel\s+void\s+([A-Za-z_]\w*)\s*\(([^)]*)\)", r.stdout):
+                args = [a.strip() for a in m.group(2).split(",") if a.strip()]
+                k_sigs[m.group(1)] = (bn, len(args))
     mismatches = []
     missing_literals = []
     checked = 0
-    for path in sorted(glob.glob(f"{ROOT}/src/*.cpp")):
+    for path in sorted(glob.glob(f"{ROOT}/src/*.cpp") + glob.glob(f"{ROOT}/src/*.hpp")):
         bn = os.path.basename(path)
         txt = open(path).read()
         txt_nc = re.sub(r"//.*", "", txt)
         txt_nc = re.sub(r"/\*.*?\*/", "", txt_nc, flags=re.S)
         k_map = {}
-        for m in re.finditer(r"(\w+(?:\[\w+\])?)\s*=\s*l0_\.(?:try_)?get_kernel\s*\([^,]+,\s*\"([^\"]+)\"", txt_nc):
+        for m in re.finditer(r"(\w+(?:\[\w+\])?)\s*=\s*(?:l0_|rt_|rt|l0)(?:\.|->)(?:try_)?get_kernel\s*\([^,]+,\s*\"([^\"]+)\"", txt_nc):
             k_map[m.group(1)] = m.group(2)
         for m in re.finditer(r"\b(?:try_)?get_kernel\s*\([^,\n]+,\s*\"([A-Za-z0-9_]+)\"\s*\)", txt_nc):
             if m.group(1) not in k_sigs:
                 ln = txt_nc[: m.start()].count("\n") + 1
                 missing_literals.append((bn, ln, m.group(1)))
-        for m in re.finditer(r"(?:l0_|rt_)\.launch\s*\(", txt_nc):
+        for m in re.finditer(r"(?:l0_|rt_|rt|l0)(?:\.|->)launch\s*\(", txt_nc):
             pos, depth, cur, args = m.end(), 1, [], []
             while pos < len(txt_nc) and depth > 0:
                 ch = txt_nc[pos]
@@ -286,6 +292,12 @@ def check_h2d_lifetimes():
         lines = open(p).read().splitlines()
         for i, l in enumerate(lines, 1):
             if "h2d(" in l and ".data()" in l:
+                if "h2d-batch-synced" in l:
+                    # Caller-owned snapshot batch upload: require a sync() within the next 60 lines before return.
+                    tail = lines[i : min(len(lines), i + 60)]
+                    if not any("sync()" in w for w in tail):
+                        bad.append(f"{os.path.basename(p)}:{i}: {l.strip()}")
+                    continue
                 window = lines[i - 1 : min(len(lines), i + 8)]
                 has_sync = False
                 brace_before_sync = False

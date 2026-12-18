@@ -471,6 +471,7 @@ __kernel void ink2_blend_rms_norm(
     }
 }
 
+#ifndef INKLING2_DECODE128_ONLY
 // ============================================================================
 // 5. BF16 GEMV (batched M <= 8 per WG, K multiple of 128, uint4 coalesced)
 // Grid: (ceil(N / 4), ceil(M / 8)) WGs of 64 threads (4 subgroups = 4 rows)
@@ -548,6 +549,7 @@ __kernel void ink2_bf16_gemv_bf16(
     }
 }
 
+#endif // INKLING2_DECODE128_ONLY
 // ============================================================================
 // 6. BF16 GEMV -> FP32 (for router logits & lm_head with optional softcap)
 // Grid: (ceil(N / 4), ceil(M / 8)) WGs of 64 threads
@@ -858,65 +860,6 @@ __kernel void ink2_nvfp4_moe_w13_swiglu(
 // S2: [128, 2304, 72]  U8 (F8_E4M3 per 16 weights -> scale index = u_idx >> 1)
 // Grid: (2304 / 4 = 576, M) WGs of 64 threads
 // ============================================================================
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void ink2_nvfp4_moe_w2_combine(
-    __global const ushort* Act,         // [M * 8, 1152]
-    __global const int*    ids,         // [M, 8]
-    __global const float*  weights,     // [M, 8]
-    __global const uchar*  W2,          // [128, 2304, 576]
-    __global const uchar*  S2,          // [128, 2304, 72]
-    __global const float*  outer_scale, // [128]
-    __global ushort*       Out,         // [M, 2304]
-    const int N,
-    const int K
-) {
-    // 2 rows per 16-lane subgroup (lanes 0..7 = row n0, lanes 8..15 = row n1)
-    // K = 1152 -> 72 groups of 16 -> 8 lanes * 9 exact iterations, uint2 = 8B/lane = 64B coalesced!
-    int wg_n = get_group_id(0);
-    int m = get_group_id(1);
-    int lid = get_local_id(0);
-    int sg = lid >> 4;
-    int lane = lid & 15;
-    int sub_row = lane >> 3;  // 0 or 1
-    int lane8 = lane & 7;     // 0..7
-    int n = (wg_n * 4 + sg) * 2 + sub_row;
-    if (n >= N) return;
-
-    int half_k = K >> 1;   // 576
-    int n_grp = K >> 4;    // 72
-    float total = 0.0f;
-
-    for (int slot = 0; slot < 8; ++slot) {
-        int route = m * 8 + slot;
-        int expert = ids[route];
-        float rw = weights[route];
-        long row = (long)expert * N + n;
-
-        __global const uint2* w_ptr = (__global const uint2*)(W2 + row * half_k);
-        __global const uchar* s_ptr = S2 + row * n_grp;
-        __global const uint4* a_ptr = (__global const uint4*)(Act + (long)route * K);
-
-        float acc = 0.0f;
-        for (int g0 = 0; g0 < n_grp; g0 += 8) {
-            int g = g0 + lane8;
-            uint2 pk = w_ptr[g];
-            float s = f16_e4m3((uint)s_ptr[g]);
-            float8 xa = unpack_bf16_8(a_ptr[g * 2]);
-            float8 xb = unpack_bf16_8(a_ptr[g * 2 + 1]);
-            float d = dot8(unpack_e2m1_8(pk.x), xa) + dot8(unpack_e2m1_8(pk.y), xb);
-            acc = fma(d, s, acc);
-        }
-        // 8-lane reduction within half-subgroup (3 register shuffles, zero barriers!)
-        acc += intel_sub_group_shuffle_xor(acc, 4);
-        acc += intel_sub_group_shuffle_xor(acc, 2);
-        acc += intel_sub_group_shuffle_xor(acc, 1);
-        float val = bf16_round(acc * outer_scale[expert]);
-        total = fma(val, rw, total);
-    }
-    if (lane8 == 0) Out[(long)m * N + n] = f32_to_bf16(total);
-}
-
-// ============================================================================
 // 11. Native MXFP8 MoE W13 + Softcapped SwiGLU (Layers 20..23)
 // W13: [128, 2304, 2304] F8_E4M3 (uint2 = 8 bytes/lane -> 128B coalesced, 18 iters)
 // S13: [128, 2304, 72]   U8 (E8M0 per 32 weights -> scale index = u2_idx >> 2)
@@ -1075,194 +1018,6 @@ __kernel void ink2_sconv_static(
         p3 = p2;
         p2 = p1;
         p1 = cur;
-    }
-}
-
-// ============================================================================
-// 14. Attention Prologue K/V: Static or Dynamic Short Conv + K L2-Clip / V RMSNorm + KV Write
-// Grid: (Hkv=8, 2) WGs of 128 threads (gz=0 -> K, gz=1 -> V)
-// ============================================================================
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void ink2_attn_prologue_kv(
-    __global const ushort* k_in,       // [M, 1024]
-    __global const ushort* v_in,       // [M, 1024]
-    __global const ushort* wk,         // static [1024, 4] or dynamic [4, 1024]
-    __global const ushort* wv,         // static [1024, 4] or dynamic [4, 1024]
-    __global const ushort* dk,         // dynamic [M, 8, 4] or dummy
-    __global const ushort* dv,         // dynamic [M, 8, 4] or dummy
-    __global ushort*       k_ring,     // [16, 1024]
-    __global ushort*       v_ring,     // [16, 1024]
-    __global ushort*       k_cache,    // [cap, 8, 128]
-    __global ushort*       v_cache,    // [cap, 8, 128]
-    __global const int*    pos_ptr,    // [1]
-    const int M,
-    const int kv_cap,                  // ring_cap (1216) for local, max_seq for global
-    const int is_local,
-    const int is_dynamic
-) {
-    int h = get_group_id(0);
-    int is_v = get_group_id(1);
-    int d = get_local_id(0); // 0..127
-    int sg = d >> 4;
-    int lane = d & 15;
-    int c = h * 128 + d;
-    int pos0 = pos_ptr[0];
-
-    __global const ushort* x_in   = is_v ? v_in   : k_in;
-    __global const ushort* w_ptr  = is_v ? wv     : wk;
-    __global const ushort* dyn    = is_v ? dv     : dk;
-    __global ushort*       ring   = is_v ? v_ring : k_ring;
-    __global ushort*       cache  = is_v ? v_cache : k_cache;
-
-    float w0, w1, w2, w3;
-    if (is_dynamic) {
-        // [4, 1024], lag 0..3 (newest..oldest)
-        w0 = bf16_to_f32(w_ptr[0 * 1024 + c]);
-        w1 = bf16_to_f32(w_ptr[1 * 1024 + c]);
-        w2 = bf16_to_f32(w_ptr[2 * 1024 + c]);
-        w3 = bf16_to_f32(w_ptr[3 * 1024 + c]);
-    } else {
-        // [1024, 4], oldest..newest
-        w0 = bf16_to_f32(w_ptr[(long)c * 4 + 0]);
-        w1 = bf16_to_f32(w_ptr[(long)c * 4 + 1]);
-        w2 = bf16_to_f32(w_ptr[(long)c * 4 + 2]);
-        w3 = bf16_to_f32(w_ptr[(long)c * 4 + 3]);
-    }
-    const float scale = is_dynamic ? (1.0f / 3.0f) : 0.4472135955f;
-
-    float p3 = (pos0 >= 3) ? bf16_to_f32(ring[(long)((pos0 - 3) & 15) * 1024 + c]) : 0.0f;
-    float p2 = (pos0 >= 2) ? bf16_to_f32(ring[(long)((pos0 - 2) & 15) * 1024 + c]) : 0.0f;
-    float p1 = (pos0 >= 1) ? bf16_to_f32(ring[(long)((pos0 - 1) & 15) * 1024 + c]) : 0.0f;
-
-    __local float s_sq[8];
-    __local float s_scale;
-
-    for (int m = 0; m < M; ++m) {
-        int pos = pos0 + m;
-        ushort cur_b = x_in[(long)m * 1024 + c];
-        float cur = bf16_to_f32(cur_b);
-        ring[(long)(pos & 15) * 1024 + c] = cur_b;
-
-        float acc;
-        if (is_dynamic) {
-            long doff = ((long)m * 8 + h) * 4;
-            float t0 = w0 + bf16_to_f32(dyn[doff + 0]);
-            float t1 = w1 + bf16_to_f32(dyn[doff + 1]);
-            float t2 = w2 + bf16_to_f32(dyn[doff + 2]);
-            float t3 = w3 + bf16_to_f32(dyn[doff + 3]);
-            acc = cur * t0;
-            acc = fma(p1, t1, acc);
-            acc = fma(p2, t2, acc);
-            acc = fma(p3, t3, acc);
-        } else {
-            acc = p3 * w0;
-            acc = fma(p2, w1, acc);
-            acc = fma(p1, w2, acc);
-            acc = fma(cur, w3, acc);
-        }
-        float y = bf16_round((acc + cur) * scale);
-
-        float sq = sub_group_reduce_add(y * y);
-        if (lane == 0) s_sq[sg] = sq;
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (d == 0) {
-            float tot = s_sq[0]+s_sq[1]+s_sq[2]+s_sq[3]+s_sq[4]+s_sq[5]+s_sq[6]+s_sq[7];
-            if (is_v) {
-                s_scale = rsqrt(tot * (1.0f / 128.0f) + 1e-6f);
-            } else {
-                float nrm = (tot > 0.0f) ? (tot * rsqrt(tot)) : 0.0f;
-                s_scale = fmin(22.627416997969522f / (nrm + 1e-6f), 1.0f);
-            }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        float mult = s_scale;
-        int slot = is_local ? (pos % kv_cap) : pos;
-        cache[((long)h * kv_cap + slot) * 128 + d] = f32_to_bf16(y * mult);
-
-        p3 = p2;
-        p2 = p1;
-        p1 = cur;
-    }
-}
-
-// ============================================================================
-// 15. Attention Prologue Q clip & R clip + Direct Rel Bias [M, 24, 1024]
-// ============================================================================
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void ink2_attn_prologue_q(
-    __global const ushort* q_in,     // [M, q_stride]
-    __global const ushort* q_scale,  // [24, 128]
-    __global ushort*       q_out,    // [M, 24, 128]
-    __global const int*    pos_ptr,  // [1]
-    const int q_stride,
-    const int is_global
-) {
-    int h = get_group_id(0);
-    int m = get_group_id(1);
-    int d = get_local_id(0); // 0..127
-    int sg = d >> 4;
-    int lane = d & 15;
-
-    long in_off  = (long)m * q_stride + (long)h * 128 + d;
-    long off     = ((long)m * 24 + h) * 128 + d;
-    float q = bf16_to_f32(q_in[in_off]) * bf16_to_f32(q_scale[(long)h * 128 + d]);
-    float sq = sub_group_reduce_add(q * q);
-    __local float s_sq[8];
-    if (lane == 0) s_sq[sg] = sq;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (d == 0) {
-        float tot = s_sq[0] + s_sq[1] + s_sq[2] + s_sq[3] + s_sq[4] + s_sq[5] + s_sq[6] + s_sq[7];
-        float nrm = (tot > 0.0f) ? (tot * rsqrt(tot)) : 0.0f;
-        s_sq[0] = fmin(22.627416997969522f / (nrm + 1e-6f), 1.0f);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float y = q * s_sq[0];
-    if (is_global) {
-        y = bf16_round(y) * log_scaling_tau(pos_ptr[0] + m);
-    }
-    q_out[off] = f32_to_bf16(y);
-}
-
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void ink2_attn_prologue_rel(
-    __global const ushort* r_in,      // [M, r_stride] (offset by r_col_off)
-    __global const ushort* r_scale,   // [24, 16]
-    __global const ushort* rel_proj,  // [16, 1024]
-    __global ushort*       rel_bias,  // [M, 24, 1024]
-    __global const int*    pos_ptr,   // [1]
-    const int r_stride,
-    const int r_col_off,
-    const int is_global
-) {
-    int h = get_group_id(0);
-    int m = get_group_id(1);
-    int lid = get_local_id(0); // 0..255
-    __local float s_r[16];
-
-    if (lid < 16) {
-        float r = bf16_to_f32(r_in[(long)m * r_stride + r_col_off + (long)h * 16 + lid]) *
-                  bf16_to_f32(r_scale[(long)h * 16 + lid]);
-        float tot = sub_group_reduce_add(r * r);
-        float nrm = (tot > 0.0f) ? (tot * rsqrt(tot)) : 0.0f;
-        float y = r * fmin(8.0f / (nrm + 1e-6f), 1.0f);
-        if (is_global) {
-            y = bf16_round(y) * log_scaling_tau(pos_ptr[0] + m);
-        }
-        s_r[lid] = bf16_round(y);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    // 256 threads * 4 cols = 1024 cols
-    __global ushort* dst = rel_bias + ((long)m * 24 + h) * 1024;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int col = lid + i * 256;
-        float acc = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 16; ++k) {
-            acc = fma(s_r[k], bf16_to_f32(rel_proj[k * 1024 + col]), acc);
-        }
-        dst[col] = f32_to_bf16(acc);
     }
 }
 
@@ -1453,91 +1208,6 @@ __kernel void ink2_argmax(
 }
 
 // ============================================================================
-// 19. Fused Controller Up + Tanh Blend + RMSNorm (weights transposed [S, 2, 64, D])
-// Grid: (S, M) WGs of 256 threads (9 elems/thread = 2304 exact, 100% coalesced!)
-// ============================================================================
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void ink2_ctrl_up_blend_rms_norm(
-    __global const float*  dest,          // [S_dest, M, D]
-    __global const float*  msg,           // [S, M, D]
-    __global const ushort* ctrl_hid,      // [S, M, 64]
-    __global const ushort* ctrl_gf_T,     // [S, 2, 64, D] (0=gain, 1=forget)
-    __global const ushort* norm_w,        // [S_w, D]
-    __global ushort*       out,           // [S, M, D]
-    const long dest_stride_s,
-    const long norm_stride_s,
-    const int M,
-    const int D,
-    const float eps
-) {
-    int s = get_group_id(0);
-    int m = get_group_id(1);
-    int lid = get_local_id(0);
-    int sg = lid >> 4;
-    int lane = lid & 15;
-
-    __local float s_h[64];
-    if (lid < 64) {
-        s_h[lid] = bf16_to_f32(ctrl_hid[((long)s * M + m) * 64 + lid]);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
-    float gv[9] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
-    float fv[9] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
-    __global const ushort* wg_base = ctrl_gf_T + ((long)s * 2 + 0) * 64 * D;
-    __global const ushort* wf_base = ctrl_gf_T + ((long)s * 2 + 1) * 64 * D;
-
-    for (int r = 0; r < 64; ++r) {
-        float hr = s_h[r];
-        long roff = (long)r * D;
-        #pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            int idx = lid + i * 256;
-            if (idx < D) {
-                gv[i] = fma(hr, bf16_to_f32(wg_base[roff + idx]), gv[i]);
-                fv[i] = fma(hr, bf16_to_f32(wf_base[roff + idx]), fv[i]);
-            }
-        }
-    }
-
-    long row = (long)s * M + m;
-    __global const float* dp = dest + (long)s * dest_stride_s + (long)m * D;
-    __global const float* mp = msg + row * D;
-    float xv[9];
-    float sq = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 9; ++i) {
-        int idx = lid + i * 256;
-        float x = 0.0f;
-        if (idx < D) {
-            x = (1.0f - tanh(fv[i])) * dp[idx] + tanh(gv[i]) * mp[idx];
-        }
-        xv[i] = x;
-        sq = fma(x, x, sq);
-    }
-    sq = sub_group_reduce_add(sq);
-    __local float s_sum[16];
-    if (lane == 0) s_sum[sg] = sq;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    if (sg == 0) {
-        float tot = sub_group_reduce_add(s_sum[lane]);
-        if (lane == 0) s_sum[0] = rsqrt(tot / (float)D + eps);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float rstd = s_sum[0];
-
-    __global const ushort* nw = norm_w + (long)s * norm_stride_s;
-    __global ushort* dst = out + row * D;
-    #pragma unroll
-    for (int i = 0; i < 9; ++i) {
-        int idx = lid + i * 256;
-        if (idx < D) {
-            dst[idx] = f32_to_bf16((xv[i] * rstd) * bf16_to_f32(nw[idx]));
-        }
-    }
-}
-
-// ============================================================================
 // 20. Parallel-Expert NVFP4 W2 (2304 WGs = 8x concurrency across all 32 Xe2 cores!)
 // Grid: (2304 / 8 = 288, M * 8) WGs of 64 threads (2 rows/subgroup, uint2 = 16 weights/lane)
 // ============================================================================
@@ -1645,85 +1315,6 @@ __kernel void ink2_moe_reduce_sconv(
         out[off] = f32_to_bf16(a + y);
 
         p3 = p2; p2 = p1; p1 = cur;
-    }
-}
-
-// ============================================================================
-// 22. FUSION #1: Unified Attention Input Projections (qside + k + v [+ dk + dv])
-// W_all layout: [qside(6552), wk(1024), wv(1024), (opt)dk(32), (opt)dv(32)] x D
-// Grid: (ceil(N_total / 4), ceil(M / 8)) WGs of 64 threads (4 subgroups = 4 rows)
-// ============================================================================
-__attribute__((intel_reqd_sub_group_size(16)))
-__kernel void ink2_qkv_proj_fused(
-    __global const ushort* X_inputs,  // [1 or 3, M, D]
-    __global const ushort* W_all,     // [N_total, D]
-    __global ushort*       qside_out, // [M, 6552]
-    __global ushort*       k_out,     // [M, 1024]
-    __global ushort*       v_out,     // [M, 1024]
-    __global ushort*       dk_out,    // [M, 32] or dummy
-    __global ushort*       dv_out,    // [M, 32] or dummy
-    const int M,
-    const int N_total,                // 8600 (local) or 8664 (global)
-    const int D,
-    const int is_3in
-) {
-    int wg_n = get_group_id(0);
-    int m_base = get_group_id(1) * 8;
-    int lid = get_local_id(0);
-    int sg = lid >> 4;
-    int lane = lid & 15;
-    int n = wg_n * 4 + sg;
-    if (n >= N_total) return;
-
-    // Determine which input stream (0=q, 1=k, 2=v) and output buffer/col
-    int stream_idx = 0;
-    __global ushort* Y_dst = qside_out;
-    int y_stride = 6552;
-    int y_col = n;
-    if (n >= 6552 && n < 7576) {
-        stream_idx = is_3in ? 1 : 0;
-        Y_dst = k_out; y_stride = 1024; y_col = n - 6552;
-    } else if (n >= 7576 && n < 8600) {
-        stream_idx = is_3in ? 2 : 0;
-        Y_dst = v_out; y_stride = 1024; y_col = n - 7576;
-    } else if (n >= 8600 && n < 8632) {
-        stream_idx = is_3in ? 1 : 0;
-        Y_dst = dk_out; y_stride = 32; y_col = n - 8600;
-    } else if (n >= 8632) {
-        stream_idx = is_3in ? 2 : 0;
-        Y_dst = dv_out; y_stride = 32; y_col = n - 8632;
-    }
-
-    __global const ushort* X = X_inputs + (long)stream_idx * M * D;
-    __global const uint4* wrow = (__global const uint4*)(W_all + (long)n * D);
-    int mb = min(8, M - m_base);
-    int k_steps = D >> 7;
-
-    if (mb == 1) {
-        __global const uint4* xrow = (__global const uint4*)(X + (long)m_base * D);
-        float a = 0.0f;
-        for (int s = 0; s < k_steps; ++s) {
-            int vi = s * 16 + lane;
-            float8 wv = unpack_bf16_8(wrow[vi]);
-            float8 xv = unpack_bf16_8(xrow[vi]);
-            a += dot8(xv, wv);
-        }
-        float sum = sub_group_reduce_add(a);
-        if (lane == 0) Y_dst[(long)m_base * y_stride + y_col] = f32_to_bf16(sum);
-        return;
-    }
-    float acc[8] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
-    for (int s = 0; s < k_steps; ++s) {
-        int vi = s * 16 + lane;
-        float8 wv = unpack_bf16_8(wrow[vi]);
-        for (int mi = 0; mi < mb; ++mi) {
-            __global const uint4* xrow = (__global const uint4*)(X + (long)(m_base + mi) * D);
-            acc[mi] += dot8(unpack_bf16_8(xrow[vi]), wv);
-        }
-    }
-    for (int mi = 0; mi < mb; ++mi) {
-        float sum = sub_group_reduce_add(acc[mi]);
-        if (lane == 0) Y_dst[(long)(m_base + mi) * y_stride + y_col] = f32_to_bf16(sum);
     }
 }
 
@@ -2345,6 +1936,7 @@ __kernel void ink2_msg_pair_rms(
     }
 }
 
+#ifndef INKLING2_DECODE128_ONLY
 // ============================================================================
 // 28. GPU Expert Route Grouper for M <= 16 (max 128 routes, 1 WG of 128 threads, ~2 us!)
 // Groups router_ids[0..M*8-1] by expert so each unique expert weight is read ONCE!
@@ -3186,6 +2778,7 @@ __kernel void ink2_copy_tap(
         dp[c] = sp[c];
     }
 }
+#endif // INKLING2_DECODE128_ONLY
 
 inline float ink2_fwht16_lane(float x, const int lane) {
     float o;
@@ -3277,6 +2870,7 @@ __kernel void ink2_logit_softcap_f32(
     Logits[idx] = softcap_f32(Logits[idx], softcap);
 }
 
+#ifndef INKLING2_DECODE128_ONLY
 // ============================================================================
 // 38. Build 32-row EXL3 MoE tile descriptors from ink2_moe_group_routes output
 // Grid: (1, 1, 1), Local: (128, 1, 1)
@@ -3519,3 +3113,4 @@ __kernel void ink2_rel_attn_prefill_xmx(
         #undef INKX_STORE_ROW
     }
 }
+#endif // INKLING2_DECODE128_ONLY

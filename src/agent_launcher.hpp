@@ -1010,6 +1010,9 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
     std::string vision_residency_arg; // --vision-residency <vram|ram>; the server reads XE_VISION_RESIDENCY itself
     bool vision_residency_flag = false;
     std::string reasoning_effort;
+    int thinking_token_budget = -1;
+    bool thinking_budget_msg_set = false;
+    std::string thinking_budget_message;
     int max_seq_override = 0;
     int tp_size = 0;
     int device_idx = 0;
@@ -1046,6 +1049,7 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
                         "           [--served-model-name <id>] [--api-key <key>] [--idle-exit 15m | --keep]\n"
                         "           [--sync] [--dry-run] [-- <harness args...>]\n"
                         "           [--vision <file_or_dir> | --no-vision] [--vision-residency vram|ram]\n"
+                        "           [--reasoning-effort off|low|high|xhigh] [--no-think] [--thinking-token-budget N] [--thinking-budget-message <text|default|none>]\n"
                         "  xe-serve env <harness|openai> [--host 127.0.0.1] [--port 8000] [--api-key <key>]\n"
                         "  xe-serve stop [--port 8000] [--all]\n\n");
             print_harness_list();
@@ -1072,6 +1076,11 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
         else if (a == "--reasoning-effort" || a == "--thinking") {
             reasoning_effort = next_val(a, i);
             if (proto::lower_ascii(reasoning_effort) == "off" || proto::lower_ascii(reasoning_effort) == "none") no_think = true;
+        }
+        else if (a == "--thinking-token-budget") thinking_token_budget = std::stoi(next_val(a, i));
+        else if (a == "--thinking-budget-message") {
+            thinking_budget_msg_set = true;
+            thinking_budget_message = next_val(a, i);
         }
         else if (a == "--loop" || a == "--loop-adapter") {
             want_loop = true;
@@ -1304,6 +1313,14 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
         if (!keep_running) { srv_args.push_back("--idle-exit"); srv_args.push_back(idle_exit); }
         if (!reasoning_effort.empty()) { srv_args.push_back("--reasoning-effort"); srv_args.push_back(reasoning_effort); }
         else if (no_think) srv_args.push_back("--no-think");
+        if (thinking_token_budget >= 0) {
+            srv_args.push_back("--thinking-token-budget");
+            srv_args.push_back(std::to_string(thinking_token_budget));
+        }
+        if (thinking_budget_msg_set) {
+            srv_args.push_back("--thinking-budget-message");
+            srv_args.push_back(thinking_budget_message);
+        }
         if (want_loop) { srv_args.push_back("--loop"); if (!loop_dir.empty()) srv_args.push_back(loop_dir); }
         if (loop_depth > 0) { srv_args.push_back("--loop-depth"); srv_args.push_back(std::to_string(loop_depth)); }
         if (no_vision) { srv_args.push_back("--no-vision"); }

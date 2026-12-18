@@ -53,6 +53,49 @@ Other families use the same flags (default `-cr`/`-cc`, `-hb 6`, keep `mul1`):
 3. **Calibrate Qwen4 at `4K` tokens** (`-cc 4096`). Qwen4 sparse attention starts at token `2,052` (`first_sparse_pos = 2051`), so `2K` rows never exercise it. Use a mix (prose, code, math, tool-call JSON, multilingual) with zero overlap with your eval text; `-cd mix.safetensors` takes an `input_ids` tensor of shape `(rows, cols)`. The size of the gain on EXL3 alone is not isolated: a community run changed corpus and length together and saw Qwen4 KL fall `0.0471 -> 0.0312`. Gemma-4, Llama and Qwen3.8 can use `2K`–`4K`.
 4. **Keep the PLE table exact (Qwen4).** `xe-serve` ignores the checkpoint's `ngram_embedding.safetensors` and reads `--ngram-table`. Never serve a lossy count-pruned table: swapping one for the exact table cut Code KL `46.4%` on a public checkpoint.
 
+### Routed weight budget
+
+For Qwen4-35B-A3B only, run `python3 tools/xe_exl3_allocate.py candidates.csv --budget-bytes 16263413760`.
+The example budget fits the routed weights at uniform 4 bpw. The tool does not read a model or run conversion.
+
+1. Use the CSV header `layer,projection,bits2,loss`. Supply one or more candidates for each layer `0..39` and each projection `gate`, `up`, `down`. Example row: `0,gate,7,243`. Each candidate covers **all 256 experts**. `bits2` is twice the bitrate: `4,5,6,7,8,10,12`.
+2. Measure a nonnegative integer loss on the same held-out tokens for each candidate, for example summed squared output error in fixed-point units. Hold all other projections fixed. Include both sides of position 2051 and report errors by domain.
+3. Compare the selected plan against uniform rates on fresh text. Check joint KL and latency: unequal gate/up rates can lose the fused launch. The dynamic program minimizes the **sum of supplied losses**, not joint KL. Ties favor fewer bytes.
+
+One projection costs `256 * (65536 * bits2 + 5120)` bytes: each matrix has `2048 * 512` weights and two FP16 vectors. A half-bit step costs 16 MiB resident and 512 KiB per token at top-8. The budget excludes the spine, head, KV, scratch, slot padding and file metadata. Do not substitute the checkpoint's average bpw for a runtime layout.
+
+### Projection bandwidth
+
+Prefix a single-card CLI command with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=608`. Inspect `[TS-MBU]` lines under the single-row decode step. Use `590` for a separate sustained-read reference, `456` for B60/B580 peak or `224` for B50 peak. Disable profiling for throughput runs: timestamps change graph replay.
+
+The reporter sums GPU launch durations within a projection, including local input transforms, split reductions and any fused activation. It counts each weight once, including `suh/svh` or INT8 scales and locally read signs. It excludes activations, scratch, producer-side rotations, host gaps, transfers and final routed reduction. `GB/s = weight_B / (1000 * us)`. `MBU = 100 * GB/s / reference`. Cache hits can yield more than 100%. A `<85%` marker identifies a range to investigate, not proof of a memory stall.
+
+Single-row coverage includes dense projections and output heads in Qwen3 hybrid, Gemma-4, Llama, NemotronH, Inkling-2, DeepSeek-V4.1 and GLM-5.3. Qwen4 reports EXL3 and INT8 tier linears, the standard BF16 QSA index projection, router including top-k, group-32 INT8 HC down/up, GPU EXL3 routed projections and full EXL3 head. For routed EXL3, a row may cover a complete expert wave rather than one matrix; compare matching paths only. GPU wave rows exclude CPU expert work. Packed payloads include group offsets, scales and bias corrections where present; shared sign tables are excluded outside Qwen4.
+
+Other kernels retain their aggregate timestamp rows. Multiple-row expert reuse needs actual unique route counts. Missing timestamps invalidate a range. An exhausted event pool suppresses all bandwidth rows for that step.
+
+These are **analytical one-read times in microseconds**, not measurements. Shapes use the default Qwen4 geometry, a pre-rotated INT8 spine, 4 bpw routed experts and a 5 bpw head.
+
+| Projection | Weight bytes | B70 608 | B70 590 | B60/B580 456 | B50 224 |
+|---|---:|---:|---:|---:|---:|
+| GDN qkvz | 25,214,976 | 41.472 | 42.737 | 55.296 | 112.567 |
+| QSA qkvg | 18,911,232 | 31.104 | 32.053 | 41.472 | 84.425 |
+| QSA index qk | 2,621,440 | 4.312 | 4.443 | 5.749 | 11.703 |
+| GDN or QSA out | 8,396,800 | 13.811 | 14.232 | 18.414 | 37.486 |
+| Shared gate/up | 2,101,248 | 3.456 | 3.561 | 4.608 | 9.381 |
+| Shared down | 1,056,768 | 1.738 | 1.791 | 2.317 | 4.718 |
+| Routed gate/up | 8,470,528 | 13.932 | 14.357 | 18.576 | 37.815 |
+| Routed down | 4,235,264 | 6.966 | 7.178 | 9.288 | 18.907 |
+| Head | 318,350,336 | 523.603 | 539.577 | 698.137 | 1421.207 |
+
+For one routed matrix, EXL3 uses `KN/2 + 2(K+N) = 529408` bytes. Symmetric W4A16 with one FP16 scale per 64 weights uses `KN/2 + KN/32 = 557056` bytes. EXL3 wins on time only if its effective bandwidth exceeds `529408/557056 = 95.04%` of the flat format's bandwidth. This comparison does not establish equal quality or a measured speedup.
+
+Account for state separately from weights:
+
+- A committed GDN step reads and writes `32 * 128 * 128` state elements per layer (4 MiB total FP32 traffic, 2 MiB BF16).
+- QSA at zero-based position `p` reads `p+1` KV rows before 2051, then `2048 + ((p+1) % 4)`. Both KV heads together cost 2048 bytes per token in BF16 or 1040 bytes in INT8 with FP32 scales. Sparse scoring also scans `floor((p+1)/4)` compressed 256-byte keys, before selection scratch.
+- GLM-5.3 no-RoPE MLA uses one shared 512-element BF16 latent row for K and V. Count 1024 bytes per distinct selected token, not twice that per head. The query-back and value projections each read their own half of the expanded projection weights.
+
 ### PLE table ladder (3 tiers, 0 extra VRAM, same engine path)
 
 | Table | Size | Host RAM / disk | Get it |

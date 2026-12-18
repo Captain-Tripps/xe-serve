@@ -705,8 +705,12 @@ kernel void NAME(                                                               
     }                                                                                                  \
 }
 
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 DEFINE_Q4T_I8_PREFILL(qwen4_i8_g128_prefill, 1)
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 DEFINE_Q4T_I8_PREFILL(qwen4_i8_row_prefill, 0)
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
 
 // -------------------------------------------------------------------------
 // 2c. Wave 2B-2: W8A8 Native INT8 DPAS Dense Prefill for int8_had128 (256-GRF, 0-spill)
@@ -724,6 +728,7 @@ DEFINE_Q4T_I8_PREFILL(qwen4_i8_row_prefill, 0)
 typedef ushort q4t_ushort64 __attribute__((ext_vector_type(64)));
 q4t_ushort64 __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long base, int width_m1, int height_m1, int pitch_m1, int2 coord);
 
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_row_w8a8_prefill(
     global const char*   restrict Xi8,    // [M, K] INT8 (FWHT-128 rotated & actq8'd)
@@ -861,6 +866,7 @@ kernel void qwen4_i8_row_w8a8_prefill(
         #undef Q4T_W8_ST2_TAIL
     }
 }
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
 #undef DEFINE_Q4T_I8_PREFILL
 
 // -------------------------------------------------------------------------
@@ -993,6 +999,7 @@ kernel void qwen4_i8_moe_decode(
 // 5. VNNI Coalesced Routed MoE Prefill GEMM, M > 8, int8_g128 (256-GRF, 0-spill)
 //   Grid: (NTiles * ceil(N / 128), 1), Local: (128, 1, 1): 8 sub-groups x 16 cols, 64 rows each.
 // -------------------------------------------------------------------------
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_moe_prefill(
     global const ushort* restrict X,
@@ -1099,6 +1106,7 @@ kernel void qwen4_i8_moe_prefill(
         #undef Q4T_STORE
     }
 }
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
 #undef Q4T_PAIR
 
 // -------------------------------------------------------------------------
@@ -1107,6 +1115,7 @@ kernel void qwen4_i8_moe_prefill(
 //     Processes up to 128 tokens in 64-row register blocks (W_vnni per WG is only 64-256 KiB -> 100% L1/L2 hit on 2nd half!).
 //     Grid: (NTiles * ceil(N / 128), 1, 1), Local: (128, 1, 1) [8 SGs x 16N = 128N].
 // -------------------------------------------------------------------------
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_i8_moe_prefill_tile128(
     global const ushort* restrict X,      // [P, K] BF16 (contiguous sorted by Perm)
@@ -1242,6 +1251,7 @@ kernel void qwen4_i8_moe_prefill_tile128(
         }
     }
 }
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
 
 // -------------------------------------------------------------------------
 // 6. W8A16 Per-Row VNNI LM-Head + Fused Argmax, M = 1..8 (128-GRF, 0-spill)
@@ -1563,6 +1573,7 @@ kernel void qwen4_hc_up_w8a16_dec_f(
 //     round trip (the same kernel takes 54 us for 314 rows and 70 us for 1024: a latency chain, not
 //     bandwidth). Prefetches only: every DPAS operand and the epilogue are the former kernel's.
 //     Grid: (ceil(N/64), ceil(M/32), 1), Local: (128, 1, 1) [8 SGs = 4 K-splits x 2 N-halves of 32 cols]
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8a16_pre(
     global const ushort* restrict X_bf16,      // [M, 8192] BF16
@@ -1708,6 +1719,7 @@ kernel void qwen4_hc_down_w8a16_pre(
     #undef Q4T_DN_OUT
     #undef Q4T_DN_GET
 }
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
 
 // 8c1b. W8A16 VNNI HC Down Proj + SiLU v2 (32M x 128N, Local=256 = 16 SGs = 4 K-splits x 4 N-pairs, 256-GRF, 0-spill)
 //       Bit-exact with qwen4_hc_down_w8a16_pre:
@@ -1717,6 +1729,7 @@ kernel void qwen4_hc_down_w8a16_pre(
 //       - Adds deduplicated initial X_bf16 prefetches (kb0, kb0+1, gated by sn == 0) alongside W prefetches.
 //       - Fits 2 WGs/Xe-core (32/32 threads, 2 x 64 KiB = 128 KiB SLM).
 //       Grid: (ceil(N/128), ceil(M/32), 1), Local: (256, 1, 1).
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8a16_pre_v2(
     global const ushort* restrict X_bf16,      // [M, 8192] BF16
@@ -1872,6 +1885,7 @@ kernel void qwen4_hc_down_w8a16_pre_v2(
     #undef Q4T_DN2_OUT
     #undef Q4T_DN2_GET
 }
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
 
 // 8c1c. W8A16 VNNI HC Down Proj + SiLU N64 (32M x 64N, Local=256 = 16 SGs = 4 K-splits x 4 N-blocks, 128-GRF, 0-spill)
 //       Bit-exact with qwen4_hc_down_w8a16_pre / _v2 (exact same 4 K-splits, ascending kb DPAS, (s0+s1+s2+s3)*W_sc*0.25f):
@@ -2104,6 +2118,7 @@ kernel void qwen4_hc_down_w8a16_pre_s16(
 //     sub-groups read the same tiles), so a k-step no longer waits on an L2 round trip for Y_lr.
 //     Prefetches only: numerics are the former kernel's.
 //     Grid: (ceil(H/64), ceil(M/64), 1), Local: (64, 1, 1)
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8a16_pre(
     global const ushort* restrict Y_lr,      // [M, 256] BF16
@@ -2221,6 +2236,7 @@ kernel void qwen4_hc_up_w8a16_pre(
         #undef Q4T_UP_SC
     }
 }
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
 
 // 8d2. Track A3 Win D: 16-SG Parallel-Stream 128-GRF W8A16 VNNI HC Up + Fused Sigmoid 4-Stream Mix (0-spill!)
 //      Tile: 32M x 64N, Grid: (ceil(H/64), ceil(M/32), 1), Local: (256, 1, 1) = 16 SGs (4 streams x 4 N-blocks).
@@ -2494,6 +2510,7 @@ kernel void qwen4_hc_up_w8a16_pre_v3(
 
 // hn [M, 4H] BF16 -> hn_i8 [M, 4H] INT8 + hn_sx [M, 4] = amax(stream) / 127. Each SG owns 128 elements.
 // Grid: (4, M, 1), Local: (H / 8, 1, 1). H % 128 == 0, H <= 4096.
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_norm_actq8_pre(
     global const ushort* restrict hn,     // [M, 4H] BF16
@@ -2527,6 +2544,7 @@ kernel void qwen4_hc_norm_actq8_pre(
     for (int j = 0; j < 8; ++j) o[j] = (uchar)(char)(int)rint(clamp(q4t_bf16_to_f32(xv[j]) * inv_s, -127.0f, 127.0f));
     intel_sub_group_block_write_uc8((global uchar*)hn_i8 + base, vload8(0, o));
 }
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
 
 // Row-scale vector of 8 consecutive rows held as lanes OFF..OFF+7 of V.
 #define Q4T_BCAST8(V, OFF) (float8)(sub_group_broadcast((V), (OFF) + 0), sub_group_broadcast((V), (OFF) + 1), \
@@ -2542,6 +2560,7 @@ kernel void qwen4_hc_norm_actq8_pre(
 // Sub-group (s, sn) runs the int32 chain of stream s (K range [s*H, (s+1)*H)) over 64-byte Xi8 rows, scales it
 // by hn_sx[row, s] and the SLM sum over the 4 streams (order 0..3) is scaled by W_sc / 4 before SiLU.
 // Grid: (ceil(N/64), ceil(M/32), 1), Local: (256, 1, 1). K = 4H, H % 64 == 0.
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8a8_pre(
     global const char*   restrict Xi8,         // [M, K] INT8
@@ -2647,11 +2666,13 @@ kernel void qwen4_hc_down_w8a8_pre(
         }
     }
 }
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
 
 // W8A8 HC up + fused sigmoid-gate 4-stream mix (64M x 64N, 4 SGs of 64M x 16N, 0-SLM, 256-GRF).
 // Same tile, hn epilogue and store as qwen4_hc_up_w8a16_pre; the gate pre-activation is
 // (float)acc * Y_sx[row] * W_up_sc[col].
 // Grid: (ceil(H/64), ceil(M/64), 1), Local: (64, 1, 1). K_lr % 64 == 0.
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8a8_pre(
     global const char*   restrict Y_i8,      // [M, K_lr] INT8
@@ -2767,6 +2788,7 @@ kernel void qwen4_hc_up_w8a8_pre(
         #undef Q4T_UP8_SC
     }
 }
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
 #undef Q4T_HC_MM
 #undef Q4T_BCAST8
 
@@ -4807,6 +4829,7 @@ kernel void qwen4_hc_up_w8g32_pre_v3(
 // 9i. Exact-BF16 W8G32 Prefill HC Down 64M x 64N (SK=4, Local=256, 256-GRF, 0 B spill, 2x less unpack ALU!)
 //     Grid: (ceil(N/64), ceil(M/64), 1), Local: (256, 1, 1) (N % 16 == 0, K % 128 == 0)
 //     Bit-exact with qwen4_hc_down_w8g32_pre_n64 (0.000000 diff), 1.41x faster at M_sub=512 (-10.3 ms on 40L 4K).
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8g32_pre_m64_n64(
     global const ushort* restrict X_bf16,      // [M, K] BF16
@@ -4948,12 +4971,14 @@ kernel void qwen4_hc_down_w8g32_pre_m64_n64(
     }
     #undef Q4T_DN64M_HALF
 }
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
 
 // =========================================================================
 // 9j. Exact-BF16 W8G32 Prefill HC Up + 4-Stream Mix 64M x 64H (256-GRF, 0 B spill; K_lr 256 or 320)
 //     Grid: (ceil(H/64), ceil(M/64), 1), Local: (256, 1, 1)
 //     Uses 4 independent DPAS accumulators (zero WAW stalls) and 1-insn native_recip sigmoid.
 // =========================================================================
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_up_w8g32_pre_m64(
     global const ushort* restrict Y_lr,      // [M, K_lr] BF16
@@ -5106,12 +5131,14 @@ kernel void qwen4_hc_up_w8g32_pre_m64(
     }
     #undef Q4T_UP64B_HALF
 }
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY
 
 // =========================================================================
 // 9k. Exact-BF16 W8G32 Prefill HC Down 32M x 256N (SK=2, Local=512, 32 KiB SLM, 1 barrier, 256-GRF, 0 B spill)
 //     Covers all N=256 cols in 1 WG -> reads hc_normed 1x from L2 instead of 4x across 4 N-WGs!
 //     Grid: (ceil(N/256), ceil(M/32), 1), Local: (512, 1, 1) (N % 16 == 0, K % 64 == 0).
 // =========================================================================
+#ifndef QWEN4_I8_TIERS_DECODE128_ONLY
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_hc_down_w8g32_pre_m32_n256(
     global const ushort* restrict X_bf16,      // [M, K] BF16
@@ -5240,3 +5267,4 @@ kernel void qwen4_hc_down_w8g32_pre_m32_n256(
         }
     }
 }
+#endif // QWEN4_I8_TIERS_DECODE128_ONLY

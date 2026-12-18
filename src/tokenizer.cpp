@@ -2218,10 +2218,11 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         // zai-org/GLM-5.3-Flash chat_template.jinja. Roles are adjacent control tokens (no newline separators);
         // reasoning is kept unless preserve_thinking=false clears everything before the last user turn.
         sp("[gMASK]<sop>");
-        const char* effort_word = !opt.effort_explicit              ? "Max"
-                                  : (opt.effort == ThinkEffort::Low || opt.effort == ThinkEffort::Off) ? "Low"
-                                  : (opt.effort == ThinkEffort::High && !opt.is_medium_effort)         ? "High"
-                                                                                                       : "Max";
+        const char* effort_word = (!opt.enable_thinking || opt.effort == ThinkEffort::Off) ? "Low"
+                                  : !opt.effort_explicit                                   ? "Max"
+                                  : (opt.effort == ThinkEffort::Low)                       ? "Low"
+                                  : (opt.effort == ThinkEffort::High && !opt.is_medium_effort) ? "High"
+                                                                                               : "Max";
         sp("<|system|>");
         dt(std::string("Reasoning Effort: ") + effort_word);
         if (!opt.tools_json.empty()) {

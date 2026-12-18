@@ -14,6 +14,7 @@
 
 #include "qwen4_exl3.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -32,6 +33,17 @@ inline constexpr int kExl3DpBlocksPerItem = 2;                  // 128-K blocks 
 inline constexpr int kExl3DpCores      = 32;                    // Xe cores of an Arc Pro B70 (default wave size; the loader reads the real count)
 // A 24 MiB L2 (B70) holds the strip plus the streamed activation tiles; 12 MiB was the best measured strip size.
 inline constexpr size_t kExl3DpStripBytes = 12u << 20;
+
+inline constexpr size_t exl3_dp_default_max_strip_bytes(uint32_t device_id, size_t l2_cache_bytes) noexcept {
+    if (!l2_cache_bytes) {
+        switch (device_id) {
+            case 0xE212: return 2u << 20;  // B50
+            case 0xE20B: case 0xE20C: case 0xE211: return 9u << 20;  // B570/B580/B60
+            default: return kExl3DpStripBytes;  // B65/B70 or unknown
+        }
+    }
+    return std::min(kExl3DpStripBytes, l2_cache_bytes / 2);
+}
 enum class Exl3DpPath { Legacy = 0, StripInt8 = 1, StripFp16 = 2 };
 
 // Fewest prompt rows of a chunk for which a strip path beats the existing per-tile kernels. Measured on a B70, prefill wall
@@ -114,9 +126,8 @@ inline constexpr Exl3DpStripPlan exl3_dp_plan_strips(int N, int K, Exl3DpPath pa
     if (path == Exl3DpPath::Legacy || !exl3_dp_shape_ok(N, K) || M < 1 || cores < 1) return plan;
     const size_t per_col = static_cast<size_t>(K) * exl3_dp_bytes_per_weight(path);
     int groups = N / kExl3DpStripAlign;
-    int cap = static_cast<int>(max_bytes / per_col / kExl3DpStripAlign);
-    if (cap < 1) cap = 1;
-    if (cap > groups) cap = groups;
+    // One H128 group is indivisible even if it exceeds the cache target.
+    const int cap = static_cast<int>(std::clamp<size_t>(max_bytes / per_col / kExl3DpStripAlign, 1, groups));
     const int wg_rows = (M + kExl3DpWgTileM - 1) / kExl3DpWgTileM;
     constexpr int kColsPerGroup = kExl3DpStripAlign / kExl3DpWgTileN;  // work-group columns per 128-column group (1)
     int best_c = cap, best_waves = 0, best_strips = 0;

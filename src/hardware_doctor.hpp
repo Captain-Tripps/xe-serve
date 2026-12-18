@@ -101,6 +101,8 @@ struct Options {
     AccessProbe access_probe;
     StorageTotalProbe storage_total_probe;
     HostReadProbe host_read_probe;
+    std::string ngram_table;
+    std::function<uint64_t(const std::string&)> block_size_probe;  // st_blksize, zero if unavailable
 };
 
 inline uint64_t default_memlock_probe() {
@@ -536,7 +538,9 @@ inline bool path_under(const std::string& path, const std::string& mount_point) 
     return path.size() == mount_point.size() || path[mount_point.size()] == '/';
 }
 
-inline std::string mount_source_for_path(const std::string& path, const std::string& proc_mounts) {
+inline std::string mount_source_for_path(const std::string& path, const std::string& proc_mounts,
+                                         std::string* fs_type = nullptr) {
+    if (fs_type) fs_type->clear();
     const fs::path anc = existing_ancestor(path);
     if (anc.empty()) return {};
     const std::string target = anc.string();
@@ -545,14 +549,15 @@ inline std::string mount_source_for_path(const std::string& path, const std::str
     std::string line, best_dev, best_mp;
     while (std::getline(f, line)) {
         std::istringstream ls(line);
-        std::string dev, mp;
-        if (!(ls >> dev >> mp)) continue;
+        std::string dev, mp, type;
+        if (!(ls >> dev >> mp >> type)) continue;
         mp = unescape_mount_field(mp);
         dev = unescape_mount_field(dev);
         if (!path_under(target, mp)) continue;
         if (mp.size() >= best_mp.size()) {
             best_mp = mp;
             best_dev = dev;
+            if (fs_type) *fs_type = type;
         }
     }
     return best_dev.rfind("/dev/", 0) == 0 ? best_dev : std::string();
@@ -1094,6 +1099,27 @@ inline Report collect_report(const Options& input_opts) {
     }
 
     // Model storage tier, free space, and O_DIRECT capability.
+    auto check_mount = [&](const std::string& path, const std::string& id) {
+        std::string type;
+        const auto source = mount_source_for_path(path, proc + "/mounts", &type);
+        if (type != "zfs") return source;
+        // st_blksize is an I/O hint, not a query of the dataset property.
+        struct stat st {};
+        uint64_t bytes = 0;
+        if (opt.block_size_probe) bytes = opt.block_size_probe(path);
+        else if (::stat(path.c_str(), &st) == 0 && st.st_blksize > 0) bytes = st.st_blksize;
+        if (!bytes) return source;
+        const bool large = bytes > 16384;
+        add_check(r, id, "storage", large ? Status::Warn : Status::Pass,
+                  large ? "Large ZFS blocks can amplify random PLE/Engram reads" : "ZFS block size is at most 16 KiB",
+                  path + ": st_blksize=" + std::to_string(bytes) + " bytes.",
+                  large ? "Check recordsize. Create a dedicated dataset with `zfs create -o recordsize=4K pool/ple` "
+                          "and copy the table into it." : "");
+        return source;
+    };
+    if (!opt.ngram_table.empty()) check_mount(opt.ngram_table, "storage.zfs_ngram");
+    if (!opt.model_dir.empty() && opt.model_dir != opt.models_dir)
+        check_mount(opt.model_dir, "storage.zfs_model");
     hwpolicy::StorageInfo storage_info;
     if (!opt.models_dir.empty()) {
         const fs::path anc = existing_ancestor(opt.models_dir);
@@ -1110,7 +1136,7 @@ inline Report collect_report(const Options& input_opts) {
             } else if (::statvfs(anc.c_str(), &vfs) == 0) {
                 free_gib = static_cast<double>(vfs.f_bavail) * static_cast<double>(vfs.f_frsize) / 1073741824.0;
             }
-            const std::string source = mount_source_for_path(opt.models_dir, proc + "/mounts");
+            const std::string source = check_mount(anc.string(), "storage.zfs_recordsize");
             const std::string kind = classify_block_device(source, sys);
             storage_info.kind = kind == "nvme" ? hwpolicy::StorageKind::Nvme : kind == "ssd" ? hwpolicy::StorageKind::Ssd
                               : kind == "hdd" ? hwpolicy::StorageKind::Hdd : hwpolicy::StorageKind::Unknown;
@@ -1534,7 +1560,7 @@ inline std::string report_human(const Report& r, bool color) {
 }
 
 inline std::string usage() {
-    return "Usage: xe-serve doctor [--json] [--kernels <dir>] [--models-dir <dir>] [--model <dir>]\n"
+    return "Usage: xe-serve doctor [--json] [--kernels <dir>] [--models-dir <dir>] [--model <dir>] [--ngram-table <path>]\n"
            "                       [--moe-cpu-cold auto|on|off] [--no-color]\n"
            "\n"
            "Diagnoses Intel Arc Battlemage Linux setup pitfalls: xe/i915 driver binding,\n"
@@ -1596,6 +1622,9 @@ inline int run_doctor_subcommand(int argc, char** argv, const LevelZeroProbe& le
             } else if (a == "--models-dir") {
                 if (i + 1 >= argc) throw std::runtime_error("Missing value for --models-dir");
                 opt.models_dir = argv[++i];
+            } else if (a == "--ngram-table") {
+                if (i + 1 >= argc) throw std::runtime_error("Missing value for --ngram-table");
+                opt.ngram_table = argv[++i];
             } else if (a == "--model") {
                 if (i + 1 >= argc) throw std::runtime_error("Missing value for --model");
                 opt.model_dir = argv[++i];

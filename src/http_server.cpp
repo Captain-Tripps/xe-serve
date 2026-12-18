@@ -1856,6 +1856,10 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     if (!xe2::parse_thinking_token_budget(jbody, cfg.default_thinking_token_budget, req_think_budget, e.message)) {
         return false;
     }
+    std::string req_think_budget_msg;
+    if (!xe2::parse_thinking_budget_message(jbody, cfg.default_thinking_budget_message, req_think_budget_msg, e.message)) {
+        return false;
+    }
     if (req_think_budget == 0) {
         p.chat_opt.enable_thinking = false;
         p.chat_opt.effort = ThinkEffort::Off;
@@ -2026,7 +2030,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
           tool_format_for(cfg.model_family, tok) == ToolFormat::Glm))
             ? tok.token_to_id("<tool_call>") : -1;
     if (!request_thinking_budget(tok, cfg.model_family, prompt_reasoning, req_think_budget, cfg.thinking_budget_enforced,
-                                 greq.thinking_budget, e.message, greq.thinking_tool_call_id)) return false;
+                                 greq.thinking_budget, e.message, greq.thinking_tool_call_id, req_think_budget_msg)) return false;
     if (vocab_cache) {
         const bool starts_in_thinking = prompt_reasoning == PromptReasoning::Open;
         try {

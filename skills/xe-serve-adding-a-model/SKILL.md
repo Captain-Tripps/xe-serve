@@ -21,6 +21,15 @@ Decide which of these you are adding:
 
 Do not blur these categories. A quantization variant normally belongs in the loader/quant path; a new recurrence or attention shape belongs in an engine; a chat-format-only difference may not need a new engine at all.
 
+### Day-0 Universal Engine Defaults (Mandatory for EVERY Model — Never One-Offs)
+
+Every model family in `xe-serve` must ship with these engine-wide defaults on Day 0 instead of patching them in later per model:
+
+1. **Shared high-MBU kernel primitives first:** Reuse the shared `qwen4_exl3*.cl` (`mul1` decode/verify/paired Split-K/MoE slab), `exl3_dense_prefill_l2.cl` (SKU-capped `2/9/12 MiB` L2-Strip dense prefill), `attn_gqa_slm_{bf16,i8}_d{128,256,512}` (128-GRF cooperative SLM FlashDecoding in `xe2_ops.cl`), and multi-row XMX DPAS FP8/INT8/BF16 primitives instead of writing bespoke 1-row/WG or scalar per-model linears or attention. If a shared primitive is missing a capability or underperforming, upgrade the **shared** primitive so all engines benefit automatically.
+2. **Lean 128-GRF decode / 256-GRF prefill split:** Dispatch `M <= 16` decode/verify/MoE/attention kernels from `*_decode128` (`0 B` spill on `bmg_g21` & `bmg_g31`, covered by `VER-019`) using `-D<MOD>_DECODE128_ONLY` preprocessor guards so `_decode128` twins stay lean (no duplicate dead prefill kernels). Use per-kernel `[TS-PROFILE]` Pareto filtering when splitting `128-GRF` vs `256-GRF` so wide-register XMX/HC/router winners stay in `256-GRF`.
+3. **Per-layer MBU floor & `[TS-MBU]` instrumentation:** Wire `src/ts_mbu.hpp` (`XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>`) into every new engine's decode projections and audit `[TS-MBU]` before release. Target **`>= 85–90%` MBU** on dense, routed MoE, HC/mixer, and `lm_head` projections and **`>= 75%` MBU** on narrow routers; treat any `< 85%` linear as a bring-up defect.
+4. **Zero-host-overhead runtime & speculative defaults:** Enable recorded Level-Zero command-list replay for stable decode/verify shapes, route all launches through `L0Runtime::launch()` (universal `KernelDispatchCache`), use certified GPU top-64 sampling (including `min_p`), wire `clamp_spec_accepted_tokens` + history-only `SpecAdaptiveBackoff` (`src/spec_adaptive_backoff.hpp`) on every speculative path, keep lineage prefix caching ON by default (`ndiff = 0`, single-sync `// h2d-batch-synced` restore), and pass `docs/RELEASE-CONDITIONS.md` before declaring speeds.
+
 ### Day-0 Xe2 Bring-Up Checklist: Dense vs Sparse MoE / Hybrid (`v0.14.0`, `docs/DRAFTING-ARCHITECTURE.md`)
 
 Apply these silicon-proven priorities on Day 0 instead of rediscovering them:
@@ -127,6 +136,18 @@ Unsupported combinations must fail at CLI/config validation time where possible.
 - Reuse `qwen4_exl3` / `qwen4_exl3_decode128` (`0 B` spill) for decode and `src/exl3_dense_prefill.hpp` (`exl3_dense_prefill_l2`) for L2-Strip dense prefill (`auto` INT8 strips for `<= 5 bpw` when `3 × 2048` KL vs exact FP16 is `<= 2.0e-3`; keep exact FP16 on `auto` if deep BF16 residual + logit softcap amplifies INT8 noise, as on Gemma-4 12B).
 - Enforce fail-closed checks: `mul1` codebook only, supported bitrates (`2.0/2.5/3.0/3.5/4.0/5.0/6.0`), matched `q/k/v` storage, load-time `spillMemSize == 0`, and clean auto-disable of incompatible embedded vision/MTP sidecars when not explicitly requested.
 - See `skills/xe-serve-quantization-and-moe-offload/SKILL.md` for the full EXL3-first rationale (27-checkpoint Pareto across 6 formats) and measured dead ends to avoid.
+
+## 4c. Mandatory Engine Performance & Hygiene Guardrails (Zero Regression Policy)
+
+Every new or updated engine MUST obey these eight universal rules:
+1. **Zero scalar XVE matmul or 1-SG attention fallbacks:** Never ship scalar byte/nibble FP8/MXFP4/BF16 linear/MoE kernels (`0` DPAS) or 1-SG scalar GQA decode loops; reuse shared XMX DPAS macro-tiled primitives (gating multi-row FP8 XMX at `M >= 17` to preserve verify `M`-invariance), `src/exl3_dense_prefill.hpp` (SKU-capped L2-Strip), and `attn_gqa_slm_*` (`xe2_ops_decode128`).
+2. **Zero per-layer `sync()` storms & zero redundant `IN_ORDER` barriers:** Batch caller-owned `h2d()` snapshot uploads with `// h2d-batch-synced` + one final `sync()`, use `CLK_LOCAL_MEM_FENCE` (not `CLK_GLOBAL_MEM_FENCE`) for SLM-only kernel barriers, and never emit explicit `rt.barrier()` calls between sequential kernels on an `IN_ORDER` command list.
+3. **Lean `128-GRF` decode/verify dispatch & coherent `KernelDispatchCache`:** Route `M <= 16` decode/verify kernels through `-D<MOD>_DECODE128_ONLY`-guarded `*_decode128` modules (verified by `[TS-PROFILE]` Pareto check), keep `L0Runtime::launch()` as the sole argument-binding path, and never bypass `L0Runtime::free_*()` (which clears `KernelDispatchCache` on USM pointer reuse).
+4. **Never starve prefill chunking:** Keep `max_m_ >= 512` (or dynamic), map `chunk <= 0` to `kMaxPrefill` before clamping, and set default EXL3 dense chunks `>= kExl3DpMinRowsFp16` (e.g. `1536`) so L2-Strip and grouped MoE XMX tiles fire cleanly instead of sweeping weights 64× per 4K prompt.
+5. **NVMe-aware multi-GPU & persistent workers:** Replace per-chunk `std::async` spawns with persistent worker pools, gate PP2 prefill micro-chunking on `nvme_expert_offloading()` (so NVMe-offloaded MoEs never multiply cold NVMe passes), and initialize `io_uring` rings (`ensure_cold_ring()`) before checking `cold_uring_active()`.
+6. **Speculative safety built in:** Clamp accepted draft spans with `clamp_spec_accepted_tokens()` BEFORE committing KV/state/drafter taps (`#189`), check EOS before `++acc` in sampled verify loops, and wire history-only `SpecAdaptiveBackoff` (`src/spec_adaptive_backoff.hpp`).
+7. **No dead `serve` features & no dead kernels:** If the engine implements `decode_slots` or `--dflash` / `--mtp-k`, wire it cleanly into `serve` (or fail closed with an explicit architectural reason). Never leave unreferenced kernels in `kernels/*.cl`.
+8. **Zero per-token heap churn:** Pre-allocate scratch `std::string` / `std::vector` / flat tables outside the decode loop; reuse shared `JsonGrammar` DFA/mask caches across requests (`src/structured_output.cpp`); never allocate `std::unordered_map` or full-document strings per token.
 
 ## 5. Kernels and static gates
 

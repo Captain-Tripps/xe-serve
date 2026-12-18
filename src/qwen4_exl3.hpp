@@ -107,6 +107,10 @@ inline constexpr size_t exl3_supertile_words(int K, int N, int bits2) noexcept {
     return static_cast<size_t>(K / 128) * static_cast<size_t>(2 * bits2) * static_cast<size_t>(N);
 }
 
+inline constexpr size_t exl3_weight_bytes(int K, int N, int bits2) noexcept {
+    return sizeof(uint32_t) * exl3_supertile_words(K, N, bits2) + sizeof(uint16_t) * (size_t(K) + N);
+}
+
 // =========================================================================
 // --exl3-prefill-dtype Policy (auto | int8 | fp16)
 // =========================================================================
@@ -285,6 +289,29 @@ struct Q4Exl3Part {
     void* suh = nullptr;      // [K] fp16 (device)
     void* svh = nullptr;      // [N] fp16 (device)
 };
+
+template<class Parts>
+inline size_t exl3_parts_bytes(const Parts& parts) {
+    size_t bytes = 0;
+    for (const auto& part : parts) {
+        const Q4Exl3Part& p = [&]() -> const Q4Exl3Part& {
+            if constexpr (requires { part.base; }) return part.base;
+            else return part;
+        }();
+        bytes += exl3_weight_bytes(p.K, p.N, p.bits2);
+    }
+    return bytes;
+}
+
+// XeBit packed codes, group offsets, row scales and optional bias correction.
+template<class Linear>
+inline size_t packed_linear_bytes(const Linear& lin) {
+    if (!lin.exl3_parts.empty()) return exl3_parts_bytes(lin.exl3_parts);
+    int bits = 4;
+    if constexpr (requires { lin.bits; }) bits = lin.bits;
+    return size_t(lin.N) * (size_t(lin.K) * bits / 8 + (lin.u_pack ? lin.K / 32 : 0)
+                            + (lin.d_row ? 4 : 0) + (lin.bias_corr ? 4 : 0));
+}
 
 // =========================================================================
 // Fast Streaming Fail-Closed Parser for EXL3 quantization_config.json

@@ -17,6 +17,7 @@
 
 #include <array>
 #include <string>
+#include <vector>
 
 namespace xe2 {
 
@@ -30,6 +31,7 @@ struct Exl3DpKernels {
     ze_kernel_handle_t prep_f16 = nullptr;  // exl3_input_had128_bf16
     ze_kernel_handle_t prep_i8  = nullptr;  // exl3_input_had128_actq_g128
     int cores = kExl3DpCores;               // Xe cores of the device = work-groups per GEMM wave (strip planner input)
+    size_t max_strip_bytes = kExl3DpStripBytes;
     bool ready() const { return module != nullptr && gemm_f16 != nullptr; }
 };
 
@@ -61,9 +63,21 @@ inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kern
     {
         ze_device_properties_t props{};
         props.stype = ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES;
-        if (zeDeviceGetProperties(l0.device_, &props) == ZE_RESULT_SUCCESS && props.numSlices > 0 && props.numSubslicesPerSlice > 0) {
+        const bool have_props = zeDeviceGetProperties(l0.device_, &props) == ZE_RESULT_SUCCESS;
+        if (have_props && props.numSlices > 0 && props.numSubslicesPerSlice > 0) {
             k.cores = static_cast<int>(props.numSlices * props.numSubslicesPerSlice);
         }
+        uint32_t count = 0;
+        size_t l2 = 0;
+        if (zeDeviceGetCacheProperties(l0.device_, &count, nullptr) == ZE_RESULT_SUCCESS && count) {
+            std::vector<ze_device_cache_properties_t> caches(count);
+            for (auto& cache : caches) cache.stype = ZE_STRUCTURE_TYPE_DEVICE_CACHE_PROPERTIES;
+            if (zeDeviceGetCacheProperties(l0.device_, &count, caches.data()) == ZE_RESULT_SUCCESS) {
+                // Level Zero does not label cache levels. Use the largest, not the sum.
+                for (const auto& cache : caches) l2 = std::max(l2, cache.cacheSize);
+            }
+        }
+        k.max_strip_bytes = exl3_dp_default_max_strip_bytes(have_props ? props.deviceId : 0, l2);
     }
     k.module = l0.load_module(kernel_dir, "exl3_dense_prefill_l2", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");
     auto zero_spill = [](ze_kernel_handle_t h, const std::string& name) -> ze_kernel_handle_t {
@@ -107,7 +121,7 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
     if (k_strip == nullptr || (i8 && (k.gemm_i8 == nullptr || k.prep_i8 == nullptr || s.a_i8 == nullptr || s.sx == nullptr || s.xhat == nullptr))) {
         throw std::runtime_error("Fail-closed: exl3_dp_launch_part INT8 strips were not loaded / allocated");
     }
-    const Exl3DpStripPlan plan = exl3_dp_plan_strips(p.N, p.K, path, p.M, k.cores);
+    const Exl3DpStripPlan plan = exl3_dp_plan_strips(p.N, p.K, path, p.M, k.cores, k.max_strip_bytes);
     if (plan.strip_bytes > exl3_dp_scratch_bytes()) {
         throw std::runtime_error("Fail-closed: exl3_dp_launch_part strip does not fit the scratch");
     }

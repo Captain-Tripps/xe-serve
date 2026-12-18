@@ -1296,7 +1296,7 @@ public:
     bool moe_loads_pending_ = false;      // decode: BCS copies queued for this layer whose wait is not yet on the compute list
     std::vector<MoeLoad> moe_deferred_loads_; // decode misses planned but not queued, so the shared expert can be queued first
     int moe_deferred_idx_ = -1;             // class of moe_deferred_loads_; -1 if none
-    bool moe_route_overlap_ = false;        // XE_MOE_ROUTE_OVERLAP (read at init_moe_cache; default off)
+    bool moe_route_overlap_ = true;         // XE_MOE_ROUTE_OVERLAP; requires a copy event and standalone shared expert
     bool moe_route_ev_ok_ = false;          // the copy-engine event pool has the router-readback event
     Q4MoeRoutePhase moe_route_phase_;       // armed between moe_cache_route_begin and _finish
     std::chrono::steady_clock::time_point moe_route_t0_{};

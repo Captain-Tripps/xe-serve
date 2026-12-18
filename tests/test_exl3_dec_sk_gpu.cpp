@@ -151,6 +151,29 @@ int main(int argc, char** argv) {
                 return v;
             };
 
+            if (b == 10 && (N == 8192 || exl3_dec_sk_split(N, K, sk_on.target_wgs) > 1)) {
+                // Compare both output halves with independent rotations, weights and scales.
+                auto* buf = static_cast<uint16_t*>(da);
+                Q4Exl3Part a{b, K, N, 0, dw[0], buf + K, dsvh};
+                Q4Exl3Part z{b, K, N == 8192 ? N / 2 : N, N, dw[1], buf + 2 * K, buf + 3 * K};
+                std::vector<uint32_t> other(hw.rbegin(), hw.rend());
+                rt.h2d(dw[1], other.data(), w_bytes);
+                rt.sync();
+                const auto rot = rt.get_kernel(m, "exl3_input_had128_bf16");
+                for (const auto& p : {a, z}) {
+                    rt.launch(rot, K / 128, 1, 1, 16, 1, 1, buf, p.suh, d_part, 1, K);
+                    exl3_dense_dec_launch(rt, sk_on, k_dec, b, d_part, p.w_pack, p.svh,
+                                          static_cast<uint16_t*>(d_out) + p.col_offset, 1, p.N, K, 1);
+                }
+                const auto expected = down(d_out, N + z.N);
+                auto* actual = static_cast<uint16_t*>(d_out) + 2 * N;
+                CHECK(exl3_dec_pair_m1(rt, sk_on, a, z, buf, actual, N + z.N), "pair not dispatched");
+                CHECK(down(actual, N + z.N) == expected, "paired projection differs from independent launches");
+                CHECK(!exl3_dec_pair_m1(rt, sk_on, z, a, buf, actual, N + z.N), "reversed offsets accepted");
+                rt.h2d(dw[1], hw.data(), w_bytes);
+                rt.sync();
+            }
+
             // 1 + 2: invariance and Split-K vs single pass, through the production launcher.
             for (const Exl3DecSk* s : {&sk_on, &sk_off}) {
                 const char* nm = s->enabled ? "split-k" : "single-pass";

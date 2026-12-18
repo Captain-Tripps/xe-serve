@@ -492,6 +492,9 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
     l0_.launch(k_embed_, (uint32_t)((H + 255) / 256), 1u, 1u, 256u, 1u, 1u, embed_, d_tok_, d_hidden_, H, 1.0f);
     for (int l = 0; l < c.num_layers; ++l) {
         const Layer& L = layers_[(size_t)l];
+        auto project = [&](const char* name, const auto& weight, auto launch) {
+            l0_.ts_project(1, l, name, [&] { return size_t(weight.N) * (weight.K + 4); }, launch);
+        };
         if (l == 0) {
             l0_.launch(k_rmsnorm_, 1u, 1u, 1u, 256u, 1u, 1u, d_hidden_, L.norm, d_norm_, H, eps);
         } else {
@@ -500,7 +503,7 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
         switch (L.type) {
         case NemotronHLayer::Mamba: {
             fwht(d_norm_, sH, d_xr_, H, 1);
-            i8(L.in_proj, d_xr_, d_zx_);  // [z | xBC | dt]
+            project("in_proj", L.in_proj, [&] { i8(L.in_proj, d_xr_, d_zx_); });  // [z | xBC | dt]
             void* xbc = static_cast<uint16_t*>(d_zx_) + I;
             void* dt = static_cast<uint16_t*>(d_zx_) + I + CD;
             l0_.launch(k_conv_, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xbc, L.conv_state, L.conv_w, L.conv_b,
@@ -511,12 +514,12 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
             l0_.launch(k_gnorm_, (uint32_t)c.mamba_n_groups, 1u, 1u, 256u, 1u, 1u, d_y_, d_zx_, L.gnorm, d_g_, I, NP,
                        I / c.mamba_n_groups, eps);
             fwht(d_g_, signs_.at(I), d_gr_, I, 1);
-            i8(L.out_proj, d_gr_, d_delta_);
+            project("out_proj", L.out_proj, [&] { i8(L.out_proj, d_gr_, d_delta_); });
             break;
         }
         case NemotronHLayer::Attention: {
             fwht(d_norm_, sH, d_xr_, H, 1);
-            i8(L.qkv, d_xr_, d_qkv_);
+            project("qkv", L.qkv, [&] { i8(L.qkv, d_xr_, d_qkv_); });
             l0_.launch(k_qkv_store_, (uint32_t)(Hq + Hkv), 1u, 1u, (uint32_t)(D / 2), 1u, 1u, d_qkv_, d_pos_, zero_inv_freq_,
                        dummy_, dummy_, d_q_, L.k_cache, L.v_cache, Hq, Hkv, D, 0, eps);
             l0_.launch(k_attn_, (uint32_t)num_splits, (uint32_t)Hkv, 1u, (uint32_t)(Hq / Hkv * 16), 1u, 1u, d_q_, L.k_cache,
@@ -526,20 +529,24 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
                 l0_.launch(k_attn_s2_, (uint32_t)Hq, 1u, 1u, (uint32_t)D, 1u, 1u, d_mid_o_, d_mid_ml_, d_attn_, Hq, D, num_splits);
             }
             fwht(d_attn_, signs_.at(c.q_dim()), d_gr_, c.q_dim(), 1);
-            i8(L.o, d_gr_, d_delta_);
+            project("o", L.o, [&] { i8(L.o, d_gr_, d_delta_); });
             break;
         }
         case NemotronHLayer::Moe: {
             l0_.launch(k_gemv_f32_, (uint32_t)((E + 127) / 128), 1u, 1u, 64u, 1u, 1u, d_norm_, L.router, d_rlogits_, 1, E, H, 0.0f);
+            l0_.ts_last_bf16(1, l, "router.bf16", E, H);
             l0_.launch(k_router_, 1u, 1u, 1u, 256u, 1u, 1u, d_rlogits_, L.router_bias, d_ids_, d_wts_, E, TK,
                        c.norm_topk_prob ? 1 : 0, c.routed_scaling_factor);
             fwht(d_norm_, sH, d_xr_, H, 1);
-            i8(L.sh_up, d_xr_, d_su_);
+            project("sh_up", L.sh_up, [&] { i8(L.sh_up, d_xr_, d_su_); });
             l0_.launch(k_relu2_, (uint32_t)((S + 255) / 256), 1u, 1u, 256u, 1u, 1u, d_su_, d_sa_, S);
             fwht(d_sa_, signs_.at(S), d_sar_, S, 1);
-            i8(L.sh_down, d_sar_, d_sh_);
+            project("sh_down", L.sh_down, [&] { i8(L.sh_down, d_sar_, d_sh_); });
             if (exl3_) {
-                moe_x3_rows(L, 1);
+                l0_.ts_project(1, l, "routed.exl3", [&] {
+                    auto bytes = [](const X3Stack& e) { return exl3_weight_bytes(e.K, e.N, e.bits2); };
+                    return TK * (bytes(L.x3_up) + bytes(L.x3_down));
+                }, [&] { moe_x3_rows(L, 1); });
                 break;
             }
             l0_.launch(k_up_, (uint32_t)(Kp / 16), (uint32_t)TK, 1u, 64u, 1u, 1u, d_xr_, L.up.q, L.up.u, L.up.d, d_ids_, d_act_,
@@ -555,7 +562,9 @@ void NemotronHEngine::step_body(int num_splits, bool head) {
     if (!head) return;  // the residual stream is per token; only the Mamba state and the KV cache persist
     const int V = c.vocab_size;
     l0_.launch(k_add_rmsnorm_, 1u, 1u, 1u, 256u, 1u, 1u, d_hidden_, d_delta_, norm_f_, d_norm_, H, eps);
-    lm_head_rows(d_norm_, d_logits_, 1);
+    l0_.ts_project(1, -1, "lm_head", [&] {
+        return exl3_ ? exl3_weight_bytes(lm_x3_.K, lm_x3_.N, lm_x3_.bits2) : size_t(V) * H * 2;
+    }, [&] { lm_head_rows(d_norm_, d_logits_, 1); });
     l0_.launch(k_argmax_s1_, (uint32_t)num_lm_wg_, 1u, 1u, 256u, 1u, 1u, d_logits_, d_wg_val_, d_wg_idx_, V, num_lm_wg_);
     l0_.launch(k_argmax_s2_, 1u, 1u, 1u, 256u, 1u, 1u, d_wg_val_, d_wg_idx_, d_out_tok_, num_lm_wg_);
 }
@@ -839,7 +848,7 @@ void NemotronHEngine::forward_batch(const int* tok_ids, const int* positions, in
         const bool head = compute_lm_head && i == M - 1;
         const int pos = positions[i];
         const int b = split_bucket(pos);
-        if (use_graph_replay_) {
+        if (use_graph_replay_ && !l0_.ts_mbu_decode(1)) {
             ze_command_list_handle_t& g = graphs_[b][head ? 1 : 0];
             if (g == nullptr) {
                 l0_.sync();

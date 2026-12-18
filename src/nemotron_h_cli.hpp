@@ -46,7 +46,6 @@ inline std::string nemotron_h_cli_refusal(const NemotronHCliRequest& r) {
     if (r.eval_seq_logits) return "--eval-seq-logits is not supported";
     if (r.lora) return "--lora / XE_LORA is not supported";
     if (r.dflash) {
-        if (r.serve) return "--dflash is not supported in serve; the HTTP path is serial and would silently ignore it";
         if (!r.dflash_dir) return "--dflash needs the drafter directory";
         if (r.dflash_k < 1 || r.dflash_k > r.dflash_max_k) return "--dflash-k must be in 1.." + std::to_string(r.dflash_max_k);
         if (r.dflash_vocab_map) return "--dflash-vocab-map is not supported";

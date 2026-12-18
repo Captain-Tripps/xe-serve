@@ -53,6 +53,8 @@ Required outcomes:
 - literal `get_kernel`/`try_get_kernel` lookup names exist in `kernels/*.cl` (enforced by static gate 2 — prevents a typo from silently disabling a fast path);
 - load-time `zeKernelGetProperties().spillMemSize == 0` (`src/kernel_spill_gate.hpp`): required kernels fail closed at creation and optional kernels fail closed before first dispatch (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only);
 - `install.sh` module list and `Dockerfile` file count remain aligned.
+- **Lean `-D<MOD>_DECODE128_ONLY` twins & dead-kernel pruning:** guard prefill-only kernels out of `*_decode128` twins with `-D<MOD>_DECODE128_ONLY` so AOT packs stay lean (`223.4 → 188 MiB`, `-15.8%`) and `kernels/build_all.sh` parallel `ocloc` builds stay fast. Before deleting any apparently unused kernel, grep both `src/` AND `tests/` so live GPU unit tests are never broken.
+- **CPU suite build speed:** `tests/cpu_suites.py` shares compiled `.o` objects across CPU test binaries (`-73.9%` CPU-s); register every new `tests/test_*.cpp` / `test_*.py` there (or in `EXCLUDED` with a reason for GPU-only tests) so static gate 9 passes.
 
 If the new kernel spills, fix the kernel. Widening the filter, removing the kernel from the gate, or moving the spill to another module is not a fix.
 

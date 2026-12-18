@@ -119,7 +119,7 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 
 ## Community Verified Receipts & Reference Scaling
 
-Real third-party community machines alongside our `1×` / `2×` Arc Pro B70 reference rig (full curves, quality KL tables, and exact commands in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** and **[`CHANGELOG.md`](CHANGELOG.md)**):
+Every release number below follows our public measurement and quality gates in **[`docs/RELEASE-CONDITIONS.md`](docs/RELEASE-CONDITIONS.md)**: plain decode + bandwidth utilization as the floor, real model-card sampling across full context curves (no greedy `temp=0` headlines), `ndiff = 0` speculative/batch/multi-GPU parity, multi-domain KL checks vs BF16, and explicit native vs `VRAM-cap sim` labels. Full tables live in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)** and **[`CHANGELOG.md`](CHANGELOG.md)**.
 
 | Hardware | Source / Receipt | Model & Mode | Verified Result |
 |---|---|---|---|
@@ -163,6 +163,6 @@ Inspect `hardware_report.md` and paste it into **[Native Hardware Benchmark Repo
 
 ## Documentation, Community & License
 
-- **[Upgrade Guide (`v0.15.0`)](docs/AGENT-UPGRADE-v0.15.0.md)** · **[EXL3 Conversion Guide](docs/EXL3-CONVERSION-GUIDE.md)** · **[Hardware Setup Guide](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI Reference](docs/CLI-REFERENCE.md)** · **[Benchmarks](docs/BENCHMARKS.md)** · **[Quantization Tiers](docs/QUANTIZATION-TIERS.md)** · **[Quantizing Models](docs/QUANTIZING-MODELS.md)** · **[Drafting Architecture](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia Multi-PC & Enterprise](docs/CASCADIA.md)** · **[Changelog](CHANGELOG.md)**
+- **[Upgrade Guide (`v0.15.0`)](docs/AGENT-UPGRADE-v0.15.0.md)** · **[EXL3 Conversion Guide](docs/EXL3-CONVERSION-GUIDE.md)** · **[Hardware Setup Guide](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI Reference](docs/CLI-REFERENCE.md)** · **[Benchmarks](docs/BENCHMARKS.md)** · **[Release Conditions](docs/RELEASE-CONDITIONS.md)** · **[Quantization Tiers](docs/QUANTIZATION-TIERS.md)** · **[Quantizing Models](docs/QUANTIZING-MODELS.md)** · **[Drafting Architecture](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia Multi-PC & Enterprise](docs/CASCADIA.md)** · **[Changelog](CHANGELOG.md)**
 - **Community & Support:** [Discord](https://discord.gg/VvJ5urCfva) · [Ko-fi](https://ko-fi.com/sergiiobs) · [b70-launcher GUI](https://github.com/SergiioB/b70-launcher)
 - **License:** [Apache-2.0](LICENSE) — preserve [`NOTICE`](NOTICE) and cite via [`CITATION.cff`](CITATION.cff).

@@ -20,6 +20,7 @@ Speculation is a proposal system, never a second model whose output may leak int
 | Suffix drafting | `src/drafter.hpp` | zero-VRAM exact n-gram lookup, `--suffix-draft` (`--max-concurrent 1` on Qwen4) |
 | Adaptive K & expert locality | `src/qwen4_adaptive_k.hpp` | exact stopping rule (`M = 2..16`); opt-in `XE_ADAPTIVE_K_U=1` prices verify rows by EMA expert locality `ρ = U / U_random(M)` |
 | Structured output (Agentic Turbo) | `src/structured_speculative.hpp`, `src/structured_output.hpp` | opt-in `XE_STRUCTURED_SPEC=1` exact forced-run jump-forward (`|A| == 1`, `M <= 8`, exact RNG sync) |
+| Universal post-EOS clamp & adaptive backoff | `src/spec_adaptive_backoff.hpp`, `src/main.cpp` | `clamp_spec_accepted_tokens` pre-commit EOS/`max_tokens` clamp (`#189`) + history-only `SpecAdaptiveBackoff` (`XE_SPEC_NO_BACKOFF=1`) across all drafters |
 | Sampler rejection | `src/sampler.hpp` | Target-Sample Matching and Leviathan/Chen residual sampling |
 
 Open the target file before moving logic: these mechanisms share vocabulary but not geometry, cache layout, or support matrix.
@@ -30,8 +31,9 @@ Open the target file before moving logic: these mechanisms share vocabulary but 
 2. **Verify rows must be M-invariant.** Row `r` must produce the same arithmetic whether it runs alone or inside every legal verify batch. Qwen4 single-pass `M = 9..16` exists specifically to avoid slicing into two different arithmetic orders (`src/qwen4_model.hpp` has `kMaxSingleVerifyM = 16`). The multi-slot verify body (`enqueue_multi_slot_step_body`) must pass the same `exact_m1` flag as the single-slot body, and no speculative round may exceed 16 rows in total: `src/qwen4_verify_rows.hpp` holds the rule (`q4_verify_exact_m1`, `q4_spec_draft_cap`). Issue #55 was paired DFlash at 16 rows running the non-exact kernels.
 3. **The draft may influence only which tokens are proposed.** It may not decide acceptance using information unavailable before that draft was drawn. `Qwen4AdaptiveK::choose` documents and implements this stopping-rule constraint.
 4. **One RNG discipline.** `Sampler::verify_draft_token` consumes exactly one target draw per emitted position for a point-mass draft. `verify_draft_token_dist` implements the Leviathan/Chen residual distribution for a realized sparse draft distribution. Do not invent another sampled acceptance rule.
-5. **EOS and forced reasoning closes end the span.** `verify_structured_draft_tokens` in `src/structured_speculative.hpp` masks each row with the grammar state of the tokens before it and accepts a draft only when it equals the target-selected token.
-6. **Batched exceptions stay explicit.** `XE_G4DF_BATCH_VERIFY=1` for Gemma-4 dense is an opt-in non-bit-exact path. It must never become the default parity path or be used as evidence for bit-exact speculative decoding.
+5. **EOS, `max_tokens`, and forced reasoning closes end the span BEFORE commit.** Every speculative verify loop must call `clamp_spec_accepted_tokens` / `clamp_spec_accepted` (`src/spec_adaptive_backoff.hpp`) BEFORE `commit_verify`, recurrent state commit, rollback, drafter tap ingestion, or prefix-cache appends so accepted draft tokens hitting `eos_ids` (when `stop_on_eos` is active) or `max_tokens` terminate cleanly as `bonus` with `n_commit = 1 + d` (`#189`). In sampled verify loops, check `eos.count(drafts[d])` before `++acc` so EOS is never duplicated under `--ignore-eos`. `verify_structured_draft_tokens` in `src/structured_speculative.hpp` masks each row with the grammar state of the tokens before it and accepts a draft only when it equals the target-selected token.
+6. **Universal history-only backoff (`SpecAdaptiveBackoff`).** Wire `SpecAdaptiveBackoff` (`src/spec_adaptive_backoff.hpp`, opt-out `XE_SPEC_NO_BACKOFF=1`) on every drafter path so collapsed acceptance cools `K -> 0` with doubling probe intervals (`4 -> 8 -> 16 -> 32`) using strictly pre-round committed history (preserving `ndiff = 0` greedy parity and exact sampled distributions), while continuing to feed target taps on cooled-down steps where the drafter expects continuous tap history (e.g. Inkling-2 DSpark).
+7. **Batched exceptions stay explicit.** `XE_G4DF_BATCH_VERIFY=1` for Gemma-4 dense is an opt-in non-bit-exact path. It must never become the default parity path or be used as evidence for bit-exact speculative decoding.
 
 ## Exact rows in multi-slot batches (Qwen4)
 
@@ -64,19 +66,12 @@ Important implementation facts:
 - The compact draft head uses a dense little-endian int32 vocabulary map (`dflash_vocab_map.i32`) produced offline by `tools/build_dflash_vocab_map.py`. Runtime loading validates range, duplicates, file size, static rows, and ring rows in `load_dflash_vocab_map` / `make_dflash_compact_state`.
 - `--dflash-vocab-map auto` requires a sidecar beside the drafter or target model; when both exist they must be byte-identical. Ranking is offline; startup does not rank tokens.
 
-### Custom drafter rules (`XeDraft` contract & 3-model audit synthesis)
+### Custom drafter contract (`XeDraft`)
 
-Full rationale lives in `docs/DRAFTING-ARCHITECTURE.md`; `src/xedraft_contract.hpp` + `tools/xedraft/` hold the Apache-2.0 host contract and training tooling (not yet wired into live serving):
+See `docs/DRAFTING-ARCHITECTURE.md`, `src/xedraft_contract.hpp`, and `tools/xedraft/` for the Apache-2.0 contract and training tooling:
 
-1. **Verify tap alignment (`F10`) before training:** Qwen4 has no `input_layernorm` — `xe-serve` taps `d_mixed_` (layer `L + 1` attention input post-4-stream HC mixer). Dump engine taps on a reference prompt and verify cosine `> 0.999` and argmax agreement against the PyTorch hook first.
-2. **Capacity & `engine-as-teacher`:** at `456–608 GB/s` (B60/B70), each extra INT8 drafter layer costs only `~0.06–0.08 ms`, breaking even at `+0.006` acceptance `p` — prefer `5L × I=4096` (`173M`, W8A16) over `4L`. Distilling from `xe-serve` itself (`engine-as-teacher`) removes both the `113.65 GB` BF16 teacher OOM and the `89–93%` XeBit4.9-vs-BF16 top-1 acceptance ceiling.
-3. **Training-to-serving geometry 1:1:**
-   - **Leading-prefix-only known spans:** `slot 0 = anchor`, optional grammar-forced prefix `1..nk` (`P(nk > 0) ≈ 0.15`); never train random mid-block fill-in-the-middle spans.
-   - **Depth-decayed aux loss (`0.9^i`, `aux_weight ≈ 0.03`)** matching the main KL decay, plus **streaming held-out temperature calibration** (`O(1 batch)` memory, no full-dataset GPU logit cache), `128–256` blocks/sequence, and model-card-sampled completions (`T=1.0, P=0.95, K=20`).
-4. **16-row block-aligned `in_place_lm_head` (`<= 1.25x` read amplification):** Xe2 DPAS interleaves 16 vocab rows per 32 KB block. In-place reading from target INT8 `lm_head` (`0 B` extra VRAM, saving `1.07–2.15 GB` at `C=16` Swarm) requires a 16-row block-aligned `vocab_map` (`read_amplification <= 1.25x`); scattered maps amplify reads up to `6.8x`. Never use a `2.01 GB` full-vocab BF16 draft head.
-5. **P2 non-goals (do not wire prematurely):**
-   - **GDN draft-tree verification:** keep `validate_gdn_draft_tree` unwired in serving — because GDN recurrence walks rows sequentially, adaptive chains beat 16-row GDN trees by `12–37%` at every acceptance rate `p`.
-   - **Upstream BF16 `DSpineDraftModel` checkpoints:** `2.2–4.8 GB` BF16 checkpoints fail closed; only compact quantized `dspine_config` `elementwise_gate` drafters are supported.
+1. **Tap alignment:** verify engine tap outputs against the PyTorch hook (cosine `> 0.999` and argmax agreement) before training.
+2. **Exactness & block constraints:** keep target verification strictly bit-exact (`ndiff = 0`); keep `validate_gdn_draft_tree` unwired in serving; upstream BF16 `DSpineDraftModel` checkpoints fail closed unless converted to a supported compact quantized `dspine_config` `elementwise_gate` checkpoint.
 
 ### TP DFlash-2
 
@@ -133,7 +128,8 @@ Relevant CPU/Python tests include:
 - `tests/test_structured_speculative_cpu.cpp`, `tests/test_agentic_turbo_cpu.cpp`, `tests/test_agentic_turbo_loop_cpu.cpp` — grammar-constrained speculative & Agentic Turbo forced-run parity;
 - `tests/test_thinking_budget_cpu.cpp` — speculative verify interaction with forced reasoning closes;
 - `tests/test_wave3_cpu.cpp` — adaptive-K stopping-rule bias controls (including `XE_ADAPTIVE_K_U`);
-- `tests/test_glm5_spec_cpu.cpp` — GLM-5.3 plan resolution, driver losslessness (greedy `ndiff = 0`, sampled one-draw-per-token), prose no-regression and the layer-45 draft-block protocol.
+- `tests/test_glm5_spec_cpu.cpp` — GLM-5.3 plan resolution, driver losslessness (greedy `ndiff = 0`, sampled one-draw-per-token, `--ignore-eos` duplicate-EOS regression), prose no-regression and the layer-45 draft-block protocol;
+- `tests/test_spec_adaptive_backoff_cpu.cpp` — `clamp_spec_accepted_tokens` post-EOS/`max_tokens` clamp (`#189`), `SpecAdaptiveBackoff` cooldown/probe recovery (`XE_SPEC_NO_BACKOFF=1`), and greedy/sampled parity.
 
 Then climb to live evidence:
 

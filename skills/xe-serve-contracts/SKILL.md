@@ -24,11 +24,12 @@ Every dispatched OpenCL kernel must compile with **0 bytes of spill on both `bmg
 ./kernels/build_all.sh
 ```
 
-The script builds the 256-GRF module and the `_decode128` 128-GRF module where applicable (26 required modules / 78 files in `v0.14.0`, or 27 / 81 with optional `qwen3_verify_shared_kv`). When adding or renaming a kernel:
+The script builds the 256-GRF module and lean `-D<MOD>_DECODE128_ONLY`-guarded `_decode128` 128-GRF twins in parallel (`ocloc`), then enforces expected kernel counts and `0 B` spills. When adding, renaming, or removing a kernel:
 
 - update the module's expected kernel count in `kernels/build_all.sh`;
-- add its prefix to the `_decode128` dispatched-prefix tuple when decode can dispatch it (enforced by static gate `VER-019`);
+- add its prefix to the `_decode128` dispatched-prefix tuple when decode can dispatch it (enforced by static gate `VER-019`) and guard prefill-only kernels out of `_decode128` with `-D<MOD>_DECODE128_ONLY`;
 - keep `install.sh` `KERNEL_STEMS` aligned (covered by `tests/test_kernel_manifest.py`);
+- prune dead kernels cleanly (always grep both `src/` and `tests/` before removing a kernel so live GPU tests are never broken);
 - never hide a spill by removing a kernel from the dispatched filter.
 
 **Load-time Level-Zero spill gate (`v0.14.0`, `src/kernel_spill_gate.hpp`, `src/l0_runtime.*`):** `L0Runtime` inspects `zeKernelGetProperties().spillMemSize` on kernel creation. Required kernels fail closed at creation if `spillMemSize != 0`; optional probed kernels fail closed before first dispatch. This catches a SPIR-V JIT spill on an unseen Xe2 SKU instead of silently running a spilling kernel. `XE_ALLOW_KERNEL_SPILLS=1` (exact string `"1"` only) is a diagnostic override, never a supported serving mode.
@@ -86,26 +87,32 @@ python3 tests/test_kernel_manifest.py
 ./tools/sync_xpu_skill.sh --check
 ```
 
-`tests/audit_static.py` enforces eleven static gates:
+`tests/audit_static.py` enforces fifteen static gates (including all eleven core gates below plus runtime/speculative/README/manifest invariants):
 
 1. OpenCL macro self-shadowing after preprocessing;
-2. OpenCL kernel ↔ C++ launch ABI argument counts **and** literal `get_kernel`/`try_get_kernel` name existence across `kernels/*.cl` (prevents a typo from silently disabling a fast path);
+2. OpenCL kernel ↔ C++ launch ABI argument counts **and** literal `get_kernel`/`try_get_kernel` name existence across `kernels/*.cl` (including `-D` build variants from `kernels/build_all.sh`) and all `src/*.cpp` + `src/*.hpp` call sites (`l0_`/`rt_`/`rt`/`l0`, preventing typos or header-inlined ABI drift);
 3. `VER-019` `_decode128` spill-coverage gate across `kernels/build_all.sh` and `src/*.cpp` (every built kernel has spill coverage, and every kernel loaded from a filtered `*_decode128` module must match that module's 128-GRF 0-spill prefix tuple);
 4. C++ `-Wall -Wextra -Wuninitialized` syntax/warning cleanliness;
 5. `install.sh` Bash syntax;
 6. public hygiene/privacy scan (no private paths, LAN IPs, agent attribution, or internal host wording);
-7. async `h2d(.data())` host-vector lifetimes;
-8. Docker build context, `LICENSE`/`NOTICE` in runtime image, kernel-file count, and version/kernel-pack SHA parity;
+7. async `h2d(.data())` host-vector lifetimes (caller-owned snapshot batch uploads must annotate `// h2d-batch-synced` and issue one final `sync()` before returning — never put per-layer `sync()` storms inside restore loops);
+8. Docker build context, `LICENSE`/`NOTICE` in runtime image, dynamic kernel-file count, and version/kernel-pack SHA parity;
 9. every `tests/test_*.cpp` / `test_*.py` is listed in `tests/cpu_suites.py` (run by CI) or excluded there with a reason;
 10. SPDX license header on every tracked source file under `src/`, `kernels/`, `tests/` and `tools/` (`python3 tests/add_spdx_headers.py` adds missing ones);
-11. `xe-core v2` header contract (`src/xe_core/*.hpp`: single directory, no `*_model.hpp` includes or engine identifiers, no heavy headers or `std::function` in hot headers, CPU suite compiles `-O0 -Werror` and `nm` proves `xe2::core::IDraftPipeline` is the only vtable).
+11. `xe-core v2` header contract (`src/xe_core/*.hpp`: single directory, no `*_model.hpp` includes or engine identifiers, no heavy headers or `std::function` in hot headers, CPU suite compiles `-O0 -Werror` and `nm` proves `xe2::core::IDraftPipeline` is the only vtable, and `XePageTable::prepare_write` releases freshly acquired pages on copy exception).
+12. **Runtime & speculative hot-path contracts:** all `zeKernelSetArgumentValue` calls must go through `L0Runtime::launch()` so the universal dirty-arg cache (`KernelDispatchCache`, opt-out `XE_L0_NO_ARG_CACHE=1`) stays coherent, and `L0Runtime::free_device()` / `free_host()` / `free_imported_host()` MUST call `kernel_dispatch_cache_.clear()` so recycled USM pointer addresses never hit stale cached arguments; secondary full-duplex copy queue `BCS1` (`copy_cl2_`, opt-out `XE_L0_SINGLE_BCS=1`) must drain cleanly in `sync_bcs()` and `~L0Runtime()`; never add explicit `barrier()` calls on already-`IN_ORDER` command lists; every speculative verify path must clamp accepted drafts via `clamp_spec_accepted_tokens()` (`src/spec_adaptive_backoff.hpp`) BEFORE committing KV/state/drafter taps (`#189`), wire history-only `SpecAdaptiveBackoff` (`XE_SPEC_NO_BACKOFF=1`), and in sampled speculative verify loops check `eos.count(drafts[d])` **before** incrementing `acc` so an accepted EOS is emitted once (never duplicated under `--ignore-eos`).
 
 ### 6. Release hygiene, benchmark rules & cross-release gate
 
+Canonical public standard: **`docs/RELEASE-CONDITIONS.md`**. Every release must satisfy every speed, quality, and disclosure rule there before tagging or publishing numbers:
+
 - Update `CHANGELOG.md` for every user-visible change.
-- **NO greedy headline speeds (hard rule):** NEVER publish `--greedy` (`temp=0`) `tok/s` as a headline throughput claim in `README.md`, release notes, charts, social cards, or posts. Reserve `--greedy` strictly for `ndiff = 0` bit-exactness parity gates. Every published decode, speculative, or concurrent `tok/s` number MUST use **real model-card sampling** (e.g. `temp=1.0, top_p=0.95, top_k=20, seed=42` on Qwen4).
-- **Full-context scaling required (hard rule):** Always report and plot **both prefill and decode `tok/s` across the whole context window** (`4K -> 16K -> 32K -> 64K -> 128K -> 256K / 512K+`) so real depth falloff is transparent — never cherry-pick only `0K` or `8K`.
-- **Honest hardware provenance (hard rule):** Put hardware, model, quantization, context, concurrency, sampling config, sample count, and units next to every performance number. NEVER present `--vram-cap` simulations on B70 as native B570/B580/B50/B60 card receipts; always label them explicitly `VRAM-cap sim on B70`.
+- **Plain decode floor + universal MBU (%) across ALL engines:** Always measure plain single-stream decode (`M=1`, drafter off) alongside per-layer achieved memory bandwidth (`MBU % = achieved_GB_s / card_sustained_BW`, via `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>`) at real context depths so engine speed is never hidden behind drafter variance. Shared MBU, replay, and top-K improvements must land as engine-wide defaults (never per-model one-offs).
+- **NO greedy headline speeds (hard rule):** NEVER publish `--greedy` (`temp=0`) `tok/s` as a headline throughput claim in `README.md`, release notes, charts, social cards, or posts. Reserve `--greedy` strictly for `ndiff = 0` bit-exactness parity gates. Every published decode, speculative, or concurrent `tok/s` number MUST use **real model-card sampling** (e.g. `temp=1.0, top_p=0.95, top_k=20, n >= 3` seeds median on Qwen4), separate workload domains (`prose`, `code`, `reasoning`, `tool_calls`), and disclose thinking mode, drafter weights, mean accepted tokens/step, and prompt-lookup state.
+- **Full-context scaling required (hard rule):** Always report and plot **both prefill and decode `tok/s` across the whole context window** (`4K -> 16K -> 32K -> 64K -> 128K -> 256K / 512K+`) on unique uncached prompts (`prefix_cache_hits == 0`) with `--max-seq` and `--prefill-chunk` disclosed — never cherry-pick only `0K` or `8K`.
+- **Concurrency & tail latency under load:** Report aggregate `tok/s`, per-slot median `tok/s`, TTFT, and `p50`/`p99` TBT (including decode `p99` TBT while a concurrent long prompt prefills). Count tokens from server/tokenizer `usage`, never SSE chunks.
+- **Warm prefix cache, retrieval & loop hygiene:** Measure cold Turn 1 vs warm Turn 2 TTFT (`cached_tokens / prompt_tokens`, including `<think>`-stripped turns), run multi-depth long-context retrieval checks (`5%`/`50%`/`95%` up to claimed max context), and verify long generations for silent repetition loops or token-salad drift.
+- **Honest hardware provenance (hard rule):** Put hardware, build/SHA, model, quantization/effective `bpw`, KV dtype, context, concurrency, sampling config, thinking state, sample count `n`, and units next to every performance number. NEVER present `--vram-cap` simulations on B70 as native B570/B580/B50/B60 card receipts; always label them explicitly `VRAM-cap sim on B70`.
 - **Visual asset & social copy check:** Visually inspect every generated `.png` chart/social card before committing or publishing to catch overlapping text, clipped labels, or unlabelled simulations. Keep social posts (X, Discord, community drops) **plain text with zero Markdown**, human, and light on numbers — let the charts carry the detailed benchmarks (`skills/xe-serve-release-visuals/SKILL.md`).
 - Keep benchmark claims tied to a reproducible command or test file.
 - For release before/after claims, run `tools/xe_release_bench.py` (`run --profile standard --out before.json` -> upgrade -> `after.json` -> `compare`) using real model-card sampling (`temp=1.0, top_p=0.95, top_k=20, seed=42`), covering serial, MTP, DFlash-2, long-context `k8v4`/BF16 `S_state`, concurrent HTTP serve, 8K prefill `p99 TBT` stall, prefix-cache return TTFT, and VRAM/capacity.

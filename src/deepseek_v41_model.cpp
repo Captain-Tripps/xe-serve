@@ -284,7 +284,13 @@ DeepseekV41Model::~DeepseekV41Model() {
             if (h_embed_stage_) rt_->free_host(h_embed_stage_);
             if (d_embed_stage_) rt_->free_device(d_embed_stage_, (size_t)kEmbedHostStrip * (size_t)cfg_.H * 2u);
             if (d_embed_seq_ids_) rt_->free_device(d_embed_seq_ids_, (size_t)kEmbedHostStrip * 4u);
-            for (auto& kv : scratch_) if (!kv.second.lent) rt_->free_device(kv.second.p, kv.second.bytes);
+            for (auto& kv : scratch_) {
+        if (!kv.second.lent && kv.second.p) {
+            rt_->free_device(kv.second.p, kv.second.bytes);
+            rt_->arg_cache_enabled_ = false;
+            arg_rebind_mask_ = 0x7u;
+        }
+    }
             for (auto& d : dev_owned_) rt_->free_device(d.first, d.second);
             for (auto& ep : expert_pools_) {
                 for (uint8_t* h : ep.host_chunks) rt_->free_host(h);
@@ -407,11 +413,40 @@ void DeepseekV41Model::ensure_moe_host_bufs(size_t P_max) {
     h_moe_cap_ = new_cap;
 }
 
+namespace {
+bool dsv41_prefers_256_grf(const char* name) {
+    // Hardware [TS-PROFILE] Pareto filter on B70: wide-register BF16 XMX GEMMs and low-WG unrolled kernels
+    // run faster at 256-GRF, while repack (1.13x), swiglu_rot_slab (1.24x), moe_combine (1.14x), hc_mix_split_p1 (1.08x),
+    // rmsnorm (1.03x), rope (1.09x), engram_inject (1.26x), and fp8_xmx_gemm (1.31x) win at 128-GRF.
+    return std::strcmp(name, "dsv41_bf16_linear_xmx") == 0 ||
+           std::strcmp(name, "dsv41_bf16_linear_xmx_blk") == 0 ||
+           std::strcmp(name, "dsv41_hc_pre") == 0 ||
+           std::strcmp(name, "dsv41_router_mt_topk") == 0 ||
+           std::strcmp(name, "dsv41_group_pairs") == 0;
+}
+} // namespace
+
+ze_kernel_handle_t DeepseekV41Model::try_K(const char* name) {
+    if (decode128_enable_ && mod_128_ != nullptr && !dsv41_prefers_256_grf(name)) {
+        if (ze_kernel_handle_t k = rt_->try_get_kernel(mod_128_, name)) return k;
+    }
+    return mod_ ? rt_->try_get_kernel(mod_, name) : nullptr;
+}
+
 ze_kernel_handle_t DeepseekV41Model::K(const char* name) {
     auto f = k_fast_.find(name);
     if (f != k_fast_.end()) return f->second;
     auto it = k_.find(name);
-    ze_kernel_handle_t k = it != k_.end() ? it->second : (k_[name] = rt_->get_kernel(mod_, name));
+    if (it != k_.end()) {
+        k_fast_[name] = it->second;
+        return it->second;
+    }
+    ze_kernel_handle_t k = nullptr;
+    if (decode128_enable_ && mod_128_ != nullptr && !dsv41_prefers_256_grf(name)) {
+        k = rt_->try_get_kernel(mod_128_, name);
+    }
+    if (k == nullptr) k = rt_->get_kernel(mod_, name);
+    k_[name] = k;
     k_fast_[name] = k;
     return k;
 }
@@ -447,6 +482,8 @@ void* DeepseekV41Model::buf(const char* name, size_t bytes, bool lendable) {
             loan_.holes.swap(merged);
         } else if (!old.lent && old.p) {
             rt_->free_device(old.p, old.bytes);
+            rt_->arg_cache_enabled_ = false;
+            arg_rebind_mask_ = 0x7u;
         }
         it->second = ScratchBuf{};   // keep entry in place so buf_fast_ pointers stay valid
     }
@@ -492,7 +529,12 @@ void DeepseekV41Model::drop_scratch() {
     if (use_bcs_) rt_->sync_bcs();
     rt_->sync();
     drain_prob_banks();
-    for (auto& kv : scratch_) if (!kv.second.lent) rt_->free_device(kv.second.p, kv.second.bytes);
+    for (auto& kv : scratch_) {
+        if (!kv.second.lent && kv.second.p) {
+            rt_->free_device(kv.second.p, kv.second.bytes);
+            rt_->arg_cache_enabled_ = false;
+        }
+    }
     scratch_.clear();
     buf_fast_.clear();
     // per-call pointers into the scratch
@@ -1398,9 +1440,22 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     }
     model_dir_ = model_dir;
     if (!dry_) {
+        if (const char* e = std::getenv("XE_DSV41_DECODE128"); e && e[0] != '\0') {
+            const std::string es(e);
+            if (es != "0" && es != "1") throw std::runtime_error("Fail-closed: XE_DSV41_DECODE128 must be 0 or 1 (got '" + es + "')");
+            decode128_enable_ = (es == "1");
+        }
+        if (const char* e = std::getenv("XE_DSV41_FP8_XMX"); e && e[0] != '\0') {
+            const std::string es(e);
+            if (es != "0" && es != "1") throw std::runtime_error("Fail-closed: XE_DSV41_FP8_XMX must be 0 or 1 (got '" + es + "')");
+            fp8_xmx_enable_ = (es == "1");
+        }
+        fp8_xmx_min_m_ = dsv41_parse_env_int("XE_DSV41_FP8_XMX_MIN_M", std::getenv("XE_DSV41_FP8_XMX_MIN_M"), 17, 1, 4096);
         mod_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops");
         mod_128_ = rt_->load_module(opt_.kernel_dir, "deepseek_v41_ops_decode128");
         k_sparse_attn16_ = rt_->get_kernel(mod_128_, "dsv41_sparse_attn");
+        k_fp8_xmx_ = (decode128_enable_ && mod_128_) ? rt_->try_get_kernel(mod_128_, "dsv41_fp8_xmx_gemm") : nullptr;
+        if (!k_fp8_xmx_) k_fp8_xmx_ = rt_->try_get_kernel(mod_, "dsv41_fp8_xmx_gemm");
         if (const char* e = std::getenv("XE_DSV41_SA_SPLIT"); e && e[0] != '\0') {
             const std::string es(e);
             if (es != "0" && es != "1") throw std::runtime_error("Fail-closed: XE_DSV41_SA_SPLIT must be 0 or 1 (got '" + es + "')");
@@ -1416,8 +1471,8 @@ void DeepseekV41Model::init(const std::string& model_dir) {
             hc_split_ = es == "1";
         }
         if (hc_split_) {
-            const bool p1 = rt_->try_get_kernel(mod_, "dsv41_hc_mix_split_p1") != nullptr;
-            const bool p2 = rt_->try_get_kernel(mod_, "dsv41_hc_mix_split_p2") != nullptr;
+            const bool p1 = try_K("dsv41_hc_mix_split_p1") != nullptr;
+            const bool p2 = try_K("dsv41_hc_mix_split_p2") != nullptr;
             hc_split_ = p1 && p2;
         }
         if (cfg_.is_exl3) load_exl3_kernels();
@@ -1439,8 +1494,8 @@ void DeepseekV41Model::init(const std::string& model_dir) {
     if (lb_ > 0) alloc_inbox();   // before the expert pool is sized, like the mirrors
     setup_experts();
     if (cpu_cold_max_ > 0 && exl3_ && (cfg_.H % 256 == 0) && (cfg_.inter % 128 == 0) &&
-        rt_->try_get_kernel(mod_, "dsv41_moe_combine_f32") &&
-        rt_->try_get_kernel(mod_, "dsv41_ep2_reduce_f32")) {
+        try_K("dsv41_moe_combine_f32") &&
+        try_K("dsv41_ep2_reduce_f32")) {
         bool has_host = false;
         for (const auto& ep : expert_pools_) if (ep.host_idx) { has_host = true; break; }
         if (has_host) {
@@ -1557,7 +1612,7 @@ void DeepseekV41Model::setup_ep_alloc() {
         rt_->memset_zero(d_ep_sync_, 256);
         rt_->memset_zero(d_ep_flags_, 64);
         auto get_ep_kernel = [&](const char* name) -> ze_kernel_handle_t {
-            const ze_kernel_handle_t k = rt_->try_get_kernel(mod_, name);
+            const ze_kernel_handle_t k = try_K(name);
             if (k == nullptr) {
                 throw std::runtime_error(std::string("Fail-closed: deepseek_v41 --ep 2 needs kernel '") + name +
                                          "' (rebuild the kernel pack with kernels/build_all.sh)");
@@ -3939,6 +3994,12 @@ void DeepseekV41Model::act_qdq(void* x, int M, int Kd) {
     rt_->launch(K("dsv41_act_quant_fp8"), (uint32_t)nb, 1, 1, 16, 1, 1, x, none, none, Kd, nb, 1);
 }
 void DeepseekV41Model::fp8_linear(const void* xq, const void* xs, const Fp8Lin& w, void* y, int M, int x_stride, int group_n, int y_stride) {
+    if (fp8_xmx_enable_ && k_fp8_xmx_ != nullptr && M >= fp8_xmx_min_m_ &&
+        (w.K % 32 == 0) && (group_n == 0 || (group_n % 64 == 0))) {
+        rt_->launch(k_fp8_xmx_, (uint32_t)((w.N + 63) / 64), (uint32_t)((M + 31) / 32), 1u,
+                    128u, 1u, 1u, xq, xs, w.w, w.s, y, M, w.N, w.K, x_stride, group_n, y_stride);
+        return;
+    }
     rt_->launch(K("dsv41_fp8_linear"), (uint32_t)w.N, (uint32_t)((M + 7) / 8), 1, 16, 1, 1, xq, xs, w.w, w.s, y, M, w.N, w.K, x_stride, group_n, y_stride);
 }
 void DeepseekV41Model::fp8_linear_bf16in(const void* x, const Fp8Lin& w, void* y, int M) {
@@ -4264,6 +4325,14 @@ void DeepseekV41Model::wo_a_proj(const Layer& y, void* o, void* wa, int rows) {
 void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int start_pos, const AttnQuery& aq, bool for_verify) {
     const auto& c = cfg_;
     Layer& y = L_[(size_t)l];
+    auto project = [&](const char* name, const DsLin& w, auto launch) {
+        rt_->ts_project(S, l, name, [&] {
+            if (&w != &y.wo_a || y.wo_a_slices.empty()) return w.weight_bytes();
+            size_t bytes = 0;
+            for (const auto& p : y.wo_a_slices) bytes += exl3_weight_bytes(p.K, p.N, p.bits2);
+            return bytes;
+        }, launch);
+    };
     const int H = c.H, nh = c.n_heads, hd = c.head_dim;
     const void* table = y.ratio ? rope_cmp_ : rope_main_;
     // Query rows [aq.first, S) of x, Sq of them from position q_pos0. Only a fresh window may start after row 0: a
@@ -4289,7 +4358,9 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
     const void* kv_a = nullptr;
     if (Sq > 0) {
         void* kvr = buf("at_kvr", (size_t)Sq * hd * 2);
-        ds_linear_bf16in(x_q0, y.wkv, kvr, Sq);
+        project("wkv", y.wkv, [&] {
+            ds_linear_bf16in(x_q0, y.wkv, kvr, Sq);
+        });
         void* kv = buf("at_kv", (size_t)Sq * hd * 2);
         rmsnorm(kvr, y.kv_norm, kv, Sq, hd);
         if (dbg_attn_) { dbg_row("dbg.attn.wkv.out_last", kvr, Sq - 1, hd); dbg_row("dbg.attn.kv_norm.out_last", kv, Sq - 1, hd); }
@@ -4335,7 +4406,9 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
         if (y.kv_src) {
             if (r == 1) {
                 void* raw = buf("cp_raw", (size_t)S * hd * 2);
-                ds_linear_bf16in(x, y.c_wkv, raw, S, false);
+                project("c_wkv", y.c_wkv, [&] {
+                    ds_linear_bf16in(x, y.c_wkv, raw, S, false);
+                });
                 latent = buf("cp_lat", (size_t)S * hd * 2);
                 rmsnorm(raw, y.c_norm, latent, S, hd);
                 n_new = S;
@@ -4343,8 +4416,12 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
             } else if (start_pos == 0) {
                 void* kvf = buf("cp_kvf", (size_t)S * hd * 4);
                 void* scf = buf("cp_scf", (size_t)S * hd * 4);
-                ds_linear_bf16in(x, y.c_wkv, kvf, S, true);
-                ds_linear_bf16in(x, y.c_wgate, scf, S, true, /*after_pair=*/true);
+                project("c_wkv", y.c_wkv, [&] {
+                    ds_linear_bf16in(x, y.c_wkv, kvf, S, true);
+                });
+                project("c_wgate", y.c_wgate, [&] {
+                    ds_linear_bf16in(x, y.c_wgate, scf, S, true, /*after_pair=*/true);
+                });
                 const int G = S / r, rem = S % r;
                 if (rem) {
                     rt_->d2d(y.c_state_kv, (uint8_t*)kvf + (size_t)G * r * hd * 4, (size_t)rem * hd * 4);
@@ -4360,8 +4437,12 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
                 }
             } else if (S == 1) {
                 const int slot = start_pos % r;
-                ds_linear_bf16in(x, y.c_wkv, (uint8_t*)y.c_state_kv + (size_t)slot * hd * 4, 1, true);
-                ds_linear_bf16in(x, y.c_wgate, (uint8_t*)y.c_state_sc + (size_t)slot * hd * 4, 1, true, /*after_pair=*/true);
+                project("c_wkv", y.c_wkv, [&] {
+                    ds_linear_bf16in(x, y.c_wkv, (uint8_t*)y.c_state_kv + (size_t)slot * hd * 4, 1, true);
+                });
+                project("c_wgate", y.c_wgate, [&] {
+                    ds_linear_bf16in(x, y.c_wgate, (uint8_t*)y.c_state_sc + (size_t)slot * hd * 4, 1, true, /*after_pair=*/true);
+                });
                 if ((start_pos + 1) % r == 0) {
                     void* raw = buf("cp_raw", (size_t)hd * 2);
                     rt_->launch(K("dsv41_compress_pool"), (uint32_t)(hd / 16), 1, 1, 16, 1, 1, y.c_state_kv, y.c_state_sc, raw, hd, r);
@@ -4378,8 +4459,12 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
                 }
                 void* vkv = for_verify ? y.c_verify_kv : buf("cp_vkv", (size_t)S * hd * 4);
                 void* vsc = for_verify ? y.c_verify_sc : buf("cp_vsc", (size_t)S * hd * 4);
-                ds_linear_bf16in(x, y.c_wkv, vkv, S, true);
-                ds_linear_bf16in(x, y.c_wgate, vsc, S, true, /*after_pair=*/true);
+                project("c_wkv", y.c_wkv, [&] {
+                    ds_linear_bf16in(x, y.c_wkv, vkv, S, true);
+                });
+                project("c_wgate", y.c_wgate, [&] {
+                    ds_linear_bf16in(x, y.c_wgate, vsc, S, true, /*after_pair=*/true);
+                });
                 const int tot = rem0 + S;
                 void* all_kv = buf("cp_kvf", (size_t)tot * hd * 4);
                 void* all_sc = buf("cp_scf", (size_t)tot * hd * 4);
@@ -4484,7 +4569,9 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
         void* iw_q = (uint8_t*)idx_win + (size_t)q0 * (size_t)nw * 4;
 
         void* qa = buf("at_qa", (size_t)qs * c.q_lora * 2);
-        ds_linear_bf16in(x_q, y.wq_a, qa, qs);
+        project("wq_a", y.wq_a, [&] {
+            ds_linear_bf16in(x_q, y.wq_a, qa, qs);
+        });
         void* qr = buf("at_qr", (size_t)qs * c.q_lora * 2);
         rmsnorm(qa, y.q_norm, qr, qs, c.q_lora);
         if (dbg_attn_ && q0 + qs == Sq) { dbg_row("dbg.attn.wq_a.out_last", qa, qs - 1, c.q_lora); dbg_row("dbg.attn.q_norm.out_last", qr, qs - 1, c.q_lora); }
@@ -4497,9 +4584,13 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
             qrq = buf("at_qrq", (size_t)qs * c.q_lora);
             qrs = buf("at_qrs", (size_t)qs * c.q_lora / 32);
             act_quant(qr, qrq, qrs, qs, c.q_lora);
-            fp8_linear(qrq, qrs, y.wq_b.fp8, q, qs, c.q_lora, 0, nh * hd);
+            project("wq_b", y.wq_b, [&] {
+                fp8_linear(qrq, qrs, y.wq_b.fp8, q, qs, c.q_lora, 0, nh * hd);
+            });
         } else {
-            ds_linear_bf16in(qr, y.wq_b, q, qs);
+            project("wq_b", y.wq_b, [&] {
+                ds_linear_bf16in(qr, y.wq_b, q, qs);
+            });
         }
         if (dbg_attn_ && q0 + qs == Sq) dbg_row("dbg.attn.wq_b.out_last", q, qs - 1, nh * hd);
         rope(q, table, qs * nh, hd, nh, q_pos, 1, false);
@@ -4508,9 +4599,13 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
         if (y.ratio && y.idx_src && clen > 0) {
             void* qi = buf("ix_q", (size_t)qs * ih * id * 2);
             if (share_qr_fp8 && y.i_wq_b.kind == DsLin::Kind::Fp8) {
-                fp8_linear(qrq, qrs, y.i_wq_b.fp8, qi, qs, c.q_lora, 0, ih * id);
+                project("i_wq_b", y.i_wq_b, [&] {
+                    fp8_linear(qrq, qrs, y.i_wq_b.fp8, qi, qs, c.q_lora, 0, ih * id);
+                });
             } else {
-                ds_linear_bf16in(qr, y.i_wq_b, qi, qs, false, /*after_pair=*/true);
+                project("i_wq_b", y.i_wq_b, [&] {
+                    ds_linear_bf16in(qr, y.i_wq_b, qi, qs, false, /*after_pair=*/true);
+                });
             }
             rope(qi, table, qs * ih, id, ih, q_pos, 1, false);
             rt_->launch(K("dsv41_fp4_qdq"), (uint32_t)(qs * ih * id / 32), 1, 1, 16, 1, 1, qi, qs * ih * id / 32, 0);
@@ -4554,8 +4649,12 @@ void DeepseekV41Model::attention(int l, const void* x, void* out, int S, int sta
         lap(prof_acc_.a_sa);
 
         void* wa = buf("at_wa", (size_t)qs * c.o_groups * c.o_lora * 2);
-        wo_a_proj(y, o, wa, qs);
-        ds_linear_bf16in(wa, y.wo_b, out_q, qs);
+        project("wo_a", y.wo_a, [&] {
+            wo_a_proj(y, o, wa, qs);
+        });
+        project("wo_b", y.wo_b, [&] {
+            ds_linear_bf16in(wa, y.wo_b, out_q, qs);
+        });
         lap(prof_acc_.a_wo);
         if (dbg_attn_ && q0 + qs == Sq) { dbg_row("dbg.attn.wo_b.in_last", wa, qs - 1, c.o_groups * c.o_lora); dbg_row("dbg.attn.wo_b.out_last", out_q, qs - 1, H); }
     }
@@ -4600,6 +4699,9 @@ void DeepseekV41Model::dspark_attention(Layer& y, const void* x, void* out, int 
 // ------------------------------------------------------------------------------------------------------------
 void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S, DsExecPhase phase) {
     const auto& c = cfg_;
+    auto project = [&](const char* name, const DsLin& w, auto launch) {
+        rt_->ts_project(S, y.layer_id, name, [&] { return w.weight_bytes(); }, launch);
+    };
     const int H = c.H, I = c.inter, E = y.n_experts, k = y.top_k;
     const bool is_layer_exl3 = (y.expert_fmt == Layer::ExpertFmt::Exl3);
     const bool is_layer_x3 = (y.expert_fmt == Layer::ExpertFmt::XeBit3);
@@ -4642,6 +4744,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
                     x, y.gate_w, d_score, S, H, E);
     } else {
         rt_->launch(K("dsv41_router_sm_logits"), (uint32_t)((E + 3) / 4), 1, 1, 64, 1, 1, x, y.gate_w, d_score, S, H, E);
+        rt_->ts_last_bf16(S, y.layer_id, "router.bf16", E, H);
     }
     rt_->launch(K("dsv41_router_mt_topk"), (uint32_t)((S + 7) / 8), 1, 1, 128, 1, 1, d_score, y.gate_b,
                 d_idx, d_w, S, E, k_fetch, use_cache_route ? 0 : (c.norm_topk ? 1 : 0),
@@ -4696,14 +4799,24 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
             const void* x_s = (const uint8_t*)x + (size_t)s0 * (size_t)H * 2;
             void* ys_s = (uint8_t*)ys + (size_t)s0 * (size_t)H * 2;
             if (shared_fp8) {
-                fp8_linear((const uint8_t*)xq + (size_t)s0 * H, (const uint8_t*)xs + (size_t)s0 * H / 32, y.sw1.fp8, g, ss, H, 0, I);
-                fp8_linear((const uint8_t*)xq + (size_t)s0 * H, (const uint8_t*)xs + (size_t)s0 * H / 32, y.sw3.fp8, u, ss, H, 0, I);
+                project("sw1", y.sw1, [&] {
+                    fp8_linear((const uint8_t*)xq + (size_t)s0 * H, (const uint8_t*)xs + (size_t)s0 * H / 32, y.sw1.fp8, g, ss, H, 0, I);
+                });
+                project("sw3", y.sw3, [&] {
+                    fp8_linear((const uint8_t*)xq + (size_t)s0 * H, (const uint8_t*)xs + (size_t)s0 * H / 32, y.sw3.fp8, u, ss, H, 0, I);
+                });
             } else {
-                ds_linear_bf16in(x_s, y.sw1, g, ss);
-                ds_linear_bf16in(x_s, y.sw3, u, ss, false, /*after_pair=*/true);
+                project("sw1", y.sw1, [&] {
+                    ds_linear_bf16in(x_s, y.sw1, g, ss);
+                });
+                project("sw3", y.sw3, [&] {
+                    ds_linear_bf16in(x_s, y.sw3, u, ss, false, /*after_pair=*/true);
+                });
             }
             rt_->launch(K("dsv41_swiglu"), (uint32_t)((I + 15) / 16), (uint32_t)ss, 1, 16, 1, 1, g, u, none, hsh, I, c.swiglu_limit, 0);
-            ds_linear_bf16in(hsh, y.sw2, ys_s, ss);
+            project("sw2", y.sw2, [&] {
+                ds_linear_bf16in(hsh, y.sw2, ys_s, ss);
+            });
         }
     }
     if (prof_) {
@@ -5179,7 +5292,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         const bool can_pre_cold =
             pre_cold_io_ && cold_wave_idx >= 0 && !cold_e.empty() && cold_e.size() <= kChunkExperts &&
             use_bcs_ && !prof_ && !use_cpu_cold && ep.fmt == Layer::ExpertFmt::Exl3 &&
-            phase != DsExecPhase::Prefill && cold_uring_active() &&
+            phase != DsExecPhase::Prefill && (cold_uring_ && !cold_uring_failed_) &&
             !(dec_lookahead_ && prefetcher_ && lookahead_layer_active(y.layer_id));
         if (can_pre_cold) {
             bool all_contig = true;
@@ -5337,6 +5450,7 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
                 rt_->h2d(d_grp_w, h_grp + 3 * w0, (size_t)ng * 3 * 4);
                 void* a_g_w = (uint8_t*)a_g + (size_t)pa * H * 2;
                 void* a_u_w = (uint8_t*)a_u + (size_t)pa * H * 2;
+                const size_t routed_begin = rt_->ts_cursor_;
                 rt_->launch(k_exl3_moe_rot_slab_, (uint32_t)(H / 128), (uint32_t)np, 2u, 16u, 1u, 1u,
                             x, (uint8_t*)d_tok + (size_t)pa * 4, d_slot_w, ep.slab, a_g_w, a_u_w, sb, off(1), off(4), np, H);
                 if (em.bits2[0] == em.bits2[1]) {
@@ -5349,11 +5463,19 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
                                 a_u, a_u, ep.slab, d_grp_w, up, up, sb, off(3), off(5), off(3), off(5), I, H, 1);
                 }
                 void* a_d_w = (uint8_t*)a_d + (size_t)pa * I * 2;
+                const size_t down_begin = rt_->ts_cursor_;
                 rt_->launch(K("dsv41_moe_swiglu_rot_slab"), (uint32_t)(I / 128), (uint32_t)np, 1u, 16u, 1u, 1u,
                             (uint8_t*)gp + (size_t)pa * I * 2, (uint8_t*)up + (size_t)pa * I * 2, (uint8_t*)d_pw + (size_t)pa * 4,
                             d_slot_w, ep.slab, a_d_w, sb, off(7), np, I, c.swiglu_limit, 1);
                 rt_->launch(dec_kernel(em.bits2[2]), (uint32_t)((H + 127) / 128), (uint32_t)ng, 1u, 512u, 1u, 1u,
                             a_d, a_d, ep.slab, d_grp_w, yp, yp, sb, off(6), off(8), off(6), off(8), H, I, 1);
+                if (S == 1 && rt_->ts_mbu_active()) {
+                    const auto prefix = ts_projection_name(y.layer_id, "routed.exl3.");
+                    rt_->ts_mbu_.push_back({routed_begin, down_begin, prefix + "gate_up",
+                        ng * (exl3_weight_bytes(H, I, em.bits2[0]) + exl3_weight_bytes(H, I, em.bits2[1]))});
+                    rt_->ts_mbu_.push_back({down_begin, rt_->ts_cursor_, prefix + "down",
+                        ng * exl3_weight_bytes(I, H, em.bits2[2])});
+                }
                 if (prof_) {
                     rt_->sync();
                     prof_acc_.comp += pms(tc0w);
@@ -5591,7 +5713,7 @@ void DeepseekV41Model::moe_exl3_grouped_prefill(Layer& y, const void* x, int S, 
             if (s == "1" || s == "on" || s == "true") return true;
             throw std::runtime_error("Fail-closed: XE_DS_MOE_FUSED_DOWN must be 0 or 1 (got '" + s + "')");
         }();
-        if (fused_down) kp.swiglu_rot_actq = rt_->try_get_kernel(mod_, "dsv41_moe_swiglu_rot_actq_slab");
+        if (fused_down) kp.swiglu_rot_actq = try_K("dsv41_moe_swiglu_rot_actq_slab");
     }
     kp.accum = K("dsv41_moe_accum_block_bf16");
     Dsv41MoePrefillBufs b;
@@ -5961,8 +6083,7 @@ void DeepseekV41Model::restore_prefix_snapshot(const StagePrefixSnap& snap) {
     for (int l = lb_; l < le_; ++l) {
         Layer& y = L_[(size_t)l];
         const size_t off = (size_t)(l - lb_) * win_bytes;
-        rt_->h2d(y.win_kv, snap.win_kv.data() + off, win_bytes);
-        rt_->sync();
+        rt_->h2d(y.win_kv, snap.win_kv.data() + off, win_bytes);               // h2d-batch-synced
     }
     for (const auto& cs : snap.comp) {
         if (cs.layer < lb_ || cs.layer >= le_) {
@@ -5973,20 +6094,18 @@ void DeepseekV41Model::restore_prefix_snapshot(const StagePrefixSnap& snap) {
         if (!y.kv_src || y.ratio <= 1 || cs.kv.size() != cb || cs.sc.size() != cb) {
             throw std::runtime_error("Fail-closed: deepseek_v41 prefix snapshot compressor state mismatch");
         }
-        rt_->h2d(y.c_state_kv, cs.kv.data(), cb);
-        rt_->h2d(y.c_state_sc, cs.sc.data(), cb);
-        rt_->sync();
+        rt_->h2d(y.c_state_kv, cs.kv.data(), cb);                              // h2d-batch-synced
+        rt_->h2d(y.c_state_sc, cs.sc.data(), cb);                              // h2d-batch-synced
     }
     if (dspark_.loaded && snap.has_dspark && !snap.dspark_win_kv.empty()) {
         if (snap.dspark_win_kv.size() != dspark_.layers.size() * win_bytes) {
             throw std::runtime_error("Fail-closed: deepseek_v41 prefix snapshot DSpark size mismatch");
         }
         for (size_t m = 0; m < dspark_.layers.size(); ++m) {
-            rt_->h2d(dspark_.layers[m].win_kv, snap.dspark_win_kv.data() + m * win_bytes, win_bytes);
-            rt_->sync();
+            rt_->h2d(dspark_.layers[m].win_kv, snap.dspark_win_kv.data() + m * win_bytes, win_bytes); // h2d-batch-synced
         }
     }
-    // Wait for all host-to-device uploads to finish before returning (caller owns snap memory).
+    // Wait for all host-to-device uploads in one final sync before returning (caller owns snap memory).
     rt_->sync();
     pos_ = snap.pos;
     last_verify_start_pos_ = -1;
@@ -6463,6 +6582,17 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     if ((!first || !last_stage) && !io) throw std::runtime_error("deepseek_v41: a pipeline stage needs a stage state");
     if (S < 1) throw std::runtime_error("deepseek_v41: empty forward");
     call_phase_ = phase;
+    struct ArgCacheGuard {
+        L0Runtime* r;
+        bool saved;
+        bool active;
+        ~ArgCacheGuard() { if (active && r) r->arg_cache_enabled_ = saved; }
+    };
+    const uint32_t s_bit = (S == 1) ? 1u : ((S <= kMaxVerify) ? 2u : 0u);
+    const bool force_rebind = (S > kMaxVerify) || ((arg_rebind_mask_ & s_bit) != 0u);
+    if (s_bit != 0u && (arg_rebind_mask_ & s_bit) != 0u) arg_rebind_mask_ &= ~s_bit;
+    ArgCacheGuard ds_arg_guard{rt_, rt_ ? rt_->arg_cache_enabled_ : false, force_rebind && rt_ != nullptr};
+    if (force_rebind && rt_ != nullptr) rt_->arg_cache_enabled_ = false;
     if (layer_from && (phase != DsExecPhase::Prefill || (int)layer_from->size() != c.n_layers))
         throw std::runtime_error("Fail-closed: deepseek_v41 YOCO row plan needs a prefill call and one entry per layer");
     // The rows each layer runs (YOCO prefill truncation; every row without a plan). The stream buffers hold rows
@@ -6509,7 +6639,7 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
     const bool link_out = !last_stage && next_ != nullptr && io->use_link && S <= kMaxVerify;
     if (layer_from && (link_in || link_out))
         throw std::runtime_error("Fail-closed: deepseek_v41 YOCO row plan cannot use a linked stage hand-off");
-    const bool call_ts = ts_call_ && rt_->ts_enabled_ && !prof_;
+    const bool call_ts = (ts_call_ || rt_->ts_mbu_decode(S)) && rt_->ts_enabled_ && !prof_;
     if (call_ts) rt_->ts_begin();
     const size_t n_in = (size_t)std::max(Sin, 1);   // a stage whose rows all lie after this chunk still passes caches on
     void* d_ids = first ? buf("ids", n_in * 4) : nullptr;
@@ -6944,10 +7074,15 @@ int DeepseekV41Model::forward_stage_ex(const std::vector<int32_t>& tokens, int s
                 (uint8_t*)pm + (size_t)(out_row0 - row_in) * c.hc * 4, last, H);
     rmsnorm(last, final_norm_, lastn, n_out, H);
     void* lg = buf("logits", (size_t)n_out * c.vocab * 4);
+    const size_t head_begin = rt_->ts_cursor_;
     if (head_exl3_.w_pack != nullptr) {
         exl3_linear_raw(lastn, head_exl3_.w_pack, head_exl3_.suh, head_exl3_.svh, lg, n_out, c.vocab, H, head_exl3_.bits2, true);
     } else {
         bf16_linear(lastn, head_, lg, n_out, c.vocab, H, true);
+    }
+    if (S == 1 && rt_->ts_mbu_active()) {
+        const size_t bytes = head_exl3_.w_pack ? exl3_weight_bytes(H, c.vocab, head_exl3_.bits2) : size_t(c.vocab) * H * 2;
+        rt_->ts_mbu_.push_back({head_begin, rt_->ts_cursor_, "lm_head", bytes});
     }
     // Per-row GPU argmax for every output row (24 B..64 B D2H instead of scanning S * vocab floats on the CPU).
     void* d_tok = buf("argmax", (size_t)n_out * 4);
@@ -8191,6 +8326,7 @@ DeepseekV41Pipeline::DeepseekV41Pipeline(const std::string& model_dir, const Dee
         if (!L0Runtime::can_access_peer(*rts_[(size_t)k], *rts_[(size_t)k + 1])) peer_p2p_ = false;
     if (const char* e = std::getenv("XE_PP_NO_P2P"); e && *e && std::string(e) != "0") peer_p2p_ = false;
     for (int k = 0; k + 1 < plan_.stages; ++k) stages_[(size_t)k]->link_next(stages_[(size_t)k + 1].get(), peer_p2p_);
+    if (plan_.stages == 2) ep_workers_ = std::make_unique<Dsv41EpWorkers>(nullptr);
     if (plan_.stages > 1)
         std::fprintf(stderr, "[dsv41-pp] %d stages, decode/verify hand-off: %s\n", plan_.stages,
                      peer_p2p_ ? "P2P device-to-device copy" : "pinned host staging (no peer access or XE_PP_NO_P2P=1)");
@@ -8318,7 +8454,37 @@ int DeepseekV41Pipeline::prefill_from(const std::vector<int32_t>& prompt, int st
             if (s->prefill_loan_need_bytes(rows, eff_chunked, n_prompt) > s->prefill_loan_cap_bytes()) return false;
         return true;
     };
-    const int cs = ds_prefill_chunk(n_new, chunk_size, fits);
+    int cs = ds_prefill_chunk(n_new, chunk_size, fits);
+    if (!ep_mode_ && num_stages() > 1 && chunk_size <= 0 && n_new >= 2 * win) {
+        bool pp_overlap = true;
+        if (const char* e = std::getenv("XE_DSV41_PP_PREFILL_OVERLAP"); e && e[0] != '\0') {
+            const std::string es(e);
+            if (es != "0" && es != "1")
+                throw std::runtime_error("Fail-closed: XE_DSV41_PP_PREFILL_OVERLAP must be 0 or 1 (got '" + es + "')");
+            pp_overlap = (es == "1");
+        }
+        const int forced_mc = dsv41_parse_env_int("XE_DSV41_PP_MICRO_CHUNKS",
+                                                  std::getenv("XE_DSV41_PP_MICRO_CHUNKS"), 0, 0, 16);
+        if (pp_overlap && forced_mc != 1) {
+            bool any_nvme = false;
+            for (const auto& s : stages_) if (s->nvme_expert_offloading()) any_nvme = true;
+            int target_mc = forced_mc;
+            if (target_mc <= 0) {
+                if (!any_nvme) {
+                    target_mc = (n_new >= 16384) ? 8 : ((n_new >= 2048) ? 4 : 2);
+                } else {
+                    // When cold experts stream from O_DIRECT NVMe, each extra chunk pays another cold expert pass
+                    // while shrinking VRAM expert loan and overlapping Stage 0 with Stage 1.
+                    target_mc = (n_new >= 45056) ? 2 : 1;
+                }
+            }
+            if (target_mc >= 2) {
+                const int raw = (n_new + target_mc - 1) / target_mc;
+                const int aligned = std::max(win, ((raw + win - 1) / win) * win);
+                if (aligned < cs && fits(aligned, true)) cs = aligned;
+            }
+        }
+    }
     const bool eff_chunked = (cs < n_new) || (start_pos > 0);
     if (chunk_size > 0 && !fits(cs, cs < n_new))
         throw std::runtime_error("deepseek_v41: forced prefill chunk exceeds available scratch and expert loan");
@@ -8375,13 +8541,21 @@ int DeepseekV41Pipeline::prefill_from(const std::vector<int32_t>& prompt, int st
                 output ? logits : nullptr, DsExecPhase::Prefill, output ? DsOutputMode::Last : DsOutputMode::None,
                 layer_from, abort_ptr);
         };
-        std::vector<std::future<int>> pending;
-        for (int stage = first; stage < last; ++stage)
-            pending.push_back(std::async(std::launch::async, run, stage));
-        tok = run(last);
-        bool aborted = (tok == -2);
-        for (auto& job : pending) {
-            if (job.get() == -2) aborted = true;
+        bool aborted = false;
+        if (ep_workers_ && first == 0 && last == 1) {
+            int tok0 = 0, tok1 = -1;
+            ep_workers_->run([&] { tok0 = run(0); }, [&] { tok1 = run(1); });
+            tok = tok1;
+            aborted = (tok0 == -2) || (tok1 == -2);
+        } else {
+            std::vector<std::future<int>> pending;
+            for (int stage = first; stage < last; ++stage)
+                pending.push_back(std::async(std::launch::async, run, stage));
+            tok = run(last);
+            aborted = (tok == -2);
+            for (auto& job : pending) {
+                if (job.get() == -2) aborted = true;
+            }
         }
         if (aborted || (should_abort && should_abort())) return -1;
         if (last == depth - 1 && seed_dspark && has_dspark()) {

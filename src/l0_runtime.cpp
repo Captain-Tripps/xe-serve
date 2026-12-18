@@ -287,7 +287,10 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     rq.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
     ze_check(zeCommandQueueCreate(context_, device_, &rq, &queue_), "zeCommandQueueCreate");
     if (const char* e = std::getenv("XE_SERVE_TS_PROFILE")) {
-        if (e[0] == '1') ts_init(16384);
+        if (e[0] == '1') {
+            ts_mbu_gbps_ = env_double("XE_SERVE_TS_MBU_GBPS", 0, 0, 100000);
+            ts_init(16384);
+        }
     }
     if (const char* e = std::getenv("XE_L0_SPIN_SYNC")) spin_sync_ = !(e[0] == '0' && e[1] == '\0');
 }
@@ -298,6 +301,7 @@ bool L0Runtime::try_drain_for_teardown() noexcept {
     if (cmdlist_ && zeCommandListHostSynchronize(cmdlist_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
     if (queue_ && zeCommandQueueSynchronize(queue_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
     if (copy_cl_ && zeCommandListHostSynchronize(copy_cl_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
+    if (copy_cl2_ && zeCommandListHostSynchronize(copy_cl2_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
     if (copy_queue_ && zeCommandQueueSynchronize(copy_queue_, UINT64_MAX) != ZE_RESULT_SUCCESS) drained = false;
     if (!drained) dma_fault_poisoned_ = true;
     return drained;
@@ -313,6 +317,7 @@ L0Runtime::~L0Runtime() {
     if (ts_pool_) zeEventPoolDestroy(ts_pool_);
     for (auto rc : recorded_bcs_cls_) zeCommandListDestroy(rc);
     if (copy_queue_) zeCommandQueueDestroy(copy_queue_);
+    if (copy_cl2_) zeCommandListDestroy(copy_cl2_);
     if (copy_cl_) zeCommandListDestroy(copy_cl_);
     for (auto ev : copy_events_) zeEventDestroy(ev);
     if (copy_pool_) zeEventPoolDestroy(copy_pool_);
@@ -607,6 +612,7 @@ void L0Runtime::free_device(void* ptr, size_t bytes) {
     if (it == device_allocs_.end()) throw std::runtime_error("free_device: pointer was not allocated by alloc_device*");
     sync(); // nothing queued may still read the allocation
     ze_check(zeMemFree(context_, ptr), "zeMemFree");
+    kernel_dispatch_cache_.clear(); // prevent stale pointer-bit reuse across zeMemAlloc/zeMemFree
     device_allocs_.erase(it);
     alloc_device_bytes_ = alloc_device_bytes_ >= bytes ? alloc_device_bytes_ - bytes : 0;
 }
@@ -653,6 +659,7 @@ void L0Runtime::free_host(void* ptr) {
     sync();
     if (copy_cl_) sync_bcs();
     ze_check(zeMemFree(context_, ptr), "zeMemFree(host)");
+    kernel_dispatch_cache_.clear(); // prevent stale pointer-bit reuse across zeMemAlloc/zeMemFree
     host_allocs_.erase(it);
 }
 
@@ -698,6 +705,7 @@ void L0Runtime::free_imported_host(void* ptr, size_t bytes) {
     if (copy_cl_) sync_bcs();
     if (queue_) sync_queue();
     ze_check(zex_release_ext_ptr_(driver_, ptr), "zexDriverReleaseImportedPointer");
+    kernel_dispatch_cache_.clear(); // prevent stale pointer-bit reuse across imported-host release
     imported_host_allocs_.erase(it);
     std::free(ptr);
 }
@@ -747,6 +755,14 @@ bool L0Runtime::init_copy_engine(uint32_t n_events, bool all_devices) {
         evs.push_back(ev);
     }
     copy_cl_ = cl; copy_ord_ = (uint32_t)copy_ord; copy_pool_ = pool; copy_events_ = std::move(evs); copy_pool_all_devices_ = all_devices;
+    if (qgp[(size_t)copy_ord].numQueues >= 2 && !env_flag_on("XE_L0_SINGLE_BCS")) {
+        ze_command_queue_desc_t qd2 = qd;
+        qd2.index = 1;
+        ze_command_list_handle_t cl2 = nullptr;
+        if (zeCommandListCreateImmediate(context_, device_, &qd2, &cl2) == ZE_RESULT_SUCCESS) {
+            copy_cl2_ = cl2;
+        }
+    }
     ze_command_queue_desc_t rqd{}; rqd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
     rqd.ordinal = copy_ord_; rqd.index = 0;
     rqd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
@@ -822,6 +838,28 @@ void L0Runtime::d2h_bcs(void* dst_host, const void* src_dev, size_t bytes, ze_ev
     ze_check(zeCommandListAppendMemoryCopy(copy_cl_, dst_host, src_dev, bytes, signal_or_null, 0, nullptr), "d2h_bcs");
 }
 
+void L0Runtime::h2d_bcs2(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null,
+                         uint32_t wait_count, ze_event_handle_t* waits) {
+    if (bytes == 0) return;
+    ze_command_list_handle_t cl = copy_cl2_ ? copy_cl2_ : copy_cl_;
+    if (!cl) throw std::runtime_error("h2d_bcs2 without a copy engine (call init_copy_engine first)");
+    ze_check(zeCommandListAppendMemoryCopy(cl, dst_dev, src_host, bytes, signal_or_null, wait_count, waits), "h2d_bcs2");
+}
+
+void L0Runtime::d2h_bcs2(void* dst_host, const void* src_dev, size_t bytes, ze_event_handle_t signal_or_null,
+                         uint32_t wait_count, ze_event_handle_t* waits) {
+    if (bytes == 0) return;
+    ze_command_list_handle_t cl = copy_cl2_ ? copy_cl2_ : copy_cl_;
+    if (!cl) throw std::runtime_error("d2h_bcs2 without a copy engine (call init_copy_engine first)");
+    ze_check(zeCommandListAppendMemoryCopy(cl, dst_host, src_dev, bytes, signal_or_null, wait_count, waits), "d2h_bcs2");
+}
+
+void L0Runtime::bcs2_wait(ze_event_handle_t ev) {
+    ze_command_list_handle_t cl = copy_cl2_ ? copy_cl2_ : copy_cl_;
+    if (!cl) throw std::runtime_error("bcs2_wait without a copy engine (call init_copy_engine first)");
+    ze_check(zeCommandListAppendWaitOnEvents(cl, 1, &ev), "bcs2_wait");
+}
+
 bool L0Runtime::create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) {
     pool = nullptr; ev0 = nullptr; ev1 = nullptr;
     ze_event_pool_desc_t epd{}; epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
@@ -857,6 +895,8 @@ void L0Runtime::sync_bcs() {
     const HostScope prof(HostPhase::Sync);
     if (copy_cl_)
         ze_check(host_wait([this](uint64_t ns) { return zeCommandListHostSynchronize(copy_cl_, ns); }), "sync_bcs");
+    if (copy_cl2_)
+        ze_check(host_wait([this](uint64_t ns) { return zeCommandListHostSynchronize(copy_cl2_, ns); }), "sync_bcs2");
     if (copy_queue_ && bcs_replay_submitted_) {
         ze_check(host_wait([this](uint64_t ns) { return zeCommandQueueSynchronize(copy_queue_, ns); }), "sync_bcs(queue)");
         bcs_replay_submitted_ = false;
@@ -999,6 +1039,7 @@ void L0Runtime::ts_begin() {
     }
     ts_cursor_ = 0;
     ts_launch_names_.clear();
+    ts_mbu_.clear();
     ts_recording_ = true;
 }
 
@@ -1009,11 +1050,13 @@ void L0Runtime::ts_dump(const char* tag, double wall_ms) {
     std::unordered_map<std::string, Stat> agg;
     double total_gpu_ms = 0.0;
     uint64_t min_start = UINT64_MAX, max_end = 0;
+    std::vector<double> launch_us(ts_mbu_.empty() ? 0 : ts_cursor_);
     for (size_t i = 0; i < ts_cursor_; ++i) {
         ze_kernel_timestamp_result_t tr{};
         if (zeEventQueryKernelTimestamp(ts_events_[i], &tr) == ZE_RESULT_SUCCESS) {
             uint64_t dt = (tr.global.kernelEnd - tr.global.kernelStart) & ts_mask_;
             double ms = static_cast<double>(dt) * ts_ns_per_tick_ * 1e-6;
+            if (!launch_us.empty()) launch_us[i] = ms * 1000.0;
             auto& st = agg[ts_launch_names_[i]];
             st.count += 1;
             st.ms += ms;
@@ -1032,6 +1075,11 @@ void L0Runtime::ts_dump(const char* tag, double wall_ms) {
                      kv.first.c_str(), kv.second.count, kv.second.ms,
                      total_gpu_ms > 0 ? 100.0 * kv.second.ms / total_gpu_ms : 0.0,
                      kv.second.count > 0 ? kv.second.ms * 1000.0 / kv.second.count : 0.0);
+    }
+    if (!ts_mbu_.empty() && ts_cursor_ == ts_events_.size()) {
+        std::fprintf(stderr, "[TS-MBU] event pool full; omitting potentially truncated ranges\n");
+    } else {
+        for (const auto& r : ts_mbu_) r.print(stderr, launch_us, ts_mbu_gbps_);
     }
 }
 

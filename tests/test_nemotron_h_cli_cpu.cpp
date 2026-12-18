@@ -89,7 +89,7 @@ int main() {
         CHECK(nemotron_h_cli_refusal(r).empty(), "serial serve accepted");
         r = dflash_ok();
         r.serve = true;
-        CHECK(refused(r, "--dflash is not supported in serve"), "serve with --dflash refused");
+        CHECK(xe2::nemotron_h_cli_refusal(r).empty(), "serve with --dflash accepted");
         r = NemotronHCliRequest{};
         r.suffix_k = 4;
         CHECK(refused(r, "--suffix-draft"), "--suffix-draft");

@@ -1280,6 +1280,65 @@ static void test_mtp_rejection_sampling() {
     if (g_failed == before) pass("GLM-5.3 Layer-45 MTP lossless Leviathan rejection sampling");
 }
 
+void test_mtp_sampled_eos_no_duplicate() {
+    const int before = g_failed;
+    // Regression for P0 duplicate-EOS bug in glm5_spec.hpp when stop_on_eos == false (--ignore-eos):
+    // when drafts[d] is accepted and is in eos, it must be emitted once (as bonus), not twice.
+    struct MiniTarget {
+        int pos = 0;
+        void rollback(int next_pos) { pos = next_pos; }
+        int forward(const std::vector<int32_t>& toks, int, std::vector<float>* out, bool) {
+            const int n = (int)toks.size();
+            pos += n;
+            if (out) {
+                out->assign((size_t)n * 8u, 0.0f);
+                for (int i = 0; i < n; ++i) (*out)[(size_t)i * 8u + 3u] = 10.0f;
+            }
+            return 3;
+        }
+    } tg;
+    Glm5SpecConfig cfg{};
+    cfg.plan.mode = Glm5SoloMode::Off;
+    cfg.plan.mtp_k = 2;
+    cfg.plan.have_block = true;
+    cfg.greedy = false;
+    cfg.max_tokens = 4;
+    cfg.max_seq = 64;
+    cfg.vocab = 8;
+    const std::set<int> eos_set = {2};
+    cfg.eos = &eos_set;
+    int round = 0;
+    cfg.mtp_propose_dist = [&](std::span<const int32_t>, int, int k_req,
+                               std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
+                               std::vector<std::vector<float>>& q_probs) {
+        if (round++ == 0) {
+            out_d = {1, 2};
+            q_ids = {{1}, {2}};
+            q_probs = {{1.0f}, {1.0f}};
+            return 2;
+        }
+        (void)k_req;
+        return 0;
+    };
+    cfg.verify_dist = [&](const float*, int, const int*, const float*, int, int&) {
+        return true; // accept both draft 1 and draft 2 (EOS)
+    };
+    Glm5NoMtp dummy_mtp;
+    auto pick = [&](const float*) { return 3; };
+    std::vector<int> emitted_seq;
+    auto emit = [&](int t, bool& hit_eos) {
+        emitted_seq.push_back(t);
+        hit_eos = false; // --ignore-eos: stopping disabled
+    };
+    std::vector<int32_t> prompt = {0};
+    std::vector<int> gen = {0};
+    bool hit = false;
+    glm5_spec_decode(tg, dummy_mtp, pick, emit, cfg, prompt, gen, hit, 0);
+    const std::vector<int> expected = {1, 2, 3};
+    check(emitted_seq == expected, "sampled MTP with ignore-eos emits accepted EOS once (no duplicate)");
+    if (g_failed == before) pass("GLM-5.3 sampled MTP no duplicate EOS");
+}
+
 int main() {
     test_plan();
     test_backoff_and_gate();
@@ -1291,6 +1350,7 @@ int main() {
     test_hybrid();
     test_abort_and_stop();
     test_mtp_rejection_sampling();
+    test_mtp_sampled_eos_no_duplicate();
     std::printf("\n%d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

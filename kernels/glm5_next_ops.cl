@@ -404,6 +404,7 @@ kernel void glm5_index_compress4_bf16(
 }
 
 // LayerNorm with weight and bias (indexer k_norm), FP32 accumulation, BF16 rows. One work-group per row.
+__attribute__((intel_reqd_sub_group_size(16)))
 kernel void glm5_layernorm_bf16(
     global const ushort* restrict x,
     global const ushort* restrict w,
@@ -551,9 +552,197 @@ kernel void glm5_fp8w128_linear_bf16(
     }
 }
 
+inline ushort g5_e4m3_raw_bf16(uint c) {
+    ushort h = (ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8));
+    return (ushort)(as_uint(convert_float(as_half(h))) >> 16);
+}
+
+// Multi-row Xe2 XMX DPAS FP8 e4m3 [128,128] scale_inv GEMM:
+//   32M x 64N workgroup tile (8 subgroups, Local=128, 13.0 KiB double-buffered SLM -> 8 WGs/XeCore at 128-GRF),
+//   2D L2 group swizzling (GROUP_M=8 -> 256-row L2 weight reuse), exact 0-ULP E4M3->BF16 unpack, and per-128x128
+//   FP32 block scale multiply. Grid: (ceil(N/64), ceil(M/32), 1), Local: (128, 1, 1).
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void glm5_fp8w128_xmx_bf16(
+    global const ushort* restrict x,     // [M,K] BF16
+    global const uchar* restrict w,      // [N,K] e4m3
+    global const float* restrict scales, // [ceil(N/128),ceil(K/128)] F32 scale_inv
+    global ushort* restrict y,           // [M,N] BF16 (or F32 when out_f32)
+    const int M, const int N, const int K, const int out_f32
+) {
+    const int num_pid_n = (N + 63) >> 6;
+    const int num_pid_m = (M + 31) >> 5;
+    const int pid = (int)get_group_id(0) + (int)get_group_id(1) * num_pid_n;
+    const int GROUP_M = 8;
+    const int num_pid_in_group = GROUP_M * num_pid_n;
+    const int group_id = pid / num_pid_in_group;
+    const int first_pid_m = group_id * GROUP_M;
+    const int group_size_m = min(num_pid_m - first_pid_m, GROUP_M);
+    const int pid_m = first_pid_m + (pid % group_size_m);
+    const int pid_n = (pid % num_pid_in_group) / group_size_m;
+    const int n_base = pid_n << 6;
+    const int m_base = pid_m << 5;
+    if (n_base >= N || m_base >= M) return;
+
+    local ushort a_slm[2][32][34];
+    local uint b_slm[2][4][16][17];
+
+    const int lid = (int)get_local_id(0);
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int sg_n = sg >> 1;
+    const int sg_m = sg & 1;
+    const bool two_m = (M - m_base) > 16;
+    const int r0 = two_m ? (sg_m << 4) : (sg_m << 3);
+
+    const int ar = lid >> 2;
+    const int ac = (lid & 3) << 3;
+    const int gm = m_base + ar;
+
+    const int br = lid >> 1;
+    const int bh = lid & 1;
+    const int gn = n_base + br;
+    const int bsg = br >> 4;
+    const int blane = br & 15;
+    const int bp0 = bh << 3;
+
+    const int ksb = (K + 127) >> 7;
+    const global float* sc_row = scales + (long)(n_base >> 7) * ksb;
+
+    float8 acc0 = (float8)(0.0f);
+    float8 acc1 = (float8)(0.0f);
+    int step = 0;
+
+    for (int kb = 0; kb < ksb; ++kb) {
+        const int k_base = kb << 7;
+        float8 blk0 = (float8)(0.0f);
+        float8 blk1 = (float8)(0.0f);
+
+        for (int ks = 0; ks < 4; ++ks) {
+            const int k0 = k_base + (ks << 5);
+            if (k0 >= K) break;
+            const int bank = step & 1;
+            ++step;
+
+            if (gm < M && k0 + ac + 8 <= K) {
+                const ushort8 av = vload8(0, x + (size_t)gm * (size_t)K + (size_t)(k0 + ac));
+                a_slm[bank][ar][ac + 0] = av.s0;
+                a_slm[bank][ar][ac + 1] = av.s1;
+                a_slm[bank][ar][ac + 2] = av.s2;
+                a_slm[bank][ar][ac + 3] = av.s3;
+                a_slm[bank][ar][ac + 4] = av.s4;
+                a_slm[bank][ar][ac + 5] = av.s5;
+                a_slm[bank][ar][ac + 6] = av.s6;
+                a_slm[bank][ar][ac + 7] = av.s7;
+            } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int kk = k0 + ac + j;
+                    a_slm[bank][ar][ac + j] = (gm < M && kk < K) ? x[(size_t)gm * (size_t)K + (size_t)kk] : (ushort)0;
+                }
+            }
+
+            const int wk0 = k0 + (bh << 4);
+            if (gn < N && wk0 + 16 <= K) {
+                const uchar16 wv = vload16(0, w + (size_t)gn * (size_t)K + (size_t)wk0);
+                const uchar wb[16] = {
+                    wv.s0, wv.s1, wv.s2, wv.s3, wv.s4, wv.s5, wv.s6, wv.s7,
+                    wv.s8, wv.s9, wv.sa, wv.sb, wv.sc, wv.sd, wv.se, wv.sf
+                };
+                #pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    const uint lo = (uint)g5_e4m3_raw_bf16((uint)wb[2 * p]);
+                    const uint hi = (uint)g5_e4m3_raw_bf16((uint)wb[2 * p + 1]);
+                    b_slm[bank][bsg][bp0 + p][blane] = lo | (hi << 16);
+                }
+            } else {
+                #pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    const int kk0 = wk0 + 2 * p;
+                    const uint lo = (gn < N && kk0 < K) ? (uint)g5_e4m3_raw_bf16((uint)w[(size_t)gn * (size_t)K + (size_t)kk0]) : 0u;
+                    const uint hi = (gn < N && kk0 + 1 < K) ? (uint)g5_e4m3_raw_bf16((uint)w[(size_t)gn * (size_t)K + (size_t)(kk0 + 1)]) : 0u;
+                    b_slm[bank][bsg][bp0 + p][blane] = lo | (hi << 16);
+                }
+            }
+
+            barrier(CLK_LOCAL_MEM_FENCE);
+
+            const int8 b0 = (int8)(
+                (int)b_slm[bank][sg_n][0][lane], (int)b_slm[bank][sg_n][1][lane],
+                (int)b_slm[bank][sg_n][2][lane], (int)b_slm[bank][sg_n][3][lane],
+                (int)b_slm[bank][sg_n][4][lane], (int)b_slm[bank][sg_n][5][lane],
+                (int)b_slm[bank][sg_n][6][lane], (int)b_slm[bank][sg_n][7][lane]);
+            const int8 b1 = (int8)(
+                (int)b_slm[bank][sg_n][8][lane],  (int)b_slm[bank][sg_n][9][lane],
+                (int)b_slm[bank][sg_n][10][lane], (int)b_slm[bank][sg_n][11][lane],
+                (int)b_slm[bank][sg_n][12][lane], (int)b_slm[bank][sg_n][13][lane],
+                (int)b_slm[bank][sg_n][14][lane], (int)b_slm[bank][sg_n][15][lane]);
+
+            const short8 a00 = (short8)(
+                (short)a_slm[bank][r0 + 0][lane], (short)a_slm[bank][r0 + 1][lane],
+                (short)a_slm[bank][r0 + 2][lane], (short)a_slm[bank][r0 + 3][lane],
+                (short)a_slm[bank][r0 + 4][lane], (short)a_slm[bank][r0 + 5][lane],
+                (short)a_slm[bank][r0 + 6][lane], (short)a_slm[bank][r0 + 7][lane]);
+            const short8 a01 = (short8)(
+                (short)a_slm[bank][r0 + 0][16 + lane], (short)a_slm[bank][r0 + 1][16 + lane],
+                (short)a_slm[bank][r0 + 2][16 + lane], (short)a_slm[bank][r0 + 3][16 + lane],
+                (short)a_slm[bank][r0 + 4][16 + lane], (short)a_slm[bank][r0 + 5][16 + lane],
+                (short)a_slm[bank][r0 + 6][16 + lane], (short)a_slm[bank][r0 + 7][16 + lane]);
+            blk0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a00, b0, blk0);
+            blk0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a01, b1, blk0);
+
+            if (two_m) {
+                const int r1 = r0 + 8;
+                const short8 a10 = (short8)(
+                    (short)a_slm[bank][r1 + 0][lane], (short)a_slm[bank][r1 + 1][lane],
+                    (short)a_slm[bank][r1 + 2][lane], (short)a_slm[bank][r1 + 3][lane],
+                    (short)a_slm[bank][r1 + 4][lane], (short)a_slm[bank][r1 + 5][lane],
+                    (short)a_slm[bank][r1 + 6][lane], (short)a_slm[bank][r1 + 7][lane]);
+                const short8 a11 = (short8)(
+                    (short)a_slm[bank][r1 + 0][16 + lane], (short)a_slm[bank][r1 + 1][16 + lane],
+                    (short)a_slm[bank][r1 + 2][16 + lane], (short)a_slm[bank][r1 + 3][16 + lane],
+                    (short)a_slm[bank][r1 + 4][16 + lane], (short)a_slm[bank][r1 + 5][16 + lane],
+                    (short)a_slm[bank][r1 + 6][16 + lane], (short)a_slm[bank][r1 + 7][16 + lane]);
+                blk1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a10, b0, blk1);
+                blk1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a11, b1, blk1);
+            }
+        }
+
+        const float sc = sc_row[kb] * 256.0f;
+        acc0 = fma(blk0, (float8)(sc), acc0);
+        if (two_m) acc1 = fma(blk1, (float8)(sc), acc1);
+    }
+
+    const int col = n_base + (sg_n << 4) + lane;
+    if (col < N) {
+        const float v0[8] = {acc0.s0, acc0.s1, acc0.s2, acc0.s3, acc0.s4, acc0.s5, acc0.s6, acc0.s7};
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int row = m_base + r0 + r;
+            if (row < M) {
+                if (out_f32) ((global float*)y)[(size_t)row * (size_t)N + (size_t)col] = v0[r];
+                else y[(size_t)row * (size_t)N + (size_t)col] = g5_f2bf(v0[r]);
+            }
+        }
+        if (two_m) {
+            const float v1[8] = {acc1.s0, acc1.s1, acc1.s2, acc1.s3, acc1.s4, acc1.s5, acc1.s6, acc1.s7};
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int row = m_base + r0 + 8 + r;
+                if (row < M) {
+                    if (out_f32) ((global float*)y)[(size_t)row * (size_t)N + (size_t)col] = v1[r];
+                    else y[(size_t)row * (size_t)N + (size_t)col] = g5_f2bf(v1[r]);
+                }
+            }
+        }
+    }
+}
+
+
 // sigmoid/noaux_tc router top-k. logits are raw router GEMM outputs [S,E] BF16 or F32; bias is F32 [E].
 // Selection uses sigmoid(logit)+bias, while the weight is the un-biased sigmoid normalized over top-k and scaled.
 __attribute__((reqd_work_group_size(256,1,1)))
+__attribute__((intel_reqd_sub_group_size(16)))
 kernel void glm5_router_topk_sigmoid(
     global const ushort* restrict logits,
     global const float* restrict bias,
@@ -803,6 +992,32 @@ kernel void glm5_mla_qback_xmx_bf16(
     const int h = (int)get_group_id(1);
     const int mb = lin % m_groups;
     const int nb = lin / m_groups;
+    if (M <= 8) {
+        const int col0 = nb * 128 + sg * 16 + lane;
+        if (col0 >= 512) return;
+        global const ushort* qbase = q + (long)h * 256;
+        global const ushort* wbase = kv_b + (long)h * 512 * 512;
+        const int x_pitch = H * 256 * 2;
+        float8 c00 = (float8)(0.0f);
+        for (int k0 = 0; k0 < 256; k0 += 32) {
+            ushort ab0[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)qbase, 256 * 2, M, x_pitch,
+                                                       (int2)(k0, 0), ab0);
+            const short8 x00 = as_short8(vload8(0, &ab0[0]));
+            const short8 x01 = as_short8(vload8(0, &ab0[8]));
+            const int8 w0 = g5_gather_col16(wbase, col0, k0);
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c00);
+            const int8 w1 = g5_gather_col16(wbase, col0, k0 + 16);
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c00);
+        }
+        global ushort* ybase = out + (long)h * 512;
+        const long y_stride = (long)H * 512;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < M) ybase[(long)r * y_stride + col0] = g5_f2bf(c00[r]);
+        }
+        return;
+    }
     const int m0 = mb * 32 + (sg >> 2) * 16;
     const int n0 = nb * 128 + (sg & 3) * 32;
     if (m0 >= M || n0 >= 512) return;
@@ -884,6 +1099,34 @@ kernel void glm5_mla_vproj_xmx_bf16(
     const int h = (int)get_group_id(1);
     const int mb = lin % m_groups;
     const int nb = lin / m_groups;
+    if (M <= 8) {
+        const int col0 = nb * 128 + sg * 16 + lane;
+        if (col0 >= 256) return;
+        global const ushort* latbase = lat + (long)h * 512;
+        global const ushort* wbase = kv_b + (long)(h * 512 + 256) * 512;
+        global const ushort* wrow0 = wbase + (long)col0 * 512;
+        const int x_pitch = H * 512 * 2;
+        float8 c00 = (float8)(0.0f);
+        for (int k0 = 0; k0 < 512; k0 += 32) {
+            ushort ab0[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)latbase, 512 * 2, M, x_pitch,
+                                                       (int2)(k0, 0), ab0);
+            const short8 x00 = as_short8(vload8(0, &ab0[0]));
+            const short8 x01 = as_short8(vload8(0, &ab0[8]));
+            const global uint4* wp = (const global uint4*)(wrow0 + k0);
+            const int8 w0 = as_int8((uint8)(wp[0], wp[1]));
+            const int8 w1 = as_int8((uint8)(wp[2], wp[3]));
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x00, w0, c00);
+            c00 = intel_sub_group_bf16_bf16_matrix_mad_k16(x01, w1, c00);
+        }
+        global ushort* ybase = out + (long)h * 256;
+        const long y_stride = (long)H * 256;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < M) ybase[(long)r * y_stride + col0] = g5_f2bf(c00[r]);
+        }
+        return;
+    }
     const int m0 = mb * 32 + (sg >> 2) * 16;
     const int n0 = nb * 128 + (sg & 3) * 32;
     if (m0 >= M || n0 >= 256) return;
@@ -1000,6 +1243,7 @@ kernel void glm5_kda_chunk_recur(const global ushort* kc_hi, const global ushort
 
 // FP32 mHC mix matrix -> BF16 hi / lo (rows past nrow zero). Grid (ceil(D / 256), 1), local 256.
 __attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
 kernel void glm5_hc_fn_split(const global float* fn, global ushort* fn_hi, global ushort* fn_lo, const int nrow,
                              const int D) {
     g5_hc_fn_split_body(fn, fn_hi, fn_lo, nrow, D, (int)get_global_id(0), (int)get_global_size(0));
@@ -1015,6 +1259,7 @@ kernel void glm5_hc_mix_xmx(const global ushort* x, const global ushort* fn_hi, 
 
 // mHC Sinkhorn epilogue, one work-item per token. Grid (ceil(rows / 128), 1), local 128.
 __attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(16)))
 kernel void glm5_hc_sinkhorn(const global float* mixes, const global float* sq, const global float* scale,
                              const global float* base, global float* pre, global float* post, global float* comb,
                              const int D, const float norm_eps, const float hc_eps, const int iters, const int rows) {

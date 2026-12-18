@@ -410,26 +410,6 @@ inline void q4mf_store_kv_5b(global uchar* dst, int is_value, int lane, uint8 q0
     }
 }
 
-// =========================================================================
-// 0. In-place FWHT-256 on BF16 rows [N, 256] (unrotates XMX prefill output).
-//    Grid: (N, 1, 1), Local: (16, 1, 1).
-// =========================================================================
-__attribute__((intel_reqd_sub_group_size(16)))
-kernel void qwen4_fwht256_bf16_inplace(
-    global ushort* restrict x,
-    const int N
-) {
-    const int row  = (int)get_group_id(0);
-    const int lane = (int)get_sub_group_local_id();
-    if (row >= N) return;
-    global ushort* p = x + (long)row * 256;
-    float8 v0 = q4mf_load_bf16_8(p + lane * 8);
-    float8 v1 = q4mf_load_bf16_8(p + 128 + lane * 8);
-    q4mf_fwht256_sg16(&v0, &v1, lane);
-    q4mf_store_bf16_8(p + lane * 8, v0);
-    q4mf_store_bf16_8(p + 128 + lane * 8, v1);
-}
-
 // Compute 0-byte Cauchy-Schwarz gain d_c* = clip(sqrt(g_k / max(g_q, 1e-4)), 0.25, 4.0)
 // Pair-shared on RoPE dims 0..63 (lane 0..7 in v0, paired across lane^4), per-dim on NoPE dims 64..255.
 __attribute__((always_inline))
@@ -1336,8 +1316,9 @@ kernel void qwen4_qsa_sparse_attn_stage1_m##BITS( \
             Mid_ml[ml + 1] = l_sum; \
         } \
     } \
-} \
-\
+}
+
+#define DEFINE_MANIFOLD_PREFILL_KERNEL(BITS, BPER8, ROWBYTES, QUANT_FN, CB_ARR) \
 __attribute__((intel_reqd_sub_group_size(16))) \
 kernel void qwen4_qsa_xmx_prefill_v2_m##BITS( \
     global const ushort* restrict q_in, \
@@ -1520,6 +1501,12 @@ DEFINE_MANIFOLD_KERNELS(2, 2,  64, q4mf_quant_2b, kMfCb2)
 DEFINE_MANIFOLD_KERNELS(3, 3,  96, q4mf_quant_3b, kMfCb3)
 DEFINE_MANIFOLD_KERNELS(4, 4, 128, q4mf_quant_4b, kMfCb4)
 DEFINE_MANIFOLD_KERNELS(5, 5, 160, q4mf_quant_5b, kMfCb5)
+#ifndef QWEN4_KV_MANIFOLD_DECODE128_ONLY
+DEFINE_MANIFOLD_PREFILL_KERNEL(2, 2,  64, q4mf_quant_2b, kMfCb2)
+DEFINE_MANIFOLD_PREFILL_KERNEL(3, 3,  96, q4mf_quant_3b, kMfCb3)
+DEFINE_MANIFOLD_PREFILL_KERNEL(4, 4, 128, q4mf_quant_4b, kMfCb4)
+DEFINE_MANIFOLD_PREFILL_KERNEL(5, 5, 160, q4mf_quant_5b, kMfCb5)
+#endif // QWEN4_KV_MANIFOLD_DECODE128_ONLY
 
 // =========================================================================
 // Asymmetric KV: K = INT8, V = Manifold4b (1M-context single-card layout).
@@ -1923,6 +1910,7 @@ kernel void qwen4_qsa_sparse_s1_ki8_vmf4(
 //   v_sink (positions 0..3 use v_sink with vs = 1.0f; positions >= 4 decode via the 16 KiB BF16 LUT with
 //   v_scale). Fused in-epilogue FWHT-256 unrotates output back to model space in BF16.
 // =========================================================================
+#ifndef QWEN4_KV_MANIFOLD_DECODE128_ONLY
 #define Q4KI8_SCALE(S, TL) (((TL) >= 0) ? (S)[(ulong)(uint)(TL) * (ulong)(uint)Hkv + hk] : 0.0f)
 #define Q4KI8_PRE_K_LOAD(TL) \
     if ((TL) >= 0) kr8 = vload4(0, (global const uint*)(kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok_k));
@@ -2158,3 +2146,4 @@ kernel void qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g12(Q4KI8_PRE_PARAMS) {
 #undef Q4KI8_PRE_K_STORE
 #undef Q4KI8_PRE_K_LOAD
 #undef Q4KI8_SCALE
+#endif // QWEN4_KV_MANIFOLD_DECODE128_ONLY

@@ -10,6 +10,7 @@
 #include "gemma4_model.hpp"
 #include "hardware_doctor.hpp"
 #include "http_server.hpp"
+#include "spec_adaptive_backoff.hpp"
 #include "structured_speculative.hpp"
 #include "thinking_budget.hpp"
 #include "proto_common.hpp"
@@ -577,6 +578,8 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                     bonus = sampler.sample_one(logits_host.data() + (size_t)k * vocab_size, vocab_size, sp);
                 }
             }
+            xe2::clamp_spec_accepted_tokens(tree.tokens.data() + 1, n_acc, bonus,
+                                            (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
             decode_steps += 1;
             total_drafted += k;
             if (k > 0) spec_rounds += 1;
@@ -772,12 +775,16 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
 
     const auto t_dec0 = now();
     const int k_max = std::min(draft_k, drafter.max_draft());
+    xe2::SpecAdaptiveBackoff spec_backoff;
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         const int remaining = max_tokens - (int)gen.size();
-        int k = std::min(k_max, remaining - 1);
-        k = std::min(k, engine.max_seq_ - pos - 2);
+        int k_cap = std::min(k_max, remaining - 1);
+        k_cap = std::min(k_cap, engine.max_seq_ - pos - 2);
         // Every verify row must share the split-KV bucket of serial decode at its own position (bit-exact rows).
-        while (k > 0 && xe2::Gemma4Engine::decode_bucket(pos + k) != xe2::Gemma4Engine::decode_bucket(pos)) --k;
+        while (k_cap > 0 && xe2::Gemma4Engine::decode_bucket(pos + k_cap) != xe2::Gemma4Engine::decode_bucket(pos)) --k_cap;
+        const bool bo_blocked = (k_cap > 0 && spec_backoff.blocked());
+        const int k = bo_blocked ? 0 : spec_backoff.choose_k(k_cap);
+        if (bo_blocked) spec_backoff.tick();
         int n_acc = 0;
         int bonus = 0;
         if (k <= 0) {
@@ -859,13 +866,10 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
             verify_ms += ms_since(tv);
             total_drafted += k;
             if (k > 0) spec_rounds += 1;
-            if constexpr (!dflash) {
-                if (stop_on_eos) {
-                    const auto end = drafts.begin() + n_acc;
-                    const auto eos = std::find_if(drafts.begin(), end, is_eos);
-                    if (eos != end) n_acc = (int)(eos - drafts.begin()) + 1;
-                }
-            }
+            const int raw_acc = n_acc;
+            xe2::clamp_spec_accepted_tokens(drafts.data(), n_acc, bonus,
+                                            (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
+            spec_backoff.on_round(k, raw_acc);
             total_accepted += n_acc;
         }
         steps += 1;
@@ -1082,6 +1086,8 @@ static int run_llama_session(SerialEngine& engine,
                     bonus = sampler.sample_one(logits_host.data() + (size_t)k * vocab_size, vocab_size, sp);
                 }
             }
+            xe2::clamp_spec_accepted_tokens(tree.tokens.data() + 1, n_acc, bonus,
+                                            (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
             decode_steps += 1;
             total_drafted += k;
             if (k > 0) spec_rounds += 1;
@@ -1279,8 +1285,12 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     std::vector<int> drafts((size_t)k_max + 1), v_toks((size_t)k_max + 1), next_toks((size_t)k_max + 1);
     std::vector<int> accept_hist((size_t)k_max + 1, 0);
     const auto t_dec0 = now();
+    xe2::SpecAdaptiveBackoff spec_backoff;
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
-        const int k = xe2::nemotron_h_dflash_round_k(k_max, max_tokens, (int)gen.size(), engine.max_seq_, pos);
+        const int k_cap = xe2::nemotron_h_dflash_round_k(k_max, max_tokens, (int)gen.size(), engine.max_seq_, pos);
+        const bool bo_blocked = (k_cap > 0 && spec_backoff.blocked());
+        const int k = bo_blocked ? 0 : spec_backoff.choose_k(k_cap);
+        if (bo_blocked) spec_backoff.tick();
         if (k > 0) {
             const auto td = now();
             drafter.propose(cur_tok, pos, k, drafts.data());
@@ -1301,9 +1311,13 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
         int n_acc = 0;
         int bonus = target_choice(0, next_toks.data());
         while (n_acc < k && bonus == drafts[(size_t)n_acc]) {
+            if ((stop_on_eos && is_eos(bonus)) || ((int)gen.size() + n_acc + 1 >= max_tokens)) break;
             ++n_acc;
             bonus = target_choice(n_acc, next_toks.data());
         }
+        const bool matched_stop_draft = (n_acc < k && bonus == drafts[(size_t)n_acc]);
+        xe2::clamp_spec_accepted_tokens(drafts.data(), n_acc, bonus,
+                                        (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
         verify_ms += ms_since(tv);
         const auto tc = now();
         engine.commit_verify(1 + n_acc);
@@ -1311,6 +1325,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
         commit_ms += ms_since(tc);
         rounds += 1;
         if (k > 0) {
+            spec_backoff.on_round(k, n_acc + (matched_stop_draft ? 1 : 0));
             total_drafted += k;
             total_accepted += n_acc;
             accept_hist[(size_t)n_acc] += 1;
@@ -1622,10 +1637,12 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 auto tv1 = std::chrono::steady_clock::now();
                 verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
 
+                const int n_commit = xe2::clamp_spec_accepted_tokens(
+                    draft_toks.data(), n_acc, bonus, (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
                 auto tc0 = std::chrono::steady_clock::now();
-                engine.commit_gdn_state(pos, 1 + n_acc, /*defer=*/true);
+                engine.commit_gdn_state(pos, n_commit, /*defer=*/true);
                 if (live) {
-                    for (int cc = 0; cc < 1 + n_acc; ++cc) live->tokens.push_back(v_toks[cc]);
+                    for (int cc = 0; cc < n_commit; ++cc) live->tokens.push_back(v_toks[cc]);
                 }
                 auto tc1 = std::chrono::steady_clock::now();
                 commit_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
@@ -1729,8 +1746,9 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     bonus = sampler.sample_one(logits_host.data() + (size_t)k * vocab_size, vocab_size, sp);
                 }
             }
-            engine.commit_gdn_state(pos, 1 + n_acc);
-
+            const int n_commit = xe2::clamp_spec_accepted_tokens(
+                tree.tokens.data() + 1, n_acc, bonus, (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
+            engine.commit_gdn_state(pos, n_commit);
             decode_steps += 1;
             total_drafted += k;
             if (k > 0) spec_rounds += 1;
@@ -2085,6 +2103,10 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
         const double ms_v = std::chrono::duration<double, std::milli>(tv_done - tv0).count();
         verify_ms += ms_v;
 
+        const int raw_acc = n_acc;
+        const int n_commit = xe2::clamp_spec_accepted_tokens(
+            draft_toks, n_acc, bonus, (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
+
         decode_steps += 1;
         total_drafted += k;
         if (k > 0) spec_rounds += 1;
@@ -2095,7 +2117,6 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
             if (d < n_acc)  acc_d[d] += 1;
         }
 
-        int n_commit = n_acc + 1;
         auto tc0 = std::chrono::steady_clock::now();
         dflash2.observe_tokens(&bonus, 1);
         engine.commit_gdn_state(pos, n_commit, async_cmt);
@@ -2105,7 +2126,7 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
         commit_ms += ms_c;
 
         if (adaptive) {
-            policy.observe(k, n_acc);
+            policy.observe(k, raw_acc);
             if (graph_records(engine) == rec0) cost.observe(m_ver, ms_v, ms_d + ms_c);
         }
 
@@ -2299,6 +2320,8 @@ static int run_inkling2_session(xe2::Inkling2Engine& engine,
                     bonus = sampler.sample_one(logits_host.data() + (size_t)k * vocab_size, vocab_size, sp);
                 }
             }
+            xe2::clamp_spec_accepted_tokens(tree.tokens.data() + 1, n_acc, bonus,
+                                            (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
             decode_steps += 1;
             total_drafted += k;
             if (k > 0) spec_rounds += 1;
@@ -2437,26 +2460,37 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
     int next_toks[8];
 
     auto t_dec0 = std::chrono::steady_clock::now();
+    xe2::SpecAdaptiveBackoff spec_backoff;
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         int remaining = max_tokens - (int)gen.size();
-        int k = std::min(dspark_k, std::min(7, remaining - 1));
-        if (pos + 1 + k >= engine.max_seq_) {
-            k = std::max(0, engine.max_seq_ - pos - 2);
+        int k_cap = std::min(dspark_k, std::min(7, remaining - 1));
+        if (pos + 1 + k_cap >= engine.max_seq_) {
+            k_cap = std::max(0, engine.max_seq_ - pos - 2);
         }
+        const bool bo_blocked = (k_cap > 0 && spec_backoff.blocked());
+        const int k = bo_blocked ? 0 : spec_backoff.choose_k(k_cap);
+        if (bo_blocked) spec_backoff.tick();
 
         if (k <= 0) {
+            const bool need_taps = (remaining > 1 && pos + 1 < engine.max_seq_);
             auto tv0 = std::chrono::steady_clock::now();
             int next_tok = 0;
             engine.forward_batch(&cur_tok, &pos, 1, &next_tok, false,
-                                 do_sample ? logits_host.data() : nullptr, false, false);
+                                 do_sample ? logits_host.data() : nullptr, false, need_taps);
             auto tv1 = std::chrono::steady_clock::now();
             verify_ms += std::chrono::duration<double, std::milli>(tv1 - tv0).count();
             if (do_sample) next_tok = sampler.sample_one(logits_host.data(), vocab_size, sp);
             decode_steps += 1;
-            pos += 1;
             gen.push_back(next_tok);
             cur_tok = next_tok;
             emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos);
+            if (need_taps && !hit_eos && (int)gen.size() < max_tokens) {
+                auto ti0 = std::chrono::steady_clock::now();
+                dspark.ingest_taps(1, pos);
+                auto ti1 = std::chrono::steady_clock::now();
+                ingest_ms += std::chrono::duration<double, std::milli>(ti1 - ti0).count();
+            }
+            pos += 1;
             continue;
         }
 
@@ -2514,6 +2548,10 @@ static int run_inkling2_dspark_session(xe2::Inkling2Engine& engine,
             auto ts1 = std::chrono::steady_clock::now();
             sample_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
         }
+        const int raw_acc = n_acc;
+        xe2::clamp_spec_accepted_tokens(draft_toks, n_acc, bonus,
+                                        (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
+        spec_backoff.on_round(k, raw_acc);
         decode_steps += 1;
         total_drafted += k;
         if (k > 0) spec_rounds += 1;
@@ -2826,6 +2864,7 @@ public:
         // Sampling needs the whole vocabulary: the GPU top-64 path is exact only for 0 < top_k <= 64.
         bool full_vocab = false;
         xe2::ThinkingBudget thinking_budget;
+        xe2::SpecAdaptiveBackoff mtp_backoff;
         // Chunk split + mid-prompt checkpoints of this job's prefill (Tier-2 prefix cache).
         xe2::Tier2CheckpointPlan tier2;
         xe2::Q4DFlashIngestTracker df_ingest;
@@ -3445,7 +3484,8 @@ private:
                     accepted = verdict.accepted;
                     bonus = verdict.bonus;
                 } else {
-                    for (; accepted < draft.k; ++accepted) {
+                    const int sample_rows = j.thinking_budget.sampleable_rows(tokens.data() + draft.row + 1, draft.k);
+                    for (; accepted < draft.k && accepted < sample_rows; ++accepted) {
                         const int row = draft.row + accepted;
                         const int candidate = tokens[row + 1];
                         const size_t q = (size_t)accepted * draft.selector_k;
@@ -3463,11 +3503,9 @@ private:
                         }
                         if (!match) break;
                     }
-                    if (accepted == draft.k) {
+                    if (accepted == draft.k && accepted < sample_rows) {
                         const int row = draft.row + accepted;
-                        if (j.thinking_budget.must_force_close()) {
-                            bonus = j.thinking_budget.forced_close_token();
-                        } else if (!sp.needs_cpu_selection()) {
+                        if (!sp.needs_cpu_selection()) {
                             bonus = next[row];
                         } else if (j.full_vocab) {
                             bonus = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
@@ -3483,9 +3521,7 @@ private:
                 continue;
             }
 
-            if (!j.req.structured) j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
-            auto& live = slot_live_[j.slot_id];
-            int n_commit = 1 + accepted;
+            const int raw_accepted = accepted;
             {
                 // XE_DFLASH_COMMIT_TO_STOP=0 restores the old behaviour (commit the whole accepted span).
                 static const bool commit_to_stop = [] {
@@ -3493,14 +3529,13 @@ private:
                     return !(e && std::string(e) == "0");
                 }();
                 if (commit_to_stop) {
-                    for (int d = 0; d < accepted; ++d) {
-                        const int token = tokens[draft.row + d + 1];
-                        const bool eos = j.req.stop_on_eos && eos_ids_.count(token) > 0;
-                        const bool length = j.completion_tokens + d + 1 >= j.req.max_tokens;
-                        if (eos || length) { n_commit = d + 1; break; }
-                    }
+                    xe2::clamp_spec_accepted_tokens(tokens.data() + draft.row + 1, accepted, bonus,
+                                                    j.completion_tokens, j.req.max_tokens, j.req.stop_on_eos, eos_ids_);
                 }
             }
+            if (!j.req.structured) j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
+            auto& live = slot_live_[j.slot_id];
+            const int n_commit = 1 + accepted;
             const bool defer = j.dflash && j.dflash->async_commit();
             pending_commits[(size_t)n_pending_commits++] = xe2::Qwen4Engine::CommitSlot{
                 j.slot_id, tokens.data() + draft.row, j.cur_pos, n_commit, draft.row};
@@ -3510,7 +3545,7 @@ private:
                     j.dflash, j.cur_pos, n_commit, draft.row, j.slot_id};
                 ingest_defer = ingest_defer && defer;
                 j.dflash->commit_xedraft_history(j.cur_pos, tokens.data() + draft.row, n_commit);
-                j.dflash_policy.observe(draft.k, accepted);
+                j.dflash_policy.observe(draft.k, raw_accepted);
             }
             if (live.valid) live.tokens.insert(live.tokens.end(), tokens.data() + draft.row,
                                                tokens.data() + draft.row + n_commit);
@@ -3660,7 +3695,16 @@ private:
             tokens[rows] = j.cur_tok;
             const bool do_sample = j.req.sampling.needs_cpu_selection();
             if (j.mtp_ready && j.mtp_primed) {
-                const int k_want = std::min(draft_limit(j), round_k);
+                const int k_cap = std::min(draft_limit(j), round_k);
+                int k_want = k_cap;
+                if (k_cap > 0) {
+                    if (j.mtp_backoff.blocked()) {
+                        j.mtp_backoff.tick();
+                        k_want = 0;
+                    } else {
+                        k_want = j.mtp_backoff.choose_k(k_cap);
+                    }
+                }
                 d0_n_rows[(size_t)i] = (int)j.mtp_last_toks.size();
                 if (k_want > 0) {
                     draft.k = k_want;
@@ -3832,7 +3876,8 @@ private:
                     accepted = verdict.accepted;
                     bonus = verdict.bonus;
                 } else {
-                    for (; accepted < draft.k; ++accepted) {
+                    const int sample_rows = j.thinking_budget.sampleable_rows(tokens.data() + draft.row + 1, draft.k);
+                    for (; accepted < draft.k && accepted < sample_rows; ++accepted) {
                         const int row = draft.row + accepted;
                         const int candidate = tokens[row + 1];
                         bool match = false;
@@ -3858,11 +3903,9 @@ private:
                         }
                         if (!match) break;
                     }
-                    if (accepted == draft.k) {
+                    if (accepted == draft.k && accepted < sample_rows) {
                         const int row = draft.row + accepted;
-                        if (j.thinking_budget.must_force_close()) {
-                            bonus = j.thinking_budget.forced_close_token();
-                        } else if (!do_sample) {
+                        if (!do_sample) {
                             bonus = next[row];
                         } else if (j.full_vocab) {
                             bonus = j.sampler.sample_one(logits + (size_t)row * vocab, vocab, sp);
@@ -3878,7 +3921,11 @@ private:
                 continue;
             }
 
+            const int raw_acc = accepted;
+            xe2::clamp_spec_accepted_tokens(tokens.data() + draft.row + 1, accepted, bonus,
+                                            j.completion_tokens, j.req.max_tokens, j.req.stop_on_eos, eos_ids_);
             if (!j.req.structured) j.thinking_budget.apply_verify(tokens.data() + draft.row + 1, accepted, bonus);
+            if (draft.k > 0) j.mtp_backoff.on_round(draft.k, raw_acc);
             auto& live = slot_live_[j.slot_id];
             const int n_commit = 1 + accepted;
             engine_.select_slot(j.slot_id);
@@ -4594,8 +4641,17 @@ private:
                 engine_.select_slot(j->slot_id);
                 const bool do_sample = j->req.sampling.needs_cpu_selection();
                 int remaining = j->req.max_tokens - j->completion_tokens;
-                const int k_want = std::min({engine_.cfg_.qsa_index().cap_verify_draft(j->cur_pos, mtp_k_),
-                                             remaining - 1, engine_.max_seq_ - j->cur_pos - 2});
+                const int k_cap = std::min({engine_.cfg_.qsa_index().cap_verify_draft(j->cur_pos, mtp_k_),
+                                            remaining - 1, engine_.max_seq_ - j->cur_pos - 2});
+                int k_want = k_cap;
+                if (j->mtp_primed && k_cap > 0) {
+                    if (j->mtp_backoff.blocked()) {
+                        j->mtp_backoff.tick();
+                        k_want = 0;
+                    } else {
+                        k_want = j->mtp_backoff.choose_k(k_cap);
+                    }
+                }
                 // Batched verification saves the target rows per slot. The shared
                 // scratch can still belong to the job that just finished.
                 if (restore_mtp_after_batch && j->mtp_primed)
@@ -4694,14 +4750,16 @@ private:
                     n_acc = verdict.accepted;
                     bonus = verdict.bonus;
                 } else if (!do_sample) {
-                    for (int d = 0; d < k_want; ++d) { if (v_next[d] == draft_toks[d]) ++n_acc; else break; }
-                    bonus = v_next[n_acc];
+                    const int sample_rows = j->thinking_budget.sampleable_rows(draft_toks.data(), k_want);
+                    for (int d = 0; d < k_want && d < sample_rows; ++d) { if (v_next[d] == draft_toks[d]) ++n_acc; else break; }
+                    if (n_acc < sample_rows) bonus = v_next[n_acc];
                 } else if (j->full_vocab) {
                     // Lossless Leviathan/Chen rejection sampling against full-vocab target rows (including penalties & top_k=0).
                     ensure_full_rows(M_ver);
                     engine_.read_all_logits(full_logits.data(), M_ver);
+                    const int sample_rows = j->thinking_budget.sampleable_rows(draft_toks.data(), k_want);
                     bool rejected = false;
-                    for (int d = 0; d < k_want; ++d) {
+                    for (int d = 0; d < k_want && d < sample_rows; ++d) {
                         int repl = 0;
                         const bool ok = (sample_draft && !q_ids[d].empty())
                             ? j->sampler.verify_draft_token_dist(full_logits.data() + (size_t)d * vocab_size, vocab_size,
@@ -4715,13 +4773,14 @@ private:
                             bonus = repl; rejected = true; break;
                         }
                     }
-                    if (!rejected) {
+                    if (!rejected && n_acc < sample_rows) {
                         bonus = j->sampler.sample_one(full_logits.data() + (size_t)k_want * vocab_size, vocab_size, j->req.sampling);
                     }
                 } else {
                     engine_.read_topk_logits(M_ver, 64, topk_vals.data(), topk_idxs.data());
+                    const int sample_rows = j->thinking_budget.sampleable_rows(draft_toks.data(), k_want);
                     bool rejected = false;
-                    for (int d = 0; d < k_want; ++d) {
+                    for (int d = 0; d < k_want && d < sample_rows; ++d) {
                         int repl = 0;
                         if (j->sampler.verify_draft_token_dist_topk(topk_vals.data() + (size_t)d * 64,
                                                                     topk_idxs.data() + (size_t)d * 64, 64,
@@ -4732,20 +4791,25 @@ private:
                             bonus = repl; rejected = true; break;
                         }
                     }
-                    if (!rejected) {
+                    if (!rejected && n_acc < sample_rows) {
                         bonus = j->sampler.sample_from_topk(topk_vals.data() + (size_t)k_want * 64,
                                                             topk_idxs.data() + (size_t)k_want * 64, 64, j->req.sampling);
                     }
                 }
+                const int raw_acc = n_acc;
+                xe2::clamp_spec_accepted_tokens(draft_toks.data(), n_acc, bonus,
+                                                j->completion_tokens, j->req.max_tokens, j->req.stop_on_eos, eos_ids_);
                 if (!j->req.structured) j->thinking_budget.apply_verify(draft_toks.data(), n_acc, bonus);
+                j->mtp_backoff.on_round(k_want, raw_acc);
                 accept_phase.reset();
-                engine_.commit_verify(v_toks.data(), j->cur_pos, 1 + n_acc, /*defer=*/true);
+                const int n_commit = 1 + n_acc;
+                engine_.commit_verify(v_toks.data(), j->cur_pos, n_commit, /*defer=*/true);
                 j->spec_drafted += k_want;
                 j->spec_accepted += n_acc;
                 if (k_want > 0) j->spec_rounds += 1;
                 if (slot_live_[(size_t)j->slot_id].valid) {
                     auto& stoks = slot_live_[(size_t)j->slot_id].tokens;
-                    for (int cc = 0; cc < 1 + n_acc; ++cc) stoks.push_back(v_toks[cc]);
+                    for (int cc = 0; cc < n_commit; ++cc) stoks.push_back(v_toks[cc]);
                 }
                 j->mtp_last_toks.clear(); j->mtp_last_pos.clear();
                 bool done_job = false;
@@ -5191,6 +5255,7 @@ static int run_qwen4_session(EngineT& engine,
     bool have_prefill_mtp_h = use_mtp;
     std::vector<int> last_accepted_toks;
     std::vector<int> last_accepted_pos;
+    xe2::SpecAdaptiveBackoff mtp_backoff;
 
     xe2::host_profile_reset();
     auto t_dec0 = std::chrono::steady_clock::now();
@@ -5246,8 +5311,17 @@ static int run_qwen4_session(EngineT& engine,
                 continue;
             }
         }
-        const int k_want = use_mtp ? std::min({engine.cfg_.qsa_index().cap_verify_draft(pos, mtp_k),
-                                               remaining - 1, engine.max_seq_ - pos - 2}) : 0;
+        const int k_cap = use_mtp ? std::min({engine.cfg_.qsa_index().cap_verify_draft(pos, mtp_k),
+                                              remaining - 1, engine.max_seq_ - pos - 2}) : 0;
+        int k_want = k_cap;
+        if (k_cap > 0 && !have_prefill_mtp_h) {
+            if (mtp_backoff.blocked()) {
+                mtp_backoff.tick();
+                k_want = 0;
+            } else {
+                k_want = mtp_backoff.choose_k(k_cap);
+            }
+        }
         if (k_want > 0) {
             auto td0 = std::chrono::steady_clock::now();
             std::vector<int> draft_toks(k_want);
@@ -5405,10 +5479,15 @@ static int run_qwen4_session(EngineT& engine,
 
             // Commit the (1 + n_acc) accepted input tokens to PLE conv ring, GDN S_state & token_history_!
             auto tc0 = std::chrono::steady_clock::now();
+            const int raw_acc = n_acc;
+            xe2::clamp_spec_accepted_tokens(draft_toks.data(), n_acc, bonus,
+                                            (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
             if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
-            engine.commit_verify(v_toks.data(), pos, 1 + n_acc, /*defer=*/true);
+            mtp_backoff.on_round(k_want, raw_acc);
+            const int n_commit = 1 + n_acc;
+            engine.commit_verify(v_toks.data(), pos, n_commit, /*defer=*/true);
             if (live_state && live_state->valid) {
-                for (int cc = 0; cc < 1 + n_acc; ++cc) live_state->tokens.push_back(v_toks[cc]);
+                for (int cc = 0; cc < n_commit; ++cc) live_state->tokens.push_back(v_toks[cc]);
             }
             auto tc1 = std::chrono::steady_clock::now();
             commit_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
@@ -6151,10 +6230,13 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                          feedback.num_draft, feedback.num_accepted, feedback.verify_ms, feedback.unique_experts);
         }
 
+        xe2::clamp_spec_accepted_tokens(draft_toks.data(), n_acc, bonus,
+                                        (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
         if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
-        engine.commit_verify(v_toks.data(), pos, 1 + n_acc, defer);
-        df.ingest_context(pos, 1 + n_acc, 0, defer); // taps of the committed verify rows 0..n_acc (recorded for 1..16!)
-        df.commit_xedraft_history(pos, v_toks.data(), 1 + n_acc);
+        const int n_commit = 1 + n_acc;
+        engine.commit_verify(v_toks.data(), pos, n_commit, defer);
+        df.ingest_context(pos, n_commit, 0, defer); // taps of the committed verify rows 0..n_acc (recorded for 1..16!)
+        df.commit_xedraft_history(pos, v_toks.data(), n_commit);
 
         // Update suffix index (~1 us) and IMMEDIATELY submit the next step's propose_submit() onto the
         // replay queue BEFORE CPU token emission / SSE streaming / live_state bookkeeping so GPU
@@ -7076,9 +7158,14 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
                 const float* bonus_row = logits_all.data() + (size_t)k_got * vocab;
                 next_tok = do_sample ? sampler.sample_one(bonus_row, vocab, sp) : tgt_of(k_got);
             }
+            const auto clamped = xe2::clamp_spec_accepted(
+                draft_toks.data(), n_draft_acc, next_tok, (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
+            n_draft_acc = clamped.accepted;
+            next_tok = clamped.bonus;
+            if (clamped.clamped) rejected = false;
             total_accepted += n_draft_acc;
             if (used_hist) suffix_accepted += n_draft_acc;
-            const int n_acc_step = n_draft_acc + 1;
+            const int n_acc_step = clamped.n_commit;
             pipe.rollback(pos + n_acc_step);
             kv_tokens.push_back(tok);
             for (int j = 0; j < n_draft_acc; ++j) kv_tokens.push_back(draft_toks[(size_t)j]);
@@ -7187,7 +7274,7 @@ static void print_usage() {
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
         "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
-        "           [--dspark N (Inkling-2 1..7; DeepSeek-V4.1 0..15)] [--suffix-draft 1..15] [--prefill-chunk N (DeepSeek-V4.1 up to 49152; GLM-5.3 up to 32768; Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-cpu-cold auto|on|off] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--no-think]\n"
+        "           [--dspark N (Inkling-2 1..7; DeepSeek-V4.1 0..15)] [--suffix-draft 1..15] [--prefill-chunk N (DeepSeek-V4.1 up to 49152; GLM-5.3 up to 32768; Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-cpu-cold auto|on|off] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--thinking-budget-message <text|default|none>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
@@ -7634,6 +7721,7 @@ static int run_main(int argc, char** original_argv) {
     bool cli_effort_explicit = false;
     bool cli_effort_medium = false;
     int thinking_token_budget = -1;
+    std::string thinking_budget_message;
     bool prefix_cache_enabled = true;
     bool prefix_cache_asked = false;  // --prefix-cache given (and not undone by a later --no-prefix-cache)
     bool check_updates = true;
@@ -7911,6 +7999,9 @@ static int run_main(int argc, char** original_argv) {
                 cli_effort_explicit = true;
                 cli_effort_medium = false;
             }
+        }
+        else if (a == "--thinking-budget-message") {
+            thinking_budget_message = xe2::normalize_thinking_budget_message(next_val(a, i));
         }
         else if (a == "--reasoning-effort" || a == "--thinking") {
             std::string val = next_val(a, i);
@@ -8784,7 +8875,7 @@ static int run_main(int argc, char** original_argv) {
             xe2::ThinkingBudget tb;
             std::string err;
             if (!request_thinking_budget(tok, model_type, tok.prompt_reasoning(model_type, prompt), thinking_token_budget,
-                                         /*path_enforces=*/true, tb, err))
+                                         /*path_enforces=*/true, tb, err, -1, thinking_budget_message))
                 throw std::invalid_argument("--thinking-token-budget: " + err);
             if (tb.enabled()) io.thinking_budget = std::make_shared<xe2::ThinkingBudget>(tb);
         }
@@ -8925,6 +9016,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.default_thinking = enable_thinking;
             hcfg.default_reasoning_effort = default_reasoning_effort;
             hcfg.default_thinking_token_budget = thinking_token_budget;
+            hcfg.default_thinking_budget_message = thinking_budget_message;
             hcfg.thinking_budget_enforced = true;
             hcfg.api_key = api_key;
             hcfg.idle_exit_seconds = idle_exit_seconds;
@@ -9095,6 +9187,7 @@ static int run_main(int argc, char** original_argv) {
             hc.default_thinking = enable_thinking;
             hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
             hc.default_thinking_token_budget = thinking_token_budget;
+            hc.default_thinking_budget_message = thinking_budget_message;
             hc.thinking_budget_enforced = true;
             hc.api_key = api_key;
             hc.idle_exit_seconds = idle_exit_seconds;
@@ -9209,6 +9302,7 @@ static int run_main(int argc, char** original_argv) {
             hc.default_thinking = enable_thinking;
             hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
             hc.default_thinking_token_budget = thinking_token_budget;
+            hc.default_thinking_budget_message = thinking_budget_message;
             hc.thinking_budget_enforced = true;
             hc.api_key = api_key;
             hc.idle_exit_seconds = idle_exit_seconds;
@@ -9325,6 +9419,7 @@ static int run_main(int argc, char** original_argv) {
         hc.default_effort_explicit = hc.default_thinking && cli_effort_explicit;
         hc.default_effort_medium = hc.default_thinking && cli_effort_medium;
         hc.default_thinking_token_budget = thinking_token_budget;
+        hc.default_thinking_budget_message = thinking_budget_message;
         hc.api_key = api_key;
         hc.idle_exit_seconds = idle_exit_seconds;
         hc.version = XE_SERVE_VERSION;
@@ -9881,14 +9976,27 @@ static int run_main(int argc, char** original_argv) {
             // One sequence: KV for max_seq and the Mamba state are allocated with the engine, so max_seq is the whole
             // admission limit (prepare_openai_request refuses a longer prompt with HTTP 400). Each request starts at
             // position 0, which clears the recurrent state; no prefix cache (prefix_cache stays false).
+            std::unique_ptr<xe2::NemotronHDFlashDrafter> drafter;
+            if (!dflash_dir.empty()) {
+                drafter = std::make_unique<xe2::NemotronHDFlashDrafter>(engine, kernel_dir, dflash_dir);
+            }
             auto hcfg = make_http_cfg();
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             hcfg.thinking_budget_enforced = true;
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
-                run_llama_session(engine, req.prompt_ids, chunk, req.max_tokens, 0, req.stop_on_eos, eos_ids,
-                                  req.sampling, "", io);
+                const char* bypass = drafter
+                    ? xe2::nemotron_h_dflash_bypass(req.sampling.reports_logprobs(), false, io.structured,
+                                                    io.thinking_budget != nullptr)
+                    : "disabled";
+                if (drafter && !bypass) {
+                    run_nemotron_h_dflash_session(engine, *drafter, req.prompt_ids, chunk, req.max_tokens, dflash_k,
+                                                  req.stop_on_eos, eos_ids, req.sampling, io);
+                } else {
+                    run_llama_session(engine, req.prompt_ids, chunk, req.max_tokens, 0, req.stop_on_eos, eos_ids,
+                                      req.sampling, "", io);
+                }
                 return st;
             });
         }
