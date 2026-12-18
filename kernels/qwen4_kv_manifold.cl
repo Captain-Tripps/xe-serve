@@ -5,12 +5,13 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_char : enable
-// Qwen4 QSA ManifoldKV cache (--kv-quant manifold_2b|manifold_3b|manifold_4b|manifold_5b), head_dim 256.
+// Qwen4 QSA ManifoldKV cache (--kv-quant manifold_2b|manifold_s4d2b|manifold_3b|manifold_4b|manifold_5b), head_dim 256.
 //
 // Features (all zero-overhead in rotated domain):
 //   - 0-byte Cauchy-Schwarz preconditioning from (q_norm_w, k_norm_w), pair-shared on RoPE dims 0..63
 //   - Orthonormal in-register FWHT-256 (scale 1/16, self-inverse, zero SLM)
 //   - Exact symmetric N(0, 1) Lloyd-Max codebooks for 2, 3, 4, and 5 bits (64/96/128/160 B + 4 B FP32 scale)
+//   - Signed-4D 16-shape (S4D-2b) 2-bit vector quantizer (64 B + 4 B scale; 1-to-1 Xe2 16-lane subgroup shuffle, 0 SLM)
 //   - Asymmetric optimal scaling: Key exact projection s_k* = ||y||^2 / <c, y>, Value OLS s_v = <c, y> / ||c||^2
 //   - Exact 4-token rotated BF16 attention sinks (pos 0..3) in k_sink / v_sink ([4, Hkv, 256] BF16)
 
@@ -25,6 +26,27 @@ inline ushort f32_to_bf16(float f) {
 
 constant float kMfCb2[4] = {
     -1.5104176f, -0.4527800f, 0.4527800f, 1.5104176f
+};
+
+// Signed-4D 16-shape (S4D-2b) positive-orthant 4D codebook: 16 shapes fit 1-to-1 in Xe2 SG16 lanes.
+// Byte layout: (sign_bits << 4) | shape_idx (bit 4+j = 1 iff coord j < 0). Exact 2.00 bpw.
+constant float4 kMfS4dShapes[16] = {
+    (float4)(0.3606643f, 0.3606643f, 0.3606643f, 0.3606643f), // 0:  orbit 0
+    (float4)(1.1860672f, 0.4364638f, 0.4364638f, 0.4364638f), // 1:  orbit 1 (0)
+    (float4)(0.4364638f, 1.1860672f, 0.4364638f, 0.4364638f), // 2:  orbit 1 (1)
+    (float4)(0.4364638f, 0.4364638f, 1.1860672f, 0.4364638f), // 3:  orbit 1 (2)
+    (float4)(0.4364638f, 0.4364638f, 0.4364638f, 1.1860672f), // 4:  orbit 1 (3)
+    (float4)(1.4812199f, 1.4812199f, 0.5284678f, 0.5284678f), // 5:  orbit 2 (0,1)
+    (float4)(1.4812199f, 0.5284678f, 1.4812199f, 0.5284678f), // 6:  orbit 2 (0,2)
+    (float4)(1.4812199f, 0.5284678f, 0.5284678f, 1.4812199f), // 7:  orbit 2 (0,3)
+    (float4)(0.5284678f, 1.4812199f, 1.4812199f, 0.5284678f), // 8:  orbit 2 (1,2)
+    (float4)(0.5284678f, 1.4812199f, 0.5284678f, 1.4812199f), // 9:  orbit 2 (1,3)
+    (float4)(0.5284678f, 0.5284678f, 1.4812199f, 1.4812199f), // 10: orbit 2 (2,3)
+    (float4)(2.3034594f, 0.5920911f, 0.5920911f, 0.5920911f), // 11: orbit 3 (0)
+    (float4)(0.5920911f, 2.3034594f, 0.5920911f, 0.5920911f), // 12: orbit 3 (1)
+    (float4)(0.5920911f, 0.5920911f, 2.3034594f, 0.5920911f), // 13: orbit 3 (2)
+    (float4)(0.5920911f, 0.5920911f, 0.5920911f, 2.3034594f), // 14: orbit 3 (3)
+    (float4)(1.4932555f, 1.4932555f, 1.4932555f, 1.4932555f)  // 15: orbit 4
 };
 
 constant float kMfCb3[8] = {
@@ -164,38 +186,36 @@ inline float q4mf_dot8(float8 a, float8 b) {
     return s;
 }
 
-// Fast bank-conflict-free 2-element packed-BF16 SLM LUT decoders for decode kernels (8 SGs cooperatively fill).
-// Each SLM read decodes 2 elements at once (half the SLM reads of 1-element LUTs; zero dynamic shuffles).
+// Zero-SLM 16-lane subgroup-shuffle LUTs for 2b (1 GRF/lane) and S4D-2b (2 GRFs/lane);
+// bank-conflict-free 2-element packed-BF16 SLM LUT decoders for 3b/4b/5b (8 SGs cooperatively fill).
 #define Q4MF_DEC_LUT_DECL_2(DLUT) \
-    local uint DLUT[256] __attribute__((aligned(64))); \
-    { \
-        const ushort _c0 = f32_to_bf16(kMfCb2[(sg * 2 + 0) & 3]); \
-        const ushort _c1 = f32_to_bf16(kMfCb2[(sg * 2 + 0) >> 2]); \
-        const ushort _c2 = f32_to_bf16(kMfCb2[(sg * 2 + 1) & 3]); \
-        const ushort _c3 = f32_to_bf16(kMfCb2[(sg * 2 + 1) >> 2]); \
-        intel_sub_group_block_write2((DLUT) + sg * 32, (uint2)((uint)_c0 | ((uint)_c1 << 16), (uint)_c2 | ((uint)_c3 << 16))); \
-    }
+    const uint DLUT = (uint)f32_to_bf16(kMfCb2[lane & 3]) | ((uint)f32_to_bf16(kMfCb2[lane >> 2]) << 16);
+#define Q4MF_DEC_LUT_DECL_s4d2(DLUT) \
+    const uint2 DLUT = (uint2)( \
+        (uint)f32_to_bf16(kMfS4dShapes[lane].x) | ((uint)f32_to_bf16(kMfS4dShapes[lane].y) << 16), \
+        (uint)f32_to_bf16(kMfS4dShapes[lane].z) | ((uint)f32_to_bf16(kMfS4dShapes[lane].w) << 16));
 #define Q4MF_DEC_LUT_DECL_3(DLUT) \
     local uint DLUT[1024] __attribute__((aligned(64))); \
     { \
         const ushort _cb = f32_to_bf16(kMfCb3[lane & 7]); \
-        const int _b0 = sg * 8; \
-        intel_sub_group_block_write8((DLUT) + sg * 128, (uint8)( \
-            (uint)sub_group_broadcast(_cb, ((_b0+0) & 3) | (((_b0+0) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+0) >> 2) & 3) | (((_b0+0) >> 3) & 4)) << 16), \
-            (uint)sub_group_broadcast(_cb, ((_b0+1) & 3) | (((_b0+1) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+1) >> 2) & 3) | (((_b0+1) >> 3) & 4)) << 16), \
-            (uint)sub_group_broadcast(_cb, ((_b0+2) & 3) | (((_b0+2) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+2) >> 2) & 3) | (((_b0+2) >> 3) & 4)) << 16), \
-            (uint)sub_group_broadcast(_cb, ((_b0+3) & 3) | (((_b0+3) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+3) >> 2) & 3) | (((_b0+3) >> 3) & 4)) << 16), \
-            (uint)sub_group_broadcast(_cb, ((_b0+4) & 3) | (((_b0+4) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+4) >> 2) & 3) | (((_b0+4) >> 3) & 4)) << 16), \
-            (uint)sub_group_broadcast(_cb, ((_b0+5) & 3) | (((_b0+5) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+5) >> 2) & 3) | (((_b0+5) >> 3) & 4)) << 16), \
-            (uint)sub_group_broadcast(_cb, ((_b0+6) & 3) | (((_b0+6) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+6) >> 2) & 3) | (((_b0+6) >> 3) & 4)) << 16), \
-            (uint)sub_group_broadcast(_cb, ((_b0+7) & 3) | (((_b0+7) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+7) >> 2) & 3) | (((_b0+7) >> 3) & 4)) << 16))); \
+        const int _nsg = (int)get_num_sub_groups(); \
+        for (int _r = sg; _r < 8; _r += _nsg) { \
+            const int _b0 = _r * 8; \
+            intel_sub_group_block_write8((DLUT) + _r * 128, (uint8)( \
+                (uint)sub_group_broadcast(_cb, ((_b0+0) & 3) | (((_b0+0) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+0) >> 2) & 3) | (((_b0+0) >> 3) & 4)) << 16), \
+                (uint)sub_group_broadcast(_cb, ((_b0+1) & 3) | (((_b0+1) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+1) >> 2) & 3) | (((_b0+1) >> 3) & 4)) << 16), \
+                (uint)sub_group_broadcast(_cb, ((_b0+2) & 3) | (((_b0+2) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+2) >> 2) & 3) | (((_b0+2) >> 3) & 4)) << 16), \
+                (uint)sub_group_broadcast(_cb, ((_b0+3) & 3) | (((_b0+3) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+3) >> 2) & 3) | (((_b0+3) >> 3) & 4)) << 16), \
+                (uint)sub_group_broadcast(_cb, ((_b0+4) & 3) | (((_b0+4) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+4) >> 2) & 3) | (((_b0+4) >> 3) & 4)) << 16), \
+                (uint)sub_group_broadcast(_cb, ((_b0+5) & 3) | (((_b0+5) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+5) >> 2) & 3) | (((_b0+5) >> 3) & 4)) << 16), \
+                (uint)sub_group_broadcast(_cb, ((_b0+6) & 3) | (((_b0+6) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+6) >> 2) & 3) | (((_b0+6) >> 3) & 4)) << 16), \
+                (uint)sub_group_broadcast(_cb, ((_b0+7) & 3) | (((_b0+7) >> 2) & 4)) | ((uint)sub_group_broadcast(_cb, (((_b0+7) >> 2) & 3) | (((_b0+7) >> 3) & 4)) << 16))); \
+        } \
     }
 #define Q4MF_DEC_LUT_FILL16(DLUT, CB_VAL) \
     local uint DLUT[4096] __attribute__((aligned(64))); \
     { \
         const ushort _cb = f32_to_bf16(CB_VAL); \
-        const uint _hi0 = (uint)sub_group_broadcast(_cb, sg * 2) << 16; \
-        const uint _hi1 = (uint)sub_group_broadcast(_cb, sg * 2 + 1) << 16; \
         const uint _l0 = (uint)sub_group_broadcast(_cb, 0),  _l1 = (uint)sub_group_broadcast(_cb, 1); \
         const uint _l2 = (uint)sub_group_broadcast(_cb, 2),  _l3 = (uint)sub_group_broadcast(_cb, 3); \
         const uint _l4 = (uint)sub_group_broadcast(_cb, 4),  _l5 = (uint)sub_group_broadcast(_cb, 5); \
@@ -204,10 +224,15 @@ inline float q4mf_dot8(float8 a, float8 b) {
         const uint _la = (uint)sub_group_broadcast(_cb, 10), _lb = (uint)sub_group_broadcast(_cb, 11); \
         const uint _lc = (uint)sub_group_broadcast(_cb, 12), _ld = (uint)sub_group_broadcast(_cb, 13); \
         const uint _le = (uint)sub_group_broadcast(_cb, 14), _lf = (uint)sub_group_broadcast(_cb, 15); \
-        intel_sub_group_block_write8((DLUT) + (sg * 2 + 0) * 256,       (uint8)(_l0|_hi0, _l1|_hi0, _l2|_hi0, _l3|_hi0, _l4|_hi0, _l5|_hi0, _l6|_hi0, _l7|_hi0)); \
-        intel_sub_group_block_write8((DLUT) + (sg * 2 + 0) * 256 + 128, (uint8)(_l8|_hi0, _l9|_hi0, _la|_hi0, _lb|_hi0, _lc|_hi0, _ld|_hi0, _le|_hi0, _lf|_hi0)); \
-        intel_sub_group_block_write8((DLUT) + (sg * 2 + 1) * 256,       (uint8)(_l0|_hi1, _l1|_hi1, _l2|_hi1, _l3|_hi1, _l4|_hi1, _l5|_hi1, _l6|_hi1, _l7|_hi1)); \
-        intel_sub_group_block_write8((DLUT) + (sg * 2 + 1) * 256 + 128, (uint8)(_l8|_hi1, _l9|_hi1, _la|_hi1, _lb|_hi1, _lc|_hi1, _ld|_hi1, _le|_hi1, _lf|_hi1)); \
+        const int _nsg = (int)get_num_sub_groups(); \
+        for (int _r = sg; _r < 8; _r += _nsg) { \
+            const uint _hi0 = (uint)sub_group_broadcast(_cb, _r * 2) << 16; \
+            const uint _hi1 = (uint)sub_group_broadcast(_cb, _r * 2 + 1) << 16; \
+            intel_sub_group_block_write8((DLUT) + (_r * 2 + 0) * 256,       (uint8)(_l0|_hi0, _l1|_hi0, _l2|_hi0, _l3|_hi0, _l4|_hi0, _l5|_hi0, _l6|_hi0, _l7|_hi0)); \
+            intel_sub_group_block_write8((DLUT) + (_r * 2 + 0) * 256 + 128, (uint8)(_l8|_hi0, _l9|_hi0, _la|_hi0, _lb|_hi0, _lc|_hi0, _ld|_hi0, _le|_hi0, _lf|_hi0)); \
+            intel_sub_group_block_write8((DLUT) + (_r * 2 + 1) * 256,       (uint8)(_l0|_hi1, _l1|_hi1, _l2|_hi1, _l3|_hi1, _l4|_hi1, _l5|_hi1, _l6|_hi1, _l7|_hi1)); \
+            intel_sub_group_block_write8((DLUT) + (_r * 2 + 1) * 256 + 128, (uint8)(_l8|_hi1, _l9|_hi1, _la|_hi1, _lb|_hi1, _lc|_hi1, _ld|_hi1, _le|_hi1, _lf|_hi1)); \
+        } \
     }
 #define Q4MF_DEC_LUT_DECL_4(DLUT) Q4MF_DEC_LUT_FILL16(DLUT, kMfCb4[lane])
 #define Q4MF_DEC_LUT_DECL_5(DLUT) Q4MF_DEC_LUT_FILL16(DLUT, kMfCb5[16 + lane])
@@ -221,13 +246,26 @@ inline float8 q4mf_bf16pairs_to_f8(uint p0, uint p1, uint p2, uint p3) {
     );
 }
 
-inline float8 q4mf_dec8_2b(uint u16, const local uint* dlut, int lane) {
+inline float8 q4mf_dec8_2b(uint u16, uint dlut, int lane) {
+    (void)lane;
     return q4mf_bf16pairs_to_f8(
-        dlut[((u16 << 4) & 0xF0u) + lane],
-        dlut[(u16 & 0xF0u) + lane],
-        dlut[((u16 >> 4) & 0xF0u) + lane],
-        dlut[((u16 >> 8) & 0xF0u) + lane]
+        intel_sub_group_shuffle(dlut, (u16 >>  0) & 15u),
+        intel_sub_group_shuffle(dlut, (u16 >>  4) & 15u),
+        intel_sub_group_shuffle(dlut, (u16 >>  8) & 15u),
+        intel_sub_group_shuffle(dlut, (u16 >> 12) & 15u)
     );
+}
+inline uint2 q4mf_dec4_s4d2_u2(uint b, uint2 sh_lut) {
+    const uint s = b & 15u;
+    const uint p0 = intel_sub_group_shuffle(sh_lut.x, s) | ((b << 11) & 0x8000u) | ((b << 26) & 0x80000000u);
+    const uint p1 = intel_sub_group_shuffle(sh_lut.y, s) | ((b <<  9) & 0x8000u) | ((b << 24) & 0x80000000u);
+    return (uint2)(p0, p1);
+}
+inline float8 q4mf_dec8_s4d2b(uint u16, uint2 sh_lut, int lane) {
+    (void)lane;
+    const uint2 a = q4mf_dec4_s4d2_u2(u16 & 255u, sh_lut);
+    const uint2 b = q4mf_dec4_s4d2_u2((u16 >> 8) & 255u, sh_lut);
+    return q4mf_bf16pairs_to_f8(a.x, a.y, b.x, b.y);
 }
 inline float8 q4mf_dec8_4b(uint u32, const local uint* dlut, int lane) {
     return q4mf_bf16pairs_to_f8(
@@ -269,13 +307,21 @@ inline uint q4mf_dec_k_5b_s(uint m_byte, uint s_bits, int j, const local uint* l
 }
 
 // Extract lane's two 8-element blocks from a staged SLM row (planar 2+1 for 3b, 4+1 sign-mag for 5b).
-inline void q4mf_slm_unpack_k_2b(const local uint* row, int lane, const local uint* dlut, float8* out0, float8* out1) {
+inline void q4mf_slm_unpack_k_2b(const local uint* row, int lane, uint dlut, float8* out0, float8* out1) {
     const ushort2 p = intel_sub_group_block_read_us2((const local ushort*)row);
     *out0 = q4mf_dec8_2b((uint)p.s0, dlut, lane);
     *out1 = q4mf_dec8_2b((uint)p.s1, dlut, lane);
 }
-inline void q4mf_slm_unpack_v_2b(const local uint* row, int lane, const local uint* dlut, float8* out0, float8* out1) {
+inline void q4mf_slm_unpack_v_2b(const local uint* row, int lane, uint dlut, float8* out0, float8* out1) {
     q4mf_slm_unpack_k_2b(row, lane, dlut, out0, out1);
+}
+inline void q4mf_slm_unpack_k_s4d2b(const local uint* row, int lane, uint2 dlut, float8* out0, float8* out1) {
+    const ushort2 p = intel_sub_group_block_read_us2((const local ushort*)row);
+    *out0 = q4mf_dec8_s4d2b((uint)p.s0, dlut, lane);
+    *out1 = q4mf_dec8_s4d2b((uint)p.s1, dlut, lane);
+}
+inline void q4mf_slm_unpack_v_s4d2b(const local uint* row, int lane, uint2 dlut, float8* out0, float8* out1) {
+    q4mf_slm_unpack_k_s4d2b(row, lane, dlut, out0, out1);
 }
 inline void q4mf_slm_unpack_k_3b(const local uint* row, int lane, const local uint* dlut, float8* out0, float8* out1) {
     const local uchar* rb = (const local uchar*)row;
@@ -318,7 +364,7 @@ inline void q4mf_slm_unpack_v_5b(const local uint* row, int lane, const local ui
     *out1 = q4mf_dec8_5b_ms(m1, (uint)s1, dlut, lane);
 }
 
-inline void q4mf_unpack_kv_2b(global const uchar* kp, global const uchar* vp, int lane, const local uint* dlut,
+inline void q4mf_unpack_kv_2b(global const uchar* kp, global const uchar* vp, int lane, uint dlut,
                               float8* kf0, float8* kf1, float8* vf0, float8* vf1) {
     const ushort2 pk = intel_sub_group_block_read_us2((global const ushort*)kp);
     const ushort2 pv = intel_sub_group_block_read_us2((global const ushort*)vp);
@@ -326,6 +372,15 @@ inline void q4mf_unpack_kv_2b(global const uchar* kp, global const uchar* vp, in
     *kf1 = q4mf_dec8_2b((uint)pk.s1, dlut, lane);
     *vf0 = q4mf_dec8_2b((uint)pv.s0, dlut, lane);
     *vf1 = q4mf_dec8_2b((uint)pv.s1, dlut, lane);
+}
+inline void q4mf_unpack_kv_s4d2b(global const uchar* kp, global const uchar* vp, int lane, uint2 dlut,
+                                 float8* kf0, float8* kf1, float8* vf0, float8* vf1) {
+    const ushort2 pk = intel_sub_group_block_read_us2((global const ushort*)kp);
+    const ushort2 pv = intel_sub_group_block_read_us2((global const ushort*)vp);
+    *kf0 = q4mf_dec8_s4d2b((uint)pk.s0, dlut, lane);
+    *kf1 = q4mf_dec8_s4d2b((uint)pk.s1, dlut, lane);
+    *vf0 = q4mf_dec8_s4d2b((uint)pv.s0, dlut, lane);
+    *vf1 = q4mf_dec8_s4d2b((uint)pv.s1, dlut, lane);
 }
 inline void q4mf_unpack_kv_3b(global const uchar* kp, global const uchar* vp, int lane, const local uint* dlut,
                               float8* kf0, float8* kf1, float8* vf0, float8* vf1) {
@@ -599,10 +654,15 @@ inline void q4mf_partial_rope(
 }
 
 // SLM stride in uints (padded by +2 for unaligned 3b/5b word shifts) & cooperative global load/stage macros.
-#define Q4MF_SLM_UINTS_2 20
-#define Q4MF_SLM_UINTS_3 24
-#define Q4MF_SLM_UINTS_4 36
-#define Q4MF_SLM_UINTS_5 40
+#define Q4MF_SLM_UINTS_2    20
+#define Q4MF_SLM_UINTS_s4d2 20
+#define Q4MF_SLM_UINTS_3    24
+#define Q4MF_SLM_UINTS_4    36
+#define Q4MF_SLM_UINTS_5    40
+
+#define Q4MF_ISSUE_s4d2 Q4MF_ISSUE_2
+#define Q4MF_STAGE_s4d2 Q4MF_STAGE_2
+#define Q4MF_STAGE_TO_s4d2 Q4MF_STAGE_TO_2
 
 #define Q4MF_ISSUE_2(SO, K_IN0, K_IN1, K_IN2, V_IN0, V_IN1, V_IN2) \
     const uint K_IN0 = intel_sub_group_block_read((global const uint*)(K_cache + (SO) * 64)); \
@@ -693,14 +753,13 @@ inline uint q4mf_pre_tile_mask(const int J, const int tl, const int is_sparse, c
     return am;
 }
 
-// Per-bit-width aligned/coalesced global load, bank-conflict-free SLM LUT & unpack macros for XMX prefill.
+// Per-bit-width aligned/coalesced global load, zero-SLM (2b/s4d2) or SLM (3b/4b/5b) LUT & unpack macros for XMX prefill.
 #define Q4MF_LUT_DECL_2(LUT, LID) \
-    local uint LUT[256] __attribute__((aligned(64))); \
-    { \
-        const uint _v = (uint)f32_to_bf16(kMfCb2[sg & 3]) | ((uint)f32_to_bf16(kMfCb2[(sg >> 2) & 3]) << 16); \
-        intel_sub_group_block_write((LUT) + sg * 16, _v); \
-    } \
-    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint LUT = (uint)f32_to_bf16(kMfCb2[lane & 3]) | ((uint)f32_to_bf16(kMfCb2[lane >> 2]) << 16);
+#define Q4MF_LUT_DECL_s4d2(LUT, LID) \
+    const uint2 LUT = (uint2)( \
+        (uint)f32_to_bf16(kMfS4dShapes[lane].x) | ((uint)f32_to_bf16(kMfS4dShapes[lane].y) << 16), \
+        (uint)f32_to_bf16(kMfS4dShapes[lane].z) | ((uint)f32_to_bf16(kMfS4dShapes[lane].w) << 16));
 #define Q4MF_LUT_DECL_3(LUT, LID) \
     local uint LUT[1024] __attribute__((aligned(64))); \
     { \
@@ -772,13 +831,37 @@ inline uint q4mf_pre_tile_mask(const int J, const int tl, const int is_sparse, c
 #define Q4MF_PRE_K_DECL_2(SG) uint kr = 0u; global const uchar* kc = k_cache + (long)hk * 64 + (SG) * 4;
 #define Q4MF_PRE_K_LOAD_2(TL) if ((TL) >= 4) kr = *((global const uint*)(kc + (ulong)(uint)(TL) * (ulong)(uint)kv_tok));
 #define Q4MF_PRE_K_STORE_2(KDST, TL_K, LUT) Q4MF_PRE_K_STORE_IMPL(KDST, TL_K, ((uint8)( \
-    (LUT)[((kr <<  4) & 0xF0u) + lane], (LUT)[( kr        & 0xF0u) + lane], (LUT)[((kr >>  4) & 0xF0u) + lane], (LUT)[((kr >>  8) & 0xF0u) + lane], \
-    (LUT)[((kr >> 12) & 0xF0u) + lane], (LUT)[((kr >> 16) & 0xF0u) + lane], (LUT)[((kr >> 20) & 0xF0u) + lane], (LUT)[((kr >> 24) & 0xF0u) + lane])))
+    intel_sub_group_shuffle((LUT), (kr >>  0) & 15u), intel_sub_group_shuffle((LUT), (kr >>  4) & 15u), \
+    intel_sub_group_shuffle((LUT), (kr >>  8) & 15u), intel_sub_group_shuffle((LUT), (kr >> 12) & 15u), \
+    intel_sub_group_shuffle((LUT), (kr >> 16) & 15u), intel_sub_group_shuffle((LUT), (kr >> 20) & 15u), \
+    intel_sub_group_shuffle((LUT), (kr >> 24) & 15u), intel_sub_group_shuffle((LUT), (kr >> 28) & 15u))))
 #define Q4MF_PRE_V_DECL_2(VH) ushort va = 0, vb = 0; global const uchar* vc = v_cache + (long)hk * 64 + (VH) * 32;
 #define Q4MF_PRE_V_LOAD_A_2(TK) if ((TK) >= 4) va = intel_sub_group_block_read_us((global const ushort*)(vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok));
 #define Q4MF_PRE_V_LOAD_B_2(TK) if ((TK) >= 4) vb = intel_sub_group_block_read_us((global const ushort*)(vc + (ulong)(uint)(TK) * (ulong)(uint)kv_tok));
-#define Q4MF_PRE_V_DEC2(V, LUT) ((uint4)((LUT)[(((uint)(V) << 4) & 0xF0u) + lane], (LUT)[((uint)(V) & 0xF0u) + lane], (LUT)[(((uint)(V) >> 4) & 0xF0u) + lane], (LUT)[(((uint)(V) >> 8) & 0xF0u) + lane]))
+#define Q4MF_PRE_V_DEC2(V, LUT) ((uint4)( \
+    intel_sub_group_shuffle((LUT), ((uint)(V) >>  0) & 15u), intel_sub_group_shuffle((LUT), ((uint)(V) >>  4) & 15u), \
+    intel_sub_group_shuffle((LUT), ((uint)(V) >>  8) & 15u), intel_sub_group_shuffle((LUT), ((uint)(V) >> 12) & 15u)))
 #define Q4MF_PRE_V_STORE_2(DST, TA, TB, LUT) Q4MF_PRE_V_STORE_IMPL(DST, TA, TB, Q4MF_PRE_V_DEC2(va, LUT), Q4MF_PRE_V_DEC2(vb, LUT))
+
+#define Q4MF_PRE_K_DECL_s4d2(SG) Q4MF_PRE_K_DECL_2(SG)
+#define Q4MF_PRE_K_LOAD_s4d2(TL) Q4MF_PRE_K_LOAD_2(TL)
+inline uint8 q4mf_pre_k_dec_s4d2(uint kr, uint2 sh_lut) {
+    const uint2 a = q4mf_dec4_s4d2_u2((kr >>  0) & 255u, sh_lut);
+    const uint2 b = q4mf_dec4_s4d2_u2((kr >>  8) & 255u, sh_lut);
+    const uint2 c = q4mf_dec4_s4d2_u2((kr >> 16) & 255u, sh_lut);
+    const uint2 d = q4mf_dec4_s4d2_u2((kr >> 24) & 255u, sh_lut);
+    return (uint8)(a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y);
+}
+inline uint4 q4mf_pre_v_dec_s4d2(ushort v, uint2 sh_lut) {
+    const uint2 a = q4mf_dec4_s4d2_u2((uint)v & 255u, sh_lut);
+    const uint2 b = q4mf_dec4_s4d2_u2(((uint)v >> 8) & 255u, sh_lut);
+    return (uint4)(a.x, a.y, b.x, b.y);
+}
+#define Q4MF_PRE_K_STORE_s4d2(KDST, TL_K, LUT) Q4MF_PRE_K_STORE_IMPL(KDST, TL_K, q4mf_pre_k_dec_s4d2(kr, (LUT)))
+#define Q4MF_PRE_V_DECL_s4d2(VH) Q4MF_PRE_V_DECL_2(VH)
+#define Q4MF_PRE_V_LOAD_A_s4d2(TK) Q4MF_PRE_V_LOAD_A_2(TK)
+#define Q4MF_PRE_V_LOAD_B_s4d2(TK) Q4MF_PRE_V_LOAD_B_2(TK)
+#define Q4MF_PRE_V_STORE_s4d2(DST, TA, TB, LUT) Q4MF_PRE_V_STORE_IMPL(DST, TA, TB, q4mf_pre_v_dec_s4d2(va, (LUT)), q4mf_pre_v_dec_s4d2(vb, (LUT)))
 
 #define Q4MF_P3_IDX(LO, HI, J) (((((LO) >> ((J) * 4)) & 15u) | ((((HI) >> ((J) * 2)) & 3u) << 4)) << 4)
 #define Q4MF_PRE_K_DECL_3(SG) uint kr_lo = 0u, kr_hi = 0u; global const uchar* kc = k_cache + (long)hk * 96;
@@ -1154,9 +1237,71 @@ inline uint q4mf_pre_tile_mask(const int J, const int tl, const int is_sparse, c
     }
 
 // =========================================================================
-// Templated generator for 2b, 3b, 4b, 5b ManifoldKV kernels (zero runtime branches!)
+// Templated generator for 2b, s4d2b, 3b, 4b, 5b ManifoldKV kernels (zero runtime branches!)
 // =========================================================================
-#define DEFINE_MANIFOLD_KERNELS(BITS, BPER8, ROWBYTES, QUANT_FN, CB_ARR) \
+inline uchar q4mf_s4d_encode4_sg16(float4 z, float4 my_sh, float my_sq, float4* c_out) {
+    const float4 az = fabs(z);
+    float best_d = 1e30f;
+    uint best_s = 0u;
+    float4 best_c = (float4)(0.0f);
+    for (uint s = 0u; s < 16u; ++s) {
+        const float4 sh = (float4)(
+            sub_group_broadcast(my_sh.x, s),
+            sub_group_broadcast(my_sh.y, s),
+            sub_group_broadcast(my_sh.z, s),
+            sub_group_broadcast(my_sh.w, s));
+        const float sq = sub_group_broadcast(my_sq, s);
+        const float d = sq - 2.0f * (az.x * sh.x + az.y * sh.y + az.z * sh.z + az.w * sh.w);
+        if (d < best_d) {
+            best_d = d;
+            best_s = s;
+            best_c = sh;
+        }
+    }
+    const uint n0 = (z.x < 0.0f) ? 1u : 0u;
+    const uint n1 = (z.y < 0.0f) ? 1u : 0u;
+    const uint n2 = (z.z < 0.0f) ? 1u : 0u;
+    const uint n3 = (z.w < 0.0f) ? 1u : 0u;
+    *c_out = (float4)(n0 ? -best_c.x : best_c.x, n1 ? -best_c.y : best_c.y,
+                      n2 ? -best_c.z : best_c.z, n3 ? -best_c.w : best_c.w);
+    return (uchar)(((n0 | (n1 << 1) | (n2 << 2) | (n3 << 3)) << 4) | best_s);
+}
+
+__attribute__((always_inline))
+inline void q4mf_quant_store_s4d2b(
+    float8 y0, float8 y1, int lane, int is_value,
+    global uchar* restrict dst_row, global float* restrict dst_scale,
+    int kv_pos, global ushort* restrict sink_row
+) {
+    if (kv_pos >= 0 && kv_pos < 4) {
+        q4mf_store_bf16_8(sink_row + lane * 8, y0);
+        q4mf_store_bf16_8(sink_row + 128 + lane * 8, y1);
+    }
+    const float yy = sub_group_reduce_add(q4mf_dot8(y0, y0) + q4mf_dot8(y1, y1));
+    const float sigma = sqrt(yy * (1.0f / 256.0f));
+    const float inv_sigma = (sigma > 1e-12f) ? (1.0f / sigma) : 0.0f;
+    const float8 z0 = y0 * inv_sigma;
+    const float8 z1 = y1 * inv_sigma;
+    const float4 my_sh = kMfS4dShapes[lane];
+    const float my_sq = my_sh.x * my_sh.x + my_sh.y * my_sh.y + my_sh.z * my_sh.z + my_sh.w * my_sh.w;
+    float4 c0a, c0b, c1a, c1b;
+    const uchar b0 = q4mf_s4d_encode4_sg16(z0.lo, my_sh, my_sq, &c0a);
+    const uchar b1 = q4mf_s4d_encode4_sg16(z0.hi, my_sh, my_sq, &c0b);
+    const uchar b2 = q4mf_s4d_encode4_sg16(z1.lo, my_sh, my_sq, &c1a);
+    const uchar b3 = q4mf_s4d_encode4_sg16(z1.hi, my_sh, my_sq, &c1b);
+    const float8 c0 = (float8)(c0a, c0b);
+    const float8 c1 = (float8)(c1a, c1b);
+    const float cy = sub_group_reduce_add(q4mf_dot8(c0, y0) + q4mf_dot8(c1, y1));
+    const float cc = sub_group_reduce_add(q4mf_dot8(c0, c0) + q4mf_dot8(c1, c1));
+    const float sc = is_value ? ((cc > 1e-12f) ? (cy / cc) : sigma)
+                              : ((cy > 1e-12f) ? (yy / cy) : sigma);
+    const ushort lo0 = (ushort)((uint)b0 | ((uint)b1 << 8));
+    const ushort lo1 = (ushort)((uint)b2 | ((uint)b3 << 8));
+    intel_sub_group_block_write_us2((global ushort*)dst_row, (ushort2)(lo0, lo1));
+    if (lane == 0) *dst_scale = sc;
+}
+
+#define DEFINE_MANIFOLD_SCALAR_QUANT(BITS, QUANT_FN, CB_ARR) \
 __attribute__((always_inline)) \
 inline void q4mf_quant_store_##BITS##b( \
     float8 y0, float8 y1, int lane, int is_value, \
@@ -1194,8 +1339,9 @@ inline void q4mf_quant_store_##BITS##b( \
     } \
     q4mf_store_kv_##BITS##b(dst_row, is_value, lane, q0, q1); \
     if (lane == 0) *dst_scale = sc; \
-} \
-\
+}
+
+#define DEFINE_MANIFOLD_ENTRYPOINTS(BITS, ROWBYTES) \
 __attribute__((always_inline)) \
 inline void q4mf_store_body_##BITS##b( \
     const int is_mrope, \
@@ -1597,7 +1743,12 @@ kernel void qwen4_qsa_xmx_prefill_v2_m##BITS( \
     } \
 }
 
+#define DEFINE_MANIFOLD_KERNELS(BITS, BPER8, ROWBYTES, QUANT_FN, CB_ARR) \
+    DEFINE_MANIFOLD_SCALAR_QUANT(BITS, QUANT_FN, CB_ARR) \
+    DEFINE_MANIFOLD_ENTRYPOINTS(BITS, ROWBYTES)
+
 DEFINE_MANIFOLD_KERNELS(2, 2,  64, q4mf_quant_2b, kMfCb2)
+DEFINE_MANIFOLD_ENTRYPOINTS(s4d2, 64)
 DEFINE_MANIFOLD_KERNELS(3, 3,  96, q4mf_quant_3b, kMfCb3)
 DEFINE_MANIFOLD_KERNELS(4, 4, 128, q4mf_quant_4b, kMfCb4)
 DEFINE_MANIFOLD_KERNELS(5, 5, 160, q4mf_quant_5b, kMfCb5)
@@ -1659,15 +1810,17 @@ kernel void qwen4_qkv_gate_rope_ki8_vmf4(
     const float sq = sub_group_reduce_add(q4mf_dot8(v0, v0) + q4mf_dot8(v1, v1));
     const float inv_r = rsqrt(sq * (1.0f / 256.0f) + eps);
     global const ushort* nw = is_q ? q_norm_w : k_norm_w;
-    v0 = v0 * inv_r * ((float8)(1.0f) + q4mf_load_bf16_8(nw + lane * 8));
-    v1 = v1 * inv_r * ((float8)(1.0f) + q4mf_load_bf16_8(nw + 128 + lane * 8));
+    const float8 w0 = (float8)(1.0f) + q4mf_load_bf16_8(nw + lane * 8);
+    const float8 w1 = (float8)(1.0f) + q4mf_load_bf16_8(nw + 128 + lane * 8);
+    v0 = v0 * inv_r * w0;
+    v1 = v1 * inv_r * w1;
     q4mf_partial_rope(&v0, lane, 0, kv_pos, (global const int*)0, m, inv_freq);
     float8 cs0, cs1;
-    q4mf_cs_gains(q_norm_w, k_norm_w, lane, &cs0, &cs1);
+    q4mf_cs_gains(is_q, w0, w1, is_q ? k_norm_w : q_norm_w, lane, &cs0, &cs1);
+    v0 *= cs0;
+    v1 *= cs1;
+    q4mf_fwht256_sg16(&v0, &v1, lane);
     if (is_q) {
-        v0 *= cs0;
-        v1 *= cs1;
-        q4mf_fwht256_sg16(&v0, &v1, lane);
         global ushort* qd = q_out + ((long)m * Hq + h) * 256;
         q4mf_store_bf16_8(qd + lane * 8, v0);
         q4mf_store_bf16_8(qd + 128 + lane * 8, v1);
@@ -1676,9 +1829,6 @@ kernel void qwen4_qkv_gate_rope_ki8_vmf4(
         gd[lane]      = gs[lane];
         gd[16 + lane] = gs[16 + lane];
     } else {
-        v0 /= cs0;
-        v1 /= cs1;
-        q4mf_fwht256_sg16(&v0, &v1, lane);
         const long kv_row = (long)kv_pos * Hkv + hk;
         q4ki8_store(v0, v1, lane, k_cache + kv_row * 256, k_scale + kv_row);
         global const ushort* vsrc = row + (long)Hq * 512 + (long)(Hkv + hk) * 256;
@@ -1734,7 +1884,8 @@ kernel void qwen4_attn_gqa_ki8_vmf4_d256(
     const int s0 = t_start + sp * chunk;
     int s1 = s0 + chunk;
     if (s1 > t_end) s1 = t_end;
-    const float cb_reg = q4mf_cb_reg_4b(lane);
+    Q4MF_DEC_LUT_DECL_4(dec_lut)
+    barrier(CLK_LOCAL_MEM_FENCE);
     global const ushort* qptr = q_in + ((long)m * Hq + hq) * D;
     const float8 qv0 = q4mf_load_bf16_8(qptr + lane * 8) * scale;
     const float8 qv1 = q4mf_load_bf16_8(qptr + 128 + lane * 8) * scale;
@@ -1777,7 +1928,7 @@ kernel void qwen4_attn_gqa_ki8_vmf4_d256(
                     vf1 = q4mf_load_bf16_8(v_sink + so + 128 + lane * 8);
                     vs = 1.0f;
                 } else {
-                    q4mf_slm_unpack_v_4b(dv_slm[j], lane, cb_reg, &vf0, &vf1);
+                    q4mf_slm_unpack_v_4b(dv_slm[j], lane, dec_lut, &vf0, &vf1);
                     vs = dvs_slm[j];
                 }
                 const float sc = sub_group_reduce_add(q4mf_dot8(qv0, kf0) + q4mf_dot8(qv1, kf1)) * dks_slm[j];
@@ -1807,8 +1958,8 @@ kernel void qwen4_attn_gqa_ki8_vmf4_d256(
                 vs = 1.0f;
             } else {
                 const uint2 pv = intel_sub_group_block_read2((global const uint*)(v_cache + kv_row * 128));
-                vf0 = q4mf_dec8_4b(pv.s0, cb_reg);
-                vf1 = q4mf_dec8_4b(pv.s1, cb_reg);
+                vf0 = q4mf_dec8_4b(pv.s0, dec_lut, lane);
+                vf1 = q4mf_dec8_4b(pv.s1, dec_lut, lane);
                 vs = v_scale[kv_row];
             }
             const float sc = sub_group_reduce_add(q4mf_dot8(qv0, kf0) + q4mf_dot8(qv1, kf1)) * k_scale[kv_row];
@@ -1883,7 +2034,7 @@ kernel void qwen4_qsa_sparse_s1_ki8_vmf4(
         const int blk = b0 + lid;
         g_slm[lid] = (blk < 512) ? sgrp[blk] : -2;
     }
-    const float cb_reg = q4mf_cb_reg_4b(lane);
+    Q4MF_DEC_LUT_DECL_4(dec_lut)
     global const ushort* qptr = Q + ((long)m * Hq + hq) * 256;
     const float8 qv0 = q4mf_load_bf16_8(qptr + lane * 8) * scale;
     const float8 qv1 = q4mf_load_bf16_8(qptr + 128 + lane * 8) * scale;
@@ -1958,7 +2109,7 @@ kernel void qwen4_qsa_sparse_s1_ki8_vmf4(
                 vf1 = q4mf_load_bf16_8(V_sink + so + 128 + lane * 8);
                 vs = 1.0f;
             } else {
-                q4mf_slm_unpack_v_4b(v_slm[cur_buf][t], lane, cb_reg, &vf0, &vf1);
+                q4mf_slm_unpack_v_4b(v_slm[cur_buf][t], lane, dec_lut, &vf0, &vf1);
                 vs = vs_slm[cur_buf][t];
             }
             const float sc = sub_group_reduce_add(q4mf_dot8(qv0, kf0) + q4mf_dot8(qv1, kf1)) * ks_slm[cur_buf][t];
