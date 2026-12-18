@@ -11,6 +11,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - PR `#176` (`@eslider`): **System-prompt prefix-cache map and pinned/persistent base snapshots (`--prefix-cache-system-map <0..256>`, env `XE_PREFIX_CACHE_SYSTEM_MAP`, default `0` off):** Qwen4 MoE indexes system-boundary base snapshots (`split_len > 0 && tokens.size() == split_len`) in a collision-verified hash map keyed by token hash, length, flags, GDN dtype and image layout, so requests sharing a system prompt find the base directly and up to `N` distinct bases stay pinned in Tier-2 RAM against LRU eviction. Adding a base beyond `N` unpins the oldest pinned one; eviction prefers unpinned entries and only evicts the oldest pinned one when nothing else remains. With `--prefix-cache-nvme-dir` attached, each system base is immediately enqueued to Tier-3 so its `XEP3 v1` file exists on NVMe while RAM still holds it; after a restart with empty RAM, `find_best` restores the base from NVMe, promotes and re-pins it. Pinned entries still count toward `--prefix-cache-mb`, and strict CLI/env parsing fails closed (including with `--no-prefix-cache`). Tests: `tests/test_i8_tiers_and_prefix.cpp` and `tests/test_nvme_prefix_cache_cpu.cpp`.
 
+### Changed
+- PR `#179` (`@akapug`): **Qwen4 Tier-2 prefix snapshots no longer hold the batch scheduler (1 GPU, text prompts):** `Q4PrefixCache::share_prefix_blocks()` takes the full 1,024-token K/V blocks a stored entry already has instead of copying them from the card again, and a worker thread builds and stores the entry while the GPU steps. `1x Arc Pro B70`, Qwen4-35B-A3B `XeBit3.6m`, INT4 KV, agents in a closed loop with growing conversations (`T=1.0, P=0.95, K=20`, `n=3` median): decode `268 -> 312 tok/s` at `8K`, `191 -> 224` at `32K` (16 slots), `103 -> 193` at `128K` (6 slots). `XE_NO_ASYNC_PREFIX_CAPTURE=1` still turns asynchronous capture off.
+
 ---
 
 ## [0.16.1] - 2026-12-18
