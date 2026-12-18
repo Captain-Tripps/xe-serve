@@ -1929,7 +1929,8 @@ struct StructuredVocabCache {
 bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, const JsonVal& jbody, bool is_chat,
                             bool count_only, PreparedChat& p, PrepError& e,
                             StructuredVocabCache* vocab_cache = nullptr,
-                            bool allow_prompt_ids = true, bool allow_empty_prompt = false) {
+                            bool allow_prompt_ids = true, bool allow_empty_prompt = false,
+                            Tokenizer::ChatReuse* reuse = nullptr) {
     p.is_chat = is_chat;
     if (jbody.has("logit_bias")) {
         const JsonVal& bias = jbody.at("logit_bias");
@@ -2064,7 +2065,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         try {
             int prefix_tokens = 0;
             greq.prompt_ids = tok.encode_chat_with_prefix(cfg.model_family, msgs, p.chat_opt,
-                                                          desired_prefix_msgs, &prefix_tokens);
+                                                          desired_prefix_msgs, &prefix_tokens, reuse);
             if (prefix_tokens == 0 && explicit_bp >= 0 && (size_t)(explicit_bp + 1) < msgs.size() && n_sys > 0 &&
                 n_sys != (size_t)(explicit_bp + 1)) {
                 prefix_tokens = chat_system_prefix_tokens(tok, cfg.model_family, msgs, p.chat_opt, greq.prompt_ids, -1);
@@ -2603,6 +2604,7 @@ int run_openai_http_server(
               << " bytes=" << history_limits.bytes << " count=" << history_limits.responses
               << " expanded_bytes=" << history_limits.expanded_bytes
               << " in_flight_bytes=" << history_limits.in_flight_bytes
+              << " token_cache_bytes=" << history_limits.token_cache_bytes
               << " ttl=" << (history_limits.ttl.count() ? std::to_string(history_limits.ttl.count()) + "s" : "off")
               << " store_default=false http_workers=" << workers
               << " vision_cache_bytes=" << (cfg.vision_image_cache_stats ? cfg.vision_image_cache_bytes : 0)
@@ -3124,11 +3126,19 @@ int run_openai_http_server(
                     std::vector<JsonVal>{}.swap(history.items);
                 }
                 log_warnings("responses", warnings);
+                Tokenizer::ChatEncoding capture;
+                Tokenizer::ChatReuse reuse;
+                if (history.prior_tokens) reuse.previous = &history.prior_tokens->encoding;
+                if (history.store && history_limits.token_cache_bytes) {
+                    reuse.capture = &capture;
+                    reuse.capture_limit = history_limits.token_cache_bytes;
+                }
                 PreparedChat prep;
                 PrepError perr;
                 if (!prepare_openai_request(cfg, tok, chat_body, /*is_chat=*/true, /*count_only=*/false, prep, perr,
                                             &structured_vocab_cache, /*allow_prompt_ids=*/true,
-                                            /*allow_empty_prompt=*/false)) {
+                                            /*allow_empty_prompt=*/false,
+                                            (reuse.previous || reuse.capture) ? &reuse : nullptr)) {
                     if (perr.context_overflow) {
                         send_openai_error(cfd, 400,
                                           perr.pool_limited ? perr.message
@@ -3140,6 +3150,8 @@ int run_openai_http_server(
                     }
                     return;
                 }
+                if (reuse.previous || reuse.capture)
+                    response_history.stage_tokens(history, std::move(capture), reuse.reused_tokens);
                 chat_body = {};
                 const bool stream = prep.stream;
                 xe2::responses::ResponseAssembler asm_resp(random_response_id(), cfg.model_id,

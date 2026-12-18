@@ -234,7 +234,9 @@ With `--max-concurrent >= 2`, `/metrics` also exports these series (observation 
 
 **Stateful Responses.** `POST /v1/responses` with `"store": true` keeps history in memory; send the last ID as `previous_response_id`. Defaults are `store: false`. Errors: `404 previous_response_not_found`, `413 request_too_large`, `503 response_history_busy`.
 
-Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-history-mb` `0..1048576`, `512`; `--response-history-max-responses` `0..16384`, `128`; `--response-history-max-expanded-mb` `0..1048576`, `128`; `--response-history-in-flight-mb` `0..1048576`, `1024`; `--response-history-ttl` `0..31536000` s, `3600`; `--vision-image-cache-mb` (env `XE_SERVE_VISION_IMAGE_CACHE_MB`) `0..1048576`, `512`.
+Limits (flag / env `XE_SERVE_RESPONSE_HISTORY_*`, range, default): `--response-history-mb` `0..1048576`, `512`; `--response-history-max-responses` `0..16384`, `128`; `--response-history-max-expanded-mb` `0..1048576`, `128`; `--response-history-in-flight-mb` `0..1048576`, `1024`; `--response-history-ttl` `0..31536000` s, `3600`; `--response-token-cache-mb` (env `XE_SERVE_RESPONSE_TOKEN_CACHE_MB`) `0..1048576`, `0`; `--vision-image-cache-mb` (env `XE_SERVE_VISION_IMAGE_CACHE_MB`) `0..1048576`, `512`.
+
+With `--response-token-cache-mb` enabled, a stored response may retain the rendered input, including instructions and tool definitions, for the lifetime of the ID. Each continuation still renders its own template. It reuses token IDs only for identical leading spans and never inherits earlier request settings. A read-only continuation can reuse a previous encoding but does not store a new one. The separate budget includes encodings pinned by active requests. Under pressure, the server drops least recently used encodings without dropping response IDs. Monitor `xe_serve_response_token_cache_bytes` and `xe_serve_response_token_cache_reused_tokens_total` at `/metrics`. These counters are independent of GPU prefix-cache hits. Joined-span templates (DeepSeek-V4.1) bypass this cache because token boundaries can cross spans.
 
 ## Precision and validation
 

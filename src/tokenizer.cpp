@@ -3715,8 +3715,8 @@ std::vector<int32_t> Tokenizer::encode_chat(
 std::vector<int32_t> Tokenizer::encode_chat(
     const std::string& model_family,
     const std::vector<ChatMessage>& messages,
-    const ChatTemplateOptions& opt) const {
-    return encode_chat_with_prefix(model_family, messages, opt, 0, nullptr);
+    const ChatTemplateOptions& opt, ChatReuse* reuse) const {
+    return encode_chat_with_prefix(model_family, messages, opt, 0, nullptr, reuse);
 }
 
 std::vector<int32_t> Tokenizer::encode_chat_with_prefix(
@@ -3724,8 +3724,9 @@ std::vector<int32_t> Tokenizer::encode_chat_with_prefix(
     const std::vector<ChatMessage>& messages,
     const ChatTemplateOptions& opt,
     size_t prefix_msg_count,
-    int* out_prefix_tokens) const {
+    int* out_prefix_tokens, ChatReuse* reuse) const {
     if (out_prefix_tokens) *out_prefix_tokens = 0;
+    if (reuse) reuse->reused_tokens = 0;
     // Span-wise anti-injection encoding for every family: template scaffolding may use control
     // tokens, request text (content and reasoning) is always encoded as plain text.
     std::vector<ChatSpan> spans;
@@ -3773,13 +3774,31 @@ std::vector<int32_t> Tokenizer::encode_chat_with_prefix(
         return out;
     }
     int matched_prefix_len = 0;
-    for (size_t i = 0; i < spans.size(); ++i) {
+    std::vector<size_t> ends;
+    const auto* previous = reuse ? reuse->previous : nullptr;
+    auto* capture = reuse ? reuse->capture : nullptr;
+    size_t i = 0;
+    if (capture) ends.reserve(spans.size());
+    if (previous && previous->owner_ == this) {
+        // Each span is encoded independently. Never cross a changed boundary
+        // or compare just the text: scaffold and plain input have different rules.
+        while (i < spans.size() && i < previous->spans_.size() && spans[i] == previous->spans_[i]) ++i;
+        if (i) {
+            out.insert(out.end(), previous->ids_.begin(), previous->ids_.begin() + previous->ends_[i - 1]);
+            if (prefix_matches_spans && head_spans.size() <= i)
+                matched_prefix_len = (int)previous->ends_[head_spans.size() - 1];
+            if (capture) ends.insert(ends.end(), previous->ends_.begin(), previous->ends_.begin() + i);
+        }
+    }
+    if (reuse) reuse->reused_tokens = out.size();
+    for (; i < spans.size(); ++i) {
         const auto& s = spans[i];
         if (s.direct_count > 0 && s.direct_token >= 0) {
             out.insert(out.end(), (size_t)s.direct_count, s.direct_token);
         } else {
             encode_into(s.text, /*add_bos=*/false, /*allow_special=*/s.scaffold, ws, out);
         }
+        if (capture) ends.push_back(out.size());
         if (prefix_matches_spans && i + 1 == head_spans.size()) {
             matched_prefix_len = (int)out.size();
         }
@@ -3804,6 +3823,12 @@ std::vector<int32_t> Tokenizer::encode_chat_with_prefix(
                 *out_prefix_tokens = (int)head.size();
             }
         }
+    }
+    if (capture && out.size() <= reuse->capture_limit / sizeof(int32_t)) {
+        capture->ids_ = out;
+        capture->spans_ = std::move(spans);
+        capture->ends_ = std::move(ends);
+        capture->owner_ = this;
     }
     return out;
 }
