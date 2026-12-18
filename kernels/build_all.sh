@@ -29,9 +29,10 @@ TARGETS = [
     # qwen4_ms_attn_gqa_xmx_d256_s1, and 3 Llama INT8 KV kernels).
     # 67 = 64 + 3 (Gemma-4 shared-U D512 BF16/INT8 XMX prefill + Llama D256 XMX prefill).
     # 75 = 67 + 8 (Wave 3B 128-GRF cooperative SLM FlashDecoding attn_gqa_slm_* x7 + qwen3_gdn_decode_core_m1).
+    # 78 = 75 + 3 (Gemma-4 26B-A4B prefill kernels: gemma4_router_rows8_bf16, gemma4_qkv_norm_rope_store_tab_bf16, gemma4_rope_table_f32, #110).
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     75, True, None),
+     78, True, None),
     ("xe2_ops_decode128", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE2_OPS_DECODE128_ONLY",
      8, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1")),
