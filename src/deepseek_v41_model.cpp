@@ -411,7 +411,9 @@ ze_kernel_handle_t DeepseekV41Model::K(const char* name) {
     auto f = k_fast_.find(name);
     if (f != k_fast_.end()) return f->second;
     auto it = k_.find(name);
-    ze_kernel_handle_t k = it != k_.end() ? it->second : (k_[name] = rt_->get_kernel(mod_, name));
+    // MXFP4 routed tiles fit in 128 GRFs even at eight live rows.
+    const auto mod = std::strcmp(name, "dsv41_moe_fp4_linear") == 0 ? mod_128_ : mod_;
+    ze_kernel_handle_t k = it != k_.end() ? it->second : (k_[name] = rt_->get_kernel(mod, name));
     k_fast_[name] = k;
     return k;
 }

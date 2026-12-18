@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Changed
+- DeepSeek-V4.1 native MXFP4 experts now unpack pairs of E2M1 weights and E4M3 activations, reuse row addresses over K and run the routed projection in the 128-GRF module. Rebuild both DeepSeek kernel modules to pick up the OpenCL changes.
+
 ## [0.16.1] - 2026-12-17
 
 > **Bit-exact (`ndiff = 0`) prefix caching ON by default for DeepSeek-V4.1-Flash, GLM-5.3-Flash & Llama/Qwen3 dense + HTTP anti-`408` / SSE keep-alive / mid-prefill cancel hardening — reuses `v0.16.0` kernel pack.** `v0.16.1` has zero `.cl` changes and reuses `xe-serve-kernels-v0.16.0.tar.gz` (SHA-256 `426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899`). Upgrade steps: [`docs/AGENT-UPGRADE-v0.16.1.md`](docs/AGENT-UPGRADE-v0.16.1.md).
