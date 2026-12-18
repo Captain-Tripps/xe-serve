@@ -69,6 +69,12 @@ The 4H hyper-connection state is part of the stage handoff. Do not pipeline only
 - **Full-duplex dual-queue `BCS1` (`copy_cl2_`, opt-out `XE_L0_SINGLE_BCS=1`):** Exposed via `has_dual_copy_engine()`, `h2d_bcs2()`, `d2h_bcs2()`, and `bcs2_wait()` when the device provides `>= 2` copy queues, draining cleanly in `sync_bcs()` and `~L0Runtime()` without altering existing `BCS0` `IN_ORDER` semantics.
 - **Zero per-layer prefix-restore `sync()` storms:** Batch caller-owned `h2d()` restore uploads with `// h2d-batch-synced` and issue one final `sync()` (`~79 → 1` on GLM-5.3, `~70 → 1` on DeepSeek-V4.1).
 
+**Permanent All-Engine Multi-GPU Baseline (`1× → N×`, `2× / 4× / 8×+` GPUs):**
+- Every pipeline-parallel engine (`--pp auto`) MUST scale across ALL detected GPUs (`1 .. N`) — never hardcode a 2-GPU cap.
+- Link every adjacent stage pair `s -> s+1` with independent `in_link_ready` / `out_link_ready` handles so each hop uses GPU-Direct P2P when `can_access_peer` holds and automatically falls back to pinned host RAM across PCIe root complexes (dual-socket `4×`/`8×` rigs).
+- Generalize chunk-pipelined prefill across all `S >= 2` stages using `2*(S-1)` double-buffered pinned handoff buffers and `S` persistent worker threads (`NemoChonkPpWorkers` pattern).
+- Wire every engine into `src/hardware_policy.hpp` and `src/hardware_doctor.hpp` (`xe-serve doctor --model <dir>`) so users map their exact GPU × RAM × CPU × NVMe topology first; keep CPU-cold / AVX2 offload strictly opt-in (`--moe-cpu-cold auto|on|off`), never default.
+
 ## Command-list graph replay
 
 `src/qwen4_step_graph.hpp` defines the pure shape/key logic:

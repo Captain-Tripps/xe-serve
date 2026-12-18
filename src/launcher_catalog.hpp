@@ -557,6 +557,136 @@ inline Recipe make_glm53_recipe(const HardwareState& hw) {
     return r;
 }
 
+inline Recipe make_nemochonk_nano_recipe(const HardwareState& hw) {
+    using namespace detail;
+    Recipe r;
+    r.family = "nemochonk";
+    r.id = "nemochonk-nano-95b-mxfp4";
+    r.name = "Mistral 5 / NemoChonk Nano 95B-A7B MXFP4";
+    r.model_subdir = "NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL";
+    r.disk_gb = 58.0;
+    const double total_vram = hw.per_gpu_vram_gb * hw.gpus;
+    const bool tp2_resident = (hw.gpus == 2 && total_vram >= 58.0);
+    const bool multi_pp_resident = (hw.gpus >= 3 && total_vram >= 66.0);
+    const int host_gb = std::max(8, std::min(static_cast<int>(std::floor(hw.host_ram_gb - 16.0)), 64));
+    r.defaults.spec_mode = "mtp";
+    r.defaults.spec_k = 3;
+    if (tp2_resident) {
+        r.defaults.tp = 2;
+        r.defaults.max_seq = 262144;
+        r.fixed_args = {"--tp", "2"};
+        r.vram_gb = 51.0;
+        r.ram_gb = 0.0;
+        r.speed_hint = "166 tok/s real-sampling MTP-K3 · 6,700 tok/s 4K prefill (2x B70)";
+        r.provenance = "Native 2x B70";
+        r.fit_note = "100% VRAM resident across 2x 32 GB GPUs (--tp 2, 1,216 GB/s aggregate bandwidth).";
+    } else if (multi_pp_resident) {
+        r.defaults.pp = "auto";
+        r.defaults.max_seq = 262144;
+        r.fixed_args = {"--pp", "auto", "--devices", "all"};
+        r.vram_gb = 54.0;
+        r.ram_gb = 0.0;
+        r.speed_hint = "100% VRAM resident multi-GPU PP + P2P chain (fit-derived)";
+        r.provenance = "Fit-derived";
+        r.fit_note = "100% VRAM resident across " + std::to_string(hw.gpus) + "x GPUs with N-stage wave-pipelined prefill.";
+    } else {
+        r.defaults.moe_host_gb = host_gb;
+        r.defaults.max_seq = 131072;
+        if (hw.gpus >= 2) {
+            r.defaults.pp = "auto";
+            r.fixed_args = {"--pp", "auto", "--devices", "all"};
+        }
+        r.vram_gb = total_vram;
+        r.ram_gb = host_gb;
+        r.speed_hint = "3-tier VRAM + RAM streaming (built-in Depth-3 MoE MTP)";
+        r.provenance = "Fit-derived";
+        r.fit_note = "3-tier VRAM + " + std::to_string(host_gb) + " GiB RAM + NVMe streaming. CPU-Cold (XE_MOE_CPU_COLD=1) is opt-in only.";
+    }
+    r.subtitle = "Mistral 5 hybrid GDP/DSA MXFP4 MoE · Tekken v15 · built-in Depth-3 MTP · 1M ctx";
+    r.notes.push_back("Copy the NemoChonk Nano 95B MXFP4 folder into the models directory; built-in Depth-3 MTP requires no sidecar.");
+    r.fits = (tp2_resident || multi_pp_resident) || (total_vram >= 20.0 && hw.host_ram_gb >= 48.0);
+    if (hw.storage.disk_free_gb > 0.0 && hw.storage.disk_free_gb < 64.0) {
+        r.fits = false;
+        r.fit_note += " Not enough free disk for the 58 GiB checkpoint.";
+    }
+    r.storage_warning = storage_warning_for(hw.storage, !(tp2_resident || multi_pp_resident));
+    r.recommended = false;
+    r.badge = (tp2_resident || multi_pp_resident) ? "Fast 95B" : (r.fits ? "3-tier 95B" : "Needs more memory");
+    return r;
+}
+
+inline Recipe make_nemochonk_flash_recipe(const HardwareState& hw) {
+    using namespace detail;
+    Recipe r;
+    r.family = "nemochonk";
+    r.id = "nemochonk-flash-422b-mxfp4";
+    r.name = "Mistral 5 / NemoChonk Flash 422B-A24B MXFP4";
+    r.model_subdir = "NemoChonk.2026.Flash.422BA24B.MXFP4-MiSTRAL";
+    r.disk_gb = 241.0;
+    const double total_vram = hw.per_gpu_vram_gb * hw.gpus;
+    const bool all_vram = (total_vram >= 248.0);
+    const int host_gb = std::max(8, std::min(static_cast<int>(std::floor(hw.host_ram_gb - 16.0)), 192));
+    r.defaults.spec_mode = "mtp";
+    r.defaults.spec_k = 3;
+    if (all_vram) {
+        r.defaults.pp = "auto";
+        r.defaults.max_seq = 262144;
+        r.fixed_args = {"--pp", "auto", "--devices", "all"};
+        r.vram_gb = 245.0;
+        r.ram_gb = 0.0;
+        r.speed_hint = "100% VRAM resident across " + std::to_string(hw.gpus) + "x GPUs (N-stage P2P + wave prefill)";
+        r.provenance = "Fit-derived";
+        r.fit_note = "Fits in VRAM across " + std::to_string(hw.gpus) + "x GPUs with N-stage wave-pipelined prefill and GPU-Direct P2P.";
+    } else if (hw.gpus >= 4) {
+        r.defaults.pp = "auto";
+        r.defaults.moe_host_gb = host_gb;
+        r.defaults.max_seq = 131072;
+        r.fixed_args = {"--pp", "auto", "--devices", "all"};
+        r.vram_gb = total_vram;
+        r.ram_gb = host_gb;
+        r.speed_hint = std::to_string(hw.gpus) + "x GPU PP + P2P chain (fit-derived)";
+        r.provenance = "Fit-derived";
+        r.fit_note = std::to_string(hw.gpus) + "x GPUs (" + std::to_string((int)std::round(total_vram)) + " GiB VRAM) + " +
+                     std::to_string(host_gb) + " GiB RAM. Add --moe-hot-profile for warm decode.";
+    } else if (hw.gpus == 2 && total_vram >= 56.0) {
+        const int tp2_host_gb = (hw.host_ram_gb <= 68.0) ? std::min(host_gb, 44) : std::min(host_gb, 190);
+        r.defaults.tp = 2;
+        r.defaults.moe_host_gb = tp2_host_gb;
+        r.defaults.max_seq = 65536;
+        r.fixed_args = {"--tp", "2"};
+        r.vram_gb = total_vram;
+        r.ram_gb = tp2_host_gb;
+        r.speed_hint = "3-tier 2x B70: 1-sweep Wide Prefill + warm .nchp + optional XE_MOE_CPU_COLD=1";
+        r.provenance = "Native 2x B70";
+        r.fit_note = "2x 32 GB GPUs (--tp 2) + " + std::to_string(tp2_host_gb) +
+                     " GiB RAM + Gen4 NVMe. Opt-in XE_MOE_CPU_COLD=1 on fast AVX2+FMA desktop CPUs.";
+    } else {
+        r.defaults.moe_host_gb = host_gb;
+        r.defaults.max_seq = 65536;
+        if (hw.gpus >= 2) {
+            r.defaults.pp = "auto";
+            r.fixed_args = {"--pp", "auto", "--devices", "all"};
+        }
+        r.vram_gb = total_vram;
+        r.ram_gb = host_gb;
+        r.speed_hint = "3-tier VRAM/RAM/NVMe streaming";
+        r.provenance = "Fit-derived";
+        r.fit_note = "Needs >= 32 GB VRAM + >= 64 GB host RAM + Gen4 NVMe for practical 422B streaming.";
+    }
+    r.subtitle = "Mistral 5 flagship 422B MXFP4 MoE · Tekken v15 · Depth-3 MTP · scales 1x to 8x+ GPUs";
+    r.notes.push_back("Map your hardware first: 4x/8x GPUs auto-scale with --pp auto --devices all; 2x B70 uses --tp 2 + --moe-hot-profile.");
+    r.notes.push_back("CPU-Cold (XE_MOE_CPU_COLD=1) is OFF by default; opt in only on fast AVX2+FMA CPUs when 3-tier RAM-bound.");
+    r.fits = all_vram || (total_vram >= 28.0 && hw.host_ram_gb >= 48.0);
+    if (hw.storage.disk_free_gb > 0.0 && hw.storage.disk_free_gb < 250.0) {
+        r.fits = false;
+        r.fit_note += " Not enough free disk for the 241 GiB checkpoint.";
+    }
+    r.storage_warning = storage_warning_for(hw.storage, !all_vram);
+    r.recommended = false;
+    r.badge = all_vram ? "8x Resident 422B" : (r.fits ? "Flagship 422B" : "Needs more memory");
+    return r;
+}
+
 inline Recipe make_gemma_recipe(const HardwareState& hw) {
     Recipe r;
     r.id = "gemma4-12b-exl3";
@@ -640,6 +770,8 @@ inline void scan_installed(Recipe& recipe, const std::string& models_dir) {
         }
         const fs::path cfg = dir / "config.json";
         if (fs::exists(cfg, ec)) return has_weights && nonempty_file(cfg);
+        const fs::path pcfg = dir / "params.json";
+        if (fs::exists(pcfg, ec)) return has_weights && nonempty_file(pcfg);
         return has_weights;
     };
     recipe.installed_parts.clear();
@@ -686,6 +818,8 @@ inline std::vector<Recipe> build_catalog(const HardwareState& hw, const std::str
     out.push_back(make_deepseek_recipe(hw, false));
     out.push_back(make_deepseek_recipe(hw, true));
     out.push_back(make_glm53_recipe(hw));
+    out.push_back(make_nemochonk_nano_recipe(hw));
+    out.push_back(make_nemochonk_flash_recipe(hw));
     out.push_back(make_gemma_recipe(hw));
     out.push_back(make_qwen38_recipe(hw));
     out.push_back(make_llama_recipe(hw));
@@ -778,7 +912,10 @@ inline std::vector<std::string> build_serve_argv(const Recipe& recipe, const Lau
     }
     if (d.spec_k > 0) {
         if (d.spec_mode == "mtp") {
-            a.insert(a.end(), {"--mtp-weights", (root / recipe.spec_path).string(), "--mtp-k", std::to_string(d.spec_k)});
+            if (!recipe.spec_path.empty()) {
+                a.insert(a.end(), {"--mtp-weights", (root / recipe.spec_path).string()});
+            }
+            a.insert(a.end(), {"--mtp-k", std::to_string(d.spec_k)});
         } else if (d.spec_mode == "dflash") {
             a.insert(a.end(), {"--dflash", (root / recipe.spec_path).string(), "--dflash-k", std::to_string(d.spec_k)});
         } else if (d.spec_mode == "dspark") {

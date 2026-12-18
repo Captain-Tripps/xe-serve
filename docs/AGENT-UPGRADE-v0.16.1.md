@@ -1,20 +1,52 @@
 # Agent Upgrade Guide — `xe-serve v0.16.1`
 
-> **Binary-only patch release — ZERO kernel-pack rebuild or re-download required if you are already on `v0.16.0`!**
-> `v0.16.1` reuses the exact `v0.16.0` kernel pack (`xe-serve-kernels-v0.16.0.tar.gz`, SHA-256 `426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899`, `99` required files across `33` required modules, `0 B` spill on `bmg_g21` & `bmg_g31`).
+> **New kernel pack required (`nemochonk_ops` + `nemochonk_ops_decode128`, `0 B` spill on `bmg_g21` & `bmg_g31`).**
+> Run `./install.sh --install-bin` (or `bash kernels/build_all.sh` locally with `ocloc`) to install the updated `v0.16.1` kernel pack alongside the new Mistral 5 / NemoChonk engine.
 
 ---
 
-## 1. Pick Your Exact Setup First (Contributor Skills)
+## 1. Map Your Hardware First (Mandatory Day-0 Step)
 
-Ask your agent to load the narrowest skill before pulling weights or choosing launch flags:
-- **[`skills/xe-serve-rig-advisor/SKILL.md`](../skills/xe-serve-rig-advisor/SKILL.md)** — 4-step GPU × RAM × CPU × storage decision engine across all 8 model families with safe `--moe-host-gb` caps and exact copy-paste recipes (all with `--prefix-cache` ON).
-- **[`skills/xe-serve-quant-finder/SKILL.md`](../skills/xe-serve-quant-finder/SKILL.md)** — inspect public Hugging Face EXL3 / XeBit / FP8 checkpoints before downloading (`tools/xe_check_hf_quant.py`).
-- **[`skills/xe-serve-model-playbooks/SKILL.md`](../skills/xe-serve-model-playbooks/SKILL.md)** — model-specific setup playbooks (DeepSeek-V4.1-Flash, GLM-5.3-Flash, Qwen4, Gemma-4, Qwen3.8, NemotronH, Llama-3.1/3.3, Inkling-2).
+Always run `xe-serve doctor` before downloading weights or picking flags — it inspects your Arc GPU count, VRAM, PCIe link, ReBAR, host RAM, CPU ISA/cores, and NVMe tier, and prints the exact safe launch command (with CPU-Cold **OFF by default**):
+
+```bash
+xe-serve doctor --model ~/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL
+xe-serve doctor --model ~/models/NemoChonk.2026.Flash.422BA24B.MXFP4-MiSTRAL
+```
+
+For multi-family selection, load the narrowest skill:
+- **[`skills/xe-serve-rig-advisor/SKILL.md`](../skills/xe-serve-rig-advisor/SKILL.md)** — GPU × RAM × CPU × storage matrix across all 9 model families.
+- **[`skills/xe-serve-model-playbooks/mistral/nemochonk.md`](../skills/xe-serve-model-playbooks/mistral/nemochonk.md)** — Mistral 5 / NemoChonk Nano 95B & Flash 422B recipes (`1× / 2× / 4× / 8×` GPUs).
+- **[`skills/xe-serve-quant-finder/SKILL.md`](../skills/xe-serve-quant-finder/SKILL.md)** — inspect Hugging Face checkpoints before pulling shards.
 
 ---
 
 ## 2. What Changed in `v0.16.1`
+
+### 0. Native Mistral 5 / NemoChonk Engine (`Nano 95B-A7B MXFP4` & `Flash 422B-A24B MXFP4`)
+- **Full Xe2 XMX native engine:** Gated DeltaProduct (`H=3`, chunkwise WY XMX prefill + zero-copy 5-slot decode ring), Wide Residual (`R=3`), Shortcut Latent MXFP4 MoE (`512` experts, `top-10`), FP8 `1x32 ue8m0` dense/attention/indexer, DSA sparse MQA (`1` KV head = `~1.3 GiB` KV @ `256K`), Depth-3 MoE MTP (`--mtp-k 3`, `ndiff = 0`), Tekken v15 chat/tool-calling across OpenAI/Anthropic/Responses APIs, `--thinking-token-budget`, and bit-exact lineage prefix caching.
+- **Exact copy-paste launch commands (pick your GPU count):**
+```bash
+# Nano 95B — 2x Arc Pro B70 (64 GiB VRAM, 100% resident: 6,791 tok/s 4K prefill, 163–172 tok/s MTP-K3)
+xe-serve serve --model ~/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL \
+  --tp 2 --mtp-k 3 --max-seq 262144 --port 8000
+
+# Nano 95B — 1x Arc Pro B70 (32 GiB VRAM + 48–64 GiB RAM, 3-tier: 2,823 tok/s 64K prefill, 50–66 tok/s decode)
+xe-serve serve --model ~/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL \
+  --device 0 --moe-host-gb 42 --mtp-k 3 --moe-hot-profile ~/.cache/xe-serve/nano95b.nchp --max-seq 65536 --port 8000
+
+# Flash 422B — 2x Arc Pro B70 (64 GiB VRAM + 64 GiB RAM + Gen4 NVMe: 1,010.5 tok/s 64K prefill, 7.6 tok/s GPU / 11.3 tok/s opt-in CPU-Cold)
+xe-serve serve --model ~/models/NemoChonk.2026.Flash.422BA24B.MXFP4-MiSTRAL \
+  --tp 2 --moe-host-gb 42 --mtp-k 3 --moe-hot-profile ~/.cache/xe-serve/flash422b.nchp --max-seq 65536 --port 8000
+
+# Flash 422B — 4x or 8x Arc Pro B70 (general N-stage P2P pipeline; 8x holds all 241 GiB 100% VRAM resident!)
+xe-serve serve --model ~/models/NemoChonk.2026.Flash.422BA24B.MXFP4-MiSTRAL \
+  --pp auto --mtp-k 3 --max-seq 262144 --port 8000
+
+# Optional thinking budget & opt-in CPU-Cold (NEVER default; only for 3-tier RAM-bound fast AVX2+FMA CPUs):
+#   add: --thinking-token-budget 2048 --thinking-budget-message default
+#   add: --moe-cpu-cold on   (or env XE_MOE_CPU_COLD=1)
+```
 
 ### 1. Bit-Exact (`ndiff = 0`) Prefix Caching ON BY DEFAULT Everywhere
 - **DeepSeek-V4.1-Flash (`748B`/`763B`, `--pp 1/2` & `--ep 2`)** and **GLM-5.3-Flash (`318B`, `--pp 1/2` & `--ep 2`)** now enable **lineage live-slot + checkpoint prefix caching by default** (`--prefix-cache`, `0` extra VRAM, `512 MiB` default host checkpoint budget via `--prefix-cache-mb`, opt-out `--no-prefix-cache`).
@@ -41,7 +73,7 @@ Ask your agent to load the narrowest skill before pulling weights or choosing la
 cd xe-serve
 git fetch --tags
 git checkout v0.16.1
-./install.sh --install-bin          # reuses your existing v0.16.0 kernel pack; fast incremental rebuild
+./install.sh --install-bin          # installs the updated v0.16.1 kernel pack (incl. nemochonk_ops) & builds xe-serve
 xe-serve --version                  # verify 0.16.1
 ```
 

@@ -6,7 +6,7 @@ set -euo pipefail
 # (reusing complete local kernels, building with ocloc+python3, or downloading
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
-# Release version and compatible prebuilt kernel pack (99 files across 33 required modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
+# Release version and compatible prebuilt kernel pack (105 files across 35 required modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
 XE_SERVE_VERSION="v0.16.1"
 KERNEL_PACK_VERSION="v0.16.0"
 KERNELS_SHA256="426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899"
@@ -19,7 +19,7 @@ PREBUILT_PREFIX="${HOME}/.local/share/xe-serve"
 PREBUILT_BIN_DIR="${HOME}/.local/bin"
 
 # Every module kernels/build_all.sh builds (tests/test_kernel_manifest.py keeps the two lists equal).
-KERNEL_STEMS="xe2_ops inkling2_ops inkling2_ops_decode128 qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 dflash_xmx inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_kv_int4 qwen4_kv_int4_decode128 qwen4_kv_manifold qwen4_kv_manifold_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128 qwen4_multislot qwen4_exl3 qwen4_exl3_decode128 exl3_dense_prefill_l2 glm5_next_ops glm5_next_ops_decode128 deepseek_v41_ops deepseek_v41_ops_decode128"
+KERNEL_STEMS="xe2_ops inkling2_ops inkling2_ops_decode128 qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 dflash_xmx inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_kv_int4 qwen4_kv_int4_decode128 qwen4_kv_manifold qwen4_kv_manifold_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128 qwen4_multislot qwen4_exl3 qwen4_exl3_decode128 exl3_dense_prefill_l2 glm5_next_ops glm5_next_ops_decode128 deepseek_v41_ops deepseek_v41_ops_decode128 nemochonk_ops nemochonk_ops_decode128"
 OPTIONAL_KERNEL_STEMS="qwen3_verify_shared_kv xe2_ops_decode128"
 
 # Prints the first required module that lacks a binary in the given directory (default: kernels).
@@ -65,7 +65,7 @@ while [ $# -gt 0 ]; do
       echo "Usage: ./install.sh [--install-bin] | [--prebuilt [--bundle <tar.gz>] [--bundle-sha256 <hex>] [--prefix <dir>] [--bin-dir <dir>]]"
       echo "  Default: builds build/xe-serve from source, ensures Xe2 AOT + SPIR-V kernels are present, and verifies Intel GPU detection."
       echo "  --install-bin       Also symlink ~/.local/bin/xe-serve (so 'xe-serve' is in PATH)."
-      echo "  --prebuilt          Install SHA-256-verified prebuilt xe-serve binary + 99 Xe2 kernels (no cmake/g++ required)."
+      echo "  --prebuilt          Install SHA-256-verified prebuilt xe-serve binary + 105 Xe2 kernels (no cmake/g++ required)."
       echo "  --bundle <tar.gz>   Use a local prebuilt bundle archive created by tools/package_release_bundle.sh (implies --prebuilt)."
       echo "  --bundle-sha256 HEX Expected SHA-256 hex digest for the prebuilt tarball."
       echo "  --prefix <dir>      Install directory for --prebuilt (default: ~/.local/share/xe-serve)."

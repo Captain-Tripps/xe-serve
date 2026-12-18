@@ -55,7 +55,7 @@ RUN set -eux; \
         bash kernels/build_all.sh; \
     fi; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
-    test "${count}" -ge 99
+    test "${count}" -ge 105
 
 # 2. Third-party headers, build config, and license files before fast-changing C++ sources.
 COPY third_party ./third_party

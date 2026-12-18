@@ -80,6 +80,7 @@ inline std::string canonical_model_family(const std::string& model_type) {
     if (model_type == "gemma4_text" || model_type == "gemma4_unified" || model_type == "gemma4_unified_text") return "gemma4";
     if (model_type == "deepseek_v41_text") return "deepseek_v41";
     if (model_type == "glm5_next_text") return "glm5_next";
+    if (model_type == "mistral5" || model_type == "mistral_large5" || model_type == "nemochonk_text") return "nemochonk";
     return model_type;
 }
 
@@ -114,6 +115,7 @@ public:
         ByteLevelDeepseek,
         MetaspaceFirst,
         ReplaceSpace,
+        TekkenV15,
     };
 
     bool load(const std::string& model_dir);
@@ -289,11 +291,22 @@ private:
     std::array<std::string, 256> byte_to_utf8_;
     std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
 
+    // Tekken v15 (tiktoken rank-based BPE) tables
+    int32_t tekken_num_special_ = 0;
+    std::unordered_map<std::string, uint32_t> tekken_rank_;
+    std::array<int32_t, 256> tekken_byte_id_{};
+    std::string tekken_default_effort_;
+    std::vector<std::string> tekken_effort_values_;
+    bool tekken_has_model_settings_ = false;
+
+    bool load_tekken(const std::string& path);
     void init_byte_level_tables();
     void run_bpe_nodes(BpeWorkspace& ws, std::vector<int32_t>& out) const;
     void bpe_encode_piece(std::string_view piece, BpeWorkspace& ws, std::vector<int32_t>& out) const;
     void bpe_encode_bytelevel_piece(std::string_view raw_piece, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void bpe_encode_tekken_piece(std::string_view raw_piece, BpeWorkspace& ws, std::vector<int32_t>& out) const;
     void encode_segment_bytelevel(std::string_view seg, BpeWorkspace& ws, std::vector<int32_t>& out) const;
+    void encode_segment_tekken(std::string_view seg, BpeWorkspace& ws, std::vector<int32_t>& out) const;
     void encode_segment_metaspace(std::string_view seg, bool prepend_space, BpeWorkspace& ws, std::vector<int32_t>& out) const;
     // `scaffold_mask` (allow_special only): one byte per byte of `text`; an added token is matched only where every
     // byte it covers is non-zero, so request text inside a joined chat prompt never becomes a control token.

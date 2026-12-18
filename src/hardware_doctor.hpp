@@ -664,6 +664,7 @@ inline const std::vector<std::string>& required_kernel_stems() {
         "qwen4_moe_kernels", "qwen4_moe_kernels_decode128", "qwen4_i8_tiers", "qwen4_i8_tiers_decode128",
         "qwen4_multislot", "qwen4_exl3", "qwen4_exl3_decode128", "exl3_dense_prefill_l2",
         "glm5_next_ops", "glm5_next_ops_decode128", "deepseek_v41_ops", "deepseek_v41_ops_decode128",
+        "nemochonk_ops", "nemochonk_ops_decode128",
     };
     return stems;
 }
@@ -741,7 +742,29 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
     std::stringstream buf;
     buf << cf.rdbuf();
     JsonVal cfg;
-    if (!cf || !JsonParser::try_parse_strict(buf.str(), cfg) || cfg.type != JsonVal::Object) return m;
+    if (!cf || !JsonParser::try_parse_strict(buf.str(), cfg) || cfg.type != JsonVal::Object) {
+        // Mistral 5 / NemoChonk uses params.json + tekken.json instead of config.json.
+        std::ifstream pf(fs::path(dir) / "params.json");
+        std::stringstream pbuf;
+        pbuf << pf.rdbuf();
+        JsonVal pcfg;
+        if (!pf || !JsonParser::try_parse_strict(pbuf.str(), pcfg) || pcfg.type != JsonVal::Object) return m;
+        if (!pcfg.has("hybrid_layer_pattern") || !pcfg.has("moe")) return m;
+        m.model_type = "nemochonk";
+        m.format = hwpolicy::ModelFormat::Mxfp4;
+        m.moe = true;
+        known = true;
+        for (const auto& ent : fs::directory_iterator(dir, ec)) {
+            if (ent.path().extension() == ".safetensors") m.weights_bytes += fs::file_size(ent.path(), ec);
+        }
+        const uint64_t vram_total = gpu.vram_bytes * static_cast<uint64_t>(std::max(0, gpu.count));
+        const uint64_t usable = vram_total / 100ULL * 85ULL;
+        if (vram_total > 0 && m.weights_bytes > usable) {
+            m.expert_offload = true;
+            m.cold_expert_bytes = m.weights_bytes - usable;
+        }
+        return m;
+    }
     auto str_of = [](const JsonVal& v, const char* k) -> std::string {
         return v.has(k) && v.at(k).type == JsonVal::String ? v.at(k).as_str() : std::string();
     };

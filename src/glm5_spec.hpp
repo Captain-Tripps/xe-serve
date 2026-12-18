@@ -226,6 +226,12 @@ struct Glm5SpecConfig {
     std::function<int(const std::vector<int32_t>&, int, int, std::vector<int32_t>&,
                       std::vector<std::vector<int>>&, std::vector<std::vector<float>>&)> mtp_propose_dist;
     std::function<bool(const float*, int, const int*, const float*, int, int&)> verify_dist;
+    // Optional zero-full-vocab-D2H fast hooks (GPU multi-row argmax for greedy; GPU top-K for sampled):
+    std::function<void(const std::vector<int32_t>&, int, std::vector<int>&)> forward_argmax_rows;
+    std::function<int(const std::vector<int32_t>&, int)> serial_sample_fast;
+    std::function<void(const std::vector<int32_t>&, int, const int*, int,
+                       const std::vector<std::vector<int>>&, const std::vector<std::vector<float>>&,
+                       int& out_acc, int& out_bonus)> verify_dist_fast;
 };
 
 namespace glm5_spec_detail {
@@ -362,13 +368,20 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
             const bool want = !cfg.greedy;
             vtoks.assign(1, (int32_t)tok);
             const double t0 = now_ms();
-            const int argmax = target.forward(vtoks, pos, want ? &logits : nullptr, false);
-            const double ms = now_ms() - t0;
-            int emitted = argmax;
-            if (want) {
-                if ((int)logits.size() < vocab) throw std::logic_error("glm5 spec: forward returned a short logits row");
-                emitted = pick((const float*)logits.data());
+            int argmax = 0;
+            int emitted = 0;
+            if (want && !solo && cfg.serial_sample_fast) {
+                emitted = cfg.serial_sample_fast(vtoks, pos);
+                argmax = emitted;
+            } else {
+                argmax = target.forward(vtoks, pos, want ? &logits : nullptr, false);
+                emitted = argmax;
+                if (want) {
+                    if ((int)logits.size() < vocab) throw std::logic_error("glm5 spec: forward returned a short logits row");
+                    emitted = pick((const float*)logits.data());
+                }
             }
+            const double ms = now_ms() - t0;
             if (solo) {
                 solo->observe_step(argmax, emitted);
                 solo->observe_ms(1, ms);
@@ -386,49 +399,62 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
         vtoks[0] = (int32_t)tok;
         for (int d = 0; d < k; ++d) vtoks[(size_t)d + 1] = (int32_t)drafts[d];
         const double v0 = now_ms();
-        target.forward(vtoks, pos, &vlogits, true);
-        const double verify_ms = now_ms() - v0;
-        if (vlogits.size() < (size_t)(k + 1) * (size_t)vocab)
-            throw std::logic_error("glm5 spec: verify returned fewer than 1 + k logits rows");
-        if (cfg.greedy || solo) {
-            row_argmax.resize((size_t)k + 1);
-            for (int i = 0; i <= k; ++i)
-                row_argmax[(size_t)i] = glm5_spec_detail::argmax_row(vlogits.data() + (size_t)i * (size_t)vocab, vocab);
-        }
         int acc = 0;
         int bonus = 0;
         const bool use_dist_verify = !cfg.greedy && !use_solo && cfg.verify_dist &&
                                      (int)m_q_ids.size() == k && (int)m_q_probs.size() == k;
-        if (use_dist_verify) {
-            bool rejected = false;
-            for (int d = 0; d < k; ++d) {
-                const float* row = vlogits.data() + (size_t)d * (size_t)vocab;
-                int repl = 0;
-                if (cfg.verify_dist(row, drafts[d], m_q_ids[(size_t)d].data(), m_q_probs[(size_t)d].data(),
-                                    (int)m_q_ids[(size_t)d].size(), repl)) {
-                    if (eos.count(drafts[d])) {
-                        bonus = drafts[d];
+        double verify_ms = 0.0;
+        if (cfg.greedy && !solo && cfg.forward_argmax_rows) {
+            cfg.forward_argmax_rows(vtoks, pos, row_argmax);
+            verify_ms = now_ms() - v0;
+            const SoloVerdict verdict = solospec_verify(
+                drafts, k, [&](int i) { return row_argmax[(size_t)i]; }, eos);
+            acc = verdict.accepted;
+            bonus = verdict.bonus;
+        } else if (use_dist_verify && !solo && cfg.verify_dist_fast) {
+            cfg.verify_dist_fast(vtoks, pos, drafts, k, m_q_ids, m_q_probs, acc, bonus);
+            verify_ms = now_ms() - v0;
+        } else {
+            target.forward(vtoks, pos, &vlogits, true);
+            verify_ms = now_ms() - v0;
+            if (vlogits.size() < (size_t)(k + 1) * (size_t)vocab)
+                throw std::logic_error("glm5 spec: verify returned fewer than 1 + k logits rows");
+            if (cfg.greedy || solo) {
+                row_argmax.resize((size_t)k + 1);
+                for (int i = 0; i <= k; ++i)
+                    row_argmax[(size_t)i] = glm5_spec_detail::argmax_row(vlogits.data() + (size_t)i * (size_t)vocab, vocab);
+            }
+            if (use_dist_verify) {
+                bool rejected = false;
+                for (int d = 0; d < k; ++d) {
+                    const float* row = vlogits.data() + (size_t)d * (size_t)vocab;
+                    int repl = 0;
+                    if (cfg.verify_dist(row, drafts[d], m_q_ids[(size_t)d].data(), m_q_probs[(size_t)d].data(),
+                                        (int)m_q_ids[(size_t)d].size(), repl)) {
+                        if (eos.count(drafts[d])) {
+                            bonus = drafts[d];
+                            rejected = true;
+                            break;
+                        }
+                        ++acc;
+                    } else {
+                        bonus = repl;
                         rejected = true;
                         break;
                     }
-                    ++acc;
-                } else {
-                    bonus = repl;
-                    rejected = true;
-                    break;
                 }
+                if (!rejected) bonus = (int)pick((const float*)(vlogits.data() + (size_t)k * (size_t)vocab));
+            } else {
+                const SoloVerdict verdict = solospec_verify(
+                    drafts, k,
+                    [&](int i) {
+                        if (cfg.greedy) return row_argmax[(size_t)i];
+                        return (int)pick((const float*)(vlogits.data() + (size_t)i * (size_t)vocab));
+                    },
+                    eos);
+                acc = verdict.accepted;
+                bonus = verdict.bonus;
             }
-            if (!rejected) bonus = (int)pick((const float*)(vlogits.data() + (size_t)k * (size_t)vocab));
-        } else {
-            const SoloVerdict verdict = solospec_verify(
-                drafts, k,
-                [&](int i) {
-                    if (cfg.greedy) return row_argmax[(size_t)i];
-                    return (int)pick((const float*)(vlogits.data() + (size_t)i * (size_t)vocab));
-                },
-                eos);
-            acc = verdict.accepted;
-            bonus = verdict.bonus;
         }
 
         // Emit the accepted drafts, then the bonus. Only emitted tokens advance the stream.
