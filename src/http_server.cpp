@@ -53,12 +53,7 @@ namespace {
 // Shutdown flag written from a signal handler and read from every connection thread. It must be a
 // lock-free atomic: that is the only object the C++ standard lets a handler and other threads share
 // without a data race, and a plain volatile integer gives no such guarantee.
-std::atomic<int> g_stop_server{0};
-static_assert(std::atomic<int>::is_always_lock_free, "stop flag must be lock-free to be signal-safe");
-
-void handle_signal(int) {
-    g_stop_server.store(1, std::memory_order_relaxed);
-}
+auto& g_stop_server = xe2::serve_stop;
 
 bool stop_requested() {
     return g_stop_server.load(std::memory_order_relaxed) != 0;
@@ -2465,10 +2460,10 @@ int run_openai_http_server(
     const Tokenizer& tok,
     GenerateFn generate_fn) {
     check_default_thinking_budget(cfg, tok);
-    g_stop_server.store(0, std::memory_order_relaxed);
+    struct StopReset { ~StopReset() { xe2::serve_stop.store(0, std::memory_order_relaxed); } } reset_stop;
     ::signal(SIGPIPE, SIG_IGN);
-    ::signal(SIGINT, handle_signal);
-    ::signal(SIGTERM, handle_signal);
+    xe2::install_serve_signals();
+    if (xe2::serve_stop.load(std::memory_order_relaxed)) return 0;
 
     int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (srv_fd < 0) {
@@ -3235,6 +3230,7 @@ int run_openai_http_server(
     }
 
     ::close(srv_fd);
+    gpu_gate.shutdown();
     pool->stop();
     std::cout << "\n[http] Shutdown complete.\n" << std::flush;
     return 0;

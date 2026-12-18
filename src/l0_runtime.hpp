@@ -128,8 +128,8 @@ public:
     std::unordered_map<ze_kernel_handle_t, KernelMemoryProps> kernel_mem_props_;
     size_t spilling_kernel_count_ = 0;
     bool allow_kernel_spills_ = false;
-    std::vector<void*> device_allocs_;
-    std::vector<void*> host_allocs_;
+    std::unordered_map<void*, size_t> device_allocs_;
+    std::unordered_map<void*, size_t> host_allocs_;
     ZexImportExtPtrFn  zex_import_ext_ptr_  = nullptr;
     ZexReleaseExtPtrFn zex_release_ext_ptr_ = nullptr;
     bool               zex_import_probed_   = false;
@@ -143,24 +143,32 @@ public:
         size_t reserved_bytes = 0;
         size_t mapped_chunks = 0;
         std::vector<int> chunk_ids; // -1 when unmapped or fixed, else index into vmem_phys_
+        std::vector<size_t> map_lengths; // exact driver mapping length, recorded at its last chunk
         size_t fixed_chunks = 0;    // elastic range: pages [0, fixed_chunks) map private memory outside the pool
+        bool elastic = false;
         std::vector<ze_physical_mem_handle_t> fixed_phys;
     };
     bool vmem_ready_ = false;
     size_t vmem_chunk_bytes_ = 0;
     size_t vmem_max_chunks_ = 0;
-    std::vector<ze_physical_mem_handle_t> vmem_phys_;
+    struct VmemChunk {
+        ze_physical_mem_handle_t handle = nullptr;
+        size_t offset = 0; // byte offset inside the backing physical-memory object
+    };
+    std::vector<VmemChunk> vmem_phys_; // one entry per logical chunk; only offset == 0 owns destroy
+    size_t vmem_slab_chunks_ = 1;
     std::vector<int> vmem_free_chunks_;
     std::vector<VmemRange> vmem_ranges_;
     mutable std::mutex vmem_mu_;
-    std::string last_vmem_op_;
+    const char* last_vmem_op_ = nullptr;
     ze_result_t last_vmem_result_ = ZE_RESULT_SUCCESS;
 
 private:
-    // Unmaps the range's pages above `keep_chunks`, top down, updating the book-keeping page by page.
+    // Unmaps the range's pages above `keep_chunks`, top down in exact driver-mapping runs.
     ze_result_t vmem_trim_unlocked(VmemRange& r, size_t keep_chunks);
-    // Maps one more page at r.mapped_chunks. False leaves the range and the pool unchanged.
-    bool vmem_map_next_unlocked(VmemRange& r);
+    // Maps the next contiguous physical run at r.mapped_chunks, bounded by want. False leaves ownership unchanged.
+    bool vmem_map_next_unlocked(VmemRange& r, size_t want);
+    ze_result_t vmem_result(const char* op, ze_result_t result) noexcept;
     size_t vmem_available_chunks_unlocked() const {
         if (!vmem_ready_) return 0;
         size_t unalloc = (vmem_phys_.size() < vmem_max_chunks_) ? (vmem_max_chunks_ - vmem_phys_.size()) : 0;
@@ -219,10 +227,10 @@ public:
     // ensure request stopped for capacity rather than a driver error.
     std::string vmem_last_failure() const {
         std::lock_guard<std::mutex> lk(vmem_mu_);
-        if (last_vmem_op_.empty()) return {};
+        if (last_vmem_op_ == nullptr) return {};
         char hex[32];
         std::snprintf(hex, sizeof(hex), "0x%08x", static_cast<unsigned>(last_vmem_result_));
-        return " (L0 driver refused " + last_vmem_op_ + ": " + hex + ")";
+        return " (L0 driver refused " + std::string(last_vmem_op_) + ": " + hex + ")";
     }
     // Grow request: range `range_id` must have its first `byte_end` bytes mapped.
     struct VmemGrow {
@@ -478,6 +486,7 @@ private:
     void register_kernel_props(ze_kernel_handle_t k, const std::string& name, bool optional_kernel);
     void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
+    void* alloc_host_impl(size_t bytes, size_t align, uint32_t flags);
     template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t
     void drain_before_imm_append() {
         if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) sync_queue();

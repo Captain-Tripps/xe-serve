@@ -181,6 +181,8 @@ SUITES = [
     # Level Zero is fault-injected inside these tests; they link l0_runtime.cpp but never open a device.
     cpp("test_kv_pool_concurrency_cpu", srcs=["src/l0_runtime.cpp"], opt=["-O1", "-g", "-fsanitize=thread"],
         flags=GC + PTHREAD),
+    cpp("test_dense_batch_scheduler_cpu", srcs=TOK + STRUCT, flags=CPU_ONLY + GC + PTHREAD),
+    cpp("test_runtime_controls_cpu", flags=PTHREAD),
     cpp("test_qwen4_lora_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_qwen4_vision_cpu", srcs=TOK + ["src/safetensors.cpp", "src/qwen4_vision.cpp", "src/l0_runtime.cpp"],
         flags=GC + PTHREAD),
@@ -216,6 +218,7 @@ SUITES = [
     cpp("test_launcher_server_cpu", srcs=["src/launcher_server.cpp"], flags=PTHREAD),
     cpp("test_nemotron_h_dflash_cpu"),
     cpp("test_nemotron_h_cli_cpu"),
+    cpp("test_nemotron_h_prefix_cache_cpu"),
     cpp("test_nemochonk_cpu", flags=["-ffp-contract=off"]),
     cpp("test_nemochonk_tokenizer_cpu", srcs=TOK),
     py("test_nemochonk_tokenizer"),
