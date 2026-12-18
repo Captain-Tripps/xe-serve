@@ -1,151 +1,71 @@
 ---
 name: xe-serve-multi-gpu-and-graphs
-description: Deep contributor guide to xe-serve tensor parallelism, pipeline parallelism, Level-Zero command-list graphs, fixed-pointer invariants, graph cache keys/invalidation, multi-slot batching, host profiling, and bounded spin synchronization. Use for PRs touching --tp, --pp, P2P or host relay, graph replay, batching, device topology, or synchronization performance.
+description: Contributor guide to xe-serve 1x->Nx multi-GPU architecture (--devices, --tp 2, heterogeneous --pp auto, --ep 2, dual-server split fleet), direct P2P and Host-USM relay, Level-Zero command-list graph replay, cache keys/invalidation, multi-slot batching, and host profiling.
 ---
 
 # xe-serve multi-GPU and graphs
 
-Multi-GPU and graph replay are correctness systems built on fixed memory and event ordering. A graph is valid only while every embedded device pointer and shape key is invariant. A communication optimization is valid only when it preserves the same arithmetic order and bounded failure behavior in both P2P and non-P2P modes.
+Multi-GPU and graph replay are correctness systems built on fixed memory pointers, bounded peer waits, and deterministic arithmetic order. Every communication optimization must preserve `ndiff = 0` parity across both direct P2P and non-P2P Host-USM relay modes.
 
-## Subsystem map
+## 1. Subsystem map
 
-| Area | Main files | CPU-first tests |
+| Area | Primary files | CPU tests |
 |---|---|---|
-| TP dependency scheduling | `src/qwen4_tp_pipeline.hpp`, TP code in `src/qwen4_model.cpp` | `tests/test_qwen4_tp_ctor.cpp`, `tests/test_non_p2p_tp_host.cpp` |
-| INT8 TP prefill collectives & `--tp-ratio` | `src/qwen4_tp_int8.hpp`, `src/qwen4_tp_ratio.hpp` | `tests/test_qwen4_tp_int8_ratio_cpu.cpp` |
-| Pipeline splitting | `src/qwen4_pp_split.hpp` | `tests/test_qwen4_pp_split_cpu.cpp` |
-| Graph shape/key logic & GDN dtype isolation | `src/qwen4_step_graph.hpp`, `src/qwen4_gdn_state.hpp`, `src/qwen4_model.cpp` | `tests/test_qwen4_qsa_score_stride_cpu.cpp`, `tests/test_qwen4_multi_slot_graph_cache.cpp`, `tests/test_gdn_bf16_sstate_cpu.cpp` |
-| Multi-slot XMX dispatch & execution | `src/qwen4_multislot_dispatch.hpp`, `src/qwen4_model.*`, `kernels/xe2_ops.cl` | `tests/test_qwen4_multislot_exactness_cpu.cpp`, `tests/test_qwen4_multi_slot_graph_cache.cpp` |
-| Host pipeline overlap | TP/PP orchestration in `src/qwen4_model.cpp` | `tests/test_host_pipeline_cpu.cpp` |
-| Host phase profiling | `src/host_profile.hpp` | inspect logs with `XE_SERVE_HOST_PROFILE=1` |
-| Bounded spin sync | `src/spin_wait.hpp` | compare blocking/sync behavior under load |
+| TP dependency scheduler & overlap | `src/qwen4_tp_pipeline.hpp`, `src/qwen4_model.cpp` | `test_qwen4_tp_ctor.cpp`, `test_non_p2p_tp_host.cpp`, `test_host_pipeline_cpu.cpp` |
+| INT8 TP prefill collectives & `--tp-ratio` | `src/qwen4_tp_int8.hpp`, `src/qwen4_tp_ratio.hpp` | `test_qwen4_tp_int8_ratio_cpu.cpp` |
+| Pipeline splitting (`1× → N×`) | `src/qwen4_pp_split.hpp`, `src/hardware_policy.hpp` | `test_qwen4_pp_split_cpu.cpp` |
+| Graph keys & GDN dtype isolation | `src/qwen4_step_graph.hpp`, `src/qwen4_gdn_state.hpp` | `test_qwen4_qsa_score_stride_cpu.cpp`, `test_qwen4_multi_slot_graph_cache.cpp`, `test_gdn_bf16_sstate_cpu.cpp` |
+| Multi-slot XMX dispatch | `src/qwen4_multislot_dispatch.hpp`, `kernels/xe2_ops.cl` | `test_qwen4_multislot_exactness_cpu.cpp` |
+| Host profiling & bounded spin | `src/host_profile.hpp`, `src/spin_wait.hpp` | `XE_SERVE_HOST_PROFILE=1` / `XE_L0_SPIN_SYNC=1` |
 
-## TP=2 execution model
+## 2. Universal `1× → N×` multi-GPU modes
 
-`--tp 2` constructs one shared Level-Zero context across both GPUs in `Qwen4TPGroup`. It checks `zeDeviceCanAccessPeer` for every pair and starts in direct P2P mode only when all peers can access each other. `XE_TP_NO_P2P` forces the non-P2P path. The startup log distinguishes:
+Use `--devices <id0,id1,...|all>` *(Target `v0.17.0`: `--devices auto` topology-aware clique auto-selection)* to bind exact GPUs. Never hardcode a 2-GPU cap on any new engine:
 
-- direct P2P VRAM;
-- GPU-direct Host-USM write-combining relay with zero CPU synchronization.
+| Mode | Supported engines (at `c777642`) | When to pick |
+|---|---|---|
+| **Homogeneous `--tp 2`** | **Qwen4 (`qwen4_moe`, `qwen4_exp` / `Qwen3.8-180B`)**, **Qwen3.5/3.8 Hybrid**, **Mistral 5 / NemoChonk** | Identical fast GPUs (`2× B580`, `2× B60`, `2× B70`) holding model 100% resident. Combined GDDR6 bandwidth (`2×`) beats `--pp` on latency/decode. |
+| **Heterogeneous / N-stage `--pp auto`** (`2..8` GPUs) | **Qwen4 MoE**, **DeepSeek-V4.1-Flash**, **GLM-5.3-Flash**, **Mistral 5 / NemoChonk** | Mixed-VRAM or multi-slot/PCIe4 `x4` rigs (e.g. `2× B70 + 1× B580` unified `76 GB`): `--pp` transfers only **`~8–16 KiB/tok`** across stage boundaries instead of full per-layer TP collectives! |
+| **Pure Expert Parallelism `--ep 2`** | **DeepSeek-V4.1-Flash**, **GLM-5.3-Flash** | Splits routed experts `50/50` across 2 GPUs; removes PP bubble and wins `16K–32K` prefill (excludes `--pp > 1`). |
+| **Dual-server split fleet** | Any model pair | Run two independent servers on mixed rigs (e.g. `--devices 0,1` on `2× B70` + `--devices 2` on `1× B580`) to serve a giant model alongside a fast resident coding/draft model with zero cross-GPU stall. |
 
-Do not treat non-P2P as an untested fallback. `tests/test_non_p2p_tp_host.cpp` covers host-relay behavior, and any communication PR should run both modes.
+**Target (`v0.17.0`) heterogeneous `--pp auto` weighting:** evolve `pp_capacity_bounds` from VRAM-only cuts to **VRAM + bandwidth + head-weighted** stage placement so slower/narrower GPUs (e.g. PCIe4 `x4` B580 beside `2× B70`) receive balanced memory and compute loads, plus automatic clique selection for `--devices auto`.
 
-`src/qwen4_tp_pipeline.hpp` is a pure dependency scheduler. `q4_tp_pipe_phase` emits hyper-connection, all-gather, block, reduce-scatter, pull, and wait operations for two ranks, two tiles, and either direct or relay mode. It deliberately tracks both destination readiness and outgoing DMA completion. Reusing a buffer only because the consumer read it is not enough if the copy engine still needs the source.
+## 3. Homogeneous `--tp 2` invariants
 
-The full-layer overlap path in `qwen4_model.cpp` records per-layer plans, validates rank ownership, tile rows, copy-event pool capacity, and matching rank dependency plans. It throws fail-closed errors when the plan records no eligible hyper-connection calls or event references are out of range. Preserve those checks; overlap bugs otherwise appear as rare corruption.
+- **Shared context & transport:** checks `zeDeviceCanAccessPeer` across every pair; uses direct P2P VRAM only when all peers pass, otherwise **GPU-direct Host-USM write-combining relay** (zero CPU sync). Always test both P2P and `XE_TP_NO_P2P=1`.
+- **INT8 prefill collectives (`--tp-collective-dtype int8`):** `1.94×` fewer wire bytes via per-128-block INT8 + FP32 scale, strictly gated by `q4_tp_use_int8` to **`M > 32` prefill only**. Decode/verify (`M <= 32`) stays exact BF16.
+- **Fused MoE reduce + INT8 RS quant (`qwen4_moe_reduce_add_shared_inv_w_rs_i8_bf16`):** must reside in `-cl-fp32-correctly-rounded-divide-sqrt` (`qwen4_ops.cl`) for `0-ULP` parity (`XE_NO_TP_RS_FUSE=1` rollback).
+- **TP=2 overlap safety:** record all ranks before submitting any rank. On `!use_full_overlap`, compute `nk.qsa0` from `next_end1` before swapping `active_stage_bank_`. Use `std::jthread` with explicit `.join()` and RAII `StateGuard` around bank mutations (`XE_NO_BCS_REPLAY=1`, `XE_NO_TP_GATHER_OVERLAP=1`, `XE_NO_TP_PRERECORD=1`).
+- **TP=2 MTP parity (`#159`):** keep `Qwen3.8` / `Qwen4` TP2 MTP logging honest (`prefill=all-reduce (MTP reads every prompt row)`) and preserve `ndiff = 0` parity against serial greedy. Note `XE_EXL3_DENSE_I8=0` restores exact 1-GPU ↔ TP=2 token identity on long EXL3 generations.
+- **Batched DFlash-2 / Glimpse on `--tp 2`:** `XE_DFLASH_TP=1` shards drafter Q/K/V/gate/up column-parallel and o/down row-parallel (`df_partition_compact_head` + deterministic `df_merge_vocab_topk`, `B=16` fails closed on 8-row AR slots); without it, rank 0 drafts with zero cross-GPU traffic. *Target (`v0.17.0`):* full multi-slot batched DFlash-2/Glimpse swarm across `--tp 2`.
+- **`--tp-ratio`:** only symmetric `1:1` executes today; asymmetric ratios fail closed before load.
 
-## Communication invariants
+## 4. Pipeline parallelism (`--pp auto`) & direct P2P hand-off
 
-1. **Bounded peer waits.** A peer wait must eventually fall back or error; it cannot spin forever while appearing healthy.
-2. **No hidden CPU sync in the hot path.** The non-P2P relay is GPU-direct Host USM WC. If a change adds host blocking, say so and measure it.
-3. **Arithmetic order is part of the protocol.** Fused all-reduce, two-sum reduction, and host relay kernels are not interchangeable merely because they move the same bytes.
-4. **Event pools are finite.** Validate indexes before use; failure must be a construction-time or submission-time error, not memory corruption.
-5. **TP feature gates are explicit.** `--moe-cache-slots` is currently rejected for TP, and `--pp` has its own model-type restrictions in `src/main.cpp`.
-6. **DFlash TP is opt-in.** `XE_DFLASH_TP=1` has its own drafter-private reductions and sharding rules; do not confuse target-model TP with drafter TP.
-7. **Opt-in INT8 TP=2 prefill collectives (`--tp-collective-dtype int8` / `XE_TP_PREFILL_INT8=1`, `src/qwen4_tp_int8.hpp`):** uses per-128-block INT8 + FP32 scale across AllReduce and sequence-parallel Reduce-Scatter / All-Gather (non-overlap and BCS/CCS overlap, P2P and Host-USM), reducing collective wire bytes by **`1.94x`**. Strictly gated by `q4_tp_use_int8` to prefill rows **`M > 32` only**; decode and speculative verify (`M <= 32`) are hard-forced to exact BF16. Measured on 2× B70 (`XeBit4.9`): **`+9.36%`** P2P 11.1K (`12,021 -> 13,145 tok/s`), **`+6.55%`** P2P 16.7K (`13,045 -> 13,899`), and **`+14.28%`** Host-USM 11.1K (`11,433 -> 13,066`), cross-exact vs BF16.
-8. **Fused TP=2 MoE reduce + INT8 RS quant (`qwen4_moe_reduce_add_shared_inv_w_rs_i8_bf16` in `kernels/qwen4_ops.cl`, rollback `XE_NO_TP_RS_FUSE=1`):** inside `Q4PipeOp::Block` (`use_int8`), own rows write BF16 to `d_blk_out_` while peer rows round to BF16 and quantize directly into `rs_send` via coalesced 128-byte `intel_sub_group_block_write_us4`, skipping the dead peer BF16 write and eliminating 80 `k_tp_quant_slice_i8_` launches per 8K chunk (`0 B` SLM, `0 B` spill, `0-ULP` parity via `-cl-fp32-correctly-rounded-divide-sqrt`). Must remain bit-exact in both P2P and `XE_TP_NO_P2P=1` Host-USM modes.
-9. **TP=2 `8192` prefill chunk, replayable BCS lists, and host/overlap prerecord:** on `min_vram >= 28 GiB` cards with `max_seq >= 8192` and `> 5 GiB` headroom, auto-upgrading TP=2 `--prefill-chunk` to `8192` + `XE_WY_SUB=1024` (when `Hv <= 16`) halves collective rounds. Pre-recording BCS copy lists (`L0Runtime::begin_record_bcs`, rollback `XE_NO_BCS_REPLAY=1`), overlapping cold PLE+embed gather with parallel 2-rank recording (`XE_NO_TP_GATHER_OVERLAP=1`), and pre-recording the next chunk's overlap graph while both GPUs execute (`XE_NO_TP_PRERECORD=1`, `kOverlapGraphCacheSize = 16`) cut host/copy stalls (`-4.6 ms` cold, `-29.1 ms` prerecord, `-4.7 ms` BCS replay at `32K`). **Two mandatory safety invariants:** (a) compute `!use_full_overlap` `nk.qsa0` from `next_end1` via `q4_qsa_replay_shape(q4_qsa_chunk_shape(...))` rather than calling `step_qsa_shape()` before swapping `active_stage_bank_`; (b) use `std::jthread` (with explicit `.join()` before submit) and mutate `active_stage_bank_`/`tp_overlap_` only inside each rank's worker under an RAII `StateGuard` so a thread-creation exception never calls `std::terminate()` or leaves dirty bank pointers.
-10. **`--tp-ratio` heterogeneous planner (`src/qwen4_tp_ratio.hpp`):** parses `auto` or `A:B` (`1..64`) and computes 128-aligned column splits / contiguous row bounds. Only symmetric `1:1` runs in `v0.14.0`; asymmetric ratios and `auto` fail closed before model load (`q4_tp_ratio_check_supported`) until per-rank weight sharding lands.
+- **`pp_auto_plan` (`src/qwen4_pp_split.hpp`):** fits on 1 GPU if resident; else fewest GPUs holding model resident; else all candidate GPUs with MoE streaming; else fail closed. Reserves `3 GiB` per stage (`kPPStageReserveBytes`) and `1 GiB` min slot room.
+- **Adjacent-hop P2P + `N`-stage waves:** every adjacent pair `s -> s+1` uses independent `in_link_ready` / `out_link_ready` handles — GPU-Direct P2P when `can_access_peer` holds, automatic pinned-host fallback across dual-socket PCIe root complexes. Prefill waves use `2*(S-1)` double-buffered handoff buffers and `S` persistent worker threads (never per-chunk `std::async`).
+- **Direct P2P `M >= 1` stage hand-off:** active on GLM-5.3, DeepSeek-V4.1 (`140 -> 24 µs` decode hand-off, `XE_PP_NO_P2P=1` / `XE_DSV41_LINK_SYNC=1` rollbacks), and NemoChonk. Include full hyper-connection/wide-residual streams in stage hand-off.
+- **NVMe-aware micro-chunking:** branch on `nvme_expert_offloading()` (`C = 4/8` when VRAM+RAM-resident, `C = 1/2` when streaming from NVMe so cold sweeps are never multiplied).
+- **Pure `--ep 2` safety:** widen GPU P2P spin cap (`0x3FFFFFFFu`) and run a host barrier across ranks immediately before P2P AllReduce so an asymmetric cold NVMe stall never diverges.
 
-## Pipeline parallelism and `--pp auto`
+## 5. Level-Zero command-list replay & multi-slot batching
 
-`src/qwen4_pp_split.hpp` is pure host logic and CPU-testable.
+- **Fixed-pointer & shape-key invariant:** recorded command lists freeze device pointers and scalar kernel arguments; dynamic per-step values must live in device buffers or lifetime-managed staging.
+- **`Q4StepGraphKey` (`src/qwen4_step_graph.hpp`):** keys on `M`, slot, `depth_bucket`, lm-head/verify flags, QSA shape (power-of-two `q4_qsa_replay_shape`), `gdn_state_dtype` (`FP32` vs `XE_GDN_SSTATE=bf16`), and staging bank.
+- **Independent drafter replay:** `Qwen4DFlash2::use_graph_` stays decoupled from target `use_graph_replay_` (honors `--no-graph` / `XE_NO_GRAPH=1` / `XE_DFLASH_NO_GRAPH=1`) so drafter graphs stay ON under MoE cache, `--pp`, and `XE_ADAPTIVE_K_U=1`.
+- **Eviction & exception safety:** `make_room_for_graph` waits for submission retirement before destroying any list. Partial recording failure destroys partial lists and clears transient state before rethrowing.
+- **Replay bypasses:** `ts_enabled_` profiling, image-dependent MRoPE, host-dependent MoE cache routing, or `imm_dirty_` (sync before replay).
+- **In-graph sampled top-K replay:** keep sampling candidates on GPU via `read_top64_and_mass` (1 compact D2H per step on `M == 1`). *Target (`v0.17.0`):* single-sync in-graph top-K sampling inside recorded decode replay.
+- **Multi-slot XMX attention (`qwen4_ms_attn_gqa_xmx_d256_s1`):** `256-GRF` (`0 B` spill; `128-GRF` spilled `7,296 B`), `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE`, exact across bucket `0`, bucket `1`, and mixed `0+1` (`C=8/16/32` == `C=1`). `MultiSlotGraphKey` includes `M`, flags, every slot ID, and every row's depth bucket.
 
-Explicit `--pp N` uses `pp_balanced_bounds`: a byte-balanced deterministic split over contiguous decoder-layer ranges. `--pp auto` uses `pp_auto_plan`:
+## 6. Runtime dispatch, `BCS1` & bounded waits
 
-1. if the full resident model fits on the largest candidate GPU, choose one stage;
-2. otherwise choose the fewest GPUs that hold the model resident, split by usable VRAM;
-3. otherwise use every candidate stage with routed experts streamed through the MoE cache unless the user explicitly disabled it;
-4. fail closed when even non-expert weights plus minimum slot room do not fit.
+- All `zeKernelSetArgumentValue` calls go through `L0Runtime::launch()` (`KernelDispatchCache`, cleared on `free_*()`).
+- Secondary `BCS1` (`copy_cl2_`, opt-out `XE_L0_SINGLE_BCS=1`) drains cleanly in `sync_bcs()` and `~L0Runtime()`.
+- `src/spin_wait.hpp` (`XE_L0_SPIN_SYNC=1`) is always bounded: pause → yield → blocking wait. Never add unbounded peer spins.
 
-`pp_capacity_bounds` minimizes the fullest stage's fill fraction. `front_extra` and `back_extra` represent stage-specific non-layer memory such as final mixer/lm-head ownership. `kPPStageReserveBytes` is 3 GiB per stage; `kPPMinSlotRoomBytes` is 1 GiB. Ties choose the earliest cut, making plans deterministic.
-
-The 4H hyper-connection state is part of the stage handoff. Do not pipeline only the final hidden state and assume the hyper-connection can be reconstructed later. `--pp > 1` is currently Qwen4 MoE-only and incompatible with MTP because the MTP head needs embedding and last hidden state on one GPU; `src/main.cpp` enforces that.
-
-`DeepseekV41Pipeline` (`--pp`) uses device-linked stage hand-off for decode/verify (`S <= kMaxVerify`, `XE_PP_NO_P2P=1` / `XE_DSV41_LINK_SYNC=1` rollbacks) and persistent `Dsv41EpWorkers` threads (never per-chunk `std::async`) for prefill wavefronts. Prefill micro-chunking branches on `nvme_expert_offloading()` (`XE_DSV41_PP_PREFILL_OVERLAP=0` rollback, `ndiff = 0`): `C = 4` (`>= 2K`) / `C = 8` (`>= 16K`) when VRAM+RAM-resident, and `C = 1` (`< 45K`) / `C = 2` (`>= 45K`) when streaming cold experts from NVMe so NVMe sweeps are never multiplied.
-
-## L0Runtime dispatch, dual-BCS & restore sync invariants
-
-- **Universal `KernelDispatchCache` (`src/l0_runtime.{hpp,cpp}`, opt-out `XE_L0_NO_ARG_CACHE=1`):** Caches group size and dirty kernel arguments (`-75%` `zeKernelSetArgumentValue` calls, `tests/test_l0_arg_cache_cpu.cpp`). Every `free_device()`, `free_host()`, and `free_imported_host()` MUST call `kernel_dispatch_cache_.clear()` so recycled USM pointer addresses never bind stale cached arguments.
-- **Full-duplex dual-queue `BCS1` (`copy_cl2_`, opt-out `XE_L0_SINGLE_BCS=1`):** Exposed via `has_dual_copy_engine()`, `h2d_bcs2()`, `d2h_bcs2()`, and `bcs2_wait()` when the device provides `>= 2` copy queues, draining cleanly in `sync_bcs()` and `~L0Runtime()` without altering existing `BCS0` `IN_ORDER` semantics.
-- **Zero per-layer prefix-restore `sync()` storms:** Batch caller-owned `h2d()` restore uploads with `// h2d-batch-synced` and issue one final `sync()` (`~79 → 1` on GLM-5.3, `~70 → 1` on DeepSeek-V4.1).
-
-**Permanent All-Engine Multi-GPU Baseline (`1× → N×`, `2× / 4× / 8×+` GPUs):**
-- Every pipeline-parallel engine (`--pp auto`) MUST scale across ALL detected GPUs (`1 .. N`) — never hardcode a 2-GPU cap.
-- Link every adjacent stage pair `s -> s+1` with independent `in_link_ready` / `out_link_ready` handles so each hop uses GPU-Direct P2P when `can_access_peer` holds and automatically falls back to pinned host RAM across PCIe root complexes (dual-socket `4×`/`8×` rigs).
-- Generalize chunk-pipelined prefill across all `S >= 2` stages using `2*(S-1)` double-buffered pinned handoff buffers and `S` persistent worker threads (`NemoChonkPpWorkers` pattern).
-- Wire every engine into `src/hardware_policy.hpp` and `src/hardware_doctor.hpp` (`xe-serve doctor --model <dir>`) so users map their exact GPU × RAM × CPU × NVMe topology first; keep CPU-cold / AVX2 offload strictly opt-in (`--moe-cpu-cold auto|on|off`), never default.
-
-## Command-list graph replay
-
-`src/qwen4_step_graph.hpp` defines the pure shape/key logic:
-
-- `Q4StepGraphKey` includes `M`, slot, depth bucket, lm-head/verify flags, QSA shape, `gdn_state_dtype` (`FP32` vs `XE_GDN_SSTATE=bf16` in `src/qwen4_gdn_state.hpp` so BF16 and FP32 state graphs never collide), and staging bank;
-- `q4_qsa_chunk_shape` identifies leading dense rows at the sparse boundary and exact score stride;
-- `q4_qsa_replay_shape` widens score stride to a power of two for replay without changing computed values;
-- `depth_bucket` keys graphs by stable position ranges.
-- **Independent drafter graph replay (`v0.14.0`, `src/qwen4_dflash2.cpp`):** `Qwen4DFlash2::use_graph_` is decoupled from target `use_graph_replay_` (honoring `--no-graph` / `XE_NO_GRAPH=1` / `XE_DFLASH_NO_GRAPH=1`). Because the drafter does not read target MoE router outputs, recorded drafter graphs remain active under `--moe-cache-slots`, `--pp`, and `XE_ADAPTIVE_K_U=1`, eliminating `~83` eager launches (`0.3–0.5 ms/propose`).
-
-Graphs are recorded command lists. They embed device pointers and kernel shapes. They may be replayed only while those pointers and shapes are unchanged.
-
-Single-slot Qwen4 paths use specialized arrays for common cases:
-
-- `graph_m1_[slot][bucket][topk]` for `M=1` decode;
-- `graph_verify_[slot][M][bucket][topk]` for verify `M` up to `kMaxSingleVerifyM`;
-- `graph_commit_[slot][verify_row][n_commit]` for commit;
-- MTP-specific graph arrays for MTP decode/verify.
-
-TP uses `graph_step_` keyed by `Q4StepGraphKey` because shapes are more variable. Multi-slot uses `graph_multi_slot_` keyed by `MultiSlotGraphKey`.
-
-## Graph-cache lifetime and invalidation
-
-`CachedGraph` stores the command list plus the submission sequence when it was last replayed. `make_room_for_graph` evicts the oldest entry, waits until that submission is retired, destroys the command list, and erases it. Do not destroy a list merely because host code is done; the GPU may still execute it.
-
-Recording failure paths matter. `prepare_multi_slot_cl` aborts recording, destroys partially created lists, clears transient state, and rethrows. Preserve that exception behavior when refactoring.
-
-Graph replay is disabled or bypassed when invariants do not hold:
-
-- time-stamp profiling (`ts_enabled_`) forces non-replay/diagnostic paths;
-- multimodal MRoPE steps are excluded when positions are image-dependent;
-- MoE cache routing is host-dependent and cannot be captured as a fixed graph;
-- feature-specific scratch/pointers not fixed for the key require a new key or immediate execution;
-- `imm_dirty_` synchronizes immediate work before replay so ordering is not mixed incorrectly.
-
-`XE_NO_WARMUP_GRAPHS` disables startup pre-recording. Warmup itself is not correctness evidence; it only removes first-use recording cost.
-
-## Multi-slot batching
-
-`MultiSlotGraphKey` includes:
-
-- batch width `M`;
-- compute-topk and verify flags;
-- the serving slot id of every row;
-- each row's depth bucket.
-
-This is deliberate: graphs embed slot buffers, position-depth kernels, and vision/commit choices. Two batches with the same width but different slots are different graphs. `kMultiSlotGraphCacheSize` bounds memory; eviction follows the same submission-retirement rule.
-
-Multi-slot decode must preserve slot independence. Router state, KV rows, sampler state, MTP state, DFlash state, and structured-output checkpoints are per slot. Never merge rows just because the GPU batch is shared. `src/main.cpp` caps legal row counts and falls back when features such as INT4/ManifoldKV or model-specific kernels do not support a batched path.
-
-**Exact multi-slot XMX attention (`v0.14.0`, `qwen4_ms_attn_gqa_xmx_d256_s1`, `src/qwen4_multislot_dispatch.hpp`):** because `q4_bucket_splits(0) == 4` (`> 1`), single-slot `XE_ATTN_XMX=1` (now default ON) runs `attn_gqa_xmx_d256` on both bucket 0 (`pos < 128`) and bucket 1 (`128 <= pos < 2051`). Multi-slot dispatch (`q4_plan_ms_attn`) therefore routes bucket 0, bucket 1, and mixed bucket `0+1` to the 256-GRF pointer-table XMX kernel `qwen4_ms_attn_gqa_xmx_d256_s1` (`0 B` spill; 128-GRF spilled `7,296 B`), sets `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE` on all pointer-table kernels, and fails safe to `FallbackPerSpan` if an older kernel pack lacks it. Measured on 1× B70 (`XeBit4.9`, 160 tok/req crossing `pos = 128`): `C=8` `461.01 tok/s` (`8/8` exact), `C=16` `577.38 tok/s` (`16/16` exact), and `C=32` `593.37 tok/s` (`32/32` exact vs `C=1`).
-
-## Host profiling and synchronization
-
-`src/host_profile.hpp` is opt-in through `XE_SERVE_HOST_PROFILE=1`. Phases are exclusive: entering a nested phase stops the outer clock, so gather/record/submit/sync/topk-merge/accept/commit/idle plus `other` account for wall time. Use `HostScope` rather than manual enter/leave pairs.
-
-`src/spin_wait.hpp` implements bounded user-space polling for `XE_L0_SPIN_SYNC=1`: pause-spin for a short interval, yield until a hard limit, then enter the blocking wait. It is a latency tool, not a correctness requirement. Never replace bounded waits with unbounded spins in multi-GPU peer synchronization.
-
-## CPU-first verification
-
-Use these before any multi-GPU run:
-
-- `tests/test_qwen4_tp_ctor.cpp` — TP construction and support validation;
-- `tests/test_non_p2p_tp_host.cpp` — host-relay path;
-- `tests/test_qwen4_pp_split_cpu.cpp` — balanced and capacity-aware pipeline splits, planner failure modes;
-- `tests/test_qwen4_qsa_score_stride_cpu.cpp` — QSA boundary, stride, and bucket behavior used by graph keys;
-- `tests/test_qwen4_multi_slot_graph_cache.cpp` — key uniqueness, cache lifetime, invalidation expectations;
-- `tests/test_host_pipeline_cpu.cpp` — host-side overlap scheduling;
-- `tests/test_qwen4_dflash2_tp_cpu.cpp` when drafter TP is involved.
-
-Then run static and release gates:
+## 7. Verification & PR checklist
 
 ```bash
 python3 tests/audit_static.py
@@ -153,13 +73,4 @@ python3 tests/test_kernel_manifest.py
 python3 tests/release_smoke_matrix.py --model <model-dir> --tp2
 ```
 
-## PR evidence checklist
-
-1. State exact topology: GPU count, device order, `--tp`/`--pp`, P2P capability, and whether `XE_TP_NO_P2P=1` was tested.
-2. Report both single-slot and multi-slot behavior when graph keys or batching changed.
-3. Include first-use and steady-state timing separately; graph recording cost is not steady-state decode cost.
-4. Show graph-cache hit/miss/eviction reasoning and prove no fixed device pointer changed under a reused key.
-5. Prove dense/sparse boundary behavior around position 2051 for QSA graph changes.
-6. Prove exception safety for partial command-list recording and deferred commits.
-7. Include host-profile output when claiming lower sync/submit overhead.
-8. Never use private device topology, PCI addresses, or hostnames in public evidence.
+State GPU count, device order, `--tp`/`--pp`/`--ep`, P2P vs `XE_TP_NO_P2P=1`, first-use vs steady-state timing, QSA `pos 2051` boundary parity, exception safety, and host-profile output when claiming lower sync overhead. Never include private PCI BDFs or hostnames.
