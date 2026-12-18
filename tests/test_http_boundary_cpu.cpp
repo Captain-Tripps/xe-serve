@@ -659,6 +659,17 @@ void test_penalty_window(int port) {
     check(status_of(messages) == "HTTP/1.1 400 Bad Request" &&
               has(messages, "penalty_last_n is only supported on OpenAI-compatible endpoints"),
           "Messages rejects the OpenAI-compatible request override", messages);
+
+    for (const auto& route : {std::pair{"/v1/responses", R"({"input":"a")"},
+                              std::pair{"/v1/messages", R"({"max_tokens":3,"messages":[{"role":"user","content":"a"}])"}}) {
+        const auto response = request(port, route.first, std::string(route.second) +
+            R"(,"repetition_guard":true,"repetition_guard_window":32,"max_generation_seconds":1.5})");
+        std::lock_guard lock(g_backend.mu);
+        const auto& sampling = g_backend.last.sampling;
+        check(status_of(response) == "HTTP/1.1 200 OK" && sampling.repetition_guard &&
+                  sampling.repetition_guard_window == 32 && sampling.max_generation_seconds == 1.5f,
+              std::string(route.first) + " forwards per-request generation limits", response);
+    }
 }
 
 // --- everything that can fail fast fails before the 200 header of a stream ---------------------------------

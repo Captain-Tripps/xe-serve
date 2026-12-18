@@ -130,6 +130,9 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | `--top-p <P>`, `--top-k <K>`, `--min-p <P>`, `--seed <S>` | model, `42` | Sampled Qwen4 DFlash needs `--top-k 1..64` without penalties |
 | `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty` | `0`, `0`, `1` | `[-2,2]`, `[-2,2]`, `(0,10]` |
 | `--penalty-last-n <N>` | `64` | Use the last `N` generated tokens for presence and frequency penalties (default `64`, matching `llama.cpp`, preventing long-output penalty drift `#115`). `0` uses the full generated response. |
+| `--repetition-guard` / `--no-repetition-guard` | off | Stop a 2..8-token block repeated 8 times in a row with `finish_reason: "repetition"` and free the slot (`#167`). Opt in with `--repetition-guard` or `"repetition_guard": true`. Leave off for repetitive code, JSON or tables. |
+| `--repetition-guard-window <N>` | `64` | Tokens remembered for the repetition guard (`>= 16`). |
+| `--max-generation-seconds <S>` | `0` | Wall-clock cap from admission to the last token; `0` = unlimited. Generations past the cap end with `finish_reason: "timeout"` (`#167`). |
 | `--print-tokens`, `--stop-on-eos` | off | Raw IDs; EOS stop (on in chat) |
 
 OpenAI-compatible Chat Completions, Completions, and Responses accept
@@ -139,6 +142,13 @@ The window starts with the current generation and applies to presence
 and frequency. Repetition uses the prompt and generated history.
 The Messages API uses the server setting and returns HTTP 400 for a
 non-null request override.
+
+The Qwen4 batch scheduler (`--max-concurrent > 1`) enforces these limits.
+Chat Completions, Completions, Responses, and Messages accept
+`"repetition_guard": true` (boolean), `"repetition_guard_window": <N>`
+(integer `>= 16`), and `"max_generation_seconds": <S>` (nonnegative finite
+number) as request overrides. Omit them or use `null` to inherit the
+server setting.
 
 ### Thinking budget & reasoning effort
 

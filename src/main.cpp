@@ -60,6 +60,7 @@
 #include "qwen4_spec_commit.hpp"
 #include "qwen4_live_slot_mtp.hpp"
 #include "queue_wait_stats.hpp"
+#include "repetition_guard.hpp"
 #include <cmath>
 #include <optional>
 #include "tokenizer.hpp"
@@ -2873,6 +2874,8 @@ public:
         std::shared_ptr<xe2::Q4PrefixUpload> upload; // set while a worker writes the cached prefix into the slot
         xe2::LogOnce log_once; // one --log-requests line per request, whatever terminal paths it crosses
         double prefill_ms = 0.0;
+        xe2::RepetitionGuard rep_guard; // built from req.sampling.repetition_guard_window
+        std::string guard_stop;         // "repetition" / "timeout" once an engine-side guard stopped the stream
         xe2::Sampler sampler;
         // P1-9: Decoupled per-job token queue so slow HTTP SSE sockets NEVER block the GPU worker thread!
         std::mutex q_mu;
@@ -2905,6 +2908,21 @@ public:
             if (cancelled.load(std::memory_order_relaxed)) return false;
             std::lock_guard<std::mutex> lk(q_mu);
             if (cancelled.load(std::memory_order_relaxed)) return false;
+            if (!guard_stop.empty()) return false;
+            // RFC #167 loop guards. Both only cut degenerate streams and free the slot:
+            // - a n-gram block (2..8 tokens) repeated 8 times in a row -> "repetition"
+            // - the wall-clock budget from admission to the last token -> "timeout"
+            if (req.sampling.repetition_guard && rep_guard.observe(tid)) {
+                guard_stop = "repetition";
+                return false;
+            }
+            if (req.sampling.max_generation_seconds > 0.0f) {
+                const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+                if (s > (double)req.sampling.max_generation_seconds) {
+                    guard_stop = "timeout";
+                    return false;
+                }
+            }
             auto& item = tok_queue.emplace_back();
             streamed_token = true;
             item.id = tid;
@@ -2927,7 +2945,8 @@ public:
         }
 
         Job(const GenerateRequest& r, TokenCallback cb)
-            : req(r), on_token(std::move(cb)), sampler(r.sampling, r.prompt_ids) {
+            : req(r), on_token(std::move(cb)), t_start(std::chrono::steady_clock::now()),
+              rep_guard(r.sampling.repetition_guard_window), sampler(r.sampling, r.prompt_ids) {
             // top_k 0 (disabled) or > 64 must not be silently truncated to the top 64 candidates.
             full_vocab = (r.structured != nullptr) || (r.sampling.needs_cpu_selection() && !r.sampling.uses_gpu_topk());
             thinking_budget = r.thinking_budget;
@@ -3596,7 +3615,7 @@ private:
                     // Committed (fed) tokens are the emitted ones before index n_commit - 1; reuse is safe when
                     // nothing past the final emitted token was fed.
                     if (n_commit > d + 1 || (!keep && !eos)) live.invalidate();
-                    j.finish_reason = !eos && length ? "length" : "stop";
+                    j.finish_reason = !j.guard_stop.empty() ? j.guard_stop : (!eos && length ? "length" : "stop");
                     finished[i] = true;
                     break;
                 }
@@ -3983,7 +4002,7 @@ private:
                                     (d == accepted && j.cur_pos >= engine_.max_seq_);
                 if (eos || !keep || length) {
                     if (xe2::q4_spec_live_slot_invalidate(n_commit, d, eos, !keep && !eos)) live.invalidate();
-                    j.finish_reason = !eos && length ? "length" : "stop";
+                    j.finish_reason = !j.guard_stop.empty() ? j.guard_stop : (!eos && length ? "length" : "stop");
                     finished[i] = true;
                     break;
                 }
@@ -4585,7 +4604,8 @@ private:
                     const bool length = j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_;
                     if (eos || !keep || length) {
                         // Match single-slot DFlash if its first token is EOS at the limit.
-                        j->finish_reason = length && !(j->dflash && eos) ? "length" : "stop";
+                        j->finish_reason = !j->guard_stop.empty() ? j->guard_stop
+                                           : (length && !(j->dflash && eos) ? "length" : "stop");
                         finish_job(j, free_slots);
                         active.erase(active.begin() + i);
                         break;
@@ -4704,7 +4724,8 @@ private:
                                             (d + 1 == n_emit && j->cur_pos >= engine_.max_seq_);
                         if (eos || !keep || length) {
                             if (d + 1 < n_emit || (!keep && !eos)) live.invalidate();
-                            j->finish_reason = !eos && length ? "length" : "stop";
+                            j->finish_reason = !j->guard_stop.empty() ? j->guard_stop
+                                               : (!eos && length ? "length" : "stop");
                             forced_done.emplace_back(idx, std::exception_ptr{});
                             break;
                         }
@@ -4780,7 +4801,8 @@ private:
                     bool eos = (j->req.stop_on_eos && eos_ids_.count(next_tok) > 0);
                     bool keep = !eos && j->enqueue_token(next_tok);
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) {
-                        j->finish_reason = (j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) ? "length" : "stop";
+                        j->finish_reason = !j->guard_stop.empty() ? j->guard_stop
+                                           : ((j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) ? "length" : "stop");
                         finish_job(j, free_slots);
                         active.erase(active.begin());
                     }
@@ -4912,7 +4934,8 @@ private:
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens) {
                         if (xe2::q4_spec_live_slot_invalidate(n_commit, d, eos, !keep && !eos))
                             slot_live_[(size_t)j->slot_id].invalidate();
-                        j->finish_reason = (j->completion_tokens >= j->req.max_tokens) ? "length" : "stop";
+                        j->finish_reason = !j->guard_stop.empty() ? j->guard_stop
+                                           : ((j->completion_tokens >= j->req.max_tokens) ? "length" : "stop");
                         done_job = true; break;
                     }
                 }
@@ -4923,8 +4946,9 @@ private:
                     if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos + n_commit >= engine_.max_seq_) {
                         if (xe2::q4_spec_live_slot_invalidate(n_commit, n_acc, eos, !keep && !eos))
                             slot_live_[(size_t)j->slot_id].invalidate();
-                        j->finish_reason = (j->completion_tokens >= j->req.max_tokens || j->cur_pos + n_commit >= engine_.max_seq_)
-                                               ? "length" : "stop";
+                        j->finish_reason = !j->guard_stop.empty() ? j->guard_stop
+                                           : ((j->completion_tokens >= j->req.max_tokens || j->cur_pos + n_commit >= engine_.max_seq_)
+                                                  ? "length" : "stop");
                         done_job = true;
                     }
                 }
@@ -5045,7 +5069,8 @@ private:
                 bool eos = (j->req.stop_on_eos && eos_ids_.count(tok) > 0);
                 bool keep = !eos && j->enqueue_token(tok);
                 if (eos || !keep || j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) {
-                    j->finish_reason = (j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) ? "length" : "stop";
+                    j->finish_reason = !j->guard_stop.empty() ? j->guard_stop
+                                       : ((j->completion_tokens >= j->req.max_tokens || j->cur_pos >= engine_.max_seq_) ? "length" : "stop");
                     to_remove.emplace_back(dec_indices[m], std::exception_ptr{});
                 }
             }
@@ -7735,6 +7760,8 @@ static void print_usage() {
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--penalty-last-n N (default 64; 0 = entire response; applies to presence and frequency penalties)]\n"
+        "           [--repetition-guard | --no-repetition-guard] [--repetition-guard-window N (>= 16)]\n"
+        "           [--max-generation-seconds S (0 = unlimited)]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
         "  --sse-keep-alive-interval N   Idle streaming heartbeat in seconds (default: 30, 0 disables)\n"
         "  --response-history-mb N        Retained Responses history in MiB (default 512, 0 disables history)\n"
@@ -8518,6 +8545,19 @@ static int run_main(int argc, char** original_argv) {
             cli_sampling.penalty_last_n = parse_int(a, next_val(a, i));
             if (cli_sampling.penalty_last_n < 0)
                 throw std::runtime_error("--penalty-last-n requires a nonnegative integer");
+        }
+        else if (a == "--no-repetition-guard") cli_sampling.repetition_guard = false;
+        else if (a == "--repetition-guard") cli_sampling.repetition_guard = true;
+        else if (a == "--repetition-guard-window") {
+            cli_sampling.repetition_guard_window = parse_int(a, next_val(a, i));
+            if (cli_sampling.repetition_guard_window < 16)
+                throw std::runtime_error("--repetition-guard-window requires an integer >= 16");
+        }
+        else if (a == "--max-generation-seconds") {
+            const float value = parse_f32(a, next_val(a, i));
+            if (!(value >= 0.0f))
+                throw std::runtime_error("--max-generation-seconds requires a nonnegative number");
+            cli_sampling.max_generation_seconds = value;
         }
         else if (const auto* option = xe2::sampling_filter_for_flag(a)) {
             const float value = parse_f32(a, next_val(a, i));

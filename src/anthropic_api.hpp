@@ -240,7 +240,8 @@ inline bool translate_request(const JsonVal& in, JsonVal& out, std::string& err,
         return false;
     }
     // Copied whatever their type: prepare_openai_request refuses a wrong type instead of defaulting it.
-    for (const char* k : {"temperature", "top_p", "top_k"}) {
+    for (const char* k : {"temperature", "top_p", "top_k", "repetition_guard",
+                          "repetition_guard_window", "max_generation_seconds"}) {
         if (const JsonVal* v = jget(in, k); v && v->type != JsonVal::Null) out.obj[k] = *v;
     }
     // The Messages API accepts temperature 0..1 (the shared validator allows OpenAI's 0..2).
