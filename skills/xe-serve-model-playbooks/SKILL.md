@@ -16,6 +16,7 @@ Load **only** the row for the checkpoint/architecture in front of you. Then load
 | Qwen4-27B dense or dense/hybrid variant | `qwen4/27b.md` | Day-0 dense bring-up, XMX L2-strip prefill, per-card KV/VRAM fit |
 | DeepSeek-V4.1-Flash `763B 1214` / `748B 1017` | `deepseek/v41-flash.md` | CED/YOCO, shared KV, Engram shards, EXL3 bpw selection, DSpark, `--pp auto`, MoE host/NVMe offload |
 | Z.AI GLM-5.3-Flash (`Glm5Next`) | `glm/glm53-flash.md` | KDA linear attention + absorbed MLA sparse attention, Sinkhorn HC, wide prefill, MoE offload |
+| Mistral 5 / NemoChonk (`Nano 95B-A7B` & `Flash 422B-A24B`) | `mistral/nemochonk.md` | GDP `H=3` + DSA Sparse MQA (`528 B` FP8 KV), 3-stream Wide Residual, Shortcut Latent MXFP4 MoE, Depth-3 MoE MTP, Tekken v15, `2× B70` `--tp 2` / `--pp auto` roofline |
 | LiquidAI LFM3 (`1.7B` and larger variants) | `lfm/lfm3.md` | conv/sliding/full attention cadence, sandwich RMSNorm, sigmoid output gates, XMX prefill, compact decode |
 | OpenAI GPT-OSS (`20B`/`120B`) | `gpt-oss/gpt-oss.md` | MXFP4, learned attention sinks, YaRN, Harmony tools, XMX/graph optimization |
 | Gemma-4 (`E4B`/`12B`/`26B-A4B`/`31B`) | `gemma4/gemma4.md` | dense/sparse Gemma, shared-KV dtype, DFlash/MTP, XMX prefill, Tier-2 COW prefix cache |

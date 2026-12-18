@@ -35,6 +35,7 @@ struct NemoChonkOptions {
     bool rollback = false;                     // allocate GDP/conv verify snapshots for MTP rollback()
     bool mtp_disable = false;                  // --no-mtp: skip loading built-in MTP block
     bool use_fp8_dense = true;                 // quantize qscale_weight BF16 linears to FP8 1x32 UE8M0 on load
+    std::string moe_hot_profile;               // --moe-hot-profile: preload/save hottest VRAM+RAM experts (.nchp)
     bool verbose = false;
     int ep_size = 1;
     int ep_rank = 0;
@@ -46,7 +47,8 @@ struct NemoChonkOptions {
 struct NemoChonkStageState {
     int start_pos = 0;
     std::vector<uint16_t> streams;             // [S, 3*dim] BF16 wide residual streams (fallback relay)
-    uint16_t* streams_pinned = nullptr;        // optional pinned host staging buffer
+    uint16_t* streams_pinned = nullptr;        // optional pinned host input staging buffer
+    uint16_t* out_streams_pinned = nullptr;    // optional separate pinned output buffer (for N-stage wave PP prefill)
     size_t streams_pinned_elems = 0;
     bool via_p2p = false;
     bool allow_p2p = true;
@@ -55,6 +57,17 @@ struct NemoChonkStageState {
 struct NemoChonkValidateReport {
     NemoChonkSchemaReport schema;
     std::string summary;
+};
+
+// Exact GPU top-K readback row for fast zero-full-vocab-D2H sampling (greedy, top_k <= 64, or min_p certificate).
+// Every unreturned vocabulary logit is strictly <= tail_bound (max of shard kTopK-th logits).
+struct NemoChonkTopKRow {
+    static constexpr int kShardK = 64;
+    static constexpr int kMaxCand = 128; // 64 on 1 GPU, 128 on TP=2 (two 64-element shards)
+    float val[kMaxCand] = {};
+    int   idx[kMaxCand] = {};
+    int   count = 0;
+    float tail_bound = -1e38f;
 };
 
 class NemoChonkModel {
@@ -75,6 +88,14 @@ public:
     int forward_stage(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                       std::vector<float>* logits, bool all_logits = false, bool skip_logits = false,
                       const std::function<bool()>* abort_fn = nullptr);
+    int forward_stage_wide_3tier(const std::vector<int32_t>& tokens, int start_pos, uint16_t* h_streams,
+                                 std::vector<float>* logits, bool skip_logits = false,
+                                 const std::function<bool()>* abort_fn = nullptr);
+    void forward_argmax_rows(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
+                             std::vector<int>& out_toks, std::vector<float>* out_vals = nullptr);
+    void forward_topk(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
+                      bool all_rows, std::vector<NemoChonkTopKRow>& out_rows);
+    void read_last_logits_row(int row, float* dst_shard);
 
     // Compact host-RAM checkpoint of the stage's recurrent/ring state (GDP FP32 states + conv rings +
     // MTP hidden state). Large DSA FP8 KV and indexer caches stay in VRAM at 0..pos-1 along token lineage.
@@ -107,11 +128,16 @@ public:
     void mtp_begin(int n_prompt);
     void mtp_catchup(const std::vector<int32_t>& hist, int up_to_pos);
     int mtp_step(int32_t tok, bool from_target_h, int target_h_pos, int kv_pos, std::vector<float>* logits);
+    bool mtp_step_topk(int32_t tok, bool from_target_h, int target_h_pos, int kv_pos, NemoChonkTopKRow& out_row);
     int mtp_propose(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out_drafts);
     using MtpSampleFn = std::function<int(const float* logits, int vocab, std::vector<int>& q_ids, std::vector<float>& q_probs)>;
+    using MtpTopKSampleFn = std::function<int(const NemoChonkTopKRow& row, std::vector<int>& q_ids, std::vector<float>& q_probs)>;
     int mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const MtpSampleFn& sample_fn,
                             std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
                             std::vector<std::vector<float>>& out_q_probs);
+    int mtp_propose_sampled_topk(const std::vector<int32_t>& hist, int pos, int k, const MtpTopKSampleFn& sample_fn,
+                                 std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
+                                 std::vector<std::vector<float>>& out_q_probs);
     std::string mtp_stats() const;
 
     void link_producer(NemoChonkModel* next, ze_event_handle_t ready, ze_event_handle_t free_ev);
@@ -129,6 +155,8 @@ public:
     int block_begin() const { return bb_; }
     int block_end() const { return be_; }
     bool is_last_stage() const { return be_ == cfg_.num_blocks(); }
+    bool is_3tier() const;
+    void save_hot_profile() const;
     std::string describe() const;
     std::string tier_stats() const;
 
@@ -154,6 +182,7 @@ struct NemoChonkPipelineOptions {
 };
 
 class NemoChonkEpWorkers;
+class NemoChonkPpWorkers;
 
 class NemoChonkPipeline {
 public:
@@ -181,6 +210,10 @@ public:
     void restore_prefix_snapshot(const PrefixSnap& snap);
     int forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits = nullptr,
                 bool all_logits = false, bool skip_logits = false);
+    void forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_toks);
+    void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
+                      std::vector<NemoChonkTopKRow>& out_rows);
+    void read_last_logits_row(int row, std::vector<float>& out_row);
     void rollback(int keep_pos);
     void reset();
 
@@ -192,6 +225,10 @@ public:
     int mtp_propose_sampled(const std::vector<int32_t>& hist, int pos, int k, const NemoChonkModel::MtpSampleFn& sample_fn,
                             std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
                             std::vector<std::vector<float>>& out_q_probs);
+    int mtp_propose_sampled_topk(const std::vector<int32_t>& hist, int pos, int k,
+                                 const NemoChonkModel::MtpTopKSampleFn& sample_fn,
+                                 std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
+                                 std::vector<std::vector<float>>& out_q_probs);
     std::string mtp_stats() const;
     std::string describe() const;
     std::string tier_stats() const;
@@ -200,24 +237,25 @@ public:
 
 private:
     void ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job);
-    void ensure_decode_pinned(size_t elems);
+    void ensure_decode_pinned(size_t elems, size_t n_bufs = 2);
     void release_pinned();
     bool setup_link();
 
     std::vector<std::unique_ptr<L0Runtime>> runtimes_;
     std::vector<std::unique_ptr<NemoChonkModel>> stages_;
     NemoChonkPipelineOptions opt_;
-    void* decode_pinned_[2] = {nullptr, nullptr};
+    std::vector<void*> decode_pinned_;
     size_t decode_pinned_elems_ = 0;
-    ze_event_pool_handle_t link_pool_ = nullptr;
-    ze_event_handle_t link_ready_ev_ = nullptr;
-    ze_event_handle_t link_free_ev_ = nullptr;
+    std::vector<ze_event_pool_handle_t> link_pools_;
+    std::vector<ze_event_handle_t> link_ready_evs_;
+    std::vector<ze_event_handle_t> link_free_evs_;
+    std::vector<uint8_t> link_p2p_;
     bool peer_p2p_ = false;
     bool ep_mode_ = false;
     bool tp_mode_ = false;
     Dsv41EpPeer ep_peer_;
     std::unique_ptr<NemoChonkEpWorkers> ep_workers_;
-    std::unique_ptr<NemoChonkEpWorkers> pp_workers_;
+    std::unique_ptr<NemoChonkPpWorkers> pp_workers_;
 };
 
 } // namespace xe2

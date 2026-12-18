@@ -6,7 +6,7 @@ set -euo pipefail
 # (reusing complete local kernels, building with ocloc+python3, or downloading
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
-# Release version and compatible prebuilt kernel pack (99 files across 33 required modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
+# Release version and compatible prebuilt kernel pack (105 files across 35 required modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
 XE_SERVE_VERSION="v0.16.1"
 KERNEL_PACK_VERSION="v0.16.0"
 KERNELS_SHA256="426ad7a28fdb664b4c0fe4d127547a80afb25260ee2089e45d018fa33d60a899"
@@ -65,7 +65,7 @@ while [ $# -gt 0 ]; do
       echo "Usage: ./install.sh [--install-bin] | [--prebuilt [--bundle <tar.gz>] [--bundle-sha256 <hex>] [--prefix <dir>] [--bin-dir <dir>]]"
       echo "  Default: builds build/xe-serve from source, ensures Xe2 AOT + SPIR-V kernels are present, and verifies Intel GPU detection."
       echo "  --install-bin       Also symlink ~/.local/bin/xe-serve (so 'xe-serve' is in PATH)."
-      echo "  --prebuilt          Install SHA-256-verified prebuilt xe-serve binary + 99 Xe2 kernels (no cmake/g++ required)."
+      echo "  --prebuilt          Install SHA-256-verified prebuilt xe-serve binary + 105 Xe2 kernels (no cmake/g++ required)."
       echo "  --bundle <tar.gz>   Use a local prebuilt bundle archive created by tools/package_release_bundle.sh (implies --prebuilt)."
       echo "  --bundle-sha256 HEX Expected SHA-256 hex digest for the prebuilt tarball."
       echo "  --prefix <dir>      Install directory for --prebuilt (default: ~/.local/share/xe-serve)."

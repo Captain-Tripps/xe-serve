@@ -385,12 +385,13 @@ inline const char* model_format_name(ModelFormat f) noexcept {
     }
 }
 
-enum class Engine { Other, Qwen4Moe, DeepSeekV41, GlmFlash };
+enum class Engine { Other, Qwen4Moe, DeepSeekV41, GlmFlash, NemoChonk };
 
 inline Engine engine_from_model_type(const std::string& t) noexcept {
     if (t == "qwen4_moe" || t == "qwen4_moe_text" || t == "qwen4_exp" || t == "qwen4_exp_text") return Engine::Qwen4Moe;
     if (t == "deepseek_v41" || t == "deepseek_v41_text") return Engine::DeepSeekV41;
     if (t.rfind("glm", 0) == 0) return Engine::GlmFlash;
+    if (t == "nemochonk" || t == "nemochonk_text" || t == "mistral5" || t == "mistral_large5") return Engine::NemoChonk;
     return Engine::Other;
 }
 
@@ -454,6 +455,11 @@ inline FormatSupport cpu_cold_format_support(const ModelProfile& m) {
             }
             return mk(m.exl3_expert_bits2 == 0 ? Support::PerLayer : Support::Yes, "EXL3 mul1 experts run through the CPU-cold module");
         }
+        case Engine::NemoChonk:
+            if (m.format == ModelFormat::Mxfp4 || m.format == ModelFormat::Unknown) {
+                return mk(Support::Yes, "NemoChonk MXFP4 experts support opt-in AVX2+FMA/scalar CPU-cold (off by default)");
+            }
+            return mk(Support::No, "format '" + fmt + "' has no CPU-cold path in the NemoChonk engine");
         default:
             return mk(Support::No, "engine '" + (m.model_type.empty() ? std::string("unknown") : m.model_type) + "' has no CPU-cold path");
     }
@@ -599,6 +605,51 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
     const Engine eng = engine_from_model_type(m.model_type);
     std::string cc;
     if (cold.requested != CpuColdRequest::Off && cold.enabled) cc = " --moe-cpu-cold on";
+
+    if (eng == Engine::NemoChonk) {
+        const bool is_flash = (m.weights_bytes > (120ULL << 30));
+        const uint64_t total_vram = vram * static_cast<uint64_t>(gpus);
+        r.profile = is_flash ? "nemochonk-flash-422b" : "nemochonk-nano-95b";
+        r.model = is_flash ? "Mistral 5 / NemoChonk Flash 422B-A24B MXFP4" : "Mistral 5 / NemoChonk Nano 95B-A7B MXFP4";
+        r.quant = "Native MXFP4 + FP8 dense";
+        std::string cmd = "xe-serve serve --model <model-dir>";
+        if (is_flash) {
+            if (total_vram >= 248) {
+                cmd += " --pp auto --devices all --mtp-k 3 --max-seq 262144";
+            } else if (gpus >= 4) {
+                cmd += " --pp auto --devices all --moe-host-gb " + host_cache_gb(t.mem) +
+                       " --mtp-k 3 --moe-hot-profile ~/.cache/xe-serve/flash422b.nchp --max-seq 131072";
+            } else if (gpus == 2 && total_vram >= 56) {
+                const uint64_t safe_h = (ram_gib <= 68)
+                    ? std::min<uint64_t>(42, ram_gib > 22 ? ram_gib - 20 : 16)
+                    : std::min<uint64_t>(190, ram_gib > 24 ? (uint64_t)(ram_gib * 78ULL / 100ULL) : 42);
+                cmd += " --tp 2 --moe-host-gb " + std::to_string(safe_h) +
+                       " --mtp-k 3 --moe-hot-profile ~/.cache/xe-serve/flash422b.nchp --max-seq 65536";
+            } else {
+                if (gpus > 1) cmd += " --pp auto --devices all";
+                cmd += " --moe-host-gb " + host_cache_gb(t.mem) +
+                       " --mtp-k 3 --moe-hot-profile ~/.cache/xe-serve/flash422b.nchp --max-seq 65536";
+            }
+        } else {
+            if (gpus == 2 && total_vram >= 56) {
+                cmd += " --tp 2 --mtp-k 3 --max-seq 262144";
+            } else if (gpus >= 3 && total_vram >= 66) {
+                cmd += " --pp auto --devices all --mtp-k 3 --max-seq 262144";
+            } else {
+                if (gpus > 1) cmd += " --pp auto --devices all";
+                cmd += " --moe-host-gb " + host_cache_gb(t.mem) +
+                       " --mtp-k 3 --moe-hot-profile ~/.cache/xe-serve/nano95b.nchp --max-seq 131072";
+            }
+        }
+        if (m.expert_offload && !cc.empty()) cmd += cc;
+        r.command = cmd;
+        if (m.expert_offload && !cold.enabled) {
+            r.notes.push_back("CPU-cold stays off by default; opt in with --moe-cpu-cold on (or XE_MOE_CPU_COLD=1) only on fast AVX2+FMA CPUs if 3-tier RAM-bound.");
+        }
+        if (t.storage.kind == StorageKind::Nvme && t.storage.nvme_gen == 3) r.notes.push_back("NVMe Gen3 reads about 2.4 GB/s; Gen4 reads about 6.5 GB/s.");
+        if (t.storage.kind == StorageKind::Ssd || t.storage.kind == StorageKind::Hdd) r.notes.push_back("Cold experts stream from the models directory; SATA and HDD are several times slower than NVMe.");
+        return r;
+    }
 
     const bool giant = eng == Engine::DeepSeekV41 || eng == Engine::GlmFlash;
     if (giant) {

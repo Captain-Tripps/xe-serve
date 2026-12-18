@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #include "nemochonk_config.hpp"
+#include "nemochonk_cpu_cold.hpp"
 
 #include <algorithm>
 #include <array>
@@ -344,6 +345,75 @@ void test_router_score_vs_logit_bias() {
     assert(ids_score.size() == K && ids_logit.size() == K);
 }
 
+void test_cpu_cold_mxfp4_parity() {
+    static constexpr float kE2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    const int M = 4, L = 128, I = 256;
+    const float clamp = 16.0f, inv_clamp = 1.0f / 16.0f;
+    std::mt19937 rng(777);
+    std::uniform_int_distribution<int> byte_d(0, 255);
+    std::uniform_int_distribution<int> exp_d(120, 130);
+    std::normal_distribution<float> nd(0.0f, 0.4f);
+
+    std::vector<uint16_t> u_bf16((size_t)M * L);
+    for (auto& v : u_bf16) v = f2bf(nd(rng));
+
+    std::vector<uint8_t> w1((size_t)I * (L / 2)), w1s((size_t)I * (L / 32));
+    std::vector<uint8_t> w2((size_t)L * (I / 2)), w2s((size_t)L * (I / 32));
+    for (auto& b : w1) b = (uint8_t)byte_d(rng);
+    for (auto& b : w1s) b = (uint8_t)exp_d(rng);
+    for (auto& b : w2) b = (uint8_t)byte_d(rng);
+    for (auto& b : w2s) b = (uint8_t)exp_d(rng);
+
+    xe2::NcCpuColdPool pool(4);
+    xe2::NcCpuColdExpertJob job;
+    job.w1 = w1.data(); job.w1s = w1s.data();
+    job.w2 = w2.data(); job.w2s = w2s.data();
+    job.count = 4;
+    for (int c = 0; c < 4; ++c) { job.tok_idx[c] = c; job.mk_idx[c] = c; }
+    std::vector<uint16_t> y_out((size_t)M * L, 0);
+    pool.start_async(u_bf16.data(), M, L, I, clamp, inv_clamp, {job}, y_out.data());
+    pool.wait();
+
+    // Scalar reference check
+    float max_err = 0.0f;
+    for (int c = 0; c < M; ++c) {
+        std::vector<float> h(I, 0.0f);
+        for (int r = 0; r < I; ++r) {
+            float acc = 0.0f;
+            for (int kb = 0; kb < L / 32; ++kb) {
+                float sc = std::ldexp(1.0f, (int)w1s[(size_t)r * (L / 32) + kb] - 127);
+                for (int i = 0; i < 16; ++i) {
+                    uint8_t b = w1[(size_t)r * (L / 2) + kb * 16 + i];
+                    acc += bf2f(u_bf16[(size_t)c * L + kb * 32 + 2 * i]) * (kE2M1[b & 15] * sc);
+                    acc += bf2f(u_bf16[(size_t)c * L + kb * 32 + 2 * i + 1]) * (kE2M1[b >> 4] * sc);
+                }
+            }
+            if (acc > 0.0f) {
+                float cc = bf2f(f2bf(clamp * std::tanh(acc * inv_clamp)));
+                h[r] = bf2f(f2bf(cc * cc));
+            }
+        }
+        for (int r = 0; r < L; ++r) {
+            float acc = 0.0f;
+            for (int kb = 0; kb < I / 32; ++kb) {
+                float sc = std::ldexp(1.0f, (int)w2s[(size_t)r * (I / 32) + kb] - 127);
+                for (int i = 0; i < 16; ++i) {
+                    uint8_t b = w2[(size_t)r * (I / 2) + kb * 16 + i];
+                    acc += h[kb * 32 + 2 * i] * (kE2M1[b & 15] * sc);
+                    acc += h[kb * 32 + 2 * i + 1] * (kE2M1[b >> 4] * sc);
+                }
+            }
+            float ref = bf2f(f2bf(acc));
+            float got = bf2f(y_out[(size_t)c * L + r]);
+            max_err = std::max(max_err, std::fabs(ref - got));
+        }
+    }
+    assert(max_err <= 1e-2f);
+}
+
 } // namespace
 
 int main() {
@@ -352,6 +422,7 @@ int main() {
     test_wide_residual_and_clamped_relu2();
     test_mxfp4_and_fp8_kv_roundtrip();
     test_router_score_vs_logit_bias();
+    test_cpu_cold_mxfp4_parity();
     std::puts("test_nemochonk_cpu: ALL PASSED");
     return 0;
 }

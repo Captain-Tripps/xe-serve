@@ -77,6 +77,38 @@ HTTP `serve` with `--max-concurrent > 1` is Qwen4-only by design; Gemma-4, Qwen3
 
 Gemma-4 stays on exact FP16 because its 48 layers with BF16 residual and logit softcap amplify INT8 prefill noise past the KL gate.
 
+## 4b. Mistral 5 / NemoChonk (`Nano 95B-A7B MXFP4` & `Flash 422B-A24B MXFP4`, `v0.16.1`)
+
+All NemoChonk runs use real model-card sampling (`T=1.0, P=1.0, min_p=0.005, seed=42`) on native `1×` / `2× Arc Pro B70` (`64 GB` RAM, Gen4 NVMe); `--greedy` is used strictly for `ndiff = 0` serial vs MTP-K3 parity.
+
+### Nano 95B-A7B MXFP4 (`58 GiB`) — `2× B70 --tp 2` (100% VRAM resident) vs `1× B70` (3-tier)
+
+| Depth | `2× B70 --tp 2` Prefill (`tok/s`) | `2× B70 --tp 2` Decode / Step | `1× B70` (`--moe-host-gb 42`) Prefill (`tok/s`) | `1× B70` Decode (`tok/s`) |
+|---:|---:|---|---:|---|
+| `4K` | **`6,791.3`** (`603 ms`) | **`163.27–172.19 tok/s`** (MTP-K3 coding, `16.2 ms/round`) | `1,070.7` (`3.83 s`, cold) | `23.35` (cold) / `49.86` (warm opt-in CPU-Cold) |
+| `8K` | **`6,544.8`** | `~16 ms/round` | — | — |
+| `16K` | **`6,448.8`** | warm prefix cache `52.8×` TTFT | `2,629.2` (`6.23 s`) | `38.74` |
+| `32K` | **`6,117.2`** | — | `2,772.1` (`11.82 s`) | `63.43` |
+| `64K` | **`5,497.3`** | warm prefix cache `239.4×` TTFT | **`2,822.8`** (`23.22 s`) | **`66.01`** |
+| `128K` | **`3,730.4`** | `110K` NiH `3/3` (`100%` exact) | — | — |
+| `256K` | **`1,911.8`** | flat `15.3 ms/step` | — | — |
+
+- **`[TS-MBU]` silicon utilization (`2× B70` Nano):** `lm_head` **`597.80 GB/s` (`98.32% MBU`)**, `dense_w1/w2` **`531.69 / 528.69 GB/s` (`87.45% / 86.96% MBU`)**, `gdp_wqkvgdb` **`525.50 GB/s` (`86.43% MBU`)**.
+- **`--pp auto` (`2× B70` P2P pipeline):** `6,107.3 tok/s` (`4K` prefill, `first_tok` bit-exact). Scales cleanly across `4×` / `8×` GPUs.
+- **Parity & controls:** `ndiff = 0` greedy serial vs `--mtp-k 3`, `XE_TP_NO_P2P=1` host-relay parity, and live `--thinking-token-budget 48` verified (`[THINK]` → forced `[/THINK]`, `95.37 tok/s`).
+
+### Flash 422B-A24B MXFP4 (`241 GiB`) — `2× B70` (`64 GB` RAM + Gen4 NVMe, 3-tier)
+
+| Depth / Mode | Prefill (`tok/s`) | Decode (`tok/s`) | Notes |
+|---|---:|---:|---|
+| `4K` (`--tp 2 --moe-host-gb 42`) | `312.9` (`13.09 s`) | `2.99` (cold 16-tok) | `first_tok = 1266` exact |
+| `16K` (`--tp 2 --moe-host-gb 42`) | `642.2` (`25.51 s`) | `2.90` (cold 16-tok) | warm prefix cache `26.8×` (`79.4 → 2.96 s`) |
+| `32K` (`--tp 2 --moe-host-gb 42`) | **`943.2`** (`34.74 s`) | — | zero swap, `first_tok = 1266` exact |
+| `64K` (`--tp 2 --moe-host-gb 42`) | **`1,010.5`** (`64.85 s`) | — | zero swap, `bcs_ms = 30.3 ms`, `64K` NiH `1/1` exact |
+| Warm coding (`--tp 2 --mtp-k 3`, GPU-only default) | — | **`7.60`** | default hardware policy (CPU-Cold OFF) |
+| Warm coding (`--tp 2 --mtp-k 3`, opt-in `XE_MOE_CPU_COLD=1`) | — | **`11.34`** | `+49.2%`, `bcs_ms = 0.0 ms`, `77.2%` MTP accept |
+| Warm coding (`--pp auto --mtp-k 3`, GPU / opt-in CPU-Cold) | — | `6.20` / `7.57` | general `N`-GPU P2P path (`4×`/`8×` GPUs scale linearly) |
+
 ## 5. Card caps, Qwen4 (`VRAM-cap sim on B70`, `n=3`, `--kv-quant int8`)
 
 | Cap (card) | Format | VRAM alloc | Serial | `4K` prefill | MTP `K=2` | `ndiff` |
@@ -132,6 +164,8 @@ EXL3 `4.17` routed experts are `15.15 GiB` (needing `--moe-host-gb 16` on Pro B5
 
 | Family (`model_type`) | Formats |
 |---|---|
+| Mistral 5 / NemoChonk (`Nano 95B-A7B`, `Flash 422B-A24B`) | Native MXFP4 + FP8 dense, Depth-3 MoE MTP, `--tp 2`, `--pp auto` (`1..8+` GPUs), `--ep 2` |
+| DeepSeek-V4.1-Flash (`748B`/`763B`), GLM-5.3-Flash (`318B`) | EXL3 `mul1` + native FP8/MXFP4, DSpark / Layer-45 MTP, `--pp auto`, `--ep 2` |
 | Qwen4-35B-A3B (`qwen4_moe`) | EXL3 `mul1`, XeBit3 / 4.3 / 4.9 / 6.1 / 8.6, `--tp`, `--max-concurrent`, MoE cache |
 | Qwen3.5 / 3.8 hybrid, Gemma-4 (12B, 26B-A4B), NemotronH, Llama / Qwen dense, Inkling-2 | EXL3 `mul1` and/or XeBit4 / native formats per family |
 

@@ -13,6 +13,7 @@ description: Non-negotiable xe-serve engineering contracts for kernel, runtime, 
 2. **Own the ABI.** OpenCL signatures, C++ launch argument counts, kernel-module contents, and kernel-count tuples are one contract. Change them together.
 3. **Exactness before speed.** A faster kernel that changes reduction order or one output bit is not a valid speculative-decoding optimization.
 4. **Public by default.** Commits and docs carry no private hostnames, local mount paths, LAN addresses, credentials, or tool/agent attribution.
+5. **Hardware-mapped `1× → N×` baseline & opt-in CPU-Cold.** Every multi-GPU engine MUST scale `--pp auto` across `1..N` GPUs (`2×`, `4×`, `8×`+) with per-hop P2P + `N`-stage wave-pipelined prefill and wire into `hardware_policy.hpp` / `hardware_doctor.hpp` (`xe-serve doctor --model <dir>`) on Day 0. CPU-Cold / AVX2 offload is strictly opt-in (`--moe-cpu-cold auto|on|off`), never default, with runtime ISA detection and scalar fallback.
 
 ## Hard contracts
 
@@ -122,6 +123,25 @@ python3 tests/test_kernel_manifest.py
 - **Clean README & Release Onboarding Structure (permanent, enforced by `check_readme_hygiene()`):** Keep `README.md` `<= 200` lines with zero `## What's New` / release-delta walls; keep the Cascadia signpost in the top 35 lines, `## Quick Start` (prereqs, `./install.sh --install-bin`, `xe-serve quickstart`, exact card×RAM recipes) in the top 50 lines, community-verified receipts prominently visible, `model-request.yml`, and the optional privacy-sanitized `tools/xe_release_bench.py report` + `native-hardware-benchmark.yml` callout (also included in every `docs/AGENT-UPGRADE-v*.md` and GitHub Release note). Keep `docs/CASCADIA.md` simple and direct (`<= 90` lines) and `.github/ISSUE_TEMPLATE/native-hardware-benchmark.yml` version-agnostic.
 - For lossy KV/weight format quality claims, use `--eval-prefill-logits` / `--eval-prefill-split` with `tests/quality_gate_suite.py` (memmap chunked KL, `pos0` exclusion, `kl_p99`, paired block bootstrap, and `--nc2-known-bad` negative-control rejection).
 - Read the full diff for private paths, network addresses, credentials, and attribution; the automated scan is only a floor.
+
+### 7. Peak-Silicon Roofline & Independent Pre-Publish Gate (New Model Families)
+
+No new model family may be pushed or announced in "first-pass" bring-up mode. Every rule below is fail-closed and codifies concrete regressions caught in the NemoChonk / Mistral 5 first pass:
+
+1. **No arbitrary dimension guards disabling FP8 dense weights:** Never gate FP8 dense quantization on an ad-hoc size threshold (e.g. `dim >= 4096` left Nano 95B's `32` GDP projections — `1.82 GiB/GPU/tok`, `35%` of decode — in BF16, losing `~2×` bandwidth and `4.3 GiB/GPU` VRAM). Audit per-projection byte traffic via `[TS-MBU]` on Day 0; never leave `> 25%` of decode bytes in BF16 when FP8 `1×32 UE8M0` passes KL/top-1 fidelity gates.
+2. **Mandatory Chunkwise XMX DPAS prefill for linear-attention / state-space mixers:** Never ship a token-by-token scalar recurrence (`for (t = 0; t < M)`, `77.8 ms / 1K tok` on GDP `H=3`) on prefill. Every linear-attention / DeltaNet / GDP / Mamba mixer MUST have a chunkwise WY XMX DPAS prefill kernel (`~6–10 ms / 1K tok`) before publishing.
+3. **Zero-sync GPU MoE grouping + wide prefill chunks (`step >= 4096`):** Never run `d2h(topk_ids) + rt->sync()` CPU counting-sort per MoE layer (`28` syncs/chunk -> `~95 ms` gaps + TP2 rank skew) or cap resident MoE prefill at `step = 1024` (`~20` tok/expert -> half-empty XMX tiles and `4×` redundant weight reads). Resident MoE prefill MUST use 100% GPU-side zero-sync grouping and `step >= 4096` so each expert amortizes weights over `>= 64` tokens.
+4. **Hardware 2D block reads in dense XMX prefill GEMMs:** Never ship scalar `uint4` B-matrix tile loads (`90.9 ms / 1K tok`). All dense prefill GEMMs MUST use Xe2 hardware 2D block reads (`intel_sub_group_2d_block_read_16b_32r16x2c` / `64M×128N`), verified `0 B` spill on both `bmg_g21` and `bmg_g31`.
+5. **Default-ON verify grouping & hot decode fusions:** Never leave verified `ndiff = 0` verify-width MoE grouping (e.g. `XE_NC_SMALL_GROUP`) disabled behind an opt-in env var or ship `~100` unfused launches/tok (`moe_reduce + tp2_ar_latent`, `add + tp2_ar`, `wide_write + wide_read`). Verified speedups ship enabled by default.
+6. **Day-0 3-tier 1-sweep prefill for `> VRAM` MoE models:** Never cap `> VRAM` MoE prefill at `step = 4096` (forced `8` full `122 GiB` NVMe sweeps on Flash 422B `32K` -> `~200 tok/s`). Every `> VRAM` MoE MUST adopt `glm5_next_engine.cpp`'s **1-sweep strip-layered `16K–32K` prefill + Prefill Slab Loans**, raw-syscall `io_uring` (`128-QD O_DIRECT` + `PRE_COLD`), and `--moe-hot-profile` warm starts (`deepseek_v41_model.cpp`) on Day 0 (`>= 1,000 tok/s` @ `32K`).
+7. **Mandatory Silicon Roofline Audit (`[TS-MBU]` for BOTH Decode AND Prefill):**
+   - **Decode (`XE_SERVE_TS_PROFILE=1`):** inspect per-kernel `GB/s` and `% MBU`. No major projection `< 80%` MBU; no avoidable BF16 weight traffic; zero per-layer host syncs; recorded/zero-gap command submission.
+   - **Prefill (`[TS-PROFILE]` at `M = 1024 / 4096`):** zero CPU syncs on resident MoE; XMX DPAS + hardware 2D block reads on all dense/attention/linear-attention/MoE prefill; 1-sweep strip-layered prefill (`>= 1,000 tok/s` @ `32K`) on `> VRAM` MoE.
+8. **Mandatory Independent Adversarial Verification Before Announcing/Pushing:** An independent verifier pass MUST confirm all four checks before publication:
+   - **Parity (`ndiff = 0`):** serial vs MTP/speculative greedy, `1`-GPU vs multi-GPU, scalar vs chunkwise XMX prefill, and BF16 vs FP8 KL/top-1 fidelity.
+   - **Hardware roofline (`>= 70%` gate):** compare measured `tok/s` against theoretical GDDR6 / XMX / NVMe roofline; **block publication if `< 70%` of achievable roofline**.
+   - **Fail-closed media & showcase check:** never disable reasoning mode (`reasoning_effort: "off"`) on complex 3D/shader/coding demos without verifying output quality; every published side-by-side video or screenshot MUST pass automated `errors == 0` (JS/WebGL/console), non-black luminance check, and frame-to-frame motion diff check across **`100%` of quadrants**, plus human-level visual inspection of every frame.
+   - **Full repository gates:** `python3 tests/audit_static.py`, `python3 tests/test_kernel_manifest.py`, `python3 tests/cpu_suites.py`, and `0 B` spill on BOTH `bmg_g21` and `bmg_g31`.
 
 ## Minimum verification ladder
 

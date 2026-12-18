@@ -37,6 +37,22 @@ Apply these silicon-proven priorities on Day 0 instead of rediscovering them:
   2. Tier drafting by card VRAM: **MTP (`K=2..3`) + Suffix** on `10–16 GB` cards (zero extra drafter VRAM, maximizing MoE cache slots); **DFlash-2 / XeDraft (`5L` W8A16, independent drafter graph replay, engine-as-teacher)** + `C=16` Swarm on `24–32 GB` & `2× TP=2`. Skip GDN tree drafting (adaptive chains beat 16-row GDN trees by `12–37%`).
   3. Qualify with `--eval-prefill-logits` full-vocab KL + `--nc2-known-bad` (`tests/quality_gate_suite.py`) and cross-release real-sampling benchmarks (`tools/xe_release_bench.py`).
 
+### First-Pass Anti-Patterns (NemoChonk / Mistral 5 Post-Mortem — NEVER Repeat)
+
+A new model family is **not** ready to publish when it merely produces tokens; it must hit peak Xe2 silicon on Day 0. Every failure below happened in the NemoChonk first pass and is permanently banned:
+
+1. **Arbitrary dimension guards disabling FP8 dense weights:** Gating `fp8_large_dense` on `dim >= 4096` left Nano 95B's `32` GDP projections (`1.82 GiB/GPU/tok`) in BF16 (`4.12 ms`, `35%` of decode), throwing away `~2×` decode bandwidth and `4.3 GiB/GPU` VRAM. *Rule: Audit every dense projection's byte traffic via `[TS-MBU]` on Day 0; never leave `> 25%` of decode bytes in BF16 when FP8 `1×32 UE8M0` passes KL/top-1 fidelity gates.*
+2. **Scalar serial recurrence for linear-attention prefill:** Running a token-by-token `for (t = 0; t < M)` scalar recurrence during prefill (`77.8 ms / 1K tok` on GDP `H=3`) instead of **Chunkwise WY XMX DPAS** (`~6–10 ms / 1K tok`, `8–10×` faster). *Rule: Every linear-attention / DeltaNet / GDP / Mamba mixer MUST ship a chunkwise XMX DPAS prefill kernel before publishing.*
+3. **Host-synced CPU counting-sort MoE grouping + undersized prefill chunk:** Doing `d2h(topk_ids) + rt->sync()` on every MoE layer (`28` syncs/chunk -> `~95 ms` gaps + TP2 rank skew) and capping `step = 1024` (only `~20` tok/expert -> half-empty XMX tiles and `4×` redundant expert weight reads). *Rule: Resident MoE prefill MUST use 100% GPU-side zero-sync grouping + wide `step >= 4096` chunks so each expert amortizes weights over `>= 64` tokens.*
+4. **Scalar `uint4` weight loads in XMX GEMM:** Loading B-matrix tiles with scalar `uint4` reads (`90.9 ms / 1K tok`) instead of Xe2 hardware 2D block reads (`intel_sub_group_2d_block_read_16b_32r16x2c` / `64M×128N`). *Rule: All dense prefill GEMMs MUST use hardware 2D block reads verified `0 B` spill on both `bmg_g21` and `bmg_g31`.*
+5. **Shipping MTP verify optimizations disabled behind opt-in env vars + leaving ~100 unfused launches/tok:** Leaving `XE_NC_SMALL_GROUP` off by default wasted `2×` MoE weight reads during MTP-K3 verify, and unfused `moe_reduce + tp2_ar_latent`, `add + tp2_ar`, and `wide_write + wide_read` burned `~1 ms/tok` in launch + DRAM round-trips. *Rule: Enable verified `ndiff = 0` verify-width grouping and hot decode fusions by default — never ship core speedups behind off-by-default env flags.*
+6. **Multi-sweep NVMe prefill & missing 3-tier playbooks on `> VRAM` MoE (Flash 422B):** Capping `step = 4096` forced `8` full `122 GiB` NVMe sweeps on a `32K` prompt (`~200 tok/s`) instead of reusing `glm5_next_engine.cpp`'s **1-sweep strip-layered `16K–32K` prefill + Prefill Slab Loans**, raw-syscall `io_uring` (`128-QD O_DIRECT` + `PRE_COLD`), and `--moe-hot-profile` warm starts from `deepseek_v41_model.cpp`. *Rule: Any `> VRAM` MoE model MUST adopt 1-sweep strip-layered prefill, slab loans, `io_uring` `O_DIRECT`, and hot-profile preloading on Day 0.*
+7. **Unverified showcase videos & crippled reasoning mode:** Generating 3D showcase videos with `reasoning_effort: "off"` caused GLSL syntax/black-screen failures in `3` of `4` quadrants, yet videos went out without an automated fail-closed check confirming every quadrant had `0` JS/WebGL errors, non-black frames, and measurable motion. *Rule: Never disable reasoning on complex shader/coding demos without verifying quality, and gate every published showcase clip/screenshot on automated error, luminance, and frame-diff motion checks across `100%` of quadrants.*
+8. **Hardcoding a 2-GPU cap or enabling AVX2 CPU-cold by default (PERMANENT ALL-ENGINE BASELINE):** Capping `--pp auto` / P2P links / wave-pipelined prefill at `2` GPUs strands `4×` / `8×` multi-GPU workstations, and defaulting AVX2 CPU-cold hurts VRAM-rich rigs and non-AVX2/low-bandwidth CPUs. *Rule (Day-0 baseline for EVERY engine):*
+   - **Scale `--pp auto` cleanly from `1×` to `N×` GPUs (`2×`, `4×`, `8×`+)** with per-hop GPU-Direct P2P chains (automatic pinned-host fallback across PCIe root complexes) and `N`-stage wave-pipelined chunk prefill (`2*(S-1)` double-buffered handoff slots).
+   - **Map user hardware first on Day 0:** wire the engine into `src/hardware_policy.hpp`, `src/hardware_doctor.hpp` (`xe-serve doctor --model <dir>`), `src/launcher_catalog.hpp`, and `skills/xe-serve-rig-advisor/SKILL.md`.
+   - **Keep CPU-Cold / AVX2 offload strictly OPT-IN (`--moe-cpu-cold auto|on|off` / `XE_*_CPU_COLD`), NEVER default:** require runtime CPUID + scalar fallback, and only enable it when explicitly requested or when the hardware policy confirms CPU exceeds PCIe BCS by `>= 1.25×` on a 3-tier RAM-bound workload.
+
 ### EXL3 (`mul1`) checkpoints (`v0.15.0`)
 
 A model that ships as an open EXL3 checkpoint needs no converter: wire the loader (`src/*_exl3.hpp`) and keep these gates.
@@ -198,13 +214,15 @@ Useful patterns already in the tree include:
 
 Do not make a GPU required to catch layout or validation mistakes.
 
-## 9. Live verification ladder
+## 9. Live verification ladder & mandatory pre-publish gate
 
-After CPU tests pass, run the static and packaging gates:
+After CPU tests pass, run the static, manifest, CPU, and `0 B` spill gates:
 
 ```bash
 python3 tests/audit_static.py
 python3 tests/test_kernel_manifest.py
+python3 tests/cpu_suites.py --group cpp,py
+./kernels/build_all.sh    # confirms 0 B spill on BOTH bmg_g21 and bmg_g31
 ```
 
 Then run the smallest live smoke:
@@ -214,6 +232,22 @@ python3 tests/release_smoke_matrix.py --model <model-dir>
 ```
 
 Add flags only as supported and relevant, such as a drafter directory or `--tp2`. For a model claiming speculative decoding, compare serial greedy and speculative token streams (`ndiff = 0`). For quantized formats, compare reference outputs and report `tools/xe_census.py` effective-bpw accounting.
+
+### 9b. Mandatory Silicon Roofline Audit (`[TS-MBU]` — Decode AND Prefill)
+
+Before pushing or announcing any new model family, profile BOTH decode and prefill on target Battlemage silicon (`XE_SERVE_TS_PROFILE=1`):
+
+- **Decode (`[TS-MBU]`):** inspect per-kernel `GB/s` and `% MBU`. No major projection may sit `< 80%` MBU; no avoidable BF16 weight traffic (`> 25%` of decode bytes when FP8 `1×32 UE8M0` passes KL/top-1 fidelity); zero per-layer host syncs; recorded/zero-gap command submission; verify-width grouping and hot decode fusions ON by default.
+- **Prefill (`[TS-PROFILE]` at `M = 1024 / 4096`):** zero CPU syncs on resident MoE; XMX DPAS + hardware 2D block reads on all dense/attention/linear-attention/MoE prefill (including chunkwise WY XMX DPAS for linear-attention/DeltaNet/GDP/Mamba mixers); wide `step >= 4096` chunks (`>= 64` tok/expert) on resident MoE; and **1-sweep strip-layered prefill (`>= 1,000 tok/s` @ `32K`)** + Prefill Slab Loans + `io_uring` `O_DIRECT` + `--moe-hot-profile` on `> VRAM` MoE models.
+
+### 9c. Mandatory Independent Adversarial Verification Gate BEFORE Publishing
+
+Run an **independent verifier pass** (fresh reviewer or independent checklist pass — not the same loop that wrote the bring-up code) and fail closed on any miss:
+
+1. **Parity (`ndiff = 0`):** greedy serial vs MTP/speculative, `1`-GPU vs multi-GPU (`--tp`/`--pp`/`--ep`), scalar reference vs chunkwise XMX prefill, and BF16 vs FP8 KL/top-1 fidelity gates.
+2. **Hardware roofline check:** compare measured `tok/s` against theoretical GDDR6 / XMX / NVMe roofline. **Flag and block publication if `< 70%` of achievable roofline** — never ship a first-pass engine early.
+3. **Media & showcase check:** every side-by-side video or screenshot must pass automated `errors == 0` (JS/WebGL/console), non-black luminance check, and frame-to-frame diff animation check across **`100%` of quadrants**, plus human-level visual inspection of every frame.
+4. **Full repo gates:** `python3 tests/audit_static.py`, `python3 tests/test_kernel_manifest.py`, `python3 tests/cpu_suites.py`, and `0 B` spill on **both** `bmg_g21` and `bmg_g31`.
 
 ## 10. Documentation, picker, and changelog
 
@@ -237,5 +271,6 @@ If the model needs a conversion tool, document the exact input checkpoint, outpu
 6. Tokenizer, chat template, reasoning, tools, and EOS are wired deliberately.
 7. Unsupported TP/PP/speculative/prefix-cache/multimodal combinations fail closed.
 8. CPU tests cover layout, config validation, reference math, and protocol behavior.
-9. Static gates and release smoke pass.
-10. Docs, quick-card guidance, and changelog are accurate and privacy-clean.
+9. Static gates, kernel manifest, `cpu_suites.py`, `0 B` spill (`bmg_g21` + `bmg_g31`), and release smoke pass.
+10. `[TS-MBU]` decode + `[TS-PROFILE]` prefill roofline audit passes (`>= 70%` achievable roofline, zero first-pass anti-patterns) and independent adversarial verification (including 100%-quadrant showcase checks, if publishing media) signs off.
+11. Docs, model playbook, quick-card guidance, and changelog are accurate and privacy-clean.

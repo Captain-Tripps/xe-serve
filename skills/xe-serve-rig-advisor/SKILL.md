@@ -1,6 +1,6 @@
 ---
 name: xe-serve-rig-advisor
-description: Universal hardware-to-model-and-flag advisor for xe-serve on Linux Intel Arc Battlemage GPUs (B570, B580, Pro B50, Pro B60, Pro B65, Pro B65 Super, Pro B70; 1x, 2x, 4x). Use whenever a user or AI agent asks which model, quant, parallelism mode (--tp 2, --pp auto, --ep 2), --moe-host-gb, --kv-quant, --max-seq, speculative flags, or CPU/NVMe settings to run on a specific GPU x RAM x CPU x storage rig.
+description: Universal hardware-to-model-and-flag advisor for xe-serve on Linux Intel Arc Battlemage GPUs (B570, B580, Pro B50, Pro B60, Pro B65, Pro B65 Super, Pro B70; 1x, 2x, 4x, 8x). Use whenever a user or AI agent asks which model, quant, parallelism mode (--tp 2, --pp auto, --ep 2), --moe-host-gb, --kv-quant, --max-seq, speculative flags, or CPU/NVMe settings to run on a specific GPU x RAM x CPU x storage rig.
 ---
 
 # xe-serve Universal Rig Advisor
@@ -13,7 +13,7 @@ Ask for (or detect via `xe-serve doctor --model <dir> --json`) these four inputs
 
 1. **GPU(s) & VRAM:**
    - `10 GB` Arc B570 (`380 GB/s`) · `12 GB` Arc B580 (`456 GB/s`) · `16 GB` Arc Pro B50 (`224 GB/s`, 70W LP) · `24 GB` Arc Pro B60 (`456 GB/s`) · `32 GB` Arc Pro B65 / B65 Super / B70 (`608 GB/s`)
-   - Topology: `1×`, `2×`, or `4×` cards (note whether cards share a PCIe root complex or sit on separate sockets).
+   - Topology: `1×`, `2×`, `4×`, or `8×` cards (note whether cards share a PCIe root complex or sit on separate sockets).
 2. **Host RAM:** `16` / `32` / `48` / `64` / `96` / `128` / `256+` GB.
 3. **CPU Class:** `4–6 core` desktop · `8-core` (e.g. X3D) · `16–64-core` workstation/server (EPYC / Threadripper).
 4. **Storage:** `SATA SSD` (`~0.5 GB/s`) · `Gen3 NVMe` (`~2.4 GB/s`) · `Gen4 NVMe` (`~6.5 GB/s`) · `Gen5 NVMe` (`~12+ GB/s`).
@@ -55,13 +55,52 @@ Level-Zero pins host-tier pages via `zexDriverImportExternalPointer` (`L0Runtime
 ### 3. Context Window Default Rule
 **Never lowball `--max-seq` to `128K` when GPU VRAM fits more.** Default to the largest practical context window up to `max_position_embeddings` (`1,048,576` on Qwen4, `131,072` on DeepSeek-V4.1-Flash / GLM-5.3-Flash, `262,144` on Qwen3.8-Flash-Next `180B`).
 
-### 4. `--moe-cpu-cold` / `XE_*_CPU_COLD` Rule
-- On `4–8 core` dual-channel desktop/X3D CPUs (`~37 GB/s` DDR4 shared with NVMe `io_uring`): keep CPU-cold **off (`0`, default)** (or `--moe-cpu-cold auto`, which selects PCIe BCS automatically). Running 8–16 AVX2 threads on an 8-core dual-channel CPU starves NVMe cold reads.
-- On `16–64 core` 4–8 channel EPYC/Threadripper hosts (`80–300+ GB/s` RAM bandwidth): use `--moe-cpu-cold auto` (or start probing with opt-in `XE_DSV41_CPU_COLD=2` / `XE_GLM5_CPU_COLD=2`, range `1..8`, self-tuning AVX2 CPU-in-RAM offload).
+### 4. `--moe-cpu-cold` / `XE_*_CPU_COLD` Rule (ALWAYS Opt-In — Never Default!)
+- **Always map hardware first (`xe-serve doctor --model <dir>`):** Never enable CPU-cold / AVX2 offload by default. Keep GPU+BCS default (`0`) on `4×`/`8×` VRAM-rich rigs and non-AVX2/low-bandwidth CPUs.
+- **DeepSeek-V4.1 / GLM-5.3:** Keep off (`0`) on `4–8 core` dual-channel desktop CPUs (`~37 GB/s` DDR4 shared with NVMe); probe `XE_DSV41_CPU_COLD=2` / `XE_GLM5_CPU_COLD=2` or `--moe-cpu-cold auto` on `16–64 core` 4–8 channel EPYC/Threadripper hosts (`80–300+ GB/s`).
+- **Mistral 5 / NemoChonk (`Flash 422B` / `1×`-GPU `Nano 95B`):** `XE_MOE_CPU_COLD` is **OFF by default**. On `2× B70` + `64 GB` RAM with a fast AVX2+FMA desktop/workstation CPU when 3-tier RAM-bound, users may opt in via `XE_MOE_CPU_COLD=1` (defaults to physical cores / `tp_size`, override with `XE_MOE_CPU_THREADS=N`; auto-detects AVX2+FMA at runtime with scalar fallback).
+
+### 5. Thinking-Budget Control (All Reasoning Families)
+- Cap runaway reasoning with `--thinking-token-budget <N>` (e.g. `2048` or `4096`) and customize the injected wrap-up cue via `--thinking-budget-message <text|default|none>` (or per-request JSON `thinking_token_budget` / `thinking_budget_message`). Works across Qwen4, DeepSeek-V4.1, GLM-5.3, Gemma-4, and Mistral 5 / NemoChonk (`[THINK]`/`[/THINK]`).
 
 ---
 
-## Step 3 — Complete Model × Rig Decision Matrix (All 7 Families + GLM-5.3-Flash)
+## Step 3 — Complete Model × Rig Decision Matrix (All 9 Families)
+
+### 0. Mistral 5 / NemoChonk (`Nano 95B-A7B` & `Flash 422B-A24B` MXFP4)
+- **Always map hardware first (`xe-serve doctor --model <dir>`):** Never enable `XE_MOE_CPU_COLD=1` by default — keep GPU+BCS default on `4×`/`8×` VRAM-rich rigs and non-AVX2/low-bandwidth CPUs, and opt in only when 3-tier RAM-bound on a fast AVX2+FMA desktop/workstation CPU.
+- **Parallelism scaling (`1×` → `8×+` GPUs):**
+  - **Nano `95B-A7B` (`58 GiB`):** `2× B70` uses **`--tp 2`** (100% VRAM resident, `1,216 GB/s`, **`6,700 tok/s`** 4K prefill, **`166–172 tok/s`** real-sampling Depth-3 MTP decode, `ndiff = 0`). `3×`/`4×` GPUs (e.g. `4× B60` `96 GB`) use **`--pp auto --devices all`** (100% VRAM resident with N-stage wave-pipelined prefill + GPU-Direct P2P chain). `1× B70` uses 3-tier VRAM + RAM (`--moe-host-gb 40`).
+  - **Flash `422B-A24B` (`241 GiB`):**
+    - **`8× B70` (`256 GB` VRAM):** `--pp auto --devices all --mtp-k 3 --max-seq 262144` (~100% VRAM resident, 8-stage wave-pipelined prefill + GPU-Direct P2P chain, zero NVMe).
+    - **`4× B70` (`128 GB` VRAM + `128+ GB` RAM):** `--pp auto --devices all --moe-host-gb 96 --mtp-k 3 --max-seq 131072` (4-stage wave-pipelined PP + P2P chain, 100% VRAM+RAM fit).
+    - **`2× B70` (`64 GB` VRAM + `64 GB` RAM + Gen4/Gen5 NVMe):** `--tp 2 --moe-host-gb 42 --mtp-k 3 --moe-hot-profile ~/.cache/xe-serve/flash422b.nchp --max-seq 65536` (1-sweep Wide Prefill + warm `.nchp` + adaptive Depth-3 MTP; opt-in `XE_MOE_CPU_COLD=1` on fast AVX2+FMA CPUs).
+
+```bash
+# Nano 95B on 2x Arc Pro B70 (100% VRAM resident, TP=2, built-in Depth-3 MTP)
+xe-serve serve --model ~/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL \
+  --tp 2 --mtp-k 3 --max-seq 262144 --port 8000
+
+# Nano 95B on 4x Arc Pro B60 / B70 (100% VRAM resident, N-stage wave PP + P2P)
+xe-serve serve --model ~/models/NemoChonk.2026.Nano.95BA7B.MXFP4-MiSTRAL \
+  --pp auto --devices all --mtp-k 3 --max-seq 262144 --port 8000
+
+# Flash 422B on 8x Arc Pro B70 (256 GB VRAM, N-stage wave PP + P2P chain)
+xe-serve serve --model ~/models/NemoChonk.2026.Flash.422BA24B.MXFP4-MiSTRAL \
+  --pp auto --devices all --mtp-k 3 --max-seq 262144 --port 8000
+
+# Flash 422B on 4x Arc Pro B70 + 128 GB RAM (4-stage wave PP + P2P, 0 NVMe)
+xe-serve serve --model ~/models/NemoChonk.2026.Flash.422BA24B.MXFP4-MiSTRAL \
+  --pp auto --devices all --moe-host-gb 96 --mtp-k 3 \
+  --moe-hot-profile ~/.cache/xe-serve/flash422b.nchp --max-seq 131072 --port 8000
+
+# Flash 422B on 2x Arc Pro B70 + 64 GB RAM + Gen4/Gen5 NVMe (prepend XE_MOE_CPU_COLD=1 to opt in on AVX2+FMA CPUs)
+xe-serve serve --model ~/models/NemoChonk.2026.Flash.422BA24B.MXFP4-MiSTRAL \
+  --tp 2 --moe-host-gb 42 --mtp-k 3 \
+  --moe-hot-profile ~/.cache/xe-serve/flash422b.nchp --max-seq 65536 --port 8000
+```
+
+---
 
 ### 1. DeepSeek-V4.1-Flash (`748B` `1017` & `763B` `1214` EXL3 `2.5 bpw` + External FP8 Engram)
 - **Parallelism rule (`--pp auto` vs `--ep 2`):**

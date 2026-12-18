@@ -6678,6 +6678,23 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     auto t1 = std::chrono::steady_clock::now();
     int steps = 0;
     xe2::Glm5SpecStats spec_stats;
+    // Exact GPU Top-64 / Min-P sampling certificate (512x less D2H + 1000x less CPU work; automatic exact fallback!):
+    const bool gpu_topk_eligible = do_sample && !io.structured && !io.thinking_budget &&
+                                   !sp.has_penalties() && !sp.reports_logprobs() &&
+                                   sp.suppressed_token_id < 0 && sp.temperature > 0.0f &&
+                                   ((sp.top_k > 0 && sp.top_k <= xe2::NemoChonkTopKRow::kShardK) || sp.min_p > 0.0f);
+    auto topk_row_is_exact = [&](const xe2::NemoChonkTopKRow& row) -> bool {
+        if (!gpu_topk_eligible || row.count <= 0) return false;
+        if (sp.top_k > 0 && sp.top_k <= xe2::NemoChonkTopKRow::kShardK) return true;
+        float mx = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < row.count; ++i) {
+            if (std::isfinite(row.val[i]) && row.val[i] > mx) mx = row.val[i];
+        }
+        if (!std::isfinite(mx) || !std::isfinite(row.tail_bound)) return false;
+        const float cutoff = mx - 30.0f * sp.temperature;
+        const float thresh = std::max(cutoff, mx + sp.temperature * std::log(sp.min_p));
+        return row.tail_bound < thresh;
+    };
     if (spec_on) {
         struct Target {
             xe2::NemoChonkPipeline& p;
@@ -6703,15 +6720,98 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         cfg.abort = [&]() { return io.should_abort(); };
         auto pick = [&](const float* row) { return sampler.sample_one(row, vocab, sp); };
         auto emit = [&](int t, bool& hit) { emit_token_if_cb(io, t, hit, is_eos(t), stop_on_eos, nullptr); };
+        // Zero-full-vocab-D2H multi-row GPU argmax for greedy MTP verify (32 bytes D2H vs 4.2 MiB!)
+        cfg.forward_argmax_rows = [&](const std::vector<int32_t>& t, int at, std::vector<int>& out_toks) {
+            pipe.forward_argmax_rows(t, at, out_toks);
+            kv_tokens.resize((size_t)at);
+            for (int32_t id : t) kv_tokens.push_back((int)id);
+        };
         if (do_sample) {
-            cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int p, int k_req,
-                                       std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
-                                       std::vector<std::vector<float>>& q_probs) {
-                auto sample_fn = [&](const float* row, int v, std::vector<int>& ids, std::vector<float>& probs) {
-                    return sampler.sample_with_probs(row, v, sp, ids, probs);
+            if (gpu_topk_eligible) {
+                cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int p, int k_req,
+                                           std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
+                                           std::vector<std::vector<float>>& q_probs) {
+                    auto sample_tk = [&](const xe2::NemoChonkTopKRow& row, std::vector<int>& ids, std::vector<float>& probs) {
+                        if (topk_row_is_exact(row)) {
+                            return sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
+                        }
+                        std::vector<float> full_row;
+                        pipe.read_last_logits_row(0, full_row);
+                        return sampler.sample_with_probs(full_row.data(), vocab, sp, ids, probs);
+                    };
+                    return pipe.mtp_propose_sampled_topk(hist, p, k_req, sample_tk, out_d, q_ids, q_probs);
                 };
-                return pipe.mtp_propose_sampled(hist, p, k_req, sample_fn, out_d, q_ids, q_probs);
-            };
+                cfg.serial_sample_fast = [&](const std::vector<int32_t>& t, int at) -> int {
+                    std::vector<xe2::NemoChonkTopKRow> rows;
+                    pipe.forward_topk(t, at, false, rows);
+                    kv_tokens.resize((size_t)at);
+                    for (int32_t id : t) kv_tokens.push_back((int)id);
+                    if (!rows.empty() && topk_row_is_exact(rows[0])) {
+                        return sampler.sample_from_topk(rows[0].val, rows[0].idx, rows[0].count, sp);
+                    }
+                    std::vector<float> full_row;
+                    pipe.read_last_logits_row(0, full_row);
+                    return sampler.sample_one(full_row.data(), vocab, sp);
+                };
+                cfg.verify_dist_fast = [&](const std::vector<int32_t>& t, int at, const int* drafts, int k,
+                                           const std::vector<std::vector<int>>& q_ids,
+                                           const std::vector<std::vector<float>>& q_probs,
+                                           int& out_acc, int& out_bonus) {
+                    std::vector<xe2::NemoChonkTopKRow> rows;
+                    pipe.forward_topk(t, at, true, rows);
+                    kv_tokens.resize((size_t)at);
+                    for (int32_t id : t) kv_tokens.push_back((int)id);
+                    out_acc = 0;
+                    out_bonus = 0;
+                    bool rejected = false;
+                    std::vector<float> full_row;
+                    for (int d = 0; d < k; ++d) {
+                        int repl = 0;
+                        bool ok = false;
+                        if (topk_row_is_exact(rows[(size_t)d])) {
+                            ok = sampler.verify_draft_token_dist_topk(
+                                rows[(size_t)d].val, rows[(size_t)d].idx, rows[(size_t)d].count,
+                                drafts[d], q_ids[(size_t)d].data(), q_probs[(size_t)d].data(),
+                                (int)q_ids[(size_t)d].size(), sp, repl);
+                        } else {
+                            pipe.read_last_logits_row(d, full_row);
+                            ok = sampler.verify_draft_token_dist(
+                                full_row.data(), vocab, drafts[d], q_ids[(size_t)d].data(),
+                                q_probs[(size_t)d].data(), (int)q_ids[(size_t)d].size(), sp, repl);
+                        }
+                        if (ok) {
+                            if (eos_ids.count(drafts[d])) {
+                                out_bonus = drafts[d];
+                                rejected = true;
+                                break;
+                            }
+                            ++out_acc;
+                        } else {
+                            out_bonus = repl;
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if (!rejected) {
+                        if (topk_row_is_exact(rows[(size_t)k])) {
+                            out_bonus = sampler.sample_from_topk(rows[(size_t)k].val, rows[(size_t)k].idx,
+                                                                 rows[(size_t)k].count, sp);
+                        } else {
+                            pipe.read_last_logits_row(k, full_row);
+                            out_bonus = sampler.sample_one(full_row.data(), vocab, sp);
+                        }
+                    }
+                };
+            } else {
+                cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int p, int k_req,
+                                           std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
+                                           std::vector<std::vector<float>>& q_probs) {
+                    auto sample_fn = [&](const float* row, int v, std::vector<int>& ids, std::vector<float>& probs) {
+                        return sampler.sample_with_probs(row, v, sp, ids, probs);
+                    };
+                    return pipe.mtp_propose_sampled(hist, p, k_req, sample_fn, out_d, q_ids, q_probs);
+                };
+            }
             cfg.verify_dist = [&](const float* row, int draft_tok, const int* q_ids, const float* q_probs,
                                   int n_q, int& repl) {
                 return sampler.verify_draft_token_dist(row, vocab, draft_tok, q_ids, q_probs, n_q, sp, repl);
@@ -6720,15 +6820,27 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         spec_stats = xe2::glm5_spec_decode(target, pipe, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
         steps = (int)spec_stats.steps();
     } else {
+        std::vector<xe2::NemoChonkTopKRow> tk_rows;
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
             const int prev = tok;
-            tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
-            kv_tokens.push_back(prev);
-            tok = budgeted_token(io, [&] {
-                return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
-                                 : tok;
-            });
+            if (gpu_topk_eligible) {
+                pipe.forward_topk({(int32_t)tok}, pos, false, tk_rows);
+                kv_tokens.push_back(prev);
+                if (!tk_rows.empty() && topk_row_is_exact(tk_rows[0])) {
+                    tok = sampler.sample_from_topk(tk_rows[0].val, tk_rows[0].idx, tk_rows[0].count, sp);
+                } else {
+                    pipe.read_last_logits_row(0, logits);
+                    tok = sampler.sample_one(logits.data(), vocab, sp);
+                }
+            } else {
+                tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
+                kv_tokens.push_back(prev);
+                tok = budgeted_token(io, [&] {
+                    return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
+                                     : tok;
+                });
+            }
             ++pos;
             ++steps;
             gen.push_back(tok);
@@ -6754,6 +6866,10 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         if (spec_on) {
             const std::string summary = xe2::glm5_spec_summary(plan, spec_stats, pipe.mtp_stats());
             std::fputs(summary.c_str(), stdout);
+        }
+        const std::string tstats = pipe.tier_stats();
+        if (!tstats.empty() && tstats.find("vram=") != std::string::npos) {
+            std::printf("[tiers] %s\n", tstats.c_str());
         }
         if (io.print_tokens) {
             std::printf("[tokens]");
@@ -8569,8 +8685,8 @@ static int run_main(int argc, char** original_argv) {
         if (!moe_cache.enabled) throw std::runtime_error("--moe-kv-lend needs --moe-cache-slots <N|auto>: it sizes the expert cache");
     }
     if (!moe_cache.hot_profile.empty()) {
-        if (!qwen4_moe_type && !dsv41_type) {
-            throw std::runtime_error("--moe-hot-profile is Qwen4 MoE / DeepSeek-V4.1 only (got model_type=" + model_type + ")");
+        if (!qwen4_moe_type && !dsv41_type && !nemochonk_type) {
+            throw std::runtime_error("--moe-hot-profile is Qwen4 MoE / DeepSeek-V4.1 / NemoChonk only (got model_type=" + model_type + ")");
         }
         if (qwen4_moe_type && !moe_cache.enabled) {
             throw std::runtime_error("--moe-hot-profile on Qwen4 MoE needs --moe-cache-slots <N|auto>");
@@ -9400,6 +9516,7 @@ static int run_main(int argc, char** original_argv) {
         po.model.max_seq_len = max_seq;
         if (expert_vram_slots > 0) po.model.expert_vram_slots = expert_vram_slots;
         po.model.host_tier_disabled = moe_host_off;
+        po.model.moe_hot_profile = moe_cache.hot_profile;
         if (!vram_reserve_arg.empty() || std::getenv("XE_VRAM_RESERVE_MB") != nullptr) {
             po.model.vram_reserve_bytes = xe2::vram_reserve_bytes();
         }
