@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Changed
+- **Grouped `M=2..8` XMX `dpas.8x8` verify kernels for `XeBit3` routed MoE (`#145`, `kernels/qwen4_moe_kernels.cl`, `src/qwen4_model.hpp`, `src/qwen4_model.cpp`):** adds `qwen4_moe_x3_gu_silu_bf16_xmx_grp_routed` and `qwen4_moe_x3_down_bf16_xmx_grp_routed` (`128-GRF`, `0 B` spills) with optional `try_get_kernel` dispatch and ungrouped fallback.
 - DeepSeek-V4.1 native MXFP4 experts now unpack pairs of E2M1 weights and E4M3 activations and reuse row addresses over K (`#200`, `kernels/deepseek_v41_ops.cl`, `tests/bench_dsv41_fp4.cpp`).
 
 ## [0.16.1] - 2026-12-18
