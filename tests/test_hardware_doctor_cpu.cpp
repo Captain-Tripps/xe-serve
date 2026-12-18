@@ -231,7 +231,9 @@ static void test_healthy_dual_b70_nvme() {
     expect_status(r, "storage.odirect", Status::Pass);
     expect_status(r, "kernels.pack", Status::Pass);
     const Check* kp = find_check(r, "kernels.pack");
-    check(kp && kp->detail.find("Verified 99 files") != std::string::npos, "healthy kernel pack SHA256SUMS verifies 99 files");
+    const size_t want_files = required_kernel_stems().size() * 3;
+    check(kp && kp->detail.find("Verified " + std::to_string(want_files) + " files") != std::string::npos,
+          "healthy kernel pack SHA256SUMS verifies all required files");
 }
 
 static void test_trap_b580_fixture() {
@@ -307,7 +309,8 @@ static void test_trap_b580_fixture() {
     check(storage && storage->summary.find("SATA/SAS SSD") != std::string::npos && storage->detail.find("DeepSeek-V4.1") != std::string::npos,
           "SATA storage warning names the DeepSeek streaming hazard");
     const Check* kernels = find_check(r, "kernels.pack");
-    check(kernels && kernels->detail.find("98 missing") != std::string::npos && kernels->fix == "./install.sh --install-bin",
+    const size_t want_missing = required_kernel_stems().size() * 3 - 1;
+    check(kernels && kernels->detail.find(std::to_string(want_missing) + " missing") != std::string::npos && kernels->fix == "./install.sh --install-bin",
           "kernel-pack diagnostic counts missing files and gives installer remediation");
 }
 

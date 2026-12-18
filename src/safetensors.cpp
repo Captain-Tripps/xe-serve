@@ -323,6 +323,10 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
     std::vector<std::string> shards;
     std::string index_path = model_dir + "/model.safetensors.index.json";
     std::ifstream idx_in(index_path);
+    if (!idx_in) {
+        index_path = model_dir + "/consolidated.safetensors.index.json";
+        idx_in.open(index_path);
+    }
     if (idx_in) {
         std::string txt((std::istreambuf_iterator<char>(idx_in)), std::istreambuf_iterator<char>());
         JsonVal j = JsonParser::parse(txt);
@@ -330,8 +334,11 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
         std::map<std::string, size_t> shard_counts;
         auto is_optional_tensor = [](const std::string& name) {
             return name.rfind("mtp.", 0) == 0 ||
+                   name.rfind("mtp_", 0) == 0 ||
                    name.rfind("model.visual.", 0) == 0 ||
                    name.rfind("visual.", 0) == 0 ||
+                   name.rfind("vision_encoder.", 0) == 0 ||
+                   name.rfind("vision_language_adapter.", 0) == 0 ||
                    name.rfind("model.language_model.ngram_", 0) == 0 ||
                    name.rfind("ngram_", 0) == 0;
         };
@@ -352,6 +359,10 @@ void SafetensorsStore::open_dir(const std::string& model_dir) {
             }
             shards.push_back(full);
         }
+    } else if (::access((model_dir + "/model.safetensors").c_str(), R_OK) == 0) {
+        shards.push_back(model_dir + "/model.safetensors");
+    } else if (::access((model_dir + "/consolidated.safetensors").c_str(), R_OK) == 0) {
+        shards.push_back(model_dir + "/consolidated.safetensors");
     } else {
         shards.push_back(model_dir + "/model.safetensors");
     }

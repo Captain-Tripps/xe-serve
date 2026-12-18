@@ -406,12 +406,12 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
                 int repl = 0;
                 if (cfg.verify_dist(row, drafts[d], m_q_ids[(size_t)d].data(), m_q_probs[(size_t)d].data(),
                                     (int)m_q_ids[(size_t)d].size(), repl)) {
-                    ++acc;
                     if (eos.count(drafts[d])) {
                         bonus = drafts[d];
                         rejected = true;
                         break;
                     }
+                    ++acc;
                 } else {
                     bonus = repl;
                     rejected = true;

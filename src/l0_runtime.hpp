@@ -5,6 +5,7 @@
 #include "env_flag.hpp"
 #include "kernel_spill_gate.hpp"
 #include "host_profile.hpp"
+#include "ts_mbu.hpp"
 #include <level_zero/ze_api.h>
 #include <array>
 #include <atomic>
@@ -255,6 +256,28 @@ public:
     std::vector<ze_event_handle_t> ts_events_;
     std::vector<std::string> ts_launch_names_;
     size_t ts_cursor_ = 0;
+    double ts_mbu_gbps_ = 0;
+    std::vector<TsMbuRange> ts_mbu_;
+    bool ts_mbu_active() const { return ts_recording_ && ts_mbu_gbps_ > 0; }
+    bool ts_mbu_decode(int rows) const { return rows == 1 && ts_mbu_gbps_ > 0 && ts_enabled_; }
+    void ts_last_bf16(int rows, int layer, const char* name, int n, int k) {
+        if (rows == 1 && ts_mbu_active() && ts_cursor_ != 0)
+            ts_mbu_.push_back({ts_cursor_ - 1, ts_cursor_, ts_projection_name(layer, name), size_t(n) * k * 2});
+    }
+
+    // Keep label construction and weight accounting out of ordinary command recording.
+    template<class Payload, class Launch>
+    void ts_project(int rows, int layer, const char* name, Payload payload, Launch launch) {
+        if (rows != 1 || !ts_mbu_active()) [[likely]] {
+            launch();
+            return;
+        }
+        const size_t begin = ts_cursor_;
+        launch();
+        if (begin == ts_cursor_) return;
+        const size_t bytes = payload();
+        if (bytes) ts_mbu_.push_back({begin, ts_cursor_, ts_projection_name(layer, name), bytes});
+    }
 
     void ts_init(size_t max_events = 4096);
     void ts_begin();

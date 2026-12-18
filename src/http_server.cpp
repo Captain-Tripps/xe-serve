@@ -499,6 +499,7 @@ std::string make_request_id(const char* prefix) {
 
 bool is_reasoning_tag_token(const std::string& raw) {
     return raw == "<think>" || raw == "</think>"
+        || raw == "[THINK]" || raw == "[/THINK]"
         || raw == "<|channel>" || raw == "<channel|>"
         || raw == "<|content_thinking|>" || raw == "<|content_text|>";
 }
@@ -510,6 +511,7 @@ enum class ToolFormat {
     GemmaLegacy,  // <|call>call:name{...}<call|>
     DeepSeekDsml, // <｜DSML｜ calls><｜DSML｜ invoke name="..."><｜DSML｜ parameter ...>...</｜DSML｜ calls>
     Glm,          // <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>
+    MistralV15,   // [TOOL_CALLS]name[ARGS]{...}
 };
 
 constexpr std::string_view kDsml = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
@@ -520,6 +522,8 @@ ToolFormat tool_format_for(const std::string& model_family, const Tokenizer& tok
                                                                                        : ToolFormat::Gemma;
     if (model_family == "deepseek_v41" || model_family == "deepseek_v41_text") return ToolFormat::DeepSeekDsml;
     if (model_family == "glm5_next" || model_family == "glm5_next_text") return ToolFormat::Glm;
+    if (model_family == "nemochonk" || model_family == "nemochonk_text" ||
+        model_family == "mistral5" || model_family == "mistral_large5") return ToolFormat::MistralV15;
     return ToolFormat::Qwen;
 }
 
@@ -530,6 +534,8 @@ bool is_tool_tag_token(const std::string& raw, ToolFormat fmt) {
         case ToolFormat::Glm:
             return raw == "<tool_call>" || raw == "</tool_call>" || raw == "<arg_key>" || raw == "</arg_key>" ||
                    raw == "<arg_value>" || raw == "</arg_value>";
+        case ToolFormat::MistralV15:
+            return raw == "[TOOL_CALLS]" || raw == "[ARGS]" || raw == "[CALL_ID]";
         case ToolFormat::Gemma:
         case ToolFormat::GemmaLegacy:
             return raw == "<|tool_call>" || raw == "<tool_call|>" || raw == "<|call>" || raw == "<call|>" ||
@@ -899,6 +905,10 @@ public:
             push_dsml(out);
             return out;
         }
+        if (format_ == ToolFormat::MistralV15) {
+            push_mistral_v15(out);
+            return out;
+        }
         const bool gemma = format_ == ToolFormat::Gemma || format_ == ToolFormat::GemmaLegacy;
 
         while (true) {
@@ -957,6 +967,10 @@ public:
         ToolParseOut out;
         if (format_ == ToolFormat::DeepSeekDsml) {
             finish_dsml(out);
+            return out;
+        }
+        if (format_ == ToolFormat::MistralV15) {
+            finish_mistral_v15(out);
             return out;
         }
         if (in_call_) {
@@ -1051,6 +1065,97 @@ private:
             else if (block_out_ == 0) out.content += open_;
         } else {
             emit_dsml_text(out, hold_);
+        }
+        hold_.clear();
+        in_call_ = false;
+    }
+
+    // Mistral v15 tool-call parser: [TOOL_CALLS]name[ARGS]{json_object} (optionally repeated).
+    static size_t find_complete_json_object_end(const std::string& s, size_t start) {
+        size_t i = start;
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+        if (i >= s.size() || s[i] != '{') return std::string::npos;
+        int depth = 0;
+        bool in_str = false;
+        bool esc = false;
+        for (; i < s.size(); ++i) {
+            char c = s[i];
+            if (in_str) {
+                if (esc) { esc = false; }
+                else if (c == '\\') { esc = true; }
+                else if (c == '"') { in_str = false; }
+            } else {
+                if (c == '"') in_str = true;
+                else if (c == '{') ++depth;
+                else if (c == '}') {
+                    if (--depth == 0) return i + 1;
+                }
+            }
+        }
+        return std::string::npos;
+    }
+
+    void push_mistral_v15(ToolParseOut& out) {
+        static constexpr std::string_view kCalls = "[TOOL_CALLS]";
+        static constexpr std::string_view kArgs = "[ARGS]";
+        while (true) {
+            if (!in_call_) {
+                size_t pos = hold_.find(kCalls);
+                if (pos != std::string::npos) {
+                    std::string pre = hold_.substr(0, pos);
+                    if (!pre.empty() && !(next_index_ > 0 && is_all_ascii_ws(pre))) out.content += pre;
+                    hold_.erase(0, pos + kCalls.size());
+                    in_call_ = true;
+                    continue;
+                }
+                if (next_index_ > 0 && is_all_ascii_ws(hold_)) break;
+                size_t keep = 0;
+                for (size_t k = std::min(hold_.size(), kCalls.size() - 1); k > 0; --k) {
+                    if (hold_.compare(hold_.size() - k, k, kCalls.data(), k) == 0) { keep = k; break; }
+                }
+                if (hold_.size() > keep) {
+                    out.content += hold_.substr(0, hold_.size() - keep);
+                    hold_.erase(0, hold_.size() - keep);
+                }
+                break;
+            }
+            size_t args_pos = hold_.find(kArgs);
+            if (args_pos == std::string::npos) break;
+            size_t json_start = args_pos + kArgs.size();
+            size_t json_end = find_complete_json_object_end(hold_, json_start);
+            if (json_end == std::string::npos) break;
+            std::string name_raw = ascii_trim(hold_.substr(0, args_pos));
+            std::string call_id;
+            size_t cid_pos = name_raw.find("[CALL_ID]");
+            if (cid_pos != std::string::npos) {
+                call_id = ascii_trim(name_raw.substr(cid_pos + 9));
+                name_raw = ascii_trim(name_raw.substr(0, cid_pos));
+            }
+            std::string args_raw = ascii_trim(hold_.substr(json_start, json_end - json_start));
+            JsonVal parsed;
+            bool ok = !name_raw.empty() &&
+                      JsonParser::try_parse_strict(args_raw, parsed, false, JsonParser::Order::All) &&
+                      parsed.type == JsonVal::Object;
+            if (ok) {
+                ParsedToolCall tc;
+                tc.index = next_index_++;
+                tc.id = call_id.empty() ? make_tool_call_id() : std::move(call_id);
+                tc.name = std::move(name_raw);
+                tc.arguments_json = json_stringify_ordered(parsed);
+                out.calls.push_back(std::move(tc));
+            } else {
+                out.content += std::string(kCalls) + hold_.substr(0, json_end);
+            }
+            hold_.erase(0, json_end);
+            in_call_ = false;
+        }
+    }
+
+    void finish_mistral_v15(ToolParseOut& out) {
+        if (in_call_) {
+            out.content += "[TOOL_CALLS]" + hold_;
+        } else if (!hold_.empty() && !(next_index_ > 0 && is_all_ascii_ws(hold_))) {
+            out.content += hold_;
         }
         hold_.clear();
         in_call_ = false;
@@ -2019,12 +2124,17 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     const PromptReasoning prompt_reasoning = p.prompt_reasoning;
     const Tokenizer::ReasoningSplitter rsplit(cfg.model_family, prompt_reasoning);
     greq.thinking_close_id = rsplit.end_tag().empty() ? -1 : tok.token_to_id(rsplit.end_tag());
-    // Tool requests: a tool call that starts before </think> also ends the reasoning block (#48).
-    greq.thinking_tool_call_id =
-        (p.tools_enabled && rsplit.start_tag() == "<think>" &&
-         (tool_format_for(cfg.model_family, tok) == ToolFormat::Qwen ||
-          tool_format_for(cfg.model_family, tok) == ToolFormat::Glm))
-            ? tok.token_to_id("<tool_call>") : -1;
+    // Tool requests: a tool call that starts before </think> (or [/THINK]) also ends the reasoning block (#48).
+    {
+        const ToolFormat tf = tool_format_for(cfg.model_family, tok);
+        if (p.tools_enabled && rsplit.start_tag() == "<think>" && (tf == ToolFormat::Qwen || tf == ToolFormat::Glm)) {
+            greq.thinking_tool_call_id = tok.token_to_id("<tool_call>");
+        } else if (p.tools_enabled && rsplit.start_tag() == "[THINK]" && tf == ToolFormat::MistralV15) {
+            greq.thinking_tool_call_id = tok.token_to_id("[TOOL_CALLS]");
+        } else {
+            greq.thinking_tool_call_id = -1;
+        }
+    }
     if (!request_thinking_budget(tok, cfg.model_family, prompt_reasoning, req_think_budget, cfg.thinking_budget_enforced,
                                  greq.thinking_budget, e.message, greq.thinking_tool_call_id)) return false;
     if (vocab_cache) {
@@ -2271,7 +2381,9 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     ChatTemplateOptions think_opt;
     think_opt.enable_thinking = true;
     think_opt.effort = ThinkEffort::High;
-    const bool reasoning = default_prompt_reasoning(tok, cfg.model_family, think_opt) == PromptReasoning::Open;
+    const bool is_nemochonk = cfg.model_family == "nemochonk";
+    const bool reasoning = (default_prompt_reasoning(tok, cfg.model_family, think_opt) == PromptReasoning::Open) ||
+                           (is_nemochonk && tok.reasoning_block(cfg.model_family).open_id >= 0);
     const bool tools = family_supports_tools(cfg.model_family, tok);
     char idle[32];
     std::snprintf(idle, sizeof(idle), "%.0f", cfg.idle_exit_seconds > 0 ? cfg.idle_exit_seconds : 0.0);
@@ -2286,17 +2398,19 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
                          (cfg.model_family == "qwen3_5" || cfg.model_family == "qwen3_5_text" || cfg.model_family == "qwen3_next");
     const bool is_glm5 = cfg.model_family == "glm5_next" || cfg.model_family == "glm5_next_text";
     const std::string efforts_json = !reasoning ? "[]"
-        : is_glm5      ? "[\"off\",\"low\",\"high\",\"max\"]"
+        : (is_glm5 || is_nemochonk) ? "[\"off\",\"low\",\"high\",\"max\"]"
         : multi_effort ? "[\"off\",\"low\",\"high\",\"xhigh\"]"
         : is_o11y      ? "[\"off\",\"low\",\"medium\",\"high\",\"xhigh\"]"
                        : "[\"off\",\"high\"]";
     const ThinkEffort eff_def = (!reasoning || !cfg.default_thinking) ? ThinkEffort::Off : cfg.default_reasoning_effort;
-    // Without an explicit --reasoning-effort the O11y template renders its medium default; GLM renders Max.
+    // Without an explicit --reasoning-effort the O11y template renders its medium default; GLM renders Max; NemoChonk renders High.
     const std::string eff_def_name = (is_o11y && eff_def != ThinkEffort::Off &&
                                       (!cfg.default_effort_explicit || cfg.default_effort_medium))
                                          ? std::string("medium")
                                      : (is_glm5 && eff_def == ThinkEffort::XHigh) ||
                                        (is_glm5 && eff_def != ThinkEffort::Off && !cfg.default_effort_explicit)
+                                         ? std::string("max")
+                                     : (is_nemochonk && eff_def == ThinkEffort::XHigh)
                                          ? std::string("max") : think_effort_name(eff_def);
     const ContextBudget cb = compute_context_budget(cfg);
     char ctbuf[24];

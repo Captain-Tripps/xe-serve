@@ -287,7 +287,10 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     rq.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
     ze_check(zeCommandQueueCreate(context_, device_, &rq, &queue_), "zeCommandQueueCreate");
     if (const char* e = std::getenv("XE_SERVE_TS_PROFILE")) {
-        if (e[0] == '1') ts_init(16384);
+        if (e[0] == '1') {
+            ts_mbu_gbps_ = env_double("XE_SERVE_TS_MBU_GBPS", 0, 0, 100000);
+            ts_init(16384);
+        }
     }
     if (const char* e = std::getenv("XE_L0_SPIN_SYNC")) spin_sync_ = !(e[0] == '0' && e[1] == '\0');
 }
@@ -999,6 +1002,7 @@ void L0Runtime::ts_begin() {
     }
     ts_cursor_ = 0;
     ts_launch_names_.clear();
+    ts_mbu_.clear();
     ts_recording_ = true;
 }
 
@@ -1009,11 +1013,13 @@ void L0Runtime::ts_dump(const char* tag, double wall_ms) {
     std::unordered_map<std::string, Stat> agg;
     double total_gpu_ms = 0.0;
     uint64_t min_start = UINT64_MAX, max_end = 0;
+    std::vector<double> launch_us(ts_mbu_.empty() ? 0 : ts_cursor_);
     for (size_t i = 0; i < ts_cursor_; ++i) {
         ze_kernel_timestamp_result_t tr{};
         if (zeEventQueryKernelTimestamp(ts_events_[i], &tr) == ZE_RESULT_SUCCESS) {
             uint64_t dt = (tr.global.kernelEnd - tr.global.kernelStart) & ts_mask_;
             double ms = static_cast<double>(dt) * ts_ns_per_tick_ * 1e-6;
+            if (!launch_us.empty()) launch_us[i] = ms * 1000.0;
             auto& st = agg[ts_launch_names_[i]];
             st.count += 1;
             st.ms += ms;
@@ -1032,6 +1038,11 @@ void L0Runtime::ts_dump(const char* tag, double wall_ms) {
                      kv.first.c_str(), kv.second.count, kv.second.ms,
                      total_gpu_ms > 0 ? 100.0 * kv.second.ms / total_gpu_ms : 0.0,
                      kv.second.count > 0 ? kv.second.ms * 1000.0 / kv.second.count : 0.0);
+    }
+    if (!ts_mbu_.empty() && ts_cursor_ == ts_events_.size()) {
+        std::fprintf(stderr, "[TS-MBU] event pool full; omitting potentially truncated ranges\n");
+    } else {
+        for (const auto& r : ts_mbu_) r.print(stderr, launch_us, ts_mbu_gbps_);
     }
 }
 

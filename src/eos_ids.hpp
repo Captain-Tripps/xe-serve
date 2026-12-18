@@ -98,6 +98,16 @@ inline EosIds load_eos_ids(const std::string& model_dir, const std::string& mode
     } else if (model_type == "inkling2_loop") {
         r.ids = {200006};
         r.source = "built-in Inkling-2 default";
+    } else if (model_type == "nemochonk" || model_type == "nemochonk_text" ||
+               model_type == "mistral5" || model_type == "mistral_large5") {
+        int eos = token_to_id ? token_to_id("</s>") : -1;
+        if (eos >= 0) {
+            r.ids = {eos};
+            r.source = "tekken.json";
+        } else {
+            r.ids = {2};
+            r.source = "built-in NemoChonk default";
+        }
     }
     return r;
 }

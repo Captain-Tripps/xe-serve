@@ -79,6 +79,7 @@ add_executable(xe-serve
     src/deepseek_v41_model.cpp
     src/glm5_next_engine.cpp
     src/glm5_next_model.cpp
+    src/nemochonk_model.cpp
     src/gemma4_model.cpp
     src/qwen3_hybrid_model.cpp
     src/nemotron_h_model.cpp
