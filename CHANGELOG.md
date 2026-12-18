@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
-<<<<<<< HEAD
+- **XEP3 prefix-cache CRC32C acceleration (`src/crc32c.hpp`, `#178`):** runtime x86-64 SSE4.2 hardware `crc32` dispatch (32-byte unrolled, `~20.6×` CPU speedup) with portable slice-by-16 fallback (`333` exactness checks in `tests/test_nvme_prefix_cache_cpu.cpp`).
 - **Native Mistral 5 / NemoChonk engine (`NemoChonk Nano 95B-A7B MXFP4` & `NemoChonk Flash 422B-A24B MXFP4` both live & verified; `src/nemochonk_config.hpp`, `src/nemochonk_model.hpp`, `src/nemochonk_model.cpp`, `src/nemochonk_cpu_cold.hpp`, `src/nemochonk_tier_io.hpp`, `kernels/nemochonk_ops.cl`, `src/ts_mbu.hpp`, `tests/test_nemochonk_cpu.cpp`, `tests/test_nemochonk_tokenizer_cpu.cpp`, `tests/test_nemochonk_tokenizer.py`):**
   - **Hybrid architecture & 0-spill Xe2 XMX kernels:** Gated DeltaProduct (`num_householder=3`, chunkwise WY XMX DPAS prefill + zero-copy 5-slot GDP state ring decode), Wide Residual (`R=3`, fused dual-read + RMSNorm), Shortcut Latent MXFP4 (`e2m1` + `ue8m0`) MoE (`512` experts, `top-10`, fused Squared-ReLU + tanh clamp, shared expert), FP8 `1x32 ue8m0` dense/attention/indexer projections (native FP8 on Nano + multi-threaded load-time BF16→FP8 auto-quantization on Flash, reclaiming `~12 GiB` VRAM) with L2-strip BF16 XMX prefill, and DSA sparse MQA (`n_kv_heads=1`) with FP8 KV + FP8 XMX indexer (`1.30–1.65 GiB` KV at `256K` on Nano; `1.02 GiB` total KV at `128K` on Flash). Both `nemochonk_ops` (`93` kernels, 256-GRF) and `nemochonk_ops_decode128` (`59` kernels, 128-GRF) compile with `0 B` spill on `bmg_g21` and `bmg_g31` (`105` required kernel files total).
   - **General `1× / 2× / 4× / 8×+` multi-GPU scaling & hardware-mapping-first policy (`src/hardware_policy.hpp`, `src/hardware_doctor.hpp`, `src/launcher_catalog.hpp`):**
@@ -40,6 +40,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - **`XE_EXL3_MTP_COLS` with LM-head `--lora` (Qwen4 EXL3, single GPU; `#173`):** draft proposals over the vocabulary prefix use the base head while target verification applies the full vocabulary and adapter (`ndiff = 0`).
+- **llama.cpp-compatible model discovery in `GET /v1/models` & `GET /v1/models/{id}` (`#182`):** reports per-request context limit as `meta.n_ctx` and `max_model_len`, training context as `meta.n_ctx_train` when known, and `architecture.input_modalities` / `architecture.output_modalities`.
 
 ### Fixed
 - **Truncated Qwen `<tool_call>` kept out of visible content (`#170`, `#203`):** incomplete `<tool_call>` blocks hit by `max_tokens` (`finish_reason: "length"`) are no longer leaked into visible `content`.

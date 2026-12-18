@@ -99,6 +99,7 @@ struct HttpServerConfig {
     std::function<uint64_t()> vram_bytes;
     std::function<uint64_t()> kv_pool_vram_bytes;
     int max_seq = 4096;
+    int n_ctx_train = 0;
     int default_max_tokens = 0; // --default-max-tokens N (0 = fill remaining context up to max_seq / KV pool)
     int max_concurrent = 1;
     size_t max_body_bytes = 64ULL * 1024ULL * 1024ULL; // --max-body-mb (default 64 MiB for Vision & 256K+ prompts)

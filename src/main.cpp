@@ -151,7 +151,7 @@ static std::string default_model_name(const std::string& model_dir) {
     return name.empty() ? "local-model" : name;
 }
 
-static std::string detect_model_type(const std::string& model_dir) {
+static std::string detect_model_type(const std::string& model_dir, int& n_ctx_train) {
     if (model_dir.size() >= 5) {
         std::string ext = model_dir.substr(model_dir.size() - 5);
         for (char& ch : ext) ch = (char)std::tolower((unsigned char)ch);
@@ -179,6 +179,12 @@ static std::string detect_model_type(const std::string& model_dir) {
     JsonVal j = JsonParser::parse(txt);
     if (!j.has("model_type") || j.at("model_type").type != JsonVal::String) {
         throw std::runtime_error("Missing string model_type in " + cfg_path);
+    }
+    const JsonVal& text = j.has("text_config") ? j.at("text_config") : j;
+    if (text.has("max_position_embeddings")) {
+        const auto& n = text.at("max_position_embeddings");
+        if (n.type == JsonVal::Number && n.num > 0 && n.num <= std::numeric_limits<int>::max() &&
+            std::floor(n.num) == n.num) n_ctx_train = static_cast<int>(n.num);
     }
     return canonical_model_family(j.at("model_type").as_str());
 }
@@ -8607,7 +8613,8 @@ static int run_main(int argc, char** original_argv) {
     if (model_dir.empty()) { print_usage(); return 1; }
 
     kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
-    std::string model_type = detect_model_type(model_dir);
+    int n_ctx_train = 0;
+    std::string model_type = detect_model_type(model_dir, n_ctx_train);
     // A dense-MLP Qwen4 (no experts) runs on the same engine as the MoE.
     const bool qwen4_dense_type = (model_type == "qwen4" || model_type == "qwen4_text");
     const bool qwen4_moe_type = (model_type == "qwen4_moe" || model_type == "qwen4_moe_text" ||
@@ -9218,6 +9225,7 @@ static int run_main(int argc, char** original_argv) {
     const auto serve_or_repl = [&](HttpServerConfig cfg, const Tokenizer& tokenizer, GenerateFn generate) {
         cfg.response_history = response_history;
         cfg.vision_image_cache_bytes = vision_image_cache_bytes;
+        cfg.n_ctx_train = n_ctx_train;
         if (repl_mode)
             return xe2::run_cli_repl(cfg, tokenizer, generate, system_text, max_tokens, std::cin, std::cout);
         return run_openai_http_server(cfg, tokenizer, std::move(generate));
@@ -9358,7 +9366,7 @@ static int run_main(int argc, char** original_argv) {
                 for (const auto& l : tp_engine.l0s_) total += l->vmem_physical_bytes();
                 return total;
             };
-            hcfg.max_seq = max_seq;
+            hcfg.max_seq = tp_engine.max_seq_;
             hcfg.default_max_tokens = default_max_tokens;
             hcfg.compact_threshold = compact_threshold;
             hcfg.max_concurrent = max_concurrent;
@@ -9848,7 +9856,8 @@ static int run_main(int argc, char** original_argv) {
                                                   !no_vision && !xe2::vision::discover_vision_weights_path(model_dir, vision_path).empty()});
     }
 
-    auto make_http_cfg_for = [&](const std::string& device_name, uint64_t alloc_bytes) -> HttpServerConfig {
+    auto make_http_cfg_for = [&](const std::string& device_name, uint64_t alloc_bytes,
+                                 int engine_max_seq) -> HttpServerConfig {
         HttpServerConfig hc;
         hc.host = host;
         hc.port = port;
@@ -9857,7 +9866,7 @@ static int run_main(int argc, char** original_argv) {
         hc.model_family = model_type;
         hc.device_name = device_name;
         hc.vram_gib = (double)alloc_bytes / (1024.0 * 1024.0 * 1024.0);
-        hc.max_seq = max_seq;
+        hc.max_seq = engine_max_seq;
         hc.default_max_tokens = default_max_tokens;
         hc.compact_threshold = compact_threshold;
         hc.sse_keep_alive_interval = sse_keep_alive_interval;
@@ -9893,7 +9902,7 @@ static int run_main(int argc, char** original_argv) {
                                          std::to_string(dflash2.cfg_.block_size - 1));
             }
             if (serve_mode) {
-                auto hcfg = http_cfg();
+                auto hcfg = http_cfg(engine.max_seq_);
                 hcfg.prefix_cache = prefix_cache_enabled;
                 hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
                 hcfg.drafter = "dflash";
@@ -9922,7 +9931,7 @@ static int run_main(int argc, char** original_argv) {
             return rc;
         }
         if (serve_mode) {
-            auto hcfg = http_cfg();
+            auto hcfg = http_cfg(engine.max_seq_);
             hcfg.prefix_cache = prefix_cache_enabled;
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             hcfg.drafter = (mtp_k > 0) ? "mtp" : "none";
@@ -9975,10 +9984,10 @@ static int run_main(int argc, char** original_argv) {
             std::string q3_mtp_path = (mtp_weights_cli && mtp_weights_cli[0] != '\0') ? mtp_weights_cli : "";
             xe2::Qwen3HybridTPGroup group(dev_list, force_spirv, kernel_dir, model_dir, max_seq, prefill_chunk,
                                           q3_kv_quant, q3_mtp_path);
-            return run_qwen3(group.leader(), [&]() {
+            return run_qwen3(group.leader(), [&](int engine_max_seq) {
                 return make_http_cfg_for(group.leader_l0().device_name_ + " x" + std::to_string(tp_size) +
                                              " (TP=" + std::to_string(tp_size) + ")",
-                                         group.alloc_device_bytes());
+                                         group.alloc_device_bytes(), engine_max_seq);
             });
         }
         int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
@@ -10067,8 +10076,8 @@ static int run_main(int argc, char** original_argv) {
     xe2::L0Runtime l0(device_idx);
     l0.force_spirv_ = force_spirv;
 
-    auto make_http_cfg = [&]() -> HttpServerConfig {
-        HttpServerConfig cfg = make_http_cfg_for(l0.device_name_, l0.alloc_device_bytes_);
+    auto make_http_cfg = [&](int engine_max_seq) -> HttpServerConfig {
+        HttpServerConfig cfg = make_http_cfg_for(l0.device_name_, l0.alloc_device_bytes_, engine_max_seq);
         cfg.vram_bytes = [&l0] { return l0.alloc_device_bytes_.load(std::memory_order_relaxed); };
         cfg.kv_pool_vram_bytes = [&l0] { return l0.vmem_physical_bytes(); };
         return cfg;
@@ -10086,7 +10095,7 @@ static int run_main(int argc, char** original_argv) {
         if (dspark_k > 0) {
             xe2::Inkling2DSparkDrafter dspark(engine, kernel_dir, model_dir);
             if (serve_mode) {
-                auto hcfg = make_http_cfg();
+                auto hcfg = make_http_cfg(engine.max_seq_);
                 hcfg.thinking_budget_enforced = true; // budgeted requests take the serial session
                 return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
@@ -10110,7 +10119,7 @@ static int run_main(int argc, char** original_argv) {
             return rc;
         }
         if (serve_mode) {
-            auto hcfg = make_http_cfg();
+            auto hcfg = make_http_cfg(engine.max_seq_);
             hcfg.thinking_budget_enforced = true;
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
@@ -10298,7 +10307,7 @@ static int run_main(int argc, char** original_argv) {
         if (!eval_seq_in.empty()) return run_qwen4_eval_seq_logits(engine, eval_seq_in, eval_seq_out, eval_prefill_split, chunk);
         if (!eval_prefill_in.empty()) return run_qwen4_eval_prefill_logits(engine, eval_prefill_in, eval_prefill_out, engine.max_batch_);
         if (serve_mode) {
-            auto hcfg = make_http_cfg();
+            auto hcfg = make_http_cfg(engine.max_seq_);
             hcfg.max_concurrent = max_concurrent;
             hcfg.thinking_budget_enforced = true;
         hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
@@ -10432,7 +10441,7 @@ static int run_main(int argc, char** original_argv) {
             if (!dflash_dir.empty()) {
                 drafter = std::make_unique<xe2::NemotronHDFlashDrafter>(engine, kernel_dir, dflash_dir);
             }
-            auto hcfg = make_http_cfg();
+            auto hcfg = make_http_cfg(engine.max_seq_);
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             hcfg.thinking_budget_enforced = true;
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
@@ -10494,7 +10503,7 @@ static int run_main(int argc, char** original_argv) {
         if (no_graph) engine.use_graph_replay_ = false;
         if (!eval_prefill_in.empty()) return run_llama_eval_prefill_logits(engine, eval_prefill_in, eval_prefill_out, chunk);
         if (serve_mode) {
-            auto hcfg = make_http_cfg();
+            auto hcfg = make_http_cfg(engine.max_seq_);
             hcfg.prefix_cache = prefix_cache_enabled;
             hcfg.thinking_budget_enforced = true;
             SimpleLivePrefixState live_state;
@@ -10553,7 +10562,7 @@ static int run_main(int argc, char** original_argv) {
         return run_gemma4_session(engine, p, chunk, max_tok, suffix_k, stop_eos, eos_ids, s, dump_path, io, live);
     };
     if (serve_mode) {
-        auto hcfg = make_http_cfg();
+        auto hcfg = make_http_cfg(engine.max_seq_);
         hcfg.prefix_cache = prefix_cache_enabled;
         hcfg.drafter = g4_mtp ? "mtp" : (g4_dflash ? "dflash" : "none");
         hcfg.thinking_budget_enforced = true; // budgeted requests take the serial session
