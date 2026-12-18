@@ -118,6 +118,7 @@ inline constexpr Exl3DpPath exl3_dp_choose(Exl3PrefillDtype policy, bool auto_in
     switch (policy) {
         case Exl3PrefillDtype::Fp16: break;
         case Exl3PrefillDtype::Int8: if (i8_ok) path = Exl3DpPath::StripInt8; break;
+        case Exl3PrefillDtype::Int4: if (i8_ok) path = Exl3DpPath::StripInt4; break;
         case Exl3PrefillDtype::Auto: if (auto_int8 && i8_ok) path = Exl3DpPath::StripInt8; break;
     }
     return M >= exl3_dp_min_rows(path) ? path : Exl3DpPath::Legacy;
@@ -127,7 +128,8 @@ inline constexpr Exl3DpPath exl3_dp_choose(Exl3PrefillDtype policy, bool auto_in
 // and honoring explicit Fp16 policy fail-closed.
 inline constexpr Exl3DpPath exl3_dp_choose_opt(Exl3PrefillDtype policy, bool auto_int8, bool want_int4,
                                                int bits2, int M, int N, int K, bool is_lm_head = false) noexcept {
-    if (!want_int4 || policy == Exl3PrefillDtype::Fp16) {
+    const bool use_i4 = want_int4 || policy == Exl3PrefillDtype::Int4;
+    if (!use_i4 || policy == Exl3PrefillDtype::Fp16) {
         return exl3_dp_choose(policy, auto_int8, bits2, M, N, K, is_lm_head);
     }
     if (is_lm_head || !exl3_dp_shape_ok(N, K) || !exl3_valid_bits2(bits2)) return Exl3DpPath::Legacy;

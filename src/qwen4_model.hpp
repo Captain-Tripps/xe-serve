@@ -907,6 +907,16 @@ public:
     int total_state_layers() const { return local_layers() + (int)loop_pass_layers_.size(); }
     Q4LayerWeights& state_layer(int idx) { return idx < local_layers() ? layers_[layer_begin_ + idx] : loop_pass_layers_[idx - local_layers()]; }
     const Q4LayerWeights& state_layer(int idx) const { return idx < local_layers() ? layers_[layer_begin_ + idx] : loop_pass_layers_[idx - local_layers()]; }
+    int state_layer_index(const Q4LayerWeights& lw) const noexcept {
+        if (&lw >= layers_.data() + layer_begin_ && &lw < layers_.data() + layer_begin_ + local_layers()) {
+            return static_cast<int>(&lw - (layers_.data() + layer_begin_));
+        }
+        if (!loop_pass_layers_.empty() && &lw >= loop_pass_layers_.data() &&
+            &lw < loop_pass_layers_.data() + loop_pass_layers_.size()) {
+            return local_layers() + static_cast<int>(&lw - loop_pass_layers_.data());
+        }
+        return -1;
+    }
 
     // Native MTP layer weights & states
     void* mtp_pre_emb_norm_ = nullptr;
@@ -1147,6 +1157,7 @@ public:
     void* d_idx_topk_hist_ = nullptr; // [min(M, kQsaTopkHistRows), 2048] U32, zero between top-512 launches
     void* d_idx_topk_cand_ = nullptr; // [kQsaTopkCandRegions, 2048] I32 per-slice candidates
     void* d_idx_topk_cnt_  = nullptr; // [kQsaTopkCandRegions] U32 per-slice candidate counts
+    void* d_tree_fork_iqk_ = nullptr; // [total_state_layers, 2, idx_qk_dim] BF16 for promote_tree_fork()
     void* d_qsa_union_g_    = nullptr;
     void* d_qsa_union_mask_ = nullptr;
     void* d_qsa_union_cnt_  = nullptr;

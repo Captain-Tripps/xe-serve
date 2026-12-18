@@ -2770,8 +2770,10 @@ void Qwen4Engine::load_exl3_kernels() {
     k_exl3_dense_dec_[8] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b16"), "exl3_mul1_dense_dec_b16");
     exl3_sk_ = exl3_dec_sk_load(l0_, mod_exl3_128_);   // Split-K narrow-N decode (XE_EXL3_NO_SK=1 disables)
     if (exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"))) {
-        exl3_sk_.prefill = exl3_dp_load_kernels(l0_, kernel_dir_, exl3_prefill_dtype_ == Exl3PrefillDtype::Int8,
-                                                 k_exl3_in_f16_, k_exl3_in_i8_);
+        exl3_sk_.prefill = exl3_dp_load_kernels(l0_, kernel_dir_,
+                                                 exl3_prefill_dtype_ == Exl3PrefillDtype::Int8,
+                                                 k_exl3_in_f16_, k_exl3_in_i8_,
+                                                 exl3_prefill_dtype_ == Exl3PrefillDtype::Int4);
         exl3_sk_.strip = l0_.alloc_device(exl3_dp_scratch_bytes(), 64);
     }
 
@@ -3900,6 +3902,9 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     l0_.memset_zero(d_idx_topk_hist_, topk_hist_bytes);
     d_idx_topk_cand_ = l0_.alloc_device((size_t)kQsaTopkCandRegions * kQsaTopkCandPerRegion * sizeof(int), 64);
     d_idx_topk_cnt_  = l0_.alloc_device((size_t)kQsaTopkCandRegions * sizeof(uint32_t), 64);
+    if (k_tree_qkv_rope_ != nullptr && idx_qk_dim > 0 && total_state_layers() > 0) {
+        d_tree_fork_iqk_ = l0_.alloc_device((size_t)total_state_layers() * 2u * (size_t)idx_qk_dim * sizeof(uint16_t), 64);
+    }
 
     // MoE scratch
     ph_moe.add(&d_router_logits_, (size_t)M * (cfg_.num_experts + 1) * 2);
@@ -5707,7 +5712,8 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
             throw std::runtime_error("Fail-closed: launch_exl3_linear invalid bits2=" + std::to_string(part.bits2));
         }
         if (!use_dec && exl3_sk_.prefill.ready()) {
-            const auto path = exl3_dp_choose(exl3_prefill_dtype_, false, part.bits2, M, part.N, part.K);
+            const auto path = exl3_dp_choose_opt(exl3_prefill_dtype_, false, exl3_sk_.prefill.int4_enabled,
+                                                 part.bits2, M, part.N, part.K);
             if (path != Exl3DpPath::Legacy) {
                 const Exl3DpScratch scratch{exl3_sk_.strip, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
                 exl3_dp_launch_part(l0_, exl3_sk_.prefill, scratch, path,
@@ -6993,7 +6999,18 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         l0_.ts_mbu_.push_back({idx_begin, l0_.ts_cursor_, q4_ts_layer(layers_, lw) + ".qsa.index_qk.bf16",
                                sizeof(uint16_t) * cfg_.idx_qk_dim() * H});
     }
-    uint32_t pool_wgs = (uint32_t)((M + 3) / 4);
+    const bool tree_idx_split = (tree_verify_active_ && M >= 4 && M <= 8 && !mrope_step_active_);
+    const int m_idx = tree_idx_split ? (M - 2) : M;
+    if (tree_idx_split && d_tree_fork_iqk_ != nullptr) {
+        const int sli = state_layer_index(lw);
+        if (sli >= 0 && sli < total_state_layers()) {
+            const size_t iqk_row_b = (size_t)cfg_.idx_qk_dim() * sizeof(uint16_t);
+            l0_.d2d(static_cast<uint8_t*>(d_tree_fork_iqk_) + (size_t)sli * 2u * iqk_row_b,
+                    static_cast<uint8_t*>(d_idx_qk_) + (size_t)m_idx * iqk_row_b,
+                    2u * iqk_row_b);
+        }
+    }
+    uint32_t pool_wgs = (uint32_t)((m_idx + 3) / 4);
     const uint32_t idx_heads = (uint32_t)(cfg_.indexer_n_heads + cfg_.indexer_kv_heads);
     if (mrope_step_active_) {
         const auto [t, h, w] = mrope_pool_prev_;
@@ -7003,17 +7020,17 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
         l0_.launch(k_idx_qk_mrope_, idx_heads, (uint32_t)M, 1, 64, 1, 1,
                    d_idx_qk_, positions, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring,
                    M, cfg_.rms_norm_eps, d_mrope_pos_);
-    } else if (M <= 60 && k_idx_qk_pool_ != nullptr) {
-        l0_.launch(k_idx_qk_pool_, idx_heads, (uint32_t)M, 1, 64, 1, 1,
+    } else if (m_idx <= 60 && k_idx_qk_pool_ != nullptr) {
+        l0_.launch(k_idx_qk_pool_, idx_heads, (uint32_t)m_idx, 1, 64, 1, 1,
                    d_idx_qk_, d_inv_freq_, lw.idx_q_ln, lw.idx_k_ln,
-                   d_idx_q_, lw.idx_raw_k_ring, lw.idx_k_pool, positions, M, cfg_.rms_norm_eps);
+                   d_idx_q_, lw.idx_raw_k_ring, lw.idx_k_pool, positions, m_idx, cfg_.rms_norm_eps);
     } else {
         l0_.launch(k_idx_pool_, pool_wgs, 1, 1, 64, 1, 1,
                    d_idx_qk_, lw.idx_raw_k_ring, d_inv_freq_, lw.idx_k_ln, lw.idx_k_pool,
-                   positions, M, cfg_.rms_norm_eps);
-        l0_.launch(k_idx_qk_prep_, idx_heads, (uint32_t)M, 1, 64, 1, 1,
+                   positions, m_idx, cfg_.rms_norm_eps);
+        l0_.launch(k_idx_qk_prep_, idx_heads, (uint32_t)m_idx, 1, 64, 1, 1,
                    d_idx_qk_, positions, d_inv_freq_, lw.idx_q_ln, d_idx_q_, lw.idx_raw_k_ring,
-                   M, cfg_.rms_norm_eps);
+                   m_idx, cfg_.rms_norm_eps);
     }
 
     // Prompt-only MTP needs both the KV store and the indexer's pooled and raw keys.
@@ -12354,6 +12371,15 @@ void Qwen4Engine::promote_tree_fork(int pos0, int fork_idx, int n_fork_acc) {
             const size_t kv_row_b = (size_t)Hkv * (size_t)cfg_.head_dim * 2;
             copy_rows(lw.k_cache, (size_t)(pos0 + 1), (size_t)(pos0 + fork_idx), kv_row_b);
             copy_rows(lw.v_cache, (size_t)(pos0 + 1), (size_t)(pos0 + fork_idx), kv_row_b);
+            if (d_tree_fork_iqk_ != nullptr && k_idx_qk_pool_ != nullptr && n_fork_acc <= 2) {
+                const size_t iqk_row_b = (size_t)cfg_.idx_qk_dim() * sizeof(uint16_t);
+                void* fork_iqk = static_cast<uint8_t*>(d_tree_fork_iqk_) + (size_t)li * 2u * iqk_row_b;
+                const uint32_t idx_heads = (uint32_t)(cfg_.indexer_n_heads + cfg_.indexer_kv_heads);
+                l0_.launch(k_idx_qk_pool_, idx_heads, (uint32_t)n_fork_acc, 1, 64, 1, 1,
+                           fork_iqk, d_inv_freq_, lw.idx_q_ln, lw.idx_k_ln,
+                           d_idx_q_, lw.idx_raw_k_ring, lw.idx_k_pool,
+                           static_cast<int*>(d_positions_) + fork_idx, n_fork_acc, cfg_.rms_norm_eps);
+            }
         }
     }
     if (dflash_taps_ != nullptr && !dflash_tap_slot_.empty()) {
@@ -12480,7 +12506,11 @@ void Qwen4Engine::forward_batch(const int* tok_ids, const int* positions, int M,
                                  " exceeds max single-slot verify batch " + std::to_string(std::min(max_decode_batch_, kMaxSingleVerifyM)));
     }
     int pos0 = positions[0];
-    int pos_max = positions[M - 1];
+    int pos_max = tree_verify_active_ ? (pos0 + M - 1) : positions[M - 1];
+    if (tree_verify_active_ && pos_max >= cfg_.qsa_index().first_sparse_pos()) {
+        throw std::runtime_error("Fail-closed: 1-fork tree verify requires dense QSA positions (< " +
+                                 std::to_string(cfg_.qsa_index().first_sparse_pos()) + ")");
+    }
     if (pos_max >= max_seq_) throw std::runtime_error("Position exceeds max_seq");
     ensure_slot_kv_capacity(active_slot_, pos_max + 1);
 

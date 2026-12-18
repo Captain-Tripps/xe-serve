@@ -179,6 +179,13 @@ install_prebuilt() {
     install -m 0644 "${bundle_root}/kernels/${stem}_bmg_g21.bin" "${PREBUILT_PREFIX}/kernels/${stem}_bmg_g21.bin"
     install -m 0644 "${bundle_root}/kernels/${stem}_bmg_g31.bin" "${PREBUILT_PREFIX}/kernels/${stem}_bmg_g31.bin"
   done
+  for stem in $OPTIONAL_KERNEL_STEMS; do
+    if [ -f "${bundle_root}/kernels/${stem}.spv" ] && [ -f "${bundle_root}/kernels/${stem}_bmg_g21.bin" ] && [ -f "${bundle_root}/kernels/${stem}_bmg_g31.bin" ]; then
+      install -m 0644 "${bundle_root}/kernels/${stem}.spv" "${PREBUILT_PREFIX}/kernels/${stem}.spv"
+      install -m 0644 "${bundle_root}/kernels/${stem}_bmg_g21.bin" "${PREBUILT_PREFIX}/kernels/${stem}_bmg_g21.bin"
+      install -m 0644 "${bundle_root}/kernels/${stem}_bmg_g31.bin" "${PREBUILT_PREFIX}/kernels/${stem}_bmg_g31.bin"
+    fi
+  done
   install -m 0644 "${bundle_root}/LICENSE" "${PREBUILT_PREFIX}/LICENSE"
   install -m 0644 "${bundle_root}/NOTICE" "${PREBUILT_PREFIX}/NOTICE"
   install -m 0644 "${bundle_root}/SHA256SUMS" "${PREBUILT_PREFIX}/SHA256SUMS"
@@ -246,7 +253,11 @@ fi
 required_sources=()
 for source in kernels/*.cl kernels/*.h; do
   stem="${source##*/}"
-  [[ " $OPTIONAL_KERNEL_STEMS " == *" ${stem%.cl} "* ]] || required_sources+=("$source")
+  base="${stem%.cl}"
+  alt="${base%_kernels}"
+  if [[ " $OPTIONAL_KERNEL_STEMS " != *" ${base} "* ]] && [[ " $OPTIONAL_KERNEL_STEMS " != *" ${alt} "* ]]; then
+    required_sources+=("$source")
+  fi
 done
 SRC_SHA="v0.17.0-abi1:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then

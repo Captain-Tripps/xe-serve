@@ -7,7 +7,7 @@ description: Systematic Xe2/XMX roofline optimization playbook for Intel Arc Bat
 
 Cross-engine performance guide for Intel Arc Battlemage (`bmg_g21`: B570/B580/B50/B60; `bmg_g31`: Pro B65/B70). Pair with `xe-serve-kernel-pr` for PR workflow and `xe-serve-multi-gpu-and-graphs` for TP/PP/graph invariants.
 
-Status labels: **Shipped** = present in this checkout · **Target** = roofline law / `v0.17.0` target not yet universal · **Dead end** = measured slower or wrong on Xe2; do not repeat without new silicon evidence.
+Status labels: **Shipped** = present in this checkout · **Roofline law** = hardware physics bound on `bmg_g21`/`bmg_g31` · **Dead end** = measured slower or wrong on Xe2; do not repeat without new silicon evidence.
 
 ## 0. Four roofline regimes (diagnose BEFORE editing)
 

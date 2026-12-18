@@ -254,6 +254,10 @@ def check_kernel_abi():
                     if st:
                         struct_field_kmap.setdefault((st, fld), set()).update(knames)
 
+        def match_prefix(pref):
+            direct = {k for k in k_sigs if k.startswith(pref) and "_" not in k[len(pref):]}
+            return direct if direct else {k for k in k_sigs if k.startswith(pref)}
+
         # Pattern 1: direct or zero_spill-wrapped get_kernel(..., "exact")
         for m in re.finditer(
             lhs_pat + r'\s*=\s*(?:(?:assert_)?zero_spill\s*\(\s*)?' + rt_pat
@@ -268,8 +272,7 @@ def check_kernel_abi():
             + r'(?:try_)?get_kernel\s*\([^,;]+,\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+',
             nc,
         ):
-            pref = m.group(2)
-            reg(m.group(1), {k for k in k_sigs if k.startswith(pref)})
+            reg(m.group(1), match_prefix(m.group(2)))
 
         # Pattern 3: direct or zero_spill-wrapped get_kernel(..., str_var)
         if str_exact_defs or str_prefix_defs:
@@ -285,7 +288,7 @@ def check_kernel_abi():
                 else:
                     pref = nearest_str(str_prefix_defs, vn, m.start(), max_dist=1200)
                     if pref:
-                        reg(m.group(1), {k for k in k_sigs if k.startswith(pref)})
+                        reg(m.group(1), match_prefix(pref))
 
         # Pattern 4: 1-arg lambda wrappers: lhs = kg("name") or lhs = kd128_try(kVar)
         if wrappers_1arg:
@@ -301,8 +304,7 @@ def check_kernel_abi():
                 lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\(\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+',
                 nc,
             ):
-                pref = m.group(2)
-                reg(m.group(1), {k for k in k_sigs if k.startswith(pref)})
+                reg(m.group(1), match_prefix(m.group(2)))
 
         # Pattern 5: 2-arg lambda wrappers: lhs = zero_spill(mod, "name") or zero_spill(mod, "prefix" + ...)
         if wrappers_2arg:
@@ -316,8 +318,7 @@ def check_kernel_abi():
                 lhs_pat + r'\s*=\s*(?:' + wpat + r')\s*\([^,;]+,\s*(?:std::string\s*\(\s*)?"([A-Za-z0-9_]+)"\s*\)?\s*\+',
                 nc,
             ):
-                pref = m.group(2)
-                reg(m.group(1), {k for k in k_sigs if k.startswith(pref)})
+                reg(m.group(1), match_prefix(m.group(2)))
 
         # Pattern 6: field propagation for known kernel structs (e.g. kp.gemm = k_dp_gemm_grp_; or kp.actq = exk.moe_actq;)
         for obj, st in var_struct_type.items():
@@ -531,7 +532,7 @@ def check_kernel_abi():
                 if valid_knames:
                     checked += 1
                     exp_counts = {k_sigs[kn][1] for kn in valid_knames}
-                    if n_kargs not in exp_counts:
+                    if any(c != n_kargs for c in exp_counts):
                         ln = nc[: m.start()].count("\n") + 1
                         sample_kn = sorted(valid_knames)[0]
                         kfn, exp_n = k_sigs[sample_kn]
@@ -756,6 +757,15 @@ def check_h2d_lifetimes():
     print(f"[PASS] Async h2d(.data()) lifetime check (0 unsynced local-vector DMA uploads across {scanned} src/*.{{cpp,hpp}} files)")
 
 
+def _blank_cpp_comments_and_strings(txt):
+    """Replace comment and string/char literal contents with spaces while preserving exact length & newlines."""
+    return re.sub(
+        r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+        lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)),
+        txt,
+    )
+
+
 def check_hot_decode_no_sync():
     """G2: reject unguarded host sync() calls inside recorded decode step bodies and xe-hot-decode regions."""
     sync_pat = re.compile(r"(?:\.|->)(?:sync|sync_bcs)\s*\(|zeCommandQueueSynchronize|zeEventHostSynchronize")
@@ -763,6 +773,7 @@ def check_hot_decode_no_sync():
         ("gemma4_model.cpp", "Gemma4Engine::enqueue_step_body"),
         ("inkling2_model.cpp", "Inkling2Engine::encode_forward"),
         ("llama_model.cpp", "LlamaDenseEngine::enqueue_step_body"),
+        ("nemochonk_model.cpp", "void run_mtp_forward"),
         ("nemotron_h_model.cpp", "NemotronHEngine::step_body"),
         ("qwen3_hybrid_model.cpp", "Qwen3HybridEngine::enqueue_step_body"),
         ("qwen4_model.cpp", "Qwen4Engine::enqueue_step_body"),
@@ -774,15 +785,17 @@ def check_hot_decode_no_sync():
         if not os.path.isfile(path):
             continue
         raw = open(path).read()
-        m = re.search(r"\b" + re.escape(sym) + r"\s*\(", raw)
+        nc = _blank_cpp_comments_and_strings(raw)
+        m = re.search(r"\b" + re.escape(sym) + r"\s*\(", nc)
         if not m:
             continue
-        open_brace = raw.find("{", m.end())
+        open_brace = nc.find("{", m.end())
         if open_brace == -1:
             continue
-        body, _ = _extract_brace_block(raw, open_brace)
-        if not body:
+        body_nc, end_brace = _extract_brace_block(nc, open_brace)
+        if not body_nc:
             continue
+        body = raw[open_brace + 1 : end_brace]
         checked_fns += 1
         base_ln = raw[:open_brace].count("\n") + 1
         body_lines = body.splitlines()

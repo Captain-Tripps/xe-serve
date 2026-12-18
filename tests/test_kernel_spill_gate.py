@@ -52,10 +52,26 @@ check(stats.get("q4_matmul_w8a16") == (256, 0), "spill_size: 0 parses as 0 spill
 check(stats.get("q4_decode_fused_m4") == (128, 16), "8-byte spill is reported, not rounded away")
 check(len(stats) == 2, "kernels after the kernels_misc_info split are not counted (got %d of 2)" % len(stats))
 
-# 2. Documented hazard: a kernel block without `spill_size` is treated as 0 spills. If IGC renames the
-# field, the gate would pass everything, so the count gate below is the only thing left that notices.
-check(parse_stats("kernels:\n  - name: k\n    grf_count: 128\n") == {"k": (128, 0)},
-      "a missing spill_size field defaults to 0 spills (known silent-pass path)")
+# 2. IGC omits `spill_size: 0` on clean kernels while keeping `execution_environment:` / `simd_size:`,
+#    whereas missing execution metadata or renamed `per_thread_scratch_size` fails closed in build_all.sh.
+check(
+    parse_stats("kernels:\n  - name: k\n    execution_environment:\n      grf_count: 128\n      simd_size: 16\n")
+    == {"k": (128, 0)},
+    "0-spill kernel omitting spill_size: 0 with valid execution_environment/simd_size parses as 0 spills",
+)
+for bad_label, bad_yaml in (
+    ("bare block missing execution metadata", "kernels:\n  - name: k\n    grf_count: 128\n"),
+    (
+        "renamed per_thread_scratch_size without spill_size",
+        "kernels:\n  - name: k\n    execution_environment:\n      grf_count: 128\n      simd_size: 16\n      per_thread_scratch_size: 64\n",
+    ),
+):
+    raised = False
+    try:
+        parse_stats(bad_yaml)
+    except SystemExit:
+        raised = True
+    check(raised, f"build_all.sh parse_stats() fails closed on {bad_label}")
 
 # 3. A block without grf_count is dropped entirely from the gate. Same story, so the exact kernel
 # count is the guard that keeps the gate honest. It must stay in the script and it must be an equality.
@@ -118,12 +134,12 @@ kernels:
       simd_size: 16
       per_thread_scratch_size: 64
 """
-ok_renamed, why_renamed = validate_ze_info_schema(renamed_yaml, parse_stats(renamed_yaml))
+ok_renamed, why_renamed = validate_ze_info_schema(renamed_yaml, {"q4_spilled_renamed_key": (128, 0)})
 check(not ok_renamed and "schema drift" in why_renamed,
       "schema validator fails closed when IGC renames spill_size to per_thread_scratch_size")
 
 bare_missing_yaml = "kernels:\n  - name: bare_k\n    grf_count: 128\n"
-ok_bare, _ = validate_ze_info_schema(bare_missing_yaml, parse_stats(bare_missing_yaml))
+ok_bare, _ = validate_ze_info_schema(bare_missing_yaml, {"bare_k": (128, 0)})
 check(not ok_bare, "schema validator fails closed when both spill_size and execution_environment/simd_size are absent")
 
 # 6. Verify ze_info_text() ELF64 section extractor on a minimal synthetic ELF64 binary (and missing .ze_info).
@@ -187,7 +203,9 @@ for bp in local_bins:
     ztxt = ze_info_text(bp.read_bytes())
     bstats = parse_stats(ztxt)
     ok_b, why_b = validate_ze_info_schema(ztxt, bstats)
-    check(ok_b, f"local AOT binary {bp.name} passes .ze_info schema check ({why_b})")
+    spilling = [(k, sp) for k, (_, sp) in bstats.items() if sp != 0]
+    check(ok_b and not spilling,
+          f"local AOT binary {bp.name} passes .ze_info schema & 0-spill check ({why_b}, spills={len(spilling)})")
 
 print()
 if failures:

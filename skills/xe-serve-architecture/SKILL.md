@@ -34,7 +34,7 @@ The engines stay separate because persistent state, attention cadence, quantizat
 
 ## Core architectural invariants
 
-- **Kernel pack (`install.sh` `KERNEL_STEMS`):** `35` required + `2` optional modules (`105` required / `111` total files across `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`; verified by `tests/test_kernel_manifest.py`). Every dispatched kernel compiles with `0 B` spill on both `bmg_g21` and `bmg_g31` and passes load-time `spillMemSize == 0`.
+- **Kernel pack (`install.sh` `KERNEL_STEMS`):** `35` required + `3` optional modules (`105` required / `114` total files across `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`; verified by `tests/test_kernel_manifest.py`). Every dispatched kernel compiles with `0 B` spill on both `bmg_g21` and `bmg_g31` and passes load-time `spillMemSize == 0`.
 - **Hybrid state & boundaries:** Qwen4 GDN keeps FP32 recurrence state (`60 MiB/slot`) or opt-in dtype-tagged `XE_GDN_SSTATE=bf16` (`30 MiB/slot`); QSA runs dense below `pos 2051` and sparse at `>= 2051` (`src/qwen4_step_graph.hpp`). NemoChonk GDP `H=3` uses chunkwise WY XMX prefill and zero-copy 5-slot decode rings. Never split an uncommitted recurrent pass.
 - **Layer-sliced prefill:** `--prefill-layer-slice N` (`src/qwen4_layer_slice.hpp`) yields single-GPU Qwen4 prefill between layers to cut concurrent decode `p99 TBT` (`~9×`, exact).
 - **Memory ladder:** `VRAM (2 MiB VMEM + exclusive MoE slabs) -> pinned host RAM (<= 2 GiB chunks, never > 4 GiB alloc_imported_host) -> O_DIRECT / io_uring NVMe`.

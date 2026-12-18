@@ -36,7 +36,7 @@ Target native **EXL3 (`mul1`)** first for new checkpoints (`src/*_exl3.hpp`, `do
 
 - **Fail-closed checks:** `mul1` codebook only; expert bitrates in `2.0 / 2.5 / 3.0 / 3.5 / 4.0 / 5.0 / 6.0`; matching `q/k/v` storage; load-time `spillMemSize == 0`; auto-disable incompatible embedded non-BF16 vision / EXL3 MTP sidecars cleanly.
 - **L2-Strip dense prefill:** register `--exl3-prefill-dtype auto` per engine (INT8 on Qwen3.8-27B & Llama-3.1 8B; exact FP16 on Gemma-4 12B where 48L residual + softcap amplifies INT8 noise). Gate any INT8 default on `3 × 2048` KL vs FP16 (`<= 2.0e-3`).
-- **Kernel manifest:** add any new `.cl` module to `kernels/build_all.sh` and `install.sh` `KERNEL_STEMS` (`35` required + `2` optional modules in `v0.16.1`+; never hardcode stale `29`/`87` counts).
+- **Kernel manifest:** add any new `.cl` module to `kernels/build_all.sh` and `install.sh` `KERNEL_STEMS` (`35` required + `3` optional modules = `105` required / `114` total files in `v0.17.0`+; never hardcode stale `29`/`87` counts).
 - **`--tp 2` support:** currently wired for **Qwen4 (`qwen4_moe`, `qwen4_exp` / `Qwen3.8-180B`)**, **Qwen3.5/3.8 Hybrid**, and **Mistral 5 / NemoChonk**. Other engines reject unsupported `--tp` / `--pp` / `--ep` combinations cleanly at CLI validation (`src/main.cpp`).
 
 ## 4. Dense vs Sparse MoE / Hybrid bring-up checklist

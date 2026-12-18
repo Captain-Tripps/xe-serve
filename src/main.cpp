@@ -6498,12 +6498,13 @@ static int run_qwen4_dflash2_session(EngineT& engine,
 
         const uint64_t rec0 = adaptive ? graph_records(engine) : 0;
         constexpr float kTreeMarginTh = 0.25f;
+        const int m_ver = 1 + k;
         const bool use_tree_step = engine.has_tree_verify() && !do_sample && !io.structured &&
                                    !used_suffix_first_step && !used_chain_step &&
                                    k >= 3 && k <= 7 &&
+                                   (pos + m_ver - 1) < engine.cfg_.qsa_index().first_sparse_pos() &&
                                    df.tree_d0_r2_ >= 0 && df.tree_d1_cond_ >= 0 &&
                                    df.tree_d0_margin_ < kTreeMarginTh;
-        const int m_ver = 1 + k;
         const int fork_idx = use_tree_step ? (m_ver - 2) : -1;
         v_toks[0] = cur_tok;
         v_pos[0] = pos;
@@ -8072,7 +8073,7 @@ static void print_usage() {
         "                                env alias XE_PREFILL_LAYER_SLICE=N) so concurrent decode interleaves between\n"
         "                                layer slices (<= 15 ms p99 TBT target during long prefill; bit-exact ndiff = 0).\n"
         "                                Rejects --pp, --tp > 1, and --loop.\n"
-        "  --exl3-prefill-dtype auto|int8|fp16  Native EXL3 (mul1) checkpoints: prefill (M > 16) compute policy (env: XE_EXL3_PREFILL_DTYPE).\n"
+        "  --exl3-prefill-dtype auto|int8|int4|fp16  Native EXL3 (mul1) checkpoints: prefill (M > 16) compute policy (env: XE_EXL3_PREFILL_DTYPE).\n"
         "                                auto (default): Zero-Bias W8 x g128 A8 for <=5 bpw Qwen4 routed MoE and INT8 L2-strip dequant-once DPAS\n"
         "                                for <=5 bpw Qwen3.5/3.8 hybrid & Llama (XE_EXL3_DENSE_STRIP=0 disables strips); exact FP16 DPAS for Gemma-4\n"
         "                                (exact FP16 L2-strip at --prefill-chunk >= 1536) and >=6 bpw. int8: force INT8 for <=5 bpw; fp16: exact FP16.\n"

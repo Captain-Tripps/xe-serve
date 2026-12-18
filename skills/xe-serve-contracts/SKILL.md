@@ -73,14 +73,14 @@ Every dispatched kernel must compile with **0 B spill on both `bmg_g21` and `bmg
 
 | Gate | Requirement |
 |---|---|
-| **G1** | Build-time + load-time `0 B` spill on `bmg_g21` and `bmg_g31` (`VER-019` + `kernel_spill_gate.hpp`). |
-| **G2** | OpenCL ↔ C++ ABI + literal lookup + `KERNEL_STEMS` manifest parity. |
-| **G3** | `ndiff = 0` greedy parity (serial vs speculative, `1`-GPU vs `--tp`/`--pp`/`--ep`, P2P vs Host-USM). |
-| **G4** | Zero-alloc decode hot path (no per-token heap churn, full-vocab `O(V)` CPU sort, or uncached `JsonGrammar` DFA). |
-| **G5** | Zero per-layer `sync()` storms on resident prefill/restore and zero redundant `IN_ORDER` barriers. |
-| **G6** | Host DMA & pinned-memory safety (`h2d` lifetime, `<= 2 GiB` pinned chunks, `KernelDispatchCache` clear on free). |
-| **G7** | Silicon roofline (`>= 85%` decode MBU on major linears, `>= 70%` achievable roofline, real-sampling full-context curve). |
-| **G8** | Privacy hygiene, SPDX headers, `cpu_suites.py` wiring, `sync_xpu_skill.sh --check`, and `README` hygiene. |
+| **G1** | OpenCL ↔ C++ ABI (`>= 90%` verified launches, `0` arity mismatches) + literal lookup + `KERNEL_STEMS` manifest parity (`tests/audit_static.py`, `tests/test_kernel_manifest.py`). |
+| **G2** | Zero unguarded host `sync()` inside recorded decode step bodies and `xe-hot-decode` regions (`tests/audit_static.py`). |
+| **G3** | Zero heap allocations per decode/sampler/grammar/backoff step after warmup (`tests/test_hot_path_zero_alloc_cpu.cpp`). |
+| **G4** | Build-time `.ze_info` schema + `0 B` spill on `bmg_g21`/`bmg_g31` + runtime `zeKernelGetProperties().spillMemSize == 0` (`VER-019`, `kernels/build_all.sh`, `tests/test_kernel_spill_gate.py`, `src/l0_runtime.cpp`). |
+| **G5** | Universal 9-engine × 7-contract feature parity matrix (`tests/test_engine_parity_matrix.py`). |
+| **G6** | Header modularity budget (`<= 900` LOC new headers + `qwen4_model.hpp` `.cpp` include containment, `tests/audit_static.py`). |
+| **G7** | Preprocessed OpenCL `__kernel` symbol uniqueness & `_decode128` `-D` pruning (`tests/audit_static.py`, `tests/test_kernel_manifest.py`). |
+| **G8** | DMA `h2d` lifetime, `ndiff = 0` parity, `[TS-MBU]` roofline, privacy/SPDX hygiene, `cpu_suites.py` + ASan/TSan CI, `sync_xpu_skill.sh --check`, and `README` (`<= 200` lines). |
 
 ### 6. Release hygiene, channels & purple-merge PR rule
 

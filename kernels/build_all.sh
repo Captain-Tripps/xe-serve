@@ -265,9 +265,15 @@ def ze_info_text(payload: bytes) -> str:
 
 def parse_stats(ze_yaml: str) -> dict[str, tuple[int, int]]:
     kblock = ze_yaml.split("kernels_misc_info:", 1)[0]
+    if "per_thread_scratch_size" in kblock and "spill_size:" not in kblock:
+        raise SystemExit("HARD 0-SPILL GATE FAILED: .ze_info schema drift (per_thread_scratch_size without spill_size)")
     stats = {}
     for m in re.finditer(r"- name:\s+([A-Za-z0-9_]+)\n(.*?)(?=\n  - name:|\Z)", kblock, re.S):
         kname, sec = m.group(1), m.group(2)
+        if kname == "Intel_Symbol_Table_Void_Program":
+            continue
+        if "spill_size:" not in sec and "execution_environment:" not in sec and "simd_size:" not in sec:
+            raise SystemExit(f"HARD 0-SPILL GATE FAILED: .ze_info schema missing spill_size and execution metadata on {kname}")
         grf = re.search(r"grf_count:\s+(\d+)", sec)
         spill = re.search(r"spill_size:\s+(\d+)", sec)
         if grf:
