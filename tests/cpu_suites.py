@@ -266,6 +266,10 @@ SUITES = [
         flags=CPU_ONLY + PTHREAD),
     cpp("test_cpu_cache_info_cpu"),
     cpp("test_l0_arg_cache_cpu"),
+    cpp("test_pd_http_bridge_cpu", flags=PTHREAD),
+    cpp("test_dsv41_m_invariance_cpu"),
+    cpp("test_glm5_topk_mla_cpu"),
+    cpp("test_qwen4_solospec_cpu"),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
