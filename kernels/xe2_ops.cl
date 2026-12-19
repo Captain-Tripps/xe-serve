@@ -6169,6 +6169,46 @@ kernel void logit_mass_f32_stage2(
     }
 }
 #endif // XE2_OPS_DECODE128_ONLY
+
+// Direct rows carry a positive multiplier. A negative lane stores -generated_count;
+// then the shared tail is [repetition, presence, frequency]. Keep the CPU's one
+// rounding before bias: a large count penalty is not an OpenAI -100 veto.
+#pragma OPENCL EXTENSION cl_khr_fp64 : enable
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void xe2_logit_sparse_penalties_f32(
+    global float* restrict logits, global const int* restrict token_ids,
+    global const float* restrict rep_penalties, global const float* restrict add_biases,
+    int n_items, int vocab_size, int row_stride, int row) {
+    const int gid = (int)get_global_id(0);
+    if (gid >= n_items) return;
+    const int tid = token_ids[gid];
+    if (tid < 0 || tid >= vocab_size) return;
+    const long at = (long)row * row_stride + tid;
+    const float bias = add_biases[gid];
+    if (bias <= -100.0f) { logits[at] = -INFINITY; return; }
+    const float v = logits[at];
+    if (!isfinite(v)) return;
+    const float lane = rep_penalties[gid];
+    const float rep = lane < 0.0f ? rep_penalties[n_items] : lane;
+    double x = v;
+    if (rep != 1.0f) x = x > 0.0 ? x / rep : x * rep;
+    if (lane < 0.0f) x -= rep_penalties[n_items + 1] + (double)rep_penalties[n_items + 2] * -lane;
+    logits[at] = (float)clamp(x, -(double)FLT_MAX, (double)FLT_MAX) + bias;
+}
+
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void xe2_logit_bitmask_f32(
+    global float* restrict logits, global const uint* restrict bitmask,
+    int vocab_size, int suppressed_id, int has_bitmask, int row_stride, int row) {
+    const int i = (int)get_global_id(0);
+    if (!has_bitmask) {
+        if (i == 0 && suppressed_id >= 0 && suppressed_id < vocab_size)
+            logits[(long)row * row_stride + suppressed_id] = -INFINITY;
+        return;
+    }
+    if (i < vocab_size && (i == suppressed_id || !(bitmask[i >> 5] & (1u << (i & 31)))))
+        logits[(long)row * row_stride + i] = -INFINITY;
+}
 // ============================================================================
 // Wave 3B: Universal 128-GRF Cooperative SLM GQA Split-KV FlashDecoding
 //          & Fused M=1 Qwen3.5/3.8 GDN Decode Core (0-spill bmg_g21 + bmg_g31)

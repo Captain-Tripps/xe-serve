@@ -71,13 +71,15 @@ class Sampler {
             if (!suppress) return logits;
         }
         adjusted_logits_.assign(logits, logits + vocab);
-        penalties_.apply_to_logits(adjusted_logits_.data(), vocab, p);
-        if (suppress) adjusted_logits_[(size_t)p.suppressed_token_id] = -std::numeric_limits<float>::infinity();
+        filter_logits_in_place(adjusted_logits_.data(), vocab, p);
+        if (!p.logit_bias.empty() && std::none_of(adjusted_logits_.begin(), adjusted_logits_.end(),
+                                                  [](float v) { return std::isfinite(v); }))
+            throw std::runtime_error("no finite token remains after logit_bias");
         return adjusted_logits_.data();
     }
 
     int record(int token, const SamplingParams& p) {
-        if (p.has_penalties()) penalties_.push_generated(token, p);
+        if (p.has_history_penalties()) penalties_.push_generated(token, p);
         return token;
     }
 
@@ -430,6 +432,12 @@ public:
         return p.reports_logprobs() ? &report_ : nullptr;
     }
 
+    void filter_logits_in_place(float* logits, int vocab, const SamplingParams& p) const {
+        penalties_.apply_to_logits(logits, vocab, p);
+        if (p.suppressed_token_id >= 0 && p.suppressed_token_id < vocab)
+            logits[p.suppressed_token_id] = -std::numeric_limits<float>::infinity();
+    }
+
     int sample_one(const float* logits, int V, const SamplingParams& p) {
         int suppress_id = -1;
         logits = adjusted(logits, V, p, &suppress_id);
@@ -451,6 +459,8 @@ public:
     // and the penalty count of each token. Logprob reports need the row's logits, so they throw.
     void advance_forced_draws(std::span<const int> forced, const SamplingParams& p) {
         if (p.reports_logprobs()) throw std::logic_error("jump-forward cannot report logprobs for forced rows");
+        for (int token : forced) if (p.vetoes(token))
+            throw std::runtime_error("forced token is vetoed by the sampler");
         for (const int token : forced) {
             if (!(p.temperature <= 0.0f)) {
                 std::uniform_real_distribution<double> uni(0.0, 1.0);
@@ -584,17 +594,18 @@ public:
                           std::vector<int>& out_ids, std::vector<float>& out_probs) {
         out_ids.clear();
         out_probs.clear();
+        const float* filtered = V > 0 ? adjusted(logits, V, p) : logits;
         if (p.temperature <= 0.0f || V <= 0) {
             int tok = 0;
             float bv = -std::numeric_limits<float>::infinity();
             for (int i = 0; i < V; ++i) {
-                if (std::isfinite(logits[i]) && logits[i] > bv) { bv = logits[i]; tok = i; }
+                if (std::isfinite(filtered[i]) && filtered[i] > bv) { bv = filtered[i]; tok = i; }
             }
             out_ids.push_back(tok);
             out_probs.push_back(1.0f);
             return tok;
         }
-        build_dist(adjusted(logits, V, p), V, p);
+        build_dist(filtered, V, p);
         out_ids.reserve(active_.size());
         out_probs.reserve(active_.size());
         for (const auto& kv : active_) {

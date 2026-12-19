@@ -6,9 +6,44 @@
 #include "json_mini.hpp"
 #include "sampling_params.hpp"
 
+#include <algorithm>
+#include <charconv>
+#include <string>
+
 namespace xe2 {
 
-inline bool parse_sampling_filters(const JsonVal& body, SamplingParams& params, std::string& error) {
+inline bool parse_logit_bias(const JsonVal& body, SamplingParams& params, std::string& error, size_t vocab_size) {
+    if (!body.has("logit_bias")) return true;
+    const auto& bias = body.at("logit_bias");
+    if (bias.type == JsonVal::Null) { params.logit_bias.clear(); return true; }
+    if (bias.type != JsonVal::Object || bias.obj.size() > SamplingParams::kMaxLogitBias) {
+        error = "logit_bias must be an object with at most 1024 entries";
+        return false;
+    }
+    decltype(params.logit_bias) parsed;
+    parsed.reserve(bias.obj.size());
+    for (const auto& [key, value] : bias.obj) {
+        uint32_t id = 0;
+        const char* end = key.data() + key.size();
+        const auto [ptr, ec] = std::from_chars(key.data(), end, id, 10);
+        if (ec != std::errc{} || ptr != end || (key.size() > 1 && key.front() == '0') ||
+            id > INT32_MAX || id >= vocab_size) {
+            error = "logit_bias keys must be decimal token IDs in the vocabulary";
+            return false;
+        }
+        if (value.type != JsonVal::Number || !std::isfinite(value.num) || value.num < -100.0 || value.num > 100.0) {
+            error = "logit_bias values must be finite numbers in [-100, 100]";
+            return false;
+        }
+        parsed.emplace_back(static_cast<int32_t>(id), static_cast<float>(value.num));
+    }
+    std::sort(parsed.begin(), parsed.end());
+    params.logit_bias = std::move(parsed);
+    return true;
+}
+
+inline bool parse_sampling_filters(const JsonVal& body, SamplingParams& params, std::string& error,
+                                   size_t vocab_size = 0) {
     for (const auto& option : sampling_filter_options) {
         if (!body.has(option.json_name)) continue;
         const auto& value = body.at(option.json_name);
@@ -60,7 +95,7 @@ inline bool parse_sampling_filters(const JsonVal& body, SamplingParams& params, 
             params.max_generation_seconds = static_cast<float>(value.as_double(0.0));
         }
     }
-    return true;
+    return parse_logit_bias(body, params, error, vocab_size);
 }
 
 } // namespace xe2

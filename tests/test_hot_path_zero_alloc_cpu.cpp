@@ -14,6 +14,7 @@
 //
 // Self-contained CPU test; no GPU or Level Zero required.
 
+#include "../src/gpu_sampler_filter.hpp"
 #include "../src/json_mini.hpp"
 #include "../src/sampler.hpp"
 #include "../src/spec_adaptive_backoff.hpp"
@@ -457,6 +458,59 @@ void test_structured_output_warm_mask_zero_alloc() {
     }
 }
 
+
+void test_gpu_filter_zero_alloc() {
+    const int before = g_failed;
+    Tokenizer tok;
+    int eos_id, close, brace;
+    build_dense_json_tokenizer(tok, eos_id, close, brace);
+    const auto vocabulary = build_structured_vocabulary(tok);
+    const int V = static_cast<int>(tok.vocab_size());
+    const std::set<int> eos{eos_id};
+    const auto spec = parse_response_format(JsonParser::parse(R"({"response_format":{"type":"json_object"}})"));
+    StructuredOutput out(spec, tok, vocabulary, false), thinking(spec, tok, vocabulary, true);
+    const auto start = out.save_state();
+    (void)out.prepare_gpu_bitmask(eos);
+    out.accept(brace);
+    (void)out.prepare_gpu_bitmask(eos);
+    const auto strict = parse_response_format(JsonParser::parse(
+        R"({"response_format":{"type":"json_schema","json_schema":{"name":"bool","schema":{"type":"boolean"}}}})"));
+    StructuredOutput bools(strict, tok, vocabulary, false);
+    (void)bools.prepare_gpu_bitmask(eos);
+    SamplingParams p;
+    p.penalty_last_n = 7;
+    p.presence_penalty = 0.3f;
+    p.frequency_penalty = 0.11f;
+    p.logit_bias = {{1, 32.f}, {17, -100.f}};
+    GpuLogitFilterPlan sliding(p, V);
+    p.repetition_penalty = 1.25f;
+    GpuLogitFilterPlan persistent(p, V);
+    const auto stats_before = grammar_cache_stats(spec);
+    uint64_t allocs, bytes;
+    int ok = 0;
+    {
+        AllocGuard guard;
+        for (int i = 0; i < 500; ++i) {
+            out.restore_state(start);
+            auto sparse = out.prepare_gpu_bitmask(eos);
+            ok += !!(sparse.bitmask_words[brace >> 5] & (1u << (brace & 31)));
+            out.accept(brace);
+            auto dense = out.prepare_gpu_bitmask(eos, i + 20);
+            ok += dense.kind == GrammarGpuMaskView::Kind::Bitmask;
+            ok += thinking.prepare_gpu_bitmask(close).bitmask_words == nullptr;
+            ok += bools.prepare_gpu_bitmask(eos).num_words == (V + 31) / 32;
+            ok += sliding.push_generated(32 + i) && sliding.items().size() <= 9;
+            ok += persistent.push_generated(32 + i) && persistent.items().size() == static_cast<size_t>(i + 3);
+        }
+        allocs = guard.count();
+        bytes = guard.bytes();
+    }
+    check(ok == 3000 && grammar_cache_stats(spec).mask_misses == stats_before.mask_misses,
+          "warm GPU filters cover changing prefixes and incremental sparse windows");
+    check(allocs == 0 && bytes == 0, "warm GPU filter allocations: " + std::to_string(allocs));
+    if (g_failed == before) pass("StructuredOutput::prepare_gpu_bitmask + GpuLogitFilterPlan: 0 heap allocs / 500 steps");
+}
+
 }  // namespace
 
 int main() {
@@ -464,6 +518,7 @@ int main() {
     test_sampler_zero_alloc();
     test_spec_backoff_and_clamp_zero_alloc();
     test_structured_output_warm_mask_zero_alloc();
+    test_gpu_filter_zero_alloc();
     std::printf("\nG3 hot-path zero-alloc gate: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
