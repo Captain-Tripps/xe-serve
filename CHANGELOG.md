@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+- Add opt-in single-GPU Muse Glimmer EXL3 text serving with two to four independent INT4 KV slots, joint DFlash proposals, verification and accepted-token updates. See [the batching guide](docs/MUSE-BATCHING.md).
+
 ## [0.17.0] - 2026-12-19
 
 > **Native Meta Muse Glimmer 1.5 (`30B` dense hybrid + 50L Vision + `DFlash-2 K=15` + `1M` Q4 KV + EXL3 `mul1`) & `Nemotron-Labs-Cascade-3-30B-A3B` XML tools + Multi-GPU supremacy (`--devices`, heterogeneous VRAM+bandwidth+endpoint `--pp auto`, default-on `--tp 2` batched DFlash-2/Glimpse swarm, `Qwen3.8-180B` `--tp 2`, Qwen4 TP/PP cold-cache load fix, GLM-5.3 P2P PP) + SOTA serving & KV hierarchy (zero-D2H GPU grammar bitmask + sparse penalties + OpenAI `logit_bias`, elastic GDDR6 `Q4VramRadixCache`, `DenseBatchScheduler v2` for `Llama`/`Qwen3`/`Inkling-2` with live prefix reuse & `--log-requests`, behavioral `ToolLoopGuard` `#167`, live `P4DX v1` disaggregated Prefill -> Decode HTTP bridge) + engine parity & MBU (GLM-5.3 certified GPU Top-64 & default-ON `M=1..16` MLA XMX `#199`, DeepSeek-V4.1 `#174` DSpark `M`-invariance, Qwen4 cooperative QSA & `--solospec` `#160`, VMEM `#139`, clean `SIGTERM` `#140`, rolling KV `#103`, `NemotronH` SSM prefix cache, opt-in `734 TOPS` `INT4×INT4` DPAS L2-Strip prefill, `20,736 -> 27` ViT XMX FlashAttention launch collapse, single-sync sampled top-K replay, Qwen4 `moe_out`/`in_proj_{a,b}`/rank-128 LoRA `#190`, runtime WebP `#188`, 18 static gates `G1–G8`, 19 community PRs) — new 0-spill kernel pack required.** `v0.17.0` ships `xe-serve-kernels-v0.17.0.tar.gz`, SHA-256 `57eef91d310ae390dfae69059de2e81b5dd5a91befed5ce360b36aff7e78fa1e`: `111` required files (`37` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; `120` files total with optional `qwen3_verify_shared_kv`, `xe2_ops_decode128`, and `qwen4_tree`; `1,084` unique kernels, `0 B` spill across `bmg_g21` and `bmg_g31`, `0/40` `.spv` declaring `OpCapability Float64`). Upgrade steps: [`docs/AGENT-UPGRADE-v0.17.0.md`](docs/AGENT-UPGRADE-v0.17.0.md).

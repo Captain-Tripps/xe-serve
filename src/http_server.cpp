@@ -2310,6 +2310,16 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             return false;
         }
     }
+    if (cfg.model_family == "muse_glimmer" && cfg.max_concurrent > 1) {
+        const auto& sampling = greq.sampling;
+        if (greq.structured || sampling.has_penalties() || sampling.reports_logprobs() ||
+            sampling.suppressed_token_id >= 0 || !greq.images.empty() ||
+            (sampling.temperature > 0 && (sampling.top_k <= 0 || sampling.top_k > 64))) {
+            e.message = "Muse EXL3 batching supports text with greedy or top_k 1..64, "
+                        "without penalties, logit bias, structured output or logprobs";
+            return false;
+        }
+    }
     return true;
 }
 

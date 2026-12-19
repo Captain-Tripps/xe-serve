@@ -232,6 +232,7 @@ SUITES = [
     py("test_nemochonk_tokenizer"),
     cpp("test_muse_glimmer_cpu", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + TOK,
         flags=CPU_ONLY + ["-ffp-contract=off"]),
+    cpp("test_muse_batch_cpu", flags=PTHREAD),
     cpp("test_muse_glimmer_vision_cpu"),
     py("test_muse_glimmer_tokenizer"),
     cpp("test_dsv41_pp_plan",
