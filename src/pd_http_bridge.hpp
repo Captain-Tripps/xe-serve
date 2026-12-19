@@ -485,6 +485,7 @@ private:
                 } else {
                     active_fds_.insert(cfd); ++active_workers_;
                     try {
+                        workers_.reserve(workers_.size() + 1);
                         auto slot = std::make_unique<WorkerSlot>();
                         WorkerSlot* raw_slot = slot.get();
                         slot->th = std::thread([this, cfd, raw_slot] {
@@ -622,7 +623,7 @@ public:
         std::unordered_map<std::string, std::string> hdrs;
         if (!detail::parse_http_headers(head, sline, hdrs, err)) return fail(PdErrorCode::InvalidField, err);
         const size_t sp1 = sline.find(' ');
-        if (sline.rfind("HTTP/1.", 0) != 0 || sp1 == std::string::npos || sp1 + 4 > sline.size() ||
+        if (sline.rfind("HTTP/1.", 0) != 0 || sp1 != 8 || (sline[7] != '0' && sline[7] != '1') || sp1 + 4 > sline.size() ||
             sline[sp1 + 1] < '1' || sline[sp1 + 1] > '5' ||
             sline[sp1 + 2] < '0' || sline[sp1 + 2] > '9' ||
             sline[sp1 + 3] < '0' || sline[sp1 + 3] > '9' ||

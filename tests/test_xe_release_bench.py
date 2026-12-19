@@ -596,8 +596,8 @@ if argv and argv[0] == "serve":
             g = int(req.get("max_tokens", 16))
             if req.get("stream"):
                 cached = 0
-                if msgs and msgs[0].get("role") == "system":
-                    key = msgs[0]["content"]
+                if msgs and (msgs[0].get("role") == "system" or "\nPart " in msgs[0].get("content", "")):
+                    key = msgs[0]["content"].split("\nPart ", 1)[0]
                     if key in seen_sys and "--no-prefix-cache" not in argv:
                         cached = max(1, n - 12)
                     else:
@@ -1081,6 +1081,35 @@ def test_drafter_skip_paths_issues_171_172() -> None:
             assert _run_main(base + bad, env) == 2, bad
 
 
+def test_dense_batch_families_s5a_and_s7() -> None:
+    # Inkling-2 supports DenseBatchScheduler S5a (BF16 KV only, no --kv-quant int8) and marks S7 unsupported.
+    with tempfile.TemporaryDirectory() as td:
+        stub, model, argv_log = _stub_env(td, mtp_layers=0, model_type="inkling2_loop")
+        out = Path(td) / "ink.json"
+        assert _run_main(["run", "--bin", str(stub), "--model", str(model), "--profile", "standard",
+                          "--nvme-dir", "/tmp/nvme_pfx", "--out", str(out)],
+                         {"STUB_ARGV_LOG": str(argv_log), "STUB_HELP_FULL": "1"}) == 0
+        sc = json.loads(out.read_text())["scenarios"]
+        assert sc["S5a_serve_plain_concurrent"]["status"] == "ok"
+        assert sc["S7_prefix_cache_return"]["status"] == "unsupported"
+        assert "Inkling-2 dense batching does not support prefix caching" in sc["S7_prefix_cache_return"]["note"]
+        serves = [ln for ln in argv_log.read_text().splitlines() if ln.startswith("serve ")]
+        assert len(serves) == 1 and "--kv-quant" not in serves[0] and "--prefix-cache-nvme-dir" not in serves[0]
+
+    # Llama dense supports both S5a and S7 (--kv-quant int8, live idle-slot prefix reuse), without Qwen4-only --prefix-cache-nvme-dir.
+    with tempfile.TemporaryDirectory() as td:
+        stub, model, argv_log = _stub_env(td, mtp_layers=0, model_type="llama")
+        out = Path(td) / "llama.json"
+        assert _run_main(["run", "--bin", str(stub), "--model", str(model), "--profile", "standard",
+                          "--nvme-dir", "/tmp/nvme_pfx", "--out", str(out)],
+                         {"STUB_ARGV_LOG": str(argv_log), "STUB_HELP_FULL": "1"}) == 0
+        sc = json.loads(out.read_text())["scenarios"]
+        assert sc["S5a_serve_plain_concurrent"]["status"] == "ok"
+        assert sc["S7_prefix_cache_return"]["status"] == "ok"
+        serves = [ln for ln in argv_log.read_text().splitlines() if ln.startswith("serve ")]
+        assert len(serves) == 2 and all("--kv-quant int8" in ln and "--prefix-cache-nvme-dir" not in ln for ln in serves)
+
+
 if __name__ == "__main__":
     test_parse_cli_metrics()
     test_estimate_qwen4_vram_capacity_b70()
@@ -1117,4 +1146,5 @@ if __name__ == "__main__":
     test_qwen4_tp2_skips_single_gpu_scenarios()
     test_live_serve_large_moe_issue201()
     test_drafter_skip_paths_issues_171_172()
+    test_dense_batch_families_s5a_and_s7()
     print("test_xe_release_bench: ALL PASSED")

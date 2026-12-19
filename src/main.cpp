@@ -5907,7 +5907,9 @@ static int run_qwen4_session(EngineT& engine,
                 engine.forward_batch(&cur_tok, &pos, 1, &next_tok, true,
                                      (do_sample && !use_gpu_topk) ? logits_host.data() : nullptr,
                                      /*is_verify=*/false, /*compute_topk=*/use_gpu_topk);
+                bool forced_budget = false;
                 if (io.thinking_budget && io.thinking_budget->must_force_close()) {
+                    forced_budget = true;
                     next_tok = io.thinking_budget->apply_step(next_tok);
                     if (io.structured) io.structured->accept(next_tok);
                 } else {
@@ -5927,7 +5929,7 @@ static int run_qwen4_session(EngineT& engine,
                 decode_steps += 1;
                 pos += 1;
                 gen.push_back(next_tok);
-                gpu_filter_plan.push_generated(next_tok);
+                if (!forced_budget) gpu_filter_plan.push_generated(next_tok);
                 cur_tok = next_tok;
                 emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
                 continue;

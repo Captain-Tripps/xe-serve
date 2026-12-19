@@ -482,12 +482,18 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
         if (rs.type != JsonVal::Object) {
             throw std::runtime_error(std::string("Unsupported non-object ") + field_name + " in LlamaDenseEngine (fail-closed)");
         }
+        const bool has_rt = rs.has("rope_type") && rs.at("rope_type").type != JsonVal::Null;
+        const bool has_ty = rs.has("type") && rs.at("type").type != JsonVal::Null;
+        if (!has_rt && !has_ty && std::string(field_name) == "rope_parameters") return;
         std::string rtype;
-        if (rs.has("rope_type") && rs.at("rope_type").type == JsonVal::String) rtype = rs.at("rope_type").as_str();
-        else if (rs.has("type") && rs.at("type").type == JsonVal::String) rtype = rs.at("type").as_str();
-        if (rtype.empty()) {
-            if (std::string(field_name) == "rope_parameters") return;
-            throw std::runtime_error("Unsupported rope_scaling type '' in LlamaDenseEngine (fail-closed)");
+        if (has_rt) {
+            if (rs.at("rope_type").type != JsonVal::String)
+                throw std::runtime_error("Unsupported non-string " + std::string(field_name) + ".rope_type in LlamaDenseEngine (fail-closed)");
+            rtype = rs.at("rope_type").as_str();
+        } else if (has_ty) {
+            if (rs.at("type").type != JsonVal::String)
+                throw std::runtime_error("Unsupported non-string " + std::string(field_name) + ".type in LlamaDenseEngine (fail-closed)");
+            rtype = rs.at("type").as_str();
         }
         if (rtype == "llama3") {
             cfg_.has_llama3_rope = true;

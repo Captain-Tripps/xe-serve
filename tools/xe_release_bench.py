@@ -1285,9 +1285,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     is_dsv41 = model_type.startswith("deepseek_v41")
     is_glm53 = model_type.startswith(("glm5_next", "glm53"))
     is_nemochonk = model_type.startswith(("nemochonk", "mistral5", "mistral_large5"))
-    # --max-concurrent > 1 is accepted for Qwen4 continuous batching and DenseBatchScheduler v2 families.
-    multi_slot = model_type in ("qwen4_moe", "qwen4", "qwen4_exp", "qwen4_exp_text",
-                                "llama", "qwen3", "inkling2_loop")
     extra_tokens = (args.extra_args or "").split()
     extra_flags = {t.split("=", 1)[0] for t in extra_tokens}  # "--tp=2" is the flag "--tp"
     mtp_weights = getattr(args, "mtp_weights", "") or ""
@@ -1330,6 +1327,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     if (devices == "all" or (devices == "auto" and auto_pipeline_family)) and tp == ep == 1 and pp is None:
         args.pp = pp = "auto"
     pipeline = pp not in (None, "1")
+    dense_multi_slot = (
+        model_type in ("llama", "qwen3", "inkling2_loop")
+        and tp == 1
+        and not pipeline
+        and "--suffix-draft" not in extra_flags
+        and "--prefix-cache-mb" not in extra_flags
+        and not (model_type == "inkling2_loop" and "--prefix-cache" in extra_flags)
+    )
+    multi_slot = (model_type in ("qwen4_moe", "qwen4", "qwen4_exp", "qwen4_exp_text")) or dense_multi_slot
+    multi_slot_prefix = multi_slot and model_type != "inkling2_loop" and "--no-prefix-cache" not in extra_flags
     if pipeline and args.dflash:
         print("ERROR: --dflash cannot be used with pipeline parallelism", file=sys.stderr)
         return 2
@@ -1664,14 +1671,19 @@ def cmd_run(args: argparse.Namespace) -> int:
         if not multi_slot:
             scenarios["S5a_serve_plain_concurrent"] = {
                 "status": "unsupported",
-                "note": f"--max-concurrent > 1 is supported on qwen4_moe / qwen4 only (model_type={model_info.get('model_type')})",
+                "note": (f"--max-concurrent > 1 is supported on Qwen4 and single-GPU Llama/Qwen3/Inkling-2 dense batching only "
+                         f"(model_type={model_info.get('model_type')})"),
             }
         else:
             print(f"[S5a] Concurrent HTTP serve C={serve_c} plain...", flush=True)
+            s5a_extra = ["--max-seq", str(max_seq)]
+            if model_type != "inkling2_loop" and "--kv-quant" not in extra_flags:
+                s5a_extra += ["--kv-quant", "int8"]
+            s5a_extra += ["--no-mtp"]
             s5a = run_serve_concurrent_scenario(
                 bin_path,
                 base_args,
-                ["--max-seq", str(max_seq), "--kv-quant", "int8", "--no-mtp"],
+                s5a_extra,
                 serve_c,
                 128,
                 temp,
@@ -1732,15 +1744,17 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         if auto_pipeline_family:
             pass  # S7_prefix_cache_return already measured over live HTTP serve (Turn-1 -> Turn-2 LineagePrefixCache)
-        elif not multi_slot:
-            # S7 serves two slots with INT8 KV, which xe-serve accepts for multi-slot Qwen4 only. Qwen3.5/3.8
-            # hybrids would not hit anyway: their live slot is reused only when the whole previous request is an
-            # exact prefix of the next prompt, and S7's two prompts diverge.
+        elif not multi_slot_prefix:
             scenarios["S7_prefix_cache_return"] = {
                 "status": "unsupported",
                 "note": ("Qwen3 hybrid live-slot reuse needs the previous request as an exact prefix; "
                          "S7's diverging prompt pair cannot hit") if model_info.get("is_qwen3_hybrid")
-                        else f"--max-concurrent > 1 is supported on qwen4_moe / qwen4 only (model_type={model_type})",
+                        else ("Inkling-2 dense batching does not support prefix caching"
+                              if model_type == "inkling2_loop"
+                              else ("--no-prefix-cache specified in --extra-args"
+                                    if "--no-prefix-cache" in extra_flags
+                                    else (f"--max-concurrent > 1 prefix caching is supported on Qwen4 and single-GPU "
+                                          f"Llama/Qwen3 only (model_type={model_type})"))),
             }
         elif "--kv-quant" in extra_flags:
             scenarios["S7_prefix_cache_return"] = {
@@ -1750,7 +1764,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         else:
             print("[S7] Prefix cache cold -> warm return TTFT...", flush=True)
             pfx_extra = ["--max-seq", str(max_seq), "--kv-quant", "int8", "--no-mtp"]
-            if args.nvme_dir and caps["nvme_prefix_cache"]:
+            if args.nvme_dir and caps["nvme_prefix_cache"] and is_qwen4:
                 pfx_extra += ["--prefix-cache-nvme-dir", args.nvme_dir, "--prefix-cache-nvme-gb", "16"]
             s7 = run_prefix_cache_scenario(
                 bin_path, base_args, pfx_extra, 4096, temp, top_p, top_k, args.seed
