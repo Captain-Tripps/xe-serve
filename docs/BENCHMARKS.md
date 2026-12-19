@@ -109,6 +109,25 @@ All NemoChonk runs use real model-card sampling (`T=1.0, P=1.0, min_p=0.005, see
 | Warm coding (`--tp 2 --mtp-k 3`, opt-in `XE_MOE_CPU_COLD=1`) | — | **`11.34`** | `+49.2%`, `bcs_ms = 0.0 ms`, `77.2%` MTP accept |
 | Warm coding (`--pp auto --mtp-k 3`, GPU / opt-in CPU-Cold) | — | `6.20` / `7.57` | general `N`-GPU P2P path (`4×`/`8×` GPUs scale linearly) |
 
+## 4c. Meta Muse Glimmer 1.5 (`30B` Dense `INT4` QAT `W4A8` + Native 50L Vision + `DFlash-2`, `v0.17.0-rc.1`)
+
+All Muse Glimmer 1.5 throughput figures use **real model-card sampling (`T=1.0, P=0.95, K=64, seed=42`)**, exact QAT `W4A8` (zero lossy `W4A4`), native 50L Vision loaded (`1.57 GiB` VRAM), and `--kv-quant int4` on native `1×` / `2× Arc Pro B70`; `--greedy` is used strictly for `ndiff = 0` parity (`1×` `63/63`, `2× --tp 2` `63/63`, Vision `25/25`).
+
+| Depth | `1× B70` Prefill (`tok/s`) | `1× B70` Serial | `1× B70` `DFlash-2 K=11` | `2× B70 --tp 2` Prefill (`tok/s`) | `2× B70 --tp 2` Serial | `2× B70 --tp 2` `DFlash-2 K=15` |
+|---:|---:|---:|---:|---:|---:|---:|
+| Short coding | `855.5` | `35.58` | **`70.13–137.49`** | `1,560.8` | `58.43` | **`87.10`** (`1×/2×` `ndiff=0` `63/63`) |
+| `4K` | **`2,810.8`** (`1.46 s`) | `33.92` | **`58.53`** (`3.10 t/s`) | **`3,771.6`** (`1.09 s`) | `55.16` | **`108.84`** (`4.06 t/s`) |
+| `16K` | **`2,502.4`** (`6.55 s`) | `32.72` | **`66.63`** (`4.10 t/s`) | **`3,501.1`** (`4.68 s`) | `50.90` | **`95.51`** (`4.10 t/s`) |
+| `32K` | **`2,193.9`** (`14.94 s`) | `31.10` | **`114.31`** (`8.47 t/s`) | **`3,223.6`** (`10.16 s`) | `46.76` | **`186.53`** (`9.77 t/s`) |
+| `64K` | **`1,760.8`** (`37.22 s`) | `28.36` | **`94.83`** (`9.07 t/s`) | **`2,769.1`** (`23.67 s`) | `42.16` | **`71.66`** (`4.34 t/s`) |
+| `128K` | **`1,202.2`** | `24.21` | **`59.60`** (`8.47 t/s`) | **`2,122.3`** | `35.27` | **`112.81`** (`9.77 t/s`) |
+| `256K` | **`724.9`** | — | **`36.25`** (`8.47 t/s`) | **`1,381.8`** (`189.7 s`) | — | **`77.54`** (`10.58 t/s`) |
+| `1M` fit (`4K` prompt) | **`2,787.9`** | — | **`69.28`** (`19.15 GiB` total, `--no-vision`) | **`3,781.9`** (`BF16 KV`) | — | **`124.45`** (`15.10 GiB`/GPU) |
+
+- **`--pp 2` (`2× Arc Pro B70`, wave pipeline, zero AllReduce):** `4K` `3,581.9` · `16K` **`3,834.2 tok/s`** (`4.27 s`) · `64K` **`2,922.8 tok/s`** (`22.42 s`).
+- **`[TS-MBU]` silicon utilization (`1× B70`, `608 GB/s` peak):** `lm_head` **`572.47 GB/s` (`94.16% MBU`)**, fused `[mlp_gate|mlp_up]` **`554–560 GB/s` (`91.2–92.2% MBU`)**, `mlp_down` **`535–550 GB/s` (`88.1–90.5% MBU`)**; 52-layer `M=12` verify **`35.37 ms` GPU active** (`0.121 ms` gaps across `637` launches = `99.66%` busy).
+- **Native 50L Vision, HTTP Prefix Cache, NIAH & EXL3:** 50L ViT (`1.57 GiB` VRAM, 0-spill `mg_vis_*` kernels) verified verbatim on non-square shapes + OCR (`"XE-SERVE 2026"`) and bar charts (`"ARC VRAM (GB)"`, `"B50:16"`, `"B60:24"`, `"B70:32"`), `25/25` `ndiff = 0` serial vs `DFlash-2`. Multi-turn HTTP `LineagePrefixCache` verified `3,226 / 3,243` (`99.48%`) cached (`2.05 s -> 0.62 s`, `3.30×` faster TTFT) alongside OpenAI Chat/Tools, Anthropic `/v1/messages`, and OpenAI `/v1/responses`. Needle-in-a-Haystack exact recall (`4/4` = `100%`): `8K` (`int4` KV, `3.28 s`), `64K` (`55,534` toks, both `int4` KV `30.93 s` & `bf16` KV `27.63 s`, `COBALT-NEBULA-84729` verbatim), and `256K` (`237,380` toks, `2× B70 --tp 2`, `int4` KV `161.73 s`, `QUARTZ-HORIZON-51904` verbatim). EXL3 `mul1` (`SharkQuant/Muse-Glimmer-1.5-30B-EXL3-5.0bpw` + `assistant-EXL3-5.0bpw`) format-verified with padded `lm_head` (`202112 -> 202048`) + softcap + 128-aligned `--tp 2` (live EXL3 GPU receipt coming next).
+
 ## 5. Card caps, Qwen4 (`VRAM-cap sim on B70`, `n=3`, `--kv-quant int8`)
 
 | Cap (card) | Format | VRAM alloc | Serial | `4K` prefill | MTP `K=2` | `ndiff` |

@@ -566,7 +566,7 @@ if "--version" in argv:
     print("xe-serve 0.14.1 (stub)"); sys.exit(0)
 if "--help" in argv or "--list-devices" in argv:
     print("usage: xe-serve --tp N --devices CSV"
-          + (" --kv-quant k8v4 --prefill-layer-slice N" if os.environ.get("STUB_HELP_FULL") else "")); sys.exit(0)
+          + (" --kv-quant k8v4 --prefill-layer-slice N --prefix-cache-nvme-dir DIR" if os.environ.get("STUB_HELP_FULL") else "")); sys.exit(0)
 if os.environ.get("STUB_NO_MTP_HEAD") and "--mtp-k" in argv and argv[argv.index("--mtp-k") + 1] != "0":
     print("Error: Fail-closed: --mtp-k > 0 requires native MTP weights in --model or --mtp-weights <file_or_dir>",
           file=sys.stderr); sys.exit(1)
@@ -1108,6 +1108,25 @@ def test_dense_batch_families_s5a_and_s7() -> None:
         assert sc["S7_prefix_cache_return"]["status"] == "ok"
         serves = [ln for ln in argv_log.read_text().splitlines() if ln.startswith("serve ")]
         assert len(serves) == 2 and all("--kv-quant int8" in ln and "--prefix-cache-nvme-dir" not in ln for ln in serves)
+
+
+    # Muse Glimmer 1.5 allows --pp + --dflash, skips INT8-only S4a, marks S5a unsupported, and runs LineagePrefixCache S7.
+    with tempfile.TemporaryDirectory() as td:
+        stub, model, argv_log = _stub_env(td, mtp_layers=0, model_type="muse_glimmer")
+        out = Path(td) / "muse.json"
+        assert _run_main(["run", "--bin", str(stub), "--model", str(model), "--profile", "standard",
+                          "--pp", "2", "--devices", "0,1", "--dflash", "df_dir", "--dflash-k", "11",
+                          "--out", str(out)],
+                         {"STUB_ARGV_LOG": str(argv_log), "STUB_HELP_FULL": "1"}) == 0
+        sc = json.loads(out.read_text())["scenarios"]
+        assert sc["S1_serial_sampled"]["status"] == "ok"
+        assert sc["S3_dflash_sampled"]["status"] == "ok"
+        assert sc["S4a_long_int8_kv"]["status"] == "unsupported"
+        assert sc["S5a_serve_plain_concurrent"]["status"] == "unsupported"
+        assert sc["S7_prefix_cache_return"]["status"] == "ok"
+        assert sc["S7_prefix_cache_return"]["mode"] == "lineage_prefix_cache"
+        serves = [ln for ln in argv_log.read_text().splitlines() if ln.startswith("serve ")]
+        assert len(serves) == 1 and "--kv-quant int4" in serves[0] and "--dflash df_dir" in serves[0]
 
 
 if __name__ == "__main__":

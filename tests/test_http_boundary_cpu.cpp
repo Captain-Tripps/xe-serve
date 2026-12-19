@@ -1027,41 +1027,21 @@ void test_http_topk_model_card_inheritance(int port) {
     }
 }
 
-// --- NemotronH (model_family nemotron_h): no tool calling, <think> reasoning, thinking budget ids -------
-// The engine serves one sequence (src/main.cpp); what the HTTP layer decides for this family is checked here
+// --- NemotronH (nemotron_h / nemotron_h_cascade3): XML tool calling, <think> reasoning, thinking budget ids -------
+// The engine serves one sequence (src/main.cpp); what the HTTP layer decides for both variants is checked here
 // with a byte-level test tokenizer that carries the template's control tokens.
 
-struct NemotronIds { int im_start, im_end, think, think_end; };
+struct NemotronIds { int im_start, im_end, think, think_end, tool_call, tool_call_end, tool_resp, tool_resp_end; };
 
-void test_nemotron_h(int port, const Tokenizer& tok, NemotronIds id) {
-    const std::string tool = R"([{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}}])";
-    const struct { const char* path; std::string body; const char* message; } bad[] = {
-        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"tools":)" + tool + "}", "unavailable for model family 'nemotron_h'"},
-        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"tools":)" + tool + "}", "unavailable for model family 'nemotron_h'"},
-        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"tool_choice":"required","tools":)" + tool + "}", "unavailable for model family 'nemotron_h'"},
-        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"},{"role":"tool","tool_call_id":"a","content":"1"}]})",
-         "unavailable for model family 'nemotron_h'"},
-        {"/v1/chat/completions",
-         R"({"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"","tool_calls":[{"id":"a","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"user","content":"ok"}],"stream":true})",
-         "unavailable for model family 'nemotron_h'"},
-        {"/v1/messages", R"({"max_tokens":3,"stream":true,"tools":[{"name":"f","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"hi"}]})", "unavailable for model family 'nemotron_h'"},
-        {"/v1/responses", R"({"input":"hi","stream":true,"tools":[{"type":"function","name":"f","parameters":{"type":"object"}}]})", "unavailable for model family 'nemotron_h'"},
-    };
-    for (const auto& c : bad) {
-        const auto r = request(port, c.path, c.body);
-        check(status_of(r) == "HTTP/1.1 400 Bad Request", "nemotron_h: 400 for " + c.body, status_of(r));
-        check(!has(header_of(r, "Content-Type"), "event-stream"), "nemotron_h: the refusal is not a stream: " + c.body, r);
-        check(has(body_of(r), c.message), std::string("nemotron_h: message '") + c.message + "' for " + c.body, body_of(r));
-    }
-    check(g_backend.calls == 0, "nemotron_h: a refused tool request never reaches the backend");
-
+void test_nemotron_h(int port, const Tokenizer& tok, NemotronIds id, bool is_cascade3) {
+    const std::string fam = is_cascade3 ? "nemotron_h_cascade3" : "nemotron_h";
     Client caps(port);
     caps.send("GET /v1/capabilities HTTP/1.1\r\nHost: localhost\r\n\r\n");
     const auto cap = body_of(caps.response());
-    check(has(cap, "\"tools\":false") && has(cap, "\"reasoning\":true") && has(cap, "\"family\":\"nemotron_h\""),
-          "nemotron_h: capabilities say reasoning without tools", cap);
+    check(has(cap, "\"tools\":true") && has(cap, "\"reasoning\":true") && has(cap, "\"family\":\"" + fam + "\""),
+          fam + ": capabilities say reasoning with tools", cap);
 
-    // Thinking on: the prompt ends "<|im_start|>assistant\n<think>\n" and generation starts inside the block; the
+    // Thinking on: Nano ends "<think>\n", Cascade-3 ends "<think>"; generation starts inside the block; the
     // text up to </think> is reasoning, the rest is content. Stream and plain bodies carry the same split.
     const std::vector<int> a = tok.encode("a", false);
     {
@@ -1070,26 +1050,31 @@ void test_nemotron_h(int port, const Tokenizer& tok, NemotronIds id) {
     }
     const std::string on = R"({"messages":[{"role":"system","content":"s"},{"role":"user","content":"hi"}],"enable_thinking":true,"thinking_token_budget":4)";
     const auto plain = request(port, "/v1/chat/completions", on + "}");
-    check(status_of(plain) == "HTTP/1.1 200 OK", "nemotron_h: thinking chat is served", plain);
+    check(status_of(plain) == "HTTP/1.1 200 OK", fam + ": thinking chat is served", plain);
     check(has(body_of(plain), R"("reasoning_content":"a")") && has(body_of(plain), R"("content":"aa")"),
-          "nemotron_h: </think> splits reasoning from content", body_of(plain));
+          fam + ": </think> splits reasoning from content", body_of(plain));
     {
         std::lock_guard lock(g_backend.mu);
         const auto& p = g_backend.last.prompt_ids;
         const std::vector<int> nl = tok.encode("\n", false);
-        check(p.size() > 3 && p[0] == id.im_start && p[p.size() - 2] == id.think && p.back() == nl[0],
-              "nemotron_h: the prompt starts with <|im_start|> and ends with the open <think>\\n");
+        if (is_cascade3) {
+            check(p.size() > 2 && p[0] == id.im_start && p.back() == id.think,
+                  fam + ": the prompt starts with <|im_start|> and ends with open <think>");
+        } else {
+            check(p.size() > 3 && p[0] == id.im_start && p[p.size() - 2] == id.think && p.back() == nl[0],
+                  fam + ": the prompt starts with <|im_start|> and ends with the open <think>\\n");
+        }
         const xe2::ThinkingBudget& tb = g_backend.last.thinking_budget;
         xe2::ThinkingBudget closed = tb;
         closed.on_token(id.think_end);
         check(tb.phase() == xe2::ThinkingBudget::Phase::InThink && tb.budget() == 4 &&
                   tb.forced_close_token() == id.think_end && g_backend.last.thinking_close_id == id.think_end &&
                   closed.phase() == xe2::ThinkingBudget::Phase::Closed,
-              "nemotron_h: the backend gets the budget, starts inside <think> and closes at </think>");
+              fam + ": the backend gets the budget, starts inside <think> and closes at </think>");
     }
     const auto streamed = stream_to_end(port, "/v1/chat/completions", on + R"(,"stream":true})");
     check(has(streamed, R"("reasoning_content":"a")") && has(streamed, R"("content":"a")") && has(streamed, "[DONE]"),
-          "nemotron_h: the stream carries the same split", streamed);
+          fam + ": the stream carries the same split", streamed);
 
     // Thinking off: the prompt closes an empty block ("<think></think>"); generation is content only.
     {
@@ -1097,15 +1082,64 @@ void test_nemotron_h(int port, const Tokenizer& tok, NemotronIds id) {
         g_backend.script = {a[0], a[0]};
     }
     const auto off = request(port, "/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":false})");
-    check(has(body_of(off), R"("content":"aa")") && !has(body_of(off), "reasoning_content\":\"a"), "nemotron_h: thinking off is content", body_of(off));
+    check(has(body_of(off), R"("content":"aa")") && !has(body_of(off), "reasoning_content\":\"a"), fam + ": thinking off is content", body_of(off));
     {
         std::lock_guard lock(g_backend.mu);
         const auto& p = g_backend.last.prompt_ids;
         check(p.size() > 2 && p[p.size() - 2] == id.think && p.back() == id.think_end &&
                   g_backend.last.thinking_budget.phase() != xe2::ThinkingBudget::Phase::InThink,
-              "nemotron_h: thinking off ends the prompt with <think></think>");
+              fam + ": thinking off ends the prompt with <think></think>");
     }
-    check(metric(port, "xe_serve_requests_failed_total") == 0.0, "nemotron_h: nothing counted as a backend failure");
+
+    // XML tool calling across OpenAI Chat, Anthropic /v1/messages, and OpenAI /v1/responses (streaming & non-streaming).
+    const std::string call_txt = "\n<function=f>\n<parameter=x>\n1\n</parameter>\n</function>\n";
+    std::vector<int> call_script = {a[0], id.think_end, id.tool_call};
+    const auto body_ids = tok.encode(call_txt, false);
+    call_script.insert(call_script.end(), body_ids.begin(), body_ids.end());
+    call_script.push_back(id.tool_call_end);
+    const std::string tool_spec =
+        R"([{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}}])";
+    const struct { const char* path; std::string body; const char* want_name; const char* want_arg; bool stream; } tc_cases[] = {
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"tools":)" + tool_spec + "}",
+         R"("name":"f")", R"(\"x\":1)", false},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"tools":)" + tool_spec + "}",
+         R"("name":"f")", R"(\"x\":1)", true},
+        {"/v1/messages", R"({"max_tokens":128,"tools":[{"name":"f","input_schema":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}],"messages":[{"role":"user","content":"hi"}]})",
+         R"("name":"f")", R"("x":1)", false},
+        {"/v1/messages", R"({"max_tokens":128,"stream":true,"tools":[{"name":"f","input_schema":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}],"messages":[{"role":"user","content":"hi"}]})",
+         R"("name":"f")", R"(\"x\":1)", true},
+        {"/v1/responses", R"({"input":"hi","tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}]})",
+         R"("name":"f")", R"(\"x\":1)", false},
+        {"/v1/responses", R"({"input":"hi","stream":true,"tools":[{"type":"function","name":"f","parameters":{"type":"object","properties":{"x":{"type":"integer"}},"required":["x"]}}]})",
+         R"("name":"f")", R"(\"x\":1)", true},
+    };
+    for (const auto& c : tc_cases) {
+        {
+            std::lock_guard lock(g_backend.mu);
+            g_backend.script = call_script;
+        }
+        const std::string resp = c.stream ? stream_to_end(port, c.path, c.body) : request(port, c.path, c.body);
+        if (!c.stream) {
+            check(status_of(resp) == "HTTP/1.1 200 OK", fam + ": tool call 200 for " + c.path, resp);
+        }
+        check(has(resp, c.want_name) && has(resp, c.want_arg),
+              fam + ": XML <tool_call> parsed on " + std::string(c.path) + (c.stream ? " (stream)" : " (plain)"), resp);
+    }
+
+    // tool_choice="function" with thinking off prefills "<tool_call>\n<function=f>\n" and completes cleanly.
+    {
+        std::vector<int> cont = tok.encode("<parameter=x>\n7\n</parameter>\n</function>\n", false);
+        cont.push_back(id.tool_call_end);
+        std::lock_guard lock(g_backend.mu);
+        g_backend.script = cont;
+    }
+    const auto forced = request(
+        port, "/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":false,"tools":)" + tool_spec +
+            R"(,"tool_choice":{"type":"function","function":{"name":"f"}}})");
+    check(status_of(forced) == "HTTP/1.1 200 OK" && has(body_of(forced), R"("name":"f")") && has(body_of(forced), R"(\"x\":7)"),
+          fam + ": forced tool_choice prefill completes XML tool call", forced);
+    check(metric(port, "xe_serve_requests_failed_total") == 0.0, fam + ": nothing counted as a backend failure");
 }
 
 // --- a thinking budget is applied or refused before any header, never ignored ------------------------
@@ -1446,7 +1480,9 @@ int main() {
         const int merged = add_vocab("AB");
         NemotronIds id{};
         for (auto [name, slot] : {std::pair<const char*, int*>{"<|im_start|>", &id.im_start}, {"<|im_end|>", &id.im_end},
-                                  {"<think>", &id.think}, {"</think>", &id.think_end}}) {
+                                  {"<think>", &id.think}, {"</think>", &id.think_end},
+                                  {"<tool_call>", &id.tool_call}, {"</tool_call>", &id.tool_call_end},
+                                  {"<tool_response>", &id.tool_resp}, {"</tool_response>", &id.tool_resp_end}}) {
             *slot = add_vocab(name);
             added += (added.empty() ? "" : ",") + std::string(R"({"id":)") + std::to_string(*slot) + R"(,"content":")" + name +
                      R"(","special":false})";
@@ -1456,14 +1492,18 @@ int main() {
         Tokenizer nh;
         assert(nh.load(dir.string()));
         std::filesystem::remove_all(dir);
-        HttpServerConfig cfg;
-        cfg.model_family = "nemotron_h";
-        cfg.thinking_budget_enforced = true; // as the NemotronH serve path in src/main.cpp
-        with_server(nh, cfg, [&](int port) {
-            test_nemotron_h(port, nh, id);
-            g_backend.reset();
-            test_stop_logprobs(port, id.think_end, merged);
-        });
+        for (bool is_cascade3 : {false, true}) {
+            HttpServerConfig cfg;
+            cfg.model_family = is_cascade3 ? "nemotron_h_cascade3" : "nemotron_h";
+            cfg.thinking_budget_enforced = true; // as the NemotronH serve path in src/main.cpp
+            with_server(nh, cfg, [&](int port) {
+                test_nemotron_h(port, nh, id, is_cascade3);
+                if (!is_cascade3) {
+                    g_backend.reset();
+                    test_stop_logprobs(port, id.think_end, merged);
+                }
+            });
+        }
     }
 
     {

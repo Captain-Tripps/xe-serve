@@ -56,6 +56,8 @@
 #include "deepseek_v41_model.hpp"
 #include "glm5_next_engine.hpp"
 #include "nemochonk_model.hpp"
+#include "muse_glimmer_model.hpp"
+#include "muse_glimmer_vision.hpp"
 #include "glm5_spec.hpp"
 #include "lineage_prefix_cache.hpp"
 #include "cli_config.hpp"
@@ -7286,6 +7288,7 @@ static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const st
 using Glm5LineageCache = xe2::LineagePrefixCache<xe2::Glm5NextPipeline::PrefixSnap>;
 using DsLineageCache = xe2::LineagePrefixCache<xe2::DeepseekV41Pipeline::PrefixSnap>;
 using NcLineageCache = xe2::LineagePrefixCache<xe2::NemoChonkPipeline::PrefixSnap>;
+using MuseLineageCache = xe2::LineagePrefixCache<xe2::MuseGlimmerPipeline::PrefixSnap>;
 
 // Mistral 5 / NemoChonk session (Nano 95B-A7B & Flash 422B-A24B): lineage prefix cache + Depth-3 MoE MTP
 // (exact greedy ndiff=0 and lossless sampled rejection sampling via glm5_spec_decode).
@@ -7605,6 +7608,315 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         const std::string tstats = pipe.tier_stats();
         if (!tstats.empty() && tstats.find("vram=") != std::string::npos) {
             std::printf("[tiers] %s\n", tstats.c_str());
+        }
+        if (io.print_tokens) {
+            std::printf("[tokens]");
+            for (int t : gen) std::printf(" %d", t);
+            std::printf("\n");
+        }
+    }
+    return 0;
+}
+
+// Pair encoded Muse Glimmer images 1:1 with contiguous <|patch|> runs in `prompt` (fail-closed on any mismatch).
+static xe2::MuseGlimmerVisionContext align_muse_glimmer_vision_spans(
+    int patch_id,
+    const std::vector<int>& prompt,
+    const std::vector<xe2::MuseGlimmerImageInput>& encoded) {
+    xe2::MuseGlimmerVisionContext vctx;
+    if (encoded.empty()) return vctx;
+    size_t img_idx = 0;
+    for (size_t pos = 0; pos < prompt.size();) {
+        if (prompt[pos] != patch_id) {
+            ++pos;
+            continue;
+        }
+        size_t run_end = pos;
+        while (run_end < prompt.size() && prompt[run_end] == patch_id) ++run_end;
+        const int run_len = (int)(run_end - pos);
+        if (img_idx >= encoded.size()) {
+            throw std::runtime_error("Muse Glimmer vision alignment failed: more <|patch|> runs in prompt than images (" +
+                                     std::to_string(encoded.size()) + ")");
+        }
+        const auto& enc = encoded[img_idx];
+        if (run_len != enc.num_tokens) {
+            throw std::runtime_error("Muse Glimmer vision alignment failed for image " + std::to_string(img_idx) +
+                                     ": prompt has " + std::to_string(run_len) +
+                                     " <|patch|> tokens but encoder produced " + std::to_string(enc.num_tokens));
+        }
+        vctx.spans.push_back({(int)pos, enc.num_tokens, enc.embeds_bf16.data()});
+        ++img_idx;
+        pos = run_end;
+    }
+    if (img_idx != encoded.size()) {
+        throw std::runtime_error("Muse Glimmer vision alignment failed: prompt has " + std::to_string(img_idx) +
+                                 " <|patch|> runs for " + std::to_string(encoded.size()) + " images");
+    }
+    return vctx;
+}
+
+static xe2::MuseGlimmerVisionContext build_muse_glimmer_vision_context(
+    xe2::MuseGlimmerVisionEncoder* encoder,
+    const std::vector<int>& prompt,
+    const std::vector<RequestImage>& images,
+    std::vector<xe2::MuseGlimmerImageInput>& encoded_storage) {
+    encoded_storage.clear();
+    if (images.empty()) return {};
+    if (!encoder) {
+        throw std::runtime_error("Multimodal request received but Muse Glimmer vision encoder is not loaded");
+    }
+    encoded_storage.reserve(images.size());
+    const size_t hidden = (size_t)encoder->out_hidden_size();
+    for (size_t i = 0; i < images.size(); ++i) {
+        auto enc = encoder->encode_image(images[i].bytes.data(), images[i].bytes.size());
+        if (enc.num_tokens <= 0 || enc.embeds_bf16.size() != (size_t)enc.num_tokens * hidden) {
+            throw std::runtime_error("Muse Glimmer vision encode produced invalid embedding shape for image " +
+                                     std::to_string(i));
+        }
+        encoded_storage.push_back(std::move(enc));
+    }
+    return align_muse_glimmer_vision_spans(encoder->image_token_id(), prompt, encoded_storage);
+}
+
+// Meta Muse Glimmer 1.5 session (30B dense hybrid SWA-2048/Global-NoPE + DFlash-2 assistant):
+// lineage prefix caching (ndiff=0), GPU Top-64 exact sampling, ThinkingBudget, native vision, and DFlash-2 K=1..15.
+static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
+                                    const std::vector<int>& prompt,
+                                    int max_tokens,
+                                    int dflash_k,
+                                    int prefill_chunk,
+                                    bool stop_on_eos,
+                                    const std::set<int>& eos_ids,
+                                    const xe2::SamplingParams& sp,
+                                    const std::string& dump_logits_path,
+                                    const SessionIO& io = {},
+                                    MuseLineageCache* prefix_cache = nullptr,
+                                    int system_prefix_tokens = 0,
+                                    int think_open_id = -1,
+                                    const xe2::MuseGlimmerVisionContext* vision = nullptr) {
+    auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
+    const int vocab = pipe.config().vocab_size;
+    const int max_seq = pipe.max_seq_len();
+    const int n_prompt = (int)prompt.size();
+    if (n_prompt < 1 || n_prompt >= max_seq) {
+        throw std::runtime_error("muse_glimmer: prompt must be 1.." + std::to_string(max_seq - 1) + " tokens");
+    }
+    const bool has_vision = (vision != nullptr && vision->active());
+    if (has_vision) {
+        // Different images of the same resolution share identical <|patch|> token IDs; bypass and invalidate
+        // lineage prefix caching so KV from one image is never restored for another image or text turn.
+        if (prefix_cache && prefix_cache->enabled()) prefix_cache->invalidate_all();
+        prefix_cache = nullptr;
+        pipe.reset();
+    }
+    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
+    const bool want_logits = do_sample || !dump_logits_path.empty();
+    const bool spec_on = (dflash_k > 0) && pipe.has_dflash() &&
+                         !io.structured && !io.thinking_budget &&
+                         !sp.reports_logprobs() && !sp.has_penalties() &&
+                         sp.suppressed_token_id < 0;
+
+    xe2::Sampler sampler(sp, prompt);
+    std::vector<float> logits;
+    auto t0 = std::chrono::steady_clock::now();
+
+    int cached_tokens = 0;
+    int miss_pos = -1;
+    std::string miss_reason;
+    PrefixCacheResult pc_res = (prefix_cache && prefix_cache->enabled()) ? PrefixCacheResult::Miss : PrefixCacheResult::Disabled;
+    bool cache_committed = false;
+    struct CacheFailClosed {
+        MuseLineageCache* pc;
+        bool* ok;
+        ~CacheFailClosed() {
+            if (pc && !(*ok)) pc->invalidate_all();
+        }
+    } cache_guard{prefix_cache, &cache_committed};
+
+    if (prefix_cache && prefix_cache->enabled()) {
+        xe2::MuseGlimmerPipeline::PrefixSnap snap;
+        auto m = prefix_cache->match_and_prepare(prompt, spec_on, &snap);
+        cached_tokens = m.matched_len;
+        miss_pos = m.miss_pos;
+        miss_reason = m.miss_reason;
+        if (m.kind == MuseLineageCache::MatchKind::Live) {
+            pc_res = PrefixCacheResult::Live;
+        } else if (m.kind == MuseLineageCache::MatchKind::Snapshot) {
+            pipe.restore_prefix_snapshot(snap);
+            pc_res = PrefixCacheResult::Snapshot;
+        } else {
+            pipe.reset_kv();
+        }
+    }
+
+    const std::vector<int32_t> p32(prompt.begin(), prompt.end());
+    auto abort_cb = [&]() { return io.should_abort(); };
+    const xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
+        prompt, cached_tokens, system_prefix_tokens, think_open_id,
+        prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0);
+    int cur_pos = cached_tokens;
+    auto run_checkpoint_seg = [&](int target_pos) -> bool {
+        if (target_pos <= cur_pos) return true;
+        std::vector<int32_t> sub(p32.begin(), p32.begin() + target_pos);
+        const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, spec_on, abort_cb, /*skip_output=*/true,
+                                         has_vision ? vision : nullptr);
+        if (rc < 0 && io.should_abort()) return false;
+        auto snap = pipe.capture_prefix_snapshot();
+        const uint64_t sb = snap.bytes();
+        prefix_cache->record_checkpoint(std::vector<int>(prompt.begin(), prompt.begin() + target_pos),
+                                        spec_on, sb, std::move(snap));
+        cur_pos = target_pos;
+        return true;
+    };
+    if (bp.system_pos > cur_pos && !run_checkpoint_seg(bp.system_pos)) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
+    if (bp.pre_think_pos > cur_pos && !run_checkpoint_seg(bp.pre_think_pos)) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
+    int tok = pipe.prefill_from(p32, cur_pos, prefill_chunk, want_logits ? &logits : nullptr,
+                                spec_on, abort_cb, /*skip_output=*/false,
+                                has_vision ? vision : nullptr);
+    if (tok < 0 && io.should_abort()) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
+    if (bp.capture_prompt_end) {
+        auto snap = pipe.capture_prefix_snapshot();
+        const uint64_t sb = snap.bytes();
+        prefix_cache->record_checkpoint(prompt, spec_on, sb, std::move(snap));
+    }
+    tok = budgeted_token(io, [&] {
+        return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
+                         : tok;
+    });
+    const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!dump_logits_path.empty()) {
+        std::ofstream ofs(dump_logits_path, std::ios::binary);
+        if (!ofs) throw std::runtime_error("Cannot open --dump-logits file: " + dump_logits_path);
+        ofs.write(reinterpret_cast<const char*>(logits.data()), (size_t)vocab * sizeof(float));
+        if (!io.quiet) std::printf("[dump] Wrote %d FP32 logits to %s\n", vocab, dump_logits_path.c_str());
+    }
+    if (!io.quiet) {
+        std::printf("[sampling] temp=%.2f top_p=%.2f min_p=%.4f top_k=%d seed=%llu (%s)\n", sp.temperature, sp.top_p,
+                    sp.min_p, sp.top_k, (unsigned long long)sp.seed, do_sample ? "sampled" : "greedy");
+        std::printf("[prefill] %d tokens (%d cached) in %.2f ms (%.1f tok/s), first_tok=%d\n", n_prompt, cached_tokens,
+                    prefill_ms, std::max(1, n_prompt - cached_tokens) * 1000.0 / std::max(0.001, prefill_ms), tok);
+    }
+    std::vector<int> gen{tok};
+    std::vector<int> kv_tokens(prompt.begin(), prompt.end());
+    bool hit_eos = false;
+    emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
+    int pos = n_prompt;
+    auto t1 = std::chrono::steady_clock::now();
+    int steps = 0;
+    int spec_drafted = 0, spec_accepted = 0, spec_rounds = 0;
+
+    // Exact GPU Top-64 / Min-P sampling certificate (zero full-vocab D2H; exact fallback).
+    const bool gpu_topk_eligible = do_sample && !io.structured && !io.thinking_budget &&
+                                   !sp.has_penalties() && !sp.reports_logprobs() &&
+                                   sp.suppressed_token_id < 0 && sp.temperature > 0.0f &&
+                                   ((sp.top_k > 0 && sp.top_k <= xe2::MuseGlimmerTopKRow::kShardK) || sp.min_p > 0.0f);
+    auto topk_row_is_exact = [&](const xe2::MuseGlimmerTopKRow& row) -> bool {
+        if (!gpu_topk_eligible || row.count <= 0) return false;
+        if (sp.top_k > 0 && sp.top_k <= xe2::MuseGlimmerTopKRow::kShardK) return true;
+        float mx = -std::numeric_limits<float>::infinity();
+        for (int i = 0; i < row.count; ++i) {
+            if (std::isfinite(row.val[i]) && row.val[i] > mx) mx = row.val[i];
+        }
+        if (!std::isfinite(mx) || !std::isfinite(row.tail_bound)) return false;
+        const float cutoff = mx - 30.0f * sp.temperature;
+        const float thresh = std::max(cutoff, mx + sp.temperature * std::log(sp.min_p));
+        return row.tail_bound < thresh;
+    };
+
+    if (spec_on) {
+        xe2::SpecBackoffConfig bcfg = xe2::SpecAdaptiveBackoff::default_config();
+        if (dflash_k >= 4) {
+            // Muse Glimmer DFlash-2 blocks (K=4..15): even 1 accepted draft (2.0 tok/step) beats serial.
+            bcfg.collapse_rate = 0.04;
+            bcfg.recover_rate = 0.065;
+        }
+        xe2::SpecAdaptiveBackoff backoff(bcfg);
+        while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
+            if (io.should_abort()) { hit_eos = true; break; }
+            const int prev_tok = tok;
+            const int k_cap = std::min({dflash_k, max_tokens - (int)gen.size() - 1, max_seq - pos - 1});
+            xe2::MuseSpecStepResult step = pipe.dflash_spec_step(
+                prev_tok, pos, std::max(0, k_cap), (int)gen.size(), max_tokens,
+                stop_on_eos, eos_ids, sp, sampler, backoff);
+            ++steps;
+            if (step.used_draft) {
+                ++spec_rounds;
+                spec_drafted += step.drafted;
+                spec_accepted += step.accepted;
+            }
+            if (step.emitted.empty()) break;
+            kv_tokens.push_back(prev_tok);
+            for (int i = 0; i < (int)step.emitted.size(); ++i) {
+                const int et = step.emitted[(size_t)i];
+                if (i + 1 < step.n_commit) kv_tokens.push_back(et);
+                gen.push_back(et);
+                emit_token_if_cb(io, et, hit_eos, is_eos(et), stop_on_eos, nullptr);
+                if (hit_eos || (int)gen.size() >= max_tokens) break;
+            }
+            if ((int)kv_tokens.size() < pos + step.n_commit) {
+                pipe.rollback_kv((int)kv_tokens.size());
+            }
+            pos = (int)kv_tokens.size();
+            tok = gen.back();
+        }
+    } else {
+        std::vector<xe2::MuseGlimmerTopKRow> tk_rows;
+        while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
+            if (io.should_abort()) { hit_eos = true; break; }
+            const int prev = tok;
+            if (gpu_topk_eligible) {
+                pipe.forward_topk({(int32_t)tok}, pos, false, tk_rows);
+                kv_tokens.push_back(prev);
+                if (!tk_rows.empty() && topk_row_is_exact(tk_rows[0])) {
+                    tok = sampler.sample_from_topk(tk_rows[0].val, tk_rows[0].idx, tk_rows[0].count, sp);
+                } else {
+                    pipe.read_last_logits_row(0, logits);
+                    tok = sampler.sample_one(logits.data(), vocab, sp);
+                }
+            } else {
+                tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
+                kv_tokens.push_back(prev);
+                tok = budgeted_token(io, [&] {
+                    return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
+                                     : tok;
+                });
+            }
+            ++pos;
+            ++steps;
+            gen.push_back(tok);
+            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
+        }
+    }
+    if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
+        prefix_cache->set_live(std::move(kv_tokens), spec_on);
+        cache_committed = true;
+    }
+    const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    const int gen_after_first = (int)gen.size() - 1;
+    const double tok_s = gen_after_first > 0 && dec_ms > 0.0 ? gen_after_first * 1000.0 / dec_ms : 0.0;
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, spec_drafted, spec_accepted,
+               cached_tokens, spec_rounds);
+    if (io.stats) {
+        io.stats->prefix_result = pc_res;
+        io.stats->cache_miss_pos = miss_pos;
+        io.stats->cache_miss_reason = miss_reason;
+    }
+    if (!io.quiet) {
+        std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s\n", gen_after_first, steps, dec_ms, tok_s);
+        if (spec_on && spec_rounds > 0) {
+            const double acc_pct = spec_drafted > 0 ? 100.0 * (double)spec_accepted / (double)spec_drafted : 0.0;
+            const double avg_len = 1.0 + (double)spec_accepted / (double)spec_rounds;
+            std::printf("[dflash-2] rounds=%d drafted=%d accepted=%d (%.1f%%, %.2f tok/step) | %s\n",
+                        spec_rounds, spec_drafted, spec_accepted, acc_pct, avg_len, pipe.dflash_stats().c_str());
         }
         if (io.print_tokens) {
             std::printf("[tokens]");
@@ -9505,6 +9817,7 @@ static int run_main(int argc, char** original_argv) {
     const bool dsv41_type = (model_type == "deepseek_v41" || model_type == "deepseek_v41_text");
     const bool glm5_type = (model_type == "glm5_next" || model_type == "glm5_next_text");
     const bool nemochonk_type = (model_type == "nemochonk");
+    const bool muse_glimmer_type = (model_type == "muse_glimmer" || model_type == "muse_glimmer_text");
     // XE_GLM5_EP: GLM-5.3's env alias for --ep (XE_DSV41_EP still accepted; --ep flag wins over both).
     if (glm5_type && ep_arg.empty()) {
         const char* ge = std::getenv("XE_GLM5_EP");
@@ -9545,6 +9858,9 @@ static int run_main(int argc, char** original_argv) {
     }
     if (nemochonk_type && (tp_size > 2 || (tp_size > 1 && (ep_size > 1 || (pp_set && pp_size > 1))) || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
         throw std::runtime_error("nemochonk supports --tp 2, --pp N|auto, or --ep 2 (exclusive), batch 1, no --pp-split / --moe-cache-slots / --dflash / --loop");
+    }
+    if (muse_glimmer_type && (tp_size > 2 || (tp_size > 1 && (pp_set && pp_size > 1)) || ep_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || mtp_k > 0 || !pp_split_arg.empty())) {
+        throw std::runtime_error("muse_glimmer supports 1x GPU, --tp 2, or --pp N|auto (exclusive), --dflash [dir], --kv-quant bf16|int4, batch 1, no --ep / --pp-split / --moe-cache-slots / --mtp-k / --loop");
     }
     if (!tool_loop_guard_set) {
         if (const char* ev = std::getenv("XE_TOOL_LOOP_GUARD"); ev && ev[0] != '\0') {
@@ -9786,6 +10102,7 @@ static int run_main(int argc, char** original_argv) {
     const bool llama_dense_type = (model_type == "llama" || model_type == "qwen3");
     const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
     // NemotronH runs on the serial single-GPU engine (src/nemotron_h_model.hpp); refuse what it does not implement.
+    std::string nemotron_chat_family = "nemotron_h";
     if (model_type == "nemotron_h") {
         xe2::NemotronHCliRequest r;
         r.serve = serve_mode;
@@ -9813,15 +10130,20 @@ static int run_main(int argc, char** original_argv) {
         const std::string why = xe2::nemotron_h_cli_refusal(r);
         if (!why.empty()) throw std::runtime_error("nemotron_h: " + why + " (fail-closed)");
         // serve renders every chat request with the C++ copy of the checkpoint's template: refuse a different one.
-        if (serve_mode || !chat_text.empty()) xe2::nemotron_h_check_chat_template(model_dir);
+        if (serve_mode || !chat_text.empty()) {
+            nemotron_chat_family = xe2::nemotron_h_chat_family(xe2::nemotron_h_check_chat_template(model_dir));
+        }
     }
     if (model_type == "inkling2_loop" && prefill_chunk > 2048) {
         throw std::runtime_error("--prefill-chunk > 2048 is not supported on inkling2_loop (engine max_m = 2048)");
     }
-    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && !glm5_type && !nemochonk_type && model_type != "nemotron_h" &&
-        model_type != "inkling2_loop" && prefill_chunk > 128) {
+    if (muse_glimmer_type && prefill_chunk > 4096) {
+        throw std::runtime_error("--prefill-chunk must be in 0..4096 on muse_glimmer (got " + std::to_string(prefill_chunk) + ")");
+    }
+    if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && !glm5_type && !nemochonk_type && !muse_glimmer_type &&
+        model_type != "nemotron_h" && model_type != "inkling2_loop" && prefill_chunk > 128) {
         // Gemma-4 and Llama/Qwen3 validate the chunk in the engine (E4B up to 4096, Gemma-4/Llama EXL3 up to 2048).
-        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4, deepseek_v41, glm53 and nemochonk");
+        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4, deepseek_v41, glm53, nemochonk and muse_glimmer");
     }
     xe2::Q4KvLayout kv_layout = xe2::q4_kv_layout_from_cli(kv_quant_str);
     const xe2::Q4KvQuant kv_quant = kv_layout.asymmetric() ? xe2::Q4KvQuant::Bf16 : kv_layout.k_quant;
@@ -9831,8 +10153,11 @@ static int run_main(int argc, char** original_argv) {
     if (llama_dense_type && (kv_layout.asymmetric() || (kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int8))) {
         throw std::runtime_error("--kv-quant " + kv_quant_str + " is not supported on Llama/Qwen dense models (use int8 or bf16)");
     }
-    if ((kv_layout.asymmetric() || kv_quant != xe2::Q4KvQuant::Bf16) && !qwen4_moe_type && !qwen3_hybrid_type && !llama_dense_type) {
-        throw std::runtime_error("--kv-quant " + kv_quant_str + " is supported on Qwen4 MoE (int8, int4, manifold_2b..5b, k8v4), Qwen3.5/3.8 hybrid (int8) and Llama/Qwen dense (int8) only (got model_type=" + model_type + ")");
+    if (muse_glimmer_type && (kv_layout.asymmetric() || (kv_quant != xe2::Q4KvQuant::Bf16 && kv_quant != xe2::Q4KvQuant::Int4))) {
+        throw std::runtime_error("--kv-quant " + kv_quant_str + " is not supported on muse_glimmer (use bf16 or int4 for QAT fractional_q4 global KV)");
+    }
+    if ((kv_layout.asymmetric() || kv_quant != xe2::Q4KvQuant::Bf16) && !qwen4_moe_type && !qwen3_hybrid_type && !llama_dense_type && !muse_glimmer_type) {
+        throw std::runtime_error("--kv-quant " + kv_quant_str + " is supported on Qwen4 MoE (int8, int4, manifold_2b..5b, k8v4), Qwen3.5/3.8 hybrid (int8), Llama/Qwen dense (int8) and Muse Glimmer (int4) only (got model_type=" + model_type + ")");
     }
     const xe2::Q3KvQuant q3_kv_quant = (kv_quant == xe2::Q4KvQuant::Int8) ? xe2::Q3KvQuant::Int8 : xe2::Q3KvQuant::Bf16;
 
@@ -9894,9 +10219,31 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("Gemma-4 MTP requires --mtp-model <Gemma-4 Assistant directory>");
     }
     if (want_dflash) {
-        if (!qwen4_full_type && !gemma4_type && model_type != "nemotron_h") {
-            std::fprintf(stderr, "Error: --dflash is for Qwen4 MoE, Qwen3.5/3.8 hybrid, dense Gemma-4 and NemotronH (got model_type=%s)\n", model_type.c_str());
+        if (!qwen4_full_type && !gemma4_type && !muse_glimmer_type && model_type != "nemotron_h") {
+            std::fprintf(stderr, "Error: --dflash is for Qwen4 MoE, Qwen3.5/3.8 hybrid, dense Gemma-4, Muse Glimmer 1.5 and NemotronH (got model_type=%s)\n", model_type.c_str());
             return 1;
+        }
+        if (muse_glimmer_type) {
+            if (!dflash_vocab_map.empty()) {
+                std::fprintf(stderr, "Error: --dflash-vocab-map is Qwen4/Qwen3.5-only (Muse Glimmer uses native target lm_head + CandidateSelector)\n");
+                return 1;
+            }
+            if (dflash_dir.empty()) {
+                std::string base = model_dir;
+                while (base.size() > 1 && base.back() == '/') base.pop_back();
+                const std::string sib = base + "-assistant";
+                if (fs::is_directory(sib)) {
+                    dflash_dir = sib;
+                } else {
+                    std::fprintf(stderr, "Error: --dflash on Muse Glimmer needs the assistant directory (e.g. --dflash <model>-assistant)\n");
+                    return 1;
+                }
+            }
+            if (!set_dflash_k) dflash_k = 15;
+            if (dflash_k < 1 || dflash_k > 15) {
+                std::fprintf(stderr, "Error: --dflash-k on Muse Glimmer must be in 1..15 (got %d)\n", dflash_k);
+                return 1;
+            }
         }
         if (gemma4_type && dflash_dir.empty()) {
             std::fprintf(stderr, "Error: --dflash on Gemma-4 needs the drafter directory (e.g. z-lab/gemma4-12B-it-DFlash)\n");
@@ -9927,7 +10274,7 @@ static int run_main(int argc, char** original_argv) {
             }
         }
         if (dflash_dir.empty()) dflash_dir = xe2::addons::resolve_dir("dflash", model_dir);
-        if (!gemma4_type && model_type != "nemotron_h") {
+        if (!gemma4_type && !muse_glimmer_type && model_type != "nemotron_h") {
             // XE_DFLASH_COMPACT_V=0 is the full target head. Do not pick up a sidecar over that.
             // An explicit path or "auto" still loads the map (n_fixed 0 then keeps the whole file).
             const char* compact_env = std::getenv("XE_DFLASH_COMPACT_V");
@@ -10108,7 +10455,7 @@ static int run_main(int argc, char** original_argv) {
             ChatMessage umsg;
             umsg.role = "user";
             umsg.content = chat_text;
-            if (!cli_image_paths.empty()) {
+            if (!cli_image_paths.empty() && !muse_glimmer_type) {
                 xe2::Qwen4VisionConfig vcfg;
                 xe2::vision::load_vision_config_from_dir(model_dir, vcfg);
                 for (const auto& ipath : cli_image_paths) {
@@ -10140,7 +10487,8 @@ static int run_main(int argc, char** original_argv) {
             copt.effort = copt.enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
             copt.effort_explicit = copt.enable_thinking && cli_effort_explicit;
             copt.is_medium_effort = copt.enable_thinking && cli_effort_medium;
-            prompt = tok.encode_chat(model_type, msgs, copt);
+            const std::string& chat_family = (model_type == "nemotron_h") ? nemotron_chat_family : model_type;
+            prompt = tok.encode_chat(chat_family, msgs, copt);
             stop_on_eos = true;
         } else if (!prompt_text.empty()) {
             prompt = tok.encode(prompt_text, false);
@@ -10879,6 +11227,171 @@ static int run_main(int argc, char** original_argv) {
         SessionIO io = make_cli_io(dec);
         int rc = run_nemochonk_session(pipe, prompt, max_tokens, eff_mtp_k, prefill_chunk, stop_on_eos, eos_ids, sp,
                                        dump_logits_path, io);
+        finish_cli_io(dec);
+        return rc;
+    }
+    if (muse_glimmer_type) {
+        xe2::MuseGlimmerPipelineOptions po;
+        po.force_spirv = force_spirv;
+        po.tp = tp_size;
+        if (tp_size > 1) {
+            po.pp = 1;
+        } else {
+            if (pp_auto) po.pp = 0;
+            else if (pp_set) po.pp = pp_size;
+            else po.pp = 1;
+        }
+        po.devices = selected;
+        po.model.kernel_dir = kernel_dir;
+        po.model.max_seq_len = max_seq;
+        po.model.kv_quant = (kv_quant == xe2::Q4KvQuant::Int4) ? xe2::MuseKvQuant::Q4 : xe2::MuseKvQuant::BF16;
+        if (want_dflash && !dflash_dir.empty()) {
+            po.model.dflash_dir = dflash_dir;
+            po.model.dflash_k = dflash_k;
+        }
+        xe2::MuseGlimmerPipeline pipe(model_dir, po);
+        const int eff_dflash_k = pipe.has_dflash() ? std::min(dflash_k, pipe.dflash_max_k()) : 0;
+        std::printf("[muse_glimmer] %s | dflash_k=%d\n", pipe.describe().c_str(), eff_dflash_k);
+        if (!vision_path.empty()) {
+            throw std::runtime_error("Fail-closed: muse_glimmer loads embedded vision weights from --model; separate --vision <path> is not supported");
+        }
+        std::unique_ptr<xe2::MuseGlimmerVisionEncoder> mg_vision;
+        int mg_vision_vram_mib = 0;
+        if (no_vision) {
+            std::printf("[MuseVision] Disabled (--no-vision)\n");
+        } else if (xe2::MuseGlimmerVisionEncoder::has_vision_weights(model_dir)) {
+            mg_vision = std::make_unique<xe2::MuseGlimmerVisionEncoder>(pipe.primary_runtime(), kernel_dir, model_dir);
+            if (mg_vision->out_hidden_size() != pipe.config().hidden_size) {
+                throw std::runtime_error("Fail-closed: Muse Glimmer vision out_hidden_size (" +
+                                         std::to_string(mg_vision->out_hidden_size()) +
+                                         ") does not match decoder hidden_size (" +
+                                         std::to_string(pipe.config().hidden_size) + ")");
+            }
+            const size_t vis_bytes = mg_vision->weight_vram_bytes();
+            mg_vision_vram_mib = (int)std::lround((double)vis_bytes / (1024.0 * 1024.0));
+            std::printf("[MuseVision] Enabled: 50L ViT + adapter + proj (%.2f GiB VRAM, image_token_id=%d)\n",
+                        (double)vis_bytes / 1073741824.0, mg_vision->image_token_id());
+        } else {
+            if (want_vision || !cli_image_paths.empty()) {
+                throw std::runtime_error("Fail-closed: --vision / --image requested on muse_glimmer but checkpoint has no vision weights");
+            }
+            std::printf("[MuseVision] No vision weights in checkpoint (text-only)\n");
+        }
+        if (!cli_image_paths.empty() && !mg_vision) {
+            throw std::runtime_error("Fail-closed: --image on muse_glimmer requires the vision encoder (remove --no-vision)");
+        }
+        if (serve_mode) {
+            HttpServerConfig hc;
+            hc.host = host;
+            hc.port = port;
+            hc.cors_origin = cors_origin;
+            hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
+            hc.model_family = model_type;
+            hc.device_name = (pipe.tp2() ? "tp2 x" : "pipeline x") + std::to_string(pipe.num_stages());
+            hc.max_seq = pipe.max_seq_len();
+            hc.default_max_tokens = default_max_tokens;
+            hc.compact_threshold = compact_threshold;
+            hc.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
+            hc.sse_keep_alive_interval = sse_keep_alive_interval;
+            hc.header_timeout_seconds = header_timeout_s;
+            hc.keep_alive_idle_seconds = keep_alive_timeout_s;
+            hc.request_timeout_seconds = request_timeout_s;
+            hc.default_sampling = sp;
+            hc.model_card_top_k = model_card_top_k;
+            hc.default_thinking = enable_thinking;
+            hc.default_reasoning_effort = enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+            hc.default_effort_explicit = hc.default_thinking && cli_effort_explicit;
+            hc.default_effort_medium = hc.default_thinking && cli_effort_medium;
+            hc.default_thinking_token_budget = thinking_token_budget;
+            hc.default_thinking_budget_message = thinking_budget_message;
+            hc.thinking_budget_enforced = true;
+            hc.api_key = api_key;
+            hc.idle_exit_seconds = idle_exit_seconds;
+            hc.version = XE_SERVE_VERSION;
+            hc.drafter = eff_dflash_k > 0 ? "dflash2" : "none";
+            hc.vision = (mg_vision != nullptr);
+            hc.vision_vram_mib = mg_vision_vram_mib;
+            if (mg_vision) {
+                xe2::MuseGlimmerVisionEncoder* vp = mg_vision.get();
+                hc.vision_probe = [vp](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) {
+                    return vp->probe_image(b, n, gh, gw, nt, e);
+                };
+            }
+            const uint64_t mg_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
+            MuseLineageCache mg_pc(prefix_cache_enabled, mg_pc_budget);
+            hc.prefix_cache = mg_pc.enabled();
+            hc.prefix_cache_bytes = [&mg_pc] { return mg_pc.cur_bytes(); };
+            const int mg_think_open = tok.reasoning_block(model_type).open_id;
+            std::printf("[prefix-cache] %s (%s)\n",
+                        mg_pc.enabled() ? "enabled" : "disabled",
+                        mg_pc.enabled()
+                            ? (mg_pc.max_bytes() > 0
+                                   ? ("lineage live-slot + checkpoint host budget=" + std::to_string(mg_pc.max_bytes() >> 20) + " MiB").c_str()
+                                   : "lineage live-slot only, checkpoint budget=0 MiB")
+                            : "--no-prefix-cache");
+            return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                GenerateStats st;
+                SessionIO io = make_server_io(req, std::move(cb), st);
+                std::vector<xe2::MuseGlimmerImageInput> req_mg_encoded;
+                xe2::MuseGlimmerVisionContext req_vctx;
+                if (!req.images.empty()) {
+                    req_vctx = build_muse_glimmer_vision_context(
+                        mg_vision.get(), req.prompt_ids, req.images, req_mg_encoded);
+                }
+                const bool has_vis = req_vctx.active();
+                if (has_vis && mg_pc.enabled()) {
+                    mg_pc.invalidate_all();
+                }
+                run_muse_glimmer_session(pipe, req.prompt_ids, req.max_tokens, eff_dflash_k, prefill_chunk,
+                                         req.stop_on_eos, eos_ids, req.sampling, "", io,
+                                         (!has_vis && mg_pc.enabled()) ? &mg_pc : nullptr,
+                                         req.system_prefix_tokens, mg_think_open,
+                                         has_vis ? &req_vctx : nullptr);
+                return st;
+            });
+        }
+        std::vector<xe2::MuseGlimmerImageInput> cli_mg_encoded;
+        xe2::MuseGlimmerVisionContext cli_vctx;
+        if (!cli_image_paths.empty()) {
+            if (chat_text.empty()) {
+                throw std::runtime_error("Fail-closed: --image on muse_glimmer requires --chat <text>");
+            }
+            std::vector<ChatMessage> msgs;
+            if (!system_text.empty()) msgs.push_back({"system", system_text, ""});
+            ChatMessage umsg;
+            umsg.role = "user";
+            umsg.content = chat_text;
+            cli_mg_encoded.reserve(cli_image_paths.size());
+            const size_t hidden = (size_t)mg_vision->out_hidden_size();
+            for (const auto& ipath : cli_image_paths) {
+                auto enc = mg_vision->encode_image_file(ipath);
+                if (enc.num_tokens <= 0 || enc.embeds_bf16.size() != (size_t)enc.num_tokens * hidden) {
+                    throw std::runtime_error("Muse Glimmer vision encode produced invalid embedding shape for --image " + ipath);
+                }
+                umsg.parts.push_back({ChatContentPart::Kind::Image, "", enc.num_tokens});
+                cli_mg_encoded.push_back(std::move(enc));
+            }
+            umsg.parts.push_back({ChatContentPart::Kind::Text, chat_text, 0});
+            msgs.push_back(std::move(umsg));
+            ChatTemplateOptions copt;
+            copt.add_generation_prompt = true;
+            copt.enable_thinking = enable_thinking;
+            copt.effort = copt.enable_thinking ? default_reasoning_effort : ThinkEffort::Off;
+            copt.effort_explicit = copt.enable_thinking && cli_effort_explicit;
+            copt.is_medium_effort = copt.enable_thinking && cli_effort_medium;
+            prompt = tok.encode_chat(model_type, msgs, copt);
+            stop_on_eos = true;
+            if ((int)prompt.size() >= max_seq) {
+                throw std::runtime_error("Prompt length " + std::to_string(prompt.size()) +
+                                         " >= max_seq " + std::to_string(max_seq));
+            }
+            cli_vctx = align_muse_glimmer_vision_spans(mg_vision->image_token_id(), prompt, cli_mg_encoded);
+        }
+        Tokenizer::StreamDecoder* dec = nullptr;
+        SessionIO io = make_cli_io(dec);
+        int rc = run_muse_glimmer_session(pipe, prompt, max_tokens, eff_dflash_k, prefill_chunk, stop_on_eos, eos_ids, sp,
+                                          dump_logits_path, io, nullptr, 0, -1,
+                                          cli_vctx.active() ? &cli_vctx : nullptr);
         finish_cli_io(dec);
         return rc;
     }
@@ -11728,6 +12241,7 @@ static int run_main(int argc, char** original_argv) {
                 drafter = std::make_unique<xe2::NemotronHDFlashDrafter>(engine, kernel_dir, dflash_dir);
             }
             auto hcfg = make_http_cfg(engine.max_seq_);
+            hcfg.model_family = nemotron_chat_family;
             xe2::NemotronHCache cache(prefix_cache_enabled && !drafter && prefix_cache_mb != 0,
                                       prefix_cache_mb < 0 ? (512ULL << 20) : uint64_t(prefix_cache_mb) << 20);
             std::atomic<uint64_t> cache_bytes{0};

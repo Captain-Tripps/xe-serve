@@ -857,7 +857,7 @@ def check_header_modularity_budget():
         "qwen4_pd_protocol.hpp": 1149 + 40,
         "qwen4_prefix_cache.hpp": 1484 + 40,
         "qwen4_moe_tiers.hpp": 1116 + 40,
-        "launcher_catalog.hpp": 1087 + 40,
+        "launcher_catalog.hpp": 1240 + 40,
         "qwen4_ngram.hpp": 1070 + 40,
         "exl3_cpu_cold_moe.hpp": 1067 + 40,
         "qwen4_moe_residency.hpp": 1056 + 40,

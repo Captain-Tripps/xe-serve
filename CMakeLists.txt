@@ -118,6 +118,8 @@ add_executable(xe-serve
     src/glm5_next_engine.cpp
     src/glm5_next_model.cpp
     src/nemochonk_model.cpp
+    src/muse_glimmer_model.cpp
+    src/muse_glimmer_vision.cpp
     src/gemma4_model.cpp
     src/qwen3_hybrid_model.cpp
     src/nemotron_h_model.cpp

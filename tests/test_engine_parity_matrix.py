@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 xe-serve contributors
 
-"""G5: Universal 9-engine feature parity matrix CI gate.
+"""G5: Universal 10-engine feature parity matrix CI gate.
 
 Inspects every model engine registered in CMakeLists.txt against the universal
 AGENTS.md engine-wide contracts so no new or updated engine can silently omit
@@ -22,8 +22,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# All 9 production model engines and their primary source / session bindings.
+# All 10 production model engines and their primary source / session bindings.
 ENGINES = {
+    "muse_glimmer": {
+        "tus": ("src/muse_glimmer_model.cpp",),
+        "files": (
+            "src/muse_glimmer_model.cpp",
+            "src/muse_glimmer_model.hpp",
+            "src/muse_glimmer_config.hpp",
+            "src/muse_glimmer_vision.cpp",
+        ),
+        "sessions": ("run_muse_glimmer_session",),
+        "tok_family": "muse_glimmer",
+    },
     "qwen4": {
         "tus": ("src/qwen4_model.cpp",),
         "files": (
@@ -133,10 +144,6 @@ CONTRACTS = (
 # Explicit, documented waivers for capabilities not yet implemented on specific engines.
 # Stale waivers (where the capability now passes) fail the gate so this map only shrinks.
 WAIVERS = {
-    ("nemotron_h", "tool_calling"): (
-        "Tokenizer::supports_tool_calling() explicitly refuses nemotron_h fail-closed until "
-        "XML tool_call chat_template parity lands."
-    ),
     ("inkling2", "prefix_cache"): (
         "Inkling-2 looped recurrent stack-state prefix caching is not yet wired."
     ),
@@ -318,7 +325,7 @@ def main() -> int:
         return 1
 
     print(
-        f"[PASS] G5 9-engine universal feature parity matrix "
+        f"[PASS] G5 10-engine universal feature parity matrix "
         f"({len(ENGINES)} engines x {len(CONTRACTS)} contracts, {len(WAIVERS)} explicit waiver(s), 0 regressions)"
     )
     return 0

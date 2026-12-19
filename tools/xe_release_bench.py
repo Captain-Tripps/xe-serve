@@ -1285,6 +1285,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     is_dsv41 = model_type.startswith("deepseek_v41")
     is_glm53 = model_type.startswith(("glm5_next", "glm53"))
     is_nemochonk = model_type.startswith(("nemochonk", "mistral5", "mistral_large5"))
+    is_muse_glimmer = model_type.startswith("muse_glimmer")
     extra_tokens = (args.extra_args or "").split()
     extra_flags = {t.split("=", 1)[0] for t in extra_tokens}  # "--tp=2" is the flag "--tp"
     mtp_weights = getattr(args, "mtp_weights", "") or ""
@@ -1337,7 +1338,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     )
     multi_slot = (model_type in ("qwen4_moe", "qwen4", "qwen4_exp", "qwen4_exp_text")) or dense_multi_slot
     multi_slot_prefix = multi_slot and model_type != "inkling2_loop" and "--no-prefix-cache" not in extra_flags
-    if pipeline and args.dflash:
+    if pipeline and args.dflash and not is_muse_glimmer:
         print("ERROR: --dflash cannot be used with pipeline parallelism", file=sys.stderr)
         return 2
     if engram_dirs and not is_dsv41:
@@ -1608,6 +1609,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     long_prompt = make_long_prompt(long_toks)
     if auto_pipeline_family or ep > 1:
         scenarios["S4a_long_int8_kv"] = {"status": "unsupported", "note": "engine does not support --kv-quant int8"}
+    elif is_muse_glimmer:
+        scenarios["S4a_long_int8_kv"] = {
+            "status": "unsupported",
+            "note": "Muse Glimmer uses --kv-quant bf16|int4 (no --kv-quant int8)",
+        }
     else:
         print(f"[S4a] Long-context ({long_toks} tok) INT8 KV...", flush=True)
         s4_i8 = run_cli_scenario(
@@ -1744,6 +1750,35 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         if auto_pipeline_family:
             pass  # S7_prefix_cache_return already measured over live HTTP serve (Turn-1 -> Turn-2 LineagePrefixCache)
+        elif is_muse_glimmer and "--no-prefix-cache" not in extra_flags:
+            print("[S7] Live HTTP serve Muse Glimmer Turn-1 cold -> Turn-2 LineagePrefixCache...", flush=True)
+            mg_extra = ["--max-seq", str(max_seq)]
+            mg_drafter = "none"
+            if args.dflash:
+                mg_extra += ["--dflash", args.dflash, "--dflash-k", str(args.dflash_k)]
+                mg_drafter = f"dflash_k{args.dflash_k}"
+            if "--kv-quant" not in extra_flags:
+                mg_extra += ["--kv-quant", "int4"]
+            mg_live = run_live_serve_lineage_scenario(
+                bin_path, base_args, mg_extra, long_toks, max_toks,
+                temp, top_p, top_k, args.seed, drafter_mode=mg_drafter,
+            )
+            if mg_live.get("status") == "ok":
+                scenarios["S7_prefix_cache_return"] = {
+                    "status": "ok",
+                    "mode": "lineage_prefix_cache",
+                    "prompt_tokens": mg_live["prompt_tokens"],
+                    "cached_tokens": mg_live["cached_tokens"],
+                    "cold_ttft_ms": mg_live["cold_ttft_ms"],
+                    "warm_ttft_ms": mg_live["warm_ttft_ms"],
+                    "ttft_speedup_x": mg_live["ttft_speedup_x"],
+                }
+            else:
+                scenarios["S7_prefix_cache_return"] = {
+                    "status": "error",
+                    "error": mg_live.get("error", "live serve lineage failed"),
+                }
+            print(f"     -> cold={mg_live.get('cold_ttft_ms')} ms -> warm={mg_live.get('warm_ttft_ms')} ms ({mg_live.get('ttft_speedup_x')}x)", flush=True)
         elif not multi_slot_prefix:
             scenarios["S7_prefix_cache_return"] = {
                 "status": "unsupported",

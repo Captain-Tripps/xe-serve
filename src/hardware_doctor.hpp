@@ -672,6 +672,7 @@ inline const std::vector<std::string>& required_kernel_stems() {
         "qwen4_multislot", "qwen4_exl3", "qwen4_exl3_decode128", "exl3_dense_prefill_l2",
         "glm5_next_ops", "glm5_next_ops_decode128", "deepseek_v41_ops", "deepseek_v41_ops_decode128",
         "nemochonk_ops", "nemochonk_ops_decode128",
+        "muse_glimmer_ops", "muse_glimmer_ops_decode128",
     };
     return stems;
 }
@@ -783,19 +784,48 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
     known = true;
 
     std::string quant;
+    std::string quant_fmt;
+    auto inspect_quant_obj = [&](const JsonVal& q) {
+        if (q.type != JsonVal::Object) return;
+        if (quant.empty()) quant = str_of(q, "quant_method");
+        if (quant.empty()) quant = str_of(q, "quant_type");
+        if (quant_fmt.empty()) quant_fmt = str_of(q, "format");
+    };
     std::ifstream qf(fs::path(dir) / "quantization_config.json");
     if (qf) {
         std::stringstream qb;
         qb << qf.rdbuf();
         JsonVal q;
-        if (JsonParser::try_parse_strict(qb.str(), q) && q.type == JsonVal::Object) quant = str_of(q, "quant_method");
+        if (JsonParser::try_parse_strict(qb.str(), q)) inspect_quant_obj(q);
+    }
+    if (cfg.has("quantization_config")) inspect_quant_obj(cfg.at("quantization_config"));
+    if (cfg.has("text_config") && cfg.at("text_config").type == JsonVal::Object &&
+        cfg.at("text_config").has("quantization_config")) {
+        inspect_quant_obj(cfg.at("text_config").at("quantization_config"));
     }
     const hwpolicy::Engine eng = hwpolicy::engine_from_model_type(m.model_type);
     if (quant == "exl3") m.format = hwpolicy::ModelFormat::Exl3Mul1;
     else if (quant == "fp8") m.format = hwpolicy::ModelFormat::Fp8;
     else if (quant == "mxfp4") m.format = hwpolicy::ModelFormat::Mxfp4;
-    else if (eng == hwpolicy::Engine::Qwen4Moe) m.format = hwpolicy::ModelFormat::XeBit;   // non-EXL3 Qwen4 checkpoints are XeBit
-    m.moe = eng != hwpolicy::Engine::Other || cfg.has("num_experts") || cfg.has("n_routed_experts") || cfg.has("num_local_experts");
+    else if (quant == "nvfp4" || quant_fmt.find("nvfp4") != std::string::npos) m.format = hwpolicy::ModelFormat::Nvfp4;
+    else if (quant == "fractional_q4" || quant == "int4" || quant == "qat_int4" ||
+             (quant == "compressed-tensors" &&
+              (quant_fmt.find("int") != std::string::npos || quant_fmt.find("pack-quantized") != std::string::npos))) {
+        m.format = hwpolicy::ModelFormat::Int4;
+    } else if (eng == hwpolicy::Engine::Qwen4Moe) {
+        m.format = hwpolicy::ModelFormat::XeBit;   // non-EXL3 Qwen4 checkpoints are XeBit
+    } else if (eng == hwpolicy::Engine::MuseGlimmer && quant.empty()) {
+        std::string dt = str_of(cfg, "torch_dtype");
+        if (dt.empty()) dt = str_of(cfg, "dtype");
+        if (dt.empty() && cfg.has("text_config") && cfg.at("text_config").type == JsonVal::Object) {
+            dt = str_of(cfg.at("text_config"), "torch_dtype");
+            if (dt.empty()) dt = str_of(cfg.at("text_config"), "dtype");
+        }
+        if (dt == "bfloat16" || dt == "bf16") m.format = hwpolicy::ModelFormat::Bf16;
+    }
+    const bool moe_engine = (eng == hwpolicy::Engine::Qwen4Moe || eng == hwpolicy::Engine::DeepSeekV41 ||
+                             eng == hwpolicy::Engine::GlmFlash || eng == hwpolicy::Engine::NemoChonk);
+    m.moe = moe_engine || cfg.has("num_experts") || cfg.has("n_routed_experts") || cfg.has("num_local_experts");
 
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
         if (ent.path().extension() == ".safetensors") m.weights_bytes += fs::file_size(ent.path(), ec);
@@ -1652,7 +1682,7 @@ inline std::string usage() {
            "Diagnoses Intel Arc Battlemage Linux setup pitfalls: xe/i915 driver binding,\n"
            "render-node permissions, displays attached to the inference GPU (#29), PCIe link\n"
            "and Resizable BAR, power/thermal caps, host RAM/mmap/memlock hazards, model-disk\n"
-           "tier/free space/O_DIRECT, and the 99-file xe-serve kernel pack. It also reports CPU ISA,\n"
+           "tier/free space/O_DIRECT, and the xe-serve kernel pack. It also reports CPU ISA,\n"
            "cores, L3, host memory bandwidth, NVMe link generation, the --moe-cpu-cold decision and the\n"
            "recommended launch command for this GPU x RAM x CPU (--model <dir> tailors it to a checkpoint).\n"
            "Exit code is 1 when any check fails, otherwise 0 (warnings included).\n";

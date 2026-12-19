@@ -879,7 +879,7 @@ static Q4MoE load_exl3_moe_proj_tp(L0Runtime& l0, const SafetensorsStore& st, co
     std::vector<uint32_t> st_all((size_t)E * st_words_per_e);
 
     const unsigned hw = std::thread::hardware_concurrency();
-    const int max_thr = std::max(1, (int)std::min(hw ? hw : 4u, 16u) / tp_size);
+    const int max_thr = std::max(1, (int)std::min(hw ? hw : 4u, 16u));
     const int nthr = std::min(E, max_thr);
     std::vector<std::thread> threads;
     threads.reserve((size_t)nthr);
@@ -3204,7 +3204,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         draft_vocab_n_ = std::min(32768, cfg_.vocab_size);
     }
 
-    const int exl3_threads = std::max(1, std::min(16, (int)std::max(1u, std::thread::hardware_concurrency()) / std::max(1, tp_size_)));
+    const int exl3_threads = std::max(1, std::min(16, (int)std::max(1u, std::thread::hardware_concurrency())));
     // Vocab-Parallel target lm_head on GPU (Rank r holds [vocab_start_ .. vocab_start_ + vocab_local_)); last PP stage only
     if (!pp_back()) {
         // no lm_head on this stage
@@ -14084,24 +14084,15 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
         SafetensorsStore shared_st;
         shared_st.open_dir(model_dir);
 
+        // Construct TP ranks sequentially on the shared L0 context: concurrent zeModuleCreate /
+        // zeMemAllocDevice / H2D uploads across two threads sharing one ze_context_handle_t
+        // corrupt rank-1 state under cold-cache lockstep timing on Intel Level-Zero (bmg_g31).
         ranks_.resize(tp_size_);
-        std::exception_ptr load_err = nullptr;
-        std::mutex err_mu;
-        std::vector<std::jthread> loaders;
         for (int r = 0; r < tp_size_; ++r) {
-            loaders.emplace_back([&, r]() {
-                try {
-                    ranks_[r] = std::make_unique<Qwen4Engine>(
-                        *l0s_[r], kernel_dir, model_dir, ngram_path, max_seq, max_batch, r, tp_size_, &shared_st,
-                        xe2::MoeCacheOptions{}, Q4KvLayout::symmetric(kv_quant), 0, -1, kv_unified, kv_pool_bytes, max_decode_batch_);
-                } catch (...) {
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (!load_err) load_err = std::current_exception();
-                }
-            });
+            ranks_[r] = std::make_unique<Qwen4Engine>(
+                *l0s_[r], kernel_dir, model_dir, ngram_path, max_seq, max_batch, r, tp_size_, &shared_st,
+                xe2::MoeCacheOptions{}, Q4KvLayout::symmetric(kv_quant), 0, -1, kv_unified, kv_pool_bytes, max_decode_batch_);
         }
-        for (auto& th : loaders) th.join();
-        if (load_err) std::rethrow_exception(load_err);
 
         if (tp_size_ > 1) {
             Qwen4Engine& root = *ranks_[0];
@@ -16568,27 +16559,14 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
             mo[(size_t)k].host_gb = moe_cache.host_gb * mo[(size_t)k].host_share;
         }
     }
-    // With the routed-expert cache every stage sizes its pinned host mirror from MemAvailable, so the stages load one after
-    // another and each sees the RAM the previous one pinned. Resident weights load in parallel.
-    std::vector<std::thread> loaders;
-    std::exception_ptr load_err = nullptr;
-    std::mutex err_mu;
-    auto load_stage = [&](int s) {
-        try {
-            ranks_[(size_t)s] = std::make_unique<Qwen4Engine>(*l0s_[(size_t)s], kernel_dir, model_dir, ngram_path, max_seq, max_batch,
-                                                              0, 1, nullptr, mo[(size_t)s], Q4KvLayout::symmetric(kv_quant), bounds_[(size_t)s], bounds_[(size_t)s + 1],
-                                                              kv_unified, kv_pool_bytes, max_decode_batch_);
-        } catch (...) {
-            std::lock_guard<std::mutex> lk(err_mu);
-            if (!load_err) load_err = std::current_exception();
-        }
-    };
+    // Construct PP stages sequentially on the shared L0 context: prevents concurrent zeModuleCreate /
+    // zeMemAllocDevice races across threads sharing l0s_[0]->context_, and lets cached-MoE stages
+    // observe the RAM pinned by earlier stages.
     for (int s = 0; s < pp_size_; ++s) {
-        if (moe_cache.enabled) { load_stage(s); if (load_err) break; }
-        else loaders.emplace_back(load_stage, s);
+        ranks_[(size_t)s] = std::make_unique<Qwen4Engine>(*l0s_[(size_t)s], kernel_dir, model_dir, ngram_path, max_seq, max_batch,
+                                                          0, 1, nullptr, mo[(size_t)s], Q4KvLayout::symmetric(kv_quant), bounds_[(size_t)s], bounds_[(size_t)s + 1],
+                                                          kv_unified, kv_pool_bytes, max_decode_batch_);
     }
-    for (auto& th : loaders) th.join();
-    if (load_err) std::rethrow_exception(load_err);
     cfg_ = ranks_[0]->cfg_;
     max_decode_batch_ = ranks_[0]->max_decode_batch_;
     if (!ranks_.back()->pp_back() || bounds_.back() != cfg_.num_layers) {

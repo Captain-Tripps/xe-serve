@@ -1,58 +1,58 @@
 ---
 name: xe-serve-contracts
-description: Mandatory pre-edit and pre-release rules for any xe-serve code, kernel, runtime, or doc change — covering 0-spill gates, DMA/VMEM/RAII safety, ndiff=0 parity, 18 static gates (G1-G8), privacy, roofline floors, and purple-merge PR policy.
+description: Mandatory pre-edit and pre-release rules for any xe-serve code, kernel, runtime, or doc change — covering 0-spill & portable SPIR-V gates, DMA/VMEM/RAII safety, ndiff=0 parity, 18 static gates (G1-G8), privacy, roofline floors, and purple-merge PR policy.
 ---
 
 # xe-serve contracts
 
-> **Jump:** §1 Zero-spill & ABI · §2 Wire & format contracts · §3 DMA, VMEM & C++ RAII safety · §4 Exactness & spec parity · §5 18 static gates (`G1–G8`) · §6 Release & PR rules · §7 New-family roofline gate · §8 Verification ladder
+> **Jump:** §1 Zero-spill & portable SPIR-V · §2 Wire & format contracts · §3 DMA, VMEM & C++ RAII safety · §4 Exactness & spec parity · §5 18 static gates (`G1–G8`) · §6 Release & PR rules · §7 New-family roofline gate · §8 Verification ladder
 
 Core philosophy: **fail closed** (never guess quant/geometry from filenames or shapes), **own the ABI** (`.cl` signatures, C++ launch arity, `KERNEL_STEMS`, and counts move together), **exactness before speed**, **public-clean by default** (zero private paths/hostnames/IPs/BDFs/attribution), and **`1× → N×` `--pp auto` baseline** with strictly opt-in `--moe-cpu-cold`.
 
-## 1. Zero-spill kernel gate (build-time + load-time)
+## 1. Zero-spill & portable SPIR-V kernel gate (build-time + load-time)
 
-- **Dual-SKU `0 B` spill (`./kernels/build_all.sh`):** every dispatched kernel must compile with `0 B` spill on both `bmg_g21` and `bmg_g31`. `parse_stats()` fails closed directly on `.ze_info` schema drift (`per_thread_scratch_size` without `spill_size:` or missing `execution_environment`/`simd_size`).
+- **Dual-SKU `0 B` spill & zero-FP64 SPIR-V (`./kernels/build_all.sh`):** every dispatched kernel must compile with `0 B` spill on both `bmg_g21` and `bmg_g31`, and every `.spv` (`40/40`) must declare zero `OpCapability Float64` (guard AOT-only `double` paths behind `#ifndef XE2_PORTABLE_SPV`). `parse_stats()` fails closed directly on `.ze_info` schema drift (`per_thread_scratch_size` without `spill_size:` or missing `execution_environment`/`simd_size`).
 - **Lean `_decode128` twins (`VER-019`):** prune prefill-only kernels with `-D<MOD>_DECODE128_ONLY`; list every decode-dispatched prefix in `build_all.sh` (never narrow a filter to hide a spill).
-- **Manifest & load-time gate:** keep `install.sh` (`KERNEL_STEMS` / `OPTIONAL_KERNEL_STEMS`) synced with `src/hardware_doctor.hpp` (`tests/test_kernel_manifest.py`), grep `src/` + `tests/` before pruning kernels, and keep `L0Runtime` `zeKernelGetProperties().spillMemSize == 0` active (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
+- **Manifest & load-time gate:** keep `install.sh` (`KERNEL_STEMS` `37` required / `OPTIONAL_KERNEL_STEMS` `3` optional = `111` required / `120` total files) synced with `src/hardware_doctor.hpp` (`tests/test_kernel_manifest.py`), grep `src/` + `tests/` before pruning kernels, and keep `L0Runtime` `zeKernelGetProperties().spillMemSize == 0` active (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
 
 ## 2. Strict wire, cache, and manifest contracts
 
 - **`XEP3 v1` (`src/qwen4_nvme_prefix_cache.hpp`):** 4096-aligned files, atomic temp+rename, dual SSE4.2 CRC32C, strict `kv_layout` / `gdn_state_dtype` / `model_identity_hash`.
-- **`P4DX v1` (`src/qwen4_pd_protocol.hpp`):** 32 B header, per-frame CRC32C, canonical SHA-256 on `PrefillDone`.
-- **Config allowlists (`src/xedraft_contract.hpp`, `src/dspine_b16.hpp`, `src/gemma4_config.hpp`, `src/nemochonk_config.hpp`):** unknown, missing, or mistyped keys fail closed.
+- **`P4DX v1` & `PDQ1` (`src/qwen4_pd_protocol.hpp`, `src/pd_http_bridge.hpp`):** 32 B header, per-frame CRC32C, canonical SHA-256 on `PrefillDone`, mandatory `--pd-key-env` / `XE_PD_KEY` bearer token on non-loopback binds.
+- **Config allowlists (`src/xedraft_contract.hpp`, `src/dspine_b16.hpp`, `src/gemma4_config.hpp`, `src/nemochonk_config.hpp`, `src/muse_glimmer_config.hpp`):** unknown, missing, or mistyped keys fail closed.
 
 ## 3. DMA lifetime, VMEM, C++ multi-exit dispatch & FFI RAII safety
 
-- **Async `h2d()` lifetime:** never free, return, resize, or overwrite host buffers before `l0_.sync()` (batch restores annotate `// h2d-batch-synced` with one final `sync()`).
-- **Dispatch & queues:** route all launches through `L0Runtime::launch()` (`KernelDispatchCache`, cleared on `free_device()`/`free_host()`/`free_imported_host()`); drain `BCS1` (`copy_cl2_`) in `sync_bcs()` and `~L0Runtime()`; emit zero explicit `barrier()` calls between sequential kernels on `IN_ORDER` lists.
+- **Async `h2d()` lifetime:** never free, return, resize, or overwrite host buffers before `l0_.sync()` (batch restores annotate `// h2d-batch-synced` with one final `sync()`; multi-chunk prefill must size pinned `h_tok_ids` to `max_seq_len` and index by `+ start_pos`).
+- **Dispatch & queues:** route all launches through `L0Runtime::launch()` (`KernelDispatchCache`, cleared on `free_device()`/`free_host()`/`free_imported_host()`); drain `BCS1` (`copy_cl2_`) in `sync_bcs()` and `~L0Runtime()`; emit zero explicit `barrier()` calls between sequential kernels on `IN_ORDER` lists; construct multi-rank TP/PP engines sequentially when sharing one `ze_context_handle_t`.
 - **Level-Zero driver memory cliffs:**
   - Never pass `> 4 GiB` to `alloc_imported_host()` (`DEVICE_LOST 0x70000001` on `xe`); split host MoE tiers into `<= 2 GiB` `alloc_host(..., 4096)` chunks under `HostPinBudget`.
   - **Intel NEO VMEM `offset == 0` law (`#139`):** never default VMEM pools to sub-offset (`offset > 0`) `zeVirtualMemMap` slices of one `zePhysicalMemCreate` handle — Intel NEO `libze_intel_gpu.so.1` segfaults (use-after-free) inside `zeVirtualMemUnmap`! Keep 1:1 `offset == 0` physical chunks (`2 -> 4/8 MiB` auto-widening when `vm.max_map_count < 131072`) and call `zeVirtualMemFree` **before** `zePhysicalMemDestroy`.
 - **Multi-exit dispatchers, `noexcept(false)` & FFI RAII:**
-  - Post-hooks in multi-tier dispatchers (e.g. `launch_lora_moe_out` across 17 `launch_moe` exits) must cover **every** leaf return (EXL3, XeBit3/4, INT8, grouped verify, prefill) while skipping recursive delegators so hooks run **exactly once**.
+  - Post-hooks in multi-tier dispatchers (e.g. `launch_lora_moe_out` across 17 `launch_moe` exits) must cover **every** leaf return while skipping recursive delegators so hooks run **exactly once**.
   - Any scope-exit destructor that dispatches GPU work or can throw (guarded by `std::uncaught_exceptions() == entry`) **MUST** be `~Guard() noexcept(false)` (implicit `noexcept(true)` crashes the server via `std::terminate()`).
   - Wrap `dlopen`/C heap allocations (e.g. `WebPDecodeRGB`) in RAII *before* `std::vector::assign()`.
-- **Cross-engine enum audit:** adding a value to a shared policy enum (`Exl3PrefillDtype::Int4`, `Q4KvFormat::ManifoldS4d2b`) requires auditing every `switch`/`==` across all 9 engines (`src/*_{model,engine}.cpp`) so scratch + kernels are allocated everywhere accepted, or rejected fail-closed.
+- **Cross-engine enum audit:** adding a value to a shared policy enum (`Exl3PrefillDtype::Int4`, `Q4KvFormat::ManifoldS4d2b`) requires auditing every `switch`/`==` across all 10 engines (`src/*_{model,engine}.cpp`) so scratch + kernels are allocated everywhere accepted, or rejected fail-closed.
 
 ## 4. Differential exactness & speculative parity
 
 - **Exact kernels:** verify `>= 3` seeds, NaN/Inf/signed-zero/subnormals, unaligned tails, `M` and depth boundaries, and unchanged subgroup/reduction order.
-- **Lossy formats (INT4/INT8/ManifoldKV/`k8v4`):** prove (a) KL/`rel_l2` vs BF16 (`tests/quality_gate_suite.py` + `--nc2-known-bad`) and (b) `ndiff = 0` vs CPU/FP32 reference of the same format.
+- **Lossy formats & QAT contract rule:** prove (a) KL/`rel_l2` vs BF16 (`tests/quality_gate_suite.py` + `--nc2-known-bad`) and (b) `ndiff = 0` vs CPU/FP32 reference of the same format. **Never** lower activation precision below a checkpoint's QAT contract (discard uncalibrated `W4A4` on `W4A8`/BF16 models immediately if coherence degrades).
 - **Speculative greedy parity (`ndiff = 0`):** `--mtp-k`, `--dflash`, `--dspark`, `--suffix-draft`, `qwen4_tree`, and SoloSpec must match serial greedy (`XE_G4DF_BATCH_VERIFY=1` and `XE_MOE_CPU_COLD=1|fast` sit outside). Always call `clamp_spec_accepted_tokens()` BEFORE committing KV/state/taps (`#189`), check `eos.count(drafts[d])` **before** `++acc` in sampled loops, and keep `SpecAdaptiveBackoff` history-only.
 
 ## 5. Static audit (`18` gates) & `G1–G8` matrix
 
-`tests/audit_static.py` enforces **18 static gates**: (1) OpenCL macro self-shadowing; (2) **G1** OpenCL ↔ C++ ABI (`>= 90%` launches, strict `any()` multi-candidate arity, dynamic prefix & literal lookup check); (3) **G7** duplicate `__kernel` symbol check; (4) `VER-019` `_decode128` spill coverage; (5) C++ `-Wall -Wextra -Wuninitialized`; (6) `install.sh` syntax; (7) public privacy scan; (8) async `h2d(.data())` lifetimes; (9) **G2** zero unguarded `sync()` in all `7` recorded decode bodies (comment/string-blanked); (10) **G6** `<= 900` LOC new-header budget + `qwen4_model.hpp` containment; (11) Docker/LICENSE/kernel-count/version parity; (12) `tests/cpu_suites.py` CI wiring; (13) SPDX headers; (14) `xe-core v2` contract; (15) doc CLI/env parity (avoid bare `XE_*` for CMake `-D` options); (16) release claim & kernel SHA parity; (17) `README.md <= 200` lines & structure; (18) IGC `dot_acc_sat` hazard.
+`tests/audit_static.py` enforces **18 static gates**: (1) OpenCL macro self-shadowing; (2) **G1** OpenCL ↔ C++ ABI (`>= 90%` launches, strict `any()` multi-candidate arity, dynamic prefix & literal lookup check); (3) **G7** duplicate `__kernel` symbol check; (4) `VER-019` `_decode128` spill coverage; (5) C++ `-Wall -Wextra -Wuninitialized`; (6) `install.sh` syntax; (7) public privacy scan; (8) async `h2d(.data())` lifetimes; (9) **G2** zero unguarded `sync()` in all `7` recorded decode bodies; (10) **G6** `<= 900` LOC new-header budget + `qwen4_model.hpp` containment; (11) Docker/LICENSE/kernel-count/version parity; (12) `tests/cpu_suites.py` CI wiring; (13) SPDX headers; (14) `xe-core v2` contract; (15) doc CLI/env parity; (16) release claim & kernel SHA parity; (17) `README.md <= 200` lines & structure; (18) IGC `dot_acc_sat` hazard.
 
 | Gate | Requirement | Enforced in |
 |---|---|---|
 | **G1** | `>= 90%` ABI-verified launches, strict multi-candidate `0` arity mismatches, `KERNEL_STEMS` parity | `audit_static.py`, `test_kernel_manifest.py` |
 | **G2** | `0` unguarded host `sync()` across all `7` recorded decode step bodies | `audit_static.py` |
 | **G3** | `0` heap allocations per warm decode/sampler/grammar/backoff step | `test_hot_path_zero_alloc_cpu.cpp` |
-| **G4** | Fail-closed `.ze_info` schema + `0 B` spill (`76/76` `.bin`) + runtime `spillMemSize == 0` | `build_all.sh`, `test_kernel_spill_gate.py`, `l0_runtime.cpp` |
-| **G5** | Universal 9-engine × 7-contract feature parity matrix | `test_engine_parity_matrix.py` |
+| **G4** | Fail-closed `.ze_info` schema + `0 B` spill (`80/80` `.bin`) + zero-FP64 `.spv` (`40/40`) + runtime `spillMemSize == 0` | `build_all.sh`, `test_kernel_spill_gate.py`, `l0_runtime.cpp` |
+| **G5** | Universal 10-engine × 7-contract feature parity matrix | `test_engine_parity_matrix.py` |
 | **G6** | `<= 900` LOC new headers + `qwen4_model.hpp` `.cpp` include containment | `audit_static.py` |
-| **G7** | Unique preprocessed `__kernel` symbols & `-D*_DECODE128_ONLY` pruning (`14` pairs) | `audit_static.py`, `test_kernel_manifest.py` |
+| **G7** | Unique preprocessed `__kernel` symbols & `-D*_DECODE128_ONLY` pruning (`15` pairs) | `audit_static.py`, `test_kernel_manifest.py` |
 | **G8** | DMA safety, `ndiff = 0`, `[TS-MBU]`, privacy/SPDX, `cpu_suites.py` + ASan/TSan, XPU sync, `README <= 200` | `audit_static.py`, `.github/workflows/ci.yml` |
 
 ## 6. Release hygiene, channels & purple-merge PR rule
@@ -64,7 +64,7 @@ Per `docs/RELEASE-CONDITIONS.md`:
 
 ## 7. Peak-silicon roofline gate (new model families)
 
-No new family ships without all 8 gates: (1) FP8 `1×32 UE8M0` on all KL-passing dense projections (`<= 25%` BF16 decode bytes); (2) chunkwise WY XMX DPAS linear-attention prefill (never scalar `for t`); (3) zero-sync GPU MoE grouping (`step >= 4096`); (4) hardware 2D block reads in XMX prefill; (5) default-ON verify grouping & hot fusions; (6) 1-sweep `16K–32K` prefill + Slab Loans + `io_uring` `128-QD` `PRE_COLD` (`>= 1,000 tok/s` @ `32K`) on `> VRAM` MoE; (7) `[TS-MBU] >= 80%` on major decode projections (`0` per-layer syncs); (8) independent adversarial pass confirming `ndiff = 0`, **`>= 70%` achievable roofline**, and `100%`-quadrant media verification (reasoning ON).
+No new family ships without all 8 gates: (1) FP8 `1×32 UE8M0` or exact QAT/EXL3 on all KL-passing dense projections (`<= 25%` BF16 decode bytes); (2) chunkwise WY XMX DPAS linear-attention prefill (never scalar `for t`); (3) zero-sync GPU MoE grouping (`step >= 4096`); (4) hardware 2D block reads in XMX prefill; (5) default-ON verify grouping & hot fusions; (6) 1-sweep `16K–32K` prefill + Slab Loans + `io_uring` `128-QD` `PRE_COLD` (`>= 1,000 tok/s` @ `32K`) on `> VRAM` MoE; (7) `[TS-MBU] >= 80%` on major decode projections (`0` per-layer syncs) + Day-0 GPU vision on multimodal checkpoints; (8) independent adversarial pass confirming `ndiff = 0`, `8K`/`64K`/`256K` NIAH, **`>= 70%` achievable roofline**, and `100%`-quadrant media verification (reasoning ON).
 
 ## 8. Canonical verification ladder
 
