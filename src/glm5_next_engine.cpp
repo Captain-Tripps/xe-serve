@@ -626,6 +626,13 @@ struct Glm5NextModel::Impl {
     void* sink_neg = nullptr;
     void* logits_dev = nullptr;
     void* mtp_argmax_dev_ = nullptr;
+    void* topk64_part_val_ = nullptr;
+    void* topk64_part_idx_ = nullptr;
+    void* topk64_part_cmax_ = nullptr;
+    void* topk64_part_mass_ = nullptr;
+    void* topk64_part_nan_ = nullptr;
+    void* topk64_dev_ = nullptr;
+    int last_logits_rows_ = 0;
     void* lmhead_tmp = nullptr;
     size_t lmhead_tmp_elems = 0;
     size_t ix_score_elems = 0;
@@ -636,6 +643,7 @@ struct Glm5NextModel::Impl {
     void* route_w_h = nullptr;
     void* logits_host = nullptr;
     void* mtp_argmax_host_ = nullptr;
+    void* topk64_host_ = nullptr;
     size_t logits_host_elems = 0;
     // Router completion event pair.
     ze_event_pool_handle_t router_pool = nullptr;
@@ -719,6 +727,8 @@ struct Glm5NextModel::Impl {
         ze_kernel_handle_t sparse_attn = nullptr;
         ze_kernel_handle_t exl3_repack_expert = nullptr;
         ze_kernel_handle_t argmax_rows = nullptr;
+        ze_kernel_handle_t topk64_s1 = nullptr;
+        ze_kernel_handle_t topk64_s2 = nullptr;
     } k_;
     // Optional split-KV sparse attention (used when the kernel pack provides it).
     ze_kernel_handle_t sa_split_k = nullptr;
@@ -1007,7 +1017,7 @@ struct Glm5NextModel::Impl {
     bool decode128_enable_ = true;
     bool fp8_xmx_enable_ = true;
     int fp8_xmx_min_m_ = 17;
-    int mla_xmx_min_m_ = kMaxVerify + 1;
+    int mla_xmx_min_m_ = kGlm5MlaXmxDefaultMinM;
     uint32_t arg_rebind_mask_ = 0;
 
     // XE_GLM5_PROF=1: wall time per prefill phase. Each phase is bracketed by rt.sync() so the number is the real
@@ -1192,6 +1202,7 @@ struct Glm5NextModel::Impl {
         free_host_buf(route_w_h);
         free_host_buf(logits_host);
         free_host_buf(mtp_argmax_host_);
+        free_host_buf(topk64_host_);
         if (d_ep_recv_) { rt.free_device(d_ep_recv_, ep_recv_bytes_); d_ep_recv_ = nullptr; }
         if (d_ep_flags_) { rt.free_device(d_ep_flags_, 64); d_ep_flags_ = nullptr; }
         if (d_ep_sync_) { rt.free_device(d_ep_sync_, 256); d_ep_sync_ = nullptr; }
@@ -1206,6 +1217,14 @@ struct Glm5NextModel::Impl {
         if (d_embed_stage_) { rt.free_device(d_embed_stage_, (size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u); d_embed_stage_ = nullptr; }
         if (d_embed_seq_ids_) { rt.free_device(d_embed_seq_ids_, (size_t)kEmbedHostStrip * 4u); d_embed_seq_ids_ = nullptr; }
         if (mtp_argmax_dev_) { rt.free_device(mtp_argmax_dev_, 64); mtp_argmax_dev_ = nullptr; }
+        const size_t tk_part_elems = (size_t)kMaxVerify * (size_t)Glm5Top64Packed::kChunks * (size_t)Glm5Top64Packed::K;
+        const size_t tk_chunk_elems = (size_t)kMaxVerify * (size_t)Glm5Top64Packed::kChunks;
+        if (topk64_part_val_) { rt.free_device(topk64_part_val_, tk_part_elems * 4u); topk64_part_val_ = nullptr; }
+        if (topk64_part_idx_) { rt.free_device(topk64_part_idx_, tk_part_elems * 4u); topk64_part_idx_ = nullptr; }
+        if (topk64_part_cmax_) { rt.free_device(topk64_part_cmax_, tk_chunk_elems * 4u); topk64_part_cmax_ = nullptr; }
+        if (topk64_part_mass_) { rt.free_device(topk64_part_mass_, tk_chunk_elems * 4u); topk64_part_mass_ = nullptr; }
+        if (topk64_part_nan_) { rt.free_device(topk64_part_nan_, tk_chunk_elems * 4u); topk64_part_nan_ = nullptr; }
+        if (topk64_dev_) { rt.free_device(topk64_dev_, (size_t)kMaxVerify * sizeof(Glm5Top64Packed)); topk64_dev_ = nullptr; }
         if (sa_mid_o) { rt.free_device(sa_mid_o, sa_mid_o_bytes); sa_mid_o = nullptr; sa_mid_o_bytes = 0; }
         if (sa_mid_ml) { rt.free_device(sa_mid_ml, sa_mid_ml_bytes); sa_mid_ml = nullptr; sa_mid_ml_bytes = 0; }
         if (lmhead_tmp) { rt.free_device(lmhead_tmp, lmhead_tmp_elems * 2); lmhead_tmp = nullptr; lmhead_tmp_elems = 0; }
@@ -1336,6 +1355,8 @@ struct Glm5NextModel::Impl {
         k_.topk_sorted = kd128("dsv41_topk_sorted");
         k_.exl3_repack_expert = kd128_try("dsv41_exl3_repack_expert");
         k_.argmax_rows = kd128_try("dsv41_argmax_rows");
+        k_.topk64_s1 = kg128_try("glm5_topk64_mass_s1");
+        k_.topk64_s2 = kg128_try("glm5_topk64_mass_s2");
         ze_module_handle_t ds128 = mod_ds128 ? mod_ds128 : mod_ds;
         k_.sparse_attn = rt.try_get_kernel(ds128, "dsv41_sparse_attn");
         if (!k_.sparse_attn) k_.sparse_attn = rt.get_kernel(ds128, "dsv41_sparse_attn");
@@ -2840,7 +2861,9 @@ struct Glm5NextModel::Impl {
         h_moe_grp  = hm + 4 * batched_p_cap_;
         logits_host_elems = (size_t)kMaxVerify * (size_t)cfg.vocab;
         A(logits_host_elems * 4, logits_host);
+        static_assert((size_t)kMaxVerify * sizeof(int32_t) <= 64u, "mtp_argmax_host_ must hold kMaxVerify rows");
         A(64, mtp_argmax_host_);
+        A((size_t)kMaxVerify * sizeof(Glm5Top64Packed), topk64_host_);
     }
 
     void alloc_constant_scratch() {
@@ -2851,6 +2874,16 @@ struct Glm5NextModel::Impl {
         if (le == cfg.layers) {
             logits_dev = rt.alloc_device((size_t)kMaxVerify * cfg.vocab * 4, 64);
             mtp_argmax_dev_ = rt.alloc_device(64, 64);
+            if (ep_size_ <= 1 || ep_rank_ == 0) {
+                const size_t tk_part_elems = (size_t)kMaxVerify * (size_t)Glm5Top64Packed::kChunks * (size_t)Glm5Top64Packed::K;
+                const size_t tk_chunk_elems = (size_t)kMaxVerify * (size_t)Glm5Top64Packed::kChunks;
+                topk64_part_val_  = rt.alloc_device(tk_part_elems * 4u, 64);
+                topk64_part_idx_  = rt.alloc_device(tk_part_elems * 4u, 64);
+                topk64_part_cmax_ = rt.alloc_device(tk_chunk_elems * 4u, 64);
+                topk64_part_mass_ = rt.alloc_device(tk_chunk_elems * 4u, 64);
+                topk64_part_nan_  = rt.alloc_device(tk_chunk_elems * 4u, 64);
+                topk64_dev_       = rt.alloc_device((size_t)kMaxVerify * sizeof(Glm5Top64Packed), 64);
+            }
         }
         lmhead_tmp_elems = (size_t)kMaxVerify * (size_t)cfg.vocab;
         lmhead_tmp = rt.alloc_device(lmhead_tmp_elems * 2, 64);
@@ -3480,7 +3513,7 @@ struct Glm5NextModel::Impl {
             return (int)n;
         };
         fp8_xmx_min_m_ = env_int_range("XE_GLM5_FP8_XMX_MIN_M", 17, 1, 4096);
-        mla_xmx_min_m_ = env_int_range("XE_GLM5_MLA_XMX_MIN_M", kMaxVerify + 1, 1, 64);
+        mla_xmx_min_m_ = env_int_range("XE_GLM5_MLA_XMX_MIN_M", kGlm5MlaXmxDefaultMinM, 1, 64);
         kda_nobar_enable_ = env_flag("XE_GLM5_KDA_NOBAR", true);
         sa32_enable_ = env_flag("XE_GLM5_SA32", true);
         hc_split_enable_ = env_flag("XE_DSV41_HC_SPLIT", true);
@@ -4924,10 +4957,22 @@ struct Glm5NextModel::Impl {
 
         // MLA algebraic latent attention. qback turns per-head 256-dim q_nope into a 512-dim latent-space
         // query using the k half of kv_b; the sparse kernel then treats latent rows as both K and V exactly.
-        const bool mla_xmx = mla_xmx_enable_ && M >= mla_xmx_min_m_ && k_.mla_qback_xmx != nullptr &&
-                             k_.mla_vproj_xmx != nullptr;
+        // For M = 1..kMaxVerify, slicing into 8-row XMX launches routes M=1 serial and M=2..16 verify through
+        // the exact same M <= 8 DPAS path so every row is 100% M-invariant (ndiff = 0).
+        const Glm5MlaXmxDispatchPlan mla_plan = glm5_plan_mla_xmx(
+            M, mla_xmx_min_m_, kMaxVerify, mla_xmx_enable_,
+            k_.mla_qback_xmx != nullptr && k_.mla_vproj_xmx != nullptr);
         prof_begin(M);
-        if (mla_xmx) {
+        if (mla_plan.use_xmx && mla_plan.sliced) {
+            for (int si = 0; si < mla_plan.n_slices; ++si) {
+                const int m_off = mla_plan.slices[si].m_off;
+                const int m_sub = mla_plan.slices[si].m_sub;
+                const void* q_sl = static_cast<const uint8_t*>(big1) + (size_t)m_off * (size_t)Hh * 256u * 2u;
+                void* o_sl = static_cast<uint8_t*>(big3) + (size_t)m_off * (size_t)Hh * 512u * 2u;
+                rt.launch(k_.mla_qback_xmx, 4u, (uint32_t)Hh, 1u,
+                          128u, 1u, 1u, q_sl, lw.sparse.kv_b, o_sl, m_sub, Hh);
+            }
+        } else if (mla_plan.use_xmx) {
             rt.launch(k_.mla_qback_xmx, (uint32_t)(((M + 31) / 32) * 4), (uint32_t)Hh, 1u,
                       128u, 1u, 1u, big1, lw.sparse.kv_b, big3, M, Hh);
         } else {
@@ -4960,7 +5005,16 @@ struct Glm5NextModel::Impl {
         }
         prof_end(kPhSparseAttn, M);
         prof_begin(M);
-        if (mla_xmx) {
+        if (mla_plan.use_xmx && mla_plan.sliced) {
+            for (int si = 0; si < mla_plan.n_slices; ++si) {
+                const int m_off = mla_plan.slices[si].m_off;
+                const int m_sub = mla_plan.slices[si].m_sub;
+                const void* lat_sl = static_cast<const uint8_t*>(big1) + (size_t)m_off * (size_t)Hh * 512u * 2u;
+                void* o_sl = static_cast<uint8_t*>(big2) + (size_t)m_off * (size_t)Hh * 256u * 2u;
+                rt.launch(k_.mla_vproj_xmx, 2u, (uint32_t)Hh, 1u,
+                          128u, 1u, 1u, lat_sl, lw.sparse.kv_b, o_sl, m_sub, Hh);
+            }
+        } else if (mla_plan.use_xmx) {
             rt.launch(k_.mla_vproj_xmx, (uint32_t)(((M + 31) / 32) * 2), (uint32_t)Hh, 1u,
                       128u, 1u, 1u, big1, lw.sparse.kv_b, big2, M, Hh);
         } else {
@@ -5066,7 +5120,45 @@ struct Glm5NextModel::Impl {
         }
     }
 
-    int finish_logits(int M, std::vector<float>* logits, bool all_logits) {
+    bool has_gpu_topk64() const {
+        return le == cfg.layers && (ep_size_ <= 1 || ep_rank_ == 0) &&
+               k_.topk64_s1 != nullptr && k_.topk64_s2 != nullptr &&
+               logits_dev != nullptr && topk64_part_val_ != nullptr && topk64_part_idx_ != nullptr &&
+               topk64_part_cmax_ != nullptr && topk64_part_mass_ != nullptr && topk64_part_nan_ != nullptr &&
+               topk64_dev_ != nullptr && topk64_host_ != nullptr;
+    }
+
+    void read_top64_and_mass_batch_impl(int rows, float temperature, GpuTop64Mass* out) {
+        need(has_gpu_topk64(), "glm5_next GPU top-64 kernels or buffers are not available on this stage");
+        need(rows >= 1 && rows <= kMaxVerify && rows <= last_logits_rows_,
+             "glm5_next read_top64_and_mass_batch rows out of range");
+        need(out != nullptr, "glm5_next read_top64_and_mass_batch null output");
+        constexpr int n_chunks = Glm5Top64Packed::kChunks;
+        rt.launch(k_.topk64_s1, (uint32_t)n_chunks, (uint32_t)rows, 1u, 256u, 1u, 1u,
+                  logits_dev, topk64_part_val_, topk64_part_idx_, topk64_part_cmax_,
+                  topk64_part_mass_, topk64_part_nan_, cfg.vocab, n_chunks, temperature);
+        rt.launch(k_.topk64_s2, 1u, (uint32_t)rows, 1u, 256u, 1u, 1u,
+                  topk64_part_val_, topk64_part_idx_, topk64_part_cmax_,
+                  topk64_part_mass_, topk64_part_nan_, topk64_dev_, n_chunks, temperature);
+        rt.d2h(topk64_host_, topk64_dev_, (size_t)rows * sizeof(Glm5Top64Packed));
+        rt.sync();
+        const auto* packed = static_cast<const Glm5Top64Packed*>(topk64_host_);
+        for (int r = 0; r < rows; ++r) glm5_unpack_top64_mass(packed[r], out[r]);
+    }
+
+    void read_last_logits_row_impl(int row, std::vector<float>& out) {
+        need(le == cfg.layers && (ep_size_ <= 1 || ep_rank_ == 0),
+             "glm5_next read_last_logits_row must run on the head stage");
+        need(row >= 0 && row < last_logits_rows_, "glm5_next read_last_logits_row row out of range");
+        need(logits_dev != nullptr && logits_host != nullptr, "glm5_next logits scratch unavailable");
+        auto* host = static_cast<float*>(logits_host);
+        const uint8_t* src = static_cast<const uint8_t*>(logits_dev) + (size_t)row * (size_t)cfg.vocab * 4u;
+        rt.d2h(host, src, (size_t)cfg.vocab * 4u);
+        rt.sync();
+        out.assign(host, host + cfg.vocab);
+    }
+
+    int finish_logits(int M, std::vector<float>* logits, bool all_logits, std::vector<int>* out_argmax_rows = nullptr) {
         if (!all_logits) {
             // Prefill/decode only needs the final row's logits — skip running lm_head on the other M-1 rows!
             const uint8_t* x_hc_last = static_cast<const uint8_t*>(x_hc) + (size_t)(M - 1) * kHc * (size_t)cfg.hidden * 2;
@@ -5076,6 +5168,16 @@ struct Glm5NextModel::Impl {
                       x_hc_last, x3, cfg.hidden, kHc);
             rmsnorm(x3, final_norm, x2, 1, cfg.hidden);
             project("lm_head", lm_head, x2, logits_dev, 1, true);
+            last_logits_rows_ = 1;
+            if (logits == nullptr && k_.argmax_rows != nullptr && mtp_argmax_dev_ != nullptr &&
+                mtp_argmax_host_ != nullptr) {
+                rt.launch(k_.argmax_rows, 1u, 1u, 1u, 256u, 1u, 1u, logits_dev, mtp_argmax_dev_, cfg.vocab);
+                rt.d2h(mtp_argmax_host_, mtp_argmax_dev_, sizeof(int32_t));
+                rt.sync();
+                const int best = *static_cast<const int32_t*>(mtp_argmax_host_);
+                if (out_argmax_rows) out_argmax_rows->assign(1, best);
+                return best;
+            }
             auto* host = static_cast<float*>(logits_host);
             rt.d2h(host, logits_dev, (size_t)cfg.vocab * 4);
             rt.sync();
@@ -5085,6 +5187,7 @@ struct Glm5NextModel::Impl {
             for (int i = 0; i < cfg.vocab; ++i) {
                 if (host[i] > bv) { bv = host[i]; best = i; }
             }
+            if (out_argmax_rows) out_argmax_rows->assign(1, best);
             return best;
         }
         need(M <= kMaxVerify, "all_logits requires M <= kMaxVerify");
@@ -5092,12 +5195,38 @@ struct Glm5NextModel::Impl {
                   x_hc, x3, cfg.hidden, kHc);
         rmsnorm(x3, final_norm, x2, M, cfg.hidden);
         project("lm_head", lm_head, x2, logits_dev, M, true);
+        last_logits_rows_ = M;
+        if (logits == nullptr && k_.argmax_rows != nullptr && mtp_argmax_dev_ != nullptr &&
+            mtp_argmax_host_ != nullptr) {
+            rt.launch(k_.argmax_rows, (uint32_t)M, 1u, 1u, 256u, 1u, 1u, logits_dev, mtp_argmax_dev_, cfg.vocab);
+            rt.d2h(mtp_argmax_host_, mtp_argmax_dev_, (size_t)M * sizeof(int32_t));
+            rt.sync();
+            const auto* am = static_cast<const int32_t*>(mtp_argmax_host_);
+            if (out_argmax_rows) {
+                out_argmax_rows->resize((size_t)M);
+                for (int r = 0; r < M; ++r) (*out_argmax_rows)[(size_t)r] = am[r];
+            }
+            return am[M - 1];
+        }
         const size_t n_logits = (size_t)M * (size_t)cfg.vocab;
         need(n_logits <= logits_host_elems, "logits host scratch overflow");
         auto* host = static_cast<float*>(logits_host);
         rt.d2h(host, logits_dev, n_logits * 4);
         rt.sync();
         if (logits) logits->assign(host, host + n_logits);
+        if (out_argmax_rows) {
+            out_argmax_rows->resize((size_t)M);
+            for (int r = 0; r < M; ++r) {
+                const float* row_p = host + (size_t)r * (size_t)cfg.vocab;
+                int best = 0;
+                float bv = -std::numeric_limits<float>::infinity();
+                for (int i = 0; i < cfg.vocab; ++i) {
+                    if (row_p[i] > bv) { bv = row_p[i]; best = i; }
+                }
+                (*out_argmax_rows)[(size_t)r] = best;
+            }
+            return out_argmax_rows->back();
+        }
         const float* last = host + ((size_t)M - 1) * (size_t)cfg.vocab;
         int best = 0;
         float bv = -std::numeric_limits<float>::infinity();
@@ -5739,6 +5868,7 @@ struct Glm5NextModel::Impl {
         const int H = cfg.hidden;
         mtp_rmsnorm_strided(h_row, mtp_head_norm_, x2, 1, H, H, H);
         project("lm_head", lm_head, x2, logits_dev, 1, true);
+        last_logits_rows_ = 1;
         auto* host = static_cast<float*>(logits_host);
         rt.d2h(host, logits_dev, (size_t)cfg.vocab * 4);
         rt.sync();
@@ -5750,10 +5880,42 @@ struct Glm5NextModel::Impl {
         return tok;
     }
 
+    int mtp_sample_row_topk(const void* h_row, Sampler& sampler, const SamplingParams& sp,
+                            std::vector<int>& q_ids, std::vector<float>& q_probs, float& tok_prob_out) {
+        const int H = cfg.hidden;
+        mtp_rmsnorm_strided(h_row, mtp_head_norm_, x2, 1, H, H, H);
+        project("lm_head", lm_head, x2, logits_dev, 1, true);
+        last_logits_rows_ = 1;
+        int tok = 0;
+        bool sampled_fast = false;
+        if (has_gpu_topk64() && glm5_can_use_gpu_topk64(sp)) {
+            GpuTop64Mass g{};
+            read_top64_and_mass_batch_impl(1, sp.temperature, &g);
+            if (glm5_top64_exact_support(g, cfg.vocab, sp)) {
+                tok = sampler.sample_topk_with_probs(g.val, g.idx, std::min(cfg.vocab, GpuTop64Mass::K),
+                                                     sp, q_ids, q_probs);
+                sampled_fast = true;
+            }
+        }
+        if (!sampled_fast) {
+            auto* host = static_cast<float*>(logits_host);
+            rt.d2h(host, logits_dev, (size_t)cfg.vocab * 4);
+            rt.sync();
+            tok = sampler.sample_with_probs(host, cfg.vocab, sp, q_ids, q_probs);
+        }
+        tok_prob_out = 0.0f;
+        for (size_t i = 0; i < q_ids.size() && i < q_probs.size(); ++i) {
+            if (q_ids[i] == tok) { tok_prob_out = q_probs[i]; break; }
+        }
+        return tok;
+    }
+
     int mtp_propose_impl(const std::vector<int32_t>& hist, int pos, int k, std::vector<int32_t>& out,
                          const Glm5NextModel::MtpSampleFn* sample_fn = nullptr,
                          std::vector<std::vector<int>>* out_q_ids = nullptr,
-                         std::vector<std::vector<float>>* out_q_probs = nullptr) {
+                         std::vector<std::vector<float>>* out_q_probs = nullptr,
+                         Sampler* topk_sampler = nullptr,
+                         const SamplingParams* topk_sp = nullptr) {
         need(mtp_on_, "draft block not loaded");
         // A draft proposal is a tiny decode-shaped forward: never run it inside a wide prefill arena (the wide
         // arena overlays decode-only buffers and may hold a slab loan).
@@ -5772,7 +5934,14 @@ struct Glm5NextModel::Impl {
         need(pos >= 1 && (int)hist.size() == pos + 1, "draft-block history must hold pos + 1 tokens");
         k = std::min(std::clamp(k, 1, kGlm5MtpMaxK), opt.max_seq_len - pos - 1);
         if (k < 1) return 0;
-        const bool sampled = sample_fn != nullptr && *sample_fn && out_q_ids != nullptr && out_q_probs != nullptr;
+        const bool use_topk_sample = topk_sampler != nullptr && topk_sp != nullptr &&
+                                     out_q_ids != nullptr && out_q_probs != nullptr;
+        const bool sampled = use_topk_sample || (sample_fn != nullptr && *sample_fn &&
+                                                 out_q_ids != nullptr && out_q_probs != nullptr);
+        auto sample_one_row = [&](const void* h_row, std::vector<int>& q_ids, std::vector<float>& q_probs, float& conf_out) {
+            if (use_topk_sample) return mtp_sample_row_topk(h_row, *topk_sampler, *topk_sp, q_ids, q_probs, conf_out);
+            return mtp_sample_row(h_row, *sample_fn, q_ids, q_probs, conf_out);
+        };
         const auto t0 = std::chrono::steady_clock::now();
         const int H = cfg.hidden;
         ++mtp_stat_props_;
@@ -5789,7 +5958,7 @@ struct Glm5NextModel::Impl {
         if (plan.cached) {
             need(mtp_cache_pos_ == pos, "draft-block cached proposal is stale");
             if (sampled) {
-                d1 = mtp_sample_row(mtp_hlast_, *sample_fn, qi, qp, conf);
+                d1 = sample_one_row(mtp_hlast_, qi, qp, conf);
             } else {
                 d1 = mtp_cache_d1_;
             }
@@ -5809,7 +5978,7 @@ struct Glm5NextModel::Impl {
             const uint8_t* last = (const uint8_t*)mtp_hout_ + (size_t)(plan.batches.back().rows - 1) * (size_t)H * 2;
             rt.d2d(mtp_hlast_, last, (size_t)H * 2);
             if (sampled) {
-                d1 = mtp_sample_row(mtp_hlast_, *sample_fn, qi, qp, conf);
+                d1 = sample_one_row(mtp_hlast_, qi, qp, conf);
             } else {
                 d1 = mtp_argmax(mtp_hlast_);
                 mtp_cache_d1_ = d1;
@@ -5846,7 +6015,7 @@ struct Glm5NextModel::Impl {
                 if (sampled) {
                     qi.clear();
                     qp.clear();
-                    tok = mtp_sample_row(mtp_hout_, *sample_fn, qi, qp, conf);
+                    tok = sample_one_row(mtp_hout_, qi, qp, conf);
                     out_q_ids->push_back(std::move(qi));
                     out_q_probs->push_back(std::move(qp));
                 } else {
@@ -5888,7 +6057,8 @@ struct Glm5NextModel::Impl {
 
     int forward_impl(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
                      std::vector<float>* logits, bool all_logits, bool skip_logits,
-                     const std::function<bool()>* abort_fn = nullptr) {
+                     const std::function<bool()>* abort_fn = nullptr,
+                     std::vector<int>* out_argmax_rows = nullptr) {
         const int M = (int)tokens.size();
         need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
         need(start_pos >= 0 && start_pos + M <= opt.max_seq_len, "forward outside max_seq");
@@ -6016,7 +6186,9 @@ struct Glm5NextModel::Impl {
         mtp_capture(M, start_pos);
         // An intermediate prompt chunk needs neither logits nor its argmax: skip the LM head and its sync. Under --ep 2
         // only rank 0 owns lm_head and produces tokens; rank 1 runs the layer stack and join the AllReduces.
-        const int tok = (skip_logits || (ep_size_ > 1 && ep_rank_ != 0)) ? -1 : finish_logits(M, logits, all_logits);
+        const int tok = (skip_logits || (ep_size_ > 1 && ep_rank_ != 0))
+                            ? -1
+                            : finish_logits(M, logits, all_logits, out_argmax_rows);
         finish_profile();
         release_direct();
         if (rollback_snapshot_this_call_) {
@@ -6301,6 +6473,25 @@ int Glm5NextModel::forward_stage(const std::vector<int32_t>& tokens, int start_p
     return impl_->forward_impl(tokens, start_pos, io, logits, all_logits, skip_logits, abort_fn);
 }
 
+void Glm5NextModel::forward_argmax_rows(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
+                                        std::vector<int>& out_argmax) {
+    (void)impl_->forward_impl(tokens, start_pos, io, nullptr, true, false, nullptr, &out_argmax);
+}
+
+bool Glm5NextModel::has_gpu_topk64() const { return impl_->has_gpu_topk64(); }
+
+void Glm5NextModel::read_top64_and_mass(float temperature, GpuTop64Mass& out) {
+    impl_->read_top64_and_mass_batch_impl(1, temperature, &out);
+}
+
+void Glm5NextModel::read_top64_and_mass_batch(int rows, float temperature, GpuTop64Mass* out) {
+    impl_->read_top64_and_mass_batch_impl(rows, temperature, out);
+}
+
+void Glm5NextModel::read_last_logits_row(int row, std::vector<float>& out) {
+    impl_->read_last_logits_row_impl(row, out);
+}
+
 Glm5NextModel::StagePrefixSnap Glm5NextModel::capture_prefix_snapshot() {
     return impl_->capture_prefix_snapshot_impl();
 }
@@ -6323,6 +6514,13 @@ int Glm5NextModel::mtp_propose_sampled(const std::vector<int32_t>& hist, int pos
                                        std::vector<int32_t>& out_drafts, std::vector<std::vector<int>>& out_q_ids,
                                        std::vector<std::vector<float>>& out_q_probs) {
     return impl_->mtp_propose_impl(hist, pos, k, out_drafts, &sample_fn, &out_q_ids, &out_q_probs);
+}
+
+int Glm5NextModel::mtp_propose_sampled_topk(const std::vector<int32_t>& hist, int pos, int k, Sampler& sampler,
+                                            const SamplingParams& sp, std::vector<int32_t>& out_drafts,
+                                            std::vector<std::vector<int>>& out_q_ids,
+                                            std::vector<std::vector<float>>& out_q_probs) {
+    return impl_->mtp_propose_impl(hist, pos, k, out_drafts, nullptr, &out_q_ids, &out_q_probs, &sampler, &sp);
 }
 
 std::string Glm5NextModel::mtp_stats() const { return impl_->mtp_stats_string(); }
@@ -6751,6 +6949,142 @@ int Glm5NextPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::
     return tok;
 }
 
+void Glm5NextPipeline::forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_argmax) {
+    if (ep_mode_) {
+        ep_parallel([&] {
+            stages_[0]->forward_argmax_rows(tokens, pos, nullptr, out_argmax);
+        }, [&] {
+            (void)stages_[1]->forward_stage(tokens, pos, nullptr, nullptr, false, true);
+        });
+        return;
+    }
+    Glm5StageState io;
+    if (stages_.size() > 1) {
+        const size_t elems = (size_t)tokens.size() * kHc * (size_t)config().hidden;
+        ensure_decode_pinned(elems);
+        io.h_pinned = static_cast<uint16_t*>(decode_pinned_);
+        io.h_pinned_elems = decode_pinned_elems_;
+    }
+    for (size_t i = 0; i + 1 < stages_.size(); ++i) {
+        (void)stages_[i]->forward_stage(tokens, pos, &io, nullptr, false, true);
+    }
+    stages_.back()->forward_argmax_rows(tokens, pos, &io, out_argmax);
+}
+
+bool Glm5NextPipeline::has_gpu_topk64() const {
+    if (stages_.empty()) return false;
+    return (ep_mode_ ? stages_.front() : stages_.back())->has_gpu_topk64();
+}
+
+void Glm5NextPipeline::read_top64_and_mass(float temperature, GpuTop64Mass& out) {
+    (ep_mode_ ? stages_.front() : stages_.back())->read_top64_and_mass(temperature, out);
+}
+
+void Glm5NextPipeline::read_top64_and_mass_batch(int rows, float temperature, GpuTop64Mass* out) {
+    (ep_mode_ ? stages_.front() : stages_.back())->read_top64_and_mass_batch(rows, temperature, out);
+}
+
+void Glm5NextPipeline::read_last_logits_row(int row, std::vector<float>& out) {
+    (ep_mode_ ? stages_.front() : stages_.back())->read_last_logits_row(row, out);
+}
+
+int Glm5NextPipeline::forward_sample_topk64(const std::vector<int32_t>& tokens, int pos, Sampler& sampler,
+                                            const SamplingParams& sp, bool structured_active) {
+    const int vocab = config().vocab;
+    if (has_gpu_topk64() && glm5_can_use_gpu_topk64(sp, structured_active)) {
+        (void)forward(tokens, pos, nullptr, /*all_logits=*/false, /*skip_logits=*/false);
+        GpuTop64Mass g{};
+        read_top64_and_mass(sp.temperature, g);
+        int tok = 0;
+        if (glm5_try_sample_top64(g, vocab, sampler, sp, tok, structured_active)) {
+            return tok;
+        }
+        std::vector<float> full_row;
+        read_last_logits_row(0, full_row);
+        return sampler.sample_one(full_row.data(), vocab, sp);
+    }
+    std::vector<float> logits;
+    const int greedy_tok = forward(tokens, pos, sp.needs_cpu_selection() ? &logits : nullptr, false, false);
+    if (!sp.needs_cpu_selection()) return greedy_tok;
+    return sampler.sample_one(logits.data(), vocab, sp);
+}
+
+void Glm5NextPipeline::forward_verify_dist_topk64(const std::vector<int32_t>& tokens, int pos, const int* drafts,
+                                                  int k, const std::vector<std::vector<int>>& q_ids,
+                                                  const std::vector<std::vector<float>>& q_probs, Sampler& sampler,
+                                                  const SamplingParams& sp, const std::set<int>& eos_ids,
+                                                  int& out_acc, int& out_bonus) {
+    const int vocab = config().vocab;
+    const int rows = k + 1;
+    out_acc = 0;
+    out_bonus = 0;
+    const bool use_gpu = has_gpu_topk64() && glm5_can_use_gpu_topk64(sp);
+    if (!use_gpu) {
+        std::vector<float> vlogits;
+        (void)forward(tokens, pos, &vlogits, /*all_logits=*/true, /*skip_logits=*/false);
+        bool rejected = false;
+        for (int d = 0; d < k; ++d) {
+            const float* row = vlogits.data() + (size_t)d * (size_t)vocab;
+            int repl = 0;
+            if (sampler.verify_draft_token_dist(row, vocab, drafts[d], q_ids[(size_t)d].data(),
+                                                q_probs[(size_t)d].data(), (int)q_ids[(size_t)d].size(), sp, repl)) {
+                if (eos_ids.count(drafts[d])) {
+                    out_bonus = drafts[d];
+                    rejected = true;
+                    break;
+                }
+                ++out_acc;
+            } else {
+                out_bonus = repl;
+                rejected = true;
+                break;
+            }
+        }
+        if (!rejected) {
+            out_bonus = sampler.sample_one(vlogits.data() + (size_t)k * (size_t)vocab, vocab, sp);
+        }
+        return;
+    }
+    (void)forward(tokens, pos, nullptr, /*all_logits=*/true, /*skip_logits=*/false);
+    std::vector<GpuTop64Mass> tk((size_t)rows);
+    read_top64_and_mass_batch(rows, sp.temperature, tk.data());
+    std::vector<float> full_row;
+    bool rejected = false;
+    for (int d = 0; d < k; ++d) {
+        int repl = 0;
+        bool ok = false;
+        if (glm5_top64_exact_support(tk[(size_t)d], vocab, sp)) {
+            ok = sampler.verify_draft_token_dist_topk(
+                tk[(size_t)d].val, tk[(size_t)d].idx, std::min(vocab, GpuTop64Mass::K),
+                drafts[d], q_ids[(size_t)d].data(), q_probs[(size_t)d].data(),
+                (int)q_ids[(size_t)d].size(), sp, repl);
+        } else {
+            read_last_logits_row(d, full_row);
+            ok = sampler.verify_draft_token_dist(
+                full_row.data(), vocab, drafts[d], q_ids[(size_t)d].data(),
+                q_probs[(size_t)d].data(), (int)q_ids[(size_t)d].size(), sp, repl);
+        }
+        if (ok) {
+            if (eos_ids.count(drafts[d])) {
+                out_bonus = drafts[d];
+                rejected = true;
+                break;
+            }
+            ++out_acc;
+        } else {
+            out_bonus = repl;
+            rejected = true;
+            break;
+        }
+    }
+    if (!rejected) {
+        if (!glm5_try_sample_top64(tk[(size_t)k], vocab, sampler, sp, out_bonus)) {
+            read_last_logits_row(k, full_row);
+            out_bonus = sampler.sample_one(full_row.data(), vocab, sp);
+        }
+    }
+}
+
 bool Glm5NextPipeline::has_mtp() const {
     if (stages_.empty()) return false;
     return ep_mode_ ? stages_.front()->has_mtp() : stages_.back()->has_mtp();
@@ -6768,6 +7102,15 @@ int Glm5NextPipeline::mtp_propose_sampled(const std::vector<int32_t>& hist, int 
     if (!has_mtp()) throw std::runtime_error("Fail-closed glm5_next: no layer-45 draft block is loaded");
     return (ep_mode_ ? stages_.front() : stages_.back())
         ->mtp_propose_sampled(hist, pos, k, sample_fn, out_drafts, out_q_ids, out_q_probs);
+}
+
+int Glm5NextPipeline::mtp_propose_sampled_topk(const std::vector<int32_t>& hist, int pos, int k, Sampler& sampler,
+                                               const SamplingParams& sp, std::vector<int32_t>& out_drafts,
+                                               std::vector<std::vector<int>>& out_q_ids,
+                                               std::vector<std::vector<float>>& out_q_probs) {
+    if (!has_mtp()) throw std::runtime_error("Fail-closed glm5_next: no layer-45 draft block is loaded");
+    return (ep_mode_ ? stages_.front() : stages_.back())
+        ->mtp_propose_sampled_topk(hist, pos, k, sampler, sp, out_drafts, out_q_ids, out_q_probs);
 }
 
 std::string Glm5NextPipeline::mtp_stats() const {
