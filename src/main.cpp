@@ -3,6 +3,7 @@
 
 #include "addons.hpp"
 #include "agent_launcher.hpp"
+#include "auto_profile.hpp"
 #include "dense_batch_scheduler.hpp"
 #include "drafter.hpp"
 #include "eos_ids.hpp"
@@ -21,6 +22,7 @@
 #include "thinking_budget.hpp"
 #include "proto_common.hpp"
 #include "update_check.hpp"
+#include "updater.hpp"
 #include "version.hpp"
 #include "vram_reserve.hpp"
 #include "inkling2_dspark.hpp"
@@ -8605,6 +8607,8 @@ static void print_usage() {
         "  xe-serve --list-devices\n"
         "  xe-serve quickstart [--json] [--ram-gb N] [--vram-gb N] [--gpus N]\n"
         "  xe-serve doctor [--json] [--kernels <dir>] [--models-dir <dir>] [--model <dir>] [--moe-cpu-cold auto|on|off] [--no-color]\n"
+        "  xe-serve update [--check] [--prebuilt] [--pre] [--json]\n"
+        "  xe-serve run --model <dir> [--port 8000] [overrides...]   (alias for 'serve --auto': maps GPU/RAM and applies optimal flags)\n"
         "  xe-serve launcher|ui [--host 127.0.0.1] [--port 8080] [--serve-port 8000] [--models-dir DIR] [--api-key KEY] [--open]\n"
         "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
         "  xe-serve bench [--endpoint http://127.0.0.1:8000/v1] [--concurrency c1,c8] [--prompt-tokens 4096] [--output-tokens 128] [--submit]\n"
@@ -8613,7 +8617,7 @@ static void print_usage() {
         "  xe-serve env <harness|openai> [--port 8000] [--api-key <key>]\n"
         "  xe-serve stop [--port 8000] [--all]\n"
         "  xe-serve addon list | path|install|remove <loop|dflash> [--model <dir>] [--depth 2|3]\n"
-        "  xe-serve [serve] --model <dir> [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
+        "  xe-serve [serve] --model <dir> [--auto] [--serve] [--host 127.0.0.1] [--port 8000] [--served-model-name <id>]\n"
         "           [--api-key <key>] (or XE_API_KEY / XE_SERVE_API_KEY) [--idle-exit <duration>] [--cors-origin <origin>]\n"
         "           [--loop [DIR] [--loop-depth 2|3]] (experimental third-party Looped-Qwen4 add-on: layers 12-27 run 2-3x/tok;\n"
         "                                             T=3 ~half tok/s & +16.5 KiB VRAM/tok; install: xe-serve addon install loop)\n"
@@ -9035,6 +9039,7 @@ static int run_main(int argc, char** original_argv) {
     if (argc >= 2) {
         const std::string cmd = original_argv[1];
         if (cmd == "inspect") return xe2::run_checkpoint_inspect(argc, original_argv);
+        if (cmd == "update") return xe2::updater::run_update_subcommand(argc, original_argv);
         if (cmd == "bench") {
             return xe2::bench::run_xecores_bench_subcommand(argc, original_argv, [] {
                 std::vector<xe2::bench::DetectedBenchGpu> out;
@@ -9080,7 +9085,52 @@ static int run_main(int argc, char** original_argv) {
         if (cmd == "stop") return xe2::agent::run_stop_subcommand(argc, original_argv);
         if (cmd == "addon" || cmd == "addons") return xe2::addons::run_addon_subcommand(argc, original_argv);
     }
-    const auto argv = xe2::merge_cli_config(argc, original_argv);
+    auto argv = xe2::merge_cli_config(argc, original_argv);
+    {
+        bool want_auto_profile = false;
+        std::string auto_model_dir;
+        std::vector<std::string> filtered;
+        filtered.reserve(argv.size());
+        for (size_t i = 0; i < argv.size(); ++i) {
+            if (i == 1 && argv[i] == "run") {
+                filtered.push_back("serve");
+                want_auto_profile = true;
+                continue;
+            }
+            if (argv[i] == "--auto") {
+                want_auto_profile = true;
+                continue;
+            }
+            if (argv[i] == "--model" && i + 1 < argv.size()) {
+                auto_model_dir = argv[i + 1];
+            }
+            filtered.push_back(argv[i]);
+        }
+        argv = std::move(filtered);
+        if (want_auto_profile) {
+            const bool has_help = std::any_of(argv.begin() + 1, argv.end(), [](const std::string& s) {
+                return s == "-h" || s == "--help";
+            });
+            if (!has_help) {
+                if (auto_model_dir.empty()) {
+                    throw std::runtime_error("--auto / 'xe-serve run' requires --model <dir>");
+                }
+                const auto plan = xe2::autoprofile::resolve_for_model(auto_model_dir, argv, [] {
+                    return topology_doctor_devices(discover_topology_devices());
+                });
+                const std::string applied_str = xe2::autoprofile::format_applied_args(plan.applied_args);
+                std::fprintf(stderr, "[auto-profile] profile=%s model=%s%s%s\n",
+                             plan.profile.empty() ? "default" : plan.profile.c_str(),
+                             plan.model_label.empty() ? auto_model_dir.c_str() : plan.model_label.c_str(),
+                             applied_str.empty() ? " (using explicit CLI flags)" : " applied: ",
+                             applied_str.c_str());
+                for (const auto& note : plan.skipped_notes) {
+                    std::fprintf(stderr, "[auto-profile] note: %s\n", note.c_str());
+                }
+                for (const auto& a : plan.applied_args) argv.push_back(a);
+            }
+        }
+    }
     argc = (int)argv.size();
     std::string model_dir;
     std::string kernel_dir;

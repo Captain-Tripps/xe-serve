@@ -9,6 +9,8 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `xe-serve --help` / `--version` / `--list-devices` | Usage, version, visible Level-Zero GPUs |
 | `xe-serve quickstart` | Detect GPU + RAM, print exact download and launch commands |
 | `xe-serve doctor` | Diagnose Arc Battlemage Linux setup pitfalls and print the recommended launch command (`--json --kernels <dir> --models-dir <dir> --model <dir> --moe-cpu-cold auto\|on\|off --no-color`) |
+| `xe-serve update` | Check GitHub Releases and upgrade cleanly in place (`--check --prebuilt --pre --json`; weights stay 100% compatible) |
+| `xe-serve run --model <dir>` | Zero-flag alias for `xe-serve serve --auto --model <dir>`: maps local GPUs/RAM via `doctor` and applies optimal topology, KV, context, and MTP defaults (explicit CLI flags always override) |
 | `xe-serve launcher` / `ui` | Embedded zero-dep Web UI & process manager (`--host 127.0.0.1 --port 8080 --serve-port 8000 --models-dir ~/models --api-key <key> --open`) |
 | `xe-serve inspect <dir> [--verify-sha256] [--json]` | Audit a checkpoint (counts EXL3 `.trellis` groups; fails closed on legacy or non-`mul1` files) |
 | `xe-serve bench [options]` | Native C++20 real-sampling benchmark & quant-viability client for `xecores.com/results` (`--endpoint --concurrency --prompt-tokens --output-tokens --kv-quant --drafter --effective-bpw --submit`) |
@@ -57,6 +59,7 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | Option | Default | Notes |
 |---|---|---|
 | `--model <dir>` | required | Architecture detected fail-closed |
+| `--auto` | off | Map GPUs, VRAM, host RAM, and checkpoint via `xe-serve doctor` and auto-apply recommended `--tp`/`--pp`, `--kv-quant`, `--max-seq`, `--moe-host-gb`, and `--mtp-k` flags (explicit CLI flags always win; `xe-serve run` enables this automatically) |
 | `--kernels <dir>` | auto | Override kernel-pack directory |
 | `--device <id>` / `--devices <csv\|all\|auto>` | `0` | Physical Level-Zero ordinals: `auto` picks the highest-VRAM P2P homogeneous clique for `--tp`; `all` alone means `--pp auto` |
 | `--tp <N>` | `1` | Tensor parallel (`2`): Qwen4 MoE & `Qwen3.8-Flash-Next 180B` (`qwen4_exp`, incl. EXL3), Meta Muse Glimmer 1.5 (`30B`, GPU-Direct P2P with `XE_TP_NO_P2P=1` fallback), Mistral 5 / NemoChonk (`Nano 95B` & `Flash 422B`), and Qwen3.5/3.8 hybrid |
