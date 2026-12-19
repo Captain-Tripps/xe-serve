@@ -133,10 +133,6 @@ CONTRACTS = (
 # Explicit, documented waivers for capabilities not yet implemented on specific engines.
 # Stale waivers (where the capability now passes) fail the gate so this map only shrinks.
 WAIVERS = {
-    ("glm5_next", "gpu_topk"): (
-        "GLM-5.3 currently dispatches GPU argmax (dsv41_argmax_rows) and host sampling; "
-        "GPU top-64 extraction is tracked separately."
-    ),
     ("nemotron_h", "tool_calling"): (
         "Tokenizer::supports_tool_calling() explicitly refuses nemotron_h fail-closed until "
         "XML tool_call chat_template parity lands."

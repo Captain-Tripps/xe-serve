@@ -1609,6 +1609,7 @@ void Qwen4DFlash2Drafter::load_config(const std::string& draft_dir) {
     const JsonVal root = JsonParser::parse(txt);
     const auto& tc = target_.cfg_;
     const Q4DFlash2TargetGeometry geom{tc.hidden_size, tc.num_layers, tc.vocab_size, target_.max_decode_batch_};
+    validate_qwen4_dflash2_target_compatibility(root, geom);
     if (is_xedraft_config_json(root)) {
         is_xedraft_ = true;
         cfg_ = parse_qwen4_xedraft_config(root, geom, xedraft_cfg_);

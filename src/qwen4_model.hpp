@@ -783,6 +783,8 @@ public:
     ze_kernel_handle_t k_idx_topk_collect_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_i8_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_i8_fast_ = nullptr;
+    bool use_fast_qsa_i8_ = true;
     ze_kernel_handle_t k_qsa_tile8_union_  = nullptr;
     ze_kernel_handle_t k_moe_red_sh_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_inv_ = nullptr;
@@ -1948,7 +1950,7 @@ private:
         }
         if (!hc_can_fuse_rot(lw.mlp_hc, M, allow_m16) || !(eg.bits == 4 || eg.bits == 3) || eg.K != cfg_.hidden_size) return nullptr;
         if (M > 8 && !moe_m16_single_pass_ok(lw)) return nullptr;
-        // At M=1, qwen4_router_gemv_topk8_m1 rotates d_moe_x_rot_ in WG 64 without a global barrier.
+        // At M=1, qwen4_router_gemv_topk8_m1 rotates d_moe_x_rot_ in WGs 0..(K/128-1) (64-WG mode) without a global barrier.
         if (m1_router_fuses_x_rot(lw, M)) return nullptr;
         return eg.signs ? eg.signs : signs_by_k_.at(eg.K);
     }
