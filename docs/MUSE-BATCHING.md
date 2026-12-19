@@ -53,7 +53,8 @@ their local directories. Start with a context limit that fits the GPU.
   immediately resumes prefill when no eligible decoder is writable.
   With at least 32768 input rows pending and the same pressure threshold,
   a new short decoder can also receive up to four seconds before the next
-  large chunk. Further arrivals cannot extend that window. A single image
+  large chunk. A 100 or 400 ms gap can be upgraded once. Further arrivals
+  cannot extend a four-second window. A single image
   with at most 512 image tokens can use short-prompt priority if its whole
   prompt fits in one chunk. Larger image encodes wait for a normal turn.
   During a window, further single-chunk arrivals may run without extending
@@ -74,7 +75,10 @@ prefilling at once (HTTP 503 when full). Each accepts up to 8192 image tokens
 in total (HTTP 400 above that limit). A malformed image fails its request.
 Image preprocessing serializes full-resolution resize scratch. The GPU worker
 runs at most one image per turn, then resumes ready decoders. One large image
-can still pause other streams for seconds. Only the owning slot receives
+can still pause other streams for seconds. At 262144 tokens per slot on
+a 180 W B70 (4.0 bpw target and 5.0 bpw assistant), a 4096-token image
+alongside three text clients reached about 27.5 GiB process VRAM and a
+12.8 s gap between text events. Leave additional headroom for GPU scratch. Only the owning slot receives
 image embeddings during prefill. Joint DFlash decode uses the resulting
 per-slot history and requires no image inputs.
 

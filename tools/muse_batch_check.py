@@ -110,13 +110,14 @@ def check_vision(save):
     refs = [wave([case])["rows"][0] for case in cases]
     if refs[0]["sha"] == refs[2]["sha"]:
         raise AssertionError("different colors produced identical output")
-    for streaming in (False, True):
-        try:
-            with request(dict(corrupt, stream=streaming)):
-                raise AssertionError("corrupt PNG accepted before generation")
-        except HTTPError as err:
-            if err.code != 400:
-                raise
+    for invalid in (corrupt, dict(cases[0], thinking_token_budget=32)):
+        for streaming in (False, True):
+            try:
+                with request(dict(invalid, stream=streaming)):
+                    raise AssertionError("corrupt PNG or unsupported thinking budget accepted")
+            except HTTPError as err:
+                if err.code != 400:
+                    raise
     actual = wave(cases[:3] + cases[4:])
     save("vision", dict(refs=refs, **actual))
     check_equal(refs[:3] + refs[4:], actual["rows"])

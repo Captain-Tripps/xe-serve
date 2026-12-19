@@ -41,11 +41,13 @@ public:
     }
 
     // Worker recheck after queueing. Count each request only at initial lookup.
-    Embeddings peek(const Sha256Digest& digest) {
+    Embeddings recheck(const Sha256Digest& digest) {
         if (!capacity_bytes_) return {};
         std::lock_guard lock(mutex_);
         const auto it = locate(digest);
-        return it == entries_.end() ? Embeddings{} : it->second;
+        if (it == entries_.end()) return {};
+        entries_.splice(entries_.begin(), entries_, it);
+        return entries_.front().second;
     }
 
     void remember(const Sha256Digest& digest, Embeddings embeds) {

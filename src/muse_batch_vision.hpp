@@ -40,11 +40,18 @@ struct Vision {
 
     bool pending() const { return owners.size() < inputs.size(); }
 
+    // Already resident images need no device turn, including a cached suffix
+    // after a miss. Keep spans in rendered order.
+    void attach_cached() {
+        while (pending() && inputs[owners.size()].cached) advance();
+    }
+
     // One ViT pass per scheduler turn. Eviction cannot invalidate a live span.
     void advance() {
         const size_t i = owners.size();
         auto& span = context.spans.at(i);
-        auto output = encode(inputs.at(i));
+        const auto& image = inputs.at(i);
+        auto output = image.cached ? image.cached : encode(image);
         if (!output || output->size() != size_t(span.num_tokens) * hidden)
             throw std::runtime_error("Invalid Muse vision output shape");
         owners.push_back(std::move(output));
@@ -79,13 +86,15 @@ inline bool prepare_vision(GenerateRequest& r, MuseGlimmerVisionEncoder& encoder
     state->budget = budget;
     state->hidden = encoder.out_hidden_size();
     state->encode = [&encoder](const MusePreparedImage& image) { return encoder.encode_prepared(image); };
-    for (const auto& im : r.images) {
+    for (auto& im : r.images) {
         std::lock_guard lock(budget->resize);
         auto image = encoder.prepare_image(im.bytes.data(), im.bytes.size());
         if (image.num_tokens != im.num_tokens || image.grid_h != im.grid_h || image.grid_w != im.grid_w)
             throw std::invalid_argument("Muse image geometry mismatch");
         state->inputs.push_back(std::move(image));
+        std::vector<uint8_t>().swap(im.bytes);
     }
+    state->attach_cached();
     r.muse_vision = std::move(state);
     return true;
 }

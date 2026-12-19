@@ -162,7 +162,8 @@ struct DecodeWindow {
     void short_ready(int64_t backlog, int remaining, Clock::time_point now) {
         if (!granted && backlog >= heavy_backlog && under_pressure(backlog, remaining)) {
             granted = true;
-            if (now >= until) until = now + chrono::seconds(4);
+            // Upgrade a 100/400 ms gap once, even if it is still active.
+            until = now + chrono::seconds(4);
         }
     }
     static bool under_pressure(int64_t pending_rows, int remaining) {
@@ -170,9 +171,9 @@ struct DecodeWindow {
     }
     void after_chunk(bool large, bool last, bool pressure, Clock::time_point now) {
         if (!large) return;
-        granted = false;
+        granted = pressure && last;
         until = now + (pressure ? (last ? chrono::seconds(4) : chrono::milliseconds(400))
-                                    : chrono::milliseconds(100));
+                                : chrono::milliseconds(100));
     }
     bool defer(bool large, bool has_decoder, Clock::time_point now) {
         if (!has_decoder) {
@@ -320,6 +321,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     int n = 0;
                     if (j.encoding()) {
                         r.muse_vision->advance();
+                        r.muse_vision->attach_cached();
                     } else {
                         const int limit = model.chunk_limit();
                         n = prefill_rows(limit, j.pos, int(r.prompt_ids.size()) - j.pos, !decoding.empty());
@@ -336,14 +338,15 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     const bool pressure = DecodeWindow::under_pressure(backlog - n, remaining);
                     const auto now = events.window_now();
                     window.after_chunk(pre != short_job, last, pressure, now);
-                    if (last && pre == short_job && r.max_tokens > 1)
-                        window.short_ready(backlog - n, r.max_tokens - 1, now);
                     if (!gave_priority)
                         cursor = last || (!pressure && !decoding.empty()) ? (pre + 1) % 4 : pre;
                     if (last) {
                         if (r.muse_vision) r.muse_vision->release();
                         const auto &row = rows.at(0);
                         send(pre, j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling));
+                        // send may have completed the job and released the borrowed request.
+                        if (pre == short_job && slots[pre])
+                            window.short_ready(backlog - n, slots[pre]->req.max_tokens - 1, now);
                     }
                 } else if (decoding.empty()) {
                     // Consumers release output_mu before taking mu. Recheck under

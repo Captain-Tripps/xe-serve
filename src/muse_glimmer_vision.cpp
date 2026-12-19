@@ -915,6 +915,10 @@ MuseGlimmerVisionEncoder::MuseGlimmerVisionEncoder(L0Runtime& rt, const std::str
 
 MuseGlimmerVisionEncoder::~MuseGlimmerVisionEncoder() = default;
 
+static bool valid_image_size(int w, int h) {
+    return w > 0 && h > 0 && w <= 16384 && h <= 16384 && int64_t(w) * h <= 64LL * 1024 * 1024;
+}
+
 bool MuseGlimmerVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int& grid_h, int& grid_w,
                                            int& num_tokens, std::string& err) const {
     if (!bytes || len == 0 || len > static_cast<size_t>(INT32_MAX)) {
@@ -927,8 +931,7 @@ bool MuseGlimmerVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int
         err = std::string("Unsupported or corrupt image: ") + (reason ? reason : "decode failed");
         return false;
     }
-    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 ||
-        static_cast<int64_t>(w) * static_cast<int64_t>(h) > 64LL * 1024LL * 1024LL) {
+    if (!valid_image_size(w, h)) {
         err = "Image dimensions out of safe bounds (" + std::to_string(w) + "x" + std::to_string(h) + ")";
         return false;
     }
@@ -962,20 +965,17 @@ MusePreparedImage MuseGlimmerVisionEncoder::prepare_image(const uint8_t* bytes, 
                                  (reason ? reason : "unknown error"));
     }
 
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> rgb(raw_rgb, stbi_image_free);
+    if (!valid_image_size(src_w, src_h))
+        throw std::invalid_argument("MuseGlimmerVision: decoded dimensions out of bounds");
     const auto& cfg = impl_->cfg;
     const int factor = cfg.patch_size * cfg.merge_size;
     const auto [target_h, target_w] = muse_vision::smart_resize(src_h, src_w, factor, cfg.max_image_tokens);
-    std::vector<float> rgb_01;
-    try {
-        muse_vision::resize_rgb_lanczos3(raw_rgb, src_w, src_h, target_w, target_h, rgb_01);
-    } catch (...) {
-        stbi_image_free(raw_rgb);
-        throw;
-    }
-    stbi_image_free(raw_rgb);
-
     if (target_h / cfg.patch_size != image.grid_h || target_w / cfg.patch_size != image.grid_w)
         throw std::invalid_argument("MuseGlimmerVision: decoded dimensions disagree with probe");
+    std::vector<float> rgb_01;
+    muse_vision::resize_rgb_lanczos3(rgb.get(), src_w, src_h, target_w, target_h, rgb_01);
+    rgb.reset();
     const int pad_k = cfg.pad_patch_k();
 
     const float inv_std[3] = {1.0f / cfg.image_std[0], 1.0f / cfg.image_std[1], 1.0f / cfg.image_std[2]};
@@ -987,7 +987,7 @@ MusePreparedImage MuseGlimmerVisionEncoder::prepare_image(const uint8_t* bytes, 
 Qwen4ImageCache::Embeddings MuseGlimmerVisionEncoder::encode_prepared(const MusePreparedImage& image) {
     if (image.cached) return image.cached;
     // A previous slot may have populated the cache while this request waited.
-    if (auto hit = impl_->cache.peek(image.digest)) return hit;
+    if (auto hit = impl_->cache.recheck(image.digest)) return hit;
     const auto& cfg = impl_->cfg;
     const int grid_h = image.grid_h, grid_w = image.grid_w;
     const int N_p = grid_h * grid_w, N_tok = image.num_tokens;

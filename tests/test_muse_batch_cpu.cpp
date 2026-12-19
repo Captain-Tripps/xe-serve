@@ -68,6 +68,16 @@ void test_decode_window() {
     using xe2::muse_batch::Clock;
     xe2::muse_batch::DecodeWindow window;
     const auto t = Clock::time_point{} + 10s;
+    for (bool pressure : {false, true}) {
+        window.after_chunk(true, false, pressure, t);
+        window.short_ready(65536, 128, t + 10ms);
+        assert(window.defer(true, true, t + 4009ms));
+        assert(!window.defer(true, true, t + 4010ms));
+    }
+    window.after_chunk(true, true, true, t);
+    window.short_ready(65536, 128, t + 10ms);
+    assert(!window.defer(true, true, t + 4s));
+    assert(!window.defer(true, false, t));
     window.short_ready(32767, 128, t);
     assert(!window.defer(true, true, t));
     window.short_ready(32768, 128, t);
@@ -495,6 +505,28 @@ void test_vision() {
         catch (const std::invalid_argument&) { rejected = true; }
         assert(rejected);
     }
+    auto oversized = request(1);
+    oversized.prompt_ids.assign(8193, 77);
+    oversized.images.resize(1);
+    oversized.images[0].num_tokens = 8193;
+    bool limited = false;
+    try { Vision{}.align(oversized, 77); }
+    catch (const std::invalid_argument&) { limited = true; }
+    assert(limited);
+    auto cached = image_request(8);
+    auto& hit = *cached.muse_vision;
+    hit.encode = {};
+    hit.inputs[0].cached = std::make_shared<std::vector<uint16_t>>(1, 21);
+    hit.attach_cached();
+    assert(hit.pending() && hit.context.spans[0].embeds_bf16[0] == 21);
+    hit.inputs[1].cached = std::make_shared<std::vector<uint16_t>>(2, 22);
+    bool invalid = false;
+    try { hit.attach_cached(); }
+    catch (const std::runtime_error&) { invalid = true; }
+    assert(invalid);
+    hit.inputs[1].cached = std::make_shared<std::vector<uint16_t>>(1, 22);
+    hit.attach_cached();
+    assert(!hit.pending() && hit.context.spans[1].embeds_bf16[0] == 22);
     auto budget = std::make_shared<VisionBudget>();
     for (int i = 0; i < 4; ++i) assert(budget->permits.try_acquire());
     assert(!budget->permits.try_acquire());
@@ -511,7 +543,7 @@ void test_vision() {
         digest[0] = ++calls;
         auto out = std::make_shared<std::vector<uint16_t>>(6, calls);
         cache.remember(digest, out);
-        return cache.peek(digest);
+        return cache.recheck(digest);
     };
     Fake model;
     model.on_vision = [&](const auto* ctx) {
