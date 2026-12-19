@@ -3747,7 +3747,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 sp("<|message|><atem:function_calls>\n<atem:invoke name=\"");
                 dt(muse_esc_attr(opt.tool_choice_name));
                 sp("\">\n");
-            } else if (!thinking && opt.tool_choice_mode != "required") {
+            } else if (!thinking && opt.tools_json.empty() && opt.tool_choice_mode != "required") {
                 sp(" to=user<|message|>");
             }
         }

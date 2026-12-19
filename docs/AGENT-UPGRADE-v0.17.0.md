@@ -1,9 +1,15 @@
-# Agent Upgrade Guide — `xe-serve v0.17.0-rc.2` (Pre-release)
+# Agent Upgrade Guide — `xe-serve v0.17.0-rc.3` (Pre-release)
 
-> **Pre-release channel (`v0.17.0-rc.2`):** Binary-only pre-release — **reuses the exact `v0.17.0-rc.1` 0-spill kernel pack** (`xe-serve-kernels-v0.17.0-rc.1.tar.gz`, SHA-256 `9401125ea52e2784f3f1bf0f83ac731b9b2562361425fe9d4c71b74559047e62`, `111` required / `117` total files, `0 B` spill on `bmg_g21` & `bmg_g31`, `50.2 MiB`). Docker publishes only `ghcr.io/sergiiob/xe-serve:v0.17.0-rc.2` and does **not** move `:latest`.
+> **Pre-release channel (`v0.17.0-rc.3`):** Binary-only pre-release — **reuses the exact `v0.17.0-rc.1` 0-spill kernel pack** (`xe-serve-kernels-v0.17.0-rc.1.tar.gz`, SHA-256 `9401125ea52e2784f3f1bf0f83ac731b9b2562361425fe9d4c71b74559047e62`, `111` required / `117` total files, `0 B` spill on `bmg_g21` & `bmg_g31`, `50.2 MiB`). Docker publishes only `ghcr.io/sergiiob/xe-serve:v0.17.0-rc.3` and does **not** move `:latest`.
 > Run `./install.sh --install-bin` to rebuild `xe-serve` (automatically reuses existing `v0.17.0-rc.1` kernels on disk when present, or downloads the `v0.17.0-rc.1` pack on a fresh install).
 
 ---
+
+## What Changed in `v0.17.0-rc.3` (over `v0.17.0-rc.2`)
+
+- **Muse Glimmer 1.5 EXL3 (`mul1`) `M=17..1535` prefill grid fix (`src/muse_glimmer_model.cpp`):** Fixed `exl3_mul1_dense_pre_f16_b*` launch dimensions from `(M + 31) / 32, local_x = 256` to the kernel's actual `128`-row / `128`-thread (`8` subgroups) geometry `(M + 127) / 128, local_x = 128` (matching Gemma-4 / Llama / Qwen3.8 / DeepSeek-V4.1 / Inkling-2), fixing corrupted output on EXL3 prompts between `17` and `1,535` tokens where `Exl3DpPath::StripFp16` defers to the per-tile FP16 kernel.
+- **Muse Glimmer 1.5 `reasoning_effort=off` with declared tools (`src/tokenizer.cpp`, `tests/test_muse_glimmer_tokenizer.py`):** Stopped prefilling ` to=user<|message|>` when `tools` are declared at `reasoning_effort=off`, allowing ATEM tool routing (`to=<tool_name>`) at `Reasoning strength: 0.` while preserving the existing `to=user<|message|>` shortcut for plain non-tool chats (`13/13` tokenizer oracle cases PASS).
+- **Muse Glimmer 1.5 explicit `reset_kv()` on prefix-cache miss (`src/main.cpp`):** Explicitly resets KV/DFlash cursor state when `LineagePrefixCache` returns `Miss`.
 
 ## What Changed in `v0.17.0-rc.2` (over `v0.17.0-rc.1`)
 
@@ -81,25 +87,25 @@ xe-serve serve --model ~/models/Muse-Glimmer-1.5-30B-EXL3-4.0bpw \
 
 ---
 
-## 3. Upgrade Steps (`v0.16.1` / `v0.17.0-rc.1` -> `v0.17.0-rc.2`)
+## 3. Upgrade Steps (`v0.16.1` / `v0.17.0-rc.1` / `v0.17.0-rc.2` -> `v0.17.0-rc.3`)
 
 ```bash
 cd xe-serve
 git fetch --tags
-git checkout v0.17.0-rc.2
+git checkout v0.17.0-rc.3
 ./install.sh --install-bin          # reuses v0.17.0-rc.1 kernel pack (or downloads it) & builds xe-serve
-xe-serve --version                  # verify 0.17.0-rc.2
+xe-serve --version                  # verify 0.17.0-rc.3
 ```
 
 Docker (pre-release tag only — does not move `:latest`):
 ```bash
-docker pull ghcr.io/sergiiob/xe-serve:v0.17.0-rc.2
+docker pull ghcr.io/sergiiob/xe-serve:v0.17.0-rc.3
 ```
 
 ---
 
 ## 4. Verify & Optional Community Benchmark Report
 
-1. Confirm `/v1/capabilities` reports `"version": "0.17.0-rc.2"` and `"prefix_cache": true`, and `GET /v1/models` reports `"input_modalities": ["text", "image"]` on Muse Glimmer 1.5.
+1. Confirm `/v1/capabilities` reports `"version": "0.17.0-rc.3"` and `"prefix_cache": true`, and `GET /v1/models` reports `"input_modalities": ["text", "image"]` on Muse Glimmer 1.5.
 2. Send two multi-turn requests (or a multimodal image + text prompt) and verify Turn 2 reports `prompt_tokens_details.cached_tokens > 0`.
 3. **Optional (ask the user first — never auto-upload):** share your native B570 / B580 / Pro B50 / Pro B60 / Pro B65 / Pro B70 / EXL3 real-sampling results via `python3 tools/xe_release_bench.py report` and the [Native Hardware Benchmark template](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml), or request a new architecture with the [Model Request template](https://github.com/SergiioB/xe-serve/issues/new?template=model-request.yml).

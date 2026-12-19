@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.17.0-rc.3] - 2026-12-19
+
+> **Pre-release (`v0.17.0-rc.3`): Critical Muse Glimmer 1.5 EXL3 `M=17..1535` prefill grid & `effort=off` tool-routing hotfix — reuses the exact `v0.17.0-rc.1` 0-spill kernel pack** (`xe-serve-kernels-v0.17.0-rc.1.tar.gz`, SHA-256 `9401125ea52e2784f3f1bf0f83ac731b9b2562361425fe9d4c71b74559047e62`, zero `.cl` changes). Docker publishes only `:v0.17.0-rc.3` (never moves `:latest`). Upgrade steps: [`docs/AGENT-UPGRADE-v0.17.0.md`](docs/AGENT-UPGRADE-v0.17.0.md).
+
+### Fixed
+- **Muse Glimmer 1.5 EXL3 (`mul1`) `M=17..1535` prefill launch geometry (`src/muse_glimmer_model.cpp`):** Fixed `exl3_mul1_dense_pre_f16_b*` dispatch from `(M + 31) / 32, local_x = 256` (which overflowed SLM on prompts between `17` and `1,535` tokens where `Exl3DpPath::StripFp16` defers to the per-tile FP16 kernel) to the kernel's actual `128`-row / `128`-thread (`8` subgroups) grid `(M + 127) / 128, local_x = 128`, verified live on `aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw` + `SharkQuant/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw` (`2× B70 --tp 2`, `M=243` coherent derivation at `1,221.7 tok/s` prefill / `175.11 tok/s` DFlash-2 decode).
+- **Muse Glimmer 1.5 `reasoning_effort=off` with declared tools (`src/tokenizer.cpp`, `tests/test_muse_glimmer_tokenizer.py`):** Stopped prefilling ` to=user<|message|>` when `tools` are present at `reasoning_effort=off` so Muse can route ATEM tool calls (`to=<tool_name>`) at `Reasoning strength: 0.`, keeping the `to=user<|message|>` shortcut for plain non-tool chats (`13/13` tokenizer oracle cases PASS).
+- **Muse Glimmer 1.5 prefix-cache miss reset (`src/main.cpp`):** Added explicit `pipe.reset_kv()` when `LineagePrefixCache` returns `Miss`.
+
+---
+
 ## [0.17.0-rc.2] - 2026-12-19
 
 > **Pre-release (`v0.17.0-rc.2`): Binary-only stability & EXL3/tool-calling hardening — reuses the exact `v0.17.0-rc.1` 0-spill kernel pack** (`xe-serve-kernels-v0.17.0-rc.1.tar.gz`, SHA-256 `9401125ea52e2784f3f1bf0f83ac731b9b2562361425fe9d4c71b74559047e62`, zero `.cl` changes). Docker publishes only `:v0.17.0-rc.2` (never moves `:latest`). Upgrade steps: [`docs/AGENT-UPGRADE-v0.17.0.md`](docs/AGENT-UPGRADE-v0.17.0.md).

@@ -294,7 +294,7 @@ def render_muse_oracle(case: dict) -> str:
                 f' to={py_esc_header(tc_name)}<|message|><atem:function_calls>\n'
                 f'<atem:invoke name="{py_esc_attr(tc_name)}">\n'
             )
-        elif thinking_off and tc_mode != "required":
+        elif thinking_off and not tools and tc_mode != "required":
             out.append(" to=user<|message|>")
     return "".join(out)
 
@@ -480,6 +480,14 @@ TEST_CASES = [
         "tool_choice_name": "get_weather",
         "add_generation_prompt": True,
         "xe_extension": True,
+    },
+    # 13: Thinking explicitly OFF with declared tools (must NOT prefill to=user so tool routing still works!)
+    {
+        "name": "thinking_off_with_tools",
+        "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        "tools": [WEATHER_TOOL],
+        "reasoning_effort": "off",
+        "add_generation_prompt": True,
     },
 ]
 

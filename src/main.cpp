@@ -7124,6 +7124,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         } else if (m.kind == MuseLineageCache::MatchKind::Snapshot) {
             pipe.restore_prefix_snapshot(snap);
             pc_res = PrefixCacheResult::Snapshot;
+        } else {
+            pipe.reset_kv();
         }
     }
 
