@@ -160,12 +160,12 @@ class GpuLogitFilterDevice {
     std::byte* device_ = nullptr;
     bool pending_ = false;
 public:
-    GpuLogitFilterDevice(Runtime& rt, Module mod_ops, std::type_identity_t<Module> mod_ops_128, int vocab_size)
+    GpuLogitFilterDevice(Runtime& rt, Module mod_xe2_256, std::type_identity_t<Module> mod_xe2_128, int vocab_size)
         : rt_(rt), vocab_(vocab_size) {
-        for (auto mod : {mod_ops_128, mod_ops}) {
-            if (!mod) continue;
-            sparse_ = rt_.try_get_kernel(mod, "xe2_logit_sparse_penalties_f32");
-            mask_ = rt_.try_get_kernel(mod, "xe2_logit_bitmask_f32");
+        for (auto mod_xe2_cand : {mod_xe2_128, mod_xe2_256}) {
+            if (!mod_xe2_cand) continue;
+            sparse_ = rt_.try_get_kernel(mod_xe2_cand, "xe2_logit_sparse_penalties_f32");
+            mask_ = rt_.try_get_kernel(mod_xe2_cand, "xe2_logit_bitmask_f32");
             if (sparse_ && mask_) break;
         }
         if (!sparse_ || !mask_ || vocab_ <= 0) return;
