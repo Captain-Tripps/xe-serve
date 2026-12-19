@@ -11231,7 +11231,7 @@ static int run_main(int argc, char** original_argv) {
         if (!vram_reserve_arg.empty() || std::getenv("XE_VRAM_RESERVE_MB") != nullptr) {
             po.model.vram_reserve_bytes = xe2::vram_reserve_bytes();
         }
-        const xe2::NemoChonkConfig nc_cfg = xe2::NemoChonkConfig::from_file(model_dir + "/params.json");
+        const xe2::NemoChonkConfig nc_cfg = xe2::NemoChonkConfig::from_dir(model_dir);
         const bool nc_no_mtp = xe2::env_flag_on("XE_NO_MTP") || (mtp_k_set && mtp_k == 0);
         const int nc_mtp_k = nc_no_mtp ? 0 : (mtp_k_set ? mtp_k : (nc_cfg.has_mtp ? std::min(nc_cfg.mtp_depth, xe2::kNemoChonkMtpMaxK) : 0));
         po.model.rollback = (nc_mtp_k > 0);
