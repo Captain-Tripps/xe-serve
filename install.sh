@@ -13,6 +13,9 @@ KERNELS_SHA256="416a98496b190d6c105ac072987fbc123a407146fcd5d24b6a26991cd7269b7b
 PREBUILT_BUNDLE_SHA256=""
 INSTALL_BIN=0
 PREBUILT=0
+UPDATE_MODE=0
+UPDATE_CHECK_ONLY=0
+UPDATE_INCLUDE_PRE=0
 PREBUILT_BUNDLE=""
 PREBUILT_SHA256_ARG=""
 PREBUILT_PREFIX="${HOME}/.local/share/xe-serve"
@@ -51,6 +54,9 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --install-bin) INSTALL_BIN=1; shift ;;
     --prebuilt) PREBUILT=1; INSTALL_BIN=1; shift ;;
+    --update) UPDATE_MODE=1; INSTALL_BIN=1; shift ;;
+    --check) UPDATE_CHECK_ONLY=1; shift ;;
+    --pre) UPDATE_INCLUDE_PRE=1; shift ;;
     --bundle)
       [ $# -ge 2 ] || { echo "Error: missing value for --bundle" >&2; exit 1; }
       PREBUILT=1; INSTALL_BIN=1; PREBUILT_BUNDLE="$2"; shift 2 ;;
@@ -64,9 +70,12 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || { echo "Error: missing value for --bin-dir" >&2; exit 1; }
       PREBUILT_BIN_DIR="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: ./install.sh [--install-bin] | [--prebuilt [--bundle <tar.gz>] [--bundle-sha256 <hex>] [--prefix <dir>] [--bin-dir <dir>]]"
+      echo "Usage: ./install.sh [--install-bin] | [--update [--check] [--prebuilt] [--pre]] | [--prebuilt [--bundle <tar.gz>] [--bundle-sha256 <hex>] [--prefix <dir>] [--bin-dir <dir>]]"
       echo "  Default: builds build/xe-serve from source, ensures Xe2 AOT + SPIR-V kernels are present, and verifies Intel GPU detection."
       echo "  --install-bin       Also symlink ~/.local/bin/xe-serve (so 'xe-serve' is in PATH)."
+      echo "  --update            Check for the latest release and upgrade cleanly (weights stay 100% compatible)."
+      echo "  --check             With --update: report available version without modifying files."
+      echo "  --pre               With --update: include pre-releases (-rc.N) in addition to stable releases."
       echo "  --prebuilt          Install SHA-256-verified prebuilt xe-serve binary + ${KERNEL_BIN_COUNT} Xe2 kernels (no cmake/g++ required)."
       echo "  --bundle <tar.gz>   Use a local prebuilt bundle archive created by tools/package_release_bundle.sh (implies --prebuilt)."
       echo "  --bundle-sha256 HEX Expected SHA-256 hex digest for the prebuilt tarball."
@@ -213,6 +222,114 @@ install_prebuilt() {
   exit 0
 }
 
+run_update() {
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "Error: curl is required for --update." >&2
+    exit 1
+  fi
+  local api_url="https://api.github.com/repos/SergiioB/xe-serve/releases/latest"
+  if [ "$UPDATE_INCLUDE_PRE" -eq 1 ]; then
+    api_url="https://api.github.com/repos/SergiioB/xe-serve/releases?per_page=1"
+  fi
+  local json
+  if ! json="$(curl -fsSL --max-time 15 -H "Accept: application/vnd.github+json" "$api_url")"; then
+    echo "Error: failed to query GitHub Releases (${api_url})." >&2
+    exit 1
+  fi
+  local target_tag
+  target_tag="$(printf '%s' "$json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  if [ -z "$target_tag" ]; then
+    echo "Error: could not parse latest release tag from GitHub Releases response." >&2
+    exit 1
+  fi
+
+  local installed_ver="$XE_SERVE_VERSION"
+  local xe_bin=""
+  if [ -x "${PREBUILT_BIN_DIR}/xe-serve" ]; then
+    xe_bin="${PREBUILT_BIN_DIR}/xe-serve"
+  elif command -v xe-serve >/dev/null 2>&1; then
+    xe_bin="$(command -v xe-serve)"
+  elif [ -x "./build/xe-serve" ]; then
+    xe_bin="./build/xe-serve"
+  fi
+  if [ -n "$xe_bin" ]; then
+    local raw_v
+    raw_v="$("$xe_bin" --version 2>/dev/null | awk '{print $2}' | head -n 1 || true)"
+    if [ -n "$raw_v" ]; then
+      installed_ver="v${raw_v#v}"
+    fi
+  fi
+
+  echo "==> xe-serve update check"
+  echo "    Installed:          ${installed_ver}"
+  echo "    Latest release:     ${target_tag}"
+  echo "    Weights compatible: Yes (no model re-downloads needed)"
+  echo "    Release notes:      https://github.com/SergiioB/xe-serve/releases/tag/${target_tag}"
+
+  if [ "$installed_ver" = "$target_tag" ]; then
+    echo "==> Already up to date (${installed_ver})."
+    exit 0
+  fi
+  if [ "$UPDATE_CHECK_ONLY" -eq 1 ]; then
+    echo ""
+    echo "Run './install.sh --update' (or 'xe-serve update') to upgrade."
+    exit 0
+  fi
+
+  local in_git=0
+  if [ -d .git ] && command -v git >/dev/null 2>&1; then
+    in_git=1
+  fi
+  local have_toolchain=0
+  if command -v cmake >/dev/null 2>&1 && command -v g++ >/dev/null 2>&1; then
+    have_toolchain=1
+  fi
+
+  if [ "$PREBUILT" -eq 1 ] || [ "$in_git" -eq 0 ] || [ "$have_toolchain" -eq 0 ]; then
+    local sha_url="https://github.com/SergiioB/xe-serve/releases/download/${target_tag}/xe-serve-${target_tag}-linux-x86_64.tar.gz.sha256"
+    echo "==> Fetching prebuilt release checksum (${target_tag})..."
+    local sha_line
+    if ! sha_line="$(curl -fsSL --max-time 15 "$sha_url" 2>/dev/null)"; then
+      echo "Error: no prebuilt bundle checksum found for ${target_tag} (${sha_url})." >&2
+      echo "Upgrade from a git checkout instead: git pull && ./install.sh --install-bin" >&2
+      exit 1
+    fi
+    local sha_hex
+    sha_hex="$(printf '%s\n' "$sha_line" | awk '{print $1}' | head -n 1)"
+    if ! printf '%s' "$sha_hex" | grep -Eq '^[0-9a-f]{64}$'; then
+      echo "Error: invalid SHA-256 digest in ${sha_url}." >&2
+      exit 1
+    fi
+    XE_SERVE_VERSION="$target_tag"
+    PREBUILT_SHA256_ARG="$sha_hex"
+    install_prebuilt
+  fi
+
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "Error: working tree has uncommitted changes; commit or stash them before running --update." >&2
+    exit 1
+  fi
+  echo "==> Fetching ${target_tag} from origin..."
+  git fetch --tags origin
+  if git rev-parse -q --verify "refs/tags/${target_tag}" >/dev/null 2>&1; then
+    local cur_branch
+    cur_branch="$(git symbolic-ref --short -q HEAD || true)"
+    if [ "$cur_branch" = "main" ] && git merge-base --is-ancestor HEAD "refs/tags/${target_tag}" 2>/dev/null; then
+      git merge --ff-only "refs/tags/${target_tag}"
+    else
+      git checkout --detach "refs/tags/${target_tag}"
+    fi
+  else
+    git pull --ff-only origin main
+  fi
+  echo "==> Rebuilding and installing xe-serve ${target_tag}..."
+  exec bash ./install.sh --install-bin
+}
+
+if [ "$UPDATE_MODE" -eq 1 ]; then
+  run_update
+fi
+
 if [ "$PREBUILT" -eq 1 ]; then
   install_prebuilt
 fi
@@ -259,7 +376,7 @@ for source in kernels/*.cl kernels/*.h; do
     required_sources+=("$source")
   fi
 done
-SRC_SHA="v0.17.0-abi1:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.17.1-abi1:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then

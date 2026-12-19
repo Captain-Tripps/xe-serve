@@ -8,7 +8,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
 - Add opt-in single-GPU Muse Glimmer EXL3 text and vision serving with a bounded image cache, two to four independent INT4 KV slots, joint DFlash proposals, verification and accepted-token updates. See [the batching guide](docs/MUSE-BATCHING.md).
+- **One-command updater (`xe-serve update` & `./install.sh --update`, `src/updater.hpp`, `src/update_check.hpp`, `install.sh`, `tests/test_updater_cpu.cpp`):** upgrades both binary and SHA-256-verified kernel pack in one command, supports `--check`, `--prebuilt` (zero-compile GitHub release tarball), `--pre` (opt into pre-releases), and `--json`, and makes SemVer comparison prerelease-aware (`0.17.0-rc.3 < 0.17.0`).
+- **Automated prebuilt Linux x86_64 release bundle CI & calm Docker channels (`.github/workflows/release-bundle.yml`, `.github/workflows/docker.yml`):** builds and uploads `xe-serve-<tag>-linux-x86_64.tar.gz` + `.sha256` (portable `-march=x86-64-v2` binary + verified kernel pack) on every GitHub release and via `workflow_dispatch`, and publishes `:stable` (latest non-prerelease) alongside `:edge` (main / pre-release) on GHCR.
+- **Zero-flag auto-doctor launcher (`xe-serve run --model <dir>` & `xe-serve serve --auto`, `src/auto_profile.hpp`, `src/main.cpp`, `tests/test_auto_profile_cpu.cpp`):** probes detected Battlemage GPU VRAM and host RAM via `xe2::hwpolicy::recommend(...)` to fill optimal `--tp`, `--pp`, `--kv-quant`, `--max-seq`, and MoE cache flags automatically while guaranteeing explicit CLI flags always override, skipping unresolved placeholders / missing optional sidecars, and never silently enabling `--moe-cpu-cold`.
+- **Human-first upgrade & contributor ergonomics (`docs/UPGRADING.md`, `CONTRIBUTING.md`, `scripts/check-pr.sh`, `.github/RELEASE_TEMPLATE.md`, `README.md`, `docs/CLI-REFERENCE.md`):** adds a plain-English upgrade guide with "Should I upgrade?" decision rules, a contributor guide with a 1-command local pre-flight (`./scripts/check-pr.sh [--fast]`) covering all 19 static gates + CPU suites, and a GitHub release-note template featuring a 3-line "Should You Upgrade?" TL;DR box.
+
+---
 
 ## [0.17.1] - 2026-12-19
 

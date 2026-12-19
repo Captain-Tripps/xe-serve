@@ -58,6 +58,7 @@ def py(name, kind="py", args=()):
 SUITES = [
     # Header-only or self-contained: g++ tests/<name>.cpp
     cpp("test_addons"),
+    cpp("test_auto_profile_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_bandwidth_drafting_cpu"),
     cpp("test_batched_spec_draft_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_dense_verify_exact_cpu", flags=["-ffp-contract=off"]),
@@ -69,6 +70,7 @@ SUITES = [
     cpp("test_exl3_dense_prefill_cpu"),
     cpp("test_exl3_dec_sk_cpu"),
     cpp("test_ts_mbu_cpu"),
+    cpp("test_updater_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_gdn_bf16_sstate_cpu"),
     cpp("test_gdn_wy_recur_slm_cpu"),
     cpp("test_gemma4_exl3_cpu", flags=PTHREAD),

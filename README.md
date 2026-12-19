@@ -43,8 +43,10 @@ xe-serve --list-devices
 # Auto-detect your Arc GPU + host RAM and print your exact download + launch commands (or launch the embedded Web UI):
 xe-serve quickstart
 xe-serve launcher --open          # zero-dep Web UI on http://127.0.0.1:8080 (downloads, recipes, live KV & agent tabs)
+xe-serve run --model ~/models/... # zero-flag auto-profile (maps GPU/RAM & applies optimal flags; explicit flags override)
+xe-serve update                   # 1-command upgrade (source or --prebuilt; weights stay 100% compatible)
 ```
-Prefer zero-build Docker? Pull `ghcr.io/sergiiob/xe-serve:latest` (see [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) for the `docker run` flags; local prebuilt tarballs also work with `./install.sh --prebuilt --bundle <tar.gz>`).
+Prefer zero-build install? Use `xe-serve update --prebuilt` (prebuilt Linux x86_64 bundle attached to every release) or Docker `ghcr.io/sergiiob/xe-serve:stable` (`:edge` for pre-releases). See [`docs/UPGRADING.md`](docs/UPGRADING.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ### 2. Download `Qwen4-35B-A3B`
 ```bash
