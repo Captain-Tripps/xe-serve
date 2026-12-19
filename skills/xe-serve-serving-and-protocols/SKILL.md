@@ -25,14 +25,14 @@ All HTTP endpoints converge into **`prepare_openai_request` → `run_generation`
 - **HTTP 400 vs SSE errors:** validate all inputs in `prepare_openai_request` (`--api-key` 401 before body read; `JsonParser::parse_document`; prompt/pool bounds) and return HTTP **400** before SSE headers. Post-header failures emit one protocol error event (no `[DONE]`) and bump `xe_serve_requests_failed_total`.
 - **Gate, `SIGTERM` (`#140`) & dense batching:** `http_worker_pool.hpp` shares a lock-free signal flag across load + serving, shuts down strict-FIFO `GpuRequestGate` (cancelling disconnected waiters via `peer_disconnected(fd)` with zero `200 ms` polling) before stopping workers, and exits code `0`. `DenseBatchScheduler v2` supports `Llama`/`Qwen3` (`C=2..32`, live idle-slot prefix reuse) and `Inkling-2` (`C=2..16`), mid-stream disconnect cancellation, and `--log-requests`, while refusing `--prefix-cache-mb > 0`, `--dspark`, `--suffix-draft`, `--tp`, and `--pp` fail-closed.
 
-## 3. Reasoning tags & thinking budgets (all 9 families)
+## 3. Reasoning tags & thinking budgets (all 10 families)
 
-- **Never interchange family tags:** `<think>`/`</think>` (Qwen4, Qwen3.5/3.8, DeepSeek, GLM-5.3, NemotronH, Llama — once closed, later opens are literal); `[THINK]`/`[/THINK]` (NemoChonk Tekken v15); `<|channel>thought\n`/`<channel|>` (Gemma-4, reopens); `<|content_thinking|>`/`<|content_text|>` (Inkling-2).
+- **Never interchange family tags:** `<|thinking|>`/`<|/thinking|>` (Muse Glimmer 1.5, 5-tier `reasoning_effort` `off|low|medium|high|xhigh`); `<think>`/`</think>` (Qwen4, Qwen3.5/3.8, DeepSeek, GLM-5.3, NemotronH/Cascade-3, Llama — once closed, later opens are literal); `[THINK]`/`[/THINK]` (NemoChonk Tekken v15); `<|channel>thought\n`/`<channel|>` (Gemma-4, reopens); `<|content_thinking|>`/`<|content_text|>` (Inkling-2).
 - **`PromptReasoning` & multi-effort:** derived from final prompt token IDs (`Closed` vetoes close tag; `Unknown` refuses budgets with `400`). Multi-effort maps `off/low/high/xhigh` (and `[0..100]` on `deepseek_v41`); `--thinking-token-budget` + `--thinking-budget-message` is enforced or refused (`400`), never ignored.
 
 ## 4. Whole tool calling (`#203`, `#119`)
 
-Prove token-for-token `chat_template.jinja` render parity + streaming/non-streaming parse across **Chat, Messages, and Responses** before `supports_tool_calling() == true` (`ChatML/Qwen`, `Tekken v15`, `DeepSeek DSML` via `encode_spans_joined`, `Gemma`). Keep truncated `<tool_call>` blocks hit by `max_tokens` out of visible `content` (`#203`), distinguish control token IDs from literal `<tool_call>` strings inside JSON values (`#119`), preserve parameter key order (`JsonVal::key_order` for Tier-1 prefix hits), and reject `response_format` + `tools`/`stop` (`400`).
+Prove token-for-token `chat_template.jinja` render parity + streaming/non-streaming parse across **Chat, Messages, and Responses** before `supports_tool_calling() == true` (`Muse Glimmer ATEM`, `ChatML/Qwen`, `Cascade-3 XML`, `Tekken v15`, `DeepSeek DSML` via `encode_spans_joined`, `Gemma`). Keep truncated `<tool_call>` blocks hit by `max_tokens` out of visible `content` (`#203`), distinguish control token IDs from literal `<tool_call>` strings inside JSON values (`#119`), preserve parameter key order (`JsonVal::key_order` for Tier-1 prefix hits), and reject `response_format` + `tools`/`stop` (`400`).
 
 ## 5. Zero-alloc hot path (`G3`) & observability
 

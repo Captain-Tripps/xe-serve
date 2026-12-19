@@ -1,13 +1,13 @@
 ---
 name: xe-serve-kernel-pr
-description: Use when writing, modifying, or benchmarking OpenCL C kernels in kernels/*.cl — covering Battlemage GRF/ALU laws, -D*_DECODE128_ONLY lean twins, 0-spill .ze_info gates, ONLY_STEMS scratch builds, AB/BA benchmarking, and differential parity.
+description: Write, modify, or benchmark OpenCL C kernels in kernels/*.cl — Battlemage GRF/ALU laws, -D*_DECODE128_ONLY lean twins, 0-spill .ze_info gates, ONLY_STEMS scratch builds, AB/BA benchmarking, and differential parity.
 ---
 
 # xe-serve kernel PR recipe
 
 > **Jump:** §1 Measure step share · §2 Xe2 microarchitecture laws · §3 Lean `_decode128` & manifest gates · §4 Reusable Xe2 patterns · §5 `ONLY_STEMS` & AB/BA · §6 Correctness
 
-Pair with `xe-serve-xe2-xmx-playbooks` (which lever/dead-end to apply) and `xe-serve-contracts` (pre-merge gates).
+Pair with `xe-serve-xe2-xmx-playbooks` (levers & dead ends), `xe-serve-contracts` (pre-merge gates), and `xe-serve-catch-up` (when rebasing/modernizing stale kernel PRs).
 
 ## 1. Measure real step-time share first
 
@@ -27,7 +27,7 @@ Pair with `xe-serve-xe2-xmx-playbooks` (which lever/dead-end to apply) and `xe-s
 
 ## 3. Lean `-D<MOD>_DECODE128_ONLY` twins & dynamic manifest
 
-Source of truth: **`install.sh` (`KERNEL_STEMS` / `OPTIONAL_KERNEL_STEMS`)** (`35` required + `3` optional modules = `105` required / `114` total files in `v0.17.0`+), synced with `src/hardware_doctor.hpp` and `kernels/build_all.sh`:
+Source of truth: **`install.sh` (`KERNEL_STEMS` / `OPTIONAL_KERNEL_STEMS`)** (`37` required + `3` optional modules = `111` required / `120` total files in `v0.17.0`+), synced with `src/hardware_doctor.hpp` and `kernels/build_all.sh`:
 
 - **Fail-closed `0 B` spill & `.ze_info` gate:** `kernels/build_all.sh` `parse_stats()` enforces exact kernel counts, `0 B` spill on both `bmg_g21` and `bmg_g31`, and `.ze_info` schema presence (`spill_size:` or `execution_environment`+`simd_size`); `L0Runtime` enforces `spillMemSize == 0` at load.
 - **Lean twins & optional stems:** prune prefill-only kernels from `*_decode128` with `-D<MOD>_DECODE128_ONLY`. Optional stems (including `*_kernels.cl` stems like `qwen4_tree`) stay excluded from `install.sh` `SRC_SHA`, copy conditionally in `install_prebuilt`/`download_kernels`, and load via `try_get_kernel` with fallback (`kernels/.src_sha256` stays gitignored).
@@ -47,7 +47,7 @@ chmod u+w "$SCRATCH"/* && (cd "$SCRATCH" && ONLY_STEMS=qwen4_ops,qwen4_ops_decod
 xe-serve ... --kernels "$SCRATCH"
 ```
 
-Keep a `XE_NO_<FEATURE>=1` rollback toggle; run interleaved **AB/BA** blocks (`n >= 3` median + spread, canary drift check) in one session with TS profiling OFF and real model-card sampling; label `--vram-cap` runs `VRAM-cap sim on B70`.
+Keep a `XE_NO_<FEATURE>=1` rollback toggle; run interleaved **AB/BA** blocks (`n >= 3` median + spread, canary drift check) in one exclusive session (`flock` GPU locks; clean up test servers strictly by recorded PID, never `pkill xe-serve`) with TS profiling OFF and real model-card sampling; label `--vram-cap` runs `VRAM-cap sim on B70`.
 
 ## 6. Differential correctness & PR gates
 

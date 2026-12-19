@@ -1,18 +1,19 @@
 ---
 name: xe-serve-quantization-and-moe-offload
-description: Use when working on EXL3 (mul1), XeBit, FP8 1x32, or MXFP4 weight loaders, 3-tier VRAM->RAM->io_uring NVMe MoE slabs, HostPinBudget, --moe-cpu-cold, LoRA/loop adapters, or PLE n-gram tables.
+description: Work on EXL3 (mul1), INT4 QAT W4A8, XeBit, FP8 1x32, or MXFP4 weight loaders, 3-tier VRAM->RAM->io_uring NVMe MoE slabs, HostPinBudget, --moe-cpu-cold, LoRA/loop adapters, or PLE n-gram tables.
 ---
 
 # xe-serve quantization and MoE offload
 
-> **Jump:** §1 9-family format matrix · §2 EXL3 (`mul1`) & XeBit/LoRA contracts · §3 3-tier MoE offload & `HostPinBudget` · §4 PLE ladder & dead ends
+> **Jump:** §1 10-family format matrix · §2 EXL3 (`mul1`), QAT `W4A8` & XeBit/LoRA contracts · §3 3-tier MoE offload & `HostPinBudget` · §4 PLE ladder & dead ends
 
 Unified metric (`tools/xe_census.py`): `effective_bpw = 8 * decoder_weight_bytes / decoder_params` (PLE/Engram and MTP/shadow heads reported separately). Never infer format from filename or tensor shape.
 
-## 1. Format matrix across all 9 families
+## 1. Format matrix across all 10 families
 
 | Family | Shipped weight formats | Key prefill / runtime contract |
 |---|---|---|
+| **Meta Muse Glimmer 1.5** (`30B`) | **Native `INT4` QAT `W4A8` (`gs=256`)** + **EXL3 (`mul1`)** + **BF16** + 50L Vision | `0-ULP` 3-regime `W4A8` (`dp4a`/`m16` XMX/`L2-Strip`); `--exl3-prefill-dtype auto` = exact FP16; never `W4A4`. |
 | **Qwen4** (`35B-A3B`, `qwen4_exp` `180B`) | **EXL3 (`mul1`)** default (`3.17 / 3.65 / 4.17+`) + XeBit (`4.3 / 4.9 / 6.1 / 8.6`) | `4.17` (`24–32 GB`/`2×`), `3.65`/`3.17` (`10–16 GB`); `180B` `--tp 2` or `1× B70` + `64 GB` RAM. |
 | **Mistral 5 / NemoChonk** (`95B`, `422B`) | **Shortcut Latent MXFP4** (`E2M1+E8M0`, `0.53125 B/wt`) + **FP8 `1×32 UE8M0`** dense/GDP/DSA | Strict `params.json` (`src/nemochonk_config.hpp`); zero `dim` guards leaving GDP in BF16. |
 | **DeepSeek-V4.1-Flash** (`748B 1017`, `763B 1214`) | **EXL3 (`mul1` `2.25–2.9 bpw`)** + native **FP8 / MXFP4** + external FP8 Engram | Match `1214`↔`1214` and `1017`↔`1017` Engram shards fail-closed; MXFP4 pair-unpack (`#200`). |

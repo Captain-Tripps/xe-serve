@@ -15,8 +15,8 @@ Every multi-GPU collective and recorded graph must preserve `ndiff = 0` greedy p
 
 | Mode | Supported engines (`v0.17.0`+) | Primary files | When it wins |
 |---|---|---|---|
-| **Homogeneous `--tp 2`** | Qwen4 (`qwen4_moe`, `qwen4_exp` / `180B`), Qwen3.5/3.8 Hybrid, NemoChonk | `src/qwen4_tp_*.hpp`, `src/qwen4_mlp_geometry.hpp` | Matched fast GPUs (`2× B580/B60/B70`) holding model resident (`2×` GDDR6 BW). |
-| **Heterogeneous `--pp auto`** (`2..8+` GPUs) | Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk | `src/qwen4_pp_split.hpp`, `src/hardware_policy.hpp` | Mixed VRAM or narrow PCIe4 `x4` slots (`2× B70 + 1× B580 = 76 GB`): transfers only **`~8–16 KiB/tok`** per stage boundary! |
+| **Homogeneous `--tp 2`** | Muse Glimmer 1.5 (`30B`), Qwen4 (`qwen4_moe`, `qwen4_exp` / `180B`), Qwen3.5/3.8 Hybrid, NemoChonk | `src/qwen4_tp_*.hpp`, `src/qwen4_mlp_geometry.hpp` | Matched fast GPUs (`2× B580/B60/B70`) holding model resident (`2×` GDDR6 BW). |
+| **Heterogeneous `--pp auto`** (`2..8+` GPUs) | Muse Glimmer 1.5, Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk | `src/qwen4_pp_split.hpp`, `src/hardware_policy.hpp` | Mixed VRAM or narrow PCIe4 `x4` slots (`2× B70 + 1× B580 = 76 GB`): transfers only **`~8–16 KiB/tok`** per stage boundary! |
 | **Pure `--ep 2`** | DeepSeek-V4.1, GLM-5.3, NemoChonk | `src/dsv41_ep.hpp` | Disjoint `e % 2 == rank` routed experts; eliminates PP bubble on `16K–32K` prefill (excludes `--pp > 1`). |
 | **Dual-server split fleet** | Any model pair | `src/hardware_doctor.hpp` | Independent servers (`--devices 0,1` + `--devices 2`) serving flagship + fast coding model with zero cross-GPU stall. |
 

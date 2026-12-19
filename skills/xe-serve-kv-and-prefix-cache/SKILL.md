@@ -5,7 +5,7 @@ description: Use when working on VMEM paged KV pools (#139/#140), rolling KV adm
 
 # xe-serve KV and prefix cache
 
-> **Jump:** §1 Subsystem map · §2 VMEM pool (`#139`/`#140`) & rolling admission (`#103`) · §3 Prefix caching (all 9 families) · §4 QSA boundary & KV compression (`k8v4` `1M`)
+> **Jump:** §1 Subsystem map · §2 VMEM pool (`#139`/`#140`) & rolling admission (`#103`) · §3 Prefix caching (all 10 families) · §4 Hybrid KV boundaries & `1M` compression
 
 ## 1. Subsystem map
 
@@ -15,7 +15,7 @@ description: Use when working on VMEM paged KV pools (#139/#140), rolling KV adm
 | `LineagePrefixCache` | `src/lineage_prefix_cache.hpp`, `src/nemotron_h_prefix_cache.hpp`, `src/main.cpp` | Default ON (`512 MiB`) for **DeepSeek-V4.1** (`~5.5 MiB`), **GLM-5.3** (`~85 MiB`), **NemoChonk**, and plain serial **`NemotronH`** (`~46.8 MiB` SSM). |
 | Qwen4 Tier-1/2/3 cache | `src/qwen4_vram_radix_cache.hpp`, `src/qwen4_prefix_cache.hpp`, `src/host_page_alloc.hpp`, `src/qwen4_nvme_prefix_cache.hpp` | Elastic GDDR6 `Q4VramRadixCache` (idle `offset == 0` VMEM leases, O(1) KV reclaim, `XE_NO_VRAM_RADIX_CACHE=1` rollback) + live slot + `Q4CowBuf` 1,024-tok COW blocks in `8 MiB` `Q4PageSlabPool` (async capture `#179` & BCS restore `#180`, `--prefix-cache-system-map` `#176`) + opt-in `XEP3 v1` NVMe (`#124`). |
 | Gemma-4 & Dense caches | `src/gemma4_prefix_cache.hpp`, `src/dense_batch_scheduler.hpp`, `src/main.cpp` | Gemma-4 `gemma4_t2_v1` 1,024-pos COW (default ON without drafter); `Llama`/`Qwen3` live-slot prefix reuse (`C=1` and `DenseBatchScheduler v2` `C=2..32`). |
-| KV compression | `src/qwen4_kv_layout.hpp`, `src/qwen4_gdn_state.hpp`, `kernels/qwen4_kv_*.cl`, `kernels/xe2_ops.cl` | `bf16`, `int8`, `int4`, `manifold_2b..5b`, `manifold_s4d2b` (`#99` wire=7), `k8v4` (`1M`), `XE_GDN_SSTATE=bf16`, Llama `d128` INT8, NemoChonk `528 B` FP8 DSA. |
+| KV compression | `src/qwen4_kv_layout.hpp`, `src/qwen4_gdn_state.hpp`, `kernels/qwen4_kv_*.cl`, `kernels/xe2_ops.cl` | Muse Glimmer `int4` (`13` Global-NoPE + `39` `SWA-2048` ring, `4.33 GiB` @ `1M`), Qwen4 `bf16`/`int8`/`int4`/`manifold_2b..5b`/`manifold_s4d2b` (`#99` wire=7)/`k8v4` (`1M`), `XE_GDN_SSTATE=bf16`, Llama `d128` INT8, NemoChonk `528 B` FP8 DSA. |
 
 ## 2. Hardware-MMU VMEM pool (`#139`/`#140`) & rolling admission (`#103`)
 

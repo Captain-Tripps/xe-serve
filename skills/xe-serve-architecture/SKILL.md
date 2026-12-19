@@ -1,11 +1,11 @@
 ---
 name: xe-serve-architecture
-description: Use first when orienting in src/ or kernels/, choosing which subsystem owns a change, or mapping all 9 model engines. Routes to exact source files and the right deep subsystem skill.
+description: Orient in src/ and kernels/, map all 10 model engines, or find which subsystem owns a change. Load first when navigating the codebase or routing to a deep xe-serve skill.
 ---
 
 # xe-serve architecture
 
-> **Jump:** §1 Runtime shell · §2 All 9 engine families · §3 Core invariants & dead ends · §4 Skill router
+> **Jump:** §1 Runtime shell · §2 All 10 engine families · §3 Core invariants & dead ends · §4 Skill router
 
 ## 1. Runtime shell
 
@@ -14,44 +14,46 @@ description: Use first when orienting in src/ or kernels/, choosing which subsys
 | `src/l0_runtime.*`, `src/kernel_spill_gate.hpp`, `src/ts_mbu.hpp` | Level-Zero device/context/queues, immediate & recorded command lists, `KernelDispatchCache` (`L0Runtime::launch()`, cleared on `free_*()`), full-duplex `BCS0` + `BCS1` (`copy_cl2_`), AOT loading + `spillMemSize == 0` gate, `[TS-MBU]` timestamps, 1:1 `offset == 0` `2 MiB` (`4/8 MiB` low-VMA) VMEM pool (`VmemRange`). |
 | `src/xe_core/` (`5` headers), `src/host_pin_budget.hpp` | Engine-agnostic `command_pipeline`, `draft_pipeline` (sole vtable `IDraftPipeline`), `manifest_v2`, `step_graph_cache`, `vmem_pool` (zero `*_model.hpp` includes), plus process-wide `HostPinBudget`. |
 | `src/device_topology.hpp`, `src/hardware_policy.hpp`, `src/hardware_doctor.hpp` | `--devices <csv\|all\|auto>` clique/ordinal selection, `xe-serve doctor --model <dir>` (GPU × RAM × CPU × NVMe × ZFS `recordsize`, kernel stems, opt-in `--moe-cpu-cold` decision). |
-| `src/main.cpp`, `src/dense_batch_scheduler.hpp` | CLI dispatch, fail-closed `model_type` detection, `--tp`/`--pp`/`--ep` validation, `Qwen4BatchScheduler`, `DenseBatchScheduler` (`Llama C=2..32`, `Inkling-2 C=2..16`), speculative loops. |
-| `src/http_server.*`, `src/http_worker_pool.hpp`, `src/anthropic_api.hpp`, `src/responses_api.hpp`, `src/proto_common.hpp` | Zero-Python OpenAI Chat/Completions, Anthropic `/v1/messages`, OpenAI `/v1/responses`, `/v1/capabilities` (`v1`), `/v1/models`, `/tokenize`, `/health`, `/metrics`, strict FIFO `GpuRequestGate`, clean `SIGINT`/`SIGTERM` teardown. |
+| `src/main.cpp`, `src/dense_batch_scheduler.hpp`, `src/pd_http_bridge.hpp` | CLI dispatch, fail-closed `model_type` detection, `--tp`/`--pp`/`--ep` validation, `Qwen4BatchScheduler`, `DenseBatchScheduler v2` (`Llama`/`Qwen3 C=2..32` w/ live prefix, `Inkling-2 C=2..16`), live `P4DX v1` PD bridge, speculative loops. |
+| `src/http_server.*`, `src/http_worker_pool.hpp`, `src/anthropic_api.hpp`, `src/responses_api.hpp`, `src/proto_common.hpp`, `src/gpu_sampler_filter.hpp`, `src/tool_loop_guard.hpp` | Zero-Python OpenAI Chat/Completions, Anthropic `/v1/messages`, OpenAI `/v1/responses`, zero-D2H GPU grammar bitmask + sparse penalties + `logit_bias`, `ToolLoopGuard` (`#167`), `/v1/capabilities` (`v1`), `/v1/models`, `/tokenize`, `/health`, `/metrics`, strict FIFO `GpuRequestGate`, clean `SIGINT`/`SIGTERM` teardown. |
 | `src/safetensors.*` | Streaming `H2DStream` (`O_DIRECT` + double-buffered 16 MiB aligned banks); fail-closed declared formats/geometry. |
 
-## 2. All 9 engine families
+## 2. All 10 engine families
 
-Engines stay separate where recurrent state, attention cadence, quant layout, and speculative rollback genuinely differ; shared Xe2 primitives (`kernels/xe2_common.h`, `qwen4_exl3*.cl`, `exl3_dense_prefill_l2.cl`, `xe2_ops.cl` SLM FlashDecoding, `LineagePrefixCache`, `SpecAdaptiveBackoff`, `KernelDispatchCache`) live once for all families.
+Engines stay separate where recurrent state, attention cadence, quant layout, and speculative rollback genuinely differ; shared Xe2 primitives (`kernels/xe2_common.h`, `qwen4_exl3*.cl`, `exl3_dense_prefill_l2.cl`, `xe2_ops.cl` SLM FlashDecoding & GPU logit filter, `LineagePrefixCache`, `SpecAdaptiveBackoff`, `KernelDispatchCache`) live once for all families.
 
 | Engine | Primary files | Architecture & shipped capabilities |
 |---|---|---|
-| **Qwen4** (`Qwen4Engine`) | `src/qwen4_model.*`, `src/qwen4_*` | `hc_count=4` + 30 GDN + 10 QSA + 256E MoE + PLE + Vision (`27`-launch ViT + dynamic WebP) + `--loop` + 13-module/r128 `--lora` + `1207` MTP / DFlash-2 / Glimpse v1 / `qwen4_tree` + `k8v4` `1M` + `--tp 2` / `--pp auto`. Includes `qwen4_exp` (`Qwen3.8-180B --tp 2`). |
+| **Meta Muse Glimmer 1.5** (`MuseGlimmerEngine` / `MuseGlimmerPipeline`) | `src/muse_glimmer_model.*`, `src/muse_glimmer_config.hpp`, `kernels/muse_glimmer_ops.cl` | `30B` dense hybrid (`13` Global-NoPE + `39` `SWA-2048`), native `INT4` QAT `W4A8` (`gs=256`) + EXL3 `mul1` + BF16, 50L GPU Vision (`1.54 GiB`), `DFlash-2 K=15`, `1M` Q4 KV (`4.33 GiB`), 5-tier reasoning + ATEM tools, `--tp 2` / `--pp auto`. |
+| **Qwen4** (`Qwen4Engine`) | `src/qwen4_model.*`, `src/qwen4_*` | `hc_count=4` + 30 GDN + 10 QSA + 256E MoE + PLE + Vision (`27`-launch ViT + dynamic WebP) + `--loop` + 13-module/r128 `--lora` + `1207` MTP / DFlash-2 / Glimpse v1 / `qwen4_tree` / SoloSpec + GDDR6 `Q4VramRadixCache` + `k8v4` `1M` + `--tp 2` / `--pp auto`. Includes `qwen4_exp` (`Qwen3.8-180B --tp 2`). |
 | **Mistral 5 / NemoChonk** (`NemoChonkPipeline`) | `src/nemochonk_model.*`, `src/nemochonk_config.hpp`, `kernels/nemochonk_ops.cl` | `Nano 95B-A7B` & `Flash 422B-A24B`: GDP `H=3` + DSA Sparse MQA (`528 B` FP8 KV, `1M`) + Wide Residual `R=3` + Shortcut Latent MXFP4 MoE (`512E top-10`) + FP8 `1×32 UE8M0` + Depth-3 MTP + Tekken v15 + `--tp 2` / N-stage `--pp auto` / `--ep 2`. |
-| **DeepSeek-V4.1-Flash** (`DeepseekV41Pipeline`) | `src/deepseek_v41_model.*`, `src/deepseek_v41_engram.*`, `kernels/deepseek_v41_ops.cl` | `748B 1017` & `763B 1214`: MLA + sparse indexer, mHC×4, CED/YOCO, external FP8 Engram, 3-tier EXL3/FP8/MXFP4 MoE + `io_uring` `PRE_COLD`, DSpark, `--pp auto` / `--ep 2`, `LineagePrefixCache`. |
-| **GLM-5.3-Flash** (`Glm5NextPipeline`) | `src/glm5_next_engine.*`, `kernels/glm5_next_ops.cl` | `318B`: 34 KDA + 11 absorbed MLA, Sinkhorn HC, exclusive 3-tier EXL3 MoE slab, Compact Arena, Layer-45 MTP + SoloSpec, P2P `--pp auto` / `--ep 2`, `LineagePrefixCache`. |
+| **DeepSeek-V4.1-Flash** (`DeepseekV41Pipeline`) | `src/deepseek_v41_model.*`, `src/deepseek_v41_engram.*`, `kernels/deepseek_v41_ops.cl` | `748B 1017` & `763B 1214`: MLA + sparse indexer, mHC×4, CED/YOCO, external FP8 Engram, 3-tier EXL3/FP8/MXFP4 MoE + `io_uring` `PRE_COLD`, `M`-invariant DSpark (`#174`), `--pp auto` / `--ep 2`, `LineagePrefixCache`. |
+| **GLM-5.3-Flash** (`Glm5NextPipeline`) | `src/glm5_next_engine.*`, `kernels/glm5_next_ops.cl` | `318B`: 34 KDA + 11 absorbed MLA (`M=1..16` XMX `#199`), Sinkhorn HC, GPU top-64, exclusive 3-tier EXL3 MoE slab, Compact Arena, Layer-45 MTP + SoloSpec, P2P `--pp auto` / `--ep 2`, `LineagePrefixCache`. |
 | **Qwen3.5 / 3.8 Hybrid** (`Qwen3HybridEngine`) | `src/qwen3_hybrid_model.*`, `src/qwen3_hybrid_layout.hpp` | Hybrid GDN + full-attention XeBit/EXL3 (`27B`), native MTP/DFlash-2 (`#159` TP2 parity), `--tp 2`. |
 | **Gemma-4** (`Gemma4Engine`) | `src/gemma4_model.*`, `src/gemma4_mtp.*`, `src/gemma4_dflash.*` | `E2B`/`E4B`/`12B`/`26B-A4B`/`31B`, `bf16-shared`/`int8-shared` KV, `gemma4_t2_v1` COW cache, DFlash + `26B-A4B` Assistant MTP, EXL3 FP16 L2-Strip auto, single-sync top-K replay. |
-| **NemotronH** (`NemotronHEngine`) | `src/nemotron_h_model.*`, `src/nemotron_h_dflash.*`, `src/nemotron_h_prefix_cache.hpp` | `30B-A3B` Mamba-2 + MoE, EXL3/`xebit4_mixed`, XMX DFlash (`serve` + CLI), `~46.8 MiB` SSM `LineagePrefixCache` in plain serial `serve`, fixed FP32 router sum order. |
-| **Llama / Dense** (`LlamaDenseEngine`) | `src/llama_model.*`, `src/dense_batch_scheduler.hpp` | Llama-3.1/3.3, Qwen2/3, Nanbeige, Mistral XeBit4/EXL3, `d128` INT8 KV, live-slot cache (`C=1`), `DenseBatchScheduler` (`Llama serve C=2..32`), single-sync top-K replay. |
-| **Inkling-2** (`Inkling2Engine`) | `src/inkling2_model.*`, `src/inkling2_dspark.*`, `src/dense_batch_scheduler.hpp` | Native NVFP4/MXFP8 & EXL3, XMX prefill/decode (`#126`), 3-layer DSpark (`C=1`), `DenseBatchScheduler` (`serve C=2..16`), single-sync top-K replay. |
+| **NemotronH / Cascade-3** (`NemotronHEngine`) | `src/nemotron_h_model.*`, `src/nemotron_h_dflash.*`, `src/nemotron_h_prefix_cache.hpp` | `30B-A3B` Mamba-2 + MoE, EXL3/`xebit4_mixed`, Cascade-3 native XML tool calling, GPU top-64, XMX DFlash (`serve` + CLI), `~46.8 MiB` SSM `LineagePrefixCache` in plain serial `serve`, fixed FP32 router sum order. |
+| **Llama / Dense** (`LlamaDenseEngine`) | `src/llama_model.*`, `src/dense_batch_scheduler.hpp` | Llama-3.1/3.3, Qwen2/3, Nanbeige, Mistral XeBit4/EXL3, `d128` INT8 KV, live-slot cache (`C=1`), `DenseBatchScheduler v2` (`Llama`/`Qwen3 serve C=2..32` w/ idle-slot prefix reuse), single-sync top-K replay. |
+| **Inkling-2** (`Inkling2Engine`) | `src/inkling2_model.*`, `src/inkling2_dspark.*`, `src/dense_batch_scheduler.hpp` | Native NVFP4/MXFP8 & EXL3, XMX prefill/decode (`#126`), 3-layer DSpark (`C=1`), `DenseBatchScheduler v2` (`serve C=2..16`), single-sync top-K replay. |
 
 ## 3. Core invariants & top dead ends
 
-- **AOT pack (`install.sh`):** `35` required + `3` optional modules (`105` required / `114` total files across `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`); `0 B` spill build-time + load-time `spillMemSize == 0`.
-- **Hybrid boundaries:** Qwen4 QSA dense `< 2051` / sparse `>= 2051`; GDN `60 MiB` FP32 (`30 MiB` `XE_GDN_SSTATE=bf16`); `--prefill-layer-slice N` cuts `1×` decode `p99 TBT` `~9×`. Never split an uncommitted recurrent pass.
-- **Memory & prefix ladder:** `VRAM (1:1 offset==0 VMEM chunks + exclusive MoE slabs) -> <= 2 GiB pinned RAM slabs (HostPinBudget) -> O_DIRECT / io_uring NVMe`. Default-ON prefix reuse across Qwen4 Tier-2 COW (+ opt-in Tier-3 `XEP3 v1` NVMe), `LineagePrefixCache` (`DeepSeek`, `GLM`, `NemoChonk`, plain `NemotronH`), Gemma-4 `gemma4_t2_v1`, and `C=1` Llama/Qwen3 live slots.
-- **Closed dead ends (never retry):** direct Host-USM GPU reads for cold MoE (`-31%`); single `> 4 GiB` `alloc_imported_host()` (`DEVICE_LOST`); sub-offset (`offset > 0`) `zeVirtualMemMap` VMEM slicing on Intel NEO (`SIGSEGV` in `zeVirtualMemUnmap`); SLM LUT low-bit (`QuIP#`/`HYB-256`); Ozaki INT8 BF16 (`3–8×` slower); Blelloch GDN; cross-layer megakernels; `XE_SERVE_PROFILE=1` as wall time; coupling drafter replay to target `use_graph_replay_`; reordering NemotronH `add_rmsnorm_bf16`.
+- **AOT pack (`install.sh`):** `37` required + `3` optional modules (`111` required / `120` total files across `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`); `0 B` spill build-time + zero-FP64 `.spv` + load-time `spillMemSize == 0`.
+- **Hybrid boundaries:** Qwen4 QSA dense `< 2051` / sparse `>= 2051`; Muse Glimmer `13` Global-NoPE + `39` `SWA-2048`; GDN `60 MiB` FP32 (`30 MiB` `XE_GDN_SSTATE=bf16`); `--prefill-layer-slice N` cuts `1×` decode `p99 TBT` `~9×`. Never split an uncommitted recurrent pass.
+- **Memory & prefix ladder:** `VRAM (1:1 offset==0 VMEM chunks + GDDR6 Q4VramRadixCache + exclusive MoE slabs) -> <= 2 GiB pinned RAM slabs (HostPinBudget) -> O_DIRECT / io_uring NVMe`. Default-ON prefix reuse across Qwen4 Tier-1/2 COW (+ opt-in Tier-3 `XEP3 v1` NVMe), `LineagePrefixCache` (`DeepSeek`, `GLM`, `NemoChonk`, plain `NemotronH`/`Cascade-3`), Gemma-4 `gemma4_t2_v1`, and `Llama`/`Qwen3` live slots (`C=1..32`).
+- **Closed dead ends (never retry):** uncalibrated `W4A4` on `W4A8`/BF16 QAT models; direct Host-USM GPU reads for cold MoE (`-31%`); single `> 4 GiB` `alloc_imported_host()` (`DEVICE_LOST`); sub-offset (`offset > 0`) `zeVirtualMemMap` VMEM slicing on Intel NEO (`SIGSEGV` in `zeVirtualMemUnmap`); SLM LUT low-bit (`QuIP#`/`HYB-256`); Ozaki INT8 BF16 (`3–8×` slower); Blelloch GDN; cross-layer megakernels; `XE_SERVE_PROFILE=1` as wall time; coupling drafter replay to target `use_graph_replay_`; reordering NemotronH `add_rmsnorm_bf16`.
 
 ## 4. Skill router (load only what your task touches)
 
 | Task | Load next |
 |---|---|
 | Pre-edit rules, `0-spill`, DMA/VMEM/RAII traps, `G1–G8` gates, PR/release policy | `xe-serve-contracts` |
+| Catching up on a stale thread/worktree or modernizing/rebasing an old PR | `xe-serve-catch-up` |
 | New model architecture, variant, or sidecar | `xe-serve-adding-a-model` (+ `xe-serve-model-playbooks`) |
 | Writing/benchmarking OpenCL `.cl` kernels | `xe-serve-kernel-pr` + `xe-serve-xe2-xmx-playbooks` |
 | `--devices`, `--tp 2`, `--pp auto`, `--ep 2`, or recorded graph replay | `xe-serve-multi-gpu-and-graphs` |
-| VMEM KV pool, rolling admission, KV quant (`k8v4`/Manifold), or prefix cache | `xe-serve-kv-and-prefix-cache` |
-| EXL3/XeBit/FP8/MXFP4 loaders, 3-tier MoE offload, `--moe-cpu-cold`, PLE | `xe-serve-quantization-and-moe-offload` |
+| VMEM KV pool, rolling admission, KV quant (`k8v4`/Manifold/Q4), or prefix cache | `xe-serve-kv-and-prefix-cache` |
+| EXL3/XeBit/QAT/FP8/MXFP4 loaders, 3-tier MoE offload, `--moe-cpu-cold`, PLE | `xe-serve-quantization-and-moe-offload` |
 | MTP, DFlash-2, Glimpse, `qwen4_tree`, DSpark, SoloSpec, or `SuffixDrafter` | `xe-serve-speculative-decoding` |
-| HTTP endpoints, tools, reasoning/budgets, grammar, batch schedulers, `/metrics` | `xe-serve-serving-and-protocols` |
+| HTTP endpoints, tools, reasoning/budgets, GPU grammar/penalties, schedulers, PD | `xe-serve-serving-and-protocols` |
 | Picking a model/flags for a user's GPU rig or inspecting an HF quant repo | `xe-serve-rig-advisor` / `xe-serve-quant-finder` |
 | Release charts, social cards, demo videos, or plain-text announcements | `xe-serve-release-visuals` |
