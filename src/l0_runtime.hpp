@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -159,6 +160,8 @@ public:
     };
     std::vector<VmemChunk> vmem_phys_; // one entry per logical chunk; only offset == 0 owns destroy
     size_t vmem_slab_chunks_ = 1;
+    struct VmemLease { int lease_slot = -1; void* dev_ptr = nullptr; size_t bytes = 0; };
+    using VmemReclaim = std::function<size_t(size_t)>;
     std::vector<int> vmem_free_chunks_;
     std::vector<VmemRange> vmem_ranges_;
     mutable std::mutex vmem_mu_;
@@ -166,6 +169,13 @@ public:
     ze_result_t last_vmem_result_ = ZE_RESULT_SUCCESS;
 
 private:
+    void* vmem_cache_arena_ = nullptr;
+    std::vector<uint8_t> vmem_lease_active_; // arena slot is physical id, 0 = free, 1 = leased
+    size_t vmem_leased_ = 0;
+    std::mutex vmem_grow_mu_; // serializes growth; unregistering a callback waits for an outstanding callback
+    VmemReclaim vmem_reclaim_;
+    bool vmem_reclaiming_ = false;
+
     // Unmaps the range's pages above `keep_chunks`, top down in exact driver-mapping runs.
     ze_result_t vmem_trim_unlocked(VmemRange& r, size_t keep_chunks);
     // Maps the next contiguous physical run at r.mapped_chunks, bounded by want. False leaves ownership unchanged.
@@ -187,9 +197,21 @@ public:
     }
     bool vmem_init(size_t pool_bytes);
     int vmem_reserve(size_t bytes, void** out_va);
+    // The reclaim callback is serialized by the non-recursive grow mutex: it may release leases but must
+    // never invoke another VMEM growth operation or register/unregister a callback re-entrantly.
+    void vmem_set_reclaim_callback(VmemReclaim cb);
+    std::optional<VmemLease> vmem_lease_chunk(size_t min_free_reserve_chunks = 0);
+    bool vmem_release_leased_chunk(int lease_slot);
+    size_t vmem_leased_chunks() const { std::lock_guard lk(vmem_mu_); return vmem_leased_; }
+    bool vmem_cache_available() const {
+        std::lock_guard lk(vmem_mu_);
+        return vmem_ready_ && vmem_cache_arena_ != nullptr;
+    }
+    // mapped chunks are pages owned by ranges or cache leases right now; available chunks additionally
+    // count leased pages when a reclaim callback can return them to an ordinary KV growth request.
     size_t vmem_available_chunks() const {
         std::lock_guard<std::mutex> lk(vmem_mu_);
-        return vmem_available_chunks_unlocked();
+        return vmem_available_chunks_unlocked() + (vmem_reclaim_ ? vmem_leased_ : 0);
     }
     size_t vmem_used_chunks() const {
         std::lock_guard<std::mutex> lk(vmem_mu_);

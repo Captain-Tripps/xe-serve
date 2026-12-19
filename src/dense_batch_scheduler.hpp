@@ -9,25 +9,33 @@
 #include "http_server.hpp"
 #include "llama_model.hpp"
 #include "xe_core/step_graph_cache.hpp"
-#include "xe_core/vmem_pool.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace xe2 {
+
+inline bool dense_batch_model(std::string_view type) noexcept {
+    return type == "llama" || type == "qwen3" || type == "inkling2_loop";
+}
 
 // Canonical multi-slot decode through the engine-owned recorded command lists. The cache is a
 // non-owning key/index layer: recording is deliberately done by the engine's ordinary decode_slots
@@ -61,8 +69,10 @@ bool dense_decode_slots_step_graph(Engine& engine, core::StepGraphCache<uint32_t
     if constexpr (!llama_shape && !inkling_shape) {
         return false;
     } else {
+        int head_dim = 128;
+        if constexpr (requires { engine.cfg_.head_dim; }) head_dim = engine.cfg_.head_dim;
         const uint32_t key = llama_shape
-            ? (uint32_t)((n << 4) | llama_split_bucket_for_pos(max_pos))
+            ? (uint32_t)((n << 4) | llama_split_bucket_for_pos_d(max_pos, head_dim))
             : (uint32_t)n;
         auto record = [&](uint32_t k) -> core::XeGraphHandle {
             engine.decode_slots(n, slot_ids, tok_ids, positions, out, nullptr);
@@ -133,7 +143,12 @@ class DenseBatchScheduler {
         int pos = 0;          // prefill cursor until admission completes, then current decode position
         int token = 0;        // latest generated token fed to decode_slots
         int prefill_pos = 0;
-        Clock::time_point start, first;
+        uint64_t id = 0;
+        Clock::time_point enqueued, start, first;
+        QueueWaitReason wait_reason = QueueWaitReason::NotBlocked;
+        std::atomic<bool> probe_due{false};
+        std::atomic<unsigned> in_flight{0};
+        bool admitted = false;
         std::mutex mu;
         std::condition_variable cv;
         std::deque<Token> tokens;
@@ -151,7 +166,10 @@ class DenseBatchScheduler {
     int vocab_ = 0;
     int interval_ = 1;
     std::set<int> eos_;
-    core::XePagePool slots_;
+    const bool prefix_cache_enabled_ = false;
+    const bool log_requests_ = false;
+    const std::function<void(const std::string&)> log_sink_;
+    std::shared_ptr<QueueWaitStats> queue_stats_ = std::make_shared<QueueWaitStats>();
     core::StepGraphCache<uint32_t> graphs_;
     std::mutex mu_;
     std::condition_variable cv_;
@@ -171,6 +189,11 @@ class DenseBatchScheduler {
     std::vector<int> topk_idxs_;
     size_t prefill_cursor_ = 0;
     uint64_t decode_ticks_ = 0;
+    struct Prefix { std::vector<int32_t> tokens; uint64_t last_use = 0; };
+    std::vector<Prefix> prefixes_;
+    size_t free_slots_ = 0;
+    uint64_t tick_ = 0;
+    uint64_t next_id_ = 0;
 
     static int engine_slots(Engine& e) {
         if constexpr (requires { e.num_slots_; }) return e.num_slots_;
@@ -192,6 +215,7 @@ class DenseBatchScheduler {
         t.deliver = deliver;
         if (report) t.report = *report;
         j->tokens.push_back(std::move(t));
+        ++j->in_flight;
         j->cv.notify_one();
     }
 
@@ -202,17 +226,23 @@ class DenseBatchScheduler {
         j->cv.notify_all();
     }
 
-    void release_slot_locked(std::shared_ptr<Job> j) {
-        if (j->slot >= 0 && (size_t)j->slot < active_.size() && active_[(size_t)j->slot] == j) {
-            active_[(size_t)j->slot].reset();
-            slots_.release((core::XePageId)j->slot);
+    void release_slot_locked(std::shared_ptr<Job> j, bool erase_history = false) {
+        const int slot = j->slot;
+        if (slot >= 0 && (size_t)slot < active_.size() && active_[(size_t)slot] == j) {
+            active_[(size_t)slot].reset();
+            if (prefix_cache_enabled_) {
+                prefixes_[(size_t)slot].last_use = ++tick_;
+                if (erase_history || j->cancelled.load(std::memory_order_relaxed)) prefixes_[(size_t)slot].tokens.clear();
+            }
+            ++free_slots_;
+            queue_stats_->set_free_slots(free_slots_);
         }
         j->slot = -1;
     }
 
     // Worker-thread completion. No callback runs here.
     void finish_job(std::shared_ptr<Job> j, std::exception_ptr error = {}) {
-        release_slot_locked(j);
+        release_slot_locked(j, error != nullptr);
         const Clock::time_point now = Clock::now();
         if (j->stats.completion_tokens > 0) {
             j->stats.decode_ms = ms_since(j->first, now);
@@ -227,50 +257,83 @@ class DenseBatchScheduler {
         }
     }
 
-    void admit_pending(std::unique_lock<std::mutex>& lk) {
-        for (auto it = pending_.begin(); it != pending_.end();) {
-            if ((*it)->cancelled.load(std::memory_order_relaxed)) {
-                auto j = *it;
-                it = pending_.erase(it);
-                finish_job(j);
-            } else {
-                ++it;
+    std::pair<int, size_t> choose_slot(const std::vector<int32_t>& prompt) const {
+        int best = -1;
+        size_t longest = 0;
+        for (size_t s = 0; s < active_.size(); ++s) {
+            if (active_[s]) continue;
+            if (!prefix_cache_enabled_) return {static_cast<int>(s), 0};
+            const auto& p = prefixes_[s];
+            const size_t limit = std::min(p.tokens.size(), prompt.size() - 1);
+            const size_t n =
+                std::mismatch(prompt.begin(), prompt.begin() + limit, p.tokens.begin()).first - prompt.begin();
+            const bool tie = best >= 0 && n == longest;
+            const bool better_positive = tie && n != 0 && p.last_use > prefixes_[best].last_use;
+            const bool older_zero = tie && n == 0 && p.last_use < prefixes_[best].last_use;
+            if (best < 0 || n > longest || better_positive || older_zero) {
+                best = static_cast<int>(s);
+                longest = n;
             }
         }
+        return {best, longest};
+    }
+
+    void admit_pending(std::unique_lock<std::mutex>& lk) {
         while (!pending_.empty()) {
-            auto j = pending_.front();
-            const core::XePageId page = slots_.acquire(core::XePageOwner::Kv);
-            if (page == core::kXeNoPage) break;
-            pending_.pop_front();
-            const int slot = (int)page;
-            if ((size_t)slot >= active_.size()) {
-                slots_.release(page);
-                lk.unlock();
-                finish_job(j, std::make_exception_ptr(std::logic_error("dense scheduler slot lease outside engine slots")));
-                lk.lock();
-                continue;
+            if (free_slots_ == 0) {
+                for (auto& j : pending_) j->wait_reason = QueueWaitReason::NoSlot;
+                queue_stats_->note_blocked_iteration(QueueWaitReason::NoSlot);
+                break;
             }
+            auto j = pending_.front();
+            const auto chosen = choose_slot(j->req.prompt_ids);
+            if (chosen.first < 0) break;
+            pending_.pop_front();
+            --free_slots_;
+            queue_stats_->set_gauges(pending_.size(), free_slots_);
+            const int slot = chosen.first;
+            const size_t matched = chosen.second;
             j->slot = slot;
+            j->admitted = true;
             j->start = Clock::now();
+            queue_stats_->record_admitted(j->wait_reason, ms_since(j->enqueued, j->start) / 1000.0);
             active_[(size_t)slot] = j;
             lk.unlock();
+            queue_stats_->start_begin();
+            const auto setup_begin = Clock::now();
             std::exception_ptr admission_error;
-            if constexpr (ring) {
-                try {
-                    engine_.reset_slot(slot);
-                } catch (...) {
-                    admission_error = std::current_exception();
+            bool had_history = false;
+            try {
+                if constexpr (ring) engine_.reset_slot(slot);
+                if (prefix_cache_enabled_) {
+                    auto& hist = prefixes_[(size_t)slot].tokens;
+                    had_history = !hist.empty();
+                    hist.resize(matched);
+                    hist.reserve(std::min((size_t)engine_.max_seq_, j->req.prompt_ids.size() + (size_t)j->req.max_tokens));
                 }
+            } catch (...) {
+                admission_error = std::current_exception();
             }
-            if (!admission_error && j->req.on_start) {
+            queue_stats_->start_end(ms_since(setup_begin, Clock::now()) / 1000.0);
+            j->prefill_pos = j->stats.cached_tokens = (int)matched;
+            if (prefix_cache_enabled_) {
+                j->stats.prefix_result = matched ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
+                if (!matched) {
+                    j->stats.cache_miss_pos = 0;
+                    j->stats.cache_miss_reason = had_history ? "token_mismatch" : "empty";
+                }
+            } else {
+                j->stats.prefix_result = PrefixCacheResult::Disabled;
+            }
+            if (!admission_error && !j->cancelled.load(std::memory_order_acquire) && j->req.on_start) {
                 try {
                     j->req.on_start();
                 } catch (...) {
                     admission_error = std::current_exception();
                 }
             }
-            if (admission_error) finish_job(j, admission_error);
             lk.lock();
+            if (admission_error) finish_job(j, admission_error);
         }
     }
 
@@ -311,6 +374,12 @@ class DenseBatchScheduler {
         return false;
     }
 
+    bool runnable(const Job& j) const {
+        return !j.probe_due.load(std::memory_order_acquire) &&
+               j.in_flight.load(std::memory_order_acquire) < 2 &&
+               !j.cancelled.load(std::memory_order_acquire);
+    }
+
     bool prefill_one() {
         std::shared_ptr<Job> chosen;
         size_t scans = 0;
@@ -318,8 +387,7 @@ class DenseBatchScheduler {
         for (; scans < nslots; ++scans) {
             const size_t idx = (prefill_cursor_ + scans) % nslots;
             auto& j = active_[idx];
-            if (j && j->prefill_pos < (int)j->req.prompt_ids.size() &&
-                !j->cancelled.load(std::memory_order_relaxed)) {
+            if (j && j->prefill_pos < (int)j->req.prompt_ids.size() && runnable(*j)) {
                 chosen = j;
                 prefill_cursor_ = (idx + 1) % nslots;
                 break;
@@ -342,9 +410,26 @@ class DenseBatchScheduler {
             float* row = need_logits ? full_logits_.data() : nullptr;
             engine_.prefill_slot(j->slot, j->req.prompt_ids.data() + begin, prefill_pos_buf_.data(), m,
                                  last ? prefill_out_buf_.data() : nullptr, ring ? false : last, row);
+            if (prefix_cache_enabled_) {
+                auto& hist = prefixes_[(size_t)j->slot].tokens;
+                hist.insert(hist.end(), j->req.prompt_ids.begin() + begin, j->req.prompt_ids.begin() + begin + m);
+            }
             j->prefill_pos = begin + m;
-            j->stats.prefill_tokens = j->prefill_pos;
-            if (!last) return true;
+            j->stats.prefill_tokens += m;
+            if (j->cancelled.load(std::memory_order_relaxed)) {
+                finish_job(j);
+                return true;
+            }
+            if (!last) {
+                if (j->req.abort_probe) {
+                    {
+                        std::lock_guard<std::mutex> lk(j->mu);
+                        j->probe_due.store(true, std::memory_order_release);
+                    }
+                    j->cv.notify_one();
+                }
+                return true;
+            }
 
             int engine_token;
             if constexpr (ring) engine_token = prefill_out_buf_[0];
@@ -365,7 +450,7 @@ class DenseBatchScheduler {
         decode_jobs_.clear();
         for (auto& j : active_) {
             if (!j || j->prefill_pos < (int)j->req.prompt_ids.size()) continue;
-            if (j->cancelled.load(std::memory_order_relaxed)) continue;
+            if (!runnable(*j)) continue;
             if (j->stats.completion_tokens >= j->req.max_tokens || j->pos >= engine_.max_seq_) continue;
             decode_jobs_.push_back(j);
             dec_slots_.push_back(j->slot);
@@ -417,7 +502,12 @@ class DenseBatchScheduler {
             decode_finish_.clear();
             for (int r = 0; r < n; ++r) {
                 auto& j = decode_jobs_[(size_t)r];
+                if (j->cancelled.load(std::memory_order_relaxed)) {
+                    decode_finish_.emplace_back(j, std::exception_ptr{});
+                    continue;
+                }
                 try {
+                    if (prefix_cache_enabled_) prefixes_[(size_t)j->slot].tokens.push_back((int32_t)dec_toks_[(size_t)r]);
                     int pick;
                     if constexpr (has_topk) {
                         if (use_gpu_topk && j->req.sampling.uses_gpu_topk() && !j->req.structured) {
@@ -462,21 +552,25 @@ class DenseBatchScheduler {
 
             bool decoding_present = false;
             for (auto& j : active_) {
-                if (j && j->prefill_pos >= (int)j->req.prompt_ids.size() &&
-                    !j->cancelled.load(std::memory_order_relaxed)) {
+                if (j && j->prefill_pos >= (int)j->req.prompt_ids.size() && runnable(*j)) {
                     decoding_present = true;
                     break;
                 }
             }
             const bool prefill_due = !decoding_present || interval_ <= 1 || (decode_ticks_ % (uint64_t)interval_) == 0;
-            bool progressed = false;
-            if (prefill_due) progressed = prefill_one();
-            progressed = decode_ready() || progressed;
+            const bool prefilled = prefill_due && prefill_one();
+            if (prefilled && !decoding_present && free_slots_ > 0) {
+                std::lock_guard lk(mu_);
+                if (!pending_.empty()) continue; // batch the first decode with an arrival that can use another slot
+            }
+            const bool progressed = decode_ready() || prefilled;
 
-            if (!progressed && slots_.free_count() == active_.size()) {
-                std::unique_lock<std::mutex> lk(mu_);
+            if (!progressed) {
+                std::unique_lock lk(mu_);
                 cv_.wait(lk, [&] {
-                    return stopping_.load(std::memory_order_relaxed) || !pending_.empty();
+                    if (stopping_.load() || (free_slots_ && !pending_.empty())) return true;
+                    for (const auto& j : active_) if (j && (j->cancelled.load() || runnable(*j))) return true;
+                    return false;
                 });
             }
         }
@@ -489,15 +583,50 @@ class DenseBatchScheduler {
         for (auto& j : active_) {
             if (j) finish_job(j, std::make_exception_ptr(std::runtime_error("dense scheduler stopped")));
         }
+        queue_stats_->set_gauges(pending_.size(), free_slots_);
+    }
+
+    void log_request(const std::shared_ptr<Job>& j, std::string_view outcome, Clock::time_point end) {
+        if (!log_requests_) return;
+        RequestLogFields f;
+        f.id = j->id;
+        f.prompt_tokens = j->stats.prompt_tokens;
+        f.cached_tokens = j->stats.cached_tokens;
+        f.recomputed_tokens = j->stats.prefill_tokens;
+        if (!j->admitted) f.tier = "none";
+        else if (!prefix_cache_enabled_) f.tier = "off";
+        else if (j->stats.prefix_result == PrefixCacheResult::Live) f.tier = "live";
+        else f.tier = "miss";
+        f.miss_reason = j->stats.cache_miss_reason;
+        f.max_tokens = j->req.max_tokens;
+        f.max_tokens_defaulted = j->req.max_tokens_defaulted;
+        f.queue_ms = ms_since(j->enqueued, j->admitted ? j->start : end);
+        f.wait_reason = j->wait_reason;
+        f.outcome = outcome;
+        if (!j->admitted || outcome == "error") f.finish = "none";
+        else f.finish = j->stats.finish_reason;
+        const auto line = format_request_log(f);
+        if (log_sink_) log_sink_(line);
+        else std::fprintf(stderr, "%s\n", line.c_str());
     }
 
 public:
-    DenseBatchScheduler(Engine& engine, int chunk, const std::set<int>& eos, int interval = 1)
+    DenseBatchScheduler(Engine& engine, int chunk, const std::set<int>& eos, int interval = 1,
+                        bool enable_prefix_cache = false, bool log_requests = false,
+                        std::function<void(const std::string&)> log_sink = {})
         : engine_(engine), chunk_(chunk), vocab_(engine_vocab(engine)), interval_(std::max(1, interval)), eos_(eos),
-          slots_((size_t)engine_slots(engine)) {
+          prefix_cache_enabled_(enable_prefix_cache), log_requests_(log_requests), log_sink_(std::move(log_sink)) {
         if (chunk_ <= 0) throw std::invalid_argument("dense scheduler prefill chunk must be positive");
         if (vocab_ <= 0) throw std::invalid_argument("dense scheduler engine vocab must be positive");
-        active_.resize((size_t)engine_slots(engine));
+        if constexpr (ring) {
+            if (prefix_cache_enabled_) throw std::invalid_argument("dense scheduler prefix cache cannot reuse ring slots");
+        }
+        const int nslots = engine_slots(engine);
+        if (nslots <= 0) throw std::invalid_argument("dense scheduler engine slot count must be positive");
+        free_slots_ = (size_t)nslots;
+        queue_stats_->set_gauges(0, free_slots_);
+        active_.resize((size_t)nslots);
+        prefixes_.resize((size_t)nslots);
         dec_slots_.reserve(active_.size());
         dec_toks_.reserve(active_.size());
         dec_pos_.reserve(active_.size());
@@ -519,6 +648,9 @@ public:
         if (worker_.joinable()) worker_.join();
     }
 
+    std::shared_ptr<const QueueWaitStats> queue_wait_stats() const { return queue_stats_; }
+    size_t running_count() const { return active_.size() - queue_stats_->free_slots(); }
+
     size_t pending_count() {
         std::lock_guard<std::mutex> lock(mu_);
         return pending_.size();
@@ -538,23 +670,25 @@ public:
         if (!req.images.empty()) throw std::invalid_argument("dense scheduler does not accept images");
 
         auto j = std::make_shared<Job>(req);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (stopping_.load(std::memory_order_relaxed)) throw std::runtime_error("dense scheduler is stopping");
-            pending_.push_back(j);
-        }
-        cv_.notify_one();
-
         std::exception_ptr callback_error;
         bool callback_stopped = false;
         bool callback_refused = false;
         auto cancel_local = [&](std::exception_ptr error = {}) {
             if (error && !callback_error) callback_error = error;
-            const bool first_cancel = !callback_stopped;
-            if (first_cancel) callback_stopped = true;
-            j->cancelled.store(true, std::memory_order_release);
-            if (first_cancel) cancel_marks_.fetch_add(1, std::memory_order_release);
-            cv_.notify_all();
+            if (callback_stopped) return;
+            callback_stopped = true;
+            {
+                std::lock_guard lock(mu_);
+                j->cancelled.store(true, std::memory_order_release);
+                ++cancel_marks_;
+                if (!j->admitted) {
+                    auto it = std::find(pending_.begin(), pending_.end(), j);
+                    if (it != pending_.end()) pending_.erase(it);
+                    queue_stats_->set_pending(pending_.size());
+                    mark_done_locked_job(j);
+                }
+            }
+            cv_.notify_one();
         };
         auto probe_abort = [&] {
             if (callback_stopped || !req.abort_probe) return;
@@ -565,50 +699,76 @@ public:
             }
         };
 
+        probe_abort(); // pre-probe before queued work becomes eligible
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stopping_.load(std::memory_order_relaxed)) throw std::runtime_error("dense scheduler is stopping");
+            j->id = ++next_id_;
+            j->enqueued = Clock::now();
+            if (!callback_stopped) {
+                if (queue_stats_->free_slots() == 0) j->wait_reason = QueueWaitReason::NoSlot;
+                pending_.push_back(j);
+                queue_stats_->set_pending(pending_.size());
+            }
+        }
+        cv_.notify_one();
+
         for (;;) {
             Token t;
-            bool have_token = false;
-            bool done = false;
-            bool empty = false;
+            bool have_token = false, done = false, empty = false, probe = false;
             {
                 std::unique_lock<std::mutex> lk(j->mu);
-                if (j->tokens.empty() && !j->done) {
-                    if (!j->cv.wait_for(lk, std::chrono::milliseconds(250), [&] { return !j->tokens.empty() || j->done; })) {
-                        lk.unlock();
-                        probe_abort();
-                        continue;
-                    }
-                }
+                (void)j->cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
+                    return !j->tokens.empty() || j->done || j->probe_due.load(std::memory_order_acquire);
+                });
                 if (!j->tokens.empty()) {
                     t = std::move(j->tokens.front());
                     j->tokens.pop_front();
                     have_token = true;
                 }
+                probe = j->probe_due.load(std::memory_order_acquire);
                 done = j->done;
                 empty = j->tokens.empty();
             }
 
-            if (have_token && !callback_stopped) {
-                try {
-                    if (req.on_generated_token) req.on_generated_token();
-                    if (t.deliver && cb) {
-                        const TokenLogprobInfo* lp = t.report ? &*t.report : nullptr;
-                        if (!cb((int32_t)t.id, lp)) {
-                            callback_refused = true;
-                            cancel_local();
+            probe_abort();
+
+            if (have_token) {
+                if (!callback_stopped) {
+                    try {
+                        if (req.on_generated_token) req.on_generated_token();
+                        if (t.deliver && cb) {
+                            const TokenLogprobInfo* lp = t.report ? &*t.report : nullptr;
+                            if (!cb((int32_t)t.id, lp)) {
+                                callback_refused = true;
+                                cancel_local();
+                            }
                         }
+                    } catch (...) {
+                        cancel_local(std::current_exception());
                     }
-                } catch (...) {
-                    cancel_local(std::current_exception());
                 }
             }
-            probe_abort();
+            if (probe || have_token) {
+                {
+                    std::lock_guard lock(mu_);
+                    if (probe) j->probe_due.store(false, std::memory_order_release);
+                    if (have_token) --j->in_flight;
+                }
+                cv_.notify_one();
+            }
             if (done && empty) break;
         }
 
+        const auto end = Clock::now();
+        if (callback_refused || (j->cancelled.load(std::memory_order_relaxed) && !j->error)) j->stats.finish_reason = "stop";
+        std::string_view outcome = "ok";
+        if (callback_error || j->error) outcome = "error";
+        else if (j->cancelled.load(std::memory_order_relaxed)) outcome = "cancelled";
+        log_request(j, outcome, end);
+
         if (callback_error) std::rethrow_exception(callback_error);
         if (j->error) std::rethrow_exception(j->error);
-        if (callback_refused) j->stats.finish_reason = "stop";
         return j->stats;
     }
 
