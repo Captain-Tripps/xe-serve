@@ -66,6 +66,7 @@ PdExpectedModel q4_make_pd_expected_model(const Engine& engine, uint32_t model_h
     exp.hc_dim = static_cast<uint32_t>(engine.cfg_.hc_dim());
     exp.max_seq = static_cast<uint32_t>(engine.max_seq_);
     exp.expected_gdn_state_dtype = q4_pd_state_dtype(engine.gdn_state_dtype());
+    exp.expected_v_dtype = q4_kv_quant_wire(engine.kv_layout_.v_quant);
     return exp;
 }
 
@@ -116,9 +117,10 @@ PdSnapshot q4_rank_snapshot_to_pd(const Engine& engine, uint32_t model_hash32,
                 if (flat.size() % toks != 0) {
                     throw std::runtime_error("Fail-closed: P4DX KV plane bytes not divisible by token count");
                 }
+                const uint32_t fmt = (kind == PdKvKind::V) ? exp.expected_v_dtype : exp.kv_dtype;
                 out.kv_tensors.push_back(PdKvTensor{
                     l, static_cast<uint32_t>(kind), toks,
-                    static_cast<uint32_t>(flat.size() / toks), exp.kv_dtype, std::move(flat)});
+                    static_cast<uint32_t>(flat.size() / toks), fmt, std::move(flat)});
             };
             if (l < rs.k_cache.size()) push_kv(PdKvKind::K, rs.k_cache[l], len_u);
             if (l < rs.v_cache.size()) push_kv(PdKvKind::V, rs.v_cache[l], len_u);

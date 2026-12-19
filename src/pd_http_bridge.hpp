@@ -59,11 +59,16 @@ struct PdDisaggConfig {
     std::string kv_layout;
     uint32_t connect_timeout_ms = 5000, io_timeout_ms = 30000;
     uint32_t max_frame_bytes = kPdMaxPayloadBytes, max_concurrent_workers = 8, max_request_tokens = 131072;
+    int vocab_size = 0; // > 0 enforces strict [0, vocab_size) token bounds before HTTP 200 OK
     bool allow_zero_crc_debug = false;
     bool should_delegate(uint32_t prompt_tokens) const noexcept {
         return role == PdRole::Decode && !prefill_peer.empty() && prompt_tokens >= min_tokens;
     }
 };
+
+inline bool is_pd_loopback_host(std::string_view host) noexcept {
+    return host == "127.0.0.1" || host == "::1" || host == "[::1]" || host == "localhost";
+}
 
 struct PdPrefillRequest {
     uint64_t request_id = 0;
@@ -143,7 +148,8 @@ inline bool parse_peer_host_port(const std::string& peer, std::string& host, std
 inline void set_sock_timeouts(int fd, uint32_t io_ms) noexcept {
     const int one = 1;
     (void)::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    struct timeval tv{(time_t)(io_ms / 1000u), (suseconds_t)((io_ms % 1000u) * 1000u)};
+    const uint32_t eff_ms = (io_ms == 0) ? 1u : io_ms;
+    struct timeval tv{(time_t)(eff_ms / 1000u), (suseconds_t)((eff_ms % 1000u) * 1000u)};
     (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
@@ -179,7 +185,7 @@ inline std::vector<uint8_t> encode_pd_request(const PdPrefillRequest& req) {
 }
 
 inline bool decode_pd_request(std::span<const uint8_t> raw, uint32_t max_tokens,
-                              PdPrefillRequest& out, std::string& err) {
+                              PdPrefillRequest& out, std::string& err, int vocab_size = 0) {
     if (raw.size() < kPdReqHeaderBytes) { err = "truncated PDQ1 header"; return false; }
     const uint8_t* p = raw.data();
     if (pd_get_u32(p) != kPdReqMagic || pd_get_u16(p + 4) != kPdReqVersion) { err = "bad PDQ1 magic or version"; return false; }
@@ -194,7 +200,14 @@ inline bool decode_pd_request(std::span<const uint8_t> raw, uint32_t max_tokens,
     if ((body.empty() ? 0u : xe_crc32c(body)) != want_crc) { err = "PDQ1 CRC32C mismatch"; return false; }
     out.kv_layout.assign(reinterpret_cast<const char*>(body.data()), layout_len);
     out.prompt_ids.resize(n_toks);
-    for (uint32_t i = 0; i < n_toks; ++i) out.prompt_ids[i] = (int32_t)pd_get_u32(body.data() + layout_len + (size_t)i * 4u);
+    for (uint32_t i = 0; i < n_toks; ++i) {
+        const int32_t tok = static_cast<int32_t>(pd_get_u32(body.data() + layout_len + (size_t)i * 4u));
+        if (tok < 0 || (vocab_size > 0 && tok >= vocab_size)) {
+            err = "prompt token ID out of vocabulary range";
+            return false;
+        }
+        out.prompt_ids[i] = tok;
+    }
     return true;
 }
 
@@ -331,24 +344,31 @@ public:
             if (t.data.size() != (uint64_t)t.token_count * (uint64_t)t.bytes_per_token) return false;
             kv_total += t.data.size();
         }
-        for (const auto& t : snap.state_tensors) st_total += t.data.size();
+        for (const auto& t : snap.state_tensors) {
+            if (t.data.size() > UINT32_MAX) return false;
+            st_total += t.data.size();
+        }
         snap.meta.total_kv_bytes = kv_total; snap.meta.total_state_bytes = st_total;
         const uint32_t bf = (kv_total > 0 ? kPdFlagKv : 0u) | (st_total > 0 ? kPdFlagGdnState : 0u);
         if (!send_frame(PdMsgType::PrefillStart, request_id, slot_epoch, bf, pd_serialize_prefill_start(snap.meta), compute_crc)) return false;
         uint32_t kv_c = 0, st_c = 0;
         for (const auto& t : snap.kv_tensors)
-            for (uint32_t off = 0; off < t.token_count; off += max_kv_toks, ++kv_c) {
+            for (uint64_t off64 = 0; off64 < t.token_count; ++kv_c) {
+                const uint32_t off = static_cast<uint32_t>(off64);
                 const uint32_t cnt = std::min(max_kv_toks, t.token_count - off);
                 const auto pay = pd_serialize_kv_chunk({t.layer_id, t.kind, off, cnt, t.bytes_per_token, t.fmt},
                     {t.data.data() + (size_t)off * t.bytes_per_token, (size_t)cnt * t.bytes_per_token});
                 if (!send_frame(PdMsgType::KvChunk, request_id, slot_epoch, kPdFlagKv, pay, compute_crc)) return false;
+                off64 += cnt;
             }
         for (const auto& t : snap.state_tensors)
-            for (uint32_t off = 0, total = (uint32_t)t.data.size(); off < total; off += max_st_bytes, ++st_c) {
+            for (uint64_t off64 = 0, total64 = t.data.size(); off64 < total64; ++st_c) {
+                const uint32_t off = static_cast<uint32_t>(off64), total = static_cast<uint32_t>(total64);
                 const uint32_t cnt = std::min(max_st_bytes, total - off);
                 const auto pay = pd_serialize_state_chunk({t.kind, t.layer_id, off, cnt, total, t.state_dtype},
                                                           {t.data.data() + off, cnt});
                 if (!send_frame(PdMsgType::StateChunk, request_id, slot_epoch, kPdFlagGdnState, pay, compute_crc)) return false;
+                off64 += cnt;
             }
         PdPrefillDone done{kv_total, st_total, kv_c, st_c, snap.first_token_id, 0u, {}};
         const auto sha = pd_snapshot_digest(snap);
@@ -411,35 +431,73 @@ public:
             for (int cfd : active_fds_) ::shutdown(cfd, SHUT_RDWR);
         }
         if (accept_thread_.joinable()) accept_thread_.join();
-        std::vector<std::thread> workers;
+        std::vector<std::unique_ptr<WorkerSlot>> workers;
         {
             std::lock_guard<std::mutex> lk(mu_);
             workers.swap(workers_);
             if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
         }
-        for (auto& t : workers) if (t.joinable()) t.join();
+        for (auto& w : workers) if (w && w->th.joinable()) w->th.join();
         running_.store(false, std::memory_order_release);
     }
 
 private:
+    struct WorkerSlot {
+        std::thread th;
+        std::atomic<bool> done{false};
+    };
+
+    void reap_finished_workers_locked(std::vector<std::unique_ptr<WorkerSlot>>& out) {
+        for (auto it = workers_.begin(); it != workers_.end();) {
+            if (!*it || (*it)->done.load(std::memory_order_acquire)) {
+                out.push_back(std::move(*it));
+                it = workers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     void accept_loop() {
         while (!stopping_.load(std::memory_order_acquire)) {
-            int lfd = -1; { std::lock_guard<std::mutex> lk(mu_); lfd = listen_fd_; }
+            std::vector<std::unique_ptr<WorkerSlot>> reaped;
+            int lfd = -1;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                lfd = listen_fd_;
+                reap_finished_workers_locked(reaped);
+            }
+            for (auto& w : reaped) if (w && w->th.joinable()) w->th.join();
+            reaped.clear();
             if (lfd < 0) break;
             struct pollfd pfd{lfd, POLLIN, 0};
             if (::poll(&pfd, 1, 50) <= 0 || !(pfd.revents & POLLIN)) continue;
             const int cfd = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
             if (cfd < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
-            std::lock_guard<std::mutex> lk(mu_);
-            if (stopping_.load(std::memory_order_acquire)) { ::close(cfd); break; }
-            if (active_workers_ >= cfg_.max_concurrent_workers) {
-                detail::set_sock_timeouts(cfd, 1000);
-                (void)detail::send_http_error(cfd, 503, "Service Unavailable", "PD worker saturated");
-                ::close(cfd); continue;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                reap_finished_workers_locked(reaped);
+                if (stopping_.load(std::memory_order_acquire)) { ::close(cfd); break; }
+                if (active_workers_ >= cfg_.max_concurrent_workers) {
+                    detail::set_sock_timeouts(cfd, 1000);
+                    (void)detail::send_http_error(cfd, 503, "Service Unavailable", "PD worker saturated");
+                    ::close(cfd);
+                } else {
+                    active_fds_.insert(cfd); ++active_workers_;
+                    try {
+                        auto slot = std::make_unique<WorkerSlot>();
+                        WorkerSlot* raw_slot = slot.get();
+                        slot->th = std::thread([this, cfd, raw_slot] {
+                            handle_client(cfd);
+                            raw_slot->done.store(true, std::memory_order_release);
+                        });
+                        workers_.push_back(std::move(slot));
+                    } catch (...) {
+                        active_fds_.erase(cfd); --active_workers_; ::close(cfd);
+                    }
+                }
             }
-            active_fds_.insert(cfd); ++active_workers_;
-            try { workers_.emplace_back([this, cfd] { handle_client(cfd); }); }
-            catch (...) { active_fds_.erase(cfd); --active_workers_; ::close(cfd); }
+            for (auto& w : reaped) if (w && w->th.joinable()) w->th.join();
         }
     }
 
@@ -482,7 +540,7 @@ private:
             std::vector<uint8_t> body(body_len);
             if (body_len > 0 && reader.read_exact(body.data(), body.size(), false, err) != 1) return reply_err(400, "Bad Request", err);
             PdPrefillRequest req;
-            if (!detail::decode_pd_request(body, cfg_.max_request_tokens, req, err)) return reply_err(400, "Bad Request", err);
+            if (!detail::decode_pd_request(body, cfg_.max_request_tokens, req, err, cfg_.vocab_size)) return reply_err(400, "Bad Request", err);
             if (auto mh = hdrs.find("x-xe-pd-model-hash"); mh != hdrs.end()) {
                 uint32_t hh = 0;
                 if (!detail::parse_int_strict(mh->second, 16, hh) || hh != req.model_hash32) return reply_err(409, "Conflict", "model hash header mismatch");
@@ -516,7 +574,7 @@ private:
     int listen_fd_ = -1;
     uint32_t active_workers_ = 0;
     std::set<int> active_fds_;
-    std::vector<std::thread> workers_;
+    std::vector<std::unique_ptr<WorkerSlot>> workers_;
     std::thread accept_thread_;
 };
 
@@ -564,8 +622,13 @@ public:
         std::unordered_map<std::string, std::string> hdrs;
         if (!detail::parse_http_headers(head, sline, hdrs, err)) return fail(PdErrorCode::InvalidField, err);
         const size_t sp1 = sline.find(' ');
-        if (sp1 == std::string::npos || std::sscanf(sline.c_str() + sp1 + 1, "%d", &res.http_status) != 1)
+        if (sline.rfind("HTTP/1.", 0) != 0 || sp1 == std::string::npos || sp1 + 4 > sline.size() ||
+            sline[sp1 + 1] < '1' || sline[sp1 + 1] > '5' ||
+            sline[sp1 + 2] < '0' || sline[sp1 + 2] > '9' ||
+            sline[sp1 + 3] < '0' || sline[sp1 + 3] > '9' ||
+            (sp1 + 4 < sline.size() && sline[sp1 + 4] != ' '))
             return fail(PdErrorCode::InvalidField, "malformed HTTP status line");
+        res.http_status = (sline[sp1 + 1] - '0') * 100 + (sline[sp1 + 2] - '0') * 10 + (sline[sp1 + 3] - '0');
         if (res.http_status != 200) return fail(PdErrorCode::UnexpectedSequence, "prefill peer HTTP " + std::to_string(res.http_status));
         if (auto ct = hdrs.find("content-type"); ct == hdrs.end() || detail::mime_essence(ct->second) != kPdMimeStream)
             return fail(PdErrorCode::InvalidField, "unexpected Content-Type");

@@ -2172,6 +2172,11 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     attn_xmx_  = env_switch("XE_ATTN_XMX", true);
     topk_fast_ = env_switch("XE_TOPK_FAST", true);
     mod_ops_    = l0_.load_module(kdir, "xe2_ops", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+    try {
+        mod_ops_128_ = l0_.load_module(kdir, "xe2_ops_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    } catch (...) {
+        mod_ops_128_ = nullptr;
+    }
     mod_gdn_    = l0_.load_module(kdir, "qwen3_gdn", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_q4_     = l0_.load_module(kdir, "qwen4_ops", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_q4_128_ = l0_.load_module(kdir, "qwen4_ops_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");

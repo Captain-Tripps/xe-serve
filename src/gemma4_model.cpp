@@ -679,13 +679,14 @@ void Gemma4Engine::load_kernels(const std::string& kdir) {
     mod_ops_  = l0_.load_module(kdir, "xe2_ops", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     const bool allow_slm_attn = !gemma4_env_switch("XE_NO_SLM_ATTN", false);
     ze_module_handle_t mod_ops_128 = mod_ops_;
-    if (allow_slm_attn) {
-        try {
-            mod_ops_128 = l0_.load_module(kdir, "xe2_ops_decode128",
-                                          "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
-        } catch (...) {
-            mod_ops_128 = mod_ops_;
-        }
+    try {
+        mod_ops_128_ = l0_.load_module(kdir, "xe2_ops_decode128",
+                                       "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    } catch (...) {
+        mod_ops_128_ = nullptr;
+    }
+    if (allow_slm_attn && mod_ops_128_ != nullptr) {
+        mod_ops_128 = mod_ops_128_;
     }
     mod_dec_  = l0_.load_module(kdir, "hf_int4_kernels_decode128", "-cl-std=CL3.0 -cl-mad-enable");
     mod_dpas_ = l0_.load_module(kdir, "hf_int4_kernels", "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread");

@@ -435,10 +435,13 @@ static std::unique_ptr<xe2::GpuLogitFilterDevice<xe2::L0Runtime, ze_module_handl
 make_engine_gpu_logit_filter(Engine& engine, int vocab_size, bool want_filter) {
     using DevT = xe2::GpuLogitFilterDevice<xe2::L0Runtime, ze_module_handle_t>;
     if (!want_filter || xe2::env_flag_on("XE_NO_GPU_LOGIT_FILTER")) return nullptr;
+    ze_module_handle_t m128 = nullptr;
+    if constexpr (requires { engine.mod_ops_128_; }) m128 = engine.mod_ops_128_;
+    else if constexpr (requires { engine.mod_xe2_128_; }) m128 = engine.mod_xe2_128_;
     if constexpr (requires { engine.l0_; engine.mod_ops_; engine.d_logits_; }) {
-        return std::make_unique<DevT>(engine.l0_, engine.mod_ops_, nullptr, vocab_size);
+        return std::make_unique<DevT>(engine.l0_, engine.mod_ops_, m128, vocab_size);
     } else if constexpr (requires { engine.l0_; engine.mod_xe2_; engine.d_logits_; }) {
-        return std::make_unique<DevT>(engine.l0_, engine.mod_xe2_, nullptr, vocab_size);
+        return std::make_unique<DevT>(engine.l0_, engine.mod_xe2_, m128, vocab_size);
     } else {
         return nullptr;
     }
@@ -1694,6 +1697,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     decode_steps += 1;
                     pos += 1;
                     gen.push_back(next_tok);
+                    gpu_filter_plan.push_generated(next_tok);
                     cur_tok = next_tok;
                     emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos);
                     continue;
@@ -5683,7 +5687,7 @@ static int run_qwen4_session(EngineT& engine,
     auto gpu_filter_dev = make_engine_gpu_logit_filter(
         engine, vocab_size, xe2::engine_can_gpu_filter_logits(engine, sp, want_gpu_filter));
     std::optional<xe2::Qwen4SoloSpecDrafter> solospec;
-    if (!use_mtp && solospec_k > 0 && !io.structured && !sp.reports_logprobs()) {
+    if (!use_mtp && solospec_k > 0 && !io.structured && !sp.reports_logprobs() && !io.thinking_budget) {
         xe2::Q4SoloSpecConfig scfg;
         scfg.max_draft = solospec_k;
         scfg.sampled_mode = do_sample;
@@ -5923,6 +5927,7 @@ static int run_qwen4_session(EngineT& engine,
                 decode_steps += 1;
                 pos += 1;
                 gen.push_back(next_tok);
+                gpu_filter_plan.push_generated(next_tok);
                 cur_tok = next_tok;
                 emit_token_if_cb(io, next_tok, hit_eos, is_eos(next_tok), stop_on_eos, sampler.logprobs(sp));
                 continue;
@@ -6200,7 +6205,9 @@ static int run_qwen4_session(EngineT& engine,
         std::printf("\n[decode] %d tokens (%d steps) in %.2f ms -> %.2f tok/s",
                     gen_after_first, decode_steps, dec_ms, tok_s);
         if (nucleus_fallbacks > 0) std::printf(" [top-p beyond the GPU top-64: %d steps]", nucleus_fallbacks);
-        if (total_drafted > 0) {
+        if (solospec && total_drafted > 0) {
+            std::printf(" %s", solospec->summary().c_str());
+        } else if (total_drafted > 0) {
             std::printf(" [mtp-K%d: drafted=%d accepted=%d accept_rate=%.1f%% avg_tok_per_step=%.2f | draft=%.2fms verify=%.2fms commit=%.2fms | by_d:",
                         mtp_k, total_drafted, total_accepted,
                         100.0 * total_accepted / total_drafted,
@@ -7820,10 +7827,14 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
             const int prev = tok;
-            if (glm5_fast_topk) {
+            if (glm5_fast_topk && !(io.thinking_budget && io.thinking_budget->must_force_close())) {
                 const int sampled_tok = pipe.forward_sample_topk64({(int32_t)tok}, pos, sampler, sp, /*structured_active=*/false);
                 kv_tokens.push_back(prev);
                 tok = budgeted_token(io, [&] { return sampled_tok; });
+            } else if (glm5_fast_topk) {
+                tok = pipe.forward({(int32_t)tok}, pos, nullptr);
+                kv_tokens.push_back(prev);
+                tok = budgeted_token(io, [&] { return tok; });
             } else {
                 tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
                 kv_tokens.push_back(prev);
@@ -8306,7 +8317,7 @@ static void print_usage() {
         "           [--min-p P] [--presence-penalty P] [--frequency-penalty P] [--repetition-penalty P]\n"
         "           [--penalty-last-n N (default 64; 0 = entire response; applies to presence and frequency penalties)]\n"
         "           [--repetition-guard | --no-repetition-guard] [--repetition-guard-window N (>= 16)]\n"
-        "           [--tool-loop-guard 0|3..16] [--solospec [--solospec-k 1..15]]\n"
+        "           [--tool-loop-guard 0|3..16] [--solospec [--solospec-k 0..15]]\n"
         "           [--pd-role none|prefill|decode] [--pd-bind <host:port>] [--pd-prefill-peer <host:port>] [--pd-min-tokens N] [--pd-key-env <ENV>]\n"
         "           [--max-generation-seconds S (0 = unlimited)]\n"
         "           [--cors-origin <origin>] [--force-spirv] [--stop-on-eos] [--version]\n\n"
@@ -8318,14 +8329,14 @@ static void print_usage() {
         "  --response-token-cache-mb N    Cache rendered Responses spans and tokens in MiB (default 0, off)\n"
         "  --response-history-ttl N       Response ID lifetime in seconds (default 3600, 0 disables expiry)\n"
         "  --vision-image-cache-mb N      Vision embedding cache in MiB (default 512, 0 disables cache)\n"
-        "  --header-timeout D            Max time for a client to send a complete request line and headers (default: 15s)\n"
-        "  --keep-alive-timeout D        Max idle wait for the next request on a kept-alive connection (default: 15s)\n"
+        "  --header-timeout D            Max time for a client to send a complete request line and headers (default: 60s)\n"
+        "  --keep-alive-timeout D        Max idle wait for the next request on a kept-alive connection (default: 60s)\n"
         "  --request-timeout D           Max time to receive a whole request, body included (default: 300s; streams are not bound)\n"
         "  --max-body-mb N               Max HTTP request body size in MiB (default: 64)\n"
-        "  --max-concurrent N           Qwen4 serve: continuous-batching slots (1..32). Llama serve: dense batching up to 32;\n"
-        "                                Inkling-2 serve: dense batching up to 16. Dense Llama/Inkling multi mode supports no prefix cache\n"
-        "                                and no suffix/DSpark drafting. Qwen4 unified KV uses rolling admission by default; XE_KV_ADMIT_STRICT=1\n"
-        "                                restores strict prompt+max_tokens admission.\n"
+        "  --max-concurrent N           Qwen4 serve: continuous-batching slots (1..32). Llama/Qwen3 dense serve: batching up to 32\n"
+        "                                (with live idle-slot prefix reuse); Inkling-2 serve: dense batching up to 16 (no prefix cache).\n"
+        "                                Dense multi mode disables suffix/DSpark drafting. Qwen4 unified KV uses rolling admission by\n"
+        "                                default; XE_KV_ADMIT_STRICT=1 restores strict prompt+max_tokens admission.\n"
         "  --kv-unified / --no-kv-unified  Qwen4 MoE: hardware-MMU 2 MiB paged unified KV pool shared across all\n"
         "                                serving slots (Issue #25). Default ON on one GPU (not with --loop); --tp/--pp: ON when --max-concurrent > 1.\n"
         "  --kv-pool-mb N                Cap unified paged KV pool size in MiB (0 = auto-size from free VRAM).\n"
@@ -8792,6 +8803,7 @@ static int run_main(int argc, char** original_argv) {
     std::string pd_peer_arg;          // --pd-prefill-peer <host:port>
     int pd_min_tokens = 512;          // --pd-min-tokens N
     std::string pd_key_env = "XE_PD_KEY"; // --pd-key-env <ENV>
+    bool pd_key_env_set = false;
     std::string mtp_model_dir;
     std::string served_model_name;
     std::string host = "127.0.0.1";
@@ -9090,7 +9102,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--pd-bind") pd_bind_arg = next_val(a, i);
         else if (a == "--pd-prefill-peer") pd_peer_arg = next_val(a, i);
         else if (a == "--pd-min-tokens") pd_min_tokens = parse_int(a, next_val(a, i));
-        else if (a == "--pd-key-env") pd_key_env = next_val(a, i);
+        else if (a == "--pd-key-env") { pd_key_env = next_val(a, i); pd_key_env_set = true; }
         else if (a == "--mtp-model") mtp_model_dir = next_val(a, i);
         else if (a == "--mtp-weights") {
             std::string mp = next_val(a, i);
@@ -9541,7 +9553,7 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--tool-loop-guard must be 0 or in 3..16 (got " + std::to_string(tool_loop_guard) + ")");
     }
     if (!glm5_type && !qwen4_full_type && (solospec_flag || solospec_k_set)) {
-        throw std::runtime_error("--solospec / --solospec-k are supported on qwen4_moe, qwen4_exp, and glm5_next only (got model_type=" + model_type + ")");
+        throw std::runtime_error("--solospec / --solospec-k are supported on qwen4, qwen4_moe, qwen4_exp, and glm5_next only (got model_type=" + model_type + ")");
     }
     int q4_solospec_k = 0;
     if (qwen4_full_type && (solospec_flag || solospec_k_set)) {
@@ -9553,6 +9565,9 @@ static int run_main(int argc, char** original_argv) {
         if (q4_solospec_k > 0) {
             if (mtp_k > 0 || want_dflash) {
                 throw std::runtime_error("--solospec cannot combine with --mtp-k > 0 or --dflash on Qwen4");
+            }
+            if (pp_size > 1 || pp_auto) {
+                throw std::runtime_error("--solospec cannot combine with --pp > 1 on Qwen4");
             }
             if (max_concurrent > 1) {
                 throw std::runtime_error("--solospec on Qwen4 requires --max-concurrent 1");
@@ -11150,6 +11165,9 @@ static int run_main(int argc, char** original_argv) {
         if (q4_ext_k > 7) {
             req_decode_batch = std::max(req_decode_batch, std::min(16, q4_ext_k + 1));
         }
+        if (q4_solospec_k > 7) {
+            req_decode_batch = std::max(req_decode_batch, std::min(16, q4_solospec_k + 1));
+        }
         req_decode_batch = std::max(req_decode_batch, df_block);
         if (!dflash_dir.empty() && max_concurrent > 1) {
             req_decode_batch = std::max(req_decode_batch,
@@ -11177,6 +11195,7 @@ static int run_main(int argc, char** original_argv) {
         }
         if (!dflash_dir.empty()) throw std::runtime_error("--pp > 1 cannot combine with --dflash: speculative verify needs one engine");
         if (mtp_k > 0) throw std::runtime_error("--pp > 1 cannot combine with --mtp-k > 0: the MTP head needs the embedding and the last hidden state on one GPU");
+        if (q4_solospec_k > 0) throw std::runtime_error("--pp > 1 cannot combine with --solospec: speculative verify needs one engine");
         std::vector<int> dev_list = selected;
         if ((int)dev_list.size() != pp_size) throw std::runtime_error("--devices count must match --pp " + std::to_string(pp_size));
         const std::vector<int> pp_split = pp_split_arg.empty() ? std::vector<int>{} : parse_csv_ints_named(pp_split_arg, "--pp-split");
@@ -11563,9 +11582,13 @@ static int run_main(int argc, char** original_argv) {
                 pd_cfg.role = pd_role;
                 pd_cfg.min_tokens = static_cast<uint32_t>(pd_min_tokens);
                 pd_cfg.max_request_tokens = static_cast<uint32_t>(engine.max_seq_);
+                pd_cfg.vocab_size = engine.cfg_.vocab_size;
                 pd_cfg.kv_layout = xe2::q4_kv_layout_name(engine.kv_layout_);
                 if (!pd_key_env.empty()) {
                     if (const char* kv = std::getenv(pd_key_env.c_str()); kv && kv[0] != '\0') pd_cfg.shared_key = kv;
+                }
+                if (pd_key_env_set && pd_cfg.shared_key.empty()) {
+                    throw std::runtime_error("Fail-closed: --pd-key-env '" + pd_key_env + "' is unset or empty");
                 }
                 const auto pd_exp = xe2::pd::q4_make_pd_expected_model(engine, pd_hash32);
                 if (pd_role == xe2::pd::PdRole::Prefill) {
@@ -11579,6 +11602,10 @@ static int run_main(int argc, char** original_argv) {
                             throw std::runtime_error("--pd-role prefill requires --pd-bind <host:port> when --port is at 65535");
                         }
                         pd_cfg.bind_port = static_cast<uint16_t>(port + 1);
+                    }
+                    if (pd_cfg.shared_key.empty() && !xe2::pd::is_pd_loopback_host(pd_cfg.bind_host)) {
+                        throw std::runtime_error("Fail-closed: non-loopback --pd-bind (" + pd_cfg.bind_host +
+                                                 ") requires a non-empty shared key in $" + pd_key_env);
                     }
                     pd_server = std::make_unique<xe2::pd::PdPrefillWorkerServer>(
                         pd_cfg, pd_exp,
@@ -11618,6 +11645,15 @@ static int run_main(int argc, char** original_argv) {
                     std::printf("[pd-disagg] prefill worker listening on %s:%u (hash=%08x, kv=%s)\n",
                                 pd_cfg.bind_host.c_str(), pd_server->bound_port(), pd_hash32, pd_cfg.kv_layout.c_str());
                 } else {
+                    std::string peer_host;
+                    uint16_t peer_port = 0;
+                    if (!xe2::pd::parse_pd_bind_host_port(pd_peer_arg, peer_host, peer_port) || peer_port == 0) {
+                        throw std::runtime_error("--pd-prefill-peer must be <host:port> (got '" + pd_peer_arg + "')");
+                    }
+                    if (pd_cfg.shared_key.empty() && !xe2::pd::is_pd_loopback_host(peer_host)) {
+                        throw std::runtime_error("Fail-closed: non-loopback --pd-prefill-peer (" + peer_host +
+                                                 ") requires a non-empty shared key in $" + pd_key_env);
+                    }
                     pd_cfg.prefill_peer = pd_peer_arg;
                     pd_client = std::make_unique<xe2::pd::PdPrefillClient>(pd_cfg, pd_exp);
                     std::printf("[pd-disagg] decode worker delegating prompts >= %d tokens to %s (hash=%08x, kv=%s)\n",

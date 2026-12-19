@@ -1285,8 +1285,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     is_dsv41 = model_type.startswith("deepseek_v41")
     is_glm53 = model_type.startswith(("glm5_next", "glm53"))
     is_nemochonk = model_type.startswith(("nemochonk", "mistral5", "mistral_large5"))
-    # --max-concurrent > 1 is accepted for exactly these types (xe-serve fails closed otherwise).
-    multi_slot = model_type in ("qwen4_moe", "qwen4", "qwen4_exp", "qwen4_exp_text")
+    # --max-concurrent > 1 is accepted for Qwen4 continuous batching and DenseBatchScheduler v2 families.
+    multi_slot = model_type in ("qwen4_moe", "qwen4", "qwen4_exp", "qwen4_exp_text",
+                                "llama", "qwen3", "inkling2_loop")
     extra_tokens = (args.extra_args or "").split()
     extra_flags = {t.split("=", 1)[0] for t in extra_tokens}  # "--tp=2" is the flag "--tp"
     mtp_weights = getattr(args, "mtp_weights", "") or ""

@@ -846,6 +846,7 @@ struct PdExpectedModel {
     uint32_t hc_dim = 8192;
     uint32_t max_seq = 131072;
     uint32_t expected_gdn_state_dtype = 0xFFFFFFFFu; // 0xFFFFFFFFu = any valid PdStateDtype
+    uint32_t expected_v_dtype = 0xFFFFFFFFu;         // 0xFFFFFFFFu = same as kv_dtype
 };
 
 // Prefill producer: emits a complete P4DX v1 chunked byte stream for a logical PdSnapshot.
@@ -881,7 +882,8 @@ public:
         // 2. Chunked KvChunk frames (oldest -> newest)
         uint32_t kv_chunks_sent = 0;
         for (const auto& t : snap.kv_tensors) {
-            for (uint32_t off = 0; off < t.token_count; off += max_kv_chunk_tokens) {
+            for (uint64_t off64 = 0; off64 < t.token_count;) {
+                const uint32_t off = static_cast<uint32_t>(off64);
                 const uint32_t cnt = std::min(max_kv_chunk_tokens, t.token_count - off);
                 PdKvChunk hdr{t.layer_id, t.kind, off, cnt, t.bytes_per_token, t.fmt};
                 const size_t byte_off = (size_t)off * (size_t)t.bytes_per_token;
@@ -890,20 +892,24 @@ public:
                     hdr, std::span<const uint8_t>(t.data.data() + byte_off, byte_len));
                 pd_encode_frame(wire, PdMsgType::KvChunk, request_id, slot_epoch, kPdFlagKv, pay, compute_crc);
                 ++kv_chunks_sent;
+                off64 += cnt;
             }
         }
 
         // 3. Chunked StateChunk frames
         uint32_t state_chunks_sent = 0;
         for (const auto& t : snap.state_tensors) {
-            const uint32_t total = (uint32_t)t.data.size();
-            for (uint32_t off = 0; off < total; off += max_state_chunk_bytes) {
+            if (t.data.size() > UINT32_MAX) throw std::invalid_argument("Fail-closed: PdStateTensor exceeds 4 GiB");
+            const uint32_t total = static_cast<uint32_t>(t.data.size());
+            for (uint64_t off64 = 0; off64 < total;) {
+                const uint32_t off = static_cast<uint32_t>(off64);
                 const uint32_t cnt = std::min(max_state_chunk_bytes, total - off);
                 PdStateChunk hdr{t.kind, t.layer_id, off, cnt, total, t.state_dtype};
                 const auto pay = pd_serialize_state_chunk(
                     hdr, std::span<const uint8_t>(t.data.data() + off, cnt));
                 pd_encode_frame(wire, PdMsgType::StateChunk, request_id, slot_epoch, kPdFlagGdnState, pay, compute_crc);
                 ++state_chunks_sent;
+                off64 += cnt;
             }
         }
 
@@ -1040,7 +1046,9 @@ private:
             const PdErrorCode rc = pd_deserialize_kv_chunk(payload, ch, raw);
             if (rc != PdErrorCode::Ok) return rc;
             if (ch.layer_id >= expected_.n_layers) return PdErrorCode::OutOfBoundsChunk;
-            if (ch.fmt != expected_.kv_dtype) return PdErrorCode::KvDtypeMismatch;
+            const uint32_t want_fmt = (ch.kind == static_cast<uint32_t>(PdKvKind::V) && expected_.expected_v_dtype != 0xFFFFFFFFu)
+                                          ? expected_.expected_v_dtype : expected_.kv_dtype;
+            if (ch.fmt != want_fmt) return PdErrorCode::KvDtypeMismatch;
             const uint32_t limit_toks = reassembled_.meta.prompt_tokens;
             if ((uint64_t)ch.token_off + (uint64_t)ch.token_count > (uint64_t)limit_toks) {
                 return PdErrorCode::OutOfBoundsChunk;

@@ -1,6 +1,6 @@
 # Agent Upgrade Guide — `xe-serve v0.17.0`
 
-> **New 0-spill kernel pack required (`xe-serve-kernels-v0.17.0.tar.gz`, SHA-256 `ed7c0a50d6de753942101ef56eeac5e989979272a923ac931b4d83bf3b540fcb`):** `105` required files (`35` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`; `114` files total with optional `qwen3_verify_shared_kv`, `xe2_ops_decode128`, and `qwen4_tree`; `1,021` unique kernels, `0 B` spill across `bmg_g21` & `bmg_g31`).
+> **New 0-spill kernel pack required (`xe-serve-kernels-v0.17.0.tar.gz`, SHA-256 `1899bc3ffea9dc492ddca12bc5519047d67044acf5e0fff2e2f03720fe32c045`):** `105` required files (`35` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`; `114` files total with optional `qwen3_verify_shared_kv`, `xe2_ops_decode128`, and `qwen4_tree`; `1,021` unique kernels, `0 B` spill across `bmg_g21` & `bmg_g31`).
 > Run `./install.sh --install-bin` (or `bash kernels/build_all.sh` locally with `ocloc`) to install the `v0.17.0` kernel pack and rebuild `xe-serve`.
 
 ---

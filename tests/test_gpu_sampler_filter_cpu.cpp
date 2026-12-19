@@ -354,11 +354,65 @@ void grammar_masks() {
         }
     }
 }
+
+void engine_guards_and_all_vetoed() {
+    constexpr int V = 8;
+    struct MockEngine {
+        CpuRuntime l0_;
+        float logits[V]{1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f};
+        void* d_logits_ = logits;
+        struct { int size = 1; } shard_;
+        std::vector<void*> peers_;
+        bool softcap = false;
+        bool exl3_deferred_softcap() const noexcept { return softcap; }
+        void read_topk_logits(int, int K, float* out_v, int* out_i) {
+            for (int k = 0; k < K; ++k) { out_v[k] = -INFINITY; out_i[k] = 0; }
+            for (int i = 0; i < V; ++i) {
+                if (std::isfinite(logits[i]) && logits[i] > out_v[0]) {
+                    out_v[0] = logits[i];
+                    out_i[0] = i;
+                }
+            }
+        }
+        void read_all_logits(float* dst, int) { std::memcpy(dst, logits, sizeof(logits)); }
+    };
+
+    SamplingParams sp;
+    sp.temperature = 0.0f;
+    for (int i = 0; i < V; ++i) sp.logit_bias.push_back({i, -100.f});
+
+    MockEngine eng;
+    assert(engine_can_gpu_filter_logits(eng, sp, true));
+    eng.shard_.size = 2;
+    assert(!engine_can_gpu_filter_logits(eng, sp, true));
+    eng.shard_.size = 1;
+    eng.peers_.push_back(&eng);
+    assert(!engine_can_gpu_filter_logits(eng, sp, true));
+    eng.peers_.clear();
+    eng.softcap = true;
+    assert(!engine_can_gpu_filter_logits(eng, sp, true));
+    eng.softcap = false;
+
+    GpuLogitFilterPlan plan(sp, V);
+    GpuLogitFilterDevice dev(eng.l0_, 1, 2, V);
+    Sampler sampler(sp, {});
+    std::set<int> eos;
+    std::vector<float> host_row;
+    int fb = 0, out_tok = -1;
+    bool threw = false;
+    try {
+        (void)try_sample_gpu_filtered_row(eng, &dev, plan, V, sp, sampler, nullptr, eos, host_row, fb, out_tok);
+    } catch (const std::runtime_error& e) {
+        threw = (std::string_view(e.what()).find("no finite token remains after logit_bias") != std::string_view::npos);
+    }
+    assert(threw);
+}
 } // namespace
 
 int main() {
     penalty_streams();
     limits_and_fallback();
     grammar_masks();
+    engine_guards_and_all_vetoed();
     std::puts("GPU logit filter: CPU reference, packed kernel simulation, grammar and RNG parity passed (0 ULP)");
 }

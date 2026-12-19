@@ -343,6 +343,48 @@ int main() {
               in_handler.load() == 4 && !srv.running() && stop_ms < 2000.0 && commits.load() == 0 && failed.load() == 4);
     }
 
+    // 10. Pre-200 vocab bounds check (HTTP 400) + asymmetric k8v4 expected_v_dtype check
+    {
+        xe2::pd::PdDisaggConfig scfg;
+        scfg.role = xe2::pd::PdRole::Prefill;
+        scfg.bind_host = "127.0.0.1";
+        scfg.bind_port = 0;
+        scfg.vocab_size = 1024;
+        auto asym_exp = exp;
+        asym_exp.kv_dtype = xe2::q4_kv_quant_wire(xe2::Q4KvQuant::Int8);
+        asym_exp.expected_v_dtype = xe2::q4_kv_quant_wire(xe2::Q4KvQuant::Int4);
+        std::atomic<int> handler_calls{0};
+        xe2::pd::PdPrefillWorkerServer srv(
+            scfg, asym_exp,
+            [&](const xe2::pd::PdPrefillRequest& req, xe2::pd::PdFrameWriter& w, std::string&) -> bool {
+                handler_calls.fetch_add(1);
+                auto snap = orig;
+                snap.meta.kv_dtype = asym_exp.kv_dtype;
+                for (auto& t : snap.kv_tensors) {
+                    t.fmt = (t.kind == static_cast<uint32_t>(xe2::PdKvKind::V))
+                                ? asym_exp.expected_v_dtype : asym_exp.kv_dtype;
+                }
+                return w.send_snapshot(snap, req.request_id, req.slot_epoch);
+            });
+        std::string err;
+        check("vocab-bounded asymmetric server started", srv.start(err));
+        xe2::pd::PdDisaggConfig ccfg;
+        ccfg.role = xe2::pd::PdRole::Decode;
+        ccfg.prefill_peer = peer_of(srv.bound_port());
+
+        auto bad_req = make_req(2001u, 1u, model_hash, asym_exp.kv_dtype, "");
+        bad_req.prompt_ids = {1, 1024}; // >= vocab_size (1024)
+        const auto bad_r = xe2::pd::PdPrefillClient(ccfg, asym_exp).request_prefill(bad_req);
+        check("out-of-range prompt token rejected with HTTP 400 before handler",
+              !bad_r.ok && bad_r.http_status == 400 && handler_calls.load() == 0);
+
+        auto ok_req = make_req(2002u, 1u, model_hash, asym_exp.kv_dtype, "");
+        ok_req.prompt_ids = {1, 1023};
+        const auto ok_r = xe2::pd::PdPrefillClient(ccfg, asym_exp).request_prefill(ok_req);
+        check("asymmetric k8v4 (K=Int8, V=Int4) snapshot verified end-to-end",
+              ok_r.ok && ok_r.http_status == 200 && handler_calls.load() == 1);
+    }
+
     if (g_failed) {
         std::printf("\n%d CHECK(S) FAILED\n", g_failed);
         return 1;

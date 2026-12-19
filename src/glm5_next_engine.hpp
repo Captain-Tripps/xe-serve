@@ -101,7 +101,7 @@ public:
                 bool all_logits = false, bool skip_logits = false);
     int forward_stage(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
                       std::vector<float>* logits, bool all_logits = false, bool skip_logits = false,
-                      const std::function<bool()>* abort_fn = nullptr);
+                      const std::function<bool()>* abort_fn = nullptr, bool skip_readback = false);
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
                              std::vector<int>& out_argmax);
     // Certified 2-stage GPU top-64 + exp-mass readback (516 B/row D2H vs 606 KB full-vocab D2H).
@@ -238,7 +238,7 @@ public:
     void restore_prefix_snapshot(const PrefixSnap& snap);
     // skip_logits: an intermediate prompt chunk (no LM head, returns -1); see Glm5NextModel::forward.
     int forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits = nullptr,
-                bool all_logits = false, bool skip_logits = false);
+                bool all_logits = false, bool skip_logits = false, bool skip_readback = false);
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_argmax);
     // Certified GPU top-64 + exp-mass readback & fast sampled decode/verify (516 B/row D2H, clean fallback).
     bool has_gpu_topk64() const;

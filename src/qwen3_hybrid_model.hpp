@@ -120,6 +120,7 @@ public:
     std::vector<Qwen3HybridEngine*> peers_; // rank 0 only: ranks 1..N-1 of its Qwen3HybridTPGroup
 
     ze_module_handle_t mod_xe2_ = nullptr;
+    ze_module_handle_t mod_xe2_128_ = nullptr;
     ze_module_handle_t mod_gdn_ = nullptr;
     ze_module_handle_t mod_dec_ = nullptr;
     ze_module_handle_t mod_xmx_ = nullptr;

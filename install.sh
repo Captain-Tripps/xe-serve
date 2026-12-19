@@ -9,7 +9,7 @@ set -euo pipefail
 # Release version and compatible prebuilt kernel pack (105 required / 114 total files across 35 required + 3 optional modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
 XE_SERVE_VERSION="v0.17.0"
 KERNEL_PACK_VERSION="v0.17.0"
-KERNELS_SHA256="ed7c0a50d6de753942101ef56eeac5e989979272a923ac931b4d83bf3b540fcb"
+KERNELS_SHA256="1899bc3ffea9dc492ddca12bc5519047d67044acf5e0fff2e2f03720fe32c045"
 PREBUILT_BUNDLE_SHA256=""
 INSTALL_BIN=0
 PREBUILT=0

@@ -207,6 +207,25 @@ for bp in local_bins:
     check(ok_b and not spilling,
           f"local AOT binary {bp.name} passes .ze_info schema & 0-spill check ({why_b}, spills={len(spilling)})")
 
+# 9. If portable .spv files are present locally, ensure none declare OpCapability Float64 (breaks non-FP64 Intel GPUs).
+local_spvs = sorted((ROOT / "kernels").glob("*.spv"))
+for sp in local_spvs:
+    raw = sp.read_bytes()
+    has_fp64 = False
+    if len(raw) >= 20 and len(raw) % 4 == 0:
+        words = _struct.unpack(f"<{len(raw) // 4}I", raw)
+        idx = 5
+        while idx < len(words):
+            wc = words[idx] >> 16
+            op = words[idx] & 0xFFFF
+            if wc == 0:
+                break
+            if op == 17 and wc >= 2 and words[idx + 1] == 10:  # OpCapability(17) Float64(10)
+                has_fp64 = True
+                break
+            idx += wc
+    check(not has_fp64, f"portable SPIR-V {sp.name} declares zero OpCapability Float64")
+
 print()
 if failures:
     print("%d CHECK(S) FAILED" % len(failures))

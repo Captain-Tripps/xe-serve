@@ -2329,13 +2329,13 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
 
     auto emit_tool_calls = [&](const std::vector<ParsedToolCall>& calls) -> bool {
         for (const auto& tc : calls) {
+            if (turn_loop_guard.observe(tc.name, tc.arguments_json)) {
+                tool_loop_triggered = true;
+                return false;
+            }
             r.tool_calls.push_back(tc);
             if (sink.on_tool_call && !sink.on_tool_call(tc)) {
                 r.client_disconnected = true;
-                return false;
-            }
-            if (turn_loop_guard.observe(tc.name, tc.arguments_json)) {
-                tool_loop_triggered = true;
                 return false;
             }
         }
@@ -3298,15 +3298,19 @@ int run_openai_http_server(
                     usage.reasoning_tokens = std::min(usage.completion_tokens,
                         (int)tok.encode(gen.full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
                 }
-                const bool truncated = (gen.stats.finish_reason == "length");
+                std::string inc_reason;
+                if (gen.stats.finish_reason == "length") inc_reason = "max_output_tokens";
+                else if (gen.stats.finish_reason == "tool_loop" || gen.stats.finish_reason == "repetition" ||
+                         gen.stats.finish_reason == "timeout") inc_reason = gen.stats.finish_reason;
+                const bool incomplete = !inc_reason.empty();
                 const std::string timings = build_timings_json(gen.stats);
                 const std::string final_items = asm_resp.finish_items();
                 asm_resp.stored(response_history.remember(asm_resp.id(), std::move(history), asm_resp.output_items()));
                 if (stream) {
-                    send_str(cfd, final_items + asm_resp.finish(usage, truncated, timings));
+                    send_str(cfd, final_items + asm_resp.finish(usage, incomplete, timings, inc_reason));
                 } else {
                     const std::string json = asm_resp.response_json(
-                        truncated ? "incomplete" : "completed", &usage, truncated, timings);
+                        incomplete ? "incomplete" : "completed", &usage, incomplete, timings, inc_reason);
                     reused = send_http_json(cfd, 200, "OK", json,
                                             cfg.cors_origin, keep_alive,
                                             build_generation_headers(cfg, gen.stats, prep.greq.sampling)) && keep_alive;

@@ -469,19 +469,26 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
     cfg_.tie_word_embeddings = root.has("tie_word_embeddings") ? root.at("tie_word_embeddings").as_bool() : false;
     if (root.has("rope_theta")) {
         cfg_.rope_theta = root.at("rope_theta").as_double(10000.0);
-    } else if (root.has("rope_parameters") && root.at("rope_parameters").has("rope_theta")) {
-        cfg_.rope_theta = root.at("rope_parameters").at("rope_theta").as_double(10000.0);
+    } else if (root.has("rope_parameters") && root.at("rope_parameters").type != JsonVal::Null) {
+        const auto& rp = root.at("rope_parameters");
+        if (rp.type != JsonVal::Object) {
+            throw std::runtime_error("Unsupported non-object rope_parameters in LlamaDenseEngine (fail-closed)");
+        }
+        if (rp.has("rope_theta")) cfg_.rope_theta = rp.at("rope_theta").as_double(10000.0);
     }
 
     // Fail-closed architecture checks; support Meta Llama 3.1 piecewise RoPE scaling.
-    if (root.has("rope_scaling") && root.at("rope_scaling").type != JsonVal::Null) {
-        const auto& rs = root.at("rope_scaling");
+    auto check_rope_obj = [&](const JsonVal& rs, const char* field_name) {
         if (rs.type != JsonVal::Object) {
-            throw std::runtime_error("Unsupported non-object rope_scaling in LlamaDenseEngine (fail-closed)");
+            throw std::runtime_error(std::string("Unsupported non-object ") + field_name + " in LlamaDenseEngine (fail-closed)");
         }
         std::string rtype;
         if (rs.has("rope_type") && rs.at("rope_type").type == JsonVal::String) rtype = rs.at("rope_type").as_str();
         else if (rs.has("type") && rs.at("type").type == JsonVal::String) rtype = rs.at("type").as_str();
+        if (rtype.empty()) {
+            if (std::string(field_name) == "rope_parameters") return;
+            throw std::runtime_error("Unsupported rope_scaling type '' in LlamaDenseEngine (fail-closed)");
+        }
         if (rtype == "llama3") {
             cfg_.has_llama3_rope = true;
             cfg_.rope_factor = rs.at("factor").as_double();
@@ -489,8 +496,14 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
             cfg_.rope_high_freq_factor = rs.at("high_freq_factor").as_double();
             cfg_.rope_orig_max_pos = (int)rs.at("original_max_position_embeddings").as_int();
         } else if (rtype != "default") {
-            throw std::runtime_error("Unsupported rope_scaling type '" + rtype + "' in LlamaDenseEngine (fail-closed)");
+            throw std::runtime_error("Unsupported " + std::string(field_name) + " type '" + rtype + "' in LlamaDenseEngine (fail-closed)");
         }
+    };
+    if (root.has("rope_parameters") && root.at("rope_parameters").type != JsonVal::Null) {
+        check_rope_obj(root.at("rope_parameters"), "rope_parameters");
+    }
+    if (root.has("rope_scaling") && root.at("rope_scaling").type != JsonVal::Null) {
+        check_rope_obj(root.at("rope_scaling"), "rope_scaling");
     }
     if (root.has("sliding_window") && root.at("sliding_window").type != JsonVal::Null) {
         throw std::runtime_error("Unsupported sliding_window in LlamaDenseEngine (fail-closed)");
@@ -518,13 +531,14 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
     // Bind attention kernels for exact head_dim (prefer 128-GRF cooperative SLM Split-KV decode unless XE_NO_SLM_ATTN=1)
     const bool allow_slm_attn = !env_flag_on("XE_NO_SLM_ATTN");
     ze_module_handle_t mod_xe2_128 = mod_xe2_;
-    if (allow_slm_attn) {
-        try {
-            mod_xe2_128 = l0_.load_module(kernel_dir, "xe2_ops_decode128",
-                                          "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
-        } catch (...) {
-            mod_xe2_128 = mod_xe2_;
-        }
+    try {
+        mod_xe2_128_ = l0_.load_module(kernel_dir, "xe2_ops_decode128",
+                                       "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    } catch (...) {
+        mod_xe2_128_ = nullptr;
+    }
+    if (allow_slm_attn && mod_xe2_128_ != nullptr) {
+        mod_xe2_128 = mod_xe2_128_;
     }
     auto require_zero_spill = [](ze_kernel_handle_t k, const char* kname) {
         if (!k) return;

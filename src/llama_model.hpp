@@ -137,6 +137,7 @@ public:
     LlamaKvSlots kv_slots_;
 
     ze_module_handle_t mod_xe2_ = nullptr;
+    ze_module_handle_t mod_xe2_128_ = nullptr;
     ze_module_handle_t mod_dec_ = nullptr;
     ze_module_handle_t mod_xmx_ = nullptr;
     ze_module_handle_t mod_exl3_ = nullptr;

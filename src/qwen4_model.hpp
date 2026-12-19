@@ -439,6 +439,7 @@ public:
 
     // OpenCL Modules & Kernels
     ze_module_handle_t mod_ops_ = nullptr;
+    ze_module_handle_t mod_ops_128_ = nullptr;
     ze_module_handle_t mod_gdn_ = nullptr;
     ze_module_handle_t mod_q4_  = nullptr;
     ze_module_handle_t mod_q4_128_  = nullptr;

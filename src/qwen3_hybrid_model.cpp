@@ -631,13 +631,14 @@ void Qwen3HybridEngine::load_kernels(const std::string& kernel_dir) {
     ze_module_handle_t mod_xe2_128 = mod_xe2_;
     const bool allow_slm_attn = !env_flag_on("XE_NO_SLM_ATTN");
     const bool allow_gdn_m1   = !env_flag_on("XE_NO_GDN_FUSED_M1");
-    if (allow_slm_attn || allow_gdn_m1) {
-        try {
-            mod_xe2_128 = l0_.load_module(kernel_dir, "xe2_ops_decode128",
-                                          "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
-        } catch (...) {
-            mod_xe2_128 = mod_xe2_;
-        }
+    try {
+        mod_xe2_128_ = l0_.load_module(kernel_dir, "xe2_ops_decode128",
+                                       "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    } catch (...) {
+        mod_xe2_128_ = nullptr;
+    }
+    if ((allow_slm_attn || allow_gdn_m1) && mod_xe2_128_ != nullptr) {
+        mod_xe2_128 = mod_xe2_128_;
     }
     mod_gdn_ = l0_.load_module(kernel_dir, "qwen3_gdn", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     mod_dec_ = l0_.load_module(kernel_dir, "hf_int4_kernels_decode128", "-cl-std=CL3.0 -cl-mad-enable");

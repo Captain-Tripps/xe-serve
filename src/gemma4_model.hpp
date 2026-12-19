@@ -166,6 +166,7 @@ public:
     // Loaded zebin modules & cached kernels
     std::string kernel_dir_;
     ze_module_handle_t mod_ops_ = nullptr;
+    ze_module_handle_t mod_ops_128_ = nullptr;
     ze_module_handle_t mod_dec_ = nullptr;
     ze_module_handle_t mod_dpas_ = nullptr;
     ze_module_handle_t mod_exl3_ = nullptr;
@@ -492,6 +493,9 @@ public:
     }
     // Scores rows [row0, row0 + rows) of the latest non-verify prefill forward.
     void read_prefill_logits_rows(int row0, int rows, float* dst);
+    bool exl3_deferred_softcap() const noexcept {
+        return lm_head_exl3_.is_exl3 && cfg_.final_logit_softcapping > 0.0f;
+    }
 
 private:
     int eval_prefill_rows_ = 0; // rows in d_hidden_ from the latest successful non-verify forward
@@ -525,9 +529,6 @@ private:
         m1_topk_ready_ = false;
         m1_mass_ready_ = false;
         m1_topk_consumed_ = false;
-    }
-    bool exl3_deferred_softcap() const noexcept {
-        return lm_head_exl3_.is_exl3 && cfg_.final_logit_softcapping > 0.0f;
     }
 };
 

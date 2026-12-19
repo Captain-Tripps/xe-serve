@@ -176,13 +176,16 @@ public:
         device_ = static_cast<std::byte*>(rt_.alloc_device(alloc_bytes_));
     }
     ~GpuLogitFilterDevice() {
-        if constexpr (requires { rt_.free_host(host_); rt_.free_device(device_, alloc_bytes_); }) {
-            if (pending_) {
-                if constexpr (requires { rt_.sync(); }) rt_.sync();
-                pending_ = false;
+        try {
+            if constexpr (requires { rt_.free_host(host_); rt_.free_device(device_, alloc_bytes_); }) {
+                if (pending_) {
+                    if constexpr (requires { rt_.sync(); }) rt_.sync();
+                    pending_ = false;
+                }
+                if (host_) rt_.free_host(host_);
+                if (device_) rt_.free_device(device_, alloc_bytes_);
             }
-            if (host_) rt_.free_host(host_);
-            if (device_) rt_.free_device(device_, alloc_bytes_);
+        } catch (...) {
         }
     }
     GpuLogitFilterDevice(const GpuLogitFilterDevice&) = delete;
@@ -217,8 +220,8 @@ public:
         const size_t mask_bytes = bits ? 4u * mask.num_words : 0;
         if (bits) std::memcpy(host_ + offset, mask.bitmask_words, mask_bytes);
         if (offset + mask_bytes) {
-            pending_ = true;
             rt_.h2d(device_, host_, offset + mask_bytes);
+            pending_ = true;
         }
         if (n) rt_.launch(sparse_, (n + 127) / 128, 1, 1, 128, 1, 1,
                          logits, device_, device_ + 8 * n, device_ + 4 * n, n, vocab_, row_stride, row);
@@ -246,6 +249,12 @@ bool engine_can_gpu_filter_logits(const Engine& engine, const SamplingParams& sp
         if constexpr (requires { engine.tp_size_; }) {
             if (engine.tp_size_ != 1) return false;
         }
+        if constexpr (requires { engine.shard_.size; }) {
+            if (engine.shard_.size != 1) return false;
+        }
+        if constexpr (requires { engine.peers_; }) {
+            if (!engine.peers_.empty()) return false;
+        }
         if constexpr (requires { engine.exl3_deferred_softcap(); }) {
             if (engine.exl3_deferred_softcap()) return false;
         }
@@ -265,7 +274,8 @@ bool try_sample_gpu_filtered_row(Engine& engine, FilterDev* filter, GpuLogitFilt
                                  StructuredOutput* so, const std::set<int>& eos_ids,
                                  std::vector<float>& logits_host, FallbacksT& nucleus_fallbacks,
                                  int& out_tok) {
-    if (!filter || !filter->available() || !plan.fits() || sp.reports_logprobs()) return false;
+    if (!filter || !filter->available() || !plan.fits() || sp.reports_logprobs() ||
+        !engine_can_gpu_filter_logits(engine, sp, true)) return false;
     if constexpr (!requires { engine.d_logits_; }) {
         (void)engine; (void)vocab_size; (void)sampler; (void)so; (void)eos_ids;
         (void)logits_host; (void)nucleus_fallbacks; (void)out_tok;
@@ -299,6 +309,13 @@ bool try_sample_gpu_filtered_row(Engine& engine, FilterDev* filter, GpuLogitFilt
     }
     if (!filter->apply(engine.d_logits_, vocab_size, 0, plan, mask)) return false;
 
+    auto check_logit_bias_finite = [&](const float* row) {
+        if (!sp.logit_bias.empty() &&
+            std::none_of(row, row + vocab_size, [](float v) { return std::isfinite(v); })) {
+            throw std::runtime_error("no finite token remains after logit_bias");
+        }
+    };
+
     int picked = 0;
     if (use_tk) {
         float tk_v[64];
@@ -308,6 +325,7 @@ bool try_sample_gpu_filtered_row(Engine& engine, FilterDev* filter, GpuLogitFilt
         if (!std::isfinite(tk_v[0])) {
             if ((int)logits_host.size() < vocab_size) logits_host.resize((size_t)vocab_size);
             engine.read_all_logits(logits_host.data(), 1);
+            check_logit_bias_finite(logits_host.data());
             picked = sampler.sample_one(logits_host.data(), vocab_size, clean);
         } else if (clean.temperature <= 0.0f) {
             picked = tk_i[0];
@@ -323,6 +341,7 @@ bool try_sample_gpu_filtered_row(Engine& engine, FilterDev* filter, GpuLogitFilt
             if (!sampler.sample_nucleus_from_topk(g, vocab_size, clean, picked)) {
                 if ((int)logits_host.size() < vocab_size) logits_host.resize((size_t)vocab_size);
                 engine.read_all_logits(logits_host.data(), 1);
+                check_logit_bias_finite(logits_host.data());
                 picked = sampler.sample_one(logits_host.data(), vocab_size, clean);
                 nucleus_fallbacks += 1;
             }

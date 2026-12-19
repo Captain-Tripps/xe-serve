@@ -6173,7 +6173,12 @@ kernel void logit_mass_f32_stage2(
 // Direct rows carry a positive multiplier. A negative lane stores -generated_count;
 // then the shared tail is [repetition, presence, frequency]. Keep the CPU's one
 // rounding before bias: a large count penalty is not an OpenAI -100 veto.
+// Battlemage AOT binaries use exact IEEE-754 FP64; portable SPIR-V (-DXE2_PORTABLE_SPV=1)
+// stays pure FP32 so xe2_ops*.spv never declares OpCapability Float64 on non-FP64 GPUs.
+#if defined(cl_khr_fp64) && !defined(XE2_PORTABLE_SPV)
 #pragma OPENCL EXTENSION cl_khr_fp64 : enable
+#define XE2_PENALTY_USE_FP64 1
+#endif
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void xe2_logit_sparse_penalties_f32(
     global float* restrict logits, global const int* restrict token_ids,
@@ -6190,10 +6195,17 @@ kernel void xe2_logit_sparse_penalties_f32(
     if (!isfinite(v)) return;
     const float lane = rep_penalties[gid];
     const float rep = lane < 0.0f ? rep_penalties[n_items] : lane;
+#ifdef XE2_PENALTY_USE_FP64
     double x = v;
     if (rep != 1.0f) x = x > 0.0 ? x / rep : x * rep;
     if (lane < 0.0f) x -= rep_penalties[n_items + 1] + (double)rep_penalties[n_items + 2] * -lane;
     logits[at] = (float)clamp(x, -(double)FLT_MAX, (double)FLT_MAX) + bias;
+#else
+    float x = v;
+    if (rep != 1.0f) x = x > 0.0f ? x / rep : x * rep;
+    if (lane < 0.0f) x -= fma(rep_penalties[n_items + 2], -lane, rep_penalties[n_items + 1]);
+    logits[at] = clamp(x, -FLT_MAX, FLT_MAX) + bias;
+#endif
 }
 
 __attribute__((intel_reqd_sub_group_size(16)))

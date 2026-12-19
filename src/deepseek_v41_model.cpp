@@ -5072,10 +5072,16 @@ void DeepseekV41Model::moe(Layer& y, int l_dbg, const void* x, void* out, int S,
         }
     }
 
-    // Grouped EXL3 paths: every touched expert shares the bitrates (hence the slab offsets) of the first one.
+    // Grouped EXL3 paths: for S <= kMaxVerify (16), require all experts in the layer to share bitrates so
+    // S=1 serial decode and S=2..16 DSpark verify never diverge on mixed-bitrate EXL3 layers (#174).
     bool same_bits = is_layer_exl3 && grouped_moe_ && !experts.empty();
-    for (size_t i = 1; same_bits && i < experts.size(); ++i)
-        same_bits = y.exl3_meta[(size_t)experts[i]].bits2 == y.exl3_meta[(size_t)experts[0]].bits2;
+    if (same_bits && S <= kMaxVerify) {
+        for (size_t e = 1; same_bits && e < y.exl3_meta.size(); ++e)
+            same_bits = y.exl3_meta[e].bits2 == y.exl3_meta[0].bits2;
+    } else {
+        for (size_t i = 1; same_bits && i < experts.size(); ++i)
+            same_bits = y.exl3_meta[(size_t)experts[i]].bits2 == y.exl3_meta[(size_t)experts[0]].bits2;
+    }
     const Dsv41MoePathKind moe_path = dsv41_pick_moe_path(S, same_bits, grouped_prefill_);
     const bool grouped = (moe_path == Dsv41MoePathKind::GroupedDecode);
     // S > 16: the per-expert path's tiles, grouped by kernel family into blocks of pairs (Dec pairs first in a block).

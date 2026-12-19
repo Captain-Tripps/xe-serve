@@ -337,8 +337,22 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_jobs)) as ex:
         res = fut.result()
         results_by_stem.setdefault(res[0], {})[res[1]] = res
 
-for stem, *_ in selected:
+for stem, cl_file, opts, *_ in selected:
     spv_saved = False
+    needs_portable_spv = "XE2_PORTABLE_SPV" in (root / cl_file).read_text()
+    if needs_portable_spv:
+        spv_dir = outdir / f"{stem}_portable_spv"
+        spv_dir.mkdir(parents=True, exist_ok=True)
+        rs = subprocess.run(
+            [ocloc_bin, "compile", "-spv_only", "-file", cl_file, "-device", "bmg_g21", "-64",
+             "-output", stem, "-output_no_suffix", "-out_dir", str(spv_dir),
+             "-options", f"{opts} -DXE2_PORTABLE_SPV=1"],
+            capture_output=True, text=True
+        )
+        if rs.returncode != 0:
+            raise RuntimeError(f"ocloc -spv_only FAILED for {stem}:\n{rs.stdout}\n{rs.stderr}")
+        shutil.copy2(spv_dir / f"{stem}.spv", root / f"{stem}.spv")
+        spv_saved = True
     for dev in ("bmg_g21", "bmg_g31"):
         _, _, bin_path, spv_path, checked, total_k, bin_kb = results_by_stem[stem][dev]
         shutil.copy2(bin_path, root / f"{stem}_{dev}.bin")

@@ -5158,7 +5158,8 @@ struct Glm5NextModel::Impl {
         out.assign(host, host + cfg.vocab);
     }
 
-    int finish_logits(int M, std::vector<float>* logits, bool all_logits, std::vector<int>* out_argmax_rows = nullptr) {
+    int finish_logits(int M, std::vector<float>* logits, bool all_logits, std::vector<int>* out_argmax_rows = nullptr,
+                      bool skip_readback = false) {
         if (!all_logits) {
             // Prefill/decode only needs the final row's logits — skip running lm_head on the other M-1 rows!
             const uint8_t* x_hc_last = static_cast<const uint8_t*>(x_hc) + (size_t)(M - 1) * kHc * (size_t)cfg.hidden * 2;
@@ -5169,6 +5170,7 @@ struct Glm5NextModel::Impl {
             rmsnorm(x3, final_norm, x2, 1, cfg.hidden);
             project("lm_head", lm_head, x2, logits_dev, 1, true);
             last_logits_rows_ = 1;
+            if (skip_readback && logits == nullptr && out_argmax_rows == nullptr && !prof_on(M) && !rt.ts_enabled_) return 0;
             if (logits == nullptr && k_.argmax_rows != nullptr && mtp_argmax_dev_ != nullptr &&
                 mtp_argmax_host_ != nullptr) {
                 rt.launch(k_.argmax_rows, 1u, 1u, 1u, 256u, 1u, 1u, logits_dev, mtp_argmax_dev_, cfg.vocab);
@@ -5196,6 +5198,7 @@ struct Glm5NextModel::Impl {
         rmsnorm(x3, final_norm, x2, M, cfg.hidden);
         project("lm_head", lm_head, x2, logits_dev, M, true);
         last_logits_rows_ = M;
+        if (skip_readback && logits == nullptr && out_argmax_rows == nullptr && !prof_on(M) && !rt.ts_enabled_) return 0;
         if (logits == nullptr && k_.argmax_rows != nullptr && mtp_argmax_dev_ != nullptr &&
             mtp_argmax_host_ != nullptr) {
             rt.launch(k_.argmax_rows, (uint32_t)M, 1u, 1u, 256u, 1u, 1u, logits_dev, mtp_argmax_dev_, cfg.vocab);
@@ -6058,7 +6061,8 @@ struct Glm5NextModel::Impl {
     int forward_impl(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
                      std::vector<float>* logits, bool all_logits, bool skip_logits,
                      const std::function<bool()>* abort_fn = nullptr,
-                     std::vector<int>* out_argmax_rows = nullptr) {
+                     std::vector<int>* out_argmax_rows = nullptr,
+                     bool skip_readback = false) {
         const int M = (int)tokens.size();
         need(M >= 1 && M <= kMaxPrefill, "glm5_next forward rows must be 1.." + std::to_string(kMaxPrefill));
         need(start_pos >= 0 && start_pos + M <= opt.max_seq_len, "forward outside max_seq");
@@ -6186,9 +6190,7 @@ struct Glm5NextModel::Impl {
         mtp_capture(M, start_pos);
         // An intermediate prompt chunk needs neither logits nor its argmax: skip the LM head and its sync. Under --ep 2
         // only rank 0 owns lm_head and produces tokens; rank 1 runs the layer stack and join the AllReduces.
-        const int tok = (skip_logits || (ep_size_ > 1 && ep_rank_ != 0))
-                            ? -1
-                            : finish_logits(M, logits, all_logits, out_argmax_rows);
+        const int tok = (skip_logits || (ep_size_ > 1 && ep_rank_ != 0)) ? -1 : finish_logits(M, logits, all_logits, out_argmax_rows, skip_readback);
         finish_profile();
         release_direct();
         if (rollback_snapshot_this_call_) {
@@ -6469,8 +6471,8 @@ int Glm5NextModel::forward(const std::vector<int32_t>& tokens, int start_pos, st
 
 int Glm5NextModel::forward_stage(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
                                  std::vector<float>* logits, bool all_logits, bool skip_logits,
-                                 const std::function<bool()>* abort_fn) {
-    return impl_->forward_impl(tokens, start_pos, io, logits, all_logits, skip_logits, abort_fn);
+                                 const std::function<bool()>* abort_fn, bool skip_readback) {
+    return impl_->forward_impl(tokens, start_pos, io, logits, all_logits, skip_logits, abort_fn, nullptr, skip_readback);
 }
 
 void Glm5NextModel::forward_argmax_rows(const std::vector<int32_t>& tokens, int start_pos, Glm5StageState* io,
@@ -6925,11 +6927,11 @@ const Glm5NextConfig& Glm5NextPipeline::config() const { return stages_.front()-
 int Glm5NextPipeline::max_seq_len() const { return stages_.front()->max_seq_len(); }
 
 int Glm5NextPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits,
-                              bool all_logits, bool skip_logits) {
+                              bool all_logits, bool skip_logits, bool skip_readback) {
     if (ep_mode_) {
         int tok = -1;
         ep_parallel([&] {
-            tok = stages_[0]->forward_stage(tokens, pos, nullptr, logits, all_logits, skip_logits);
+            tok = stages_[0]->forward_stage(tokens, pos, nullptr, logits, all_logits, skip_logits, nullptr, skip_readback);
         }, [&] {
             (void)stages_[1]->forward_stage(tokens, pos, nullptr, nullptr, false, true);
         });
@@ -6944,7 +6946,8 @@ int Glm5NextPipeline::forward(const std::vector<int32_t>& tokens, int pos, std::
     }
     int tok = -1;
     for (size_t i = 0; i < stages_.size(); ++i) {
-        tok = stages_[i]->forward_stage(tokens, pos, &io, logits, all_logits, skip_logits);
+        const bool is_last = (i + 1 == stages_.size());
+        tok = stages_[i]->forward_stage(tokens, pos, &io, logits, all_logits, skip_logits, nullptr, is_last && skip_readback);
     }
     return tok;
 }
@@ -6992,7 +6995,7 @@ int Glm5NextPipeline::forward_sample_topk64(const std::vector<int32_t>& tokens, 
                                             const SamplingParams& sp, bool structured_active) {
     const int vocab = config().vocab;
     if (has_gpu_topk64() && glm5_can_use_gpu_topk64(sp, structured_active)) {
-        (void)forward(tokens, pos, nullptr, /*all_logits=*/false, /*skip_logits=*/false);
+        (void)forward(tokens, pos, nullptr, /*all_logits=*/false, /*skip_logits=*/false, /*skip_readback=*/true);
         GpuTop64Mass g{};
         read_top64_and_mass(sp.temperature, g);
         int tok = 0;
@@ -7018,7 +7021,8 @@ void Glm5NextPipeline::forward_verify_dist_topk64(const std::vector<int32_t>& to
     const int rows = k + 1;
     out_acc = 0;
     out_bonus = 0;
-    const bool use_gpu = has_gpu_topk64() && glm5_can_use_gpu_topk64(sp);
+    const bool use_gpu = has_gpu_topk64() && glm5_can_use_gpu_topk64(sp) &&
+                         ((sp.top_k > 0 && sp.top_k <= GpuTop64Mass::K) || (sp.top_k == 0 && sp.min_p > 0.0f));
     if (!use_gpu) {
         std::vector<float> vlogits;
         (void)forward(tokens, pos, &vlogits, /*all_logits=*/true, /*skip_logits=*/false);
@@ -7045,7 +7049,7 @@ void Glm5NextPipeline::forward_verify_dist_topk64(const std::vector<int32_t>& to
         }
         return;
     }
-    (void)forward(tokens, pos, nullptr, /*all_logits=*/true, /*skip_logits=*/false);
+    (void)forward(tokens, pos, nullptr, /*all_logits=*/true, /*skip_logits=*/false, /*skip_readback=*/true);
     std::vector<GpuTop64Mass> tk((size_t)rows);
     read_top64_and_mass_batch(rows, sp.temperature, tk.data());
     std::vector<float> full_row;
