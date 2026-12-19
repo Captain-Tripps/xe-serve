@@ -26,5 +26,5 @@ Load **only** the row for the architecture in front of you, then pair it with th
 
 1. Confirm `config.json` `model_type` (or `params.json` for NemoChonk), layer schedule, and declared quant before applying any recipe.
 2. Treat every speed number inside a focused playbook as scoped to its stated hardware/model/sampling tuple — never generalize it without re-measuring.
-3. Verify any named kernel, flag, or env var exists in the current checkout before relying on it (distinguish **Shipped** vs **Target**).
+3. Verify any named kernel, flag, or env var exists in the current checkout before relying on it (distinguish **Shipped** vs **Roofline law**).
 4. Keep this index shallow: add new families as one focused file plus one routing row.

@@ -824,12 +824,13 @@ void Qwen3HybridEngine::load_exl3_kernels(const std::string& kernel_dir) {
     // INT8 prefill kernels: only looked up when the policy can reach them (an explicit int8 policy, or auto when the
     // quality gate made INT8 the auto choice for <= 5 bpw projections).
     const Exl3PrefillDtype policy = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
+    const bool explicit_i8_or_i4 = (policy == Exl3PrefillDtype::Int8 || policy == Exl3PrefillDtype::Int4);
     exl3_dp_enabled_ = exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"));
-    exl3_dp_int8_ = policy == Exl3PrefillDtype::Int8 || (policy == Exl3PrefillDtype::Auto && kExl3DpAutoInt8);
-    if (policy == Exl3PrefillDtype::Int8 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
+    exl3_dp_int8_ = explicit_i8_or_i4 || (policy == Exl3PrefillDtype::Auto && kExl3DpAutoInt8);
+    if (explicit_i8_or_i4 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
         k_exl3_in_i8_ = zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_input_had128_actq_g128"), "exl3_input_had128_actq_g128");
     }
-    if (policy == Exl3PrefillDtype::Int8) {
+    if (explicit_i8_or_i4) {
         for (size_t i = 0; i < (size_t)kExl3NumI8Bitrates; ++i) {
             const std::string nm = std::string("exl3_mul1_dense_pre_i8_") + kBitNames[i];
             k_exl3_dense_pre_i8_[i] = zero_spill(l0_.get_kernel(mod_exl3_, nm), nm);
@@ -837,7 +838,8 @@ void Qwen3HybridEngine::load_exl3_kernels(const std::string& kernel_dir) {
     }
     // L2-strip dequant-once engine (kernels/exl3_dense_prefill_l2.cl): prefill chunks of >= exl3_dp_min_rows(path) rows.
     if (exl3_dp_enabled_) {
-        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_);
+        exl3_dp_ = exl3_dp_load_kernels(l0_, kernel_dir, exl3_dp_int8_, k_exl3_in_f16_, k_exl3_in_i8_,
+                                        policy == Exl3PrefillDtype::Int4);
     }
 }
 
@@ -1686,7 +1688,8 @@ void Qwen3HybridEngine::alloc_scratch_and_kv(int prefill_chunk, uint64_t auto_vr
         d_exl3_a_f16_ = l0_.alloc_device(std::max<size_t>(exl3_rows, (size_t)kQ3MaxVerifyRows) * exl3_dims.max_k * 2, 64);
         d_exl3_part_out_ = l0_.alloc_device(exl3_rows * (size_t)exl3_dims.max_part_n * 2, 64);
         exl3_part_out_rows_ = exl3_rows;
-        if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 || (exl3_dp_enabled_ && exl3_dp_int8_)) {
+        if (exl3_prefill_dtype_ == Exl3PrefillDtype::Int8 || exl3_prefill_dtype_ == Exl3PrefillDtype::Int4 ||
+            (exl3_dp_enabled_ && exl3_dp_int8_)) {
             d_exl3_sx_ = l0_.alloc_device(M * (size_t)(exl3_dims.max_k / 128) * sizeof(float), 64);
             d_exl3_xhat_ = l0_.alloc_device(M * sizeof(float), 64);
         }
