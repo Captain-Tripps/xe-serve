@@ -67,6 +67,8 @@ For kernel changes, prove equality against the exact pre-change kernel or a fixe
 
 Do not smuggle fast-math behavior into a correctness-preserving kernel: no new fast-math pragma, relaxed division/sqrt, unsafe reassociation, or precision switch outside an explicitly declared approximate arm. Existing per-module flags in `kernels/build_all.sh` are part of the ABI; changing them is a kernel change.
 
+**Hard discard rule for out-of-distribution activation quantization (e.g. uncalibrated `W4A4`):** Never lower activation precision below the checkpoint's declared QAT/training contract (such as quantizing activations to `INT4` on an `INT4w/INT8a` QAT or `BF16` model) to chase headline prefill TOPS. Any candidate prefill precision change MUST pass multi-domain coding + math + long-context coherence and KL fidelity gates against the exact contract before being kept; if it causes coherence loss, early divergence, or false refusals, **discard the kernel and env flag immediately** rather than leaving a broken opt-in or quoting its speed.
+
 ### 4. Speculative greedy parity
 
 Greedy speculative decoding must emit the same token IDs as serial greedy decoding (`ndiff = 0`) for:

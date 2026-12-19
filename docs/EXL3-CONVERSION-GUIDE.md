@@ -10,6 +10,8 @@
 | NemotronH 30B-A3B | `YeahItsHunter/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-exl3-4bpw` | Experts `4.0 bpw`, spine + head `6.0 bpw` |
 | Llama-3.1 8B | community `mul1` `4.00 bpw` (`hb6`) | turboderp's `Llama-3.1-8B-Instruct-exl3` `4.0bpw` branch is legacy `3inst`; `xe-serve` rejects it |
 | Inkling-2 | none public | Tested on a synthetic full-size checkpoint only |
+| Muse Glimmer 1.5 30B | `SharkQuant/Muse-Glimmer-1.5-30B-EXL3-5.0bpw` + `SharkQuant/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw` | Verified `mul1` format (`5.0 bpw` + `6 bpw` head); EXL3 `*.trellis` vision auto-disables cleanly (use `meta-models/Muse-Glimmer-1.5-30B-INT4` for native 50L vision + exact `W4A8` QAT) |
+| Nemotron-Labs-Cascade-3-30B-A3B | Convert from `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` (`mul1`, `-b 4.0 -hb 6`) | Shares `NemotronH` EXL3 `mul1` engine + native Cascade-3 XML tool calling across OpenAI Chat, Anthropic `/v1/messages`, and OpenAI `/v1/responses` |
 
 ## 1. What you need
 

@@ -38,6 +38,7 @@ struct ChatMessage {
     std::string tool_call_id = {};             // tool turns only: correlates with preceding assistant.tool_calls[].id
     std::vector<ChatToolCall> tool_calls = {}; // assistant turns only
     std::vector<ChatContentPart> parts = {};   // optional multimodal content parts (text + image placeholders)
+    std::string name = {};                     // optional tool name (muse_glimmer tool turns)
 };
 
 struct ReasoningDelta {
@@ -81,6 +82,7 @@ inline std::string canonical_model_family(const std::string& model_type) {
     if (model_type == "deepseek_v41_text") return "deepseek_v41";
     if (model_type == "glm5_next_text") return "glm5_next";
     if (model_type == "mistral5" || model_type == "mistral_large5" || model_type == "nemochonk_text") return "nemochonk";
+    if (model_type == "muse_glimmer" || model_type == "muse_glimmer_text") return "muse_glimmer";
     return model_type;
 }
 
@@ -104,7 +106,27 @@ struct ChatTemplateOptions {
     std::vector<std::string> tools_json;    // canonical compact JSON strings for each OpenAI tool spec
     std::string tool_choice_mode;           // "", "auto", "none", "required", "function"
     std::string tool_choice_name;           // required when tool_choice_mode == "function"
+    std::string current_date;               // muse_glimmer: optional YYYY-MM-DD for "Current date: ..."
 };
+
+// Muse Glimmer reasoning_effort tiers: low (8), medium (32), high (256), xhigh (512; default).
+inline int muse_glimmer_reasoning_strength(const ChatTemplateOptions& opt) {
+    if (!opt.enable_thinking || opt.effort == ThinkEffort::Off) return 8;
+    if (!opt.effort_explicit) return 512; // default: xhigh
+    if (opt.effort == ThinkEffort::Low) return 8;
+    if (opt.effort == ThinkEffort::High && opt.is_medium_effort) return 32;
+    if (opt.effort == ThinkEffort::High) return 256;
+    return 512;
+}
+
+inline const char* muse_glimmer_reasoning_tier_name(const ChatTemplateOptions& opt) {
+    if (!opt.enable_thinking || opt.effort == ThinkEffort::Off) return "low";
+    if (!opt.effort_explicit) return "xhigh";
+    if (opt.effort == ThinkEffort::Low) return "low";
+    if (opt.effort == ThinkEffort::High && opt.is_medium_effort) return "medium";
+    if (opt.effort == ThinkEffort::High) return "high";
+    return "xhigh";
+}
 
 class Tokenizer {
 public:
@@ -222,11 +244,14 @@ public:
         ReasoningDelta finish();
     private:
         ReasoningDelta push_gemma4(int32_t id, const std::string& decoded_piece);
+        ReasoningDelta push_muse_glimmer(int32_t id, const std::string& decoded_piece);
+        enum class MuseState { Header, BodySelf, BodyContent };
         std::string family_;
         bool in_thinking_ = false;
         bool seen_end_ = false;
         bool trim_nl_after_end_ = false;
         bool hold_block_ = false; // prompt closed reasoning: emit a model-opened block only once it closes
+        MuseState muse_state_ = MuseState::Header;
         int32_t tool_call_id_ = -1;
         bool ended_by_tool_call_ = false;
         std::string hold_;
@@ -317,3 +342,44 @@ private:
     void encode_spans_joined(const std::vector<ChatSpan>& spans, BpeWorkspace& ws, std::vector<int32_t>& out) const;
     std::string decode_token_bytes(int32_t id, bool skip_special) const;
 };
+
+namespace xe2 {
+
+struct MuseAtemToolCall {
+    int index = 0;
+    std::string name;
+    std::string arguments_json;
+};
+
+struct MuseAtemParseOut {
+    std::string content;
+    std::vector<MuseAtemToolCall> calls;
+};
+
+// Optional per-tool parameter type map: tool_name -> (param_name -> JSON Schema type string).
+using MuseAtemSchemaMap = std::unordered_map<std::string, std::unordered_map<std::string, std::string>>;
+
+// Parses one `<atem:function_calls>...</atem:function_calls>` inner body (one or more `<atem:invoke>` elements).
+// Preserves parameter insertion order and exact string spacing per the official muse_glimmer template.
+bool parse_muse_atem_block(std::string_view block_inner,
+                           const MuseAtemSchemaMap* schemas,
+                           std::vector<MuseAtemToolCall>& out_calls);
+
+// Non-streaming parser: splits visible content and all `<atem:function_calls>...</atem:function_calls>` blocks.
+MuseAtemParseOut parse_muse_atem_text(std::string_view text, const MuseAtemSchemaMap* schemas = nullptr);
+
+// Streaming parser for Muse Glimmer `<atem:function_calls>` tool calls across arbitrary chunk boundaries.
+class MuseAtemStreamParser {
+public:
+    explicit MuseAtemStreamParser(const MuseAtemSchemaMap* schemas = nullptr) : schemas_(schemas) {}
+    MuseAtemParseOut push(const std::string& text);
+    MuseAtemParseOut finish(bool length_limited = false);
+
+private:
+    const MuseAtemSchemaMap* schemas_ = nullptr;
+    std::string hold_;
+    bool in_block_ = false;
+    int next_index_ = 0;
+};
+
+} // namespace xe2

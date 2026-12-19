@@ -245,6 +245,16 @@ TARGETS = [
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
      59, False, ("nc_",)),
+    # Muse Glimmer 1.5 (30B) + DFlash-2 Assistant + Native ViT-G/14 Vision Encoder: fractional_q4 (gs=256), NVFP4 (gs=16),
+    # BF16, int4_affine/int8_symmetric (gs=32) vision, centered sandwich RMSNorm, QAT fractional_q4 (gs=32) global KV,
+    # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
+    # Counts include Intel_Symbol_Table_Void_Program (+1) emitted for pow/sin/cos/tanh/erf math builtins.
+    ("muse_glimmer_ops", "muse_glimmer_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     64, True, None),
+    ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
+     57, False, ("mg_",)),
 ]
 
 def ze_info_text(payload: bytes) -> str:

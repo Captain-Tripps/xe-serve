@@ -53,21 +53,58 @@ moe_host_gb_max = min(model_missing_gb, floor(host_ram_gb - max(12, host_ram_gb 
 Level-Zero pins host-tier pages via `zexDriverImportExternalPointer` (`L0Runtime::alloc_imported_host`) for zero-copy GPU DMA. Over-allocating `--moe-host-gb` or hitting restrictive `RLIMIT_MEMLOCK` limits causes `alloc_imported_host` failures, silent fallback, or Linux OOM kills (especially across multi-GiB pinned slabs when `> 4 GiB` single-region limits or OS reserve pressure apply). Always run `xe-serve doctor --model <dir>` first, keep `--ulimit memlock=-1:-1` in Docker, and obey the `--moe-host-gb` table above.
 
 ### 3. Context Window Default Rule
-**Never lowball `--max-seq` to `128K` when GPU VRAM fits more.** Default to the largest practical context window up to `max_position_embeddings` (`1,048,576` on Qwen4, `131,072` on DeepSeek-V4.1-Flash / GLM-5.3-Flash, `262,144` on Qwen3.8-Flash-Next `180B`).
+**Never lowball `--max-seq` to `128K` when GPU VRAM fits more.** Default to the largest practical context window up to `max_position_embeddings` (`1,048,576` on Qwen4 and Muse Glimmer 1.5, `131,072` on DeepSeek-V4.1-Flash / GLM-5.3-Flash, `262,144` on Qwen3.8-Flash-Next `180B`).
 
 ### 4. `--moe-cpu-cold` / `XE_*_CPU_COLD` Rule (ALWAYS Opt-In — Never Default!)
 - **Always map hardware first (`xe-serve doctor --model <dir>`):** Never enable CPU-cold / AVX2 offload by default. Keep GPU+BCS default (`0`) on `4×`/`8×` VRAM-rich rigs and non-AVX2/low-bandwidth CPUs.
+- **Muse Glimmer 1.5 (`30B` Dense):** Dense checkpoint (`~14.1 GiB` INT4 / `~16 GiB` NVFP4 / `~56 GiB` BF16) with **no MoE offload** — CPU-cold stays **OFF**.
 - **DeepSeek-V4.1 / GLM-5.3:** Keep off (`0`) on `4–8 core` dual-channel desktop CPUs (`~37 GB/s` DDR4 shared with NVMe); probe `XE_DSV41_CPU_COLD=2` / `XE_GLM5_CPU_COLD=2` or `--moe-cpu-cold auto` on `16–64 core` 4–8 channel EPYC/Threadripper hosts (`80–300+ GB/s`).
 - **Mistral 5 / NemoChonk (`Flash 422B` / `1×`-GPU `Nano 95B`):** `XE_MOE_CPU_COLD` is **OFF by default**. On `2× B70` + `64 GB` RAM with a fast AVX2+FMA desktop/workstation CPU when 3-tier RAM-bound, users may opt in via `XE_MOE_CPU_COLD=1` (defaults to physical cores / `tp_size`, override with `XE_MOE_CPU_THREADS=N`; auto-detects AVX2+FMA at runtime with scalar fallback).
 
-### 5. Thinking-Budget Control (All Reasoning Families)
-- Cap runaway reasoning with `--thinking-token-budget <N>` (e.g. `2048` or `4096`) and customize the injected wrap-up cue via `--thinking-budget-message <text|default|none>` (or per-request JSON `thinking_token_budget` / `thinking_budget_message`). Works across Qwen4, DeepSeek-V4.1, GLM-5.3, Gemma-4, and Mistral 5 / NemoChonk (`[THINK]`/`[/THINK]`).
+### 5. Thinking-Budget & Reasoning Control (All Reasoning Families)
+- Cap runaway reasoning with `--thinking-token-budget <N>` (e.g. `2048` or `4096`) and customize the injected wrap-up cue via `--thinking-budget-message <text|default|none>` (or per-request JSON `thinking_token_budget` / `thinking_budget_message`). Works across Qwen4, DeepSeek-V4.1, GLM-5.3, Gemma-4, Mistral 5 / NemoChonk (`[THINK]`/`[/THINK]`), and Muse Glimmer 1.5 (`reasoning_effort`: `low|medium|high|xhigh`).
 
 ---
 
-## Step 3 — Complete Model × Rig Decision Matrix (All 9 Families)
+## Step 3 — Complete Model × Rig Decision Matrix (All 10 Families)
 
-### 0. Mistral 5 / NemoChonk (`Nano 95B-A7B` & `Flash 422B-A24B` MXFP4)
+### 0a. Meta Muse Glimmer 1.5 (`30B` Dense `INT4` QAT `W4A8` + Native 50L Vision / `EXL3 mul1` / `NVFP4` / `BF16` + `DFlash-2`)
+- **Run `xe-serve doctor --model <dir>` first.** Muse Glimmer 1.5 is a **dense model** (no MoE offload — CPU-cold stays **OFF**).
+- **Checkpoints & footprints:** `Muse-Glimmer-1.5-30B-INT4` (`13.38 GiB` LLM + `1.57 GiB` 50L Vision; optional `DFlash-2` assistant `1.44 GiB` — **recommended default**), `SharkQuant/Muse-Glimmer-1.5-30B-EXL3-5.0bpw` (`20.89 GiB` LLM + `1.88 GiB` EXL3 assistant; `*.trellis` vision auto-disables cleanly), `Muse-Glimmer-1.5-30B-NVFP4` (`~16 GiB`), `Muse-Glimmer-1.5-30B` BF16 (`~56 GiB` LLM).
+- **Compact KV math (`1M` single-card capable):** Only **13 global NoPE layers** (`2` KV heads × `128` head_dim; `39` SWA-2048 layers = fixed `~40 MiB`). Global KV = **`~13.0 GiB` BF16 / `~4.3 GiB` Q4 (`--kv-quant int4`) at `1M`** (`19.15 GiB` total w/ `DFlash-2` on `1× B70`, `11 GiB` free!), and **`~0.53 GiB` Q4 at `64K` / `~1.29 GiB` Q4 at `256K`**.
+- **Verified live (`1×` & `2× Arc Pro B70`, `T=1.0, P=0.95, K=64` real sampling, exact `W4A8`, 50L Vision ON, `ndiff = 0`):**
+  - **`1× Pro B70` (`--kv-quant int4 --dflash-k 11`):** prefill **`2,810.8`** (`4K`) → **`2,502.4`** (`16K`) → **`2,193.9`** (`32K`) → **`1,760.8`** (`64K`) → **`1,202.2`** (`128K`) → **`724.9 tok/s`** (`256K`); serial **`35.58`** short (`33.92 → 24.21` across `4K–128K`, **`91.2–94.2%` MBU**); `DFlash-2 K=11` **`58.5–137.5 tok/s`** (`114.31` @ `32K`, `94.83` @ `64K`, `59.60` @ `128K`, `36.25` @ `256K`).
+  - **`2× Pro B70 --tp 2` (`--kv-quant int4 --dflash-k 15`):** prefill **`3,771.6`** (`4K`) → **`3,501.1`** (`16K`) → **`3,223.6`** (`32K`) → **`2,769.1`** (`64K`) → **`2,122.3`** (`128K`) → **`1,381.8 tok/s`** (`256K`); serial **`58.43`** short (`55.16 → 35.27`); `DFlash-2 K=15` **`108.84`** (`4K`) · **`186.53`** (`32K`) · **`112.81`** (`128K`) · **`77.54 tok/s`** (`256K`); `--pp 2` prefill **`3,834.2 tok/s`** (`16K`) / **`2,922.8 tok/s`** (`64K`).
+
+```bash
+# 1x Arc Pro B50 (16 GB) — 100% VRAM resident INT4 LLM (no vision, no DFlash-2)
+xe-serve serve --model ~/models/Muse-Glimmer-1.5-30B-INT4 \
+  --kv-quant int4 --max-seq 65536 --no-vision --prefix-cache --port 8000
+
+# 1x Arc Pro B60 (24 GB) — 100% resident + DFlash-2 K=15
+xe-serve serve --model ~/models/Muse-Glimmer-1.5-30B-INT4 \
+  --dflash ~/models/Muse-Glimmer-1.5-30B-INT4-assistant --dflash-k 15 \
+  --kv-quant int4 --max-seq 262144 --prefix-cache --port 8000
+
+# 1x Arc Pro B65 / B65 Super / B70 (32 GB) — 100% resident + DFlash-2 K=15 (raise --max-seq 1048576 for 1M single-card)
+xe-serve serve --model ~/models/Muse-Glimmer-1.5-30B-INT4 \
+  --dflash ~/models/Muse-Glimmer-1.5-30B-INT4-assistant --dflash-k 15 \
+  --kv-quant int4 --max-seq 262144 --prefix-cache --port 8000
+
+# 2x Arc B580 (24 GB) / 2x Pro B50 (32 GB) / 2x Pro B60 (48 GB) / 2x Pro B70 (64 GB) — TP=2 + DFlash-2 + 1M ctx
+# (On 2x B580 / 2x Pro B50, add --kv-quant int4 so 1M KV stays ~3.9 GiB)
+xe-serve serve --model ~/models/Muse-Glimmer-1.5-30B-INT4 \
+  --tp 2 --dflash ~/models/Muse-Glimmer-1.5-30B-INT4-assistant --dflash-k 15 \
+  --max-seq 1048576 --prefix-cache --port 8000
+
+# 4x / 8x GPUs — multi-GPU PP + 1M ctx (also fits ~56 GiB BF16 on 2x B70 / 4x+ GPUs)
+xe-serve serve --model ~/models/Muse-Glimmer-1.5-30B-INT4 \
+  --pp auto --devices all --max-seq 1048576 --prefix-cache --port 8000
+```
+
+---
+
+### 0b. Mistral 5 / NemoChonk (`Nano 95B-A7B` & `Flash 422B-A24B` MXFP4)
 - **Always map hardware first (`xe-serve doctor --model <dir>`):** Never enable `XE_MOE_CPU_COLD=1` by default — keep GPU+BCS default on `4×`/`8×` VRAM-rich rigs and non-AVX2/low-bandwidth CPUs, and opt in only when 3-tier RAM-bound on a fast AVX2+FMA desktop/workstation CPU.
 - **Parallelism scaling (`1×` → `8×+` GPUs):**
   - **Nano `95B-A7B` (`58 GiB`):** `2× B70` uses **`--tp 2`** (100% VRAM resident, `1,216 GB/s`, **`6,700 tok/s`** 4K prefill, **`166–172 tok/s`** real-sampling Depth-3 MTP decode, `ndiff = 0`). `3×`/`4×` GPUs (e.g. `4× B60` `96 GB`) use **`--pp auto --devices all`** (100% VRAM resident with N-stage wave-pipelined prefill + GPU-Direct P2P chain). `1× B70` uses 3-tier VRAM + RAM (`--moe-host-gb 40`).

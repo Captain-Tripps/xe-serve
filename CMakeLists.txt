@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(xe_serve VERSION 0.16.1 LANGUAGES CXX)
+project(xe_serve VERSION 0.17.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -80,6 +80,8 @@ add_executable(xe-serve
     src/glm5_next_engine.cpp
     src/glm5_next_model.cpp
     src/nemochonk_model.cpp
+    src/muse_glimmer_model.cpp
+    src/muse_glimmer_vision.cpp
     src/gemma4_model.cpp
     src/qwen3_hybrid_model.cpp
     src/nemotron_h_model.cpp

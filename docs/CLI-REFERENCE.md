@@ -58,10 +58,10 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | `--model <dir>` | required | Architecture detected fail-closed |
 | `--kernels <dir>` | auto | Override kernel-pack directory |
 | `--device <id>` / `--devices <csv\|all>` | `0` | `all` alone means `--pp auto` |
-| `--tp <N>` | `1` | Tensor parallel (`2`): Qwen4 MoE (incl. EXL3), Qwen3.5/3.8 hybrid, and Mistral 5 / NemoChonk (`Nano 95B` & `Flash 422B`, GPU-Direct P2P with `XE_TP_NO_P2P=1` fallback) |
+| `--tp <N>` | `1` | Tensor parallel (`2`): Qwen4 MoE (incl. EXL3), Qwen3.5/3.8 hybrid, Mistral 5 / NemoChonk (`Nano 95B` & `Flash 422B`), and Meta Muse Glimmer 1.5 (`30B`, GPU-Direct P2P with `XE_TP_NO_P2P=1` fallback) |
 | `--tp-collective-dtype <bf16\|int8>` | `bf16` | `--tp 2` INT8 prefill collectives (`M > 32`; decode stays exact). Env `XE_TP_PREFILL_INT8=1` |
 | `--tp-ratio <A:B\|auto>` | `1:1` | Qwen4 `--tp 2` split planner (128-aligned) |
-| `--pp <N\|auto>`, `--pp-split <a,b,..>` | `1` | Pipeline parallel `1..8+` GPUs (incl. NemoChonk `N`-stage P2P wave prefill for `2×/4×/8×` cards, DeepSeek-V4.1, GLM-5.3); excludes `--tp > 1`, `--loop`, `--dflash` |
+| `--pp <N\|auto>`, `--pp-split <a,b,..>` | `1` | Pipeline parallel `1..8+` GPUs (incl. NemoChonk `N`-stage P2P wave prefill for `2×/4×/8×` cards, Muse Glimmer 1.5 `N`-stage wave PP, DeepSeek-V4.1, GLM-5.3); excludes `--tp > 1`, `--loop` (and `--dflash` except on Muse Glimmer 1.5) |
 | `--ep <1\|2>` | `1` | DeepSeek-V4.1-Flash and GLM-5.3-Flash pure Expert Parallelism (`XE_DSV41_EP`, or `XE_GLM5_EP` for GLM-5.3, when absent; only `1` or `2` accepted) — also supported on Mistral 5 / NemoChonk (`e % 2 == rank` routed expert ownership, zero duplication in VRAM/RAM). Excludes `--pp > 1`, `--pp-split`, `--tp > 1`, `--device` and unsupported model types |
 | `--max-seq <N>` | `32768` | Up to `1,048,576` on Qwen4 when memory fits |
 | `--prefill-chunk <N>` | `0` auto | `0..8192` (DeepSeek-V4.1: `0..49152`, auto runs prompts up to 48K in one call; GLM-5.3-Flash: `0..32768`, auto takes the widest chunk that fits VRAM, stepping down `16384 -> 8192 -> 4096 -> 2048 -> 1024 -> 512`); `> 128` only on Qwen4 MoE and Qwen3.5/3.8 hybrid; dense EXL3 caps at `2048` |
@@ -80,7 +80,7 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | `--max-concurrent <1..32>` | `1` | `> 1` is Qwen4 MoE only; `> 8` cannot combine with expert caching |
 | `--kv-unified` / `--no-kv-unified`, `--kv-pool-mb <N>` | auto, `0` | Qwen4 hardware-MMU paged KV pool and its cap |
 | `--kv-dtype <bf16\|bf16-shared\|int8-shared>` | `bf16` | Gemma-4 KV layout only |
-| `--kv-quant <v>` | `bf16` | Qwen4: `bf16`, `int8`, `int4`, `manifold_2b..5b`, `k8v4` (alias `asym`; `--tp 1 --pp 1 --max-concurrent 1 --no-vision`). Hybrid and dense: `bf16`, `int8` |
+| `--kv-quant <v>` | `bf16` | Qwen4: `bf16`, `int8`, `int4`, `manifold_2b..5b`, `k8v4` (alias `asym`; `--tp 1 --pp 1 --max-concurrent 1 --no-vision`). Muse Glimmer 1.5: `bf16`, `int4` (global Q4 KV; enables `1M` single-card context on 32 GB GPUs). Hybrid and dense: `bf16`, `int8` |
 | `--moe-cache-slots <N\|auto\|off>` | `off` | Routed-expert cache: Qwen4 `5..512` (per-layer `64..512`), Gemma-4 `16..128`; excludes `--tp > 1` |
 | `--moe-cache-policy <global\|per-layer\|rrip>` | `global` | Qwen4 only |
 | `--moe-host-gb <GiB\|auto\|off>` | `auto` | Pinned host expert tier (`off` disables persistent host tier on DeepSeek-V4.1-Flash). EXL3 `4.17` Qwen4 needs `16` for a full mirror |
@@ -99,7 +99,7 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 
 | Option | Default | Notes |
 |---|---|---|
-| `--dflash [dir]`, `--dflash-k <1..15>` | off, `7` | Block drafting; Gemma-4 dense `1..7`, needs the drafter dir. Excludes `--mtp-k > 0` |
+| `--dflash [dir]`, `--dflash-k <1..15>` | off, `7` | Block drafting (`ndiff = 0`); Gemma-4 dense `1..7`, Muse Glimmer 1.5 `1..15` (`Muse-Glimmer-1.5-30B-INT4-assistant` or EXL3 `mul1` assistant, `K=11` recommended on `1×`, `K=15` on `--tp 2`), needs the drafter dir. Excludes `--mtp-k > 0` |
 | `--dflash-vocab-map <ids.i32\|auto>` | auto | Compact draft vocabulary |
 | `--dflash2 <dir>`, `--dflash2-lmhead <file>`, `--draft-k <1..15>` | off, `7` | Qwen3.5/3.8 hybrid DFlash-2 |
 | `--suffix-draft <N>` | `0` | Exact n-gram suffix drafting (Inkling `<= 13`, Qwen `<= 15`, others `<= 7`) |

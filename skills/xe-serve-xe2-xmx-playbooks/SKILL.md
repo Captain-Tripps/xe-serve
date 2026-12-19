@@ -86,6 +86,29 @@ Practical tiling loop:
 - **Zero-D2H double-buffered `2×8` prefill streaming tail:** for `M >= 32`, stream clean RAM-resident experts through dedicated tail slots in `expert_slab` over BCS so prefill needs no D2H demotion and does not thrash the decode expert cache (`H2D + D2H` becomes H2D-only, overlapped with CCS).
 - **Last-row-only `lm_head` + `64`-row tiled `ix_score`:** only the final row needs vocab logits. Shrinking `logits_dev` to one row and tiling the indexer score buffer in `64`-row blocks cut `logits_dev` from `317 MiB` to `9.9 MiB` at `M = 512` and avoids `M - 1` wasted vocab GEMMs.
 
+### 2.2 Dense QAT `W4A8` + Hybrid SWA/Global Silicon Playbook (Muse Glimmer 1.5 `30B`)
+
+Dense `30B` models activate `~25.3B` weights/tok (`~50.7 GFLOPs/tok`, `~8.4×` a `3B`-active MoE), so every single lever matters for both `1×` and `2×` GPUs:
+
+1. **Unified 0-ULP `int32` group-dot arithmetic across `M = 1`, `M = 2..16`, and `M > 16`:**
+   - **Why:** Matching exact Meta QAT `INT4w/INT8a` (`gs=256`) integer dot products across all three regimes guarantees **`0-ULP` `ndiff = 0`** between serial `M=1` and `DFlash-2 K=15` (`M=16`) verify while unlocking `2×`-TOPS `INT8×INT8` XMX on prefill.
+   - **Three-regime split:**
+     - `M = 1`: `128-GRF` 2 rows/SG `dp4a` GEMV (`mg_q4_gemv_2r_i8_*`, `mg_q4_mlp_gu_i8_bf16`) -> **`96.82%` MBU (`588.65 GB/s`)** on `lm_head`, **`86.36%` MBU (`525 GB/s`)** on `mlp_down`, only **`0.132 ms`** total launch gaps across 735 launches (`29.72 / 29.85 ms`).
+     - `M = 2..16` (verify): **single-launch** `128-GRF` direct register-unpack XMX (`mg_q4_xmx_m16_i8_*`, `Local=64`, `0 B` SLM, `0` barriers) — reads weights **once** instead of 4× (`m0 += 4`), cutting `M=16` verify by **`~4×`** with **0-ULP `ndiff = 0`** vs `M=1`.
+     - `M > 16` (prefill): **`16 MiB` L2-Strip Dequant-Once** (`mg_q4_strip_dequant_i8` -> `mg_dp_gemm_i8`, `256-GRF`, `0` SLM, `0` barriers, hardware 2D block reads). Auto-size `prefill_chunk_cap = 4096` on GPUs with `>= 20 GiB` VRAM (`2048` on `16 GiB` cards like Pro B50) so each dequantized strip stays inside B70's `24 MiB` L2 cache (`2,716 tok/s` `1× B70`, `3,362 tok/s` `2× B70 --tp 2` / `--pp 2` @ 4K exact `W4A8`).
+2. **Transposed `[G, N]` & `[G, M]` group-scale layout (linear weights ONLY; keep `embed_tokens` `[V, G]`):**
+   - **Why:** During `M=1` GEMV and `M>16` XMX, adjacent lanes process consecutive output columns `n0..n0+15` inside the same `K`-group `g`. Transposing `Wsc/Woff` to `[G, N]` at load time turns strided per-row gathers into **100% coalesced 32 B subgroup loads**. Conversely, `embed_tokens` does random row lookups per token ID — keep `transpose_q4_scales = false` (`[V, G]`) for `embed_tokens` or random lookups will read corrupted scales!
+3. **Load-time `[Q | K | V | Gate]` weight concat + `M=1` fused `MLP gate+up` (`SiLU`):**
+   - **Why:** Unfused `q/k/v/gate_proj` starved `N` occupancy (`12.5%` MBU) and burned `4×` launches (`+156` launches/tok). Concatenating `[Q|K|V|Gate]` at load time costs `0 B` extra VRAM, collapses `4 -> 1` launch, and lifts `qkvg_proj` to `74%+` MBU.
+4. **Grouped-by-`hkv` Cooperative SLM Split-KV FlashDecoding (`128-GRF`, `8 KiB` SLM, `16×` KV reuse, fixed `n_splits`):**
+   - **Why:** Sharing one KV head across all `GQA = 16` query heads inside an `8 KiB` SLM tile cuts KV GDDR6 traffic by **`16×`**, and using a **fixed** `n_splits` per layer type (`16` SWA / `32` Global) keeps reduction order `0-ULP M`-invariant (`ndiff = 0`) across `M=1..16` — cutting `4K` attention from `8.85 ms -> 1.62 ms` (`5.5×`)!
+5. **Zero-host-sync GPU P2P BF16 AllReduce (`M <= 16`) + `INT8` BCS P2P (`M > 16`) + balanced `1024`-tok wave `--pp N`:**
+   - **Why:** Eliminates `104` host barriers/step on `--tp 2` decode/verify and halves PCIe prefill traffic, while keeping `XE_TP_NO_P2P=1` host-relay bit-exact (`ndiff = 0`).
+6. **2-stage parallel GPU Top-64 (`mg_top64_s1/s2`) + `uint4` vectorized prologs:**
+   - **Why:** Single-WG argmax over `200K+` vocab burns `691 µs/tok`; two-stage parallel reduction cuts it to `~22 µs` with only `512 B` pinned D2H.
+7. **On-the-fly `int4_affine`/`int8_sym (gs=32)` dequant into a tiny `27 MiB` BF16 scratch for native ViT (`muse_glimmer_vision`):**
+   - **Why:** Keeps all 50 ViT layers packed in only `1.54 GiB` VRAM while feeding our existing `0 B`-spill 256-GRF `mg_bf16_gemm_xmx_bf16` at full XMX speed (`~43 µs` dequant per layer).
+
 ## 3. Decode bandwidth and launch-overhead elimination
 
 Single-token decode is dominated by weight/KV bytes and host launch overhead. Optimize both sides.
@@ -173,6 +196,13 @@ These were measured on Xe2/B70-class hardware and are preserved so future work d
 | Blindly forcing all kernels into `128-GRF` without per-kernel `[TS-PROFILE]` check | Wide-register XMX/HC/router kernels (`dsv41_bf16_linear_xmx`, `dsv41_hc_pre`, `dsv41_router_mt_topk`, Qwen4 blanket GRF reroute) regressed or added noise | Apply `[TS-PROFILE]` Pareto filtering per kernel; keep wide-register winners on `256-GRF`. |
 | Qwen4 INT8 row-decode prefetch (`i8_row_decode_pf`), HC loop peeling, argmax removal, or 33 KiB MoE SLM reduction | Measured zero or negative end-to-end gain on B70 silicon (Wave 4A) | Reject any micro-optimization that does not clear multi-seed end-to-end TS-off A/B. |
 | Unconditional PP2 prefill micro-chunking (`C = 4..8`) on NVMe-offloaded MoEs | Multiplies `~9.45 s` `70 GiB` cold NVMe sweeps across chunks | Branch on `nvme_expert_offloading()`: use `C = 4/8` only when VRAM+RAM-resident, and `C = 1/2` when streaming from NVMe. |
+| Uncalibrated `W4A4` (`INT4` activations, `g=256`) on `W4A8`/BF16 QAT models | On `Muse-Glimmer-1.5-30B-INT4` (`INT4w/INT8a` QAT), `W4A4` prefill hit `277.6 TOPS` (`+33%` speed) but activation-quant noise broke a benign C++20 LRU cache prompt into a false refusal (`"I can't provide information or guidance on that.<|eot|>"`) and diverged at token 11 on math | **ALWAYS DISCARD.** Never lower activation precision below a checkpoint's QAT/training contract (no uncalibrated `W4A4` on `W4A8`/BF16 models). Keep exact QAT `W4A8` / `FP16` / `BF16` prefill and delete failed lossy kernels instead of shipping them as opt-in footguns. |
+| `if (lane == 0)` scale loads inside `M=1` GEMV `g` loop (`mg_q4_gemv_2r_i8_*`) | SIMD divergence dropped `1× B70` serial decode `33.4 -> 26.4 tok/s` (`-21%`) | Keep `Wsc_T/Woff_T` loads uniform/branchless across the subgroup and hoist them before `sub_group_reduce_add`. |
+| Conditional software-pipelined `nwq0/nwq1` prefetch inside `128-GRF` `M <= 16` XMX (`mg_q4_xmx_m16_i8_*`) | IGC miscompile / GPU hang (`Level Zero error 0x70000001` in `sync`) | Avoid conditional `if (s < 3)` software-pipelined prefetch inside `#pragma unroll 1` at `128-GRF`; keep `Local=64` + hoisted `sa0/sa1` (`ndiff = 0`, `0 B` spill). |
+| Calling L2-strip dequant+GEMM (`mg_dp_gemm_i8_m16`) for `M <= 16` verify | `3,608` tiny launches/step (`238 ms` verify wall) | Use single-launch direct register-unpack `128-GRF` XMX (`mg_q4_xmx_m16_i8_*`, `0` SLM, `0` barriers) for `M = 2..16`; reserve L2-Strip strictly for `M > 16`. |
+| Transposing `embed_tokens` group scales to `[G, V]` | Corrupted random token-row embeddings (`"toary single producer..."` loop) | Transpose `Wsc/Woff` to `[G, N]` ONLY for linear weights; always pass `transpose_q4_scales = false` (`[V, G]`) for `embed_tokens`. |
+| Enabling target logit scale/softcap (`XE_MG_DF_TARGET_LOGIT_TRANSFORM=1`) on Muse `DFlash-2` | Collapsed acceptance `4.97 -> 1.54 tok/step` (`151.6 -> 51.1 tok/s`) | Match the drafter's training contract (`umult = 1.0, ucap = 0.0` raw logits on Muse Glimmer `DFlash-2`). |
+| SLM-transposing 16-row Q4 weights inside `128-GRF` `M<=16` XMX (`mg_q4_xmx_m16_i8_*`) | Regressed `M=12` verify `29.6 -> 46.6 ms` (`+57%`) on B70 due to `8.5 KiB` SLM residency loss + subgroup barriers inside the `g` loop | Keep `mg_q4_xmx_m16_i8_*` `0 B` SLM, `0` barriers direct register-unpack (`29.6 ms`, `0-ULP ndiff = 0`). |
 
 ### 6.1 Silicon-verified war-room wins (`2× Arc Pro B70`, Gen3 NVMe, real sampling `T = 1.0, P = 0.95`)
 

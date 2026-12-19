@@ -497,11 +497,17 @@ std::string make_request_id(const char* prefix) {
     return std::string(buf);
 }
 
-bool is_reasoning_tag_token(const std::string& raw) {
-    return raw == "<think>" || raw == "</think>"
+bool is_reasoning_tag_token(const std::string& raw, const std::string& model_family = "") {
+    if (raw == "<think>" || raw == "</think>"
         || raw == "[THINK]" || raw == "[/THINK]"
         || raw == "<|channel>" || raw == "<channel|>"
-        || raw == "<|content_thinking|>" || raw == "<|content_text|>";
+        || raw == "<|content_thinking|>" || raw == "<|content_text|>") {
+        return true;
+    }
+    if (model_family == "muse_glimmer" || model_family == "muse_glimmer_text") {
+        return raw == "<|start|>" || raw == "<|message|>" || raw == "<|eom|>";
+    }
+    return false;
 }
 
 // How a family's chat template writes tool calls, and so how the model's output is parsed back.
@@ -512,6 +518,7 @@ enum class ToolFormat {
     DeepSeekDsml, // <｜DSML｜ calls><｜DSML｜ invoke name="..."><｜DSML｜ parameter ...>...</｜DSML｜ calls>
     Glm,          // <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>
     MistralV15,   // [TOOL_CALLS]name[ARGS]{...}
+    MuseAtem,     // <atem:function_calls><atem:invoke name="..."><atem:parameter ...>...</atem:function_calls>
 };
 
 constexpr std::string_view kDsml = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
@@ -524,6 +531,8 @@ ToolFormat tool_format_for(const std::string& model_family, const Tokenizer& tok
     if (model_family == "glm5_next" || model_family == "glm5_next_text") return ToolFormat::Glm;
     if (model_family == "nemochonk" || model_family == "nemochonk_text" ||
         model_family == "mistral5" || model_family == "mistral_large5") return ToolFormat::MistralV15;
+    if (model_family == "muse_glimmer" || model_family == "muse_glimmer_text") return ToolFormat::MuseAtem;
+    if (model_family == "nemotron_h" || model_family == "nemotron_h_cascade3") return ToolFormat::Qwen;
     return ToolFormat::Qwen;
 }
 
@@ -540,6 +549,8 @@ bool is_tool_tag_token(const std::string& raw, ToolFormat fmt) {
         case ToolFormat::GemmaLegacy:
             return raw == "<|tool_call>" || raw == "<tool_call|>" || raw == "<|call>" || raw == "<call|>" ||
                    raw == xe2::gemma_quote;
+        case ToolFormat::MuseAtem:
+            return false; // <atem:function_calls> is ordinary BPE text, not a special control token
     }
     return false;
 }
@@ -895,11 +906,29 @@ public:
                                   ToolFormat format = ToolFormat::Qwen)
         : schemas_(schemas), format_(format),
           open_(format == ToolFormat::Gemma ? "<|tool_call>" : format == ToolFormat::GemmaLegacy ? "<|call>" : "<tool_call>"),
-          close_(format == ToolFormat::Gemma ? "<tool_call|>" : format == ToolFormat::GemmaLegacy ? "<call|>" : "</tool_call>") {}
+          close_(format == ToolFormat::Gemma ? "<tool_call|>" : format == ToolFormat::GemmaLegacy ? "<call|>" : "</tool_call>") {
+        if (format_ == ToolFormat::MuseAtem) {
+            for (const auto& [name, sc] : schemas_) muse_schemas_[name] = sc.param_types;
+            muse_parser_ = std::make_unique<xe2::MuseAtemStreamParser>(&muse_schemas_);
+        }
+    }
 
     ToolParseOut push(const std::string& text) {
         ToolParseOut out;
         if (text.empty()) return out;
+        if (format_ == ToolFormat::MuseAtem) {
+            auto mo = muse_parser_->push(text);
+            out.content = std::move(mo.content);
+            for (auto& mc : mo.calls) {
+                ParsedToolCall tc;
+                tc.index = next_index_++;
+                tc.id = make_tool_call_id();
+                tc.name = std::move(mc.name);
+                tc.arguments_json = std::move(mc.arguments_json);
+                out.calls.push_back(std::move(tc));
+            }
+            return out;
+        }
         hold_ += text;
         if (format_ == ToolFormat::DeepSeekDsml) {
             push_dsml(out);
@@ -965,6 +994,19 @@ public:
 
     ToolParseOut finish(bool length_limited = false) {
         ToolParseOut out;
+        if (format_ == ToolFormat::MuseAtem) {
+            auto mo = muse_parser_->finish(length_limited);
+            out.content = std::move(mo.content);
+            for (auto& mc : mo.calls) {
+                ParsedToolCall tc;
+                tc.index = next_index_++;
+                tc.id = make_tool_call_id();
+                tc.name = std::move(mc.name);
+                tc.arguments_json = std::move(mc.arguments_json);
+                out.calls.push_back(std::move(tc));
+            }
+            return out;
+        }
         if (format_ == ToolFormat::DeepSeekDsml) {
             finish_dsml(out);
             return out;
@@ -1168,6 +1210,8 @@ private:
     std::string hold_;
     int next_index_ = 0;
     int block_out_ = 0; // DSML: invokes of the open calls block already returned (as calls, or as text)
+    xe2::MuseAtemSchemaMap muse_schemas_;
+    std::unique_ptr<xe2::MuseAtemStreamParser> muse_parser_;
 };
 
 // Families whose chat template renders OpenAI tools and whose output the tool-call parser understands.
@@ -2290,7 +2334,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
                 if (sink.on_wait && !sink.on_wait()) { r.client_disconnected = true; return false; }
             }
             std::string raw_tok = tok.decode_token_raw(tid, /*skip_special=*/false);
-            const bool keep_reason = is_reasoning_tag_token(raw_tok);
+            const bool keep_reason = is_reasoning_tag_token(raw_tok, cfg.model_family);
             const bool keep_tool = tools_enabled && is_tool_tag_token(raw_tok, tool_format);
             if (tok.is_special_token(tid) && !keep_reason && !keep_tool) {
                 return true;
@@ -2386,8 +2430,9 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     think_opt.enable_thinking = true;
     think_opt.effort = ThinkEffort::High;
     const bool is_nemochonk = cfg.model_family == "nemochonk";
+    const bool is_muse = cfg.model_family == "muse_glimmer" || cfg.model_family == "muse_glimmer_text";
     const bool reasoning = (default_prompt_reasoning(tok, cfg.model_family, think_opt) == PromptReasoning::Open) ||
-                           (is_nemochonk && tok.reasoning_block(cfg.model_family).open_id >= 0);
+                           ((is_nemochonk || is_muse) && tok.reasoning_block(cfg.model_family).open_id >= 0);
     const bool tools = family_supports_tools(cfg.model_family, tok);
     char idle[32];
     std::snprintf(idle, sizeof(idle), "%.0f", cfg.idle_exit_seconds > 0 ? cfg.idle_exit_seconds : 0.0);
@@ -2403,13 +2448,17 @@ std::string build_capabilities_json(const HttpServerConfig& cfg, const Tokenizer
     const bool is_glm5 = cfg.model_family == "glm5_next" || cfg.model_family == "glm5_next_text";
     const std::string efforts_json = !reasoning ? "[]"
         : (is_glm5 || is_nemochonk) ? "[\"off\",\"low\",\"high\",\"max\"]"
+        : (is_o11y || is_muse) ? "[\"off\",\"low\",\"medium\",\"high\",\"xhigh\"]"
         : multi_effort ? "[\"off\",\"low\",\"high\",\"xhigh\"]"
-        : is_o11y      ? "[\"off\",\"low\",\"medium\",\"high\",\"xhigh\"]"
                        : "[\"off\",\"high\"]";
     const ThinkEffort eff_def = (!reasoning || !cfg.default_thinking) ? ThinkEffort::Off : cfg.default_reasoning_effort;
-    // Without an explicit --reasoning-effort the O11y template renders its medium default; GLM renders Max; NemoChonk renders High.
+    // Without an explicit --reasoning-effort: O11y renders medium, GLM renders Max, Muse Glimmer renders xhigh, NemoChonk renders High.
     const std::string eff_def_name = (is_o11y && eff_def != ThinkEffort::Off &&
                                       (!cfg.default_effort_explicit || cfg.default_effort_medium))
+                                         ? std::string("medium")
+                                     : (is_muse && eff_def != ThinkEffort::Off && !cfg.default_effort_explicit)
+                                         ? std::string("xhigh")
+                                     : (is_muse && eff_def != ThinkEffort::Off && cfg.default_effort_medium)
                                          ? std::string("medium")
                                      : (is_glm5 && eff_def == ThinkEffort::XHigh) ||
                                        (is_glm5 && eff_def != ThinkEffort::Off && !cfg.default_effort_explicit)

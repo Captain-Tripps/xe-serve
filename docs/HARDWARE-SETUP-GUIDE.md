@@ -1,15 +1,15 @@
-# Hardware Setup Guide (`xe-serve v0.16.0`)
+# Hardware Setup Guide (`xe-serve v0.17.0-rc.1`)
 
-Pick your card and RAM, copy one recipe. Every number carries its provenance tag. For the full universal GPU × RAM × CPU × storage decision engine (including `--moe-host-gb` safety formulas, DeepSeek-V4.1-Flash, GLM-5.3-Flash PP2 vs EP2, and all 8 model families), see **[`skills/xe-serve-rig-advisor/SKILL.md`](../skills/xe-serve-rig-advisor/SKILL.md)**.
+Pick your card and RAM, copy one recipe. Every number carries its provenance tag. For the full universal GPU × RAM × CPU × storage decision engine (including `--moe-host-gb` safety formulas, Meta Muse Glimmer 1.5, Mistral 5 / NemoChonk, DeepSeek-V4.1-Flash, GLM-5.3-Flash PP2 vs EP2, and all 10 model families), see **[`skills/xe-serve-rig-advisor/SKILL.md`](../skills/xe-serve-rig-advisor/SKILL.md)**.
 
 > **Provenance tags.** **Native B70**: `1×` / `2× Arc Pro B70` (`bmg_g31`, `30.30 GiB` usable, `608 GB/s`). **`VRAM-cap sim on B70`**: a B70 limited with `--vram-cap` (`15.0` / `11.2` / `9.2 GiB`). It checks VRAM residency, expert slots, hit rate, PCIe/NVMe cost and `ndiff = 0`, **not native card speed**. **Native community**: a real card, credited by issue. Real sampling (`T=1.0, P=0.95, K=20`) unless noted; `--greedy` is used only for `ndiff = 0` parity.
 
 ## 1. Prerequisites and upgrade
 
 1. Linux `xe` DRM driver + Intel Level Zero runtime. Your user is in `render` and `video` (`/dev/dri/renderD128` readable).
-2. **Kernel pack `v0.16.1`**: `105` required files (`35` required modules x `bmg_g21`, `bmg_g31`, `.spv`, `111` total with optional `qwen3_verify_shared_kv` and `xe2_ops_decode128`), SHA-256 `91487e82e8723971c4a2924fc89399427a8b77d68f7de2b1da08735061e03158`. Refresh: `./install.sh --install-bin`, or build locally with `bash kernels/build_all.sh` (needs `intel-ocloc`). Steps: [`AGENT-UPGRADE-v0.16.1.md`](AGENT-UPGRADE-v0.16.1.md).
+2. **Kernel pack `v0.17.0-rc.1`**: `111` required files (`37` required modules x `bmg_g21`, `bmg_g31`, `.spv`, `117` total with optional `qwen3_verify_shared_kv` and `xe2_ops_decode128`), SHA-256 `9401125ea52e2784f3f1bf0f83ac731b9b2562361425fe9d4c71b74559047e62`. Refresh: `./install.sh --install-bin`, or build locally with `bash kernels/build_all.sh` (needs `intel-ocloc`). Steps: [`AGENT-UPGRADE-v0.17.0.md`](AGENT-UPGRADE-v0.17.0.md).
 3. `xe-serve quickstart` detects your GPU and RAM and prints the exact download and launch commands.
-4. **Docker:** `docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro ghcr.io/sergiiob/xe-serve:v0.16.0 serve --model /models/Qwen4-35B-A3B-exl3-4.17 --host 0.0.0.0 --port 8000`
+4. **Docker:** `docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro ghcr.io/sergiiob/xe-serve:v0.17.0-rc.1 serve --model /models/Qwen4-35B-A3B-exl3-4.17 --host 0.0.0.0 --port 8000`
 
 ## 2. Card x RAM picker (Qwen4-35B-A3B)
 
