@@ -23,6 +23,7 @@ Catches:
 16. Release claim, kernel-pack SHA parity, VRAM-cap provenance & release bench version-tuple ordering.
 17. Concise evergreen README.md, translations, docs/CASCADIA.md & issue-template onboarding hygiene.
 18. Intel IGC dot_acc_sat non-uniform uchar4 constant miscompile hazard.
+19. Intel IGC intel_sub_group_2d_block_{write,read} vector-pointer cast miscompile hazard (libigc2 2.28.4 / ze_info 1.73).
 """
 import ast
 import glob
@@ -1350,6 +1351,89 @@ def check_igc_dot_acc_sat_bug():
     print("[PASS] IGC dot_acc_sat non-uniform uchar4 hazard gate")
 
 
+def check_igc_2d_block_vector_ptr_bug():
+    """Block vector-pointer casts on intel_sub_group_2d_block_{write,read}* (IGC 2.28.4 / ze_info 1.73 P0 bug).
+
+    On Intel Battlemage libigc2 2.28.4 (ze_info 1.73), passing `(private ushort*)&vec` (the address of an
+    OpenCL vector such as `ushort8` or `short8`) instead of a scalar C array (`ushort arr[8]`) to
+    `intel_sub_group_2d_block_write_*` silently miscompiles per-lane register layout and corrupts M >= 32
+    prefill outputs (`[tokens] 0 0 0 0` / NaN). Always pass a scalar array (`ushort arr[8]` or `&arr[idx]`).
+    """
+    call_pat = re.compile(r"\b(intel_sub_group_2d_block_(?:write|read)\w*)\s*\(")
+    vec_decl_pat = re.compile(r"\b((?:u?short|u?int|u?char|u?long|float|half)(?:2|3|4|8|16))\s+([^;]+);")
+    arr_decl_pat = re.compile(r"\b(?:u?short|u?int|u?char|u?long|float|half)\s+([A-Za-z_]\w*)\s*\[")
+    bad = []
+    for cl_path in sorted(glob.glob(f"{ROOT}/kernels/*.cl") + glob.glob(f"{ROOT}/kernels/*.h")):
+        txt = open(cl_path).read()
+        lines = txt.splitlines()
+        rel = os.path.relpath(cl_path, ROOT)
+        for m in call_pat.finditer(txt):
+            fn_name = m.group(1)
+            i = m.end() - 1
+            depth = 0
+            end = i
+            while end < len(txt):
+                ch = txt[end]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end += 1
+                        break
+                end += 1
+            call = txt[m.start():end]
+            line_no = txt.count("\n", 0, m.start()) + 1
+            # Split top-level arguments
+            args = []
+            d = 0
+            cur = []
+            for ch in call[call.find("(") + 1:-1]:
+                if ch == "(":
+                    d += 1
+                elif ch == ")":
+                    d -= 1
+                if ch == "," and d == 0:
+                    args.append("".join(cur).strip())
+                    cur = []
+                else:
+                    cur.append(ch)
+            if cur:
+                args.append("".join(cur).strip())
+            # Value-returning 2d_block_read has 5 args; pointer-taking 2d_block_{write,read} has 6 args.
+            if len(args) < 6:
+                continue
+            tile_arg = re.sub(r"\\\s*\n", " ", args[-1]).strip()
+            # 1. Ban any pointer cast `(private ...)*` or `&ident` without `[...]` array subscript
+            if re.search(r"\(\s*(?:__)?(?:private\s+)?(?:const\s+)?(?:u?short|u?int|u?char|void)\s*\*\s*\)", tile_arg):
+                bad.append(f"{rel}:{line_no}: banned pointer cast `{tile_arg}` in {fn_name} (use scalar array `ushort arr[N]`)")
+                continue
+            if "&" in tile_arg and "[" not in tile_arg:
+                bad.append(f"{rel}:{line_no}: banned address-of scalar/vector `{tile_arg}` in {fn_name} (use scalar array `ushort arr[N]`)")
+                continue
+            # 2. Verify identifier is not declared as an OpenCL vector in the enclosing window
+            ident_m = re.match(r"^[(&\s]*([A-Za-z_]\w*)", tile_arg)
+            if ident_m:
+                ident = ident_m.group(1)
+                ctx = "\n".join(lines[max(0, line_no - 35):line_no])
+                # Closest declaration before line_no wins (handles inner array shadowing outer vector)
+                last_vec = None
+                for dm in vec_decl_pat.finditer(ctx):
+                    vtype, decls = dm.group(1), dm.group(2)
+                    names = [x.split("=")[0].strip().lstrip("*") for x in decls.split(",")]
+                    if ident in names:
+                        last_vec = (dm.start(), vtype)
+                last_arr = None
+                for am in arr_decl_pat.finditer(ctx):
+                    if am.group(1) == ident:
+                        last_arr = am.start()
+                if last_vec is not None and (last_arr is None or last_vec[0] > last_arr):
+                    bad.append(f"{rel}:{line_no}: vector `{last_vec[1]} {ident}` passed to {fn_name} (use scalar array)")
+    if bad:
+        raise AssertionError("IGC 2D block read/write vector-pointer miscompile hazard detected:\n  " + "\n  ".join(bad))
+    print("[PASS] IGC intel_sub_group_2d_block_{write,read} scalar-array argument gate")
+
+
 if __name__ == "__main__":
     check_macro_self_shadowing()
     check_kernel_abi()
@@ -1369,4 +1453,5 @@ if __name__ == "__main__":
     check_release_claim_and_sha_hygiene()
     check_readme_hygiene()
     check_igc_dot_acc_sat_bug()
+    check_igc_2d_block_vector_ptr_bug()
     print("ALL STATIC STABILITY GATES PASSED!")

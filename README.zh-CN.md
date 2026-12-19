@@ -160,6 +160,6 @@ python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3
 
 ## 文档、社区与许可证
 
-- **[升级指南（`v0.17.0`）](docs/AGENT-UPGRADE-v0.17.0.md)** · **[EXL3 转换指南](docs/EXL3-CONVERSION-GUIDE.md)** · **[硬件配置指南](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI 参考](docs/CLI-REFERENCE.md)** · **[基准测试](docs/BENCHMARKS.md)** · **[量化档位](docs/QUANTIZATION-TIERS.md)** · **[模型量化](docs/QUANTIZING-MODELS.md)** · **[投机解码架构](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia 多机与企业版](docs/CASCADIA.md)** · **[更新日志](CHANGELOG.md)**
+- **[升级指南（`v0.17.1`）](docs/AGENT-UPGRADE-v0.17.1.md)** · **[EXL3 转换指南](docs/EXL3-CONVERSION-GUIDE.md)** · **[硬件配置指南](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI 参考](docs/CLI-REFERENCE.md)** · **[基准测试](docs/BENCHMARKS.md)** · **[量化档位](docs/QUANTIZATION-TIERS.md)** · **[模型量化](docs/QUANTIZING-MODELS.md)** · **[投机解码架构](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia 多机与企业版](docs/CASCADIA.md)** · **[更新日志](CHANGELOG.md)**
 - **社区与支持：** [Discord](https://discord.gg/VvJ5urCfva) · [Ko-fi](https://ko-fi.com/sergiiobs) · [b70-launcher 图形界面](https://github.com/SergiioB/b70-launcher)
 - **许可证：** [Apache-2.0](LICENSE) —— 再分发时请保留 [`NOTICE`](NOTICE)，引用本项目请使用 [`CITATION.cff`](CITATION.cff)。
