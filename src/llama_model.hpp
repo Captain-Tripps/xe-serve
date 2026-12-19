@@ -76,6 +76,22 @@ struct LlamaLayerWeights {
     void* v_scale = nullptr; // [num_slots, max_seq, Hkv] FP32 when kv_int8_
 };
 
+struct LlamaKvSlots {
+    size_t data_bytes = 0, scale_bytes = 0;
+    struct View { void *k, *v, *ks, *vs; };
+    static LlamaKvSlots for_config(const LlamaConfig& cfg, int max_seq, bool int8) {
+        const size_t rows = static_cast<size_t>(max_seq) * cfg.num_kv_heads;
+        return {rows * cfg.head_dim * (int8 ? sizeof(int8_t) : sizeof(uint16_t)), int8 ? rows * sizeof(float) : 0};
+    }
+    View at(const LlamaLayerWeights& w, int slot) const noexcept {
+        const size_t data = static_cast<size_t>(slot) * data_bytes;
+        const size_t scale = static_cast<size_t>(slot) * scale_bytes;
+        return {static_cast<uint8_t*>(w.k_cache) + data, static_cast<uint8_t*>(w.v_cache) + data,
+                scale_bytes ? static_cast<uint8_t*>(w.k_scale) + scale : nullptr,
+                scale_bytes ? static_cast<uint8_t*>(w.v_scale) + scale : nullptr};
+    }
+};
+
 // Split-KV decode geometry shared by the launcher and the CPU tests (same bucket boundaries as the kernels).
 inline int llama_split_bucket_for_pos(int p) noexcept {
     return (p < 128) ? 0 : ((p < 1024) ? 1 : ((p < 4096) ? 2 : ((p < 16384) ? 3 : ((p < 65536) ? 4 : 5))));
@@ -118,8 +134,7 @@ public:
     bool kv_int8_ = false;
     bool use_graph_replay_ = true;
     bool imm_dirty_ = false;
-    size_t kv_data_per_slot_ = 0;
-    size_t kv_scale_per_slot_ = 0;
+    LlamaKvSlots kv_slots_;
 
     ze_module_handle_t mod_xe2_ = nullptr;
     ze_module_handle_t mod_dec_ = nullptr;
@@ -302,18 +317,6 @@ private:
         m1_topk_ready_ = false;
         m1_mass_ready_ = false;
         m1_topk_consumed_ = false;
-    }
-    void* k_cache_ptr(const LlamaLayerWeights& lw, int slot) const noexcept {
-        return static_cast<uint8_t*>(lw.k_cache) + static_cast<size_t>(slot) * kv_data_per_slot_;
-    }
-    void* v_cache_ptr(const LlamaLayerWeights& lw, int slot) const noexcept {
-        return static_cast<uint8_t*>(lw.v_cache) + static_cast<size_t>(slot) * kv_data_per_slot_;
-    }
-    void* k_scale_ptr(const LlamaLayerWeights& lw, int slot) const noexcept {
-        return kv_int8_ ? (static_cast<uint8_t*>(lw.k_scale) + static_cast<size_t>(slot) * kv_scale_per_slot_) : nullptr;
-    }
-    void* v_scale_ptr(const LlamaLayerWeights& lw, int slot) const noexcept {
-        return kv_int8_ ? (static_cast<uint8_t*>(lw.v_scale) + static_cast<size_t>(slot) * kv_scale_per_slot_) : nullptr;
     }
 };
 

@@ -334,6 +334,25 @@ L0Runtime::~L0Runtime() {
     for (auto m : modules_) record(zeModuleDestroy(m));
     {
         std::lock_guard<std::mutex> lk(vmem_mu_);
+        // Cache arena leases are exact whole-handle mappings at slot == physical id. Unmap every live
+        // slot and release the arena VA before any backing physical object is destroyed.
+        if (vmem_cache_arena_ && vmem_chunk_bytes_ > 0) {
+            const size_t arena_chunks = vmem_lease_active_.size();
+            const size_t arena_bytes = arena_chunks * vmem_chunk_bytes_;
+            for (size_t id = 0; id < arena_chunks; ++id) {
+                if (vmem_lease_active_[id] == 0) continue;
+                record(vmem_result("zeVirtualMemUnmap(cache-teardown)",
+                    zeVirtualMemUnmap(context_, static_cast<uint8_t*>(vmem_cache_arena_) + id * vmem_chunk_bytes_,
+                                      vmem_chunk_bytes_)));
+            }
+            record(vmem_result("zeVirtualMemFree(cache-teardown)",
+                               zeVirtualMemFree(context_, vmem_cache_arena_, arena_bytes)));
+            vmem_cache_arena_ = nullptr;
+            vmem_lease_active_.clear();
+            vmem_leased_ = 0;
+        }
+        // First pass: unmap pooled pages and free every virtual reservation. Fixed physical handles are
+        // deliberately untouched here so no physical destroy can precede any VA free.
         for (auto& r : vmem_ranges_) {
             if (r.va_base && vmem_chunk_bytes_ > 0) {
                 size_t end = r.mapped_chunks;
@@ -349,6 +368,9 @@ L0Runtime::~L0Runtime() {
                 }
                 record(vmem_result("zeVirtualMemFree(teardown)", zeVirtualMemFree(context_, r.va_base, r.reserved_bytes)));
             }
+        }
+        // Second pass: elastic fixed backing objects, only after all virtual reservations above are freed.
+        for (auto& r : vmem_ranges_) {
             for (auto pm : r.fixed_phys) {
                 if (pm) record(vmem_result("zePhysicalMemDestroy(fixed teardown)", zePhysicalMemDestroy(context_, pm)));
             }
@@ -360,6 +382,8 @@ L0Runtime::~L0Runtime() {
         }
         vmem_phys_.clear();
         vmem_free_chunks_.clear();
+        vmem_reclaim_ = {};
+        vmem_reclaiming_ = false;
         vmem_ready_ = false;
         vmem_max_chunks_ = 0;
         vmem_chunk_bytes_ = 0;
@@ -1293,6 +1317,21 @@ bool L0Runtime::vmem_init(size_t pool_bytes) {
     vmem_chunk_bytes_ = chunk;
     vmem_max_chunks_ = max_chunks;
     vmem_slab_chunks_ = slab_chunks;
+
+    // The radix-cache arena is only a virtual-address reservation. Physical pages remain owned by the
+    // ordinary pool until they are leased; a reservation refusal must not disable ordinary KV paging.
+    if (slab_chunks == 1 && !env_flag_on("XE_NO_VRAM_RADIX_CACHE")) {
+        std::vector<uint8_t> inactive(max_chunks, uint8_t{0}); // allocated before the contiguous VA reservation
+        void* arena = nullptr;
+        const size_t arena_bytes = max_chunks * chunk;
+        const ze_result_t ar = vmem_result("zeVirtualMemReserve(cache-arena)",
+                                           zeVirtualMemReserve(context_, nullptr, arena_bytes, &arena));
+        if (ar == ZE_RESULT_SUCCESS && arena != nullptr) {
+            vmem_cache_arena_ = arena;
+            vmem_lease_active_ = std::move(inactive);
+        }
+    }
+
     init_bookkeeping.keep = true;
     vmem_ready_ = true;
     return true;
@@ -1321,6 +1360,60 @@ int L0Runtime::vmem_reserve(size_t bytes, void** out_va) {
     }
     if (out_va) *out_va = va;
     return id;
+}
+
+void L0Runtime::vmem_set_reclaim_callback(VmemReclaim cb) {
+    // vmem_grow_mu_ is held across every user reclaim invocation, so returning here after registering
+    // an empty callback also means no outstanding callback can still touch the unregistered owner.
+    std::lock_guard<std::mutex> grow(vmem_grow_mu_);
+    std::lock_guard<std::mutex> lk(vmem_mu_);
+    if (cb && vmem_reclaim_) throw std::logic_error("vmem reclaim callback is already registered");
+    vmem_reclaim_ = std::move(cb);
+}
+
+std::optional<L0Runtime::VmemLease> L0Runtime::vmem_lease_chunk(size_t min_free_reserve_chunks) {
+    std::lock_guard<std::mutex> lk(vmem_mu_);
+    if (!vmem_ready_ || vmem_cache_arena_ == nullptr || vmem_reclaiming_ || vmem_slab_chunks_ != 1 ||
+        vmem_chunk_bytes_ == 0 || vmem_free_chunks_.size() <= min_free_reserve_chunks) {
+        return std::nullopt;
+    }
+    const int id = vmem_free_chunks_.back();
+    if (id < 0 || static_cast<size_t>(id) >= vmem_phys_.size() ||
+        static_cast<size_t>(id) >= vmem_lease_active_.size() || vmem_lease_active_[static_cast<size_t>(id)] != 0) {
+        return std::nullopt;
+    }
+    const auto& pc = vmem_phys_[static_cast<size_t>(id)];
+    if (pc.handle == nullptr || pc.offset != 0) return std::nullopt;
+    void* va = static_cast<uint8_t*>(vmem_cache_arena_) + static_cast<size_t>(id) * vmem_chunk_bytes_;
+    const ze_result_t res = vmem_result("zeVirtualMemMap(cache-lease)",
+        zeVirtualMemMap(context_, va, vmem_chunk_bytes_, pc.handle, 0, ZE_MEMORY_ACCESS_ATTRIBUTE_READWRITE));
+    if (res != ZE_RESULT_SUCCESS) return std::nullopt;
+
+    // Publish ownership only after the driver accepted the exact whole-handle mapping; a refusal leaves
+    // the chunk idle in the ordinary pool and leaves no arena bit behind.
+    vmem_free_chunks_.pop_back();
+    vmem_lease_active_[static_cast<size_t>(id)] = 1;
+    ++vmem_leased_;
+    return VmemLease{id, va, vmem_chunk_bytes_};
+}
+
+bool L0Runtime::vmem_release_leased_chunk(int lease_slot) {
+    std::lock_guard<std::mutex> lk(vmem_mu_);
+    if (!vmem_ready_ || vmem_cache_arena_ == nullptr || lease_slot < 0 ||
+        static_cast<size_t>(lease_slot) >= vmem_lease_active_.size() ||
+        static_cast<size_t>(lease_slot) >= vmem_phys_.size() ||
+        vmem_lease_active_[static_cast<size_t>(lease_slot)] == 0 || vmem_chunk_bytes_ == 0) {
+        return false;
+    }
+    void* va = static_cast<uint8_t*>(vmem_cache_arena_) + static_cast<size_t>(lease_slot) * vmem_chunk_bytes_;
+    const ze_result_t res = vmem_result("zeVirtualMemUnmap(cache-lease)",
+                                        zeVirtualMemUnmap(context_, va, vmem_chunk_bytes_));
+    if (res != ZE_RESULT_SUCCESS) return false; // ownership stays with the caller for a later retry
+
+    vmem_lease_active_[static_cast<size_t>(lease_slot)] = 0;
+    --vmem_leased_;
+    vmem_free_chunks_.push_back(lease_slot);
+    return true;
 }
 
 ze_result_t L0Runtime::vmem_trim_unlocked(VmemRange& r, size_t keep_chunks) {
@@ -1414,21 +1507,54 @@ bool L0Runtime::vmem_map_next_unlocked(VmemRange& r, size_t want) {
 }
 
 bool L0Runtime::vmem_ensure_mapped_all(std::span<const VmemGrow> grows) {
-    std::lock_guard<std::mutex> lk(vmem_mu_);
+    std::lock_guard<std::mutex> grow(vmem_grow_mu_);
+    std::unique_lock lk(vmem_mu_);
     if (!vmem_ready_) return false;
     last_vmem_op_ = nullptr;
     last_vmem_result_ = ZE_RESULT_SUCCESS;
-    size_t need = 0;
-    for (const VmemGrow& g : grows) {
-        if (g.range_id < 0 || static_cast<size_t>(g.range_id) >= vmem_ranges_.size()) return false;
-        if (g.byte_end == 0) continue;
-        const auto& r = vmem_ranges_[static_cast<size_t>(g.range_id)];
-        const size_t want = (g.byte_end + vmem_chunk_bytes_ - 1) / vmem_chunk_bytes_;
-        if (want > r.chunk_ids.size()) {
-            throw std::runtime_error("vmem_ensure_mapped: byte_end exceeds reserved virtual range");
+
+    // Recompute the checked plan after every reclaim unlock: another thread may trim a range while the
+    // user callback runs, and a stale preflight must never drive physical growth or rollback.
+    auto checked_need = [&](size_t& out) {
+        out = 0;
+        for (const VmemGrow& g : grows) {
+            if (g.range_id < 0 || static_cast<size_t>(g.range_id) >= vmem_ranges_.size()) return false;
+            if (g.byte_end == 0) continue;
+            const auto& r = vmem_ranges_[static_cast<size_t>(g.range_id)];
+            const size_t want = g.byte_end / vmem_chunk_bytes_ + (g.byte_end % vmem_chunk_bytes_ != 0 ? 1 : 0);
+            if (want > r.chunk_ids.size()) {
+                throw std::runtime_error("vmem_ensure_mapped: byte_end exceeds reserved virtual range");
+            }
+            if (want > r.mapped_chunks) out += want - r.mapped_chunks;
         }
-        if (want > r.mapped_chunks) need += want - r.mapped_chunks;
+        return true;
+    };
+
+    size_t need = 0;
+    if (!checked_need(need)) return false;
+    if (need > vmem_available_chunks_unlocked() + vmem_leased_) return false; // impossible: preserve hot cache entries
+
+    // Ordinary KV must not raise the physical high-water mark just because idle pages are parked in the
+    // radix cache. Ask the cache for whole leased pages before rejecting for capacity or creating memory;
+    // the callback's return is telemetry only, with the physical free list as the source of truth.
+    while (need > vmem_free_chunks_.size() && vmem_leased_ && vmem_reclaim_) {
+        const size_t before = vmem_leased_;
+        const size_t ask = std::min(before, need - vmem_free_chunks_.size());
+        vmem_reclaiming_ = true;
+        lk.unlock();
+        try {
+            (void)vmem_reclaim_(ask);
+        } catch (...) {
+            lk.lock();
+            vmem_reclaiming_ = false;
+            throw;
+        }
+        lk.lock();
+        vmem_reclaiming_ = false;
+        if (!checked_need(need)) return false;
+        if (vmem_leased_ >= before) break;
     }
+
     if (need > vmem_available_chunks_unlocked()) return false;
     if (!need) return true;
     vmem_phys_.reserve(vmem_max_chunks_);
@@ -1441,7 +1567,7 @@ bool L0Runtime::vmem_ensure_mapped_all(std::span<const VmemGrow> grows) {
     for (const VmemGrow& g : grows) {
         if (g.byte_end == 0) continue;
         auto& r = vmem_ranges_[static_cast<size_t>(g.range_id)];
-        const size_t want = (g.byte_end + vmem_chunk_bytes_ - 1) / vmem_chunk_bytes_;
+        const size_t want = g.byte_end / vmem_chunk_bytes_ + (g.byte_end % vmem_chunk_bytes_ != 0 ? 1 : 0);
         if (want <= r.mapped_chunks) continue;
         before.emplace_back(g.range_id, r.mapped_chunks);
         while (r.mapped_chunks < want) {

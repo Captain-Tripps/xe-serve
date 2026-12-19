@@ -840,11 +840,9 @@ void LlamaDenseEngine::load_config_and_weights(const std::string& model_dir, con
 }
 
 void LlamaDenseEngine::alloc_scratch_and_kv() {
-    const size_t rows_per_slot = (size_t)max_seq_ * (size_t)cfg_.num_kv_heads;
-    kv_data_per_slot_  = rows_per_slot * (size_t)cfg_.head_dim * (kv_int8_ ? sizeof(int8_t) : sizeof(uint16_t));
-    kv_scale_per_slot_ = kv_int8_ ? rows_per_slot * sizeof(float) : 0;
-    const size_t kv_data_per_layer  = kv_data_per_slot_ * (size_t)num_slots_;
-    const size_t kv_scale_per_layer = kv_scale_per_slot_ * (size_t)num_slots_;
+    kv_slots_ = LlamaKvSlots::for_config(cfg_, max_seq_, kv_int8_);
+    const size_t kv_data_per_layer  = kv_slots_.data_bytes * (size_t)num_slots_;
+    const size_t kv_scale_per_layer = kv_slots_.scale_bytes * (size_t)num_slots_;
     const size_t kv_per_layer = kv_data_per_layer + kv_scale_per_layer;
     const size_t total_kv = (size_t)cfg_.num_layers * 2ULL * kv_per_layer;
 
@@ -1155,10 +1153,7 @@ void LlamaDenseEngine::enqueue_step_body(int M, int num_splits, bool compute_lm_
         auto project = [&](const char* name, const auto& weight, auto launch) {
             l0_.ts_project(M, l, name, [&] { return packed_linear_bytes(weight); }, launch);
         };
-        void* kc = k_cache_ptr(lw, slot);
-        void* vc = v_cache_ptr(lw, slot);
-        void* ks = k_scale_ptr(lw, slot);
-        void* vs = v_scale_ptr(lw, slot);
+        auto [kc, vc, ks, vs] = kv_slots_.at(lw, slot);
 
         if (l == 0) {
             l0_.launch(k_rmsnorm_, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -1323,10 +1318,7 @@ void LlamaDenseEngine::enqueue_slots_slice(int slice_off, int slice_cnt, const i
 
         for (int i = 0; i < slice_cnt; ++i) {
             const int slot = slot_ids[slice_off + i];
-            void* kc = k_cache_ptr(lw, slot);
-            void* vc = v_cache_ptr(lw, slot);
-            void* ks = k_scale_ptr(lw, slot);
-            void* vs = v_scale_ptr(lw, slot);
+            auto [kc, vc, ks, vs] = kv_slots_.at(lw, slot);
             void* qkv_i = static_cast<uint16_t*>(d_qkv_) + (size_t)i * qkv_n;
             void* pos_i = pos_base + i;
             void* q_i   = static_cast<uint16_t*>(d_q_) + (size_t)i * q_n;
@@ -1586,11 +1578,12 @@ void LlamaDenseEngine::copy_kv_prefix(int src_slot, int dst_slot, int n_tokens) 
     const size_t data_bytes = rows * (size_t)cfg_.head_dim * (kv_int8_ ? sizeof(int8_t) : sizeof(uint16_t));
     const size_t scale_bytes = kv_int8_ ? rows * sizeof(float) : 0;
     for (const auto& lw : layers_) {
-        l0_.d2d(k_cache_ptr(lw, dst_slot), k_cache_ptr(lw, src_slot), data_bytes);
-        l0_.d2d(v_cache_ptr(lw, dst_slot), v_cache_ptr(lw, src_slot), data_bytes);
+        const auto dst = kv_slots_.at(lw, dst_slot), src = kv_slots_.at(lw, src_slot);
+        l0_.d2d(dst.k, src.k, data_bytes);
+        l0_.d2d(dst.v, src.v, data_bytes);
         if (kv_int8_) {
-            l0_.d2d(k_scale_ptr(lw, dst_slot), k_scale_ptr(lw, src_slot), scale_bytes);
-            l0_.d2d(v_scale_ptr(lw, dst_slot), v_scale_ptr(lw, src_slot), scale_bytes);
+            l0_.d2d(dst.ks, src.ks, scale_bytes);
+            l0_.d2d(dst.vs, src.vs, scale_bytes);
         }
     }
     l0_.sync();

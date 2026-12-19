@@ -313,6 +313,7 @@ struct Q4LiveSlotState {
 // historical behaviour: any stored strict prefix may be restored.
 // ---------------------------------------------------------------------------
 class Q4PrefixCache;
+class Q4VramRadixCache;
 
 // Snapshot of the capture-refusal counters held by Q4PrefixCache, for /metrics reporting.
 struct Q4CaptureRefusalStats {
@@ -586,6 +587,13 @@ inline size_t resolve_prefix_cache_system_map_cli(
     return n;
 }
 
+inline uint64_t q4_extend_prefix_hash(uint64_t h, std::span<const int32_t> tokens) {
+    for (const int32_t token : tokens) {
+        h = (h ^ static_cast<uint32_t>(token)) * 1099511628211ULL;
+    }
+    return h;
+}
+
 class Q4PrefixCache {
     mutable std::mutex mu_;
     bool enabled_ = true;
@@ -644,11 +652,7 @@ class Q4PrefixCache {
     std::vector<DroppedPrefix> dropped_;
 
     static uint64_t hash_tokens(const int32_t* tokens, size_t n) {
-        uint64_t h = 1469598103934665603ULL;
-        for (size_t i = 0; i < n; ++i) {
-            h = (h ^ (uint32_t)tokens[i]) * 1099511628211ULL;
-        }
-        return h;
+        return q4_extend_prefix_hash(1469598103934665603ULL, std::span<const int32_t>(tokens, n));
     }
     static uint64_t hash_prefix_images(std::span<const Qwen4ImageKey> images) {
         uint64_t h = 1469598103934665603ULL;
@@ -887,6 +891,12 @@ class Q4PrefixCache {
     }
 
 public:
+    // Optional device tier, bound once before serving and read only on the slot-owning thread.
+    struct VramTier {
+        std::shared_ptr<Q4VramRadixCache> blocks;
+        uint64_t model_identity_hash = 0;
+    } vram;
+
     uint64_t hits_live = 0;
     uint64_t hits_snap = 0;
     uint64_t misses = 0;
@@ -940,6 +950,7 @@ public:
     }
 
     bool enabled() const { return enabled_; }
+    bool is_pinned(const Q4PrefixEntry& e) const { std::lock_guard lk(mu_); return e.pinned; }
     size_t max_bytes() const { return max_bytes_; }
     size_t cur_bytes() const {
         std::lock_guard<std::mutex> lk(mu_);
