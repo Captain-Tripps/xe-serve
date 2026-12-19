@@ -149,15 +149,20 @@ Every release number below follows our public measurement and quality gates in *
 
 ## Help a Solo Dev Test More Cards (Optional, ~3 min)
 
-`xe-serve` is built by a solo developer with limited test hardware. If you (or your coding agent) just installed or upgraded `xe-serve` on a **B570, B580, Pro B50, Pro B60, Pro B65, Pro B65 Super, multi-GPU rig, or 16 GB RAM PC**, running this optional sanitized report helps us compare real-sampling speed across cards on every release:
+`xe-serve` is built by a solo developer with limited test hardware. If you (or your coding agent) run `xe-serve` on a **B570, B580, Pro B50, Pro B60, Pro B65, Pro B65 Super, multi-GPU rig, or 16 GB RAM PC**, you can submit sanitized real-sampling speed + quant-viability receipts automatically to **[xecores.com/results](https://xecores.com/results)** (no GitHub issue needed):
 
 ```bash
-# Generates a privacy-sanitized Markdown + JSON report (no hostnames, IPs, or local paths; never auto-uploads)
-python3 tools/xe_release_bench.py report \
-  --model ~/models/Qwen4-35B-A3B-XeBit4.3 \
-  --profile quick --out hardware_report.md
+# 1. Automated structured submission to https://xecores.com/results (stdlib Python 3; omit --submit for local dry-run)
+curl -fsSLO https://xecores.com/xecores-runner.py
+python3 xecores-runner.py --engine xe-serve --endpoint http://127.0.0.1:8000/v1 \
+  --model Qwen4-35B-A3B-EXL3-3.65bpw --quantization exl3-mul1 --dtype bf16 \
+  --topology 1x --kv-quant int8 --drafter mtp-k2 --effective-bpw 3.65 \
+  --concurrency c1,c4 --prompt-tokens 4096 --output-tokens 128 --check-viability --submit
+
+# 2. Or generate a local multi-depth report for a GitHub issue (never auto-uploads)
+python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3 --profile quick --out hardware_report.md
 ```
-Inspect `hardware_report.md` and paste it into **[Native Hardware Benchmark Report](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)** (or run the `gh issue create` command printed at the end). *Note for coding agents: strictly optional — ask the user before running or submitting.*
+Full schema, query API (`GET https://xecores.com/api/v1/results?engine=xe-serve`), and agent rules are in **[`docs/BENCHMARKS.md`](docs/BENCHMARKS.md#automated-community--agent-submissions-xecorescomresults)**; for detailed issue reports use **[Native Hardware Benchmark Report](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml)**. *Note for coding agents: strictly optional — always ask the user before running benchmarks or passing `--submit`.*
 
 ---
 

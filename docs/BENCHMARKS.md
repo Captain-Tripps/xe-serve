@@ -3,11 +3,66 @@
 Native Level-Zero C++20 engine for Intel Arc Xe2. Every `tok/s` here uses **real model-card sampling**; `--greedy` is used only for `ndiff = 0` parity. Each row names its hardware, build and sample count. Measure your own before/after with `python3 tools/xe_release_bench.py`.
 
 <p align="center">
-  <img src="assets/v015-release-overview.png" alt="xe-serve v0.15.0 release overview: 4K to 256K real-sampling EXL3 scaling on 1x and 2x Arc Pro B70 and all 6 model families" width="100%">
+  <img src="assets/v017-release-overview.png" alt="xe-serve v0.17.0 release overview: 4K to 256K real-sampling scaling across Qwen4, Mistral 5 NemoChonk 95B, and Meta Muse Glimmer 1.5 30B plus all 10 model families" width="100%">
 </p>
 <p align="center">
-  <img src="assets/v015-pareto-and-cards.png" alt="xe-serve v0.15.0 quality vs VRAM comparison and Intel Arc card-tier performance matrix" width="100%">
+  <img src="assets/v017-systems-breakthroughs.png" alt="xe-serve v0.17.0 systems architecture and multi-GPU / KV / XMX breakthroughs" width="100%">
 </p>
+
+## Automated Community & Agent Submissions (`xecores.com/results`)
+
+Instead of opening free-form GitHub issues, contributors and coding agents can submit structured, schema-validated real-sampling benchmarks and quantization-viability checks directly to **[https://xecores.com/results](https://xecores.com/results)** via the standalone standard-library runner (`https://xecores.com/xecores-runner.py`, zero `pip` packages):
+
+### 1. Run & submit a benchmark (humans & coding agents)
+
+> **Agent rule:** Never benchmark or upload unprompted. Always confirm with the user before starting a timed run or passing `--submit`. Omit `--submit` for a 100% offline run that writes `xecores-results.json` + its SHA-256 locally.
+
+```bash
+# 1. Start xe-serve locally with your card's recommended flags (move desktop monitors to the iGPU when possible)
+xe-serve serve --model ~/models/Qwen4-35B-A3B-EXL3-3.65bpw \
+  --ngram-table ~/models/ngram_lm4_row128.bin --moe-cache-slots auto --moe-host-gb 14 \
+  --mtp-weights ~/models/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2 \
+  --kv-quant int8 --max-seq 131072 --no-vision --port 8000
+
+# 2. Download & inspect the stdlib-only runner
+curl -fsSLO https://xecores.com/xecores-runner.py
+
+# 3. Run closed-loop streaming profiles + deterministic NIAH/coherence check (--submit sends to moderation queue)
+python3 xecores-runner.py \
+  --engine xe-serve \
+  --endpoint http://127.0.0.1:8000/v1 \
+  --model Qwen4-35B-A3B-EXL3-3.65bpw \
+  --model-revision main \
+  --quantization exl3-mul1 \
+  --dtype bf16 \
+  --effective-bpw 3.65 \
+  --topology 1x \
+  --kv-quant int8 \
+  --drafter mtp-k2 \
+  --concurrency c1,c4 \
+  --prompt-tokens 4096,32768 \
+  --output-tokens 128 \
+  --check-viability \
+  --credit "@your_handle" \
+  --credit-url "https://github.com/your_handle" \
+  --output xecores-results.json \
+  --submit
+```
+
+### 2. What the automated pipeline enforces
+
+- **Real sampling enforced (`temperature > 0`):** For `--engine xe-serve`, the runner targets `/v1/chat/completions`, defaults to `temperature=1.0`, and both runner and server reject `temperature <= 0` fail-closed (no greedy `temp=0` speed inflation).
+- **Quantization viability (`--check-viability` & `quant_viability`):** Runs a deterministic passkey Needle-in-a-Haystack retrieval check (`niah_pass`) and non-loop coherence check (`coherence_pass`), recording `effective_bpw` (`1..16`, compute via `python3 tools/xe_census.py <dir> --int8-runtime-head`), `topology` (`1x | tp2 | tp4 | pp_auto | ep2`), `kv_quant` (`bf16 | int8 | int4 | k8v4 | manifold_2b | manifold_s4d2b | manifold_3b..5b`), `drafter`, `accept_rate_pct`, `kl_vs_bf16`, and `--vram-cap-sim` (separating `--vram-cap` simulations from native card silicon).
+- **Privacy & anti-spam handshake:** Local `--endpoint` URLs, `--api-key`, filesystem paths, hostnames, and raw client IPs are **never** included in the JSON payload. `--submit` fetches a single-use 15-minute challenge (`GET https://xecores.com/api/v1/challenge`, rate-limited per HMAC-hashed IP) and posts the payload (`<= 256 KiB`) to `POST https://xecores.com/api/v1/results`, validated against [`result.schema.json`](https://xecores.com/api/v1/result.schema.json).
+- **Moderation & trust tiers:** Accepted runs return `HTTP 202` (`status: "pending"`, deduplicated by `run_id` and canonical `result_hash`) and appear on `https://xecores.com/results` once approved under three trust badges: **`Automated community`** (passed runner & schema validation) → **`Cross-confirmed`** (matched by an independent run) → **`XeCores reproduced`** (verified by a maintainer rerun).
+
+### 3. Querying public results programmatically (for agents & scripts)
+
+```bash
+# Filter approved community & lab runs by engine, GPU substring, model substring, or concurrency (1,2,4,8,16,32)
+curl -fsSL "https://xecores.com/api/v1/results?engine=xe-serve&limit=50"
+curl -fsSL "https://xecores.com/api/v1/results?engine=xe-serve&gpu=B580&concurrency=1"
+```
 
 ## 1. `v0.15.0` method
 
@@ -192,10 +247,11 @@ EXL3 `4.17` routed experts are `15.15 GiB` (needing `--moe-host-gb 16` on Pro B5
 
 | Family (`model_type`) | Formats |
 |---|---|
+| Meta Muse Glimmer 1.5 (`30B`, `muse_glimmer`) | Native `INT4` QAT `W4A8` (`gs=256`) + EXL3 `mul1` + BF16, 50L GPU Vision, `DFlash-2 K=1..15`, `1M` Q4 KV, `--tp 2`, `--pp auto` |
 | Mistral 5 / NemoChonk (`Nano 95B-A7B`, `Flash 422B-A24B`) | Native MXFP4 + FP8 dense, Depth-3 MoE MTP, `--tp 2`, `--pp auto` (`1..8+` GPUs), `--ep 2` |
 | DeepSeek-V4.1-Flash (`748B`/`763B`), GLM-5.3-Flash (`318B`) | EXL3 `mul1` + native FP8/MXFP4, DSpark / Layer-45 MTP, `--pp auto`, `--ep 2` |
 | Qwen4-35B-A3B (`qwen4_moe`) | EXL3 `mul1`, XeBit3 / 4.3 / 4.9 / 6.1 / 8.6, `--tp`, `--max-concurrent`, MoE cache |
-| Qwen3.5 / 3.8 hybrid, Gemma-4 (12B, 26B-A4B), NemotronH, Llama / Qwen dense, Inkling-2 | EXL3 `mul1` and/or XeBit4 / native formats per family |
+| Qwen3.5 / 3.8 hybrid, Gemma-4 (12B, 26B-A4B), NemotronH / Cascade-3 (native XML tools), Llama / Qwen dense, Inkling-2 | EXL3 `mul1` and/or XeBit4 / native formats per family |
 
 Not supported (fail closed): GGUF (use `llama.cpp`), FP8 / AWQ / EXL2 / GPTQ-G128 and non-`mul1` EXL3 (use `vLLM XPU`). Kernel binaries are distributed via GitHub Releases (`KERNEL_PACK_VERSION` and `KERNELS_SHA256` in `install.sh`) or built with `bash kernels/build_all.sh`.
 

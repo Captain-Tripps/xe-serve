@@ -1134,7 +1134,7 @@ def check_doc_cli_flags_and_env():
             if not m:
                 continue
             prefix = cmd[:m.start()]
-            if re.search(r'--bin\s+\S*$', prefix) or "xe_release_bench.py" in prefix:
+            if re.search(r'--(?:bin|engine)\s+\S*$', prefix) or "xe_release_bench.py" in prefix or "xecores-runner.py" in prefix:
                 continue
             tail = re.split(r'\s(?:&&|\|\||;)\s|`', m.group(1))[0]
             for fl in re.findall(r'(?<![\w-])--([a-z0-9][a-z0-9-]*)', tail):
