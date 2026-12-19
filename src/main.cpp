@@ -7294,8 +7294,8 @@ using NcLineageCache = xe2::LineagePrefixCache<xe2::NemoChonkPipeline::PrefixSna
 using MuseLineageCache = xe2::LineagePrefixCache<xe2::MuseGlimmerPipeline::PrefixSnap>;
 
 // Several NemoChonk requests on one engine (--max-concurrent N): every request gets a slot with its own KV, recurrent and
-// MTP state and its own prefix cache. One request at a time holds the engine; it hands it over in arrival order between
-// decode rounds and between prompt segments, so a long prompt or answer does not block the others.
+// MTP state and its own prefix cache. Requests that write at the same time compute their next tokens in one shared step;
+// a request that writes alone uses MTP. Prompts hold the engine alone, in segments, and let the writers run in between.
 class NemoChonkSlotPool {
 public:
     NemoChonkSlotPool(xe2::NemoChonkPipeline& pipe, int slots, bool cache_on, uint64_t cache_bytes_per_slot) : pipe_(pipe) {
@@ -7322,15 +7322,15 @@ public:
             p_.slots_[(size_t)slot_]->busy = true;
             ++p_.wait_serving_;
             p_.cv_.notify_all();
-            p_.lock_engine(lk);
-            p_.pipe_.activate_slot(slot_);
+            hold_locked(lk);
         }
         ~Turn() {
             std::lock_guard<std::mutex> lk(p_.mu_);
             auto& s = *p_.slots_[(size_t)slot_];
             s.busy = false;
             s.last_used = ++p_.clock_;
-            p_.engine_busy_ = false;
+            if (writer_) --p_.writers_;
+            if (held_) p_.engine_busy_ = false;
             p_.cv_.notify_all();
         }
         Turn(const Turn&) = delete;
@@ -7338,23 +7338,93 @@ public:
         // Lets every waiting request take its turn first. Only between whole engine calls.
         void yield() {
             std::unique_lock<std::mutex> lk(p_.mu_);
-            if (p_.engine_next_ == p_.engine_serving_) return; // nobody waits
-            p_.engine_busy_ = false;
-            p_.cv_.notify_all();
-            p_.lock_engine(lk);
-            p_.pipe_.activate_slot(slot_);
+            if (held_ && p_.engine_next_ == p_.engine_serving_) return; // nobody waits
+            let_go_locked();
+            hold_locked(lk);
         }
-        bool others_waiting() const {
+        // Between prompt segments: the writers get some steps before the prompt goes on.
+        void yield_prompt() {
+            std::unique_lock<std::mutex> lk(p_.mu_);
+            if (p_.writers_ > 0) {
+                let_go_locked();
+                const uint64_t until = p_.rounds_ + 16;
+                p_.cv_.wait_for(lk, std::chrono::milliseconds(400), [&] { return p_.writers_ == 0 || p_.rounds_ >= until; });
+            } else if (p_.engine_next_ == p_.engine_serving_) {
+                return;
+            }
+            let_go_locked();
+            hold_locked(lk);
+        }
+        bool contended() const {
             std::lock_guard<std::mutex> lk(p_.mu_);
-            return p_.engine_next_ != p_.engine_serving_;
+            return p_.writers_ > 0 || p_.engine_next_ != p_.engine_serving_;
+        }
+        // Writing phase of a request whose sampling needs only the top rows.
+        void start_writing() {
+            std::lock_guard<std::mutex> lk(p_.mu_);
+            writer_ = true;
+            ++p_.writers_;
+        }
+        void stop_writing() {
+            std::lock_guard<std::mutex> lk(p_.mu_);
+            if (writer_) --p_.writers_;
+            writer_ = false;
+            p_.cv_.notify_all();
+        }
+        // Start of a round. True: this request writes alone and holds the engine. False: use step().
+        bool alone() {
+            std::unique_lock<std::mutex> lk(p_.mu_);
+            if (writer_ && p_.writers_ > 1) {
+                let_go_locked();
+                return false;
+            }
+            ++p_.rounds_;
+            p_.cv_.notify_all();
+            if (held_ && p_.engine_next_ == p_.engine_serving_) return true;
+            let_go_locked();
+            hold_locked(lk);
+            return true;
+        }
+        // Next token of this request, computed together with the other writers' next tokens.
+        void step(int token, int pos, xe2::NemoChonkTopKRow& out) {
+            std::unique_lock<std::mutex> lk(p_.mu_);
+            let_go_locked();
+            StepReq rq;
+            rq.row = {slot_, (int32_t)token, pos};
+            p_.pending_.push_back(&rq);
+            p_.cv_.notify_all();
+            // A writer whose client reads slowly must not hold up the others for long.
+            const auto latest = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+            while (!rq.done) {
+                const bool first = !p_.stepping_ && !p_.pending_.empty() && p_.pending_.front() == &rq;
+                if (!first) {
+                    p_.cv_.wait(lk);
+                } else if ((int)p_.pending_.size() < p_.writers_ && std::chrono::steady_clock::now() < latest) {
+                    p_.cv_.wait_until(lk, latest);
+                } else {
+                    p_.run_step_locked(lk);
+                }
+            }
+            if (rq.error) std::rethrow_exception(rq.error);
+            out = rq.out;
         }
         bool cancelled() const { return cancelled_; }
         NcLineageCache* cache() { return &p_.slots_[(size_t)slot_]->cache; }
 
     private:
+        void let_go_locked() {
+            if (!held_) return;
+            held_ = p_.engine_busy_ = false;
+            p_.cv_.notify_all();
+        }
+        void hold_locked(std::unique_lock<std::mutex>& lk) {
+            p_.lock_engine(lk);
+            held_ = true;
+            p_.pipe_.activate_slot(slot_);
+        }
         NemoChonkSlotPool& p_;
         int slot_ = -1;
-        bool cancelled_ = false;
+        bool cancelled_ = false, held_ = false, writer_ = false;
     };
     uint64_t cache_bytes() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -7364,6 +7434,38 @@ public:
     }
 
 private:
+    struct StepReq {
+        xe2::NemoChonkSlotRow row;
+        xe2::NemoChonkTopKRow out;
+        std::exception_ptr error;
+        bool done = false;
+    };
+    void run_step_locked(std::unique_lock<std::mutex>& lk) {
+        stepping_ = true;
+        lock_engine(lk);
+        std::vector<StepReq*> reqs;
+        reqs.swap(pending_);
+        lk.unlock();
+        std::vector<xe2::NemoChonkSlotRow> rows;
+        std::vector<xe2::NemoChonkTopKRow> out;
+        for (auto* r : reqs) rows.push_back(r->row);
+        std::exception_ptr error;
+        try {
+            pipe_.forward_slots_topk(rows, out);
+            if (out.size() != rows.size()) throw std::logic_error("nemochonk: shared step returned the wrong number of rows");
+        } catch (...) {
+            error = std::current_exception();
+        }
+        lk.lock();
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            if (error) reqs[i]->error = error;
+            else reqs[i]->out = out[i];
+            reqs[i]->done = true;
+        }
+        ++rounds_;
+        stepping_ = engine_busy_ = false;
+        cv_.notify_all();
+    }
     bool free_slot_locked() const {
         for (auto& s : slots_) if (!s->busy) return true;
         return false;
@@ -7394,6 +7496,10 @@ private:
     std::vector<std::unique_ptr<Slot>> slots_;
     uint64_t wait_next_ = 0, wait_serving_ = 0, engine_next_ = 0, engine_serving_ = 0, clock_ = 0;
     bool engine_busy_ = false;
+    std::vector<StepReq*> pending_;
+    int writers_ = 0;
+    bool stepping_ = false;
+    uint64_t rounds_ = 0;
 };
 
 // Mistral 5 / NemoChonk session (Nano 95B-A7B & Flash 422B-A24B): lineage prefix cache + Depth-3 MoE MTP
@@ -7459,6 +7565,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             pc_res = PrefixCacheResult::Snapshot;
         }
     }
+    // Nothing reused: the recurrent state still belongs to the previous conversation.
+    if (cached_tokens == 0) pipe.reset();
 
     const std::vector<int32_t> p32(prompt.begin(), prompt.end());
     auto abort_cb = [&]() { return io.should_abort(); };
@@ -7470,14 +7578,14 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     auto run_shared_segs = [&](int target_pos) -> bool {
         constexpr int kSeg = 8192;
         while (turn && target_pos - cur_pos > kSeg + kSeg / 2) {
-            turn->yield();
-            if (!turn->others_waiting()) break;
+            turn->yield_prompt();
+            if (!turn->contended()) break;
             std::vector<int32_t> sub(p32.begin(), p32.begin() + cur_pos + kSeg);
             const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, want_mtp, abort_cb, /*skip_output=*/true);
             if (rc < 0 && io.should_abort()) return false;
             cur_pos += kSeg;
         }
-        if (turn) turn->yield();
+        if (turn) turn->yield_prompt();
         return true;
     };
     auto run_checkpoint_seg = [&](int target_pos) -> bool {
@@ -7563,12 +7671,27 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         const float thresh = std::max(cutoff, mx + sp.temperature * std::log(sp.min_p));
         return row.tail_bound < thresh;
     };
+    const bool shares_steps = turn && (gpu_topk_eligible ? (sp.top_k > 0 && sp.top_k <= xe2::NemoChonkTopKRow::kShardK)
+                                                         : (!do_sample && !io.thinking_budget));
+    if (shares_steps) turn->start_writing();
+    bool shared_round = false;  // this round computes its token together with other requests
+    auto start_round = [&] {
+        if (shares_steps) shared_round = !turn->alone();
+        else if (turn) turn->yield();
+    };
+    xe2::NemoChonkTopKRow shared_row;
+    auto shared_token = [&](int token, int at) {
+        turn->step(token, at, shared_row);
+        return do_sample ? sampler.sample_from_topk(shared_row.val, shared_row.idx, shared_row.count, sp) : shared_row.idx[0];
+    };
     if (spec_on) {
         struct Target {
             xe2::NemoChonkPipeline& p;
             std::vector<int>& kv;
+            std::function<int(int, int)> shared;  // set while the round is shared
+            const bool& shared_round;
             int forward(const std::vector<int32_t>& t, int at, std::vector<float>* l, bool all) {
-                const int r = p.forward(t, at, l, all);
+                const int r = shared_round && t.size() == 1 && !l ? shared(t[0], at) : p.forward(t, at, l, all);
                 kv.resize((size_t)at);
                 for (int32_t id : t) kv.push_back((int)id);
                 return r;
@@ -7577,7 +7700,14 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                 p.rollback(keep);
                 if (keep >= 0 && (size_t)keep < kv.size()) kv.resize((size_t)keep);
             }
-        } target{pipe, kv_tokens};
+        } target{pipe, kv_tokens, shared_token, shared_round};
+        struct Drafter {
+            xe2::NemoChonkPipeline& p;
+            const bool& shared_round;
+            int mtp_propose(const std::vector<int32_t>& hist, int at, int k, std::vector<int32_t>& out) {
+                return shared_round ? 0 : p.mtp_propose(hist, at, k, out);
+            }
+        } drafter{pipe, shared_round};
         xe2::Glm5SpecConfig cfg;
         cfg.plan = plan;
         cfg.max_tokens = max_tokens;
@@ -7586,7 +7716,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         cfg.greedy = !do_sample;
         cfg.eos = &eos_ids;
         cfg.abort = [&]() {  // once per round, between whole engine calls
-            if (turn) turn->yield();
+            start_round();
             return io.should_abort();
         };
         auto pick = [&](const float* row) { return sampler.sample_one(row, vocab, sp); };
@@ -7602,6 +7732,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                 cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int p, int k_req,
                                            std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
                                            std::vector<std::vector<float>>& q_probs) {
+                    if (shared_round) return 0;
                     auto sample_tk = [&](const xe2::NemoChonkTopKRow& row, std::vector<int>& ids, std::vector<float>& probs) {
                         if (topk_row_is_exact(row)) {
                             return sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
@@ -7613,6 +7744,12 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                     return pipe.mtp_propose_sampled_topk(hist, p, k_req, sample_tk, out_d, q_ids, q_probs);
                 };
                 cfg.serial_sample_fast = [&](const std::vector<int32_t>& t, int at) -> int {
+                    if (shared_round) {
+                        const int next = shared_token(t[0], at);
+                        kv_tokens.resize((size_t)at);
+                        kv_tokens.push_back((int)t[0]);
+                        return next;
+                    }
                     std::vector<xe2::NemoChonkTopKRow> rows;
                     pipe.forward_topk(t, at, false, rows);
                     kv_tokens.resize((size_t)at);
@@ -7688,15 +7825,18 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                 return sampler.verify_draft_token_dist(row, vocab, draft_tok, q_ids, q_probs, n_q, sp, repl);
             };
         }
-        spec_stats = xe2::glm5_spec_decode(target, pipe, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
+        spec_stats = xe2::glm5_spec_decode(target, drafter, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
         steps = (int)spec_stats.steps();
     } else {
         std::vector<xe2::NemoChonkTopKRow> tk_rows;
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
-            if (turn) turn->yield();
+            start_round();
             if (io.should_abort()) { hit_eos = true; break; }
             const int prev = tok;
-            if (gpu_topk_eligible) {
+            if (shared_round) {
+                tok = shared_token(tok, pos);
+                kv_tokens.push_back(prev);
+            } else if (gpu_topk_eligible) {
                 pipe.forward_topk({(int32_t)tok}, pos, false, tk_rows);
                 kv_tokens.push_back(prev);
                 if (!tk_rows.empty() && topk_row_is_exact(tk_rows[0])) {
@@ -7719,6 +7859,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
+    if (shares_steps) turn->stop_writing();
     if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
         prefix_cache->set_live(std::move(kv_tokens), want_mtp);
         cache_committed = true;
@@ -11410,7 +11551,7 @@ static int run_main(int argc, char** original_argv) {
                 NemoChonkSlotPool slot_pool(pipe, max_concurrent, prefix_cache_enabled, nc_pc_budget);
                 hc.prefix_cache = prefix_cache_enabled;
                 hc.prefix_cache_bytes = [&slot_pool] { return slot_pool.cache_bytes(); };
-                std::printf("[slots] %d sequences share the engine in turns; prefix cache %s, %llu MiB checkpoints per slot\n",
+                std::printf("[slots] %d requests at once, shared decode steps; prefix cache %s, %llu MiB checkpoints per slot\n",
                             max_concurrent, prefix_cache_enabled ? "on" : "off", (unsigned long long)(nc_pc_budget >> 20));
                 return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;

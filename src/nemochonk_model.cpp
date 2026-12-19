@@ -1603,6 +1603,39 @@ struct NemoChonkModel::Impl {
         seq_load(seqs[(size_t)slot]);
         active_seq = slot;
     }
+    // One decode step for several sequences: linear layers, experts and head run on all rows together, recurrent state,
+    // KV cache and attention per sequence.
+    void forward_slots(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows) {
+        if (rows.empty() || (int)rows.size() > kNemoChonkMaxSlotRows || seqs.size() < 2) {
+            throw std::runtime_error("NemoChonk: shared step needs 1..4 rows and several slots");
+        }
+        std::vector<int32_t> toks;
+        int top = 0;
+        uint32_t used = 0;
+        seq_store(seqs[(size_t)active_seq]);
+        for (const auto& r : rows) {
+            if (r.slot < 0 || r.slot >= (int)seqs.size() || (used & (1u << r.slot)) || r.pos < 1) {
+                throw std::runtime_error("NemoChonk: shared step got an invalid row");
+            }
+            used |= 1u << r.slot;
+            SeqState& q = seqs[(size_t)r.slot];
+            if (q.verify_pending_commit) {
+                if (opt.rollback && q.bak_valid && q.verify_len > 0) {
+                    q.gdp_cur_slot = (q.gdp_cur_slot + q.verify_len) % GdpWeights::kStateRingSlots;
+                }
+                q.verify_pending_commit = q.bak_valid = false;
+            }
+            q.verify_len = 0;
+            if (q.cur_pos != r.pos) throw std::runtime_error("NemoChonk: shared step is out of step with its sequence");
+            toks.push_back(r.token);
+            top = std::max(top, r.pos);
+        }
+        const int M = (int)rows.size();
+        if (top + M > opt.max_seq_len) top = opt.max_seq_len - M;  // only a bound here, every row has its own position
+        forward_stage(toks, top, nullptr, nullptr, /*all_logits=*/true, false, nullptr, OutputMode::TopK, nullptr, nullptr,
+                      &out_rows, &rows);
+        seq_load(seqs[(size_t)active_seq]);
+    }
     // Called once after the first slot's state exists and before the expert tier takes the remaining VRAM.
     void alloc_slots() {
         const size_t ring = opt.rollback ? (size_t)GdpWeights::kStateRingSlots : 1ULL;
@@ -2493,26 +2526,38 @@ struct NemoChonkModel::Impl {
         }
     }
 
+    // With `row`, runs only the part between the two batched projections for one row that belongs to its own sequence.
+    struct DsaRow {
+        int index;
+        void *kv, *idx_k, *idx_sc;
+    };
     void run_dsa(DsaWeights& dsa, void* x_norm, void* out_buf, int M, int start_pos, bool fp8_kv, int topk,
-                 int ts_layer = -2, bool defer_ar = false) {
+                 int ts_layer = -2, bool defer_ar = false, const DsaRow* row = nullptr) {
         const int D = cfg.dim;
         const int H = local_dsa_heads();
         const int H256 = H * cfg.head_dim;
         const int qkv_stride = H256 + 512;
         const int seq_len = start_pos + M;
+        const size_t r0 = row ? (size_t)row->index : 0ULL;
+        void* qkv_p = static_cast<uint8_t*>(s_dsa_qkv) + r0 * (size_t)qkv_stride * 2;
+        void* kw_p = s_idx_kw;
+        void* attn_p = static_cast<uint8_t*>(s_dsa_attn) + r0 * (size_t)H256 * 2;
+        void* const kv_c = row ? row->kv : dsa.kv_cache;
+        void* const idx_k_c = row ? row->idx_k : dsa.idx_k_fp8;
+        void* const idx_sc_c = row ? row->idx_sc : dsa.idx_k_sc;
 
         // 1. Fused QKV projection -> [M, H*256 + 256 + 256]
-        run_linear(dsa.wqkv, x_norm, s_dsa_qkv, M, D, qkv_stride, 0, false, ts_layer, "dsa_wqkv");
+        if (!row) run_linear(dsa.wqkv, x_norm, qkv_p, M, D, qkv_stride, 0, false, ts_layer, "dsa_wqkv");
 
         // 2. Store K & V into KV cache
         void* pos_p = active_pos_dev ? active_pos_dev : dev_null_pos_buf;
         if (fp8_kv) {
             rt->launch(k_dsa_kv_store_fp8, (uint32_t)M, 4, 1, 128, 1, 1,
-                       s_dsa_qkv, s_dsa_qkv, dsa.kv_cache, start_pos,
+                       qkv_p, qkv_p, kv_c, start_pos,
                        qkv_stride, H256, qkv_stride, H256 + 256, pos_p);
         } else {
             rt->launch(k_dsa_kv_store_bf16, (uint32_t)M, 1, 1, 256, 1, 1,
-                       s_dsa_qkv, s_dsa_qkv, dsa.kv_cache, start_pos,
+                       qkv_p, qkv_p, kv_c, start_pos,
                        qkv_stride, H256, qkv_stride, H256 + 256, pos_p);
         }
 
@@ -2520,9 +2565,9 @@ struct NemoChonkModel::Impl {
         const int n_idx_heads = dsa.idx_wq_b.N / 128;
         const int kw_stride = 128 + n_idx_heads;
         if (dsa.has_indexer) {
-            run_linear(dsa.idx_wk_wproj, x_norm, s_idx_kw, M, D, kw_stride, 0, false);
+            run_linear(dsa.idx_wk_wproj, x_norm, kw_p, M, D, kw_stride, 0, false);
             rt->launch(k_dsa_idx_k_store_fp8, (uint32_t)M, 1, 1, 128, 1, 1,
-                       s_idx_kw, dsa.idx_k_ln_w, dsa.idx_k_ln_b, dsa.idx_k_fp8, dsa.idx_k_sc,
+                       kw_p, dsa.idx_k_ln_w, dsa.idx_k_ln_b, idx_k_c, idx_sc_c,
                        start_pos, kw_stride, cfg.dsa_norm_eps, pos_p);
         }
 
@@ -2535,7 +2580,7 @@ struct NemoChonkModel::Impl {
         const int sparse_m = M - dense_m;
         if (is_sparse && sparse_m > 0) {
             void* x_sp = static_cast<uint8_t*>(x_norm) + (size_t)dense_m * (size_t)D * 2;
-            void* kw_sp = static_cast<uint8_t*>(s_idx_kw) + (size_t)dense_m * (size_t)kw_stride * 2;
+            void* kw_sp = static_cast<uint8_t*>(kw_p) + (size_t)dense_m * (size_t)kw_stride * 2;
             rt->launch(k_layernorm, (uint32_t)sparse_m, 1, 1, 256, 1, 1,
                        x_sp, dsa.idx_q_ln_w, dsa.idx_q_ln_b, s_idx_q_in, D, cfg.dsa_norm_eps);
             run_linear(dsa.idx_wq_b, s_idx_q_in, s_idx_q, sparse_m, D, n_idx_heads * 128, 0, false);
@@ -2552,11 +2597,11 @@ struct NemoChonkModel::Impl {
                 void* tk_ptr = static_cast<uint8_t*>(s_idx_topk) + (size_t)(dense_m + m0) * (size_t)topk * 4;
                 if ((n_idx_heads % 4 == 0) && nm >= 8 && !env_flag_on("XE_NC_NO_IDX_XMX")) {
                     rt->launch(k_dsa_idx_score_fp8_xmx, score_gx, (uint32_t)((nm + 15) / 16), 1, 128, 1, 1,
-                               q_ptr, w_ptr, dsa.idx_k_fp8, dsa.idx_k_sc, s_idx_scores,
+                               q_ptr, w_ptr, idx_k_c, idx_sc_c, s_idx_scores,
                                nm, start_pos + dense_m + m0, seq_len, n_idx_heads);
                 } else {
                     rt->launch(k_dsa_idx_score_fp8, score_gx, (uint32_t)nm, 1, 128, 1, 1,
-                               q_ptr, w_ptr, dsa.idx_k_fp8, dsa.idx_k_sc, s_idx_scores,
+                               q_ptr, w_ptr, idx_k_c, idx_sc_c, s_idx_scores,
                                start_pos + dense_m + m0, seq_len, n_idx_heads, pos_p);
                 }
                 if (nm <= 16 && seq_len >= 24576 && s_idx_hist != nullptr && !env_flag_on("XE_NC_SINGLE_TOPK")) {
@@ -2584,63 +2629,64 @@ struct NemoChonkModel::Impl {
             const int n_splits = std::max(1, (max_steps + kSplitKChunk - 1) / kSplitKChunk);
             if (fp8_kv) {
                 rt->launch(k_dsa_attn_fp8_splitk, (uint32_t)((H + 3) / 4), (uint32_t)M, (uint32_t)n_splits, 64, 1, 1,
-                           s_dsa_qkv, dsa.kv_cache, s_idx_topk, s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out,
+                           qkv_p, kv_c, s_idx_topk, s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out,
                            start_pos, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale, n_splits, pos_p);
             } else {
                 rt->launch(k_dsa_attn_bf16_splitk, (uint32_t)((H + 3) / 4), (uint32_t)M, (uint32_t)n_splits, 64, 1, 1,
-                           s_dsa_qkv, dsa.kv_cache, s_idx_topk, s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out,
+                           qkv_p, kv_c, s_idx_topk, s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out,
                            start_pos, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale, n_splits, pos_p);
             }
             rt->launch(k_dsa_splitk_reduce, (uint32_t)H, (uint32_t)M, 1, 64, 1, 1,
-                       s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out, s_dsa_attn, H, n_splits);
+                       s_dsa_part_max, s_dsa_part_sum, s_dsa_part_out, attn_p, H, n_splits);
         } else if (fp8_kv && !is_sparse && (H % 8 == 0)) {
             if (s_w_bf16 != nullptr && (size_t)seq_len * 512ULL <= s_w_bf16_elems && !env_flag_on("XE_NC_NO_KV_DEQUANT")) {
                 rt->launch(k_dsa_kv_dequant_bf16, (uint32_t)seq_len, 1, 1, 64, 1, 1,
-                           dsa.kv_cache, s_w_bf16, seq_len);
+                           kv_c, s_w_bf16, seq_len);
                 rt->launch(k_dsa_attn_bf16_xmx_m4, (uint32_t)(H / 8), (uint32_t)((M + 3) / 4), 1, 128, 1, 1,
-                           s_dsa_qkv, s_w_bf16, s_dsa_attn, M, start_pos, H, qkv_stride, attn_scale);
+                           qkv_p, s_w_bf16, attn_p, M, start_pos, H, qkv_stride, attn_scale);
             } else {
                 rt->launch(k_dsa_attn_fp8_xmx_m4, (uint32_t)(H / 8), (uint32_t)((M + 3) / 4), 1, 128, 1, 1,
-                           s_dsa_qkv, dsa.kv_cache, s_dsa_attn, M, start_pos, H, qkv_stride, attn_scale);
+                           qkv_p, kv_c, attn_p, M, start_pos, H, qkv_stride, attn_scale);
             }
         } else if (fp8_kv && (H % 8 == 0)) {
             const bool use_deq_kv = (s_w_bf16 != nullptr && (size_t)seq_len * 512ULL <= s_w_bf16_elems && !env_flag_on("XE_NC_NO_KV_DEQUANT"));
             if (use_deq_kv) {
                 rt->launch(k_dsa_kv_dequant_bf16, (uint32_t)seq_len, 1, 1, 64, 1, 1,
-                           dsa.kv_cache, s_w_bf16, seq_len);
+                           kv_c, s_w_bf16, seq_len);
             }
             if (dense_m > 0) {
                 if (use_deq_kv) {
                     rt->launch(k_dsa_attn_bf16_xmx_m4, (uint32_t)(H / 8), (uint32_t)((dense_m + 3) / 4), 1, 128, 1, 1,
-                               s_dsa_qkv, s_w_bf16, s_dsa_attn, dense_m, start_pos, H, qkv_stride, attn_scale);
+                               qkv_p, s_w_bf16, attn_p, dense_m, start_pos, H, qkv_stride, attn_scale);
                 } else {
                     rt->launch(k_dsa_attn_fp8_xmx_m4, (uint32_t)(H / 8), (uint32_t)((dense_m + 3) / 4), 1, 128, 1, 1,
-                               s_dsa_qkv, dsa.kv_cache, s_dsa_attn, dense_m, start_pos, H, qkv_stride, attn_scale);
+                               qkv_p, kv_c, attn_p, dense_m, start_pos, H, qkv_stride, attn_scale);
                 }
             }
             if (sparse_m > 0) {
-                void* q_sp = static_cast<uint8_t*>(s_dsa_qkv) + (size_t)dense_m * (size_t)qkv_stride * 2;
+                void* q_sp = static_cast<uint8_t*>(qkv_p) + (size_t)dense_m * (size_t)qkv_stride * 2;
                 void* tk_sp = static_cast<uint8_t*>(s_idx_topk) + (size_t)dense_m * (size_t)topk * 4;
-                void* o_sp = static_cast<uint8_t*>(s_dsa_attn) + (size_t)dense_m * (size_t)H256 * 2;
+                void* o_sp = static_cast<uint8_t*>(attn_p) + (size_t)dense_m * (size_t)H256 * 2;
                 if (use_deq_kv) {
                     rt->launch(k_dsa_attn_bf16_xmx, (uint32_t)(H / 8), (uint32_t)sparse_m, 1, 128, 1, 1,
                                q_sp, s_w_bf16, tk_sp, o_sp,
                                start_pos + dense_m, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale);
                 } else {
                     rt->launch(k_dsa_attn_fp8_xmx, (uint32_t)(H / 8), (uint32_t)sparse_m, 1, 64, 1, 1,
-                               q_sp, dsa.kv_cache, tk_sp, o_sp,
+                               q_sp, kv_c, tk_sp, o_sp,
                                start_pos + dense_m, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale);
                 }
             }
         } else {
             ze_kernel_handle_t k_attn = fp8_kv ? k_dsa_attn_fp8 : k_dsa_attn_bf16;
             rt->launch(k_attn, (uint32_t)((H + 3) / 4), (uint32_t)M, 1, 64, 1, 1,
-                       s_dsa_qkv, dsa.kv_cache, s_idx_topk, s_dsa_attn,
+                       qkv_p, kv_c, s_idx_topk, attn_p,
                        start_pos, H, qkv_stride, topk, is_sparse ? 1 : 0, attn_scale);
         }
 
         // 6. Output projection (+ TP-2 AllReduce unless deferred to fused AR+wide_write_read!)
-        run_linear(dsa.wo, s_dsa_attn, out_buf, M, H256, D, 0, false, ts_layer, "dsa_wo");
+        if (row) return;
+        run_linear(dsa.wo, attn_p, out_buf, M, H256, D, 0, false, ts_layer, "dsa_wo");
         if (tp_size() > 1 && !defer_ar) {
             tp2_allreduce_bf16(M, D, out_buf);
         }
@@ -4097,7 +4143,8 @@ struct NemoChonkModel::Impl {
                       OutputMode out_mode = OutputMode::Normal,
                       std::vector<int>* out_argmax_toks = nullptr,
                       std::vector<float>* out_argmax_vals = nullptr,
-                      std::vector<NemoChonkTopKRow>* out_topk = nullptr) {
+                      std::vector<NemoChonkTopKRow>* out_topk = nullptr,
+                      const std::vector<NemoChonkSlotRow>* slot_rows = nullptr) {
         const int M = (int)tokens.size();
         if (M <= 0) throw std::runtime_error("NemoChonk: empty token batch");
         if (start_pos < 0 || start_pos + M > opt.max_seq_len) {
@@ -4106,14 +4153,15 @@ struct NemoChonkModel::Impl {
         }
 
         // Commit any previous full-accept verify slot in O(1) before running next step!
-        commit_pending_verify_if_needed();
+        // slot_rows: every row is the next token of its own sequence (start_pos is only the largest position).
+        if (!slot_rows) commit_pending_verify_if_needed();
 
         // Snapshot GDP/conv state before multi-token verify pass via zero-copy 5-slot ring!
-        const bool do_verify_snap = opt.rollback && M > 1 && M <= GdpWeights::kVerifySnapCap && start_pos > 0;
+        const bool do_verify_snap = !slot_rows && opt.rollback && M > 1 && M <= GdpWeights::kVerifySnapCap && start_pos > 0;
         if (do_verify_snap) {
             snapshot_verify_state();
             verify_len = M;
-        } else {
+        } else if (!slot_rows) {
             verify_len = 0;
         }
         ensure_scratch(M);
@@ -4134,7 +4182,7 @@ struct NemoChonkModel::Impl {
 
         // Recorded L0 Command-List Replay for 100%-resident decode/verify (M = 1..4):
         // Collapses ~600 eager Level-Zero launches/step into ONE zeCommandQueueExecuteCommandLists call (-2.0..2.5 ms/step)!
-        const bool is_prefill_chunk = mtp.loaded && (M > 1) && (start_pos == 0 || mtp.synced_pos == start_pos - 1);
+        const bool is_prefill_chunk = !slot_rows && mtp.loaded && (M > 1) && (start_pos == 0 || mtp.synced_pos == start_pos - 1);
         const bool can_replay = !env_flag_on("XE_NC_GRAPH_REPLAY") ? false : true && !do_ts &&
                                 bb == 0 && be == cfg.num_blocks() &&
                                 M >= 1 && M <= kMaxVerify && start_pos > 0 &&
@@ -4299,8 +4347,23 @@ struct NemoChonkModel::Impl {
 
                 void* live_c = gdp_live_c(g);
                 void* live_s = gdp_live_s(g);
+                for (int r = 0; slot_rows && r < M; ++r) {
+                    const SeqState& q = seqs[(size_t)(*slot_rows)[(size_t)r].slot];
+                    const size_t s_b = (size_t)Hv * 64 * 128 * sizeof(float), c_b = 3ULL * (size_t)QKV * 2;
+                    void* q_s = static_cast<uint8_t*>(q.blk[bi][0]) + (size_t)q.gdp_cur_slot * s_b;
+                    void* q_c = static_cast<uint8_t*>(q.blk[bi][1]) + (size_t)q.gdp_cur_slot * c_b;
+                    void* in_r = static_cast<uint8_t*>(s_gdp_qkvg) + (size_t)r * (size_t)qkvg_stride * 2;
+                    void* conv_r = static_cast<uint8_t*>(s_gdp_conv) + (size_t)r * (size_t)QKV * 2;
+                    void* o_r = static_cast<uint8_t*>(s_gdp_o) + (size_t)r * (size_t)GO * 2;
+                    rt->launch(k_gdp_conv_silu, (uint32_t)((QKV + 255) / 256), 1, 1, 256, 1, 1,
+                               in_r, g.qkv_conv_w, q_c, q_c, conv_r, 1, QKV, qkvg_stride, 1, 1, 0);
+                    rt->launch(k_gdp_recur_h3, (uint32_t)(Hv * 8), 1, 1, 32, 1, 1,
+                               conv_r, in_r, g.a_log, g.dt_bias, q_s, q_s, o_r, 1, Hv, qkvg_stride, QKV + GO,
+                               cfg.gdp_has_decay_lower_bound ? 1 : 0, cfg.gdp_decay_lower_bound, 1, 0);
+                }
                 const int snap_code = do_verify_snap ? (((gdp_cur_slot + 1) % GdpWeights::kStateRingSlots) + 1) : 0;
-                if (M >= 16 && !do_verify_snap) {
+                if (slot_rows) {
+                } else if (M >= 16 && !do_verify_snap) {
                     rt->launch(k_gdp_conv_silu_prefill, (uint32_t)((((QKV + 7) / 8) + 127) / 128), (uint32_t)((M + 31) / 32), 1, 128, 1, 1,
                                s_gdp_qkvg, g.qkv_conv_w, live_c, s_gdp_conv, M, QKV, qkvg_stride, (start_pos > 0) ? 1 : 0);
                     rt->launch(k_gdp_conv_commit_ring, (uint32_t)((QKV + 255) / 256), 1, 1, 256, 1, 1,
@@ -4311,7 +4374,8 @@ struct NemoChonkModel::Impl {
                                M, QKV, qkvg_stride, (start_pos > 0) ? 1 : 0, do_verify_snap ? 0 : 1, snap_code);
                 }
 
-                if (use_wy_gdp) {
+                if (slot_rows) {
+                } else if (use_wy_gdp) {
                     const int n_chunks = (M + 15) / 16;
                     rt->launch(k_gdp_wy_prep_c16, (uint32_t)n_chunks, (uint32_t)Hv, 1, 96, 1, 1,
                                s_gdp_conv, s_gdp_qkvg, g.a_log, g.dt_bias,
@@ -4336,6 +4400,17 @@ struct NemoChonkModel::Impl {
                 if (tp_size() > 1 && !fuse_tp2_wide && !overlap_bcs_ar) {
                     tp2_allreduce_bf16(M, D, s_mixer_out);
                 }
+            } else if (slot_rows) {
+                const int H256 = local_dsa_heads() * cfg.head_dim;
+                run_linear(b.dsa.wqkv, s_x, s_dsa_qkv, M, D, H256 + 512, 0, false, sp.block_idx, "dsa_wqkv");
+                for (int r = 0; r < M; ++r) {
+                    const auto& sr = (*slot_rows)[(size_t)r];
+                    const auto& qb = seqs[(size_t)sr.slot].blk[bi];
+                    const DsaRow dr{r, qb[2], qb[3], qb[4]};
+                    run_dsa(b.dsa, static_cast<uint8_t*>(s_x) + (size_t)r * (size_t)D * 2, nullptr, 1, sr.pos,
+                            cfg.dsa_fp8_kv_cache, cfg.dsa_topk, sp.block_idx, false, &dr);
+                }
+                run_linear(b.dsa.wo, s_dsa_attn, s_mixer_out, M, H256, D, 0, false, sp.block_idx, "dsa_wo");
             } else {
                 run_dsa(b.dsa, s_x, s_mixer_out, M, start_pos, cfg.dsa_fp8_kv_cache, cfg.dsa_topk, sp.block_idx, fuse_tp2_wide || overlap_bcs_ar);
             }
@@ -4784,7 +4859,7 @@ struct NemoChonkModel::Impl {
             }
         }
 
-        cur_pos = start_pos + M;
+        if (!slot_rows) cur_pos = start_pos + M;
 
         // Intermediate pipeline stage hand-off
         if (be < cfg.num_blocks()) {
@@ -4826,8 +4901,22 @@ struct NemoChonkModel::Impl {
                        s_streams, final_read_logit, final_norm_w, s_x, D, cfg.norm_eps);
         }
 
+        for (int r = 0; slot_rows && r < M; ++r) {
+            SeqState& q = seqs[(size_t)(*slot_rows)[(size_t)r].slot];
+            const int p = (*slot_rows)[(size_t)r].pos;
+            q.cur_pos = p + 1;
+            if (!mtp.loaded) continue;
+            // Keep the run of hidden states without a gap, so that MTP can catch up when this sequence is alone again.
+            if (q.recent_h_start + q.recent_h_count != p || q.recent_h_count >= MtpRuntime::kRecentHCap) {
+                q.recent_h_start = p;
+                q.recent_h_count = 0;
+            }
+            rt->d2d(static_cast<uint8_t*>(q.mtp_p[3]) + (size_t)q.recent_h_count * (size_t)D * 2,
+                    static_cast<const uint8_t*>(s_x) + (size_t)r * (size_t)D * 2, (size_t)D * 2);
+            ++q.recent_h_count;
+        }
         // Save recent target post-norm hidden states for MTP (and keep MTP KV synced during prefill!)
-        if (mtp.loaded) {
+        if (mtp.loaded && !slot_rows) {
             const bool is_prefill_chunk = (M > 1) && (start_pos == 0 || mtp.synced_pos == start_pos - 1);
             if (is_prefill_chunk && tokens.size() == (size_t)M) {
                 // Save last row s_x[M-1] into mtp_h_cur_dev before run_mtp_forward reuses s_x
@@ -6644,6 +6733,10 @@ void NemoChonkModel::forward_topk(const std::vector<int32_t>& tokens, int start_
                                Impl::OutputMode::TopK, nullptr, nullptr, &out_rows);
 }
 
+void NemoChonkModel::forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows) {
+    impl_->forward_slots(rows, out_rows);
+}
+
 void NemoChonkModel::read_last_logits_row(int row, float* dst_shard) {
     impl_->read_last_logits_row(row, dst_shard);
 }
@@ -7581,6 +7674,11 @@ void NemoChonkPipeline::forward_topk(const std::vector<int32_t>& tokens, int pos
         (void)stages_[s]->forward_stage(tokens, pos, &io, nullptr, false, true, nullptr);
     }
     stages_.back()->forward_topk(tokens, pos, &io, all_rows, out_rows);
+}
+
+void NemoChonkPipeline::forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows) {
+    if (stages_.size() != 1 || tp_mode_ || ep_mode_) throw std::runtime_error("NemoChonk: shared steps need one GPU");
+    stages_[0]->forward_slots_topk(rows, out_rows);
 }
 
 void NemoChonkPipeline::read_last_logits_row(int row, std::vector<float>& out_row) {

@@ -62,6 +62,14 @@ struct NemoChonkValidateReport {
 
 // Exact GPU top-K readback row for fast zero-full-vocab-D2H sampling (greedy, top_k <= 64, or min_p certificate).
 // Every unreturned vocabulary logit is strictly <= tail_bound (max of shard kTopK-th logits).
+// Next token of one sequence slot for a shared decode step.
+struct NemoChonkSlotRow {
+    int slot = 0;
+    int32_t token = 0;
+    int pos = 0;
+};
+constexpr int kNemoChonkMaxSlotRows = 4;
+
 struct NemoChonkTopKRow {
     static constexpr int kShardK = 64;
     static constexpr int kMaxCand = 128; // 64 on 1 GPU, 128 on TP=2 (two 64-element shards)
@@ -122,6 +130,8 @@ public:
                                  const std::function<bool()>* abort_fn = nullptr);
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                              std::vector<int>& out_toks, std::vector<float>* out_vals = nullptr);
+    // One token for each of several sequence slots in one step; out_rows[i] belongs to rows[i].
+    void forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows);
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                       bool all_rows, std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, float* dst_shard);
@@ -241,6 +251,7 @@ public:
     int forward(const std::vector<int32_t>& tokens, int pos, std::vector<float>* logits = nullptr,
                 bool all_logits = false, bool skip_logits = false);
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int pos, std::vector<int>& out_toks);
+    void forward_slots_topk(const std::vector<NemoChonkSlotRow>& rows, std::vector<NemoChonkTopKRow>& out_rows);
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                       std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, std::vector<float>& out_row);
