@@ -845,6 +845,7 @@ struct PdExpectedModel {
     uint32_t hidden = 2048;
     uint32_t hc_dim = 8192;
     uint32_t max_seq = 131072;
+    uint32_t expected_gdn_state_dtype = 0xFFFFFFFFu; // 0xFFFFFFFFu = any valid PdStateDtype
 };
 
 // Prefill producer: emits a complete P4DX v1 chunked byte stream for a logical PdSnapshot.
@@ -934,6 +935,19 @@ public:
     const PdSnapshot& snapshot() const { return reassembled_; }
     uint64_t request_id() const { return request_id_; }
     uint32_t slot_epoch() const { return slot_epoch_; }
+    const std::array<uint8_t, 32>& last_digest() const { return last_digest_; }
+
+    // Streaming frame-by-frame API (shares all validation and fail-closed cleanup with ingest_stream).
+    void stream_begin() { reset(); }
+    PdErrorCode stream_push_frame(const PdHeader& hdr, std::span<const uint8_t> payload) {
+        if (ready_) return fail(PdErrorCode::UnexpectedSequence);
+        const PdErrorCode frc = apply_frame(hdr, payload);
+        return (frc == PdErrorCode::Ok) ? PdErrorCode::Ok : fail(frc);
+    }
+    PdErrorCode stream_finish() {
+        return ready_ ? PdErrorCode::Ok : fail(PdErrorCode::IncompleteSnapshot);
+    }
+    void stream_abort(PdErrorCode err = PdErrorCode::TruncatedFrame) { (void)fail(err); }
 
     PdErrorCode ingest_stream(std::span<const uint8_t> wire, bool allow_zero_crc_debug = false) {
         reset();
@@ -981,12 +995,14 @@ private:
         kv_acc_.clear();
         state_acc_.clear();
         reassembled_ = {};
+        last_digest_.fill(0);
     }
 
     PdErrorCode fail(PdErrorCode e) {
         kv_acc_.clear();
         state_acc_.clear();
         reassembled_ = {};
+        last_digest_.fill(0);
         started_ = false;
         ready_ = false;
         last_error_ = e;
@@ -1068,6 +1084,11 @@ private:
             if (ch.layer_id != 0xFFFFFFFFu && ch.layer_id >= expected_.n_layers) {
                 return PdErrorCode::OutOfBoundsChunk;
             }
+            if (ch.kind == static_cast<uint32_t>(PdStateKind::GdnSState) &&
+                expected_.expected_gdn_state_dtype != 0xFFFFFFFFu &&
+                ch.state_dtype != expected_.expected_gdn_state_dtype) {
+                return PdErrorCode::InvalidField;
+            }
             const auto key = std::make_pair(ch.kind, ch.layer_id);
             auto it = state_acc_.find(key);
             if (it == state_acc_.end()) {
@@ -1124,6 +1145,7 @@ private:
             if (std::memcmp(got_sha.data(), done.snapshot_sha256, 32) != 0) {
                 return PdErrorCode::DigestMismatch;
             }
+            last_digest_ = got_sha;
             ready_ = true;
             return PdErrorCode::Ok;
         }
@@ -1144,6 +1166,7 @@ private:
     std::map<std::pair<uint32_t, uint32_t>, KvAccum> kv_acc_;
     std::map<std::pair<uint32_t, uint32_t>, StateAccum> state_acc_;
     PdSnapshot reassembled_;
+    std::array<uint8_t, 32> last_digest_{};
 };
 
 } // namespace xe2

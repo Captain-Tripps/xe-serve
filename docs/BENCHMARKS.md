@@ -136,6 +136,8 @@ EXL3 `4.17` routed experts are `15.15 GiB` (needing `--moe-host-gb 16` on Pro B5
 | **2× B70** | `#155` `@sneakyjoe-agent`, `v0.15.0-rc.3` | EXL3 `5.13`: `1×` `124.37` / `123.91` (`11,283–11,353` 4K prefill) → `--tp 2` **`159.28`** (`+28%`), **`16,648`** 4K prefill (`+47%`); dual-card live `356K` serve (INT4 KV, Vision, DFlash-7): `327.8` cold / `305.6` warm (`165.4` warm single card) |
 | **2× B70** | `#77` `@jds1-ai`, `v0.14.0` | DFlash-7 `275.7` median · `266.7` `C=4` |
 | **2× B70** | `#153`, `v0.14.1`, third-party `xenithium-bench` quick suite, thinking off, **sampling not stated** | Cards on separate PCIe root complexes (host-staged `--tp 2`). XeBit4.9 `--max-concurrent 16`: `187` `C=1` · `448` `C=8` total. XeBit8.6 + DFlash-2 `K=7` (one slot): `369` `C=1`, `252` at `32K` depth. Field figures; not comparable with `xe_release_bench.py` rows |
+| **4× B70** | `#186` (anonymous) | **`--pp auto`, `109 GB` host RAM, `DeepSeek-V4.1-Flash 1214 EXL3 2.9bpw` + FP8 Engram (`--moe-host-gb 72`, real model-card sampling):** `22.9K` cold prefill **`642.9 tok/s`** (`495.6–642.9`) · warm decode **`37.8–51.4 tok/s`** (`20.6 tok/s` @ `22.9K`) |
+| **1× B65** | `#202` (anonymous, `32 GB` + `256 GB` DDR4 dual-socket) | **`Qwen4-35B-A3B XeBit6.1` + lossless BF16 PLE + `1207` MTP-K2** (5h40m `331K`-token production agent session, up to `219,648` input context in `262K` pool): **`160.87 tok/s`** cumulative MTP-K2 decode (`157.36 / 157.13 tok/s` at `131K` `C=1/C=4`; `172.95 / 172.76 tok/s` at `260K`, **`95.58%`** prefix-cache hit rate) |
 | **1× B65** | `#106` `@timnevits`, `v0.14.0` | `1,048,320` live `k8v4`: `2,960` prefill, `78.2` decode, `27.70 GiB`; DFlash-7 `228.3` |
 | **1× B60** | `#181` `@oasiszeng` (headless) | **EXL3 `4.17`** (`131K` INT8 / `k8v4` KV): **`6,491.3`** INT8 / **`5,996.1`** `k8v4` `19K` prefill · **`97.87`** serial / **`142.55`** MTP-K2 (`93.05` @ `19K`, `C=8` **`287.04 tok/s`**) · `--prefill-layer-slice 2` `p99` TBT **`137.5 → 16.8 ms`** |
 | **1× B60** | `#157`, `v0.15.0-rc.3` | **First native B60 EXL3** `3.65` (100% resident): `92.61` serial · `126.35` MTP-K2 · `6,494.8` `9.5K` prefill (INT8 KV) · `6,087.9` (`k8v4`) |
@@ -147,6 +149,8 @@ EXL3 `4.17` routed experts are `15.15 GiB` (needing `--moe-host-gb 16` on Pro B5
 | **1× B580** | `#148` `@vogeligor-oss`, `v0.15.0-rc.1/rc.2` | XeBit4.3: `85.23` serial · `114.17` MTP-K2 · `3,509.2` `9.5K` prefill; EXL3 `3.17`: `85.72` · `107.08` · `2,714.3`. `XE_HC_G32=0` lifts MTP-K2 to `119.19` / `114.75` |
 | **1× B580** | `#151` `@Pipshag`, `v0.15.0-rc.2` | **EXL3 `3.65`** (display attached, PCIe 4.0 x8): **`83.00`** serial (`79.4` @ `9.5K` INT8 KV, `2,198.5` prefill); daily serve (`--kv-quant int4 --max-seq 196608 --vision --vision-residency ram --moe-host-gb 14` + `1207` MTP `K=2/3`): **`108–120`** code/think · **`94–114`** at `66K` prompt (`~2,100` prefill) |
 | **1× B580** | `#43`, `#49` `@vogeligor-oss` | XeBit4.3 MTP `98–123` (`v0.8.1`); Gemma-4 12B `73.2` DFlash `K=4` (`v0.8.0`) |
+
+> **Dual-socket tip (`#202`):** Setting `sysctl kernel.numa_balancing=0` avoids Linux AutoNUMA page-migration stalls on dual-socket servers hosting large host-RAM PLE or MoE tiers.
 
 ## 7. Reference: earlier releases (kept for provenance)
 

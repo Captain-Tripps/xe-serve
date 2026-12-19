@@ -572,9 +572,11 @@ if os.environ.get("STUB_NO_MTP_HEAD") and "--mtp-k" in argv and argv[argv.index(
           file=sys.stderr); sys.exit(1)
 if "--mtp-weights" in argv and "--no-mtp" in argv:
     print("Error: --mtp-weights and --no-mtp cannot be combined", file=sys.stderr); sys.exit(2)
-mtp = "--mtp-k" in argv and argv[argv.index("--mtp-k") + 1] != "0" and not os.environ.get("STUB_NO_DRAFT")
+mtp = (("--mtp-k" in argv and argv[argv.index("--mtp-k") + 1] != "0")
+       or ("--dspark" in argv and argv[argv.index("--dspark") + 1] != "0")) and not os.environ.get("STUB_NO_DRAFT")
 if argv and argv[0] == "serve":
     port = int(argv[argv.index("--port") + 1])
+    seen_sys = set()
     def count(msgs):
         return 300 + 37 * msgs[0]["content"].count("\n")
     class H(BaseHTTPRequestHandler):
@@ -587,19 +589,30 @@ if argv and argv[0] == "serve":
             self._send({"status": "ok"})
         def do_POST(self):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            n = count(req["messages"])
+            msgs = req["messages"]
+            n = count(msgs)
             if self.path == "/tokenize":
                 return self._send({"count": n, "max_model_len": 0, "tokens": []})
             g = int(req.get("max_tokens", 16))
             if req.get("stream"):
                 cached = 0
+                if msgs and msgs[0].get("role") == "system":
+                    key = msgs[0]["content"]
+                    if key in seen_sys and "--no-prefix-cache" not in argv:
+                        cached = max(1, n - 12)
+                    else:
+                        seen_sys.add(key)
                 self.send_response(200); self.send_header("Content-Type", "text/event-stream"); self.end_headers()
                 def ev(obj):
                     self.wfile.write(b"data: " + json.dumps(obj).encode() + b"\n\n")
                 for i in range(3):
                     ev({"choices": [{"delta": {"content": "x"}, "finish_reason": "stop" if i == 2 else None}]})
+                tm = {"prompt_n": n, "cache_n": cached, "prompt_per_second": 640.0 if cached == 0 else 12000.0,
+                      "predicted_n": 3, "predicted_per_second": 48.5}
+                if mtp:
+                    tm.update(spec_drafted=9, spec_accepted=6, spec_accept_rate=66.7)
                 ev({"choices": [], "usage": {"prompt_tokens": n, "completion_tokens": 3,
-                                             "prompt_tokens_details": {"cached_tokens": cached}}})
+                                             "prompt_tokens_details": {"cached_tokens": cached}}, "timings": tm})
                 self.wfile.write(b"data: [DONE]\n\n")
                 return
             tm = {"prompt_n": n, "cache_n": 0, "prompt_ms": n / 2.0, "prompt_per_second": 2000.0,
@@ -952,6 +965,122 @@ def test_cli_repeats_keep_draft_counts_and_failures() -> None:
     assert public["scenarios"]["S2_mtp_sampled"] == {"status": "error", "failed_runs": 1}
 
 
+def test_live_serve_large_moe_issue201() -> None:
+    # Issue #201: deepseek_v41, glm5_next (glm53), and nemochonk run over live HTTP serve
+    # with family flags and measure cold Turn-1 + warm Turn-2 LineagePrefixCache hits.
+    cases = (
+        ("deepseek_v41", ["--pp", "auto", "--devices", "auto", "--engram-dir", "/tmp/engram_a",
+                          "--moe-host-gb", "72", "--dspark", "5", "--yoco-prefill-keep", "auto",
+                          "--moe-hot-profile", "/tmp/hot.prof"],
+         ["--engram-dir /tmp/engram_a", "--moe-host-gb 72", "--dspark 5", "--yoco-prefill-keep auto",
+          "--moe-hot-profile /tmp/hot.prof"], "dspark", True),
+        ("glm5_next", ["--pp", "auto", "--devices", "auto", "--mtp-weights", "/tmp/glm_mtp",
+                       "--mtp-k", "3", "--moe-host-gb", "64"],
+         ["--mtp-k 3", "--mtp-weights /tmp/glm_mtp", "--moe-host-gb 64"], "mtp_k3", True),
+        ("nemochonk", ["--pp", "auto", "--devices", "auto", "--mtp-k", "3", "--moe-host-gb", "42",
+                       "--moe-hot-profile", "/tmp/nc.prof"],
+         ["--mtp-k 3", "--moe-host-gb 42", "--moe-hot-profile /tmp/nc.prof"], "mtp_k3", True),
+    )
+    for family, flags, must_have, want_drafter, expect_spec in cases:
+        with tempfile.TemporaryDirectory() as td:
+            stub, model, argv_log = _stub_env(td, mtp_layers=1, model_type=family)
+            if family == "nemochonk":
+                (model / "config.json").unlink()
+                (model / "params.json").write_text(json.dumps({
+                    "hybrid_layer_pattern": "G", "gdp": {}, "residual": {"wide_residual": True},
+                    "mtp": {"depth": 3}, "max_seq_len": 131072}))
+            out = Path(td) / "rec.json"
+            assert _run_main(["run", "--bin", str(stub), "--model", str(model), "--profile", "quick",
+                              "--out", str(out), *flags], {"STUB_ARGV_LOG": str(argv_log)}) == 0
+            runs = [ln for ln in argv_log.read_text().splitlines() if "--model" in ln]
+            assert runs and all(ln.startswith("serve ") for ln in runs), (family, runs)
+            assert all("--no-prefix-cache" not in ln and "--kv-quant" not in ln for ln in runs), runs
+            for frag in must_have:
+                assert any(frag in ln for ln in runs), (family, frag, runs)
+            rec = json.loads(out.read_text())
+            sc = rec["scenarios"]
+            live = sc["S1_live_serve_lineage"]
+            assert live["status"] == "ok" and live["mode"] == "live_serve"
+            assert live["drafter"] == want_drafter and live["cached_tokens"] > 0
+            assert live["prefill_tps_median"] == 640.0 and live["decode_tps_median"] == 48.5
+            assert live["cold_ttft_ms"] > 0 and live["warm_ttft_ms"] > 0
+            if expect_spec:
+                assert live["accept_rate_pct"] == 66.7
+            assert sc["S7_prefix_cache_return"]["status"] == "ok"
+            assert sc["S7_prefix_cache_return"]["cached_tokens"] > 0
+            assert sc["S1_serial_sampled"]["status"] == "skipped"
+            assert "skipped_reason" in sc["S1_serial_sampled"]
+            pub = rb.sanitize_receipt_for_public(rec)
+            assert pub["scenarios"]["S1_live_serve_lineage"]["status"] == "ok"
+            assert pub["scenarios"]["S1_serial_sampled"]["status"] == "skipped"
+            assert "skipped_reason" in pub["scenarios"]["S1_serial_sampled"]
+            # No private paths leak into public receipt or report.
+            pub_str = json.dumps(pub)
+            assert "/tmp/engram_a" not in pub_str and "/tmp/hot.prof" not in pub_str and "/tmp/nc.prof" not in pub_str
+            assert "/tmp/glm_mtp" not in pub_str
+            if family == "deepseek_v41":
+                assert pub["config"]["engram_dir_count"] == 1 and pub["config"]["moe_hot_profile"] is True
+                assert pub["config"]["dspark"] == 5 and pub["config"]["yoco_prefill_keep"] == "auto"
+                assert pub["config"]["moe_host_gb"] == "72"
+            md = rb.build_hardware_report_markdown(rec)
+            assert "Live HTTP Serve (Turn-1 Cold)" in md and "skipped" in md
+
+
+def test_drafter_skip_paths_issues_171_172() -> None:
+    # Issue #171: --dflash / Glimpse without --mtp-weights skips S2 cleanly with skipped_reason.
+    with tempfile.TemporaryDirectory() as td:
+        stub, model, argv_log = _stub_env(td, mtp_layers=0, model_type="qwen4_moe")
+        out = Path(td) / "glimpse.json"
+        rc = _run_main(["run", "--bin", str(stub), "--model", str(model), "--profile", "standard",
+                        "--dflash", "/glimpse", "--moe-cache-slots", "auto", "--out", str(out)],
+                       {"STUB_ARGV_LOG": str(argv_log), "STUB_HELP_FULL": "1"})
+        assert rc == 0
+        sc = json.loads(out.read_text())["scenarios"]
+        assert sc["S2_mtp_sampled"]["status"] == "skipped" and "skipped_reason" in sc["S2_mtp_sampled"]
+        assert sc["S3_dflash_sampled"]["status"] == "ok"
+        assert sc["S4b_long_k8v4_1m"]["status"] == "skipped" and "skipped_reason" in sc["S4b_long_k8v4_1m"]
+        pub = rb.sanitize_receipt_for_public(json.loads(out.read_text()))
+        assert pub["scenarios"]["S2_mtp_sampled"]["status"] == "skipped"
+        assert pub["scenarios"]["S4b_long_k8v4_1m"]["status"] == "skipped"
+
+    # Issue #172: --mtp-weights without --dflash skips S3 and S5b cleanly with skipped_reason.
+    with tempfile.TemporaryDirectory() as td:
+        stub, model, argv_log = _stub_env(td, mtp_layers=0, model_type="qwen4_moe")
+        out = Path(td) / "mtp_only.json"
+        rc = _run_main(["run", "--bin", str(stub), "--model", str(model), "--profile", "standard",
+                        "--mtp-weights", "w.safetensors", "--mtp-k", "2", "--out", str(out)],
+                       {"STUB_ARGV_LOG": str(argv_log), "STUB_HELP_FULL": "1"})
+        assert rc == 0
+        sc = json.loads(out.read_text())["scenarios"]
+        assert sc["S2_mtp_sampled"]["status"] == "ok"
+        assert sc["S3_dflash_sampled"]["status"] == "skipped" and "skipped_reason" in sc["S3_dflash_sampled"]
+        assert sc["S5b_serve_dflash_concurrent"]["status"] == "skipped"
+        assert "skipped_reason" in sc["S5b_serve_dflash_concurrent"]
+        md = rb.build_hardware_report_markdown(json.loads(out.read_text()))
+        assert "--mtp-weights supplied without --dflash" in md
+
+    # Conflicting --kv-quant in --extra-args skips fixed S4b / S7 cleanly instead of colliding.
+    with tempfile.TemporaryDirectory() as td:
+        stub, model, argv_log = _stub_env(td, mtp_layers=0, model_type="qwen4_moe")
+        out = Path(td) / "kv_extra.json"
+        rc = _run_main(["run", "--bin", str(stub), "--model", str(model), "--profile", "standard",
+                        "--extra-args=--kv-quant int4", "--out", str(out)],
+                       {"STUB_ARGV_LOG": str(argv_log), "STUB_HELP_FULL": "1"})
+        assert rc == 0
+        sc = json.loads(out.read_text())["scenarios"]
+        assert sc["S4b_long_k8v4_1m"]["status"] == "skipped" and "skipped_reason" in sc["S4b_long_k8v4_1m"]
+        assert sc["S7_prefix_cache_return"]["status"] == "skipped" and "skipped_reason" in sc["S7_prefix_cache_return"]
+
+    # Invalid family flag combinations fail closed with exit code 2.
+    with tempfile.TemporaryDirectory() as td:
+        stub, model, argv_log = _stub_env(td, mtp_layers=0, model_type="gemma4")
+        base = ["run", "--bin", str(stub), "--model", str(model), "--profile", "quick", "--out", str(Path(td) / "bad.json")]
+        env = {"STUB_ARGV_LOG": str(argv_log)}
+        for bad in (["--engram-dir", "/x"], ["--yoco-prefill-keep", "16"], ["--dspark", "5"],
+                    ["--moe-host-gb", "48"], ["--moe-hot-profile", "p.prof"], ["--extra-args=--engram-dir /x"]):
+            assert _run_main(base + bad, env) == 2, bad
+
+
 if __name__ == "__main__":
     test_parse_cli_metrics()
     test_estimate_qwen4_vram_capacity_b70()
@@ -986,4 +1115,6 @@ if __name__ == "__main__":
     test_declared_mtp_head_without_weights_is_unsupported()
     test_single_slot_s7_is_unsupported()
     test_qwen4_tp2_skips_single_gpu_scenarios()
+    test_live_serve_large_moe_issue201()
+    test_drafter_skip_paths_issues_171_172()
     print("test_xe_release_bench: ALL PASSED")

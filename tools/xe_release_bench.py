@@ -251,6 +251,13 @@ def detect_model_family(model_dir: str) -> Dict[str, Any]:
             if (isinstance(params, dict) and "hybrid_layer_pattern" in params and "gdp" in params
                     and isinstance(params.get("residual"), dict) and "wide_residual" in params["residual"]):
                 info["model_type"] = "nemochonk"
+                mtp_cfg = params.get("mtp")
+                if isinstance(mtp_cfg, dict) and int(mtp_cfg.get("depth") or mtp_cfg.get("num_layers") or 0) > 0:
+                    info["native_mtp_layers"] = int(mtp_cfg.get("depth") or mtp_cfg.get("num_layers"))
+                elif isinstance(params.get("mtp_depth"), int) and params["mtp_depth"] > 0:
+                    info["native_mtp_layers"] = params["mtp_depth"]
+                if isinstance(params.get("max_seq_len"), int):
+                    info["max_position_embeddings"] = params["max_seq_len"]
                 return info
         except (OSError, ValueError):
             pass
@@ -391,11 +398,12 @@ def stream_chat_request(
     top_k: int,
     seed: int,
     timeout_s: float = 300.0,
+    messages: Optional[List[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     """Use server token counts and measure client-visible SSE text arrival times."""
     payload = {
         "model": "xe-serve",
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages if messages is not None else [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -468,6 +476,8 @@ def stream_chat_request(
         if not isinstance(details, dict):
             raise ValueError("Invalid SSE prompt token details")
         cached_toks = details.get("cached_tokens")
+        if cached_toks is None and isinstance(timings, dict) and type(timings.get("cache_n")) is int:
+            cached_toks = timings["cache_n"]
         if cached_toks is not None and (type(cached_toks) is not int or not 0 <= cached_toks <= prompt_toks):
             raise ValueError("Invalid SSE cached_tokens")
     except (OSError, http.client.HTTPException, ValueError) as exc:
@@ -479,10 +489,13 @@ def stream_chat_request(
     # Keep v1 tbt_* field names for compatibility. SSE deltas can merge or hide tokens.
     tbts_ms = [(chunk_times[i] - chunk_times[i - 1]) * 1000.0 for i in range(1, len(chunk_times))]
     decode_tps = timings.get("predicted_per_second") if isinstance(timings, dict) else None
+    prefill_tps = timings.get("prompt_per_second") if isinstance(timings, dict) else None
     # The first delta may contain multiple tokens. Only the server knows the decode interval.
     if type(decode_tps) not in (float, int) or not 0 < decode_tps < math.inf:
         decode_tps = None
-    return {
+    if type(prefill_tps) not in (float, int) or not 0 < prefill_tps < math.inf:
+        prefill_tps = None
+    out: Dict[str, Any] = {
         "ok": True,
         "status": 200,
         "request_start": t_start,
@@ -499,6 +512,16 @@ def stream_chat_request(
         "tbt_p99_ms": round(percentile(tbts_ms, 99), 2) if tbts_ms else None,
         "tbt_max_ms": round(max(tbts_ms), 2) if tbts_ms else None,
     }
+    if prefill_tps is not None:
+        out["prefill_tps"] = round(prefill_tps, 1)
+    if isinstance(timings, dict) and type(timings.get("spec_drafted")) is int:
+        out["spec_drafted"] = timings["spec_drafted"]
+        if type(timings.get("spec_accepted")) is int:
+            out["spec_accepted"] = timings["spec_accepted"]
+        rate = timings.get("spec_accept_rate")
+        if type(rate) in (int, float) and math.isfinite(rate):
+            out["accept_rate_pct"] = round(float(rate), 1)
+    return out
 
 
 def run_cli_scenario(
@@ -827,6 +850,87 @@ def run_prefix_cache_scenario(
         "warm_ttft_ms": warm["ttft_ms"],
         "ttft_speedup_x": round(speedup, 2),
     }
+
+
+def run_live_serve_lineage_scenario(
+    bin_path: str,
+    base_args: List[str],
+    serve_extra: List[str],
+    prompt_tokens_target: int,
+    max_tokens: int,
+    temp: float,
+    top_p: float,
+    top_k: int,
+    seed: int,
+    drafter_mode: str = "none",
+) -> Dict[str, Any]:
+    """Measure cold Turn-1 prefill/decode + warm Turn-2 LineagePrefixCache hit over live HTTP serve."""
+    port = find_free_port()
+    cmd = [
+        bin_path, "serve", *base_args,
+        "--max-concurrent", "1", "--host", "127.0.0.1", "--port", str(port),
+        *serve_extra,
+    ]
+    log_fd, log_path = tempfile.mkstemp(prefix="xe_bench_lineage_", suffix=".log")
+    os.close(log_fd)
+    sys_prefix = make_long_prompt(prompt_tokens_target)
+    t1_msgs = [{"role": "system", "content": sys_prefix}, {"role": "user", "content": "Part A: list 3 risks concisely."}]
+    t2_msgs = [{"role": "system", "content": sys_prefix}, {"role": "user", "content": "Part B: list 3 mitigations concisely."}]
+    with open(log_path, "w") as lf:
+        proc = subprocess.Popen(cmd, stdout=lf, stderr=subprocess.STDOUT)
+        try:
+            if not wait_server_ready(port, proc, timeout_s=600.0):
+                tail = Path(log_path).read_text(errors="replace")[-400:]
+                return {"status": "error", "error": f"server failed to start: {tail}"}
+            cold = stream_chat_request(port, "", max_tokens, temp, top_p, top_k, seed, timeout_s=600.0, messages=t1_msgs)
+            warm = stream_chat_request(port, "", min(max_tokens, 64), temp, top_p, top_k, seed + 1,
+                                       timeout_s=600.0, messages=t2_msgs)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    srv_log = Path(log_path).read_text(errors="replace")
+    try:
+        os.remove(log_path)
+    except OSError:
+        pass
+    if not cold.get("ok") or not warm.get("ok"):
+        return {"status": "error", "drafter": drafter_mode, "cold": cold, "warm": warm}
+    if cold.get("cached_tokens") != 0 or not warm.get("cached_tokens"):
+        return {
+            "status": "error",
+            "drafter": drafter_mode,
+            "error": "Expected cold Turn-1 (cached_tokens=0) followed by warm Turn-2 LineagePrefixCache hit",
+            "cold_cached_tokens": cold.get("cached_tokens"),
+            "warm_cached_tokens": warm.get("cached_tokens"),
+        }
+    speedup = cold["ttft_ms"] / max(1e-3, warm["ttft_ms"])
+    parsed = parse_cli_metrics(srv_log)
+    out: Dict[str, Any] = {
+        "status": "ok",
+        "mode": "live_serve",
+        "drafter": drafter_mode,
+        "prompt_tokens": cold["prompt_tokens"],
+        "cached_tokens": warm["cached_tokens"],
+        "gen_tokens": cold["completion_tokens"],
+        "cold_ttft_ms": cold["ttft_ms"],
+        "warm_ttft_ms": warm["ttft_ms"],
+        "ttft_speedup_x": round(speedup, 2),
+        "decode_tps_median": cold["decode_tps"],
+        "prefill_tps_median": cold.get("prefill_tps") or 0.0,
+        "warm_decode_tps": warm["decode_tps"],
+        "tbt_p95_ms": cold.get("tbt_p95_ms"),
+    }
+    for k in ("spec_drafted", "spec_accepted", "accept_rate_pct"):
+        if k in cold:
+            out[k] = cold[k]
+    for k in ("gpu_name", "gpu_arch", "gpu_vram_gib", "vram_weights_gib", "vram_allocated_gib"):
+        if k in parsed:
+            out[k] = parsed[k]
+    return out
 
 
 def parse_depths(spec: str) -> List[int]:
@@ -1178,11 +1282,24 @@ def cmd_run(args: argparse.Namespace) -> int:
     model_info = detect_model_family(args.model)
     model_type = str(model_info.get("model_type") or "").lower()
     is_qwen4 = "qwen4" in model_type
+    is_dsv41 = model_type.startswith("deepseek_v41")
+    is_glm53 = model_type.startswith(("glm5_next", "glm53"))
+    is_nemochonk = model_type.startswith(("nemochonk", "mistral5", "mistral_large5"))
     # --max-concurrent > 1 is accepted for exactly these types (xe-serve fails closed otherwise).
     multi_slot = model_type in ("qwen4_moe", "qwen4", "qwen4_exp", "qwen4_exp_text")
     extra_tokens = (args.extra_args or "").split()
     extra_flags = {t.split("=", 1)[0] for t in extra_tokens}  # "--tp=2" is the flag "--tp"
     mtp_weights = getattr(args, "mtp_weights", "") or ""
+    engram_dirs = list(getattr(args, "engram_dir", None) or [])
+    moe_host_gb = str(getattr(args, "moe_host_gb", "") or "").strip()
+    dspark = getattr(args, "dspark", None)
+    yoco_keep = str(getattr(args, "yoco_prefill_keep", "") or "").strip()
+    moe_hot_profile = str(getattr(args, "moe_hot_profile", "") or "").strip()
+    raw_mtp_k = getattr(args, "mtp_k", 2)
+    mtp_k_explicit = getattr(args, "_mtp_k_explicit", None)
+    if mtp_k_explicit is None:
+        mtp_k_explicit = raw_mtp_k is not None
+    args.mtp_k = 2 if raw_mtp_k is None else int(raw_mtp_k)
     qwen3_mtp = (bool(model_info.get("is_qwen3_hybrid"))
                  and ((int(model_info.get("native_mtp_layers") or 0) > 0 and model_info.get("mtp_weights_present") is not False)
                       or bool(mtp_weights)))
@@ -1208,14 +1325,56 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.device is not None and (devices or ep > 1 or pp not in (None, "1")):
         print("ERROR: use --devices instead of --device for a GPU pool", file=sys.stderr)
         return 2
-    auto_pipeline_family = model_type.startswith(("glm5_next", "deepseek_v41", "nemochonk"))
+    auto_pipeline_family = is_dsv41 or is_glm53 or is_nemochonk
     if (devices == "all" or (devices == "auto" and auto_pipeline_family)) and tp == ep == 1 and pp is None:
         args.pp = pp = "auto"
     pipeline = pp not in (None, "1")
     if pipeline and args.dflash:
         print("ERROR: --dflash cannot be used with pipeline parallelism", file=sys.stderr)
         return 2
-    mtp_capable = args.mtp_k > 0 and not pipeline and (is_qwen4 or qwen3_mtp)
+    if engram_dirs and not is_dsv41:
+        print("ERROR: --engram-dir is DeepSeek-V4.1 only", file=sys.stderr)
+        return 2
+    if yoco_keep:
+        if not is_dsv41:
+            print("ERROR: --yoco-prefill-keep is DeepSeek-V4.1 only", file=sys.stderr)
+            return 2
+        if yoco_keep != "auto" and not re.fullmatch(r"[0-9]+", yoco_keep):
+            print("ERROR: --yoco-prefill-keep must be 'auto' or a non-negative integer", file=sys.stderr)
+            return 2
+    if dspark is not None:
+        if is_dsv41:
+            if not 0 <= dspark <= 15:
+                print("ERROR: --dspark must be in 0..15 for DeepSeek-V4.1", file=sys.stderr)
+                return 2
+        elif model_type == "inkling2_loop":
+            if not 0 <= dspark <= 7:
+                print("ERROR: --dspark must be in 0..7 for Inkling-2", file=sys.stderr)
+                return 2
+        else:
+            print("ERROR: --dspark is DeepSeek-V4.1 or Inkling-2 only", file=sys.stderr)
+            return 2
+    if moe_host_gb:
+        if not (is_qwen4 or auto_pipeline_family):
+            print("ERROR: --moe-host-gb is Qwen4 / DeepSeek-V4.1 / GLM-5.3 / NemoChonk only", file=sys.stderr)
+            return 2
+        if moe_host_gb == "off":
+            if not auto_pipeline_family:
+                print("ERROR: --moe-host-gb off is DeepSeek-V4.1 / GLM-5.3 / NemoChonk only", file=sys.stderr)
+                return 2
+        elif moe_host_gb != "auto":
+            try:
+                if float(moe_host_gb) <= 0 or not math.isfinite(float(moe_host_gb)):
+                    raise ValueError
+            except ValueError:
+                print("ERROR: --moe-host-gb must be auto, off, or a positive number of GiB", file=sys.stderr)
+                return 2
+    if moe_hot_profile and not (is_qwen4 or is_dsv41 or is_nemochonk):
+        print("ERROR: --moe-hot-profile is Qwen4 / DeepSeek-V4.1 / NemoChonk only", file=sys.stderr)
+        return 2
+    glm53_mtp = is_glm53 and (int(model_info.get("native_mtp_layers") or 0) > 0 or bool(mtp_weights))
+    nemochonk_mtp = is_nemochonk and int(model_info.get("native_mtp_layers") or 0) > 0
+    mtp_capable = args.mtp_k > 0 and ((not pipeline and (is_qwen4 or qwen3_mtp)) or glm53_mtp or nemochonk_mtp)
     if devices and devices not in ("all", "auto"):
         count = None if pp == "auto" else max(tp, ep, int(pp or 1))
         canonical = canonical_devices(devices, count)
@@ -1227,7 +1386,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     # These have their own options: through --extra-args they would bypass the validation above, reach
     # scenarios that cannot take them (--mtp-weights with --no-mtp), or hide a VRAM-cap simulation.
     clash = sorted(extra_flags & {"--tp", "--ep", "--devices", "--device", "--pp", "--pp-split", "--model",
-                                  "--vram-cap", "--mtp-weights"})
+                                  "--vram-cap", "--mtp-weights", "--engram-dir", "--moe-host-gb", "--dspark",
+                                  "--yoco-prefill-keep", "--moe-hot-profile"})
     if clash:
         print(f"ERROR: --extra-args must not set {clash[0]}; use the tool's own options", file=sys.stderr)
         return 2
@@ -1236,8 +1396,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     if inherited:
         print(f"ERROR: unset {inherited[0]}; use --vram-cap / --mtp-weights / --ep so the receipt records it", file=sys.stderr)
         return 2
-    if mtp_weights and not mtp_capable:
-        print("ERROR: --mtp-weights needs --mtp-k > 0 and a Qwen4 or Qwen3.5/3.8 hybrid checkpoint", file=sys.stderr)
+    if mtp_weights and not (args.mtp_k > 0 and ((not pipeline and (is_qwen4 or qwen3_mtp)) or is_glm53)):
+        print("ERROR: --mtp-weights needs --mtp-k > 0 and a Qwen4, Qwen3.5/3.8 hybrid, or GLM-5.3 checkpoint", file=sys.stderr)
         return 2
     if mtp_weights and "--no-mtp" in extra_flags:
         print("ERROR: --mtp-weights cannot be combined with --no-mtp in --extra-args", file=sys.stderr)
@@ -1277,6 +1437,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         ]
 
     base_args = build_base_args(args)
+    if moe_host_gb:
+        base_args += ["--moe-host-gb", moe_host_gb]
+    if moe_hot_profile:
+        base_args += ["--moe-hot-profile", moe_hot_profile]
+    if is_dsv41:
+        for ed in engram_dirs:
+            base_args += ["--engram-dir", ed]
+        if yoco_keep:
+            base_args += ["--yoco-prefill-keep", yoco_keep]
     topology = topology_args(args)
     requested_devices = (topology[topology.index("--devices") + 1] if "--devices" in topology
                          else topology[topology.index("--device") + 1] if "--device" in topology else "auto")
@@ -1310,40 +1479,104 @@ def cmd_run(args: argparse.Namespace) -> int:
         if res.get("gpu_arch"):
             gpu_arch = res["gpu_arch"]
 
-    # S1: Serial Decode (real model-card sampling)
-    print("[S1] Serial decode...", flush=True)
-    s1 = run_cli_scenario(
-        bin_path,
-        base_args,
-        ["--max-seq", str(max_seq), "--no-mtp"],
-        SHORT_CODE_PROMPT,
-        max_toks,
-        sampling_args,
-        repeats=repeats,
-    )
-    capture_hw(s1)
-    scenarios["S1_serial_sampled"] = s1
-    print(f"     -> dec={s1.get('decode_tps_median')} tok/s | pre={s1.get('prefill_tps_median')} tok/s | VRAM={s1.get('vram_allocated_gib')} GiB", flush=True)
-
-    # S2: Built-in MTP (Qwen4, and Qwen3.5/3.8 hybrids whose checkpoint declares a native MTP head)
-    if mtp_capable:
-        print(f"[S2] MTP-K{args.mtp_k} decode...", flush=True)
-        s2 = run_cli_scenario(
+    if auto_pipeline_family:
+        # Large-MoE families run against live HTTP serve to measure cold Turn-1 + warm Turn-2 LineagePrefixCache hit.
+        live_extra = ["--max-seq", str(max_seq)]
+        drafter_mode = "none"
+        if is_dsv41:
+            if dspark is not None:
+                live_extra += ["--dspark", str(dspark)]
+                drafter_mode = "dspark" if dspark > 0 else "none"
+            else:
+                drafter_mode = "auto_dspark"
+        elif is_glm53:
+            if mtp_weights and args.mtp_k > 0:
+                live_extra += ["--mtp-k", str(args.mtp_k), "--mtp-weights", mtp_weights]
+                drafter_mode = f"mtp_k{args.mtp_k}"
+            elif glm53_mtp and args.mtp_k > 0:
+                live_extra += ["--mtp-k", str(args.mtp_k)]
+                drafter_mode = f"mtp_k{args.mtp_k}"
+            elif args.mtp_k == 0 or "--no-mtp" in extra_flags:
+                live_extra.append("--no-mtp")
+        elif is_nemochonk:
+            if nemochonk_mtp and args.mtp_k > 0:
+                live_extra += ["--mtp-k", str(args.mtp_k)]
+                drafter_mode = f"mtp_k{args.mtp_k}"
+            elif args.mtp_k == 0 or "--no-mtp" in extra_flags:
+                live_extra.append("--no-mtp")
+        print(f"[S1] Live HTTP serve ({model_type}, drafter={drafter_mode}): Turn-1 cold + Turn-2 LineagePrefixCache...", flush=True)
+        live_res = run_live_serve_lineage_scenario(
+            bin_path, base_args, live_extra, long_toks, max_toks,
+            temp, top_p, top_k, args.seed, drafter_mode=drafter_mode,
+        )
+        capture_hw(live_res)
+        scenarios["S1_live_serve_lineage"] = live_res
+        scenarios["S1_serial_sampled"] = {
+            "status": "skipped",
+            "skipped_reason": f"large-MoE family ({model_type}) benchmarked via live HTTP serve (S1_live_serve_lineage)",
+        }
+        if live_res.get("status") == "ok":
+            scenarios["S7_prefix_cache_return"] = {
+                "status": "ok",
+                "mode": "lineage_prefix_cache",
+                "prompt_tokens": live_res["prompt_tokens"],
+                "cached_tokens": live_res["cached_tokens"],
+                "cold_ttft_ms": live_res["cold_ttft_ms"],
+                "warm_ttft_ms": live_res["warm_ttft_ms"],
+                "ttft_speedup_x": live_res["ttft_speedup_x"],
+            }
+        else:
+            scenarios["S7_prefix_cache_return"] = {
+                "status": "error",
+                "error": live_res.get("error", "live serve lineage failed"),
+            }
+        print(f"     -> cold_dec={live_res.get('decode_tps_median')} tok/s | "
+              f"cold_ttft={live_res.get('cold_ttft_ms')} ms -> warm_ttft={live_res.get('warm_ttft_ms')} ms "
+              f"({live_res.get('ttft_speedup_x')}x)", flush=True)
+    else:
+        # S1: Serial Decode (real model-card sampling)
+        print("[S1] Serial decode...", flush=True)
+        s1 = run_cli_scenario(
             bin_path,
             base_args,
-            ["--max-seq", str(max_seq), "--mtp-k", str(args.mtp_k)] + (["--mtp-weights", mtp_weights] if mtp_weights else []),
+            ["--max-seq", str(max_seq), "--no-mtp"],
             SHORT_CODE_PROMPT,
             max_toks,
             sampling_args,
             repeats=repeats,
         )
-        # Every measured repeat must have drafted, or the medians would mix MTP and non-MTP runs.
-        s2 = mtp_scenario_result(s2, explicit_weights=bool(mtp_weights))
-        scenarios["S2_mtp_sampled"] = s2
-        print(f"     -> dec={s2.get('decode_tps_median')} tok/s | avg_tok/step={s2.get('avg_tok_per_step')} "
-              f"| accept={s2.get('accept_rate_pct_median')}%", flush=True)
+        capture_hw(s1)
+        scenarios["S1_serial_sampled"] = s1
+        print(f"     -> dec={s1.get('decode_tps_median')} tok/s | pre={s1.get('prefill_tps_median')} tok/s | VRAM={s1.get('vram_allocated_gib')} GiB", flush=True)
 
-    # S3: DFlash-2 / DFlash (when provided)
+        # S2: Built-in MTP (Qwen4, and Qwen3.5/3.8 hybrids whose checkpoint declares a native MTP head)
+        skip_s2_reason = ""
+        if mtp_capable and not mtp_weights:
+            if args.dflash and (model_info.get("mtp_weights_present") is False or (is_qwen4 and not mtp_k_explicit)):
+                skip_s2_reason = "--dflash supplied without --mtp-weights; skipping standalone MTP scenario"
+            elif is_qwen4 and model_info.get("mtp_weights_present") is False:
+                skip_s2_reason = "checkpoint has no native MTP weights and --mtp-weights was not supplied"
+        if skip_s2_reason:
+            scenarios["S2_mtp_sampled"] = {"status": "skipped", "skipped_reason": skip_s2_reason}
+            print(f"[S2] Skipped: {skip_s2_reason}", flush=True)
+        elif mtp_capable:
+            print(f"[S2] MTP-K{args.mtp_k} decode...", flush=True)
+            s2 = run_cli_scenario(
+                bin_path,
+                base_args,
+                ["--max-seq", str(max_seq), "--mtp-k", str(args.mtp_k)] + (["--mtp-weights", mtp_weights] if mtp_weights else []),
+                SHORT_CODE_PROMPT,
+                max_toks,
+                sampling_args,
+                repeats=repeats,
+            )
+            # Every measured repeat must have drafted, or the medians would mix MTP and non-MTP runs.
+            s2 = mtp_scenario_result(s2, explicit_weights=bool(mtp_weights))
+            scenarios["S2_mtp_sampled"] = s2
+            print(f"     -> dec={s2.get('decode_tps_median')} tok/s | avg_tok/step={s2.get('avg_tok_per_step')} "
+                  f"| accept={s2.get('accept_rate_pct_median')}%", flush=True)
+
+    # S3: DFlash-2 / DFlash / Glimpse (when provided)
     if args.dflash:
         print(f"[S3] DFlash K={args.dflash_k} decode...", flush=True)
         s3 = run_cli_scenario(
@@ -1357,6 +1590,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         scenarios["S3_dflash_sampled"] = s3
         print(f"     -> dec={s3.get('decode_tps_median')} tok/s | avg_tok/step={s3.get('avg_tok_per_step')}", flush=True)
+    elif mtp_weights:
+        scenarios["S3_dflash_sampled"] = {
+            "status": "skipped",
+            "skipped_reason": "--mtp-weights supplied without --dflash; skipping DFlash scenario",
+        }
 
     # S4: Long-context prefill + decode (BF16 / INT8 KV + v0.14 k8v4 & BF16 GDN S_state)
     long_prompt = make_long_prompt(long_toks)
@@ -1375,7 +1613,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     if is_qwen4 and caps["k8v4"] and (tp > 1 or pipeline):
         scenarios["S4b_long_k8v4_1m"] = {"status": "unsupported",
                                           "note": "--kv-quant k8v4 requires " + ("--pp 1" if pipeline else "--tp 1")}
-    elif is_qwen4 and caps["k8v4"] and not args.moe_cache_slots:
+    elif is_qwen4 and caps["k8v4"] and "--kv-quant" in extra_flags:
+        scenarios["S4b_long_k8v4_1m"] = {
+            "status": "skipped",
+            "skipped_reason": "--kv-quant already specified in --extra-args; skipping fixed k8v4 scenario",
+        }
+    elif is_qwen4 and caps["k8v4"] and args.moe_cache_slots:
+        scenarios["S4b_long_k8v4_1m"] = {
+            "status": "skipped",
+            "skipped_reason": "--kv-quant k8v4 skipped when --moe-cache-slots offload is active",
+        }
+    elif is_qwen4 and caps["k8v4"]:
         print(f"[S4b] Long-context ({long_toks} tok) 1M-capable k8v4 asymmetric KV (v0.14+)...", flush=True)
         k8v4_seq = 1048576 if gpu_vram_gib >= 28.0 else max(max_seq, long_toks + 2048)
         s4_k8v4 = run_cli_scenario(
@@ -1452,6 +1700,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             )
             scenarios["S5b_serve_dflash_concurrent"] = s5b
             print(f"      -> agg={s5b.get('aggregate_tps')} tok/s | C={df_c}", flush=True)
+        elif mtp_weights and is_qwen4:
+            scenarios["S5b_serve_dflash_concurrent"] = {
+                "status": "skipped",
+                "skipped_reason": "--mtp-weights supplied without --dflash; skipping DFlash concurrent scenario",
+            }
 
         if is_qwen4:
             print("[S6a] SSE gaps during concurrent prefill (default, slice=off)...", flush=True)
@@ -1476,7 +1729,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             else:
                 scenarios["S6b_tbt_stall_layer_slice2"] = {"status": "unsupported", "note": "requires xe-serve v0.14.0+ (--prefill-layer-slice)"}
 
-        if not multi_slot:
+        if auto_pipeline_family:
+            pass  # S7_prefix_cache_return already measured over live HTTP serve (Turn-1 -> Turn-2 LineagePrefixCache)
+        elif not multi_slot:
             # S7 serves two slots with INT8 KV, which xe-serve accepts for multi-slot Qwen4 only. Qwen3.5/3.8
             # hybrids would not hit anyway: their live slot is reused only when the whole previous request is an
             # exact prefix of the next prompt, and S7's two prompts diverge.
@@ -1485,6 +1740,11 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "note": ("Qwen3 hybrid live-slot reuse needs the previous request as an exact prefix; "
                          "S7's diverging prompt pair cannot hit") if model_info.get("is_qwen3_hybrid")
                         else f"--max-concurrent > 1 is supported on qwen4_moe / qwen4 only (model_type={model_type})",
+            }
+        elif "--kv-quant" in extra_flags:
+            scenarios["S7_prefix_cache_return"] = {
+                "status": "skipped",
+                "skipped_reason": "--kv-quant already specified in --extra-args; skipping fixed INT8 prefix-cache scenario",
             }
         else:
             print("[S7] Prefix cache cold -> warm return TTFT...", flush=True)
@@ -1501,8 +1761,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     if sweep_depths:
         max_ctx = int(model_info.get("max_position_embeddings") or 0)
         sweep_modes: Dict[str, Any] = {}
-        mode_list: List[Tuple[str, List[str]]] = [("plain", ["--no-mtp"])]
-        if mtp_capable and (scenarios.get("S2_mtp_sampled") or {}).get("status") != "unsupported":
+        mode_list: List[Tuple[str, List[str]]] = [("plain", ["--dspark", "0"] if is_dsv41 else ["--no-mtp"])]
+        if is_dsv41 and dspark is not None and dspark > 0:
+            mode_list.append((f"dspark_k{dspark}", ["--dspark", str(dspark)]))
+        elif (mtp_capable
+              and (scenarios.get("S2_mtp_sampled") or {}).get("status") not in ("unsupported", "skipped")):
             mode_list.append((f"mtp_k{args.mtp_k}", ["--mtp-k", str(args.mtp_k)]
                               + (["--mtp-weights", mtp_weights] if mtp_weights else [])))
         for mode_name, mode_extra in mode_list:
@@ -1570,6 +1833,11 @@ def cmd_run(args: argparse.Namespace) -> int:
             "mtp_k": args.mtp_k,
             "mtp_weights": bool(mtp_weights),
             "ctx_sweep": sweep_depths,
+            "engram_dir_count": len(engram_dirs),
+            "moe_host_gb": moe_host_gb,
+            "dspark": dspark,
+            "yoco_prefill_keep": yoco_keep,
+            "moe_hot_profile": bool(moe_hot_profile),
         },
         "vram_and_capacity": vram_summary,
         "scenarios": scenarios,
@@ -1798,9 +2066,21 @@ def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> 
         lines.append(f"| {label} | {s_b} | {s_a} | **{delta}** | {note} |")
 
     add_tps_row(
+        "S1_live_serve_lineage",
+        "Live HTTP Serve Cold Turn-1 (sampled)",
+        note_fn=lambda b, a: (
+            f"drafter={a.get('drafter') or b.get('drafter', 'none')}, "
+            f"pre: {b.get('prefill_tps_median', 0):.0f} -> {a.get('prefill_tps_median', 0):.0f} tok/s"
+        ) if (a.get("status") == "ok" or b.get("status") == "ok") else (a.get("skipped_reason") or a.get("note", "")),
+    )
+    add_tps_row(
         "S1_serial_sampled",
         "Serial Decode (sampled)",
-        note_fn=lambda b, a: f"pre: {b.get('prefill_tps_median', 0):.0f} -> {a.get('prefill_tps_median', 0):.0f} tok/s",
+        note_fn=lambda b, a: (
+            f"pre: {b.get('prefill_tps_median', 0):.0f} -> {a.get('prefill_tps_median', 0):.0f} tok/s"
+            if (b.get("status") == "ok" or a.get("status") == "ok")
+            else (a.get("skipped_reason") or b.get("skipped_reason") or "")
+        ),
     )
     add_tps_row(
         "S2_mtp_sampled",
@@ -1808,12 +2088,18 @@ def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> 
         note_fn=lambda b, a: (
             f"tok/step: {b.get('avg_tok_per_step', 'n/a')} -> {a.get('avg_tok_per_step', 'n/a')}, "
             f"accept: {b.get('accept_rate_pct_median', 'n/a')} -> {a.get('accept_rate_pct_median', 'n/a')} %"
+            if (b.get("status") == "ok" or a.get("status") == "ok")
+            else (a.get("skipped_reason") or b.get("skipped_reason") or a.get("note", ""))
         ),
     )
     add_tps_row(
         "S3_dflash_sampled",
         "DFlash-2 Speculative (sampled)",
-        note_fn=lambda b, a: f"tok/step: {b.get('avg_tok_per_step', 'n/a')} -> {a.get('avg_tok_per_step', 'n/a')}",
+        note_fn=lambda b, a: (
+            f"tok/step: {b.get('avg_tok_per_step', 'n/a')} -> {a.get('avg_tok_per_step', 'n/a')}"
+            if (b.get("status") == "ok" or a.get("status") == "ok")
+            else (a.get("skipped_reason") or b.get("skipped_reason") or a.get("note", ""))
+        ),
     )
     add_tps_row(
         "S4a_long_int8_kv",
@@ -1825,7 +2111,7 @@ def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> 
         "S4b_long_k8v4_1m",
         "Long-Ctx `k8v4` (1M-fit) Prefill",
         field="prefill_tps_median",
-        note_fn=lambda b, a: f"dec: {a.get('decode_tps_median', 'n/a')} tok/s (new in v0.14.0)" if a.get("status") == "ok" else a.get("note", ""),
+        note_fn=lambda b, a: f"dec: {a.get('decode_tps_median', 'n/a')} tok/s (new in v0.14.0)" if a.get("status") == "ok" else (a.get("skipped_reason") or a.get("note", "")),
     )
     add_tps_row(
         "S4c_long_gdn_bf16_sstate",
@@ -1843,7 +2129,11 @@ def build_comparison_markdown(before: Dict[str, Any], after: Dict[str, Any]) -> 
         "S5b_serve_dflash_concurrent",
         "Concurrent Serve DFlash Swarm (agg)",
         field="aggregate_tps",
-        note_fn=lambda b, a: f"C={b.get('concurrency', '?')} -> C={a.get('concurrency', '?')}",
+        note_fn=lambda b, a: (
+            f"C={b.get('concurrency', '?')} -> C={a.get('concurrency', '?')}"
+            if (b.get("status") == "ok" or a.get("status") == "ok")
+            else (a.get("skipped_reason") or b.get("skipped_reason") or a.get("note", ""))
+        ),
     )
 
     # The release delta holds the slice setting fixed. A missing baseline
@@ -2063,8 +2353,8 @@ def sanitize_receipt_for_public(receipt: Dict[str, Any]) -> Dict[str, Any]:
     clean["binary"] = fields(receipt.get("binary") or {}, "version")
     clean["model"] = fields(receipt.get("model") or {}, "model_name model_type", "weights_gib max_position_embeddings")
     raw_cfg = receipt.get("config") or {}
-    clean["config"] = fields(raw_cfg, "profile sampling moe_cache_slots",
-                             "temp top_p top_k seed max_seq dflash vram_cap mtp_weights")
+    clean["config"] = fields(raw_cfg, "profile sampling moe_cache_slots moe_host_gb yoco_prefill_keep",
+                             "temp top_p top_k seed max_seq dflash vram_cap mtp_weights dspark engram_dir_count moe_hot_profile")
     clean["config"].update(public_topology(raw_cfg))
     if type(raw_cfg.get("mtp_k")) is int and raw_cfg["mtp_k"] >= 0:
         clean["config"]["mtp_k"] = raw_cfg["mtp_k"]
@@ -2081,20 +2371,23 @@ def sanitize_receipt_for_public(receipt: Dict[str, Any]) -> Dict[str, Any]:
         "weights_gib gpu_vram_gib usable_kv_gib max_ctx_bf16 max_ctx_int8 max_ctx_k8v4 k8v4_supported "
         "gdn_sstate_fp32_mib_per_slot gdn_sstate_bf16_mib_per_slot gdn_bf16_sstate_supported nvme_prefix_cache_supported"))
     clean["scenarios"] = {}
-    for name in ("S1_serial_sampled", "S2_mtp_sampled", "S3_dflash_sampled", "S4a_long_int8_kv",
-                 "S4b_long_k8v4_1m", "S4c_long_gdn_bf16_sstate", "S5a_serve_plain_concurrent",
+    for name in ("S1_live_serve_lineage", "S1_serial_sampled", "S2_mtp_sampled", "S3_dflash_sampled",
+                 "S4a_long_int8_kv", "S4b_long_k8v4_1m", "S4c_long_gdn_bf16_sstate", "S5a_serve_plain_concurrent",
                  "S5b_serve_dflash_concurrent", "S6a_tbt_stall_default", "S6b_tbt_stall_layer_slice2",
                  "S7_prefix_cache_return"):
         row = (receipt.get("scenarios") or {}).get(name)
-        if not row or row.get("status") not in ("ok", "unsupported", "error"):
+        if not row or row.get("status") not in ("ok", "unsupported", "skipped", "error"):
             continue
         result = {"status": row["status"]}
+        if row["status"] == "skipped":
+            result.update(fields(row, "skipped_reason"))
         if type(row.get("failed_runs")) is int and row["failed_runs"] > 0:
             result["failed_runs"] = row["failed_runs"]       # shown whether or not the scenario passed
         if row["status"] == "ok" and sampled_receipt(receipt):
-            result.update(fields(row, "kv_mode", (
+            result.update(fields(row, "kv_mode mode drafter", (
                 "repeats prompt_tokens gen_tokens decode_tps_median prefill_tps_median prefill_ms_median "
-                "avg_tok_per_step accept_rate_pct_median failed_runs vram_weights_gib vram_allocated_gib kv_pool_max_gib scratch_mib moe_cache_vram_gib "
+                "warm_decode_tps avg_tok_per_step accept_rate_pct_median accept_rate_pct spec_drafted spec_accepted "
+                "failed_runs vram_weights_gib vram_allocated_gib kv_pool_max_gib scratch_mib moe_cache_vram_gib "
                 "concurrency total_tokens wall_s aggregate_tps per_slot_tps_median ttft_p50_ms ttft_p95_ms "
                 "slice_layers decode_tps tbt_p50_ms tbt_p95_ms tbt_p99_ms tbt_max_ms interfering_prompt_tokens "
                 "interfering_ttft_ms cached_tokens cold_ttft_ms warm_ttft_ms ttft_speedup_x")))
@@ -2106,8 +2399,8 @@ def sanitize_receipt_for_public(receipt: Dict[str, Any]) -> Dict[str, Any]:
             result.update(fields(sweep, numbers="gen_tokens"))
             modes = {}
             for mode, m in _sweep_modes(sweep).items():
-                # Mode names come from the runner ("plain", "mtp_k3"); anything else stays local.
-                if not re.fullmatch(r"plain|mtp_k[0-9]+", mode):
+                # Mode names come from the runner ("plain", "mtp_k3", "dspark_k5"); anything else stays local.
+                if not re.fullmatch(r"plain|(?:mtp|dspark)_k[0-9]+", mode):
                     continue
                 points = []
                 for pt in m.get("points") if isinstance(m.get("points"), list) else []:
@@ -2199,9 +2492,11 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
             note = note_fn(r) if note_fn else ""
         else:
             val = f"`{r.get('status', 'n/a')}`"
-            note = r.get("note", "")
+            note = r.get("skipped_reason") or r.get("note", "")
         lines.append(f"| {label} | {metric} | {val} | {note} |")
 
+    _add_row("S1_live_serve_lineage", "Live HTTP Serve (Turn-1 Cold)", "Decode", "decode_tps_median", "tok/s",
+             lambda r: f"drafter {r.get('drafter', 'none')}, prefill {r.get('prefill_tps_median', 0):.0f} tok/s, warm TTFT {r.get('warm_ttft_ms', 'n/a')} ms ({r.get('ttft_speedup_x', '?')}x)")
     _add_row("S1_serial_sampled", "Serial Decode", "Decode", "decode_tps_median", "tok/s",
              lambda r: f"prefill {r.get('prefill_tps_median', 0):.0f} tok/s")
     _add_row("S2_mtp_sampled", "MTP Speculative", "Decode", "decode_tps_median", "tok/s",
@@ -2279,6 +2574,12 @@ def cmd_report(args: argparse.Namespace) -> int:
             ctx_sweep=args.ctx_sweep,
             ctx_sweep_tokens=args.ctx_sweep_tokens,
             mtp_weights=args.mtp_weights,
+            engram_dir=args.engram_dir,
+            moe_host_gb=args.moe_host_gb,
+            dspark=args.dspark,
+            yoco_prefill_keep=args.yoco_prefill_keep,
+            moe_hot_profile=args.moe_hot_profile,
+            _mtp_k_explicit=args.mtp_k is not None,
             out=out_json,
         )
         rc = cmd_run(run_ns)
@@ -2333,8 +2634,13 @@ def main() -> int:
         p.add_argument("--top-k", type=int, default=DEFAULT_TOP_K)
         p.add_argument("--seed", type=int, default=DEFAULT_SEED)
         p.add_argument("--max-seq", type=int, default=32768)
-        p.add_argument("--mtp-k", type=int, default=2)
+        p.add_argument("--mtp-k", type=int, default=None, help="Speculative MTP draft tokens (default: 2 when applicable)")
         p.add_argument("--dflash-k", type=int, default=7)
+        p.add_argument("--engram-dir", action="append", default=[], help="DeepSeek-V4.1 Engram directory (repeatable)")
+        p.add_argument("--moe-host-gb", default="", help="Host RAM MoE tier budget: auto, off, or positive GiB")
+        p.add_argument("--dspark", type=int, default=None, help="DeepSeek-V4.1 (0..15) or Inkling-2 (0..7) DSpark draft tokens")
+        p.add_argument("--yoco-prefill-keep", default="", help="DeepSeek-V4.1 YOCO prefill keep (auto or non-negative integer)")
+        p.add_argument("--moe-hot-profile", default="", help="Hot-expert profile path for Qwen4 / DeepSeek-V4.1 / NemoChonk")
         p.add_argument("--no-vision", action="store_true", default=True, help="Disable vision encoder (default)")
         p.add_argument("--with-vision", dest="no_vision", action="store_false", help="Enable vision encoder")
         p.add_argument("--vram-cap", type=float, default=0.0)
