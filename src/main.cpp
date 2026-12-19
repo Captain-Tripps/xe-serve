@@ -7300,7 +7300,9 @@ class NemoChonkSlotPool {
 public:
     NemoChonkSlotPool(xe2::NemoChonkPipeline& pipe, int slots, bool cache_on, uint64_t cache_bytes_per_slot) : pipe_(pipe) {
         for (int i = 0; i < slots; ++i) slots_.push_back(std::make_unique<Slot>(cache_on, cache_bytes_per_slot));
+        pipe_.set_make_room([this] { return free_idle_slot(); });
     }
+    ~NemoChonkSlotPool() { pipe_.set_make_room({}); }
     struct Slot {
         Slot(bool on, uint64_t bytes) : cache(on, bytes) {}
         NcLineageCache cache;
@@ -7310,7 +7312,7 @@ public:
     // Holds slot and engine for one request.
     class Turn {
     public:
-        Turn(NemoChonkSlotPool& p, const std::vector<int>& prompt, const std::function<bool()>& aborted) : p_(p) {
+        Turn(NemoChonkSlotPool& p, const std::vector<int>& prompt, int max_tokens, const std::function<bool()>& aborted) : p_(p) {
             std::unique_lock<std::mutex> lk(p_.mu_);
             const uint64_t t = p_.wait_next_++;
             auto mine = [&] { return t == p_.wait_serving_ && p_.free_slot_locked(); };
@@ -7323,6 +7325,19 @@ public:
             ++p_.wait_serving_;
             p_.cv_.notify_all();
             hold_locked(lk);
+            // Memory for the prompt and a normal answer up front; longer answers grow while there is room. A request that
+            // does not fit waits until another one ends.
+            const int need = (int)std::min<long long>(p_.pipe_.max_seq_len(), (long long)prompt.size() + std::min(max_tokens, 16384));
+            ++p_.short_of_memory_;
+            while (!cancelled_ && !p_.pipe_.slot_memory_fits(slot_, need)) {
+                if (p_.free_idle_slot_locked()) continue;
+                if (p_.busy_locked() <= p_.short_of_memory_) break; // nobody to wait for
+                let_go_locked();
+                p_.cv_.wait_for(lk, std::chrono::milliseconds(50));
+                cancelled_ = aborted();
+                hold_locked(lk);
+            }
+            --p_.short_of_memory_;
         }
         ~Turn() {
             std::lock_guard<std::mutex> lk(p_.mu_);
@@ -7470,19 +7485,44 @@ private:
         for (auto& s : slots_) if (!s->busy) return true;
         return false;
     }
-    // Free slot that can reuse the longest prefix; among equals the one unused for longest.
+    // Free slot whose conversation this prompt continues. A short common beginning does not justify losing a long one;
+    // then the slot unused for longest is taken.
     int pick_locked(const std::vector<int>& prompt) {
-        int best = -1, best_len = -1;
+        int best = -1, oldest = -1;
+        long long best_gain = 0;
         for (int i = 0; i < (int)slots_.size(); ++i) {
             const Slot& s = *slots_[(size_t)i];
             if (s.busy) continue;
-            const int len = s.cache.reusable_len(prompt);
-            if (len > best_len || (len == best_len && s.last_used < slots_[(size_t)best]->last_used)) {
+            const long long gain = 2LL * s.cache.reusable_len(prompt) - s.cache.held_tokens();
+            if (gain > best_gain) {
                 best = i;
-                best_len = len;
+                best_gain = gain;
             }
+            if (oldest < 0 || s.last_used < slots_[(size_t)oldest]->last_used) oldest = i;
         }
-        return best;
+        return best >= 0 ? best : oldest;
+    }
+    int busy_locked() const {
+        int n = 0;
+        for (auto& s : slots_) n += s->busy;
+        return n;
+    }
+    // Gives up the conversation of the idle slot unused for longest. The caller holds the engine.
+    bool free_idle_slot_locked() {
+        int oldest = -1;
+        for (int i = 0; i < (int)slots_.size(); ++i) {
+            const Slot& s = *slots_[(size_t)i];
+            if (s.busy || s.cache.held_tokens() == 0) continue;
+            if (oldest < 0 || s.last_used < slots_[(size_t)oldest]->last_used) oldest = i;
+        }
+        if (oldest < 0) return false;
+        slots_[(size_t)oldest]->cache.invalidate_all();
+        pipe_.release_slot_memory(oldest);
+        return true;
+    }
+    bool free_idle_slot() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return free_idle_slot_locked();
     }
     void lock_engine(std::unique_lock<std::mutex>& lk) {
         const uint64_t t = engine_next_++;
@@ -7500,6 +7540,7 @@ private:
     int writers_ = 0;
     bool stepping_ = false;
     uint64_t rounds_ = 0;
+    int short_of_memory_ = 0;
 };
 
 // Mistral 5 / NemoChonk session (Nano 95B-A7B & Flash 422B-A24B): lineage prefix cache + Depth-3 MoE MTP
@@ -11551,12 +11592,13 @@ static int run_main(int argc, char** original_argv) {
                 NemoChonkSlotPool slot_pool(pipe, max_concurrent, prefix_cache_enabled, nc_pc_budget);
                 hc.prefix_cache = prefix_cache_enabled;
                 hc.prefix_cache_bytes = [&slot_pool] { return slot_pool.cache_bytes(); };
-                std::printf("[slots] %d requests at once, shared decode steps; prefix cache %s, %llu MiB checkpoints per slot\n",
-                            max_concurrent, prefix_cache_enabled ? "on" : "off", (unsigned long long)(nc_pc_budget >> 20));
+                std::printf("[slots] %d requests at once, shared decode steps, %d tokens of KV memory for all; prefix cache %s, %llu MiB checkpoints per slot\n",
+                            max_concurrent, pipe.slot_memory_tokens(), prefix_cache_enabled ? "on" : "off",
+                            (unsigned long long)(nc_pc_budget >> 20));
                 return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
                     SessionIO io = make_server_io(req, std::move(cb), st);
-                    NemoChonkSlotPool::Turn turn(slot_pool, req.prompt_ids, [&io] { return io.should_abort(); });
+                    NemoChonkSlotPool::Turn turn(slot_pool, req.prompt_ids, req.max_tokens, [&io] { return io.should_abort(); });
                     if (turn.cancelled()) return st;
                     if (req.on_start) req.on_start();
                     run_nemochonk_session(pipe, req.prompt_ids, req.max_tokens, eff_mtp_k, prefill_chunk,

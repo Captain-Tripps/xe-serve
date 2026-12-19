@@ -4,7 +4,8 @@
 // Manual GPU check of shared NemoChonk decode steps: the same fixed tokens run once alone and once together with three
 // other sequences; the top logits of every position must agree up to rounding. Also prints alone against alone, and
 // alone against a wrong neighbour sequence, as scale.
-// Usage: check_nemochonk_slots_gpu <model_dir> <kernel_dir> <hot_profile> [steps]
+// Usage: check_nemochonk_slots_gpu <model_dir> <kernel_dir> <hot_profile> [steps] [reference_file]
+// The first run writes the reference file, later runs (for example with other kernels) are compared with it.
 
 #include "nemochonk_model.hpp"
 
@@ -115,6 +116,23 @@ int main(int argc, char** argv) {
         compare("  alone / three tokens per step (MTP verify)", alone2[s], verify[s]);
         compare("  alone / shared step", alone[s], shared[s]);
         compare("  alone / neighbour (must differ)", alone[s], shared[(s + 1) % 4]);
+    }
+    if (argc > 5) {
+        Rows all, ref;
+        for (auto& a : alone) all.insert(all.end(), a.begin(), a.end());
+        if (FILE* f = std::fopen(argv[5], "rb")) {
+            ref.resize(all.size());
+            if (std::fread(ref.data(), sizeof(NemoChonkTopKRow), ref.size(), f) != ref.size()) return 1;
+            std::fclose(f);
+            for (int s = 0; s < 4; ++s) {
+                const auto at = (long)(s * steps);
+                std::printf("sequence %d, prompt %d\n", s, lens[s]);
+                compare("  reference / this run", Rows(ref.begin() + at, ref.begin() + at + steps), alone[s]);
+            }
+        } else if (FILE* w = std::fopen(argv[5], "wb")) {
+            std::fwrite(all.data(), sizeof(NemoChonkTopKRow), all.size(), w);
+            std::fclose(w);
+        }
     }
     return 0;
 }

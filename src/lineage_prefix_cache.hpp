@@ -125,6 +125,13 @@ public:
         return 0;
     }
 
+    // Longest sequence held here: what a prompt that does not continue it would push out.
+    int held_tokens() const {
+        size_t n = live_valid_ ? live_tokens_.size() : 0;
+        for (const auto& c : checkpoints_) n = std::max(n, c.tokens.size());
+        return (int)n;
+    }
+
     // Find the longest reusable strict prefix (< prompt.size()) of `prompt`.
     // Must leave at least 1 token to evaluate so the engine produces logits for the first output token.
     // On a Snapshot hit, returns a pointer into an internal stable copy (copied out by caller before

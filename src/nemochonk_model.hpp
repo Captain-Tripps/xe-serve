@@ -159,6 +159,12 @@ public:
 
     StagePrefixSnap capture_prefix_snapshot();
     void activate_slot(int slot);
+    // Several slots share one KV memory. slot_memory_fits gives the slot memory for that many tokens, false when the pool
+    // is short; the make-room callback runs when a request outgrows its memory and frees an idle slot's.
+    bool slot_memory_fits(int slot, int tokens);
+    void release_slot_memory(int slot);
+    void set_make_room(std::function<bool()> fn);
+    int slot_memory_tokens() const;
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
     void rollback(int keep_pos);
     void reset();
@@ -260,6 +266,10 @@ public:
     // All later calls work on this sequence. The caller serialises calls and switches only between whole calls.
     void activate_slot(int slot);
     int num_slots() const { return opt_.model.slots; }
+    bool slot_memory_fits(int slot, int tokens) { return stages_[0]->slot_memory_fits(slot, tokens); }
+    void release_slot_memory(int slot) { stages_[0]->release_slot_memory(slot); }
+    void set_make_room(std::function<bool()> fn) { stages_[0]->set_make_room(std::move(fn)); }
+    int slot_memory_tokens() const { return stages_[0]->slot_memory_tokens(); }
 
     const NemoChonkConfig& config() const;
     int max_seq_len() const;

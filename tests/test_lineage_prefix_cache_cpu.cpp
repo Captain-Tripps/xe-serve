@@ -61,6 +61,7 @@ int main() {
         c.set_live(cat(turn2, answer2), false);
         const auto turn3 = cat(cat(cat(cat(base, answer), tool), answer2), tool2);
         assert(c.reusable_len(turn3) == 3000 && c.num_checkpoints() == 2); // asking changes nothing
+        assert(c.held_tokens() == (int)(turn2.size() + answer2.size()));
         FakeSnap snap{};
         const auto m = c.match_and_prepare(turn3, false, &snap);
         assert(m.kind == Cache::MatchKind::Snapshot && m.matched_len == 3000 && snap.id == 1);
