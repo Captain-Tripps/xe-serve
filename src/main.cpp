@@ -52,6 +52,7 @@
 #include "qwen4_suffix_cascade.hpp"
 #include "sampler.hpp"
 #include "checkpoint_inspect.hpp"
+#include "xecores_bench.hpp"
 #include "device_topology.hpp"
 #include "deepseek_v41_model.hpp"
 #include "glm5_next_engine.hpp"
@@ -8606,6 +8607,7 @@ static void print_usage() {
         "  xe-serve doctor [--json] [--kernels <dir>] [--models-dir <dir>] [--model <dir>] [--moe-cpu-cold auto|on|off] [--no-color]\n"
         "  xe-serve launcher|ui [--host 127.0.0.1] [--port 8080] [--serve-port 8000] [--models-dir DIR] [--api-key KEY] [--open]\n"
         "  xe-serve inspect <model_dir> [--verify-sha256] [--json]\n"
+        "  xe-serve bench [--endpoint http://127.0.0.1:8000/v1] [--concurrency c1,c8] [--prompt-tokens 4096] [--output-tokens 128] [--submit]\n"
         "  xe-serve repl --model <dir> [--system <text>] [--no-think] [--config <file.json>]\n"
         "  xe-serve agent|launch <harness> [--model <dir>] [--port 8000] [--max-seq N] [--idle-exit 15m | --keep] [--sync] [-- <args...>]\n"
         "  xe-serve env <harness|openai> [--port 8000] [--api-key <key>]\n"
@@ -9033,6 +9035,17 @@ static int run_main(int argc, char** original_argv) {
     if (argc >= 2) {
         const std::string cmd = original_argv[1];
         if (cmd == "inspect") return xe2::run_checkpoint_inspect(argc, original_argv);
+        if (cmd == "bench") {
+            return xe2::bench::run_xecores_bench_subcommand(argc, original_argv, [] {
+                std::vector<xe2::bench::DetectedBenchGpu> out;
+                for (const auto& d : xe2::L0Runtime::probe_devices()) {
+                    uint64_t vram = xe2::doctor::known_vram_bytes(d.device_id);
+                    if (vram == 0) vram = d.vram_bytes;
+                    out.push_back(xe2::bench::DetectedBenchGpu{d.name, vram, d.device_id});
+                }
+                return out;
+            });
+        }
         if (cmd == "launcher" || cmd == "ui") return run_launcher_subcommand(argc, original_argv);
         if (cmd == "doctor") {
             return xe2::doctor::run_doctor_subcommand(argc, original_argv, [] {

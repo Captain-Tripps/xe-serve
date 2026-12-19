@@ -11,7 +11,7 @@ Native Level-Zero C++20 engine for Intel Arc Xe2. Every `tok/s` here uses **real
 
 ## Automated Community & Agent Submissions (`xecores.com/results`)
 
-Instead of opening free-form GitHub issues, contributors and coding agents can submit structured, schema-validated real-sampling benchmarks and quantization-viability checks directly to **[https://xecores.com/results](https://xecores.com/results)** via the standalone standard-library runner (`https://xecores.com/xecores-runner.py`, zero `pip` packages):
+Instead of opening free-form GitHub issues, contributors and coding agents can submit structured, schema-validated real-sampling benchmarks and quantization-viability checks directly to **[https://xecores.com/results](https://xecores.com/results)** using the built-in pure-C++20 **`xe-serve bench`** subcommand (zero Python runtime; auto-discovers model, engine version, topology, and Intel Arc GPU from `/health` + Level-Zero), or via the cross-engine standard-library runner (`https://xecores.com/xecores-runner.py`, zero `pip` packages, for `vLLM` / `SGLang` / `llama.cpp` or older prebuilt binaries):
 
 ### 1. Run & submit a benchmark (humans & coding agents)
 
@@ -24,30 +24,23 @@ xe-serve serve --model ~/models/Qwen4-35B-A3B-EXL3-3.65bpw \
   --mtp-weights ~/models/qwen4_mtp_1207_xebit4.safetensors --mtp-k 2 \
   --kv-quant int8 --max-seq 131072 --no-vision --port 8000
 
-# 2. Download & inspect the stdlib-only runner
-curl -fsSLO https://xecores.com/xecores-runner.py
-
-# 3. Run closed-loop streaming profiles + deterministic NIAH/coherence check (--submit sends to moderation queue)
-python3 xecores-runner.py \
-  --engine xe-serve \
+# 2. Run built-in C++20 closed-loop streaming profiles + deterministic NIAH/coherence check
+#    (auto-detects model, version, topology & Intel Arc GPU; --submit sends to moderation queue)
+xe-serve bench \
   --endpoint http://127.0.0.1:8000/v1 \
-  --model Qwen4-35B-A3B-EXL3-3.65bpw \
-  --model-revision main \
-  --quantization exl3-mul1 \
-  --dtype bf16 \
   --effective-bpw 3.65 \
-  --topology 1x \
   --kv-quant int8 \
   --drafter mtp-k2 \
   --concurrency c1,c4 \
   --prompt-tokens 4096,32768 \
   --output-tokens 128 \
-  --check-viability \
   --credit "@your_handle" \
   --credit-url "https://github.com/your_handle" \
   --output xecores-results.json \
   --submit
 ```
+
+*(Cross-engine or prebuilt `v0.17.0` binary fallback: `curl -fsSLO https://xecores.com/xecores-runner.py && python3 xecores-runner.py --engine xe-serve --endpoint http://127.0.0.1:8000/v1 --model Qwen4-35B-A3B-EXL3-3.65bpw --quantization exl3-mul1 --dtype bf16 --concurrency c1,c4 --check-viability --submit`.)*
 
 ### 2. What the automated pipeline enforces
 

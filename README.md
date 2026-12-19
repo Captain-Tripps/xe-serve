@@ -152,12 +152,10 @@ Every release number below follows our public measurement and quality gates in *
 `xe-serve` is built by a solo developer with limited test hardware. If you (or your coding agent) run `xe-serve` on a **B570, B580, Pro B50, Pro B60, Pro B65, Pro B65 Super, multi-GPU rig, or 16 GB RAM PC**, you can submit sanitized real-sampling speed + quant-viability receipts automatically to **[xecores.com/results](https://xecores.com/results)** (no GitHub issue needed):
 
 ```bash
-# 1. Automated structured submission to https://xecores.com/results (stdlib Python 3; omit --submit for local dry-run)
-curl -fsSLO https://xecores.com/xecores-runner.py
-python3 xecores-runner.py --engine xe-serve --endpoint http://127.0.0.1:8000/v1 \
-  --model Qwen4-35B-A3B-EXL3-3.65bpw --quantization exl3-mul1 --dtype bf16 \
-  --topology 1x --kv-quant int8 --drafter mtp-k2 --effective-bpw 3.65 \
-  --concurrency c1,c4 --prompt-tokens 4096 --output-tokens 128 --check-viability --submit
+# 1. Built-in C++20 benchmark & quant-viability client (zero Python; omit --submit for local dry-run)
+xe-serve bench --endpoint http://127.0.0.1:8000/v1 \
+  --kv-quant int8 --drafter mtp-k2 --effective-bpw 3.65 \
+  --concurrency c1,c4 --prompt-tokens 4096 --output-tokens 128 --submit
 
 # 2. Or generate a local multi-depth report for a GitHub issue (never auto-uploads)
 python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3 --profile quick --out hardware_report.md

@@ -146,11 +146,10 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 `xe-serve` は、手元の検証機材が限られた個人開発で作っています。**B570 / B580 / Pro B50 / Pro B60 / Pro B65 / Pro B65 Super / マルチ GPU / 16 GB RAM の PC** に `xe-serve` を入れた、あるいは更新したばかりであれば、以下の匿名化レポートを実行していただけると、リリースごとにカード間の実サンプリング速度を比較し続けられます：
 
 ```bash
-# 1. https://xecores.com/results へ自動構造化送信（Python 3 標準ライブラリのみ。--submit なしでローカル保存のみ）
-curl -fsSLO https://xecores.com/xecores-runner.py
-python3 xecores-runner.py --engine xe-serve --endpoint http://127.0.0.1:8000/v1 \
-  --model Qwen4-35B-A3B-EXL3-3.65bpw --quantization exl3-mul1 --dtype bf16 \
-  --topology 1x --kv-quant int8 --drafter mtp-k2 --concurrency c1,c4 --check-viability --submit
+# 1. 内蔵 C++20 クライアントで https://xecores.com/results へ自動構造化送信（Python 不要。--submit なしでローカル保存のみ）
+xe-serve bench --endpoint http://127.0.0.1:8000/v1 \
+  --kv-quant int8 --drafter mtp-k2 --effective-bpw 3.65 \
+  --concurrency c1,c4 --prompt-tokens 4096 --output-tokens 128 --submit
 
 # 2. または GitHub Issue 用のローカル詳細レポートを生成（自動送信しません）
 python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3 --profile quick --out hardware_report.md

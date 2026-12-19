@@ -105,6 +105,7 @@ add_library(xe_serve_http_o2 OBJECT
     src/http_server.cpp
     src/launcher_server.cpp
     src/checkpoint_inspect.cpp
+    src/xecores_bench.cpp
 )
 target_include_directories(xe_serve_http_o2 PRIVATE src)
 target_compile_options(xe_serve_http_o2 PRIVATE -O2 -Wall -Wextra ${XE_LTO_FLAG})
