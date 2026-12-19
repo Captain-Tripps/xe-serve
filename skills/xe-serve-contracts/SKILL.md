@@ -34,13 +34,18 @@ Every dispatched kernel must compile with **0 B spill on both `bmg_g21` and `bmg
 - **`xedraft_config` (`src/xedraft_contract.hpp`), `dspine_config` (`src/dspine_b16.hpp`), Gemma-4 manifest v2 (`src/gemma4_config.hpp`):** strict key allowlists; unknown, missing, or mistyped keys fail closed.
 - **`NemoChonkConfig` (`src/nemochonk_config.hpp`):** strict `params.json` validation for GDP `H=3`, DSA MQA (`n_kv_heads=1, d=256`), Wide Residual (`R=3`), and Shortcut Latent MoE.
 
-### 3. DMA lifetime & runtime dispatch safety
+### 3. DMA lifetime, C++ multi-exit dispatch & runtime safety
 
 - `L0Runtime::h2d()` may be async: never free, return, resize, or overwrite host buffers until `l0_.sync()` (batch restores annotate `// h2d-batch-synced` with one final `sync()`).
 - Route all `zeKernelSetArgumentValue` calls through `L0Runtime::launch()` so `KernelDispatchCache` (`XE_L0_NO_ARG_CACHE=1`) stays coherent; `free_device()` / `free_host()` / `free_imported_host()` MUST call `kernel_dispatch_cache_.clear()`.
 - Drain secondary full-duplex copy engine `BCS1` (`copy_cl2_`, `XE_L0_SINGLE_BCS=1`) in `sync_bcs()` and `~L0Runtime()`.
 - Never emit explicit `barrier()` calls between sequential kernels on `IN_ORDER` command lists.
-- Never allocate a single `> 4 GiB` `alloc_imported_host()` slab on Battlemage `xe` (`DEVICE_LOST 0x70000001`).
+- Never allocate a single `> 4 GiB` `alloc_imported_host()` slab on Battlemage `xe` (`DEVICE_LOST 0x70000001`), and never default VMEM to sub-offset (`offset > 0`) `zeVirtualMemMap` slices on Intel NEO `libze_intel_gpu.so.1` (causes `SIGSEGV` use-after-free on `zeVirtualMemUnmap`; keep 1:1 `offset == 0` physical chunks and call `zeVirtualMemFree` before `zePhysicalMemDestroy`).
+- **Multi-exit dispatchers, `noexcept(false)` guards & FFI RAII:**
+  - In multi-tier dispatchers (`launch_moe`, `launch_linear`), post-hooks (e.g. `launch_lora_moe_out`, `[TS-MBU]` end) must cover **every** leaf return (EXL3, XeBit3/4, INT8, grouped verify, prefill) while skipping recursive delegators so hooks run **exactly once**.
+  - Any RAII scope-exit destructor that dispatches Level-Zero work or can throw (when `std::uncaught_exceptions() == entry`) **MUST** declare `~Guard() noexcept(false)` — C++ destructors default to `noexcept(true)` and otherwise crash the server via `std::terminate()`.
+  - Wrap `dlopen`/FFI heap buffers (e.g. `WebPDecodeRGB`) in RAII immediately *before* `std::vector::assign()` so `std::bad_alloc` never leaks.
+- **Cross-engine shared enum audit:** adding a value to any shared policy enum (`Exl3PrefillDtype::Int4`, `Q4KvFormat::ManifoldS4d2b`) requires grepping every `switch` and `==` across all 9 engines (`src/*_{model,engine}.cpp`) so scratch buffers + kernels are wired everywhere the value is accepted, or rejected fail-closed.
 
 ### 4. Differential exactness & speculative parity
 
@@ -51,32 +56,35 @@ Every dispatched kernel must compile with **0 B spill on both `bmg_g21` and `bmg
 
 ### 5. Static audit & `G1–G8` quality gates
 
-`tests/audit_static.py` enforces **15 static gates** (plus `test_kernel_manifest.py` and `sync_xpu_skill.sh --check`):
+`tests/audit_static.py` enforces **18 static gates** (plus `test_kernel_manifest.py`, `test_kernel_spill_gate.py`, and `sync_xpu_skill.sh --check`):
 
 1. Preprocessed OpenCL macro self-shadowing.
-2. OpenCL ↔ C++ launch ABI arg counts and literal `get_kernel`/`try_get_kernel` existence across `src/*.{cpp,hpp}`.
-3. `VER-019` `_decode128` spill-coverage gate across `build_all.sh` and `src/*.cpp`.
-4. C++ `-Wall -Wextra -Wuninitialized` warning cleanliness.
-5. `install.sh` Bash syntax.
-6. Public hygiene/privacy scan.
-7. Async `h2d(.data())` host-vector lifetimes (`// h2d-batch-synced`).
-8. Docker build context, `LICENSE`/`NOTICE`, dynamic kernel-file count, and version/pack SHA parity.
-9. Every `tests/test_*.{cpp,py}` wired into `tests/cpu_suites.py` (or excluded with reason).
-10. SPDX license headers across `src/`, `kernels/`, `tests/`, `tools/`.
-11. `xe-core v2` header contract (`IDraftPipeline` sole vtable, no engine includes, `XePageTable` rollback).
-12. Documented CLI flags and `XE_*` env vars match `src/`.
-13. Release claim and SHA hygiene.
-14. `README.md` structure hygiene (`<= 200` lines, Cascadia signpost `<= 35`, Quick Start `<= 50`, no changelog walls).
-15. IGC `dot_acc_sat` compiler-bug regression check.
+2. **G1** OpenCL ↔ C++ launch ABI arg counts (`>= 90%` verified launches, strict `any()` multi-candidate arity so ternary/array handles never hide a mismatch, dynamic prefix resolution) and literal `get_kernel`/`try_get_kernel` existence across `src/*.{cpp,hpp}`.
+3. **G7** Preprocessed OpenCL duplicate `__kernel` symbol collision check across all `kernels/*.cl`.
+4. `VER-019` `_decode128` spill-coverage gate across `build_all.sh` and `src/*.cpp`.
+5. C++ `-Wall -Wextra -Wuninitialized` warning cleanliness.
+6. `install.sh` Bash syntax (and optional-stem `_kernels` exclusion + `.src_sha256` `.gitignore` hygiene).
+7. Public hygiene/privacy scan.
+8. Async `h2d(.data())` host-vector lifetimes (`// h2d-batch-synced`) across `src/*.{cpp,hpp}`.
+9. **G2** Zero unguarded host `sync()` inside recorded decode step bodies (`7/7` engines, with length-preserving C++ comment/string blanking) and `xe-hot-decode` regions.
+10. **G6** Header modularity budget (`<= 900` LOC new headers + `qwen4_model.hpp` `.cpp` include containment).
+11. Docker build context, `LICENSE`/`NOTICE`, dynamic kernel-file count, and version/pack SHA parity.
+12. Every `tests/test_*.{cpp,py}` wired into `tests/cpu_suites.py` (or excluded with reason).
+13. SPDX license headers across `src/`, `kernels/`, `tests/`, `tools/`.
+14. `xe-core v2` header contract (`IDraftPipeline` sole vtable, no engine includes, `XePageTable` rollback).
+15. Documented CLI flags and `XE_*` env vars match `src/` (avoid bare `XE_*` spellings for CMake `-D` options in docs).
+16. Release claim, pinned kernel SHA-256 parity across all upgrade/setup guides, and VRAM-cap provenance hygiene.
+17. `README.md` structure hygiene (`<= 200` lines, Cascadia signpost `<= 35`, Quick Start `<= 50`, current release links, no changelog walls).
+18. IGC `dot_acc_sat` compiler-bug regression check.
 
-**Shipped `v0.17.0` `G1–G8` gate checklist** *(enforced in `tests/audit_static.py`, `tests/test_engine_parity_matrix.py`, `tests/test_hot_path_zero_alloc_cpu.cpp`, and `tests/test_kernel_spill_gate.py`)*:
+**Shipped `v0.17.0` `G1–G8` gate checklist** *(enforced in `tests/audit_static.py`, `kernels/build_all.sh`, `tests/test_engine_parity_matrix.py`, `tests/test_hot_path_zero_alloc_cpu.cpp`, and `tests/test_kernel_spill_gate.py`)*:
 
 | Gate | Requirement |
 |---|---|
-| **G1** | OpenCL ↔ C++ ABI (`>= 90%` verified launches, `0` arity mismatches) + literal lookup + `KERNEL_STEMS` manifest parity (`tests/audit_static.py`, `tests/test_kernel_manifest.py`). |
-| **G2** | Zero unguarded host `sync()` inside recorded decode step bodies and `xe-hot-decode` regions (`tests/audit_static.py`). |
+| **G1** | OpenCL ↔ C++ ABI (`>= 90%` verified launches, strict multi-candidate `0` arity mismatches) + literal lookup + `KERNEL_STEMS` manifest parity (`tests/audit_static.py`, `tests/test_kernel_manifest.py`). |
+| **G2** | Zero unguarded host `sync()` inside all `7` recorded decode step bodies (comment/string-blanked) and `xe-hot-decode` regions (`tests/audit_static.py`). |
 | **G3** | Zero heap allocations per decode/sampler/grammar/backoff step after warmup (`tests/test_hot_path_zero_alloc_cpu.cpp`). |
-| **G4** | Build-time `.ze_info` schema + `0 B` spill on `bmg_g21`/`bmg_g31` + runtime `zeKernelGetProperties().spillMemSize == 0` (`VER-019`, `kernels/build_all.sh`, `tests/test_kernel_spill_gate.py`, `src/l0_runtime.cpp`). |
+| **G4** | Fail-closed `.ze_info` schema-drift + `0 B` spill gate inside `kernels/build_all.sh` `parse_stats()` & `tests/test_kernel_spill_gate.py` (`76/76` `.bin` files) + runtime `zeKernelGetProperties().spillMemSize == 0` (`VER-019`, `src/l0_runtime.cpp`). |
 | **G5** | Universal 9-engine × 7-contract feature parity matrix (`tests/test_engine_parity_matrix.py`). |
 | **G6** | Header modularity budget (`<= 900` LOC new headers + `qwen4_model.hpp` `.cpp` include containment, `tests/audit_static.py`). |
 | **G7** | Preprocessed OpenCL `__kernel` symbol uniqueness & `_decode128` `-D` pruning (`tests/audit_static.py`, `tests/test_kernel_manifest.py`). |

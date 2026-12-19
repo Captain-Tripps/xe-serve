@@ -57,19 +57,19 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 |---|---|---|
 | `--model <dir>` | required | Architecture detected fail-closed |
 | `--kernels <dir>` | auto | Override kernel-pack directory |
-| `--device <id>` / `--devices <csv\|all>` | `0` | `all` alone means `--pp auto` |
-| `--tp <N>` | `1` | Tensor parallel (`2`): Qwen4 MoE (incl. EXL3), Qwen3.5/3.8 hybrid, and Mistral 5 / NemoChonk (`Nano 95B` & `Flash 422B`, GPU-Direct P2P with `XE_TP_NO_P2P=1` fallback) |
+| `--device <id>` / `--devices <csv\|all\|auto>` | `0` | Physical Level-Zero ordinals: `auto` picks the highest-VRAM P2P homogeneous clique for `--tp`; `all` alone means `--pp auto` |
+| `--tp <N>` | `1` | Tensor parallel (`2`): Qwen4 MoE & `Qwen3.8-Flash-Next 180B` (`qwen4_exp`, incl. EXL3), Qwen3.5/3.8 hybrid, and Mistral 5 / NemoChonk (`Nano 95B` & `Flash 422B`, GPU-Direct P2P with `XE_TP_NO_P2P=1` fallback) |
 | `--tp-collective-dtype <bf16\|int8>` | `bf16` | `--tp 2` INT8 prefill collectives (`M > 32`; decode stays exact). Env `XE_TP_PREFILL_INT8=1` |
 | `--tp-ratio <A:B\|auto>` | `1:1` | Qwen4 `--tp 2` split planner (128-aligned) |
-| `--pp <N\|auto>`, `--pp-split <a,b,..>` | `1` | Pipeline parallel `1..8+` GPUs (incl. NemoChonk `N`-stage P2P wave prefill for `2×/4×/8×` cards, DeepSeek-V4.1, GLM-5.3); excludes `--tp > 1`, `--loop`, `--dflash` |
+| `--pp <N\|auto>`, `--pp-split <a,b,..>` | `1` | Pipeline parallel `1..8+` GPUs (VRAM + GDDR6 bandwidth + endpoint-weighted heterogeneous `--pp auto`; incl. NemoChonk `N`-stage P2P wave prefill, DeepSeek-V4.1, GLM-5.3); excludes `--tp > 1`, `--loop`, `--dflash` |
 | `--ep <1\|2>` | `1` | DeepSeek-V4.1-Flash and GLM-5.3-Flash pure Expert Parallelism (`XE_DSV41_EP`, or `XE_GLM5_EP` for GLM-5.3, when absent; only `1` or `2` accepted) — also supported on Mistral 5 / NemoChonk (`e % 2 == rank` routed expert ownership, zero duplication in VRAM/RAM). Excludes `--pp > 1`, `--pp-split`, `--tp > 1`, `--device` and unsupported model types |
 | `--max-seq <N>` | `32768` | Up to `1,048,576` on Qwen4 when memory fits |
-| `--prefill-chunk <N>` | `0` auto | `0..8192` (DeepSeek-V4.1: `0..49152`, auto runs prompts up to 48K in one call; GLM-5.3-Flash: `0..32768`, auto takes the widest chunk that fits VRAM, stepping down `16384 -> 8192 -> 4096 -> 2048 -> 1024 -> 512`); `> 128` only on Qwen4 MoE and Qwen3.5/3.8 hybrid; dense EXL3 caps at `2048` |
-| `--exl3-prefill-dtype <auto\|fp16\|int8>` | `auto` | EXL3 (`mul1`) prefill (`M > 16`) precision. Env `XE_EXL3_PREFILL_DTYPE`. Qwen3.8 / Llama: `auto` = INT8 L2-Strip (`<= 5 bpw`). Gemma-4: `auto` = exact FP16, `int8` opt-in. Qwen4: `auto` = INT8 experts at `<= 5 bpw` |
-| `--vision [path]` / `--no-vision` | auto | Bare `--vision` finds a sidecar or embedded weights. EXL3 Qwen4 with embedded non-BF16 vision auto-disables with a notice; explicit `--vision` / `--image` still fails closed |
-| `--vision-residency <vram\|ram>` | `vram` | `ram` keeps the `851.8 MiB` ViT in host RAM (`XE_VISION_RESIDENCY`) |
+| `--prefill-chunk <N>` | `0` auto | `0..8192` (DeepSeek-V4.1: `0..49152`, auto runs prompts up to 48K in one call; GLM-5.3-Flash: `0..32768`, auto takes the widest chunk that fits VRAM, stepping down `16384 -> 8192 -> 4096 -> 2048 -> 1024 -> 512`); `> 128` supported on Qwen4, Qwen3.5/3.8, NemotronH, Llama/Qwen3, Inkling-2 (`<= 2048`), Gemma-4 (`<= 4096`), DeepSeek-V4.1, GLM-5.3, and NemoChonk |
+| `--exl3-prefill-dtype <auto\|fp16\|int8\|int4>` | `auto` | EXL3 (`mul1`) prefill (`M > 16`) precision. Env `XE_EXL3_PREFILL_DTYPE`. Qwen3.8 / Llama: `auto` = INT8 L2-Strip (`<= 5 bpw`). Gemma-4: `auto` = exact FP16, `int8` opt-in. Qwen4: `auto` = INT8 experts at `<= 5 bpw`. `int4`: strictly opt-in `734 TOPS` `INT4×INT4` (`K=64`) L2-Strip (`0.5 B/wt`) on Qwen4, Qwen3.5/3.8, Gemma-4, and Llama |
+| `--vision [path]` / `--no-vision` | auto | Bare `--vision` finds a sidecar or embedded weights (PNG/JPEG + optional runtime `dlopen("libwebp.so.7")` WebP). EXL3 Qwen4 with embedded non-BF16 vision auto-disables with a notice; explicit `--vision` / `--image` still fails closed |
+| `--vision-residency <vram\|ram>` | `vram` | `ram` keeps the `851.8 MiB` ViT in host RAM with double-buffered `BCS1` block prefetch (`XE_VISION_RESIDENCY`) |
 | `--image <path>` | repeatable | Image for CLI `--chat` |
-| `--lora <dir>`, `--lora-scale <f>` | off, `1.0` | Qwen4 MoE FP32 PEFT LoRA, single GPU |
+| `--lora <dir>`, `--lora-scale <f>` | off, `1.0` | Qwen4 MoE FP32 PEFT LoRA, single GPU (`13` modules incl. `mlp.moe_out` & `linear_attn.in_proj_{a,b}`, rank `1..128`, bit-exact `--lora-scale 0`) |
 | `--loop [dir]`, `--loop-depth <1\|2\|3>` | off | Experimental Looped-Qwen4 add-on |
 | `--force-spirv` | off | Portable SPIR-V JIT instead of AOT pack |
 
@@ -77,10 +77,10 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 
 | Option | Default | Notes |
 |---|---|---|
-| `--max-concurrent <1..32>` | `1` | `> 1` is Qwen4 MoE only; `> 8` cannot combine with expert caching |
+| `--max-concurrent <1..32>` | `1` | Qwen4 MoE (`1..32`, `<= 8` with expert caching), plus `serve`-mode `Llama` (`1..32`) and `Inkling-2` (`1..16`) via `DenseBatchScheduler` (`> 1` dense batching excludes `--prefix-cache`, `--dspark`, `--suffix-draft`, `--log-requests`, `--tp`, and `--pp`) |
 | `--kv-unified` / `--no-kv-unified`, `--kv-pool-mb <N>` | auto, `0` | Qwen4 hardware-MMU paged KV pool and its cap |
 | `--kv-dtype <bf16\|bf16-shared\|int8-shared>` | `bf16` | Gemma-4 KV layout only |
-| `--kv-quant <v>` | `bf16` | Qwen4: `bf16`, `int8`, `int4`, `manifold_2b..5b`, `k8v4` (alias `asym`; `--tp 1 --pp 1 --max-concurrent 1 --no-vision`). Hybrid and dense: `bf16`, `int8` |
+| `--kv-quant <v>` | `bf16` | Qwen4: `bf16`, `int8`, `int4`, `manifold_2b..5b`, `manifold_s4d2b`, `k8v4` (alias `asym`; `--tp 1 --pp 1 --max-concurrent 1 --no-vision`). Hybrid and dense: `bf16`, `int8` |
 | `--moe-cache-slots <N\|auto\|off>` | `off` | Routed-expert cache: Qwen4 `5..512` (per-layer `64..512`), Gemma-4 `16..128`; excludes `--tp > 1` |
 | `--moe-cache-policy <global\|per-layer\|rrip>` | `global` | Qwen4 only |
 | `--moe-host-gb <GiB\|auto\|off>` | `auto` | Pinned host expert tier (`off` disables persistent host tier on DeepSeek-V4.1-Flash). EXL3 `4.17` Qwen4 needs `16` for a full mirror |
@@ -264,7 +264,12 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 
 | Variable | Meaning |
 |---|---|
-| `XE_EXL3_PREFILL_DTYPE` | Same as `--exl3-prefill-dtype` |
+| `XE_EXL3_PREFILL_DTYPE` | Same as `--exl3-prefill-dtype` (`auto\|fp16\|int8\|int4`) |
+| `XE_EXL3_DP_INT4` | `1` enables opt-in `734 TOPS` `INT4×INT4` (`K=64`) L2-Strip dense prefill (`Exl3DpPath::StripInt4`, `0.5 B/wt`; `0` default off, fail-closed on non-`0/1`) |
+| `XE_VMEM_CHUNK_MB`, `XE_VMEM_MULTI_SLICE_SLAB` | Hardware-MMU KV pool physical chunk size override in MiB (`0` auto = `2 MiB`, auto-widening to `4/8 MiB` when `/proc/sys/vm/max_map_count < 131072` on multi-GiB pools); `XE_VMEM_MULTI_SLICE_SLAB=1` opts into sub-offset physical slab slicing (default `0` keeps 1:1 `offset == 0` physical handles for Intel NEO `zeVirtualMemUnmap` safety) |
+| `XE_KV_ADMIT_STRICT` | Qwen4 unified KV admission: `0` (default) reserves rolling `2,048`-token windows with per-step decoder parking/restore; `1` restores strict full-`max_tokens` horizon reservation (fails closed outside `0/1`) |
+| `XE_VISION_LEGACY_ATTN`, `XE_VISION_BCS_PREFETCH` | Qwen4 ViT: `XE_VISION_LEGACY_ATTN=1` falls back from single-launch `vis_sdpa_xmx_bf16` FlashAttention to legacy per-head launches; `XE_VISION_BCS_PREFETCH=0` disables double-buffered `BCS1` block prefetching under `--vision-residency ram` |
+| `XE_I8_DEC_M4`, `XE_MOE_ROUTER_M4` | Opt-in Qwen4 four-row INT8 decode (`XE_I8_DEC_M4=1`, incompatible with `XE_I8_DEC_KS`) and four-row MoE router (`XE_MOE_ROUTER_M4=1`) |
 | `XE_GLM5_SOLOSPEC` | GLM-5.3-Flash SoloSpec mode: `auto` (default; unset or empty) = conservative-adaptive, with or without MTP: a chain is verified only when its first draft comes from a context match of order `>= 3`, an echo entry the target confirmed at least once, or the carry once its measured hit rate is `>= 0.5`, and a drafter with 2 consecutive zero-accept rounds sits out 8 serial rounds (doubling to 64 on each further failure); `1` = the same drafter without the first-draft gate (adaptive cost model + zero-accept back-off only); `0` = off (MTP-only if a block is loaded). Anything else fails closed. `--solospec` forces `1` |
 | `XE_GLM5_SOLOSPEC_K` | GLM-5.3-Flash: most SoloSpec drafts per round, integer `1..15`, default `7`; `--solospec-k` wins |
 | `XE_GLM5_SOLOSPEC_ADAPTIVE_K` | GLM-5.3-Flash: `1` (default) lets the cost model pick the verify row count per round; `0` always verifies the whole chain |

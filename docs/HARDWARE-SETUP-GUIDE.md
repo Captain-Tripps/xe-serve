@@ -206,7 +206,7 @@ python3 tools/xe_check_hf_quant.py Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX
 | Cap host RAM (16 GB PCs) | `--moe-host-gb 4` |
 | Cap thinking tokens | `--thinking-token-budget <N>` |
 | Pre-overflow context compaction signal | `--compact-threshold 0.85` (adds `X-Xe-Context-*` headers & `/health` KV stats) |
-| EXL3 prefill precision | `--exl3-prefill-dtype auto\|fp16\|int8` |
+| EXL3 prefill precision | `--exl3-prefill-dtype auto\|fp16\|int8\|int4` (`int4` is strictly opt-in `734 TOPS` `INT4×INT4` L2-Strip for large-`M` dense GEMMs) |
 
 Full flag list: [`CLI-REFERENCE.md`](CLI-REFERENCE.md).
 

@@ -11,8 +11,8 @@ Speculation is strictly a proposal system. Target verification owns every emitte
 
 | Mechanism | Files | Family / constraints |
 |---|---|---|
-| **`1207` MTP** | `src/qwen4_model.*`, `src/gemma4_mtp.*` | Sidecar `--mtp-weights` or bundled (`--mtp-k 0..7`). Default winner on `10–16 GB` Arc cards (only `11` MoE slots / `~0.5 GiB` on Qwen4). |
-| **DFlash-2 & `C=16` Swarm** | `src/qwen4_dflash2.*`, `src/qwen3_dflash2.*`, `src/gemma4_dflash.*`, `src/qwen4_swarm_scheduler.hpp`, `src/dspine_b16.hpp` | Parallel block drafting (`block_size 2..16`; Gemma-4 target verifies `<= 8`). `C=16` swarm slices up to `32` rows into exact `<= 16`-row verify passes. |
+| **`1207` / `26B-A4B` MTP** | `src/qwen4_model.*`, `src/gemma4_mtp.*` | Sidecar `--mtp-weights` or `--mtp-model` (`--mtp-k 0..7`). Default winner on `10–16 GB` Arc cards (only `11` MoE slots / `~0.5 GiB` on Qwen4); `Gemma-4 26B-A4B` Assistant MTP (`#110`) shares target KV. |
+| **DFlash-2, `C=16` Swarm & `qwen4_tree`** | `src/qwen4_dflash2.*`, `src/qwen3_dflash2.*`, `src/gemma4_dflash.*`, `src/qwen4_swarm_scheduler.hpp`, `kernels/qwen4_tree_kernels.cl` | Parallel block drafting (`block_size 2..16`; Gemma-4 target verifies `<= 8`). `C=16` swarm slices up to `32` rows into exact `<= 16`-row verify passes; optional `qwen4_tree` (`#146`) verifies 1-fork trees below `pos 2051`. |
 | **Glimpse v1** | `src/qwen4_dflash2.*`, `src/qwen4_swarm_scheduler.hpp` | W4A16/AR32/causal-open Qwen4 block drafter (`B=16`, `K<=15`, `compact-int8-inplace` head, fused multi-slot propose). |
 | **Layer-45 NextN MTP + SoloSpec** | `src/glm5_spec.hpp`, `src/glm5_mtp_seq.hpp` | GLM-5.3-Flash (`--mtp-k 0..4`, `XE_GLM5_SOLOSPEC=auto|1|0`). Keep `--mtp-k 2` and `XE_GLM5_MTP_CONF=0.0` at `T=1.0` on offload. |
 | **Depth-3 MoE MTP** | `src/nemochonk_model.*` | Mistral 5 / NemoChonk built-in `--mtp-k 3` (`shortcut_moe` on Nano, dense-latent MoE on Flash) with default-ON small-M grouped verify. |
@@ -32,6 +32,10 @@ Speculation is strictly a proposal system. Target verification owns every emitte
    - In **sampled** verify loops, check `eos.count(drafts[d])` **before** incrementing `acc` so an accepted EOS is emitted once (never duplicated under `--ignore-eos`).
    - Stop-string/callback halts invalidate live prefix state cleanly.
 5. **History-only `SpecAdaptiveBackoff`:** when acceptance collapses, cool `K -> 0` with doubling probe intervals (`4 -> 8 -> 16 -> 32`) using strictly pre-round committed history (`ndiff = 0`), while still feeding target taps on cooled-down steps when the drafter requires continuous tap history (e.g. Inkling-2 DSpark).
+6. **Tree-verification physical-KV, sparse-boundary & sidecar-race laws (`qwen4_tree`, `#146`):**
+   - **Physical vs logical KV extent:** tree verify passes logical causal depths in `positions` (e.g. `positions[M-1] = pos0 + 2` for a 2-token fork), while KV kernels write physical scratch slots `pos0 .. pos0 + M - 1`. Always size `ensure_slot_kv_capacity`, `max_seq` checks, and `depth_bucket` from physical **`pos0 + M - 1`**, never `positions[M - 1]` (otherwise crossing a `2 MiB` boundary like `pos0 = 2045, M = 8` faults into unmapped VMEM!).
+   - **Regime guard (`pos0 + M - 1 < first_sparse_pos = 2051`):** `qwen4_tree` implements dense QSA tree masks only; both scheduler (`use_tree_step`) and engine must gate strictly below `first_sparse_pos` so sparse QSA never falls through and reads spine KV (`positions[m]`) for fork nodes.
+   - **Zero concurrent WG races on persistent rings (`idx_raw_k_ring` / `idx_k_pool`):** never index spine and fork rows with colliding `positions[m] & 63` in one launch. Index only spine rows (`M - 2`) during verify, stash fork `iqk` into scratch (`d_tree_fork_iqk_`), and repair `idx_raw_k_ring` + `idx_k_pool` exclusively for accepted fork rows inside `promote_tree_fork()`.
 
 ## 3. Drafter geometry, independent replay & `--tp 2`
 

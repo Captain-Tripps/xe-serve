@@ -40,8 +40,8 @@ python3 tests/test_kernel_manifest.py
 
 At `v0.17.0`+, `KERNEL_STEMS` tracks **`35` required + `3` optional modules** (`105` required / `114` total files across `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`). Rules:
 
-- **Hard `0 B` spill gate:** every dispatched kernel must compile with `0 B` spill on **both** `bmg_g21` and `bmg_g31`, and pass load-time `zeKernelGetProperties().spillMemSize == 0` (`src/kernel_spill_gate.hpp`; `XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
-- **Lean twins:** guard prefill-only kernels out of `*_decode128` builds with `-D<MOD>_DECODE128_ONLY` so AOT packs stay compact and parallel `ocloc` builds stay fast.
+- **Hard `0 B` spill & `.ze_info` schema gate:** every dispatched kernel must compile with `0 B` spill on **both** `bmg_g21` and `bmg_g31` (`kernels/build_all.sh` `parse_stats()` fails closed directly on `per_thread_scratch_size` without `spill_size:` or missing `execution_environment`/`simd_size`), and pass load-time `zeKernelGetProperties().spillMemSize == 0` (`src/kernel_spill_gate.hpp`; `XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
+- **Lean twins & optional stems:** guard prefill-only kernels out of `*_decode128` builds with `-D<MOD>_DECODE128_ONLY`. Optional modules (`OPTIONAL_KERNEL_STEMS`, including `*_kernels.cl` stems like `qwen4_tree_kernels.cl` -> `qwen4_tree`) must be excluded from `install.sh` `SRC_SHA`, copied conditionally in `install_prebuilt`/`download_kernels`, and loaded via `try_get_kernel` with safe fallback.
 - **PARETO GRF split:** route decode kernels to `*_decode128` (`VER-019`) only after `[TS-PROFILE]` confirms they win over `256-GRF`; keep wide-register XMX/HC/router winners on `256-GRF`.
 - **No dead kernels / safe pruning:** grep both `src/` and `tests/` before removing a kernel. Static gate 2 checks every literal `get_kernel`/`try_get_kernel` name exists in `kernels/*.cl`.
 - **Indirect pointer-table kernels:** declare `ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE` on kernels dereferencing device pointers inside argument buffers (e.g. `k_ptrs`/`v_ptrs`).
