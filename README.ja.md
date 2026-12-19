@@ -160,6 +160,6 @@ python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3
 
 ## ドキュメント・コミュニティ・ライセンス
 
-- **[アップグレードガイド（`v0.17.0`）](docs/AGENT-UPGRADE-v0.17.0.md)** · **[EXL3 変換ガイド](docs/EXL3-CONVERSION-GUIDE.md)** · **[ハードウェア設定ガイド](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI リファレンス](docs/CLI-REFERENCE.md)** · **[ベンチマーク](docs/BENCHMARKS.md)** · **[量子化ティア](docs/QUANTIZATION-TIERS.md)** · **[モデルの量子化](docs/QUANTIZING-MODELS.md)** · **[ドラフティング設計](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia マルチ PC & エンタープライズ](docs/CASCADIA.md)** · **[変更履歴](CHANGELOG.md)**
+- **[アップグレードガイド（`v0.17.1`）](docs/AGENT-UPGRADE-v0.17.1.md)** · **[EXL3 変換ガイド](docs/EXL3-CONVERSION-GUIDE.md)** · **[ハードウェア設定ガイド](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI リファレンス](docs/CLI-REFERENCE.md)** · **[ベンチマーク](docs/BENCHMARKS.md)** · **[量子化ティア](docs/QUANTIZATION-TIERS.md)** · **[モデルの量子化](docs/QUANTIZING-MODELS.md)** · **[ドラフティング設計](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia マルチ PC & エンタープライズ](docs/CASCADIA.md)** · **[変更履歴](CHANGELOG.md)**
 - **コミュニティ & サポート：** [Discord](https://discord.gg/VvJ5urCfva) · [Ko-fi](https://ko-fi.com/sergiiobs) · [b70-launcher GUI](https://github.com/SergiioB/b70-launcher)
 - **ライセンス：** [Apache-2.0](LICENSE) — 再配布する際は [`NOTICE`](NOTICE) を残し、引用には [`CITATION.cff`](CITATION.cff) を参照してください。

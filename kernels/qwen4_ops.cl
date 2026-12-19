@@ -6508,9 +6508,12 @@ kernel void qwen4_gdn_wy_prep_c64(
     for (int kb = 0; kb < 8; ++kb) {
         float8 qf = as_float8(vload8(kb, q_raw));
         q_a[kb] = gdn_bf16x8(qf);
-        short8 qd = gdn_bf16x8(qf * eg);
+        float8 qd_f = qf * eg;
+        ushort qd[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) qd[r] = intel_convert_bfloat16_as_ushort(qd_f[r]);
         intel_sub_group_2d_block_write_16b_8r16x1c((global void*)(wy_qd + chunk_128_base), 128 * 2, 64, 128 * 2,
-                                                   (int2)(kb * 16, i0), (private ushort*)&qd);
+                                                   (int2)(kb * 16, i0), qd);
         intel_sub_group_block_write_us8((local ushort*)X_slm + (kb * 64 + i0) * 16, as_ushort8(k_a[kb]));
     }
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -6863,11 +6866,15 @@ kernel void qwen4_gdn_wy_recur_c64(
                 }
             }
             if (i0 + 7 < L) {
-                ushort8 oa = intel_convert_bfloat168_as_ushort8(oA);
-                ushort8 ob = intel_convert_bfloat168_as_ushort8(oB);
+                ushort oa[8], ob[8];
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    oa[r] = intel_convert_bfloat16_as_ushort(oA[r]);
+                    ob[r] = intel_convert_bfloat16_as_ushort(oB[r]);
+                }
                 int row_b = Hv * 128 * 2;
-                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)o_out, row_b, M, row_b, (int2)(hv * 128 + v0,      t0 + i0), (private ushort*)&oa);
-                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)o_out, row_b, M, row_b, (int2)(hv * 128 + v0 + 16, t0 + i0), (private ushort*)&ob);
+                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)o_out, row_b, M, row_b, (int2)(hv * 128 + v0,      t0 + i0), oa);
+                intel_sub_group_2d_block_write_16b_8r16x1c((global void*)o_out, row_b, M, row_b, (int2)(hv * 128 + v0 + 16, t0 + i0), ob);
             } else {
                 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
@@ -7336,9 +7343,12 @@ kernel void qwen4_gdn_conv_wy_prep_c64(
         for (int kb = 0; kb < 8; ++kb) {
             float8 qn = qf[kb] * qinv;
             q_a[kb] = gdn_bf16x8(qn);
-            short8 qd = gdn_bf16x8(qn * eg);
+            float8 qd_f = qn * eg;
+            ushort qd[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) qd[r] = intel_convert_bfloat16_as_ushort(qd_f[r]);
             intel_sub_group_2d_block_write_16b_8r16x1c((global void*)(wy_qd + chunk_128_base), 128 * 2, 64, 128 * 2,
-                                                       (int2)(kb * 16, i0), (private ushort*)&qd);
+                                                       (int2)(kb * 16, i0), qd);
         }
         barrier(CLK_LOCAL_MEM_FENCE); // halo_slm reads done before K stages its halo
     }

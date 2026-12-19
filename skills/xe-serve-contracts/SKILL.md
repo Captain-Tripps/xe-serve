@@ -1,11 +1,11 @@
 ---
 name: xe-serve-contracts
-description: Mandatory pre-edit and pre-release rules for any xe-serve code, kernel, runtime, or doc change — covering 0-spill & portable SPIR-V gates, DMA/VMEM/RAII safety, ndiff=0 parity, 18 static gates (G1-G8), privacy, roofline floors, and purple-merge PR policy.
+description: Mandatory pre-edit and pre-release rules for any xe-serve code, kernel, runtime, or doc change — covering 0-spill & portable SPIR-V gates, DMA/VMEM/RAII safety, ndiff=0 parity, 19 static gates (G1-G8), privacy, roofline floors, and purple-merge PR policy.
 ---
 
 # xe-serve contracts
 
-> **Jump:** §1 Zero-spill & portable SPIR-V · §2 Wire & format contracts · §3 DMA, VMEM & C++ RAII safety · §4 Exactness & spec parity · §5 18 static gates (`G1–G8`) · §6 Release & PR rules · §7 New-family roofline gate · §8 Verification ladder
+> **Jump:** §1 Zero-spill & portable SPIR-V · §2 Wire & format contracts · §3 DMA, VMEM & C++ RAII safety · §4 Exactness & spec parity · §5 19 static gates (`G1–G8`) · §6 Release & PR rules · §7 New-family roofline gate · §8 Verification ladder
 
 Core philosophy: **fail closed** (never guess quant/geometry from filenames or shapes), **own the ABI** (`.cl` signatures, C++ launch arity, `KERNEL_STEMS`, and counts move together), **exactness before speed**, **public-clean by default** (zero private paths/hostnames/IPs/BDFs/attribution), and **`1× → N×` `--pp auto` baseline** with strictly opt-in `--moe-cpu-cold`.
 
@@ -40,9 +40,9 @@ Core philosophy: **fail closed** (never guess quant/geometry from filenames or s
 - **Lossy formats & QAT contract rule:** prove (a) KL/`rel_l2` vs BF16 (`tests/quality_gate_suite.py` + `--nc2-known-bad`) and (b) `ndiff = 0` vs CPU/FP32 reference of the same format. **Never** lower activation precision below a checkpoint's QAT contract (discard uncalibrated `W4A4` on `W4A8`/BF16 models immediately if coherence degrades).
 - **Speculative greedy parity (`ndiff = 0`):** `--mtp-k`, `--dflash`, `--dspark`, `--suffix-draft`, `qwen4_tree`, and SoloSpec must match serial greedy (`XE_G4DF_BATCH_VERIFY=1` and `XE_MOE_CPU_COLD=1|fast` sit outside). Always call `clamp_spec_accepted_tokens()` BEFORE committing KV/state/taps (`#189`), check `eos.count(drafts[d])` **before** `++acc` in sampled loops, and keep `SpecAdaptiveBackoff` history-only.
 
-## 5. Static audit (`18` gates) & `G1–G8` matrix
+## 5. Static audit (`19` gates) & `G1–G8` matrix
 
-`tests/audit_static.py` enforces **18 static gates**: (1) OpenCL macro self-shadowing; (2) **G1** OpenCL ↔ C++ ABI (`>= 90%` launches, strict `any()` multi-candidate arity, dynamic prefix & literal lookup check); (3) **G7** duplicate `__kernel` symbol check; (4) `VER-019` `_decode128` spill coverage; (5) C++ `-Wall -Wextra -Wuninitialized`; (6) `install.sh` syntax; (7) public privacy scan; (8) async `h2d(.data())` lifetimes; (9) **G2** zero unguarded `sync()` in all `7` recorded decode bodies; (10) **G6** `<= 900` LOC new-header budget + `qwen4_model.hpp` containment; (11) Docker/LICENSE/kernel-count/version parity; (12) `tests/cpu_suites.py` CI wiring; (13) SPDX headers; (14) `xe-core v2` contract; (15) doc CLI/env parity; (16) release claim & kernel SHA parity; (17) `README.md <= 200` lines & structure; (18) IGC `dot_acc_sat` hazard.
+`tests/audit_static.py` enforces **19 static gates**: (1) OpenCL macro self-shadowing; (2) **G1** OpenCL ↔ C++ ABI (`>= 90%` launches, strict `any()` multi-candidate arity, dynamic prefix & literal lookup check); (3) **G7** duplicate `__kernel` symbol check; (4) `VER-019` `_decode128` spill coverage; (5) C++ `-Wall -Wextra -Wuninitialized`; (6) `install.sh` syntax; (7) public privacy scan; (8) async `h2d(.data())` lifetimes; (9) **G2** zero unguarded `sync()` in all `7` recorded decode bodies; (10) **G6** `<= 900` LOC new-header budget + `qwen4_model.hpp` containment; (11) Docker/LICENSE/kernel-count/version parity; (12) `tests/cpu_suites.py` CI wiring; (13) SPDX headers; (14) `xe-core v2` contract; (15) doc CLI/env parity; (16) release claim & kernel SHA parity; (17) `README.md <= 200` lines & structure; (18) IGC `dot_acc_sat` hazard; (19) IGC `intel_sub_group_2d_block_{write,read}` vector-pointer cast hazard (`libigc2 2.28.4 / ze_info 1.73`).
 
 | Gate | Requirement | Enforced in |
 |---|---|---|

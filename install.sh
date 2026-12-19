@@ -7,9 +7,9 @@ set -euo pipefail
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
 # Release version and compatible prebuilt kernel pack (111 required / 120 total files across 37 required + 3 optional modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
-XE_SERVE_VERSION="v0.17.0"
-KERNEL_PACK_VERSION="v0.17.0"
-KERNELS_SHA256="57eef91d310ae390dfae69059de2e81b5dd5a91befed5ce360b36aff7e78fa1e"
+XE_SERVE_VERSION="v0.17.1"
+KERNEL_PACK_VERSION="v0.17.1"
+KERNELS_SHA256="416a98496b190d6c105ac072987fbc123a407146fcd5d24b6a26991cd7269b7b"
 PREBUILT_BUNDLE_SHA256=""
 INSTALL_BIN=0
 PREBUILT=0

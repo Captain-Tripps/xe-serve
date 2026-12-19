@@ -1,4 +1,4 @@
-# Hardware Setup Guide (`xe-serve v0.17.0`)
+# Hardware Setup Guide (`xe-serve v0.17.1`)
 
 Pick your card and RAM, copy one recipe. Every number carries its provenance tag. For the full universal GPU × RAM × CPU × storage decision engine (including `--moe-host-gb` safety formulas, Meta Muse Glimmer 1.5, Mistral 5 / NemoChonk, DeepSeek-V4.1-Flash, GLM-5.3-Flash PP2 vs EP2, and all 10 model families), see **[`skills/xe-serve-rig-advisor/SKILL.md`](../skills/xe-serve-rig-advisor/SKILL.md)**.
 
@@ -7,9 +7,9 @@ Pick your card and RAM, copy one recipe. Every number carries its provenance tag
 ## 1. Prerequisites and upgrade
 
 1. Linux `xe` DRM driver + Intel Level Zero runtime. Your user is in `render` and `video` (`/dev/dri/renderD128` readable).
-2. **Kernel pack `v0.17.0`**: `111` required files (`37` required modules x `bmg_g21`, `bmg_g31`, `.spv`, `120` total with optional `qwen3_verify_shared_kv`, `xe2_ops_decode128`, and `qwen4_tree`), SHA-256 `57eef91d310ae390dfae69059de2e81b5dd5a91befed5ce360b36aff7e78fa1e`. Refresh: `./install.sh --install-bin`, or build locally with `bash kernels/build_all.sh` (needs `intel-ocloc`). Steps: [`AGENT-UPGRADE-v0.17.0.md`](AGENT-UPGRADE-v0.17.0.md).
+2. **Kernel pack `v0.17.1`**: `111` required files (`37` required modules x `bmg_g21`, `bmg_g31`, `.spv`, `120` total with optional `qwen3_verify_shared_kv`, `xe2_ops_decode128`, and `qwen4_tree`), SHA-256 `416a98496b190d6c105ac072987fbc123a407146fcd5d24b6a26991cd7269b7b`. Refresh: `./install.sh --install-bin`, or build locally with `bash kernels/build_all.sh` (needs `intel-ocloc`). Steps: [`AGENT-UPGRADE-v0.17.1.md`](AGENT-UPGRADE-v0.17.1.md).
 3. `xe-serve quickstart` detects your GPU and RAM and prints the exact download and launch commands.
-4. **Docker:** `docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro ghcr.io/sergiiob/xe-serve:v0.17.0 serve --model /models/Qwen4-35B-A3B-exl3-4.17 --host 0.0.0.0 --port 8000`
+4. **Docker:** `docker run --rm --device /dev/dri --group-add "$(stat -c %g /dev/dri/renderD128)" --ulimit memlock=-1:-1 -p 8000:8000 -v ~/models:/models:ro ghcr.io/sergiiob/xe-serve:v0.17.1 serve --model /models/Qwen4-35B-A3B-exl3-4.17 --host 0.0.0.0 --port 8000`
 
 ## 2. Card x RAM picker (Qwen4-35B-A3B)
 

@@ -9,7 +9,7 @@
     "references/ceilings.md": "6214e8b10946ddb4ffd706733dd1669dc3be3ff3fa9362a2e95dab0403aebda2",
     "references/engines-and-topology.md": "fa21e63305cb2993953d53a87c1fbef1c828c8207ffb8e51d923dc8451532988",
     "references/field-manual-and-case-study.md": "7bd4aeab5251ef16598c01d39b245bc7a2b6ae2c323603046367bd6b35f31460",
-    "references/gotchas.md": "344e140e89d807976b374ef8b9a8129229d9be870e12f52ff7815efa22e973f0",
+    "references/gotchas.md": "4b3bae7e5225e6df0446d30bda5255ee2fb97504c5f8c446e43b2927dca8d1a9",
     "references/kernel-doctor/00-start.md": "91499a49870082100138275d13b18b55f00d84c4d800913019a9ec939052b9b1",
     "references/kernel-doctor/01-bandwidth.md": "2567d5ad338fd6096c81162efc841cc78b5e3b1592c1a5cc16993051a2edc1f8",
     "references/kernel-doctor/02-occupancy.md": "4034e125424934bfe9affe34c42754af413d4689bb033980b783ca5c1639fe95",
@@ -41,8 +41,8 @@
   },
   "payload_normalization": "xe-serve-public-hygiene-v1",
   "schema_version": 1,
-  "source_tree_state": "clean",
-  "synced_at_utc": "2026-12-19T00:34:30Z",
-  "upstream_base_commit_sha": "5713be034f12e01f77ca6dfe98a77c867f213392",
+  "source_tree_state": "non-git snapshot",
+  "synced_at_utc": "2026-12-19T16:42:01Z",
+  "upstream_base_commit_sha": "unknown",
   "upstream_repo": "https://github.com/SergiioB/intel-xpu-inference-optimisation-skill"
 }
