@@ -1,6 +1,6 @@
 # Muse Glimmer EXL3 continuous batching
 
-For a single GPU, the text server can admit two to four independent requests.
+For a single GPU, the server can admit two to four independent requests.
 One worker owns the GPU. It shares target-model projections across decode rows,
 batches DFlash proposals, and projects the accepted hidden-state rows together.
 Each request keeps its own sampling state, position, global KV, sliding window,
@@ -32,8 +32,8 @@ their local directories. Start with a context limit that fits the GPU.
   e.g. K=3 at four slots or K=7 at two. The existing speculative backoff
   can temporarily disable drafts after repeated rejections.
 - Use greedy decoding or sampling with top_k from 1 through 64.
-  For structured output, logprobs, penalties, logit bias, thinking budgets,
-  vision or prefix caching, use the single-slot server. Enabling
+  For structured output, logprobs, penalties, logit bias, thinking budgets
+  or prefix caching, use the single-slot server. Enabling
   `repetition_guard` or `max_generation_seconds` also requires one slot.
   The multi-slot server rejects these options at startup or with HTTP 400
   before a stream starts. Explicit false and zero remain valid.
@@ -55,6 +55,35 @@ their local directories. Start with a context limit that fits the GPU.
   it. After a bypass, the waiting long prompt gets the next eligible turn.
 - A GPU error terminates
   the scheduler and fails outstanding jobs. Restart the server after a GPU fault.
+
+## Mixed image and text requests
+
+Remove `--no-vision` for checkpoints with embedded Muse vision weights. The
+server loads one vision encoder for all slots. Allow room for the encoder and
+temporary image buffers in addition to the KV pool. Check `/v1/capabilities`
+for vision availability. Text-only checkpoints and `--no-vision` reject images.
+
+The HTTP thread validates the ordered patch runs and decodes each image before
+opening a stream. Up to four image requests can be preparing, waiting or
+prefilling at once (HTTP 503 when full). Each accepts up to 8192 image tokens
+in total (HTTP 400 above that limit). A malformed image fails its request.
+Image preprocessing serializes full-resolution resize scratch. The GPU worker
+runs at most one image per turn, then resumes ready decoders. One large image
+can still pause other streams for seconds. Only the owning slot receives
+image embeddings during prefill. Joint DFlash decode uses the resulting
+per-slot history and requires no image inputs.
+
+`--vision-image-cache-mb` limits the shared host embedding cache (default
+512 MiB, zero disables it). Keys are SHA-256 digests of the original bytes
+within one encoder. Active requests can hold embeddings after eviction until
+prefill finishes. The limit excludes active inputs and GPU scratch.
+See `xe_serve_vision_image_cache_*` in `/metrics`. Hits and misses count
+initial lookups. A queued miss can reuse another slot's completed encoding.
+
+With a vision-enabled server and at least 8192 context tokens, run
+`python3 tools/muse_batch_check.py /tmp/muse-images --vision --repeats 0`
+to compare serial and concurrent greedy responses and check malformed PNG
+handling before streaming.
 
 ## Check correctness and throughput
 

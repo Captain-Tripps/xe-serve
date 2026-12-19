@@ -104,7 +104,8 @@ public:
     // Each count commits a prefix of the corresponding most recent target span.
     void commit_batch(const std::vector<int>& counts);
     void prefill_batch(Span span, const std::vector<int32_t>& tokens, int prompt_size,
-                       std::vector<MuseGlimmerTopKRow>& rows);
+                       std::vector<MuseGlimmerTopKRow>& rows,
+                       const MuseGlimmerVisionContext* vision = nullptr);
     int chunk_limit() const;
 
     // Core execution entry points
@@ -118,7 +119,8 @@ public:
     void forward_argmax_rows(const std::vector<int32_t>& tokens, int start_pos, MuseGlimmerStageState* io,
                              std::vector<int>& out_toks, std::vector<float>* out_vals = nullptr);
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, MuseGlimmerStageState* io,
-                      bool all_rows, std::vector<MuseGlimmerTopKRow>& out_rows);
+                      bool all_rows, std::vector<MuseGlimmerTopKRow>& out_rows,
+                      const MuseGlimmerVisionContext* vision = nullptr);
     void read_last_logits_row(int row, float* dst_shard);
 
     // Engine interface convenience helpers (decode_step / decode_verify_block / reset_kv / rollback_kv)

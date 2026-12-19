@@ -9877,10 +9877,10 @@ static int run_main(int argc, char** original_argv) {
     if (muse_batch_mode && (cli_sampling.repetition_guard || cli_sampling.max_generation_seconds > 0))
         throw std::runtime_error("Muse batching does not support --repetition-guard or --max-generation-seconds");
     if (muse_batch_mode && (!serve_mode || repl_mode || max_concurrent > 4 || tp_size != 1 ||
-                            pp_auto || (pp_set && pp_size != 1) || !no_vision || prefix_cache_enabled ||
+                            pp_auto || (pp_set && pp_size != 1) || prefix_cache_enabled ||
                             kv_quant_str != "int4" || thinking_token_budget > 0 || prefill_chunk > 0)) {
         throw std::runtime_error("Muse EXL3 batching requires serve, 1 GPU, --max-concurrent 2..4, "
-                                 "--kv-quant int4 --no-vision --no-prefix-cache, automatic prefill and no thinking budget");
+                                 "--kv-quant int4 --no-prefix-cache, automatic prefill and no thinking budget");
     }
     if (muse_glimmer_type && (tp_size > 2 || (tp_size > 1 && (pp_set && pp_size > 1)) || ep_size > 1 || moe_cache.enabled || suffix_k > 0 || want_loop || mtp_k > 0 || !pp_split_arg.empty())) {
         throw std::runtime_error("muse_glimmer supports 1x GPU, --tp 2, or --pp N|auto (exclusive), --dflash [dir], --kv-quant bf16|int4, no --ep / --pp-split / --moe-cache-slots / --mtp-k / --loop");
@@ -11286,7 +11286,8 @@ static int run_main(int argc, char** original_argv) {
         if (no_vision) {
             std::printf("[MuseVision] Disabled (--no-vision)\n");
         } else if (xe2::MuseGlimmerVisionEncoder::has_vision_weights(model_dir)) {
-            mg_vision = std::make_unique<xe2::MuseGlimmerVisionEncoder>(pipe.primary_runtime(), kernel_dir, model_dir);
+            mg_vision = std::make_unique<xe2::MuseGlimmerVisionEncoder>(pipe.primary_runtime(), kernel_dir, model_dir,
+                                                                        vision_image_cache_bytes);
             if (mg_vision->out_hidden_size() != pipe.config().hidden_size) {
                 throw std::runtime_error("Fail-closed: Muse Glimmer vision out_hidden_size (" +
                                          std::to_string(mg_vision->out_hidden_size()) +
@@ -11341,6 +11342,13 @@ static int run_main(int argc, char** original_argv) {
             hc.vision_vram_mib = mg_vision_vram_mib;
             if (mg_vision) {
                 xe2::MuseGlimmerVisionEncoder* vp = mg_vision.get();
+                hc.vision_image_cache_stats = [vp] { return vp->image_cache_stats(); };
+                if (muse_batch_mode) {
+                    auto budget = std::make_shared<xe2::muse_batch::VisionBudget>();
+                    hc.prepare_muse_vision = [vp, budget](GenerateRequest& r) {
+                        return xe2::muse_batch::prepare_vision(r, *vp, budget);
+                    };
+                }
                 hc.vision_probe = [vp](const uint8_t* b, size_t n, int& gh, int& gw, int& nt, std::string& e) {
                     return vp->probe_image(b, n, gh, gw, nt, e);
                 };

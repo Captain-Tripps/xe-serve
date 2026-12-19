@@ -6,6 +6,7 @@
 #include "spec_adaptive_backoff.hpp"
 #include "exl3_dense_prefill_plan.hpp"
 #include "http_server.hpp"
+#include "muse_batch_vision.hpp"
 #include "muse_glimmer_model.hpp"
 #include <algorithm>
 #include <array>
@@ -46,6 +47,8 @@ struct Job {
         return tokens.size() <= 56;
     }
     void finish(const char* message = nullptr) {
+        // Cancellation and worker failures may terminate before the last chunk.
+        if (req.muse_vision) req.muse_vision->release();
         {
             lock_guard lock(output_mu);
             finished = true;
@@ -123,6 +126,8 @@ struct Job {
     SpecAdaptiveBackoff backoff;
     int pressure = 0;
     bool reduced = false;
+    bool started = false;
+    bool encoding() const { return req.muse_vision && req.muse_vision->pending(); }
     int next = 0, pos = 0;
     Clock::time_point start, decode;
     Job(const GenerateRequest &r, int k) : req(r), sampler(r.sampling, r.prompt_ids), backoff(config(k)) {}
@@ -265,7 +270,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         backlog += int(j.req.prompt_ids.size()) - j.pos;
                         if (pre < 0)
                             pre = i;
-                        if (short_job < 0 && int(j.req.prompt_ids.size()) <= model.chunk_limit())
+                        if (short_job < 0 && !j.encoding() && int(j.req.prompt_ids.size()) <= model.chunk_limit())
                             short_job = i;
                     } else if (j.writable()) {
                         decoding.push_back(i);
@@ -286,18 +291,25 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 if (pre >= 0) {
                     auto &j = *slots[pre];
                     auto &r = j.req;
-                    if (!j.pos) {
+                    if (!j.started) {
+                        j.started = true;
                         if (r.on_start)
                             r.on_start();
                         j.start = Clock::now();
                         j.stats.prompt_tokens = r.prompt_ids.size();
                     }
-                    const int limit = model.chunk_limit();
-                    int n = prefill_rows(limit, j.pos, int(r.prompt_ids.size()) - j.pos, !decoding.empty());
-                    vector<int> ids(r.prompt_ids.begin() + j.pos, r.prompt_ids.begin() + j.pos + n);
-                    model.prefill_batch({pre, j.pos, n}, ids, r.prompt_ids.size(), rows);
-                    j.pos += n;
-                    j.stats.prefill_tokens += n;
+                    int n = 0;
+                    if (j.encoding()) {
+                        r.muse_vision->advance();
+                    } else {
+                        const int limit = model.chunk_limit();
+                        n = prefill_rows(limit, j.pos, int(r.prompt_ids.size()) - j.pos, !decoding.empty());
+                        vector<int> ids(r.prompt_ids.begin() + j.pos, r.prompt_ids.begin() + j.pos + n);
+                        model.prefill_batch({pre, j.pos, n}, ids, r.prompt_ids.size(), rows,
+                                            r.muse_vision ? &r.muse_vision->context : nullptr);
+                        j.pos += n;
+                        j.stats.prefill_tokens += n;
+                    }
                     bool last = j.pos == (int)r.prompt_ids.size();
                     gave_priority = bypass;
                     if (last && r.max_tokens > 1)
@@ -307,6 +319,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     if (!gave_priority)
                         cursor = last || (!pressure && !decoding.empty()) ? (pre + 1) % 4 : pre;
                     if (last) {
+                        if (r.muse_vision) r.muse_vision->release();
                         const auto &row = rows.at(0);
                         send(pre, j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling));
                     }
@@ -431,9 +444,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
             throw invalid_argument("Muse batching does not support repetition_guard or max_generation_seconds");
         if (r.structured || s.has_penalties() || s.reports_logprobs() || s.suppressed_token_id >= 0 ||
             (s.temperature > 0 && (s.top_k <= 0 || s.top_k > 64)) || r.prompt_ids.empty() ||
-            r.thinking_budget.enabled() || !r.images.empty() || r.max_tokens < 1 ||
+            r.thinking_budget.enabled() || (r.images.empty() != (r.muse_vision == nullptr)) || r.max_tokens < 1 ||
             r.prompt_ids.size() + r.max_tokens > size_t(cfg.max_seq))
-            throw runtime_error("Muse text batching: greedy or top_k 1..64 required");
+            throw runtime_error("Muse batching: greedy or top_k 1..64 required");
         auto j = make_shared<Job>(r, K);
         auto queue_event = [&](bool cancel) {
             lock_guard lock(mu);

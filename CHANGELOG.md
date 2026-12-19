@@ -8,7 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-- Add opt-in single-GPU Muse Glimmer EXL3 text serving with two to four independent INT4 KV slots, joint DFlash proposals, verification and accepted-token updates. See [the batching guide](docs/MUSE-BATCHING.md).
+- Add opt-in single-GPU Muse Glimmer EXL3 text and vision serving with a bounded image cache, two to four independent INT4 KV slots, joint DFlash proposals, verification and accepted-token updates. See [the batching guide](docs/MUSE-BATCHING.md).
 
 ## [0.17.1] - 2026-12-19
 

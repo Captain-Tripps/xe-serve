@@ -1927,8 +1927,9 @@ struct MuseGlimmerModel::Impl {
         const auto spans = slots > 1 ? std::span<const Span>(active_layout) : std::span<const Span>(&single, 1);
         int total = 0;
         unsigned active = 0;
-        if (slots > 1 && (vision || io || M > prefill_chunk_cap || (spans.size()>1 && M>16)))
-            throw std::runtime_error("Muse batching requires one GPU without vision");
+        if (slots > 1 && ((vision && (spans.size() != 1 || spans[0].position != start_pos)) ||
+                          io || M > prefill_chunk_cap || (spans.size()>1 && M>16)))
+            throw std::runtime_error("Muse batching requires one GPU and single-span vision prefill");
         for (auto span : spans) {
             if (span.slot<0 || span.slot>=slots || (active & (1u<<span.slot)) ||
                 span.rows<=0 || span.rows>M-total || span.position<0 ||
@@ -2910,7 +2911,8 @@ void MuseGlimmerModel::layout(std::vector<Span> spans) {
 int MuseGlimmerModel::chunk_limit() const { return impl_->prefill_chunk_cap; }
 
 void MuseGlimmerModel::prefill_batch(Span part, const std::vector<int32_t>& ids, int total,
-                                      std::vector<MuseGlimmerTopKRow>& rows) {
+                                      std::vector<MuseGlimmerTopKRow>& rows,
+                                    const MuseGlimmerVisionContext* vision) {
     auto& d = *impl_;
     if (part.slot < 0 || part.slot >= d.slots || part.rows <= 0 || part.rows > chunk_limit() ||
         ids.size() != size_t(part.rows) || total > opt_.max_seq_len || part.position < 0 ||
@@ -2919,11 +2921,11 @@ void MuseGlimmerModel::prefill_batch(Span part, const std::vector<int32_t>& ids,
     const int end = part.position + part.rows;
     layout({part});
     if (end == total) {
-        forward_topk(ids, part.position, nullptr, false, rows);
+        forward_topk(ids, part.position, nullptr, false, rows, vision);
     } else {
         rows.clear();
         L0Runtime::DmaUnwindGuard guard(*rt_);
-        forward(ids, part.position, nullptr, false, true);
+        forward(ids, part.position, nullptr, false, true, vision);
         // Upcoming slots can reuse the same pinned token-ID range even at position zero.
         rt_->sync();
     }
@@ -3048,9 +3050,10 @@ void MuseGlimmerModel::forward_argmax_rows(const std::vector<int32_t>& tokens, i
 
 void MuseGlimmerModel::forward_topk(const std::vector<int32_t>& tokens, int start_pos,
                                     MuseGlimmerStageState* io, bool all_rows,
-                                    std::vector<MuseGlimmerTopKRow>& out_rows) {
+                                    std::vector<MuseGlimmerTopKRow>& out_rows,
+                                    const MuseGlimmerVisionContext* vision) {
     auto& d = *impl_;
-    auto completed = d.run_layers(tokens, start_pos, io, nullptr);
+    auto completed = d.run_layers(tokens, start_pos, io, nullptr, vision);
     (void)d.run_head_and_readback((int)tokens.size(), nullptr, all_rows, /*skip_logits=*/false,
                                   nullptr, nullptr, &out_rows);
     if (d.slots > 1) d.last = std::move(completed);

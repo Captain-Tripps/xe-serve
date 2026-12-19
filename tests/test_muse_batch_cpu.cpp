@@ -21,6 +21,7 @@ struct Events {
     }
 };
 struct Fake {
+    std::function<void(const xe2::MuseGlimmerVisionContext*)> on_vision;
     std::function<void()> on_forward;
     std::function<void(Model::Span)> on_prefill;
     std::vector<Model::Span> layout_rows;
@@ -33,7 +34,9 @@ struct Fake {
         r.idx[0] = token;
         return r;
     }
-    void prefill_batch(Model::Span part, const std::vector<int>&, int total, std::vector<Row>& out) {
+    void prefill_batch(Model::Span part, const std::vector<int>&, int total, std::vector<Row>& out,
+                       const xe2::MuseGlimmerVisionContext* vision) {
+        if (on_vision) on_vision(vision);
         if (on_prefill) on_prefill(part);
         if (part.position + part.rows == total) out.assign(1, row());
     }
@@ -84,6 +87,51 @@ void test_decode_window() {
     assert(!window.defer(true, true, t + 6s));
 }
 
+GenerateRequest image_request(int n) {
+    auto req = request(n);
+    req.images.resize(2);
+    req.prompt_ids.assign(128, 42);
+    req.prompt_ids[1] = req.prompt_ids[65] = 77;
+    for (auto& im : req.images) im.num_tokens = 1;
+    auto v = std::make_shared<xe2::muse_batch::Vision>();
+    v->hidden = 1;
+    v->align(req, 77);
+    v->inputs.resize(2);
+    v->encode = [](const auto&) { return std::make_shared<std::vector<uint16_t>>(1, 42); };
+    req.muse_vision = std::move(v);
+    return req;
+}
+
+void test_cancel_vision(bool during_prefill) {
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    Events events;
+    Fake model;
+    std::latch blocked{1};
+    int images = 0, chunks = 0;
+    auto r = image_request(8);
+    auto pause = [&] {
+        blocked.count_down();
+        events.cancelled_once.wait();
+    };
+    r.muse_vision->encode = [&](const auto&) {
+        if (++images == 1 && !during_prefill) pause();
+        return std::make_shared<std::vector<uint16_t>>(1, 42);
+    };
+    model.on_vision = [&](auto ctx) {
+        if (ctx && ++chunks == 1 && during_prefill) pause();
+    };
+    r.abort_probe = [&] { return blocked.try_wait(); };
+    xe2::muse_batch::run(model, cfg, {}, 3, false, [&](auto submit) {
+        assert(submit(r, emit).completion_tokens == 0);
+        assert(r.muse_vision->inputs.empty() && r.muse_vision->owners.empty());
+        assert(images == (during_prefill ? 2 : 1) && chunks == int(during_prefill));
+        assert(submit(request(4), emit).completion_tokens == 4);
+        return 0;
+    }, events);
+}
+
 void test_scheduler() {
     Fake model;
     HttpServerConfig cfg;
@@ -118,7 +166,7 @@ void test_scheduler() {
             });
         });
         blocked.get_future().wait();
-        auto fast = submit(request(128), emit);
+        auto fast = submit(image_request(128), emit);
         assert(fast.completion_tokens == 128);
         drain.set_value();
         auto resumed = slow.get();
@@ -331,20 +379,22 @@ void test_disconnect_during_decode() {
     assert(rounds == 2 && model.committed == std::vector<int>{0});
 }
 
-void test_failed_worker() {
+void test_failed_worker(bool vision) {
     Fake model;
     HttpServerConfig cfg;
     cfg.max_concurrent = 2;
     cfg.max_seq = 4096;
     std::latch entered(1), release(1), queued(16);
-    model.on_prefill = [&](auto) {
+    auto fail = [&](auto) -> xe2::Qwen4ImageCache::Embeddings {
         entered.count_down();
         release.wait();
         throw std::runtime_error("injected device failure");
     };
+    if (!vision) model.on_prefill = fail;
     xe2::muse_batch::run(model, cfg, {}, 0, false, [&](auto submit) {
         auto client = [&](bool wait) {
-            auto req = request(10);
+            auto req = vision && !wait ? image_request(10) : request(10);
+            if (req.muse_vision) req.muse_vision->encode = fail;
             bool signalled = false;
             req.abort_probe = [&] {
                 if (wait && !signalled) { queued.count_down(); signalled = true; }
@@ -373,6 +423,63 @@ void test_failed_worker() {
         return 0;
     });
 }
+void test_vision() {
+    using namespace xe2::muse_batch;
+    GenerateRequest r = request(12);
+    r.prompt_ids.assign(134, 42);
+    r.images.resize(2);
+    for (int i : {63, 127}) r.prompt_ids[i] = r.prompt_ids[i + 1] = 77;
+    for (auto& im : r.images) im.num_tokens = 2;
+    for (int i : {0, 63, 127}) {
+        auto bad = r;
+        bad.prompt_ids[i] = i ? 42 : 77;
+        bool rejected = false;
+        try { Vision{}.align(bad, 77); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
+    auto budget = std::make_shared<VisionBudget>();
+    for (int i = 0; i < 4; ++i) assert(budget->permits.try_acquire());
+    assert(!budget->permits.try_acquire());
+    int starts = 0, calls = 0, chunks = 0;
+    r.on_start = [&] { ++starts; };
+    auto& v = r.muse_vision = std::make_shared<Vision>();
+    v->budget = budget;
+    v->align(r, 77);
+    v->hidden = 3;
+    v->inputs.resize(2);
+    xe2::Qwen4ImageCache cache(12);
+    v->encode = [&](const auto&) {
+        xe2::Sha256Digest digest{};
+        digest[0] = ++calls;
+        auto out = std::make_shared<std::vector<uint16_t>>(6, calls);
+        cache.remember(digest, out);
+        return cache.peek(digest);
+    };
+    Fake model;
+    model.on_vision = [&](const auto* ctx) {
+        if (!ctx) return;
+        ++chunks;
+        assert(ctx->spans.size() == 2 && cache.stats().evictions == 1);
+        for (int i : {0, 1}) {
+            const auto& span = ctx->spans[i];
+            assert(span.prompt_pos == 63 + i * 64 && span.num_tokens == 2);
+            assert(span.embeds_bf16[5] == i + 1);
+        }
+    };
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 4096;
+    xe2::muse_batch::run(model, cfg, {}, 3, false, [&](auto submit) {
+        auto result = submit(r, emit);
+        assert(result.completion_tokens == 12 && result.prefill_tokens == 134);
+        assert(starts == 1 && calls == 2 && chunks == 3);
+        assert(!v->budget && v->owners.empty() && budget->permits.try_acquire());
+        assert(!budget->permits.try_acquire());
+        assert(submit(request(4), emit).completion_tokens == 4 && chunks == 3);
+        return 0;
+    });
+}
 } // namespace
 
 int main() {
@@ -384,6 +491,7 @@ int main() {
     assert(prefill_rows(4096, 6144, 1536, true) == 1536);
     assert(prefill_rows(4096, 4096, 3583, true) == 3583);
     assert(prefill_rows(2048, 0, 4096, true) == 2048);
+    test_vision();
     test_decode_window();
     test_priority(PriorityCase::LongTail);
     test_priority(PriorityCase::TwoShort);
@@ -391,7 +499,10 @@ int main() {
     test_idle_wakeup();
     test_disconnect_during_decode();
     test_scheduler();
-    test_failed_worker();
+    test_cancel_vision(false);
+    test_cancel_vision(true);
+    test_failed_worker(false);
+    test_failed_worker(true);
     test_prefill(false);
     test_prefill(true);
     test_prefill(false, true);

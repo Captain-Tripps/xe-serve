@@ -74,13 +74,67 @@ def disconnect():
     return wave([payload(i, p, 35+i, True) for i, p in enumerate(PROMPTS)])
 
 
-def run(directory, repeats, widths, parity, adaptive=False):
+def vision_cases():
+    """Generate small deterministic PNGs without bringing in image dependencies."""
+    import base64
+    import struct
+    import zlib
+
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    def png(color):
+        header = struct.pack(">IIBBBBB", 448, 448, 8, 2, 0, 0, 0)
+        data = (b"\x00" + bytes(color)*448)*448
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
+                chunk(b"IDAT", zlib.compress(data)) + chunk(b"IEND", b""))
+
+    def case(images, pad=0):
+        parts = []
+        if pad:
+            parts.append(dict(type="text", text="//" + " x"*pad + "\n"))
+        for raw in images:
+            url = "data:image/png;base64," + base64.b64encode(raw).decode()
+            parts.append(dict(type="image_url", image_url=dict(url=url)))
+        parts.append(dict(type="text", text="Name each image color in order. Only list colors."))
+        return payload(0, parts, 24, True)
+
+    red, blue = png((255, 0, 0)), png((0, 0, 255))
+    return ([case([red]), case([blue, red]), case([blue], 1800), case([red], 3850),
+             payload(1, PROMPTS[1], 48, True)], case([red[:50]]))
+
+
+def check_vision(save):
+    from urllib.error import HTTPError
+    cases, corrupt = vision_cases()
+    refs = [wave([case])["rows"][0] for case in cases]
+    if refs[0]["sha"] == refs[2]["sha"]:
+        raise AssertionError("different colors produced identical output")
+    for streaming in (False, True):
+        try:
+            with request(dict(corrupt, stream=streaming)):
+                raise AssertionError("corrupt PNG accepted before generation")
+        except HTTPError as err:
+            if err.code != 400:
+                raise
+    actual = wave(cases[:3] + cases[4:])
+    save("vision", dict(refs=refs, **actual))
+    check_equal(refs[:3] + refs[4:], actual["rows"])
+    reverse = wave(cases[3::-1])
+    save("vision-reuse", reverse)
+    check_equal(refs[3::-1], reverse["rows"])
+    print("vision matched, including mixed text, slot reuse and damaged PNG isolation", flush=True)
+
+
+def run(directory, repeats, widths, parity, adaptive=False, vision=False):
     directory.mkdir(parents=True, exist_ok=True)
 
     def save(name, value):
         (directory/(name+".json")).write_text(json.dumps(value, indent=2))
 
     wave([payload(0, PROMPTS[0], 32)])
+    if vision:
+        check_vision(save)
     if parity:
         from urllib.error import HTTPError
         for invalid in (dict(top_k=65), dict(presence_penalty=0.1), dict(logprobs=True),
@@ -136,6 +190,7 @@ if __name__ == "__main__":
     parser.add_argument("--widths", type=int, nargs="+", choices=range(1, 5), default=[1, 2, 3, 4])
     parser.add_argument("--parity", action="store_true")
     parser.add_argument("--adaptive", action="store_true")
+    parser.add_argument("--vision", action="store_true", help="check batched vision on a vision-enabled server")
     a = parser.parse_args()
     BASE = f"http://127.0.0.1:{a.port}"
-    run(a.output, a.repeats, a.widths, a.parity, a.adaptive)
+    run(a.output, a.repeats, a.widths, a.parity, a.adaptive, a.vision)

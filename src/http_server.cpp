@@ -2000,6 +2000,7 @@ struct PreparedChat {
 };
 
 struct PrepError {
+    bool vision_busy = false;
     std::string message;
     bool context_overflow = false; // prompt does not leave room for one generated token
     bool pool_limited = false;     // the limit is the KV pool capacity, not max_seq (message names the remedies)
@@ -2317,11 +2318,27 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             return false;
         }
         if (greq.structured || sampling.has_penalties() || sampling.reports_logprobs() ||
-            sampling.suppressed_token_id >= 0 || !greq.images.empty() ||
+            sampling.suppressed_token_id >= 0 ||
             (sampling.temperature > 0 && (sampling.top_k <= 0 || sampling.top_k > 64))) {
-            e.message = "Muse EXL3 batching supports text with greedy or top_k 1..64, "
+            e.message = "Muse EXL3 batching supports greedy or top_k 1..64, "
                         "without penalties, logit bias, structured output or logprobs";
             return false;
+        }
+        if (!greq.images.empty()) {
+            if (!cfg.vision || !cfg.prepare_muse_vision) {
+                e.message = "Muse Vision is disabled";
+                return false;
+            }
+            try {
+                if (!cfg.prepare_muse_vision(greq)) {
+                    e.vision_busy = true;
+                    e.message = "Muse vision prefill capacity exhausted, retry later";
+                    return false;
+                }
+            } catch (const std::exception& ex) {
+                e.message = ex.what();
+                return false;
+            }
         }
     }
     return true;
@@ -2921,7 +2938,8 @@ int run_openai_http_server(
                                           cfg.cors_origin,
                                           build_context_headers(compute_context_budget(cfg), perr.prompt_tokens));
                     } else {
-                        send_http_error(cfd, 400, "Bad Request", perr.message, cfg.cors_origin);
+                        send_http_error(cfd, perr.vision_busy ? 503 : 400,
+                                        perr.vision_busy ? "Service Unavailable" : "Bad Request", perr.message, cfg.cors_origin);
                     }
                     return;
                 }
@@ -3145,7 +3163,7 @@ int run_openai_http_server(
                                      " (" + perr.message + ")"
                                : xe2::anthropic::prompt_too_long_message(perr.prompt_tokens, perr.context_limit))
                         : perr.message;
-                    send_anthropic_error(cfd, 400, msg, cfg.cors_origin, ctx_hdrs);
+                    send_anthropic_error(cfd, perr.vision_busy ? 503 : 400, msg, cfg.cors_origin, ctx_hdrs);
                     return;
                 }
                 if (count_only) {
@@ -3301,7 +3319,8 @@ int run_openai_http_server(
                                           "invalid_request_error", "context_length_exceeded", cfg.cors_origin,
                                           build_context_headers(compute_context_budget(cfg), perr.prompt_tokens));
                     } else {
-                        send_openai_error(cfd, 400, perr.message, "invalid_request_error", "", cfg.cors_origin);
+                        send_openai_error(cfd, perr.vision_busy ? 503 : 400, perr.message,
+                                          perr.vision_busy ? "server_error" : "invalid_request_error", "", cfg.cors_origin);
                     }
                     return;
                 }
