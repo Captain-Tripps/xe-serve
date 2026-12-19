@@ -1698,7 +1698,7 @@ std::string json_number_text(const JsonVal& v) {
 // Applies per-request sampling overrides. Returns false (with a client-facing reason) on values the
 // sampler could not honour, instead of silently substituting a different distribution.
 bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& defaults, xe2::SamplingParams& s,
-                              std::string& err, int model_card_top_k = 0) {
+                              std::string& err, size_t vocab_size, int model_card_top_k = 0) {
     s = defaults;
     for (const char* key : {"temperature", "top_p", "top_k", "seed"}) {
         if (!check_optional_number(body, key, err)) return false;
@@ -1739,7 +1739,7 @@ bool parse_sampling_overrides(const JsonVal& body, const xe2::SamplingParams& de
         // server default had top_k=0 (e.g. started with --greedy), never altering explicit top_k=0.
         s.top_k = model_card_top_k;
     }
-    if (!xe2::parse_sampling_filters(body, s, err)) return false;
+    if (!xe2::parse_sampling_filters(body, s, err, vocab_size)) return false;
     if (body.has("typical_p") && body.at("typical_p").type != JsonVal::Null) {
         if (body.at("typical_p").type != JsonVal::Number || !std::isfinite(body.at("typical_p").as_double(1.0))) {
             err = "typical_p must be a finite number";
@@ -2002,13 +2002,6 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                             bool allow_prompt_ids = true, bool allow_empty_prompt = false,
                             Tokenizer::ChatReuse* reuse = nullptr) {
     p.is_chat = is_chat;
-    if (jbody.has("logit_bias")) {
-        const JsonVal& bias = jbody.at("logit_bias");
-        if (bias.type != JsonVal::Null && (bias.type != JsonVal::Object || !bias.obj.empty())) {
-            e.message = "logit_bias is not supported";
-            return false;
-        }
-    }
     // Options that change the shape of the answer cannot be ignored: n=3 used to return one choice.
     // Only the value that matches what the server does (one plain completion) is accepted.
     for (const char* key : {"n", "best_of"}) {
@@ -2165,7 +2158,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         e.message = "Prompt encoded to 0 tokens";
         return false;
     }
-    if (count_only) return true;
+    if (count_only) return xe2::parse_logit_bias(jbody, greq.sampling, e.message, tok.vocab_size());
     // Room for prompt + generation: max_seq, or the unified KV pool when it is smaller. A prompt that
     // cannot prefill is the client's input (HTTP 400 here, before any SSE header), not an engine failure.
     int context = cfg.max_seq;
@@ -2208,7 +2201,8 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
         return false;
     }
     greq.max_tokens = (max_tok64 > (int64_t)avail) ? avail : (int)max_tok64;
-    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message, cfg.model_card_top_k) ||
+    if (!parse_sampling_overrides(jbody, cfg.default_sampling, greq.sampling, e.message, tok.vocab_size(),
+                                  cfg.model_card_top_k) ||
         !xe2::parse_logprobs(jbody, is_chat, greq.sampling, e.message)) return false;
     if (!parse_stop_strings(jbody, greq.stop_strings, e.message)) return false;
     greq.stop_on_eos = true;
@@ -3192,6 +3186,7 @@ int run_openai_http_server(
                     send_openai_error(cfd, 400, terr, "invalid_request_error", "", cfg.cors_origin);
                     return;
                 }
+                if (jbody.has("logit_bias")) chat_body.obj["logit_bias"] = std::move(jbody.obj.at("logit_bias"));
                 jbody = {};
                 if (!history.store) {
                     history.previous.reset();

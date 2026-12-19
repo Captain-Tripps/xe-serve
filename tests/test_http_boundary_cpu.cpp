@@ -620,6 +620,40 @@ void test_sampling_ranges(int port) {
     check(g_backend.last.sampling.temperature == 2.0f, "temperature 2 reaches the backend unchanged");
 }
 
+
+void test_logit_bias(int port) {
+    const struct { const char* path; const char* prefix; } routes[] = {
+        {"/v1/completions", R"({"prompt":"a")"},
+        {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}])"},
+        {"/v1/responses", R"({"input":"a")"},
+    };
+    const std::vector<std::pair<int32_t, float>> expected{{0, -100.f}, {1, 0.5f}, {2, 100.f}};
+    for (const auto& route : routes) {
+        const auto prefix = std::string(route.prefix) + ",\"logit_bias\":";
+        for (const char* value : {"null", "{}", R"({"2":100,"0":-100,"1":0.5})"}) {
+            const auto response = request(port, route.path, prefix + value + "}");
+            std::lock_guard lock(g_backend.mu);
+            const auto& bias = g_backend.last.sampling.logit_bias;
+            check(has(status_of(response), " 200 ") && (std::string_view(value).size() <= 4 ? bias.empty() : bias == expected),
+                  std::string(route.path) + " forwards sorted logit_bias", response);
+        }
+        const int before = g_backend.calls;
+        for (const char* value : {"[]", "1", "true", R"({"":1})", R"({"-1":1})", R"({"+1":1})", R"({"01":2})",
+                                  R"({"1x":1})", R"({" 1":1})", R"({"1.0":1})", R"({"3":2})", R"({"4294967296":0})",
+                                  R"({"0":100.0000001})", R"({"0":-100.0000001})", R"({"0":1e999})", R"({"0":NaN})",
+                                  R"({"0":"1"})", R"({"0":true})", R"({"0":null})"}) {
+            const auto r = request(port, route.path, prefix + value + ",\"stream\":true}");
+            check(has(status_of(r), " 400 ") && !has(r, "text/event-stream"),
+                  std::string(route.path) + " rejects invalid logit_bias " + value, r);
+        }
+        check(g_backend.calls == before, "invalid logit_bias never reached generation");
+    }
+    std::string many = R"({"prompt":"a","logit_bias":{)";
+    for (int i = 0; i <= 1024; ++i) many += (i ? ",\"" : "\"") + std::to_string(i) + "\":0";
+    const auto r = request(port, "/v1/completions", many + "}}");
+    check(has(status_of(r), " 400 ") && has(r, "1024"), "reject logit_bias above 1024 entries", r);
+}
+
 void test_penalty_window(int port) {
     const struct { const char* path; const char* body_prefix; bool stream; } routes[] = {
         {"/v1/completions", R"({"prompt":"a")", false},
@@ -1309,6 +1343,8 @@ int main() {
         test_backend_failure(port);
         g_backend.reset();
         test_sampling_ranges(port);
+        g_backend.reset();
+        test_logit_bias(port);
     });
 
     {
