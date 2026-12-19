@@ -156,16 +156,29 @@ struct Job {
 // A bypassing short prompt never extends a window.
 struct DecodeWindow {
     Clock::time_point until{};
+    // Grant one bounded window per large turn, never refresh it on arrivals.
+    bool granted = false;
+    static constexpr int heavy_backlog = 32768;
+    void short_ready(int64_t backlog, int remaining, Clock::time_point now) {
+        if (!granted && backlog >= heavy_backlog && under_pressure(backlog, remaining)) {
+            granted = true;
+            if (now >= until) until = now + chrono::seconds(4);
+        }
+    }
     static bool under_pressure(int64_t pending_rows, int remaining) {
         return remaining > 0 && pending_rows >= int64_t(remaining) * 128;
     }
     void after_chunk(bool large, bool last, bool pressure, Clock::time_point now) {
-        if (large)
-            until = now + (pressure ? (last ? chrono::seconds(4) : chrono::milliseconds(400))
+        if (!large) return;
+        granted = false;
+        until = now + (pressure ? (last ? chrono::seconds(4) : chrono::milliseconds(400))
                                     : chrono::milliseconds(100));
     }
     bool defer(bool large, bool has_decoder, Clock::time_point now) {
-        if (!has_decoder) until = {};
+        if (!has_decoder) {
+            until = {};
+            granted = false;
+        }
         return large && now < until;
     }
 };
@@ -255,6 +268,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 vector<int> decoding;
                 int pre = -1, short_job = -1;
                 bool long_decoder = false;
+                int short_remaining = cfg.max_seq;
                 int64_t backlog = 0;
                 int remaining = cfg.max_seq;
                 for (int a = 0; a < 4; a++) {
@@ -270,21 +284,26 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         backlog += int(j.req.prompt_ids.size()) - j.pos;
                         if (pre < 0)
                             pre = i;
-                        if (short_job < 0 && !j.encoding() && int(j.req.prompt_ids.size()) <= model.chunk_limit())
+                        if (short_job < 0 && int(j.req.prompt_ids.size()) <= model.chunk_limit() &&
+                            (!j.encoding() || (j.req.images.size() == 1 && j.req.images[0].num_tokens <= 512)))
                             short_job = i;
                     } else if (j.writable()) {
                         decoding.push_back(i);
                         if (int(j.req.prompt_ids.size()) > model.chunk_limit()) {
                             long_decoder = true;
                             remaining = min(remaining, j.req.max_tokens - j.stats.completion_tokens);
+                        } else {
+                            short_remaining = min(short_remaining, j.req.max_tokens - j.stats.completion_tokens);
                         }
                     }
                 }
                 // A long prompt stays long even on its last chunk. While it
                 // cannot run, use available turns for single-chunk arrivals.
                 // Keep its cursor and its right to run when the window expires.
+                const bool protect = !decoding.empty() && backlog >= DecodeWindow::heavy_backlog;
+                if (protect) remaining = min(remaining, short_remaining);
                 const bool deferred = window.defer(pre >= 0 && pre != short_job,
-                                                   long_decoder, events.window_now());
+                                                   long_decoder || protect, events.window_now());
                 const bool bypass = short_job >= 0 && short_job != pre && (deferred || !gave_priority);
                 if (bypass) pre = short_job;
                 else if (deferred) pre = -1;
@@ -315,7 +334,10 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     if (last && r.max_tokens > 1)
                         remaining = min(remaining, r.max_tokens - 1);
                     const bool pressure = DecodeWindow::under_pressure(backlog - n, remaining);
-                    window.after_chunk(pre != short_job, last, pressure, events.window_now());
+                    const auto now = events.window_now();
+                    window.after_chunk(pre != short_job, last, pressure, now);
+                    if (last && pre == short_job && r.max_tokens > 1)
+                        window.short_ready(backlog - n, r.max_tokens - 1, now);
                     if (!gave_priority)
                         cursor = last || (!pressure && !decoding.empty()) ? (pre + 1) % 4 : pre;
                     if (last) {

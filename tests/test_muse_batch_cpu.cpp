@@ -68,6 +68,15 @@ void test_decode_window() {
     using xe2::muse_batch::Clock;
     xe2::muse_batch::DecodeWindow window;
     const auto t = Clock::time_point{} + 10s;
+    window.short_ready(32767, 128, t);
+    assert(!window.defer(true, true, t));
+    window.short_ready(32768, 128, t);
+    assert(window.defer(true, true, t + 3999ms));
+    window.short_ready(65536, 8, t + 3999ms);
+    assert(!window.defer(true, true, t + 4s));
+    window.short_ready(65536, 8, t + 4s);
+    assert(!window.defer(true, true, t + 4s));
+    assert(!window.defer(true, false, t));
     assert(!window.under_pressure(16383, 128));
     assert(window.under_pressure(16384, 128));
     assert(!window.under_pressure(16384, 512));
@@ -130,6 +139,54 @@ void test_cancel_vision(bool during_prefill) {
         assert(submit(request(4), emit).completion_tokens == 4);
         return 0;
     }, events);
+}
+
+// A short image response must keep decoding even when all other work is
+// prefill. The clock stands still and the next large chunk must resume as
+// soon as the short response ends.
+void test_short_decoder() {
+    Fake model;
+    Events events;
+    HttpServerConfig cfg;
+    cfg.max_concurrent = 2;
+    cfg.max_seq = 65536;
+    std::latch entered(1), ready(1);
+    bool started = false, resumed = false;
+    int rounds = 0;
+    model.on_forward = [&] { ++rounds; };
+    model.on_prefill = [&](auto part) {
+        if (part.slot == 0 && !part.position) {
+            entered.count_down();
+            ready.wait();
+        } else if (part.slot == 1) {
+            started = true;
+        } else if (started && !resumed) {
+            assert(rounds == 7);
+            resumed = true;
+        }
+    };
+    xe2::muse_batch::run(model, cfg, {}, 0, false, [&](auto submit) {
+        auto first = std::async(std::launch::async, [&] {
+            auto r = request(1);
+            r.prompt_ids.assign(33000, 42);
+            return submit(r, emit);
+        });
+        entered.wait();
+        auto r = image_request(8);
+        r.prompt_ids.resize(32);
+        r.images.resize(1);
+        r.muse_vision->inputs.resize(1);
+        r.muse_vision->context.spans.resize(1);
+        bool queued = false;
+        r.abort_probe = [&] {
+            if (!queued) { queued = true; ready.count_down(); }
+            return false;
+        };
+        assert(submit(r, emit).completion_tokens == 8);
+        assert(first.get().completion_tokens == 1);
+        return 0;
+    }, events);
+    assert(started && resumed);
 }
 
 void test_scheduler() {
@@ -498,6 +555,7 @@ int main() {
     test_priority(PriorityCase::WindowExpiry);
     test_idle_wakeup();
     test_disconnect_during_decode();
+    test_short_decoder();
     test_scheduler();
     test_cancel_vision(false);
     test_cancel_vision(true);

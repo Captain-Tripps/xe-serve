@@ -50,7 +50,12 @@ their local directories. Start with a context limit that fits the GPU.
   chunks or up to 4 s after a prompt completes. These B70 heuristics trade
   time to first token for fewer pauses in active streams. Short answers may
   finish sequentially. The worker keeps decoding during these windows and
-  immediately resumes prefill when no long-context decoder is writable.
+  immediately resumes prefill when no eligible decoder is writable.
+  With at least 32768 input rows pending and the same pressure threshold,
+  a new short decoder can also receive up to four seconds before the next
+  large chunk. Further arrivals cannot extend that window. A single image
+  with at most 512 image tokens can use short-prompt priority if its whole
+  prompt fits in one chunk. Larger image encodes wait for a normal turn.
   During a window, further single-chunk arrivals may run without extending
   it. After a bypass, the waiting long prompt gets the next eligible turn.
 - A GPU error terminates
