@@ -157,6 +157,9 @@ struct HttpServerConfig {
     std::string loop_sha256;
     bool loop_zero_gates = false;
     std::string drafter = "none";
+    // Behavioral cross-turn & intra-turn tool-loop guard (#167): 0 = disabled, 3..16 = consecutive identical
+    // canonical tool-call multisets before HTTP 400 history refusal or intra-turn finish_reason="tool_loop".
+    int tool_loop_guard = 0;
     // CPU-only image header + smart_resize probe (validates image and computes exact merged token count
     // before touching the GPU, so /v1/messages/count_tokens and 400 validation need no GPU lock).
     using VisionProbeFn = std::function<bool(const uint8_t* bytes, size_t len,

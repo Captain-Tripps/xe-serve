@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "sampler.hpp"
 #include "sampling_params.hpp"
 #include "structured_output.hpp"
 
@@ -158,6 +159,7 @@ class GpuLogitFilterDevice {
     Kernel sparse_ = nullptr, mask_ = nullptr;
     std::byte* host_ = nullptr;
     std::byte* device_ = nullptr;
+    size_t alloc_bytes_ = 0;
     bool pending_ = false;
 public:
     GpuLogitFilterDevice(Runtime& rt, Module mod_xe2_256, std::type_identity_t<Module> mod_xe2_128, int vocab_size)
@@ -169,9 +171,19 @@ public:
             if (sparse_ && mask_) break;
         }
         if (!sparse_ || !mask_ || vocab_ <= 0) return;
-        const size_t bytes = 12u * (GpuLogitFilterPlan::kMaxSparseItems + 1) + 4u * (1 + (vocab_ - 1) / 32);
-        host_ = static_cast<std::byte*>(rt_.alloc_host(bytes));
-        device_ = static_cast<std::byte*>(rt_.alloc_device(bytes));
+        alloc_bytes_ = 12u * (GpuLogitFilterPlan::kMaxSparseItems + 1) + 4u * (1 + (vocab_ - 1) / 32);
+        host_ = static_cast<std::byte*>(rt_.alloc_host(alloc_bytes_));
+        device_ = static_cast<std::byte*>(rt_.alloc_device(alloc_bytes_));
+    }
+    ~GpuLogitFilterDevice() {
+        if constexpr (requires { rt_.free_host(host_); rt_.free_device(device_, alloc_bytes_); }) {
+            if (pending_) {
+                if constexpr (requires { rt_.sync(); }) rt_.sync();
+                pending_ = false;
+            }
+            if (host_) rt_.free_host(host_);
+            if (device_) rt_.free_device(device_, alloc_bytes_);
+        }
     }
     GpuLogitFilterDevice(const GpuLogitFilterDevice&) = delete;
     GpuLogitFilterDevice& operator=(const GpuLogitFilterDevice&) = delete;
@@ -216,5 +228,112 @@ public:
         return true;
     }
 };
+
+inline SamplingParams sampling_without_penalties(const SamplingParams& p) noexcept {
+    SamplingParams clean;
+    clean.temperature = p.temperature;
+    clean.top_k = p.top_k;
+    clean.top_p = p.top_p;
+    clean.min_p = p.min_p;
+    return clean;
+}
+
+template <class Engine>
+bool engine_can_gpu_filter_logits(const Engine& engine, const SamplingParams& sp, bool filter_enabled) noexcept {
+    if (!filter_enabled || sp.reports_logprobs()) return false;
+    if constexpr (requires { engine.d_logits_; engine.l0_; }) {
+        if (!engine.d_logits_) return false;
+        if constexpr (requires { engine.tp_size_; }) {
+            if (engine.tp_size_ != 1) return false;
+        }
+        if constexpr (requires { engine.exl3_deferred_softcap(); }) {
+            if (engine.exl3_deferred_softcap()) return false;
+        }
+        const SamplingParams clean = sampling_without_penalties(sp);
+        if (clean.temperature <= 0.0f) return true;
+        if (clean.top_k >= 1 && clean.top_k <= 64) return true;
+        if constexpr (requires(Engine& e, GpuTop64Mass& g) { e.read_top64_and_mass(1.0f, g); }) {
+            return Sampler::nucleus_from_topk_ok(clean);
+        }
+    }
+    return false;
+}
+
+template <class Engine, class FilterDev, class SamplerT, class FallbacksT>
+bool try_sample_gpu_filtered_row(Engine& engine, FilterDev* filter, GpuLogitFilterPlan& plan,
+                                 int vocab_size, const SamplingParams& sp, SamplerT& sampler,
+                                 StructuredOutput* so, const std::set<int>& eos_ids,
+                                 std::vector<float>& logits_host, FallbacksT& nucleus_fallbacks,
+                                 int& out_tok) {
+    if (!filter || !filter->available() || !plan.fits() || sp.reports_logprobs()) return false;
+    if constexpr (!requires { engine.d_logits_; }) {
+        (void)engine; (void)vocab_size; (void)sampler; (void)so; (void)eos_ids;
+        (void)logits_host; (void)nucleus_fallbacks; (void)out_tok;
+        return false;
+    } else {
+    GrammarGpuMaskView mask{};
+    if (so != nullptr) mask = so->prepare_gpu_bitmask(eos_ids, sp.suppressed_token_id, vocab_size);
+    if (!gpu_filter_compatible(plan, vocab_size, mask)) return false;
+
+    if (mask.kind == GrammarGpuMaskView::Kind::ForcedSingle) {
+        const int forced = mask.forced_token_id;
+        sampler.advance_forced_draws(std::span<const int>(&forced, 1), sp);
+        plan.push_generated(forced);
+        if (so && !eos_ids.count(forced)) so->accept(forced);
+        out_tok = forced;
+        return true;
+    }
+
+    const SamplingParams clean = sampling_without_penalties(sp);
+    const bool use_tk = (clean.temperature <= 0.0f) || (clean.top_k >= 1 && clean.top_k <= 64);
+    bool use_nuc = false;
+    if constexpr (requires(GpuTop64Mass& g) { engine.read_top64_and_mass(1.0f, g); }) {
+        use_nuc = !use_tk && Sampler::nucleus_from_topk_ok(clean);
+    }
+    if (!use_tk && !use_nuc) return false;
+
+    if constexpr (requires { engine.topk_ready_; }) engine.topk_ready_ = false;
+    if constexpr (requires { engine.m1_topk_ready_; }) {
+        engine.m1_topk_ready_ = false;
+        engine.m1_mass_ready_ = false;
+    }
+    if (!filter->apply(engine.d_logits_, vocab_size, 0, plan, mask)) return false;
+
+    int picked = 0;
+    if (use_tk) {
+        float tk_v[64];
+        int tk_i[64];
+        engine.read_topk_logits(1, 64, tk_v, tk_i);
+        filter->after_sync();
+        if (!std::isfinite(tk_v[0])) {
+            if ((int)logits_host.size() < vocab_size) logits_host.resize((size_t)vocab_size);
+            engine.read_all_logits(logits_host.data(), 1);
+            picked = sampler.sample_one(logits_host.data(), vocab_size, clean);
+        } else if (clean.temperature <= 0.0f) {
+            picked = tk_i[0];
+        } else {
+            picked = sampler.sample_from_topk(tk_v, tk_i, 64, clean);
+        }
+        sampler.record_penalties(picked, sp);
+    } else {
+        if constexpr (requires(GpuTop64Mass& g) { engine.read_top64_and_mass(1.0f, g); }) {
+            GpuTop64Mass g{};
+            engine.read_top64_and_mass(clean.temperature, g);
+            filter->after_sync();
+            if (!sampler.sample_nucleus_from_topk(g, vocab_size, clean, picked)) {
+                if ((int)logits_host.size() < vocab_size) logits_host.resize((size_t)vocab_size);
+                engine.read_all_logits(logits_host.data(), 1);
+                picked = sampler.sample_one(logits_host.data(), vocab_size, clean);
+                nucleus_fallbacks += 1;
+            }
+            sampler.record_penalties(picked, sp);
+        }
+    }
+    plan.push_generated(picked);
+    if (so && !eos_ids.count(picked)) so->accept(picked);
+    out_tok = picked;
+    return true;
+    }
+}
 
 } // namespace xe2

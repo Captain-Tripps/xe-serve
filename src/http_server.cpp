@@ -16,6 +16,7 @@
 #include "json_mini.hpp"
 #include "response_history.hpp"
 #include "responses_api.hpp"
+#include "tool_loop_guard.hpp"
 
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -2115,6 +2116,17 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
             }
             msgs.push_back(std::move(m));
         }
+        if (!count_only && cfg.tool_loop_guard > 0) {
+            if (!xe2::ToolLoopGuard::valid_threshold(cfg.tool_loop_guard)) {
+                e.message = "tool_loop_guard threshold must be 0 or in [3, 16]";
+                return false;
+            }
+            xe2::ToolLoopGuard hist_guard(cfg.tool_loop_guard, xe2::ToolLoopGuard::Action::Refuse);
+            if (const auto trig = hist_guard.check_history(msgs)) {
+                e.message = std::string(trig->diagnostic);
+                return false;
+            }
+        }
         int explicit_bp = -1;
         if (jbody.has("_xe_cache_breakpoint_msg_idx") && jbody.at("_xe_cache_breakpoint_msg_idx").type == JsonVal::Number) {
             explicit_bp = (int)jbody.at("_xe_cache_breakpoint_msg_idx").as_int(-1);
@@ -2310,11 +2322,20 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         return true;
     };
 
+    const int loop_thresh = (tools_enabled && xe2::ToolLoopGuard::valid_threshold(cfg.tool_loop_guard))
+        ? cfg.tool_loop_guard : 0;
+    xe2::ToolLoopGuard turn_loop_guard(loop_thresh, xe2::ToolLoopGuard::Action::Finish);
+    bool tool_loop_triggered = false;
+
     auto emit_tool_calls = [&](const std::vector<ParsedToolCall>& calls) -> bool {
         for (const auto& tc : calls) {
             r.tool_calls.push_back(tc);
             if (sink.on_tool_call && !sink.on_tool_call(tc)) {
                 r.client_disconnected = true;
+                return false;
+            }
+            if (turn_loop_guard.observe(tc.name, tc.arguments_json)) {
+                tool_loop_triggered = true;
                 return false;
             }
         }
@@ -2412,25 +2433,26 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
 
     if (stop_filter.stopped()) r.stats.finish_reason = "stop";
 
-    if (!r.client_disconnected) {
+    if (!r.client_disconnected && !tool_loop_triggered) {
         std::string tail = sdec.finish();
-        if (!tail.empty() && !stop_filter.stopped()) {
+        if (!tail.empty() && !stop_filter.stopped() && !tool_loop_triggered) {
             feed_visible(-1, tail);
         }
-        if (is_chat && !stop_filter.stopped()) {
+        if (is_chat && !stop_filter.stopped() && !tool_loop_triggered) {
             feed_split(-1, rsplit.finish());
         }
         if (stop_filter.stopped()) r.stats.finish_reason = "stop";
-        if (!stop_filter.stopped()) {
+        if (!stop_filter.stopped() && !tool_loop_triggered) {
             std::string rem = stop_filter.finish();
             if (!rem.empty()) emit_safe_content(rem);
         }
-        if (tools_enabled && !r.client_disconnected) {
+        if (tools_enabled && !r.client_disconnected && !tool_loop_triggered) {
             ToolParseOut fin = tool_parser.finish(r.stats.finish_reason == "length");
             if (!fin.content.empty()) emit_delta(ReasoningDelta{"", fin.content});
             if (!fin.calls.empty()) emit_tool_calls(fin.calls);
         }
     }
+    if (tool_loop_triggered) r.stats.finish_reason = "tool_loop";
     if (stop_filter.stopped()) r.matched_stop = stop_filter.matched();
     if (r.stats.prompt_tokens <= 0) r.stats.prompt_tokens = (int)p.greq.prompt_ids.size();
     return r;

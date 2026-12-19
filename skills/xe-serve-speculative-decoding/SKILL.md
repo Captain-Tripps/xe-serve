@@ -16,9 +16,9 @@ Speculation is strictly proposal-only: greedy verification must match serial gre
 | **`1207` / `26B-A4B` MTP** | `src/qwen4_model.*`, `src/gemma4_mtp.*` | `--mtp-weights` / `--mtp-model` (`--mtp-k 0..7`). `10–16 GB` Arc winner (`11` MoE slots / `~0.5 GiB` on Qwen4); `Gemma-4 26B-A4B` Assistant (`#110`) shares target KV. |
 | **DFlash-2, Swarm & `qwen4_tree`** | `src/qwen4_dflash2.*`, `src/qwen3_dflash2.*`, `src/gemma4_dflash.*`, `src/nemotron_h_dflash.*`, `src/qwen4_swarm_scheduler.hpp`, `kernels/qwen4_tree_kernels.cl` | Block drafting (`B=2..16`; Gemma-4 `<= 8`; NemotronH `serve --dflash` above `~25%` accept). `C=16` swarm slices `<= 32` rows into `<= 16`-row passes; optional `qwen4_tree` (`#146`) verifies 1-fork trees `< pos 2051`. |
 | **Glimpse v1** | `src/qwen4_dflash2.*`, `src/qwen4_swarm_scheduler.hpp` | W4A16/AR32/causal-open Qwen4 block drafter (`B=16`, `K<=15`, `compact-int8-inplace` head, fused multi-slot propose). |
-| **Layer-45 MTP + SoloSpec** | `src/glm5_spec.hpp`, `src/glm5_mtp_seq.hpp` | GLM-5.3-Flash (`--mtp-k 2` optimal on offload, `XE_GLM5_MTP_CONF=0.0` at `T=1.0`, `XE_GLM5_SOLOSPEC=auto\|1\|0`). |
+| **Layer-45 MTP + SoloSpec** | `src/glm5_spec.hpp`, `src/glm5_mtp_seq.hpp`, `src/qwen4_solospec.hpp` | GLM-5.3 (`--mtp-k 2`, `XE_GLM5_MTP_CONF=0.0`, default-ON `M=1..16` `M`-invariant MLA XMX `#199` + GPU top-64) & Qwen4/180B zero-alloc `--solospec` / `--solospec-k 1..15` (`#160`). |
 | **Depth-3 MoE MTP** | `src/nemochonk_model.*` | Mistral 5 / NemoChonk built-in `--mtp-k 3` (default-ON small-M grouping; `XE_NC_MTP_CONF=0.50` lossless on 3-tier). |
-| **DSpark** | `src/inkling2_dspark.*`, `src/deepseek_v41_model.*` | Inkling-2 (`--dspark 1..7`, `C=1` `#126`) & DeepSeek-V4.1 (`--dspark 5` optimal on offload; never `10` on `64 GB` RAM). |
+| **DSpark** | `src/inkling2_dspark.*`, `src/deepseek_v41_model.*` | Inkling-2 (`--dspark 1..7`, `C=1` `#126`) & DeepSeek-V4.1 (`--dspark 5` optimal on offload; strict `S=1..16` `M`-invariance `#174`; never `10` on `64 GB` RAM). |
 | **Suffix / Adaptive-K / Turbo** | `src/drafter.hpp`, `src/qwen4_adaptive_k.hpp`, `src/structured_speculative.hpp` | Bounded O(1) open-addressed `SuffixDrafter` (`0` VRAM, `0` allocs); `XE_ADAPTIVE_K_U=1` expert-union stopping; `XE_STRUCTURED_SPEC=1` grammar jump-forward (`M <= 8`). |
 
 ## 2. Six non-negotiable exactness invariants

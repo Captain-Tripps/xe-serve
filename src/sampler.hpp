@@ -438,6 +438,11 @@ public:
             logits[p.suppressed_token_id] = -std::numeric_limits<float>::infinity();
     }
 
+    // Updates penalty history when logits were already filtered in place on GPU (same effect as sample_one's tail).
+    void record_penalties(int choice, const SamplingParams& p) {
+        (void)record(choice, p);
+    }
+
     int sample_one(const float* logits, int V, const SamplingParams& p) {
         int suppress_id = -1;
         logits = adjusted(logits, V, p, &suppress_id);
@@ -490,19 +495,26 @@ public:
         if (!nucleus_from_topk_ok(p)) throw std::logic_error("sample_nucleus_from_topk: unsupported sampling settings");
         const float inv_t = 1.0f / p.temperature;
         if (!std::isfinite(inv_t) || g.row_has_nan || !(g.mass > 0.0f) || !std::isfinite(g.mass)) return false;
-        for (int i = 0; i < GpuTop64Mass::K; ++i) {
-            if (!std::isfinite(g.val[i])) return false;  // fewer than 64 finite logits (the top-k kernels drop non-finite ones): full row
-        }
+        if (!std::isfinite(g.val[0])) return false;
+        // Because !row_has_nan && isfinite(mass), non-finite entries in sorted top-64 can only be -inf,
+        // meaning fewer than 64 finite logits exist in the entire vocabulary and g.val holds all of them.
+        const bool complete_support = !std::isfinite(g.val[GpuTop64Mass::K - 1]);
         const float mx = g.val[0];
         const float cutoff = mx - 30.0f * p.temperature;
         active_.clear();
-        if (p.min_p > 0.0f) {
-            // GPU mass is unfiltered. Rebuild the exact nucleus only if no unseen token can survive.
-            const float threshold = std::max(cutoff, mx + p.temperature * std::log(p.min_p));
-            if (V > GpuTop64Mass::K && g.val[GpuTop64Mass::K - 1] >= threshold) return false;
-            for (int i = 0; i < GpuTop64Mass::K && g.val[i] >= threshold; ++i)
-                active_.emplace_back(g.idx[i], std::exp((g.val[i] - mx) * inv_t));
-            const float inv_sum = static_cast<float>(1.0 / keep_nucleus(p.top_p));
+        if (complete_support || p.min_p > 0.0f) {
+            const bool min_p_on = p.min_p > 0.0f;
+            const float threshold = min_p_on ? std::max(cutoff, mx + p.temperature * std::log(p.min_p)) : cutoff;
+            if (!complete_support && V > GpuTop64Mass::K && g.val[GpuTop64Mass::K - 1] >= threshold) return false;
+            for (int i = 0; i < GpuTop64Mass::K; ++i) {
+                const float v = g.val[i];
+                if (!std::isfinite(v)) break;
+                if (min_p_on ? (v >= threshold) : (v > threshold))
+                    active_.emplace_back(g.idx[i], std::exp((v - mx) * inv_t));
+            }
+            if (active_.empty()) return false;
+            const double kept = keep_nucleus(p.top_p);
+            const float inv_sum = (kept > 0.0) ? static_cast<float>(1.0 / kept) : 1.0f;
             for (auto& kv : active_) kv.second *= inv_sum;
             out_token = record(draw_from_active(), p);
             return true;
