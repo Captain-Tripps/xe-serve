@@ -33,9 +33,9 @@ Profile attribution with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>` (`src
 
 | Primitive | Key win & parity / rollback contract |
 |---|---|
-| **Cooperative SLM FlashDecoding** (`attn_gqa_slm_{bf16,i8}_d*`, `mg_attn_split_kv_*`, `qwen4_qsa_sparse_attn_stage1_i8_fast`) | `128-GRF`, `0-ULP` across Llama/Qwen3.8/Gemma-4 (`2.02–3.43×` cold-L2), Muse (`5.5×` `4K` attn), and Qwen4 INT8 QSA (`XE_NO_SLM_ATTN=1` / `XE_NO_FAST_QSA_I8=1`). |
+| **Cooperative SLM FlashDecoding** (`attn_gqa_slm_{bf16,i8}_d*`, `mg_gqa_splitkv_*`, `qwen4_qsa_sparse_attn_stage1_i8_fast`) | `128-GRF`, `0-ULP` across Llama/Qwen3.8/Gemma-4 (`2.02–3.43×` cold-L2), Muse (`5.5×` `4K` attn), and Qwen4 INT8 QSA (`XE_NO_SLM_ATTN=1` / `XE_NO_FAST_QSA_I8=1`). |
 | **Fused ViT XMX FlashAttention + `BCS1` prefetch** (`vis_sdpa_xmx_bf16`, `muse_glimmer_vision`) | `20,736 → 27` launches/image, `333 → 1` load H2D `sync()`, `BCS1` RAM block prefetch; Muse 50L ViT in `1.54 GiB` via `27 MiB` BF16 XMX scratch (`XE_VISION_LEGACY_ATTN=1`). |
-| **Multi-row FP8/MXFP4 XMX GEMM & `M=1..16` MLA XMX** (`glm5_fp8w128_xmx_bf16`, `dsv41_fp8_xmx_gemm`, `glm5_mla_*_xmx`) | `18.55–20.90 TF` FP8 (`M >= 17`); default-ON 8-row-sliced `M=1..16` GLM MLA XMX (`#199`, `3.56–5.26×`, `ndiff = 0`). |
+| **Multi-row FP8/MXFP4 XMX GEMM & `M=1..16` MLA XMX** (`glm5_fp8w128_xmx_bf16`, `dsv41_fp8_xmx_gemm`, `glm5_mla_*_xmx_bf16`) | `18.55–20.90 TF` FP8 (`M >= 17`); default-ON 8-row-sliced `M=1..16` GLM MLA XMX (`#199`, `3.56–5.26×`, `ndiff = 0`). |
 | **EXL3 L2-Strip prefill + paired Split-K + fused GDN `M=1`** | `2/9/12 MiB` SKU strips (`auto` = INT8 Qwen3.8/Llama, FP16 Gemma-4 12B/Muse); `-150` launches/tok on Qwen4 (`+4.51%`). |
 | **GPU grammar bitmask + sparse penalties + single-sync top-K replay** | Zero-D2H `<= 32 KiB` bitmask + `<= 4,096` penalties/bias (`xe2_logit_*_f32`, `0 ULP`) + `516 B` top-64 across all engines (`0` G5 waivers on GLM/Cascade-3); `2 → 1` sampled syncs/tok. |
 | **32-row multislot `lm_head`, 64-WG router & Split-KV sparse attn** | `-930 MiB/step` `lm_head` reads at `C=32`; `0` router stragglers; `4.4–4.7×` DeepSeek Split-KV sparse attn (`#174` `S=1..16` `M`-invariant). |

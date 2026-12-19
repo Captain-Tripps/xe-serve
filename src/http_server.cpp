@@ -2157,6 +2157,9 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                 if (jm.has("tool_call_id") && jm.at("tool_call_id").type == JsonVal::String) {
                     m.tool_call_id = jm.at("tool_call_id").str;
                 }
+                if (jm.has("name") && jm.at("name").type == JsonVal::String) {
+                    m.name = jm.at("name").str;
+                }
             }
             msgs.push_back(std::move(m));
         }

@@ -630,12 +630,23 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         if (gpus >= 3) {
             r.profile = "muse-glimmer-15-multi-pp";
             cmd += " --pp auto --devices all --max-seq 1048576";
+            if (is_bf16 && total_vram < 72) cmd += " --kv-quant int4 --no-vision";
+            else if (!is_bf16 && total_vram < 36) cmd += " --kv-quant int4";
         } else if (gpus == 2) {
-            r.profile = "muse-glimmer-15-2gpu-tp";
-            cmd += " --tp 2 --dflash <assistant-dir> --dflash-k 15 --max-seq 1048576";
-            if (total_vram < 36) cmd += " --kv-quant int4";
-            if (total_vram < 22) {
-                r.notes.push_back("Dense INT4 + DFlash-2 needs at least 2x 12 GB (24 GB total) for --tp 2.");
+            if (is_bf16 && total_vram < 72) {
+                r.profile = "muse-glimmer-15-2gpu-pp-bf16";
+                cmd += " --pp auto --devices all --kv-quant int4 --max-seq 262144 --no-vision";
+                if (total_vram < 60) {
+                    r.notes.push_back("BF16 30B (~56 GiB) needs at least 2x 32 GB (64 GB total) VRAM; prefer INT4 QAT or EXL3 on smaller rigs.");
+                }
+            } else {
+                r.profile = "muse-glimmer-15-2gpu-tp";
+                cmd += " --tp 2 --dflash <assistant-dir> --dflash-k 15 --max-seq 1048576";
+                if (total_vram < 36 || is_bf16) cmd += " --kv-quant int4";
+                if (vram < 15) cmd += " --no-vision";
+                if (total_vram < 22) {
+                    r.notes.push_back("Dense INT4 + DFlash-2 needs at least 2x 12 GB (24 GB total) for --tp 2.");
+                }
             }
         } else if (vram >= 28) {
             r.profile = "muse-glimmer-15-32gb";

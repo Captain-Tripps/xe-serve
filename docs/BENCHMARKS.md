@@ -109,7 +109,7 @@ All NemoChonk runs use real model-card sampling (`T=1.0, P=1.0, min_p=0.005, see
 | Warm coding (`--tp 2 --mtp-k 3`, opt-in `XE_MOE_CPU_COLD=1`) | — | **`11.34`** | `+49.2%`, `bcs_ms = 0.0 ms`, `77.2%` MTP accept |
 | Warm coding (`--pp auto --mtp-k 3`, GPU / opt-in CPU-Cold) | — | `6.20` / `7.57` | general `N`-GPU P2P path (`4×`/`8×` GPUs scale linearly) |
 
-## 4c. Meta Muse Glimmer 1.5 (`30B` Dense `INT4` QAT `W4A8` + Native 50L Vision + `DFlash-2`, `v0.17.0-rc.1`)
+## 4c. Meta Muse Glimmer 1.5 (`30B` Dense `INT4` QAT `W4A8` + Native 50L Vision + `DFlash-2`, `v0.17.0`)
 
 All Muse Glimmer 1.5 throughput figures use **real model-card sampling (`T=1.0, P=0.95, K=64, seed=42`)**, exact QAT `W4A8` (zero lossy `W4A4`), native 50L Vision loaded (`1.57 GiB` VRAM), and `--kv-quant int4` on native `1×` / `2× Arc Pro B70`; `--greedy` is used strictly for `ndiff = 0` parity (`1×` `63/63`, `2× --tp 2` `63/63`, Vision `25/25`).
 

@@ -165,7 +165,7 @@ def parse_cli_metrics(output: str) -> Dict[str, Any]:
         res["gpu_vram_gib"] = float(m_gpu.group(3))
 
     m_pre = re.search(
-        r"\[prefill\]\s+(\d+)\s+tokens\s+in\s+([0-9.]+)\s+ms\s+\(([0-9.]+)\s+tok/s\)",
+        r"\[prefill\]\s+(\d+)\s+tokens(?:\s*\(\d+\s+cached\))?\s+in\s+([0-9.]+)\s+ms\s+\(([0-9.]+)\s+tok/s\)",
         output,
     )
     if m_pre:
@@ -190,7 +190,8 @@ def parse_cli_metrics(output: str) -> Dict[str, Any]:
 
     # Speculative stats share one shape across drafters ("[mtp-K3: drafted=.. accepted=.. accept_rate=..%",
     # "[mtp-g4-K3: ...", "[dflash2-K7: ...", "[suffix-draft: ..."). Read them from the same [decode] line as the
-    # throughput above, so model text or another section of the log can never supply them.
+    # throughput above (or the immediately following "[dflash-2] rounds=..." summary line emitted by Muse Glimmer),
+    # so model text or another section of the log can never supply them.
     if m_dec:
         line_end = output.find("\n", m_dec.end())
         dec_line = output[m_dec.start(): len(output) if line_end < 0 else line_end]
@@ -199,6 +200,19 @@ def parse_cli_metrics(output: str) -> Dict[str, Any]:
             res["spec_drafted"] = int(spec.group(1))
             res["spec_accepted"] = int(spec.group(2))
             res["accept_rate_pct"] = float(spec.group(3))
+        elif line_end >= 0:
+            next_end = output.find("\n", line_end + 1)
+            next_line = output[line_end + 1 : len(output) if next_end < 0 else next_end]
+            spec_df2 = re.search(
+                r"\[dflash-2\]\s+rounds=\d+\s+drafted=(\d+)\s+accepted=(\d+)\s+\(([0-9.]+)%,\s*([0-9.]+)\s+tok/step\)",
+                next_line,
+            )
+            if spec_df2:
+                res["spec_drafted"] = int(spec_df2.group(1))
+                res["spec_accepted"] = int(spec_df2.group(2))
+                res["accept_rate_pct"] = float(spec_df2.group(3))
+                if "avg_tok_per_step" not in res:
+                    res["avg_tok_per_step"] = float(spec_df2.group(4))
 
     m_w = re.search(r"VRAM weights=([0-9.]+)\s*GiB", output)
     if m_w:
@@ -217,6 +231,14 @@ def parse_cli_metrics(output: str) -> Dict[str, Any]:
         m_pool = re.search(r"pool<=([0-9.]+)\s*GiB", m_tot.group(1))
         if m_pool:
             res["kv_pool_max_gib"] = float(m_pool.group(1))
+    elif "vram_weights_gib" not in res:
+        mg_vram = re.findall(r"\bkv=([^\s]+)\s+tp=\d+/\d+\s+weights=([0-9.]+)GiB\s+kv=([0-9.]+)GiB\b", output)
+        if mg_vram:
+            w_sum = round(sum(float(m[1]) for m in mg_vram), 2)
+            kv_sum = round(sum(float(m[2]) for m in mg_vram), 2)
+            res["kv_mode"] = mg_vram[0][0]
+            res["vram_weights_gib"] = w_sum
+            res["vram_allocated_gib"] = round(w_sum + kv_sum, 2)
 
     m_scr = re.search(r"Shared phase scratch arena:\s*([0-9.]+)\s*MiB", output)
     if m_scr:

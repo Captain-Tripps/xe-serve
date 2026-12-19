@@ -3,6 +3,13 @@
 > **New 0-spill kernel pack required (`xe-serve-kernels-v0.17.0.tar.gz`, SHA-256 `57eef91d310ae390dfae69059de2e81b5dd5a91befed5ce360b36aff7e78fa1e`):** `111` required files (`37` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`; `120` files total with optional `qwen3_verify_shared_kv`, `xe2_ops_decode128`, and `qwen4_tree`; `1,084` unique kernels, `0 B` spill across `bmg_g21` & `bmg_g31`, `0/40` `.spv` declaring `OpCapability Float64`).
 > Run `./install.sh --install-bin` (or `bash kernels/build_all.sh` locally with `ocloc`) to install the `v0.17.0` kernel pack and rebuild `xe-serve`.
 
+<p align="center">
+  <img src="assets/v017-release-overview.png" alt="xe-serve v0.17.0 real-sampling 4K-256K scaling curves and 10-engine matrix" width="100%" />
+</p>
+<p align="center">
+  <img src="assets/v017-systems-breakthroughs.png" alt="xe-serve v0.17.0 systems, multi-GPU, KV hierarchy, Xe2 kernel, and 18-gate engineering breakthroughs" width="100%" />
+</p>
+
 ---
 
 ## 1. Map Your Hardware & Multi-GPU Topology First
@@ -67,7 +74,7 @@ For multi-family selection, load the narrowest skill:
 - **Qwen4 LoRA (`src/qwen4_lora.hpp`, `tools/collapse_qwen4_moe_lora.py`):** adds `mlp.moe_out` and `linear_attn.in_proj_{a,b}` (`13` modules total), rank up to `128`, exact `--lora-scale 0` (`ndiff = 0`), and `tools/collapse_qwen4_moe_lora.py`.
 - **Optional runtime WebP (`src/webp_dynload.hpp`, `#188`):** zero-compile-bloat RAII-guarded `dlopen("libwebp.so.7")` support for `RIFF....WEBP` images.
 - **19 merged community PRs:** `#99` (`ManifoldKV v2` + `--kv-quant manifold_s4d2b`), `#101` (hardware Xe2 BF16 RTNE + conflict-free `U_blk`), `#102` (fused HC `comb_norm_actq8`), `#110` (Gemma-4 `26B-A4B` Assistant MTP + XMX), `#114` (`--tp 2` batched DFlash-2), `#119` (literal `<tool_call>` tags inside JSON strings), `#121` (OpenAI stop-sequence logprob withholding), `#124` (isolated NVMe prefix cache locking & quota), `#126` (Inkling-2 XMX prefill & decode), `#134` (`--response-token-cache-mb`), `#145` (grouped `M=2..8` `XeBit3` XMX verify), `#146` (optional `qwen4_tree` dense-QSA `< 2051` 1-fork DFlash-2 verify with race-free fork indexer repair + PLE `mlock` warning), `#156` (parallel EXL3 compaction + `XE_I8_DEC_M4` / `XE_MOE_ROUTER_M4`), `#168` (`--repetition-guard` + `--max-generation-seconds`), `#176` (`--prefix-cache-system-map`), `#179` & `#180` (async worker Tier-2 prefix capture & BCS restore), `#194` (opt-in HTTP model unload/reload residency), and `#200` (DeepSeek-V4.1 MXFP4 pair unpacking).
-- **18 static gates (`G1–G8`), 10-engine `G5` parity matrix, zero-FP64 `.spv` gate, `-Os`/`-O2` PCH + optional CMake LTO, 11-object `.o` test cache, CI ASan/TSan `sanitizers`, and bounded `skills/` overhaul.**
+- **18 static gates (`G1–G8`), 10-engine `G5` parity matrix (`9/10` engines `7/7` with `0` waivers), zero-FP64 `.spv` gate, `-Os`/`-O2` PCH + optional CMake LTO, 11-object `.o` test cache, CI ASan/UBSan + TSan `sanitizers`, and `-54%` trimmed 15-skill agent pack (`skills/xe-serve-*/SKILL.md`, `10/10` model playbooks) + synced 38-file `skills/intel-xpu-inference-optimisation/` (`v1.1`).**
 
 ---
 

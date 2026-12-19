@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <queue>
 #include <sstream>
 #include <stdexcept>
@@ -1597,9 +1598,32 @@ struct Tokenizer::BpeWorkspace {
     std::vector<Node> nodes;
     std::vector<Cand> heap;
     std::string key_tmp;
-    // Piece memoization cache valid for the lifetime of the referenced string_view storage.
+    // Non-relocating chunked arena for piece_cache string_view keys so cached pieces remain valid
+    // across buffer clears/reallocations and multi-pass encode_spans_joined() calls.
+    static constexpr size_t kKeyBlockBytes = 16384;
+    std::vector<std::unique_ptr<char[]>> key_blocks;
+    size_t key_block_off = kKeyBlockBytes;
     std::unordered_map<std::string_view, std::pair<uint32_t, uint32_t>> piece_cache;
     std::vector<int32_t> cached_ids;
+
+    std::string_view intern_key(std::string_view s) {
+        if (s.empty()) return {};
+        if (s.size() > kKeyBlockBytes) {
+            auto blk = std::make_unique<char[]>(s.size());
+            std::memcpy(blk.get(), s.data(), s.size());
+            std::string_view sv(blk.get(), s.size());
+            key_blocks.push_back(std::move(blk));
+            return sv;
+        }
+        if (key_blocks.empty() || key_block_off + s.size() > kKeyBlockBytes) {
+            key_blocks.push_back(std::make_unique<char[]>(kKeyBlockBytes));
+            key_block_off = 0;
+        }
+        char* dst = key_blocks.back().get() + key_block_off;
+        std::memcpy(dst, s.data(), s.size());
+        key_block_off += s.size();
+        return std::string_view(dst, s.size());
+    }
 };
 
 void Tokenizer::run_bpe_nodes(BpeWorkspace& ws, std::vector<int32_t>& out) const {
@@ -1783,7 +1807,7 @@ void Tokenizer::encode_segment_tekken(std::string_view seg, BpeWorkspace& ws, st
                 const uint32_t off = (uint32_t)ws.cached_ids.size();
                 const uint32_t len = (uint32_t)(out.size() - before);
                 ws.cached_ids.insert(ws.cached_ids.end(), out.begin() + (ptrdiff_t)before, out.end());
-                ws.piece_cache.emplace(pc, std::pair<uint32_t, uint32_t>{off, len});
+                ws.piece_cache.emplace(ws.intern_key(pc), std::pair<uint32_t, uint32_t>{off, len});
             }
         } else {
             bpe_encode_tekken_piece(pc, ws, out);
@@ -1810,7 +1834,7 @@ void Tokenizer::encode_segment_bytelevel(std::string_view seg, BpeWorkspace& ws,
                 const uint32_t off = (uint32_t)ws.cached_ids.size();
                 const uint32_t len = (uint32_t)(out.size() - before);
                 ws.cached_ids.insert(ws.cached_ids.end(), out.begin() + (ptrdiff_t)before, out.end());
-                ws.piece_cache.emplace(pc, std::pair<uint32_t, uint32_t>{off, len});
+                ws.piece_cache.emplace(ws.intern_key(pc), std::pair<uint32_t, uint32_t>{off, len});
             }
         } else {
             bpe_encode_bytelevel_piece(pc, ws, out);

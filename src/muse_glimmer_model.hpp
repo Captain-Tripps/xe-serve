@@ -144,7 +144,8 @@ public:
     void dflash_reset();
     void dflash_ingest_last(int pos0, int n_rows, int row_offset = 0);
     void dflash_ingest_host_taps(int pos0, int n_rows,
-                                 const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host);
+                                 const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host,
+                                 int row_offset = 0);
     // Proposes K draft tokens after anchor_tok at anchor_pos.
     // On TP=2, both ranks call dflash_propose_shard() in parallel and the pipeline merges top-K unary candidates
     // before running the candidate selector walk via dflash_finish_selector().
@@ -263,6 +264,13 @@ public:
 
     const MuseGlimmerConfig& config() const;
     L0Runtime& primary_runtime() { return *runtimes_.at(0); }
+    uint64_t allocated_vram_bytes() const {
+        uint64_t sum = 0;
+        for (const auto& rt : runtimes_) {
+            if (rt) sum += rt->alloc_device_bytes_.load(std::memory_order_relaxed);
+        }
+        return sum;
+    }
     int max_seq_len() const;
     int num_stages() const { return (int)stages_.size(); }
     bool tp2() const { return tp_mode_; }

@@ -84,7 +84,8 @@ inline int nemotron_h_dflash_round_k(int k_max, int max_tokens, int n_gen, int m
 // choose each token with the call serial decode makes at that position (NemotronH: top-k, top-p from the GPU top-64
 // with a full-row fallback, or the full row; rows are bit-identical to serial steps, tests/test_nemotron_h_verify_gpu).
 inline bool dflash_sampled_needs_topk64(const std::string& model_type, float temperature, bool penalties, int top_k) {
-    if (model_type == "gemma4" || model_type == "gemma4_text" || model_type == "nemotron_h") return false;
+    if (model_type == "gemma4" || model_type == "gemma4_text" || model_type == "nemotron_h" ||
+        model_type == "muse_glimmer" || model_type == "muse_glimmer_text") return false;
     return temperature > 0.0f && !penalties && (top_k < 1 || top_k > 64);
 }
 

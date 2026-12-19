@@ -134,7 +134,7 @@ Every release number below follows our public measurement and quality gates in *
 | **Pro B50 / Pro B60 / B580 EXL3** | `VRAM-cap sim on B70` *(not native)*, `v0.15.0` | `Qwen4` EXL3 `4.17 / 3.65 / 3.17` | Pro B50 (`15.0 GiB`): `4.17` (`host 16`) **`92.97`/`123.49`**, `3.17` (`host 14`) **`95.03`/`125.24`** · Pro B60 (`22.8 GiB`): `4.17` **`124.53`/`175.21`** (`+0.51 GiB` KV), `3.65` **`125.10`/`181.47`** (`5.35 GiB` KV; the sim keeps B70 bandwidth, native B60 `#157` is `~26%` lower) · B580 (`11.2 GiB`): **`3.17` `94.32`/`122.13`** beats XeBit4.3 (`91.92`/`119.66`) in the sim only (native `#148`: tie serial, `-6.5%` MTP-K2); **`3.65` `89.51`/`110.57`** (`-40%` coding KL vs XeBit4.3) |
 
 <p align="center">
-  <img src="docs/assets/v015-release-overview.png" alt="xe-serve v0.15.0 native EXL3 release overview: 4K to 256K real-sampling scaling on 1x and 2x Arc Pro B70 plus all 6 supported architectures" width="100%" />
+  <img src="docs/assets/v017-release-overview.png" alt="xe-serve v0.17.0 release overview: 4K to 256K real-sampling scaling across Qwen4, Mistral 5 NemoChonk 95B, and Meta Muse Glimmer 1.5 30B plus all 10 supported model engines on Intel Arc Battlemage" width="100%" />
 </p>
 
 ---

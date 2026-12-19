@@ -42,6 +42,27 @@ def test_parse_cli_metrics() -> None:
     assert abs(m["avg_tok_per_step"] - 4.92) < 1e-6
     assert abs(m["decode_tps"] - 365.09) < 1e-6
 
+    muse_log = """
+[L0] Device 0: Intel(R) Graphics [0xe223] (pci=0xe223, ip=20.2.0, arch=bmg_g31, VRAM=30.30 GiB)
+[MuseGlimmer] gpu0[Intel(R) Graphics] layers=0..52 fmt=fractional_q4 kv=q4_global tp=0/2 weights=8.42GiB kv=1.96GiB dflash2=on
+[MuseGlimmer] gpu1[Intel(R) Graphics] layers=0..52 fmt=fractional_q4 kv=q4_global tp=1/2 weights=6.85GiB kv=1.96GiB dflash2=on
+[prefill] 4096 tokens (0 cached) in 1086.01 ms (3771.6 tok/s)
+
+[decode] 255 tokens (63 steps) in 2342.89 ms -> 108.84 tok/s
+[dflash-2] rounds=62 drafted=930 accepted=193 (20.8%, 4.06 tok/step) | dflash2(B=16,fmt=fractional_q4) calls=62 proposed=930
+"""
+    mm = rb.parse_cli_metrics(muse_log)
+    assert mm["prompt_tokens"] == 4096
+    assert abs(mm["prefill_tps"] - 3771.6) < 1e-6
+    assert mm["gen_tokens"] == 255
+    assert mm["decode_steps"] == 63
+    assert abs(mm["decode_tps"] - 108.84) < 1e-6
+    assert mm["spec_drafted"] == 930 and mm["spec_accepted"] == 193
+    assert abs(mm["accept_rate_pct"] - 20.8) < 1e-6
+    assert abs(mm["vram_weights_gib"] - 15.27) < 1e-6
+    assert abs(mm["vram_allocated_gib"] - 19.19) < 1e-6
+    assert mm["kv_mode"] == "q4_global"
+
 
 def test_estimate_qwen4_vram_capacity_b70() -> None:
     cap = rb.estimate_qwen4_vram_capacity(gpu_vram_gib=30.30, weights_gib=18.74)

@@ -334,8 +334,19 @@ static void test_profiles() {
         const auto& m2b = need(b580_2x, "muse-glimmer-15-30b-int4", "Muse 2x B580");
         const auto a2b = argv_of(m2b);
         check(m2b.fits && arg_of(a2b, "--tp") == "2" && arg_of(a2b, "--dflash-k") == "15" &&
-                  arg_of(a2b, "--kv-quant") == "int4" && arg_of(a2b, "--max-seq") == "1048576",
-              "Muse 2x B580: fits --tp 2 + DFlash-2 + int4 KV + 1M");
+                  arg_of(a2b, "--kv-quant") == "int4" && arg_of(a2b, "--max-seq") == "1048576" &&
+                  has(a2b, "--no-vision"),
+              "Muse 2x B580: fits --tp 2 + DFlash-2 + int4 KV + 1M + --no-vision");
+        LaunchOverrides bad_kv;
+        bad_kv.kv_quant = "int8";
+        bool rejected_i8 = false;
+        try { (void)argv_of(m2b, bad_kv); } catch (const std::invalid_argument&) { rejected_i8 = true; }
+        check(rejected_i8, "Muse Glimmer launcher rejects unsupported --kv-quant int8");
+
+        auto b570_3x = build_catalog(make_hw(3, 9.5, 0xE20C, 64.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
+        const auto& m3b = need(b570_3x, "muse-glimmer-15-30b-int4", "Muse 3x B570");
+        check(m3b.fits && arg_of(argv_of(m3b), "--kv-quant") == "int4" && m3b.vram_gb < 28.5,
+              "Muse 3x B570 (<36 GB total): switches to int4 KV so vram_gb fits total_vram");
 
         auto b70_2x = build_catalog(make_hw(2, 30.3, 0xE220, 64.0, 400.0, "nvme"), kModels, 8000, "127.0.0.1");
         const auto& m2x = need(b70_2x, "muse-glimmer-15-30b-int4", "Muse 2x B70");

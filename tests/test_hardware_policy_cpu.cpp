@@ -493,6 +493,23 @@ static void test_muse_glimmer_policy_and_doctor() {
         bool known_bf = false;
         const ModelProfile pbf = xe2::doctor::load_model_profile(f.model_dir.string(), rep.policy.topology.gpu, known_bf);
         check(known_bf && pbf.format == ModelFormat::Bf16 && !pbf.moe, "doctor load_model_profile detects Muse BF16 as dense");
+
+        // Official Meta INT4 schema: config.json keeps dtype=bfloat16 while packed_quant_config.json specifies fractional_q4.
+        write_file(f.model_dir / "config.json", "{\"model_type\": \"muse_glimmer\", \"dtype\": \"bfloat16\"}");
+        write_file(f.model_dir / "packed_quant_config.json",
+                   "{\"language_model\": {\"scheme\": \"fractional_q4 (gs=256)\"}}");
+        bool known_pq = false;
+        const ModelProfile ppq = xe2::doctor::load_model_profile(f.model_dir.string(), rep.policy.topology.gpu, known_pq);
+        check(known_pq && ppq.format == ModelFormat::Int4, "doctor detects packed_quant_config.json fractional_q4 as Int4");
+        fs::remove(f.model_dir / "packed_quant_config.json");
+
+        // Official NVFP4 schema: hf_quant_config.json specifies quantization.quant_algo = NVFP4.
+        write_file(f.model_dir / "hf_quant_config.json",
+                   "{\"producer\": {\"name\": \"modelopt\"}, \"quantization\": {\"quant_algo\": \"NVFP4\"}}");
+        bool known_hfq = false;
+        const ModelProfile phfq = xe2::doctor::load_model_profile(f.model_dir.string(), rep.policy.topology.gpu, known_hfq);
+        check(known_hfq && phfq.format == ModelFormat::Nvfp4, "doctor detects hf_quant_config.json NVFP4 as Nvfp4");
+        fs::remove(f.model_dir / "hf_quant_config.json");
     }
 }
 

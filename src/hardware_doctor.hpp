@@ -783,19 +783,22 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
     if (m.model_type.empty()) return m;
     known = true;
 
-    std::string quant;
-    std::string quant_fmt;
+    std::string quant, quant_fmt, quant_algo;
     auto inspect_quant_obj = [&](const JsonVal& q) {
         if (q.type != JsonVal::Object) return;
         if (quant.empty()) quant = str_of(q, "quant_method");
         if (quant.empty()) quant = str_of(q, "quant_type");
+        if (quant.empty() && q.has("language_model") && q.at("language_model").type == JsonVal::Object)
+            quant = str_of(q.at("language_model"), "scheme");
+        if (quant_algo.empty()) quant_algo = str_of(q, "quant_algo");
+        if (quant_algo.empty() && q.has("quantization") && q.at("quantization").type == JsonVal::Object)
+            quant_algo = str_of(q.at("quantization"), "quant_algo");
         if (quant_fmt.empty()) quant_fmt = str_of(q, "format");
     };
-    std::ifstream qf(fs::path(dir) / "quantization_config.json");
-    if (qf) {
-        std::stringstream qb;
-        qb << qf.rdbuf();
-        JsonVal q;
+    for (const char* qname : {"quantization_config.json", "packed_quant_config.json", "hf_quant_config.json"}) {
+        std::ifstream qf(fs::path(dir) / qname);
+        if (!qf) continue;
+        std::stringstream qb; qb << qf.rdbuf(); JsonVal q;
         if (JsonParser::try_parse_strict(qb.str(), q)) inspect_quant_obj(q);
     }
     if (cfg.has("quantization_config")) inspect_quant_obj(cfg.at("quantization_config"));
@@ -807,14 +810,16 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
     if (quant == "exl3") m.format = hwpolicy::ModelFormat::Exl3Mul1;
     else if (quant == "fp8") m.format = hwpolicy::ModelFormat::Fp8;
     else if (quant == "mxfp4") m.format = hwpolicy::ModelFormat::Mxfp4;
-    else if (quant == "nvfp4" || quant_fmt.find("nvfp4") != std::string::npos) m.format = hwpolicy::ModelFormat::Nvfp4;
-    else if (quant == "fractional_q4" || quant == "int4" || quant == "qat_int4" ||
+    else if (quant == "nvfp4" || quant_fmt.find("nvfp4") != std::string::npos ||
+             quant_algo.find("NVFP4") != std::string::npos || quant_algo.find("nvfp4") != std::string::npos)
+        m.format = hwpolicy::ModelFormat::Nvfp4;
+    else if (quant == "fractional_q4" || quant.rfind("fractional_q4 ", 0) == 0 || quant == "int4" || quant == "qat_int4" ||
              (quant == "compressed-tensors" &&
               (quant_fmt.find("int") != std::string::npos || quant_fmt.find("pack-quantized") != std::string::npos))) {
         m.format = hwpolicy::ModelFormat::Int4;
     } else if (eng == hwpolicy::Engine::Qwen4Moe) {
         m.format = hwpolicy::ModelFormat::XeBit;   // non-EXL3 Qwen4 checkpoints are XeBit
-    } else if (eng == hwpolicy::Engine::MuseGlimmer && quant.empty()) {
+    } else if (eng == hwpolicy::Engine::MuseGlimmer && quant.empty() && quant_algo.empty()) {
         std::string dt = str_of(cfg, "torch_dtype");
         if (dt.empty()) dt = str_of(cfg, "dtype");
         if (dt.empty() && cfg.has("text_config") && cfg.at("text_config").type == JsonVal::Object) {

@@ -1063,7 +1063,7 @@ struct MuseGlimmerModel::Impl {
         if (exl3_ready) return;
         mod_exl3     = rt->load_module(opt.kernel_dir, "qwen4_exl3");
         mod_exl3_128 = rt->load_module(opt.kernel_dir, "qwen4_exl3_decode128",
-                                       "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQ4E_DECODE128_ONLY");
+                                       "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DEXL3_DECODE128_ONLY");
         k_exl3_in_f16 = rt->get_kernel(mod_exl3_128, "exl3_input_had128_bf16");
         k_exl3_in_i8  = rt->get_kernel(mod_exl3_128, "exl3_input_had128_actq_g128");
         k_exl3_dense_dec[0] = rt->get_kernel(mod_exl3_128, "exl3_mul1_dense_dec_b4");
@@ -1094,7 +1094,8 @@ struct MuseGlimmerModel::Impl {
             exl3_prefill_dtype = parse_exl3_prefill_dtype(pd);
         }
         if (exl3_dp_enabled) {
-            exl3_dp = exl3_dp_load_kernels(*rt, opt.kernel_dir, /*want_int8=*/true, k_exl3_in_f16, k_exl3_in_i8);
+            exl3_dp = exl3_dp_load_kernels(*rt, opt.kernel_dir, /*want_int8=*/true, k_exl3_in_f16, k_exl3_in_i8,
+                                           exl3_prefill_dtype == Exl3PrefillDtype::Int4);
         }
         exl3_ready = true;
     }
@@ -1102,19 +1103,44 @@ struct MuseGlimmerModel::Impl {
     void ensure_scratch(int M) {
         if (M <= scratch_rows) return;
         const int cap = std::max(M, std::min(prefill_chunk_cap, std::max(64, M)));
-        if (scratch_rows > 0) {
-            // Re-alloc larger scratch if an unusually large batch arrives.
-            rt->sync();
-        }
         const int D = cfg.hidden_size;
         const int Q = hq_local * cfg.head_dim;
         const int KV = hkv_local * cfg.head_dim;
         const int I = inter_local;
         const int max_k = std::max({D, I, Q, df.loaded ? (int)df.cfg.target_layer_ids.size() * D : D});
+        if (scratch_rows > 0) {
+            // Re-alloc larger scratch if a batch exceeds the initial 256-row decode/verify allocation.
+            rt->sync();
+            const size_t old = (size_t)scratch_rows;
+            auto rel = [&](void*& p, size_t b) {
+                if (p) { rt->free_device(p, b); p = nullptr; }
+            };
+            rel(d_tok_ids, old * sizeof(int32_t));
+            rel(d_res,     old * (size_t)D * sizeof(uint16_t));
+            rel(d_h,       old * (size_t)D * sizeof(uint16_t));
+            rel(d_q,       old * (size_t)Q * sizeof(uint16_t));
+            rel(d_k,       old * (size_t)KV * sizeof(uint16_t));
+            rel(d_v,       old * (size_t)KV * sizeof(uint16_t));
+            rel(d_gate,    old * (size_t)Q * sizeof(uint16_t));
+            rel(d_qkvg,    old * (size_t)(2 * Q + 2 * KV) * sizeof(uint16_t));
+            rel(d_attn_o,  old * (size_t)Q * sizeof(uint16_t));
+            rel(d_sub_out, old * (size_t)D * sizeof(uint16_t));
+            rel(d_mlp_g,   old * (size_t)(2 * I) * sizeof(uint16_t));
+            d_mlp_u = nullptr;
+            rel(d_mlp_act, old * (size_t)I * sizeof(uint16_t));
+            rel(d_xi8,     old * (size_t)max_k * sizeof(int8_t));
+            rel(d_xsc,     old * sizeof(uint16_t));
+            rel(d_xgsum,   old * (size_t)(max_k / 256 + 1) * sizeof(float));
+            if (exl3_ready && exl3_dp_enabled) {
+                rel(exl3_dp_scratch.sx,   (size_t)(max_k / 128 + 1) * old * sizeof(float));
+                rel(exl3_dp_scratch.xhat, old * sizeof(float));
+            }
+        }
 
         d_tok_ids = rt->alloc_device((size_t)cap * sizeof(int32_t));
         const int need_tok_cap = std::max(opt.max_seq_len, cap);
         if (!h_tok_ids || h_tok_ids_cap < need_tok_cap) {
+            if (h_tok_ids) rt->free_host(h_tok_ids);
             h_tok_ids = static_cast<int*>(rt->alloc_host((size_t)need_tok_cap * sizeof(int32_t)));
             h_tok_ids_cap = need_tok_cap;
         }
@@ -1143,6 +1169,7 @@ struct MuseGlimmerModel::Impl {
         if (exl3_ready) {
             const size_t need_a = (size_t)cap * (size_t)max_k * sizeof(uint16_t);
             if (need_a > exl3_a_f16_bytes) {
+                if (d_exl3_a_f16) rt->free_device(d_exl3_a_f16, exl3_a_f16_bytes);
                 d_exl3_a_f16 = rt->alloc_device(need_a);
                 exl3_a_f16_bytes = need_a;
             }
@@ -1158,6 +1185,9 @@ struct MuseGlimmerModel::Impl {
 
         if (df.loaded && cap > df.max_tap_rows) {
             for (int t = 0; t < n_taps; ++t) {
+                if (df.d_taps[t]) {
+                    rt->free_device(df.d_taps[t], (size_t)df.max_tap_rows * (size_t)D * sizeof(uint16_t));
+                }
                 df.d_taps[t] = rt->alloc_device((size_t)cap * (size_t)D * sizeof(uint16_t));
             }
             df.max_tap_rows = cap;
@@ -1938,7 +1968,10 @@ struct MuseGlimmerModel::Impl {
         bool h_i8_valid = false; // tracks whether d_xi8/d_xsc/d_xgsum already hold quantized d_h
 
         for (size_t idx = 0; idx < layers.size(); ++idx) {
-            if (abort_fn && (*abort_fn) && (*abort_fn)()) return;
+            if (abort_fn && (*abort_fn) && (*abort_fn)()) {
+                rt->sync(); // drain in-flight h2d(d_tok_ids, h_tok_ids + start_pos) before caller reuses h_tok_ids
+                return;
+            }
             const auto& lw = layers[idx];
             const int l = lw.layer_idx;
 
@@ -2312,11 +2345,13 @@ struct MuseGlimmerModel::Impl {
     }
 
     void dflash_ingest_host_taps(int pos0, int n_rows,
-                                 const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host) {
+                                 const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host,
+                                 int row_offset = 0) {
         if (!df.loaded || n_rows <= 0) return;
+        if (row_offset < 0) throw std::runtime_error("MuseDFlash: negative row_offset");
         const int D = df.cfg.hidden_size;
         const size_t need = (size_t)n_rows * (size_t)D;
-        ensure_scratch(n_rows);
+        ensure_scratch(row_offset + n_rows);
         {
             L0Runtime::DmaUnwindGuard guard(*rt);
             for (const auto& kv : taps_host) {
@@ -2325,13 +2360,14 @@ struct MuseGlimmerModel::Impl {
                 if (kv.second.size() < need) {
                     throw std::runtime_error("MuseDFlash: host tap buffer too small");
                 }
-                rt->h2d(df.d_taps[slot], kv.second.data(), need * sizeof(uint16_t)); // h2d-batch-synced
+                void* dst = static_cast<uint8_t*>(df.d_taps[slot]) + (size_t)row_offset * (size_t)D * sizeof(uint16_t);
+                rt->h2d(dst, kv.second.data(), need * sizeof(uint16_t)); // h2d-batch-synced
             }
             rt->sync();
         }
-        df.last_tap_rows = n_rows;
-        df.last_tap_pos0 = pos0;
-        dflash_ingest_last(pos0, n_rows, 0);
+        df.last_tap_rows = row_offset + n_rows;
+        df.last_tap_pos0 = pos0 - row_offset;
+        dflash_ingest_last(pos0, n_rows, row_offset);
     }
 
     // Run the 5-layer DFlash-2 draft backbone + target lm_head (shard on TP=2) + selector hidden_projection.
@@ -2977,6 +3013,7 @@ void MuseGlimmerModel::rollback_kv(int keep_pos) {
 }
 
 void MuseGlimmerModel::reset_kv() {
+    if (rt_) rt_->sync(); // ensure any prior async prefill chunk h2d(h_tok_ids) completes before pos resets to 0
     auto& d = *impl_;
     d.cur_pos = 0;
     d.df.ctx_pos = 0;
@@ -2996,8 +3033,9 @@ void MuseGlimmerModel::dflash_ingest_last(int pos0, int n_rows, int row_offset) 
     impl_->dflash_ingest_last(pos0, n_rows, row_offset);
 }
 void MuseGlimmerModel::dflash_ingest_host_taps(int pos0, int n_rows,
-                                               const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host) {
-    impl_->dflash_ingest_host_taps(pos0, n_rows, taps_host);
+                                               const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host,
+                                               int row_offset) {
+    impl_->dflash_ingest_host_taps(pos0, n_rows, taps_host, row_offset);
 }
 
 void MuseGlimmerModel::dflash_propose_shard(int anchor_tok, int anchor_pos, int k,
@@ -3630,13 +3668,19 @@ int MuseGlimmerPipeline::prefill_from(const std::vector<int32_t>& prompt, int st
 
     // Standard chunked prefill (1x GPU, TP=2, or PP with DFlash-2 tap ingestion)
     for (int p = start_pos; p < total; p += step) {
-        if (abort_fn && abort_fn()) return -1;
+        if (abort_fn && abort_fn()) {
+            for (auto& rt : runtimes_) if (rt) rt->sync();
+            return -1;
+        }
         const int n = std::min(step, total - p);
         const bool is_last_chunk = (p + n >= total);
         std::vector<int32_t> slice(prompt.begin() + p, prompt.begin() + p + n);
         const bool do_skip = skip_output || !is_last_chunk;
         tok = forward(slice, p, do_skip ? nullptr : logits, false, do_skip, vision);
-        if (abort_fn && abort_fn()) return -1;
+        if (abort_fn && abort_fn()) {
+            for (auto& rt : runtimes_) if (rt) rt->sync();
+            return -1;
+        }
         if (capture_dflash && has_dflash()) {
             // Only the trailing sliding_window tokens of a long prompt need to be ingested into DFlash-2's SWA-2048 context!
             const int df_win = stages_.back()->has_dflash() ? config().sliding_window : 0;
@@ -3715,7 +3759,7 @@ void MuseGlimmerPipeline::dflash_ingest_committed(int pos0, int n_rows, int row_
                                                                         kv.second.begin() + (ptrdiff_t)(off + cnt)));
                 }
             }
-            stages_.back()->dflash_ingest_host_taps(pos0, n_rows, sliced);
+            stages_.back()->dflash_ingest_host_taps(pos0, n_rows, sliced, row_offset);
         } else {
             stages_.back()->dflash_ingest_last(pos0, n_rows, row_offset);
         }

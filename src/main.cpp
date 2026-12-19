@@ -7582,7 +7582,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             ++pos;
             ++steps;
             gen.push_back(tok);
-            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
+            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
     if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
@@ -7893,7 +7893,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
             ++pos;
             ++steps;
             gen.push_back(tok);
-            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
+            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
     if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
@@ -8160,7 +8160,7 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
             ++pos;
             ++steps;
             gen.push_back(tok);
-            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
+            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
         }
     }
     if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
@@ -8369,7 +8369,7 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             n_acc_prev = 1;
             ++pos;
             gen.push_back(tok);
-            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
+            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
         };
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
@@ -10671,8 +10671,8 @@ static int run_main(int argc, char** original_argv) {
         selected = std::move(glm_selected);
     }
 
-    if (pp_auto && !qwen4_moe_type && !moe_pp_family) {
-        std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3 and NemoChonk only)\n", model_type.c_str());
+    if (pp_auto && !qwen4_moe_type && !moe_pp_family && !muse_glimmer_type) {
+        std::fprintf(stderr, "[xe-serve] --pp auto: model_type=%s runs on one GPU (pipeline stages are Qwen4 MoE, DeepSeek-V4.1, GLM-5.3, NemoChonk and Muse Glimmer only)\n", model_type.c_str());
         pp_auto = false;
         pp_size = 1;
         selected = explicit_topology_ids.empty() ? choose_topology(1, false) : std::vector<int>{explicit_topology_ids.front()};
@@ -11288,6 +11288,8 @@ static int run_main(int argc, char** original_argv) {
             hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hc.model_family = model_type;
             hc.device_name = (pipe.tp2() ? "tp2 x" : "pipeline x") + std::to_string(pipe.num_stages());
+            hc.vram_gib = (double)pipe.allocated_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
+            hc.vram_bytes = [&pipe] { return pipe.allocated_vram_bytes(); };
             hc.max_seq = pipe.max_seq_len();
             hc.default_max_tokens = default_max_tokens;
             hc.compact_threshold = compact_threshold;

@@ -695,7 +695,7 @@ inline Recipe make_muse_glimmer_recipe(const HardwareState& hw) {
     r.id = "muse-glimmer-15-30b-int4";
     r.name = "Muse Glimmer 1.5 30B INT4";
     r.model_subdir = "Muse-Glimmer-1.5-30B-INT4";
-    r.kv_quant_options = {"bf16", "int8", "int4"};
+    r.kv_quant_options = {"bf16", "int4"};
     r.downloads.push_back({"model", "Muse-Glimmer-1.5-30B-INT4 (fractional_q4, gs=256)",
                            "meta-models/Muse-Glimmer-1.5-30B-INT4", "", {}, {}, r.model_subdir, kMuseInt4DiskGib, false});
 
@@ -715,7 +715,12 @@ inline Recipe make_muse_glimmer_recipe(const HardwareState& hw) {
         r.defaults.spec_mode = "none";
         r.defaults.spec_k = 0;
         r.defaults.max_seq = 1048576;
-        r.vram_gb = 29.0;
+        if (total_vram < 36.0) {
+            r.defaults.kv_quant = "int4";
+            r.vram_gb = 21.8;
+        } else {
+            r.vram_gb = 29.0;
+        }
         r.fits = total_vram >= 24.0;
         r.fit_note = r.fits
             ? "100% VRAM resident across " + std::to_string(hw.gpus) +
@@ -724,11 +729,14 @@ inline Recipe make_muse_glimmer_recipe(const HardwareState& hw) {
     } else if (hw.gpus == 2) {
         r.defaults.tp = 2;
         r.fixed_args = {"--tp", "2"};
+        if (hw.per_gpu_vram_gb < 15.0) {
+            r.fixed_args.push_back("--no-vision");
+        }
         add_dflash();
         r.defaults.max_seq = 1048576;
         if (total_vram < 36.0) {
             r.defaults.kv_quant = "int4";
-            r.vram_gb = 21.8;
+            r.vram_gb = hw.per_gpu_vram_gb < 15.0 ? 20.0 : 21.8;
         } else {
             r.vram_gb = 30.8;
         }
@@ -824,7 +832,7 @@ inline Recipe make_qwen38_recipe(const HardwareState& hw) {
     r.id = "qwen38-27b-exl3";
     r.family = "qwen3_hybrid";
     r.name = "Qwen3.8-27B EXL3";
-    r.subtitle = "Dense 27B hybrid · single GPU";
+    r.subtitle = "Dense 27B hybrid · single-GPU preset (CLI supports --tp 2)";
     r.badge = "Dense";
     r.model_subdir = "Qwen3.8-27B-exl3";
     r.downloads.push_back({"model", "Qwen3.8-27B EXL3 4.00 bpw", "turboderp/Qwen3.8-27B-exl3", "", {}, {},
@@ -837,8 +845,8 @@ inline Recipe make_qwen38_recipe(const HardwareState& hw) {
     r.speed_hint = "28.99 decode · 2,561 prefill at 4K (INT8 L2-Strip)";
     r.provenance = "Native 1x B70";
     r.fits = hw.per_gpu_vram_gb >= 20.0;
-    r.fit_note = r.fits ? "~15 GiB weights on one GPU." :
-        "Needs a 24-32 GB card: one GPU must hold ~15 GiB (--tp 2 / --pp are Qwen4 MoE only for this engine).";
+    r.fit_note = r.fits ? "~15 GiB weights on one GPU (or split across 2 GPUs via CLI --tp 2)." :
+        "Needs >= 20 GB per GPU for this single-GPU preset (~15 GiB weights; use CLI --tp 2 on 2x 12-16 GB cards).";
     return r;
 }
 
