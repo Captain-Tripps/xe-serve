@@ -1,8 +1,16 @@
-# Agent Upgrade Guide — `xe-serve v0.17.0-rc.1` (Pre-release)
+# Agent Upgrade Guide — `xe-serve v0.17.0-rc.2` (Pre-release)
 
-> **Pre-release channel (`v0.17.0-rc.1`):** Docker publishes only `ghcr.io/sergiiob/xe-serve:v0.17.0-rc.1` and does **not** move `:latest`.
-> **New 0-spill kernel pack required (`xe-serve-kernels-v0.17.0-rc.1.tar.gz`, SHA-256 `9401125ea52e2784f3f1bf0f83ac731b9b2562361425fe9d4c71b74559047e62`):** `111` required files (`37` required modules × `.spv`, `_bmg_g21.bin`, `_bmg_g31.bin`; `117` files total with optional `qwen3_verify_shared_kv` and `xe2_ops_decode128`; `0 B` spill on `bmg_g21` & `bmg_g31`, `50.2 MiB`), adding `muse_glimmer_ops` (`256-GRF`) and `muse_glimmer_ops_decode128` (`128-GRF`).
-> Run `./install.sh --install-bin` (or `bash kernels/build_all.sh` locally with `ocloc`) to install the updated `v0.17.0-rc.1` kernel pack alongside **Meta Muse Glimmer 1.5 (`30B`)** and **Nemotron-Labs-Cascade-3-30B-A3B** native tool calling.
+> **Pre-release channel (`v0.17.0-rc.2`):** Binary-only pre-release — **reuses the exact `v0.17.0-rc.1` 0-spill kernel pack** (`xe-serve-kernels-v0.17.0-rc.1.tar.gz`, SHA-256 `9401125ea52e2784f3f1bf0f83ac731b9b2562361425fe9d4c71b74559047e62`, `111` required / `117` total files, `0 B` spill on `bmg_g21` & `bmg_g31`, `50.2 MiB`). Docker publishes only `ghcr.io/sergiiob/xe-serve:v0.17.0-rc.2` and does **not** move `:latest`.
+> Run `./install.sh --install-bin` to rebuild `xe-serve` (automatically reuses existing `v0.17.0-rc.1` kernels on disk when present, or downloads the `v0.17.0-rc.1` pack on a fresh install).
+
+---
+
+## What Changed in `v0.17.0-rc.2` (over `v0.17.0-rc.1`)
+
+- **Qwen4 `--tp 2` / `--pp` cold-cache shared-context load fix (`src/qwen4_model.cpp`):** Constructed `Qwen4TPGroup` ranks and `Qwen4PPGroup` stages sequentially on the shared Level-Zero `ze_context_handle_t` (with full CPU worker threads per rank for EXL3 super-tile packing), eliminating an intermittent cold-disk lockstep race (`non-finite INT8 prefill collective input on rank 1 (err=2)` / `first_tok=0` `!!!!`) reproduced 5/5 times before the fix and verified 3/3 clean after page-cache eviction.
+- **Muse Glimmer 1.5 ATEM tool-name normalization (`src/tokenizer.cpp`, `tests/test_muse_glimmer_cpu.cpp`):** Normalizes redundant model-emitted namespace prefixes (`read.read` -> `read`, `bash.bash` -> `bash`, `functions.read` -> `read`, `tools.edit` -> `edit`, `default.bash` -> `bash`) strictly against the request's declared tool allowlist while preserving exact dotted tool names (`mcp.read`) and leaving unknown namespaces (`other.read`) untouched.
+- **Live-verified Muse Glimmer 1.5 EXL3 (`mul1`) + BF16 50L Vision + EXL3 `DFlash-2`:** Verified `aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw` (`15.18 GiB` LLM + `3.58 GiB` unquantized BF16 50L Vision) paired with `SharkQuant/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw` (`1.55 GiB`) live on `1×` and `2× Arc Pro B70 --tp 2` with `63/63` bit-exact `ndiff = 0` greedy parity.
+- **`Nemotron-Labs-Cascade-3-30B-A3B` stream-quantizer support (`tools/quantize_nemotron_h_xebit4.py`, `tests/test_quantize_nemotron_h_xebit4.py`):** Added `hybrid_override_pattern` (`M`/`E`/`*`) fallback when `layers_block_type` is absent so `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` converts directly from Hugging Face (`hf://...@<sha>`) without storing BF16 shards on disk.
 
 ---
 
@@ -59,37 +67,39 @@ xe-serve serve --model ~/models/Muse-Glimmer-1.5-30B-INT4 \
   --dflash-model ~/models/Muse-Glimmer-1.5-30B-INT4-assistant --dflash-k 11 \
   --pp auto --kv-quant int4 --max-seq 262144 --port 8000
 
-# Community EXL3 (mul1) 5.0bpw target + EXL3 DFlash-2 assistant (text-only; vision auto-disabled cleanly):
-xe-serve serve --model ~/models/Muse-Glimmer-1.5-30B-EXL3-5.0bpw \
-  --dflash-model ~/models/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw --dflash-k 11 \
-  --kv-quant int4 --max-seq 131072 --port 8000
+# Community EXL3 (mul1) 4.0bpw with full BF16 50L Vision + EXL3 DFlash-2 assistant (live-verified on 1x & 2x B70):
+hf download aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw --local-dir ~/models/Muse-Glimmer-1.5-30B-EXL3-4.0bpw
+hf download SharkQuant/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw --local-dir ~/models/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw
+xe-serve serve --model ~/models/Muse-Glimmer-1.5-30B-EXL3-4.0bpw \
+  --dflash-model ~/models/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw --dflash-k 15 \
+  --tp 2 --kv-quant int4 --max-seq 262144 --port 8000
 ```
 
 ### 2. Native `Nemotron-Labs-Cascade-3-30B-A3B` XML Tool Calling & Multi-Turn Template
 - Added full native `<tool_call><function=name><parameter=k>v</parameter></function></tool_call>` and `<tool_response>` rendering and streaming/non-streaming parsing across **OpenAI Chat**, **Anthropic `/v1/messages`**, and **OpenAI `/v1/responses`** (`src/tokenizer.cpp`, `src/nemotron_h_config.hpp`, `src/http_server.cpp`), verified token-for-token against the official `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` `chat_template.jinja` (`tests/test_nemotron_h_cascade3_tokenizer.py`, `tests/test_http_boundary_cpu.cpp`).
-- Runs directly on our existing `Nemotron-H` EXL3 (`mul1`) + XeBit4 Mamba-2 + MoE + `DFlash` XMX engine with zero new kernels required.
+- Runs directly on our existing `Nemotron-H` EXL3 (`mul1`) + XeBit4 Mamba-2 + MoE + `DFlash` XMX engine with zero new kernels required. Stream-quantize straight from Hugging Face with `python3 tools/quantize_nemotron_h_xebit4.py quantize hf://nvidia/Nemotron-Labs-Cascade-3-30B-A3B@<commit-sha> ~/models/Nemotron-Labs-Cascade-3-30B-A3B-XeBit4`.
 
 ---
 
-## 3. Upgrade Steps (`v0.16.1` -> `v0.17.0-rc.1`)
+## 3. Upgrade Steps (`v0.16.1` / `v0.17.0-rc.1` -> `v0.17.0-rc.2`)
 
 ```bash
 cd xe-serve
 git fetch --tags
-git checkout v0.17.0-rc.1
-./install.sh --install-bin          # installs v0.17.0-rc.1 kernel pack (incl. muse_glimmer_ops) & builds xe-serve
-xe-serve --version                  # verify 0.17.0-rc.1
+git checkout v0.17.0-rc.2
+./install.sh --install-bin          # reuses v0.17.0-rc.1 kernel pack (or downloads it) & builds xe-serve
+xe-serve --version                  # verify 0.17.0-rc.2
 ```
 
 Docker (pre-release tag only — does not move `:latest`):
 ```bash
-docker pull ghcr.io/sergiiob/xe-serve:v0.17.0-rc.1
+docker pull ghcr.io/sergiiob/xe-serve:v0.17.0-rc.2
 ```
 
 ---
 
 ## 4. Verify & Optional Community Benchmark Report
 
-1. Confirm `/v1/capabilities` reports `"version": "0.17.0-rc.1"` and `"prefix_cache": true`, and `GET /v1/models` reports `"input_modalities": ["text", "image"]` on Muse Glimmer 1.5.
+1. Confirm `/v1/capabilities` reports `"version": "0.17.0-rc.2"` and `"prefix_cache": true`, and `GET /v1/models` reports `"input_modalities": ["text", "image"]` on Muse Glimmer 1.5.
 2. Send two multi-turn requests (or a multimodal image + text prompt) and verify Turn 2 reports `prompt_tokens_details.cached_tokens > 0`.
 3. **Optional (ask the user first — never auto-upload):** share your native B570 / B580 / Pro B50 / Pro B60 / Pro B65 / Pro B70 / EXL3 real-sampling results via `python3 tools/xe_release_bench.py report` and the [Native Hardware Benchmark template](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml), or request a new architecture with the [Model Request template](https://github.com/SergiioB/xe-serve/issues/new?template=model-request.yml).

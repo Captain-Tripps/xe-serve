@@ -4967,6 +4967,27 @@ bool parse_muse_atem_block(std::string_view block_inner,
         const std::unordered_map<std::string, std::string>* param_types = nullptr;
         if (schemas) {
             auto sit = schemas->find(fn_name);
+            if (sit == schemas->end()) {
+                // Muse Glimmer occasionally emits Harmony/ATEM namespace-qualified names
+                // like "functions.read", "tools.edit", "default.bash", or duplicated
+                // "read.read" / "bash.bash" even when tools are declared unqualified.
+                // Normalize ONLY when the exact name is undeclared and the stripped leaf
+                // matches an explicitly declared tool in `schemas`.
+                const size_t dot = fn_name.find('.');
+                if (dot != std::string::npos && dot > 0 && dot + 1 < fn_name.size() &&
+                    fn_name.find('.', dot + 1) == std::string::npos) {
+                    const std::string_view ns(fn_name.data(), dot);
+                    const std::string leaf = fn_name.substr(dot + 1);
+                    const bool known_ns = (ns == "functions" || ns == "tools" || ns == "default" || ns == leaf);
+                    if (known_ns) {
+                        auto lit = schemas->find(leaf);
+                        if (lit != schemas->end()) {
+                            fn_name = leaf;
+                            sit = lit;
+                        }
+                    }
+                }
+            }
             if (sit != schemas->end()) param_types = &sit->second;
         }
 

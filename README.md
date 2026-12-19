@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/SergiioB/xe-serve/releases/latest"><img src="https://img.shields.io/github/v/release/SergiioB/xe-serve?style=flat-square&color=0EA5E9" alt="Latest Release" /></a>
-  <a href="docs/AGENT-UPGRADE-v0.17.0.md"><img src="https://img.shields.io/badge/upgrade-v0.17.0--rc.1%20Guide-6366F1?style=flat-square" alt="v0.17.0-rc.1 Upgrade Guide" /></a>
+  <a href="docs/AGENT-UPGRADE-v0.17.0.md"><img src="https://img.shields.io/badge/upgrade-v0.17.0--rc.2%20Guide-6366F1?style=flat-square" alt="v0.17.0-rc.2 Upgrade Guide" /></a>
   <a href="docs/HARDWARE-SETUP-GUIDE.md"><img src="https://img.shields.io/badge/setup-Hardware%20Guide%20(B570%E2%86%92B70)-10B981?style=flat-square" alt="Hardware Setup Guide" /></a>
   <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/benchmarks-Verified%20Receipts-2563EB?style=flat-square" alt="Verified Benchmarks" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Keep%20a%20Changelog-1E3A5F?style=flat-square" alt="Changelog" /></a>
@@ -163,6 +163,6 @@ Inspect `hardware_report.md` and paste it into **[Native Hardware Benchmark Repo
 
 ## Documentation, Community & License
 
-- **[Upgrade Guide (`v0.17.0-rc.1`)](docs/AGENT-UPGRADE-v0.17.0.md)** · **[EXL3 Conversion Guide](docs/EXL3-CONVERSION-GUIDE.md)** · **[Hardware Setup Guide](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI Reference](docs/CLI-REFERENCE.md)** · **[Benchmarks](docs/BENCHMARKS.md)** · **[Release Conditions](docs/RELEASE-CONDITIONS.md)** · **[Quantization Tiers](docs/QUANTIZATION-TIERS.md)** · **[Quantizing Models](docs/QUANTIZING-MODELS.md)** · **[Drafting Architecture](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia Multi-PC & Enterprise](docs/CASCADIA.md)** · **[Changelog](CHANGELOG.md)**
+- **[Upgrade Guide (`v0.17.0-rc.2`)](docs/AGENT-UPGRADE-v0.17.0.md)** · **[EXL3 Conversion Guide](docs/EXL3-CONVERSION-GUIDE.md)** · **[Hardware Setup Guide](docs/HARDWARE-SETUP-GUIDE.md)** · **[CLI Reference](docs/CLI-REFERENCE.md)** · **[Benchmarks](docs/BENCHMARKS.md)** · **[Release Conditions](docs/RELEASE-CONDITIONS.md)** · **[Quantization Tiers](docs/QUANTIZATION-TIERS.md)** · **[Quantizing Models](docs/QUANTIZING-MODELS.md)** · **[Drafting Architecture](docs/DRAFTING-ARCHITECTURE.md)** · **[Cascadia Multi-PC & Enterprise](docs/CASCADIA.md)** · **[Changelog](CHANGELOG.md)**
 - **Community & Support:** [Discord](https://discord.gg/VvJ5urCfva) · [Ko-fi](https://ko-fi.com/sergiiobs) · [b70-launcher GUI](https://github.com/SergiioB/b70-launcher)
 - **License:** [Apache-2.0](LICENSE) — preserve [`NOTICE`](NOTICE) and cite via [`CITATION.cff`](CITATION.cff).

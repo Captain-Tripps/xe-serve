@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [0.17.0-rc.2] - 2026-12-19
+
+> **Pre-release (`v0.17.0-rc.2`): Binary-only stability & EXL3/tool-calling hardening — reuses the exact `v0.17.0-rc.1` 0-spill kernel pack** (`xe-serve-kernels-v0.17.0-rc.1.tar.gz`, SHA-256 `9401125ea52e2784f3f1bf0f83ac731b9b2562361425fe9d4c71b74559047e62`, zero `.cl` changes). Docker publishes only `:v0.17.0-rc.2` (never moves `:latest`). Upgrade steps: [`docs/AGENT-UPGRADE-v0.17.0.md`](docs/AGENT-UPGRADE-v0.17.0.md).
+
+### Fixed
+- **Qwen4 `--tp 2` & `--pp` cold-cache shared-context load race (`src/qwen4_model.cpp`):** Constructed `Qwen4TPGroup` ranks and `Qwen4PPGroup` stages sequentially on the shared Level-Zero `ze_context_handle_t` (with full per-rank CPU worker threads for EXL3 super-tile packing), eliminating an intermittent cold-disk lockstep race that corrupted rank-1 state (`non-finite INT8 prefill collective input on rank 1 (err=2)` / `first_tok=0` `!!!!`) across P2P and host-USM modes (5/5 cold-cache failures before fix -> 3/3 clean after page-cache eviction).
+- **Muse Glimmer 1.5 ATEM tool-name normalization (`src/tokenizer.cpp`, `tests/test_muse_glimmer_cpu.cpp`):** Normalized redundant namespace prefixes emitted by Muse ATEM tool blocks (`read.read` -> `read`, `bash.bash` -> `bash`, `functions.read` -> `read`, `tools.edit` -> `edit`, `default.bash` -> `bash`) strictly against the request's declared tool allowlist while preserving exact dotted tool names (`mcp.read`) and leaving undeclared namespaces (`other.read`) untouched.
+- **`Nemotron-Labs-Cascade-3-30B-A3B` stream-quantizer support (`tools/quantize_nemotron_h_xebit4.py`, `tests/test_quantize_nemotron_h_xebit4.py`):** Added `hybrid_override_pattern` (`M`/`E`/`*`) fallback when `layers_block_type` is absent so `nvidia/Nemotron-Labs-Cascade-3-30B-A3B` stream-quantizes directly from Hugging Face (`hf://...@<sha>`) without storing BF16 shards on disk.
+
+### Verified
+- **Muse Glimmer 1.5 EXL3 (`mul1`) + native BF16 50L Vision + EXL3 `DFlash-2` live on silicon:** Verified `aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw` (`15.18 GiB` LLM + `3.58 GiB` unquantized BF16 50L Vision) paired with `SharkQuant/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw` (`1.55 GiB`) on `1×` and `2× Arc Pro B70 --tp 2` (`63/63` bit-exact `ndiff = 0` greedy parity on both `1×` and `2× --tp 2`, `16.73 GiB` weights on `1×`, `10.40 GiB/GPU` on `2× --tp 2`).
+
+---
+
 ## [0.17.0-rc.1] - 2026-12-19
 
 > **Pre-release (`v0.17.0-rc.1`): Native Meta Muse Glimmer 1.5 (`30B` dense hybrid SWA/Global-NoPE + native 50L GPU Vision + `DFlash-2 K=15` + `1M` Q4 KV + EXL3 `mul1` + `--tp 2` / `--pp auto`) & native `Nemotron-Labs-Cascade-3-30B-A3B` XML tool calling — new 0-spill kernel pack required.** `v0.17.0-rc.1` ships `xe-serve-kernels-v0.17.0-rc.1.tar.gz`, SHA-256 `9401125ea52e2784f3f1bf0f83ac731b9b2562361425fe9d4c71b74559047e62`: `111` required files (`37` required modules × `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; `117` files total with optional `qwen3_verify_shared_kv` and `xe2_ops_decode128`; `0 B` spill on `bmg_g21` and `bmg_g31`, `50.2 MiB`), adding `muse_glimmer_ops` (`256-GRF`) and `muse_glimmer_ops_decode128` (`128-GRF`). Docker publishes only `:v0.17.0-rc.1` (never moves `:latest`). Upgrade steps: [`docs/AGENT-UPGRADE-v0.17.0.md`](docs/AGENT-UPGRADE-v0.17.0.md). Every speed figure below uses real model-card sampling (`T=1.0, P=0.95, K=64`) unless it says `ndiff`.

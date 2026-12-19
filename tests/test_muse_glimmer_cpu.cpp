@@ -934,6 +934,33 @@ void test_muse_reasoning_splitter_and_atem_parser() {
         assert(p2.calls[0].arguments_json == "{\"a\\\"b\":\"line1\\nline2\\n\",\"flag\":true}");
     }
 
+    // ATEM namespace normalization against declared schemas (read.read, functions.read, tools.edit, default.bash)
+    {
+        xe2::MuseAtemSchemaMap schemas;
+        schemas["read"]["path"] = "string";
+        schemas["bash"]["command"] = "string";
+        schemas["edit"]["line"] = "integer";
+        schemas["mcp.read"]["path"] = "string"; // exact dotted name stays untouched
+
+        const auto out = xe2::parse_muse_atem_text(
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"read.read\"><atem:parameter name=\"path\">a.py</atem:parameter></atem:invoke>\n"
+            "<atem:invoke name=\"functions.read\"><atem:parameter name=\"path\">b.py</atem:parameter></atem:invoke>\n"
+            "<atem:invoke name=\"tools.edit\"><atem:parameter name=\"line\">42</atem:parameter></atem:invoke>\n"
+            "<atem:invoke name=\"default.bash\"><atem:parameter name=\"command\">ls</atem:parameter></atem:invoke>\n"
+            "<atem:invoke name=\"mcp.read\"><atem:parameter name=\"path\">c.py</atem:parameter></atem:invoke>\n"
+            "<atem:invoke name=\"other.read\"><atem:parameter name=\"path\">d.py</atem:parameter></atem:invoke>\n"
+            "</atem:function_calls>",
+            &schemas);
+        assert(out.calls.size() == 6);
+        assert(out.calls[0].name == "read" && out.calls[0].arguments_json == R"({"path":"a.py"})");
+        assert(out.calls[1].name == "read" && out.calls[1].arguments_json == R"({"path":"b.py"})");
+        assert(out.calls[2].name == "edit" && out.calls[2].arguments_json == R"({"line":42})");
+        assert(out.calls[3].name == "bash" && out.calls[3].arguments_json == R"({"command":"ls"})");
+        assert(out.calls[4].name == "mcp.read");   // exact match preserved
+        assert(out.calls[5].name == "other.read"); // unknown namespace NOT stripped
+    }
+
     std::filesystem::remove_all(tok_dir);
 }
 
