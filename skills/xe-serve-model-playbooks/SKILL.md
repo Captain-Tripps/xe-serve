@@ -1,30 +1,22 @@
 ---
 name: xe-serve-model-playbooks
-description: Routing index for focused per-model xe-serve playbooks across all 9 supported model families. Load only the row for the checkpoint/architecture in front of you plus the matching subsystem skill.
+description: Use when optimizing, debugging, or configuring a specific model family (Large MoE 100B-1T+, Qwen4-35B/27B/180B, Mistral 5 NemoChonk, DeepSeek-V4.1, GLM-5.3, Gemma-4, LFM3, GPT-OSS). Index to focused per-model playbooks.
 ---
 
 # Per-model focused playbooks
 
-Load **only** the row for the architecture in front of you, then pair it with the relevant cross-cutting skill: `xe-serve-xe2-xmx-playbooks` (roofline/XMX), `xe-serve-quantization-and-moe-offload` (formats/residency), `xe-serve-kv-and-prefix-cache` (KV/state), `xe-serve-multi-gpu-and-graphs` (TP/PP/EP/graphs), or `xe-serve-rig-advisor` (card × RAM × storage recipes).
+Load **only** the playbook matching your checkpoint (`config.json` `model_type` or NemoChonk `params.json`), paired with the relevant subsystem skill (`xe-serve-xe2-xmx-playbooks`, `xe-serve-quantization-and-moe-offload`, `xe-serve-kv-and-prefix-cache`, `xe-serve-multi-gpu-and-graphs`, or `xe-serve-rig-advisor`).
 
-## Routing table
-
-| Model family / variant | Focused playbook | Use when |
+| Model family / variant | Focused playbook | Load when working on |
 |---|---|---|
-| **Large MoE Shared Playbook (`100B–1T+`)** | `large-moe-shared.md` | **Read FIRST for any large MoE**: 7 shared Day-0 Xe2 pillars (exclusive 3-tier slab, BCS overlap, GPU EXL3 repack, 5-launch batched slab MoE, grouped prefill, 128-GRF, `1× → N×` `--pp auto`) + cross-architecture matrix |
-| **Qwen4-35B-A3B** (MoE + GDN/QSA + PLE + Vision) | `qwen4/35b-a3b.md` | EXL3/XeBit, `1207` MTP / DFlash-2 / Glimpse v1, `1M` `k8v4`, `--tp 2` / `--pp auto`, small-card expert offload |
-| **Qwen4-27B / Qwen3.8-180B** (`qwen4_exp` dense/hybrid) | `qwen4/27b.md` | Dense bring-up, EXL3 L2-Strip prefill, KV/VRAM fit, `--tp 2` on `180B` |
-| **Mistral 5 / NemoChonk** (`Nano 95B` & `Flash 422B` MXFP4) | `mistral/nemochonk.md` | GDP `H=3` + DSA Sparse MQA (`528 B` FP8 KV, `1M`), 3-stream Wide Residual, Shortcut Latent MXFP4, Depth-3 MoE MTP, Tekken v15, `--tp 2` / N-stage `--pp auto` |
-| **DeepSeek-V4.1-Flash** (`763B 1214` / `748B 1017`) | `deepseek/v41-flash.md` | CED/YOCO, shared KV, matching Engram shards, EXL3/FP8, DSpark `--dspark 5`, `--pp auto` / `--ep 2`, `io_uring` `PRE_COLD` |
-| **Z.AI GLM-5.3-Flash** (`318B` `Glm5Next`) | `glm/glm53-flash.md` | KDA + absorbed MLA sparse attention, Sinkhorn HC, Compact Arena, Layer-45 MTP `--mtp-k 2` + SoloSpec, `--pp auto` / `--ep 2` |
-| **Gemma-4** (`E4B` / `12B` / `26B-A4B` / `31B`) | `gemma4/gemma4.md` | Dense/MoE Gemma, shared-KV dtype, FP16 L2-Strip auto, DFlash/MTP, `gemma4_t2_v1` COW prefix cache |
-| **LiquidAI LFM3** (`1.7B`+) | `lfm/lfm3.md` | Conv/sliding/full cadence, sandwich RMSNorm, sigmoid gates, XMX prefill |
-| **OpenAI GPT-OSS** (`20B` / `120B`) | `gpt-oss/gpt-oss.md` | MXFP4, learned attention sinks, YaRN, Harmony tools |
-| **NemotronH `30B-A3B` · Llama-3.1/3.3 · Inkling-2** | `xe-serve-architecture` + `xe-serve-rig-advisor` | Mamba-2 + `serve --dflash` (keep `add_rmsnorm_bf16` order), dense `d128` INT8 KV / EXL3 L2-Strip, NVFP4/MXFP8 + DSpark |
+| **Large MoE Shared (`100B–1T+`)** | `large-moe-shared.md` | **Read FIRST for any `> VRAM` MoE:** 7 Day-0 Xe2 pillars (exclusive 3-tier slab, BCS wave split, GPU EXL3 repack, 5-launch slab MoE, grouped prefill, `128-GRF`, `1× → N×` `--pp auto`/`--ep 2`) |
+| **Qwen4-35B-A3B** | `qwen4/35b-a3b.md` | `hc_count=4` + GDN/QSA + PLE + Vision/WebP + 13-mod/r128 LoRA + `1207` MTP / DFlash-2 / Glimpse / `qwen4_tree` + `1M` `k8v4` + `--tp 2`/`--pp auto` |
+| **Qwen4-27B / Qwen3.8-180B** (`qwen4_exp`) | `qwen4/27b.md` | Dense/hybrid bring-up, EXL3 L2-Strip prefill, KV/VRAM fit, `180B` `--tp 2` |
+| **Mistral 5 / NemoChonk** (`95B` & `422B`) | `mistral/nemochonk.md` | GDP `H=3` + DSA Sparse MQA (`528 B` FP8 KV, `1M`), Wide Residual `R=3`, Shortcut Latent MXFP4, Depth-3 MTP, Tekken v15, `--tp 2`/`--pp auto`/`--ep 2` |
+| **DeepSeek-V4.1-Flash** (`763B` / `748B`) | `deepseek/v41-flash.md` | CED/YOCO, shared KV, matching `1214`/`1017` Engram, EXL3/FP8/MXFP4, `--dspark 5`, `io_uring` `PRE_COLD`, `--pp auto`/`--ep 2`, `LineagePrefixCache` |
+| **Z.AI GLM-5.3-Flash** (`318B` `Glm5Next`) | `glm/glm53-flash.md` | 34 KDA + 11 absorbed MLA, Sinkhorn HC, Compact Arena, Layer-45 MTP `--mtp-k 2` + SoloSpec, P2P `--pp auto`/`--ep 2`, `LineagePrefixCache` |
+| **Gemma-4** (`E2B/E4B/12B/26B/31B`) | `gemma4/gemma4.md` | Shared-KV dtype, exact FP16 L2-Strip auto (`12B`), DFlash + `26B-A4B` Assistant MTP, `gemma4_t2_v1` COW cache, single-sync top-K replay |
+| **LiquidAI LFM3** / **OpenAI GPT-OSS** | `lfm/lfm3.md` · `gpt-oss/gpt-oss.md` | LFM3 conv/sliding/full + sandwich RMSNorm + head gates; GPT-OSS MXFP4 + learned sinks + YaRN + Harmony tools |
+| **NemotronH `30B` · Llama · Inkling-2** | `xe-serve-architecture` + `xe-serve-rig-advisor` | Mamba-2 + `serve --dflash` / SSM `LineagePrefixCache`; dense `d128` INT8 KV + `DenseBatchScheduler`; NVFP4/MXFP8 XMX + DSpark |
 
-## Reading discipline
-
-1. Confirm `config.json` `model_type` (or `params.json` for NemoChonk), layer schedule, and declared quant before applying any recipe.
-2. Treat every speed number inside a focused playbook as scoped to its stated hardware/model/sampling tuple — never generalize it without re-measuring.
-3. Verify any named kernel, flag, or env var exists in the current checkout before relying on it (distinguish **Shipped** vs **Roofline law**).
-4. Keep this index shallow: add new families as one focused file plus one routing row.
+Treat every speed number inside a playbook as scoped to its stated hardware/quant/sampling tuple, and verify flags/kernels in `src/` before citing them.

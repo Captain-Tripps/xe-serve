@@ -1,67 +1,41 @@
 ---
 name: xe-serve-serving-and-protocols
-description: Contributor guide to xe-serve HTTP serving and API protocols across all 9 families: OpenAI Chat/Completions, Anthropic Messages, Responses API, Tekken v15/DSML/ChatML/Gemma tools (#203), thinking budgets/cues, batch schedulers, GpuRequestGate, 15s SSE keep-alive/anti-408, structured output, and telemetry.
+description: Use when touching HTTP serving, OpenAI Chat/Responses, Anthropic Messages, tool calling (#203/#119), reasoning splitters/thinking budgets, structured JSON grammar, Qwen4/Dense batch schedulers, GpuRequestGate, or /metrics.
 ---
 
 # xe-serve serving and protocols
 
-All protocols converge into one validated pipeline (`prepare_openai_request` → `run_generation` in `src/http_server.cpp`). Protocols differ only in wire encoding — never fork tokenization, sampling, reasoning, tool parsing, structured output, or prefix caching per endpoint.
+> **Jump:** §1 Surface map · §2 Anti-`408`, SSE, `SIGTERM` & schedulers · §3 Reasoning & thinking budgets · §4 Whole tool calling (`#203`/`#119`) · §5 Zero-alloc hot path & telemetry
+
+All HTTP endpoints converge into **`prepare_openai_request` → `run_generation`** (`src/http_server.cpp`) — never fork tokenization, sampling, reasoning, tool parsing, structured output, or prefix caching per protocol.
 
 ## 1. Surface & file map
 
-| Surface | Files | Notes |
+| Surface | Primary files | Key contracts |
 |---|---|---|
-| OpenAI APIs & discovery | `src/http_server.{hpp,cpp}` | `/v1/chat/completions`, `/v1/completions`, `/tokenize`, `/detokenize`, `/v1/models` (`#182` `meta.n_ctx` / modalities), `/v1/capabilities` (schema `v1`), reserved `501` `POST /v1/sessions/{id}/branches`, `/health`, `/metrics`. |
-| Anthropic Messages | `src/anthropic_api.hpp` | `/v1/messages`, `/v1/messages/count_tokens` (`toolu_` IDs, FNV-1a thinking signatures, `cache_control` breakpoints). |
-| OpenAI Responses | `src/responses_api.hpp`, `src/response_history.hpp` | Socket-free adapter, bounded in-memory `store: true` / `previous_response_id` history (`404`/`413`/`503`). |
-| Tools & reasoning | `src/proto_common.hpp`, `src/gemma_tool_format.hpp`, `src/tokenizer.{hpp,cpp}` | Incremental `ToolCallStreamParser`, `ReasoningSplitter`, `PromptReasoning`, `partial_tag_suffix`. |
-| Thinking budgets | `src/thinking_budget.hpp` | `--thinking-token-budget` + `--thinking-budget-message default|<text>|none` (and JSON aliases). |
-| Structured output | `src/structured_output.{hpp,cpp}`, `src/structured_speculative.hpp` | Shared `JsonGrammar` DFA/`CachedMask` cache, opt-in `XE_STRUCTURED_SPEC=1` Agentic Turbo (`M <= 8`). |
-| Schedulers & gate | `src/main.cpp` (`Qwen4BatchScheduler`), `src/dense_batch_scheduler.hpp` (`DenseBatchScheduler`), `src/http_worker_pool.hpp` (`GpuRequestGate`) | Zero-stall `--prefill-layer-slice N` on single-GPU Qwen4 (`~9×` lower `p99 TBT`), `DenseBatchScheduler` for multi-slot `Llama` (`C=1..32`) and `Inkling-2` (`C=1..16`), and FIFO `GpuRequestGate`. |
-| Telemetry & bench | `src/http_metrics.hpp`, `src/http_observability.hpp`, `src/queue_wait_stats.hpp`, `tools/xe_release_bench.py` | Prometheus `/metrics`, cache-miss inspector, `X-Xe-*` headers, `--log-requests`. |
+| OpenAI Chat / Completions / discovery | `src/http_server.{hpp,cpp}` | `/v1/chat/completions`, `/v1/completions` (`#121` stop-seq logprob withholding), `/tokenize`, `/detokenize`, `/v1/models` (`#182` `meta.n_ctx`/modalities), `/v1/capabilities` (`v1`), opt-in residency unload/reload (`#194`), `/health`, `/metrics`. |
+| Anthropic & Responses APIs | `src/anthropic_api.hpp`, `src/responses_api.hpp`, `src/response_history.hpp` | `/v1/messages` (`toolu_` IDs, FNV-1a thinking sigs, `cache_control`), `/v1/responses` (`store: true` / `previous_response_id`, optional `--response-token-cache-mb` `#134`). |
+| Tools, reasoning & budgets | `src/proto_common.hpp`, `src/gemma_tool_format.hpp`, `src/tokenizer.*`, `src/thinking_budget.hpp` | `ToolCallStreamParser`, `ReasoningSplitter`, `PromptReasoning`, `--thinking-token-budget` + `--thinking-budget-message default\|<text>\|none`. |
+| Schedulers, gate & limits | `src/main.cpp`, `src/dense_batch_scheduler.hpp`, `src/http_worker_pool.hpp` | `Qwen4BatchScheduler` (`--prefill-layer-slice N`, opt-in `--repetition-guard` & `--max-generation-seconds` `#168`), `DenseBatchScheduler` (`Llama C=2..32`, `Inkling-2 C=2..16`), strict FIFO zero-poll `GpuRequestGate`. |
+| Structured output & telemetry | `src/structured_output.*`, `src/http_metrics.hpp`, `src/http_observability.hpp`, `src/queue_wait_stats.hpp` | Shared `JsonGrammar` DFA/`CachedMask` cache, `XE_STRUCTURED_SPEC=1`, `X-Xe-*` cache/compaction headers, `--log-requests`. |
 
-## 2. Anti-`408` hardening, `15s` SSE keep-alive & request gate
+## 2. Anti-`408` timeouts, `15s` SSE, clean `SIGTERM` (`#140`) & schedulers
 
-- **Connection & socket defaults (`v0.16.1`, `src/http_server.hpp`):** `--header-timeout 60` (`15→60s`), `--keep-alive-timeout 60` (`15→60s`), `SO_RCVTIMEO`/`SO_SNDTIMEO = 60s`, `64 KiB` HTTP read buffer, Linux TCP `SO_KEEPALIVE` (`IDLE=30`, `INTVL=10`, `CNT=3`), and `--request-timeout 300`.
-- **SSE heartbeats:** `--sse-keep-alive-interval 15s` (`30→15s`) keeps proxies/SDKs alive during `30K–128K` prefills; partial non-blocking heartbeat writes drain cleanly without dropping streams.
-- **Pre-header validation:** every client-input check runs in `prepare_openai_request` and returns real HTTP **400** (wrong JSON types, out-of-range sampling, bad grammar, tool schema errors, `prompt > max_seq` or `> kv_pool_capacity_tokens`, `n`/`best_of != 1`, `echo`, `suffix`, unsupported `logit_bias`, legacy `functions`). Parse request bodies with `JsonParser::parse_document`; check `--api-key` (401) before buffering body. Clamp `max_tokens` to remaining room (`finish_reason: "length"`).
-- **Post-header errors:** emit one protocol error event (`data: {"error":...}` with no `[DONE]`, `event: error`, or `response.failed`) and increment `xe_serve_requests_failed_total`.
-- **Mid-prefill cancellation:** DeepSeek-V4.1 and GLM-5.3 poll client disconnect at layer boundaries and abort cleanly instead of finishing the full prompt.
-- **`GpuRequestGate` (`src/http_worker_pool.hpp`):** serializes single-sequence engines via a strict **FIFO** waiter queue with clean shutdown wake and client-disconnect cancellation (`peer_disconnected(fd)`), eliminating wake jitter and starvation under contention.
+- **Timeouts & heartbeats:** `--header-timeout 60`, `--keep-alive-timeout 60`, `SO_RCVTIMEO`/`SO_SNDTIMEO = 60s`, `64 KiB` read buffer, TCP `SO_KEEPALIVE` (`30/10/3`), `--sse-keep-alive-interval 15s` (non-blocking drain), and mid-prefill layer-boundary disconnect cancellation on DeepSeek/GLM.
+- **HTTP 400 vs SSE errors:** validate all inputs in `prepare_openai_request` (`--api-key` 401 before body read; `JsonParser::parse_document`; prompt/pool bounds) and return HTTP **400** before SSE headers. Post-header failures emit one protocol error event (no `[DONE]`) and bump `xe_serve_requests_failed_total`.
+- **Gate & `SIGTERM` (`#140`):** `http_worker_pool.hpp` shares a lock-free signal flag across load + serving, shuts down strict-FIFO `GpuRequestGate` (cancelling disconnected waiters via `peer_disconnected(fd)` with zero `200 ms` polling) before stopping workers, and exits code `0`. `DenseBatchScheduler` refuses `--prefix-cache`, `--dspark`, `--suffix-draft`, `--log-requests`, `--tp`, and `--pp` fail-closed.
 
-## 3. Reasoning tags, multi-effort & thinking budgets (all 9 families)
+## 3. Reasoning tags & thinking budgets (all 9 families)
 
-- **Structural tags (never interchange):**
-  - Qwen4 / Qwen3.5/3.8 / DeepSeek-V4.1 / GLM-5.3 / NemotronH / Llama: `<think>` / `</think>` (once closed, repeated opens are literal content).
-  - Mistral 5 / NemoChonk: `[THINK]` / `[/THINK]` (Tekken v15).
-  - Gemma-4: `<|channel>thought\n` / `<channel|>` (repeated nonempty blocks reopen).
-  - Inkling-2: `<|content_thinking|>` / `<|content_text|>`.
-- **`PromptReasoning` (`None` / `Open` / `Closed` / `Unknown`):** derived once per request from final prompt token IDs. `Closed` vetoes the close tag (`suppressed_token_id`); `Unknown` refuses any explicit budget (`400`).
-- **Multi-effort & DeepSeek numeric efforts:** `/v1/capabilities` advertises `["off","low","high","xhigh"]` on multi-effort families. On `deepseek_v41`, maps `low→50`, `high→75`, `xhigh→100`, `off→chat`, and accepts integer `[1, 100]` (`0`=off; out-of-range = `400`).
-- **`--thinking-token-budget` & `--thinking-budget-message`:** applied or refused (never ignored). Supports `default`, custom text, or `none` wrap-up cue before the close tag across Qwen4, DeepSeek-V4.1, GLM-5.3, Gemma-4, and Mistral 5 / NemoChonk.
+- **Never interchange family tags:** `<think>`/`</think>` (Qwen4, Qwen3.5/3.8, DeepSeek, GLM-5.3, NemotronH, Llama — once closed, later opens are literal); `[THINK]`/`[/THINK]` (NemoChonk Tekken v15); `<|channel>thought\n`/`<channel|>` (Gemma-4, reopens); `<|content_thinking|>`/`<|content_text|>` (Inkling-2).
+- **`PromptReasoning` & multi-effort:** derived from final prompt token IDs (`Closed` vetoes close tag; `Unknown` refuses budgets with `400`). Multi-effort maps `off/low/high/xhigh` (and `[0..100]` on `deepseek_v41`); `--thinking-token-budget` + `--thinking-budget-message` is enforced or refused (`400`), never ignored.
 
-## 4. Tool calling across all 9 families (`#203` safety)
+## 4. Whole tool calling (`#203`, `#119`)
 
-**Native tool calling ships whole:** before `Tokenizer::supports_tool_calling()` returns `true`, prove token-for-token prompt render parity against the official `chat_template.jinja` **and** streaming + non-streaming parse across OpenAI Chat, Anthropic Messages, and OpenAI Responses:
+Prove token-for-token `chat_template.jinja` render parity + streaming/non-streaming parse across **Chat, Messages, and Responses** before `supports_tool_calling() == true` (`ChatML/Qwen`, `Tekken v15`, `DeepSeek DSML` via `encode_spans_joined`, `Gemma`). Keep truncated `<tool_call>` blocks hit by `max_tokens` out of visible `content` (`#203`), distinguish control token IDs from literal `<tool_call>` strings inside JSON values (`#119`), preserve parameter key order (`JsonVal::key_order` for Tier-1 prefix hits), and reject `response_format` + `tools`/`stop` (`400`).
 
-- **Formats (`tool_format_for`):** **ChatML/Qwen** (`<tool_call>`), **Tekken v15** (Mistral 5 / NemoChonk), **DeepSeek DSML** (`<｜DSML｜ invoke>`, joined encoding via `encode_spans_joined`, keeps `string="true"` as string), and **Gemma** (`src/gemma_tool_format.hpp`).
-- **Truncated tool-call safety (`#170`, `#203`):** incomplete `<tool_call>` blocks stopped by `max_tokens` (`finish_reason: "length"`) are **kept out of visible `content`** — never leak partial raw markup.
-- **Argument key order:** Qwen4/ChatML preserves generated parameter order end-to-end via `JsonVal::key_order` + `json_stringify_ordered` (`JsonParser::Order::Arguments` / `All`) so Turn 2 re-rendering matches Tier-1 strict prefix tokens (`tests/test_tool_call_arg_order_cpu.cpp`).
-- Structured `response_format` cannot combine with `tools` or `stop` strings (`400`). Tool calls starting inside reasoning close the block cleanly (`#48`).
+## 5. Zero-alloc hot path (`G3`) & observability
 
-## 5. Hot-path zero-alloc invariants (structured output, BPE, sampler)
+Warm decode/sampler/grammar steps perform **0 heap allocations** (`tests/test_hot_path_zero_alloc_cpu.cpp`): share lazy `dfa_` + `CachedMask` (`Sparse <= 4096` / `FreeString` / `Dense <= 64`) on `JsonGrammar` (keep GPU `read_top64_and_mass` while `is_thinking()`); use pre-resolved `MergeEntry` + `BpeWorkspace` in `Tokenizer`; use GPU top-64 + `min_p` or deferred-heap partial top-K (`top_k <= 256`, `36.7×` over `std::sort`); preserve distinct `X-Xe-Cache-*` / `X-Xe-Context-*` headers and bounded-cardinality `/metrics`.
 
-- **Structured output:** share syntax-only lazy `dfa_`, `CachedMask` (`Sparse <= 4096` / `FreeString` / capped `Dense <= 64`), and `ForcedSummary` on `JsonGrammar` (weak-ptr vocab isolation, 64-entry schema LRU). Never cache `248 KB` full-vocab masks per slot. Keep GPU `read_top64_and_mass` fast path while `is_thinking()` unless blocked or close-tag candidate appears.
-- **Tokenizer BPE:** pre-resolved `MergeEntry{rank, merged_id}`, O(1) ASCII/byte tables, zero-copy `string_view` pretokenizers, `BpeWorkspace` memoization (`<= 16,384` pieces), `encode_chat_with_prefix()`.
-- **Sampler & logits D2H:** GPU top-64 fast path supports positive `min_p` (`ndiff = 0`); `Sampler::build_dist()` uses deferred-heap partial top-K for `top_k <= 256` (`36.7×` faster than `std::sort` on `V=248K`, bit-identical); `Qwen4BatchScheduler` uses `read_top64_and_mass` for `M == 1` and single bulk `read_all_logits` for `M > 1`.
-- **Observability headers & metrics:** preserve distinct `X-Xe-Cache-Status`, `X-Xe-Cache-Matched`, `X-Xe-Cache-Miss-Pos`, `X-Xe-Cache-Miss-Reason`, `X-Xe-Exact`, `X-Xe-Exact-Reason`, bounded-cardinality Prometheus series (`src/queue_wait_stats.hpp`), and privacy-free `--log-requests` (`[req] key=value`).
-
-## 6. Verification
-
-```bash
-python3 tests/audit_static.py
-python3 tests/test_kernel_manifest.py
-python3 tests/release_smoke_matrix.py --model <model-dir>
-```
-
-CPU tests: `test_http_boundary_cpu.cpp`, `test_http_observability.cpp`, `test_http_pool.cpp`, `test_protocols_and_agent.cpp`, `test_reasoning_splitter_cpu.cpp`, `test_thinking_budget_cpu.cpp`, `test_thinking_budget_families_cpu.cpp`, `test_thinking_close_mask_cpu.cpp`, `test_tool_calling.py`, `test_tool_call_arg_order_cpu.cpp`, `test_dsv41_tokenizer.py`, `test_dsv41_tools_cpu.cpp`, `test_structured_output.cpp`, `test_sampler_partial_sort_cpu.cpp`.
+**CPU tests:** `test_hot_path_zero_alloc_cpu`, `test_http_boundary_cpu`, `test_http_observability`, `test_http_pool`, `test_protocols_and_agent`, `test_reasoning_splitter_cpu`, `test_thinking_budget_cpu`, `test_thinking_budget_families_cpu`, `test_tool_calling.py`, `test_tool_call_arg_order_cpu`, `test_dsv41_tokenizer.py`, `test_nemochonk_tokenizer.py`, `test_structured_output`, plus **`xe-serve-contracts §8`**.
