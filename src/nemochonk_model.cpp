@@ -3,6 +3,7 @@
 
 #include "nemochonk_model.hpp"
 #include "env_flag.hpp"
+#include "host_profile.hpp"
 #include "nemochonk_cpu_cold.hpp"
 #include "nemochonk_exl3.hpp"
 #include "nemochonk_tier_io.hpp"
@@ -1537,6 +1538,102 @@ struct NemoChonkModel::Impl {
         }
         fwd_replay_cache.clear();
         mtp_replay_cache.clear();
+    }
+
+    // --- sequence slots -------------------------------------------------------------------------------------------
+    // Everything that belongs to one sequence. The active slot's values live in blocks[] / mtp / the fields above;
+    // activate_slot() swaps them, so the forward paths need no slot argument.
+    struct SeqState {
+        std::vector<std::array<void*, 5>> blk; // [s_state, conv_ring, kv_cache, idx_k_fp8, idx_k_sc]
+        std::array<void*, 5> mtp_p{};          // [kv_cache, idx_k_fp8, idx_k_sc, recent_h_dev, mtp_h_cur_dev]
+        int cur_pos = 0, bak_pos = 0, verify_len = 0, gdp_cur_slot = 0;
+        bool bak_valid = false, verify_pending_commit = false;
+        int recent_h_start = 0, recent_h_count = 0, synced_pos = 0, synced_pos_bak = 0;
+    };
+    std::vector<SeqState> seqs;
+    int active_seq = 0;
+
+    void seq_store(SeqState& q) const {
+        q.blk.resize(blocks.size());
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            const auto& b = blocks[i];
+            q.blk[i] = {b.gdp.s_state, b.gdp.conv_ring, b.dsa.kv_cache, b.dsa.idx_k_fp8, b.dsa.idx_k_sc};
+        }
+        q.mtp_p = {mtp.dsa.kv_cache, mtp.dsa.idx_k_fp8, mtp.dsa.idx_k_sc, mtp.recent_h_dev, mtp.mtp_h_cur_dev};
+        q.cur_pos = cur_pos;
+        q.bak_pos = bak_pos;
+        q.verify_len = verify_len;
+        q.gdp_cur_slot = gdp_cur_slot;
+        q.bak_valid = bak_valid;
+        q.verify_pending_commit = verify_pending_commit;
+        q.recent_h_start = mtp.recent_h_start;
+        q.recent_h_count = mtp.recent_h_count;
+        q.synced_pos = mtp.synced_pos;
+        q.synced_pos_bak = mtp.synced_pos_bak;
+    }
+    void seq_load(const SeqState& q) {
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            auto& b = blocks[i];
+            b.gdp.s_state = q.blk[i][0];
+            b.gdp.conv_ring = q.blk[i][1];
+            b.dsa.kv_cache = q.blk[i][2];
+            b.dsa.idx_k_fp8 = q.blk[i][3];
+            b.dsa.idx_k_sc = q.blk[i][4];
+        }
+        mtp.dsa.kv_cache = q.mtp_p[0];
+        mtp.dsa.idx_k_fp8 = q.mtp_p[1];
+        mtp.dsa.idx_k_sc = q.mtp_p[2];
+        mtp.recent_h_dev = q.mtp_p[3];
+        mtp.mtp_h_cur_dev = q.mtp_p[4];
+        cur_pos = q.cur_pos;
+        bak_pos = q.bak_pos;
+        verify_len = q.verify_len;
+        gdp_cur_slot = q.gdp_cur_slot;
+        bak_valid = q.bak_valid;
+        verify_pending_commit = q.verify_pending_commit;
+        mtp.recent_h_start = q.recent_h_start;
+        mtp.recent_h_count = q.recent_h_count;
+        mtp.synced_pos = q.synced_pos;
+        mtp.synced_pos_bak = q.synced_pos_bak;
+    }
+    void activate_slot(int slot) {
+        if (slot == active_seq) return;
+        if (slot < 0 || slot >= (int)seqs.size()) throw std::runtime_error("NemoChonk: no such sequence slot");
+        seq_store(seqs[(size_t)active_seq]);
+        seq_load(seqs[(size_t)slot]);
+        active_seq = slot;
+    }
+    // Called once after the first slot's state exists and before the expert tier takes the remaining VRAM.
+    void alloc_slots() {
+        const size_t ring = opt.rollback ? (size_t)GdpWeights::kStateRingSlots : 1ULL;
+        const size_t s_b = (size_t)local_gdp_hv() * 64 * 128 * sizeof(float), c_b = 3ULL * (size_t)local_gdp_qkv() * 2;
+        const size_t T = (size_t)opt.max_seq_len;
+        seqs.resize((size_t)opt.slots);
+        seq_store(seqs[0]);
+        auto take = [&](size_t bytes) {
+            kv_vram_bytes += bytes;
+            return rt->alloc_device(bytes);
+        };
+        for (size_t s = 1; s < seqs.size(); ++s) {
+            SeqState& q = seqs[s];
+            q.blk.resize(blocks.size());
+            for (size_t i = 0; i < blocks.size(); ++i) {
+                const auto& b = blocks[i];
+                q.blk[i] = {};
+                if (b.gdp.s_state) {
+                    q.blk[i][0] = take(ring * s_b);
+                    q.blk[i][1] = take(ring * c_b);
+                    rt->memset_zero(q.blk[i][0], s_b);
+                    rt->memset_zero(q.blk[i][1], c_b);
+                }
+                if (b.dsa.kv_cache) q.blk[i][2] = take(T * (cfg.dsa_fp8_kv_cache ? 528ULL : 1024ULL));
+                if (b.dsa.idx_k_fp8) q.blk[i][3] = take(T * 128);
+                if (b.dsa.idx_k_sc) q.blk[i][4] = take(T * sizeof(float));
+            }
+            if (!mtp.loaded) continue;
+            q.mtp_p = {take(T * (cfg.mtp_dsa_fp8_kv_cache ? 528ULL : 1024ULL)), take(T * 128), take(T * sizeof(float)),
+                       take((size_t)MtpRuntime::kRecentHCap * (size_t)cfg.dim * 2), take((size_t)cfg.dim * 2)};
+        }
     }
 
     void* gdp_live_s(const GdpWeights& g) const {
@@ -4028,6 +4125,12 @@ struct NemoChonkModel::Impl {
         const bool ts_prefill = env_flag_on("XE_NC_TS_PREFILL");
         const bool do_ts = rt->ts_enabled_ && (ts_prefill ? (M <= 4096) : ((M <= 16) && (start_pos > 0)));
         if (do_ts) rt->ts_begin();
+        // XE_NC_STEP_PROF=1: one line per decode step with its wall time, RAM experts, transfer wait and host phases
+        static const bool step_prof = env_flag_on("XE_NC_STEP_PROF");
+        const bool do_step = step_prof && M <= 16 && start_pos > 0;
+        const uint64_t sp_ram0 = tier.hits_host, sp_vram0 = tier.hits_vram;
+        const double sp_bcs0 = tier.bcs_sync_ms;
+        if (do_step) HostProfile::local().reset();
 
         // Recorded L0 Command-List Replay for 100%-resident decode/verify (M = 1..4):
         // Collapses ~600 eager Level-Zero launches/step into ONE zeCommandQueueExecuteCommandLists call (-2.0..2.5 ms/step)!
@@ -4805,6 +4908,12 @@ struct NemoChonkModel::Impl {
             char tag[96];
             std::snprintf(tag, sizeof(tag), "nc_r%d M=%d pos=%d", opt.tp_size > 1 ? opt.tp_rank : (bb == 0 ? 0 : 1), M, start_pos);
             rt->ts_dump(tag, wms);
+        }
+        if (do_step) {
+            const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts_t0).count();
+            std::fprintf(stderr, "[NC-STEP] M=%d pos=%d wall=%.3f vram=%llu ram=%llu bcs_wait=%.3f | %s\n", M, start_pos, wms,
+                         (unsigned long long)(tier.hits_vram - sp_vram0), (unsigned long long)(tier.hits_host - sp_ram0),
+                         tier.bcs_sync_ms - sp_bcs0, HostProfile::local().summary().c_str());
         }
         return out_tok;
     }
@@ -6179,6 +6288,13 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         ++stage_moe_layers;
     }
 
+    if (opt.slots > 1) {
+        if (!cfg.exl3_mul1 || d.eff_ep_size() > 1 || d.bb != 0 || d.be != cfg.num_blocks()) {
+            throw std::runtime_error("NemoChonk: several slots need an EXL3 checkpoint on one GPU");
+        }
+        d.alloc_slots();
+    }
+
     // 8. Decide 100%-resident vs 3-tier VRAM->RAM->NVMe LRU cache for routed MXFP4 experts!
     const size_t I = (size_t)cfg.expert_hidden_dim;
     const size_t L = (size_t)cfg.expert_latent_dim;
@@ -6605,6 +6721,8 @@ void NemoChonkModel::restore_prefix_snapshot(const StagePrefixSnap& snap) {
     d.bak_valid = false;
     d.imm_dirty = true;
 }
+
+void NemoChonkModel::activate_slot(int slot) { impl_->activate_slot(slot); }
 
 void NemoChonkModel::rollback(int keep_pos) {
     auto& d = *impl_;
@@ -7676,6 +7794,11 @@ void NemoChonkPipeline::restore_prefix_snapshot(const PrefixSnap& snap) {
     for (size_t s = 0; s < stages_.size(); ++s) {
         stages_[s]->restore_prefix_snapshot(snap.stages[s]);
     }
+}
+
+void NemoChonkPipeline::activate_slot(int slot) {
+    if (opt_.model.slots <= 1) return;
+    for (auto& st : stages_) st->activate_slot(slot);
 }
 
 void NemoChonkPipeline::rollback(int keep_pos) {

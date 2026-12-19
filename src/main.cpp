@@ -7293,6 +7293,109 @@ using DsLineageCache = xe2::LineagePrefixCache<xe2::DeepseekV41Pipeline::PrefixS
 using NcLineageCache = xe2::LineagePrefixCache<xe2::NemoChonkPipeline::PrefixSnap>;
 using MuseLineageCache = xe2::LineagePrefixCache<xe2::MuseGlimmerPipeline::PrefixSnap>;
 
+// Several NemoChonk requests on one engine (--max-concurrent N): every request gets a slot with its own KV, recurrent and
+// MTP state and its own prefix cache. One request at a time holds the engine; it hands it over in arrival order between
+// decode rounds and between prompt segments, so a long prompt or answer does not block the others.
+class NemoChonkSlotPool {
+public:
+    NemoChonkSlotPool(xe2::NemoChonkPipeline& pipe, int slots, bool cache_on, uint64_t cache_bytes_per_slot) : pipe_(pipe) {
+        for (int i = 0; i < slots; ++i) slots_.push_back(std::make_unique<Slot>(cache_on, cache_bytes_per_slot));
+    }
+    struct Slot {
+        Slot(bool on, uint64_t bytes) : cache(on, bytes) {}
+        NcLineageCache cache;
+        bool busy = false;
+        uint64_t last_used = 0;
+    };
+    // Holds slot and engine for one request.
+    class Turn {
+    public:
+        Turn(NemoChonkSlotPool& p, const std::vector<int>& prompt, const std::function<bool()>& aborted) : p_(p) {
+            std::unique_lock<std::mutex> lk(p_.mu_);
+            const uint64_t t = p_.wait_next_++;
+            auto mine = [&] { return t == p_.wait_serving_ && p_.free_slot_locked(); };
+            while (!mine()) {
+                p_.cv_.wait_for(lk, std::chrono::milliseconds(20));
+                if (!cancelled_ && aborted()) cancelled_ = true; // still passes the queue in order
+            }
+            slot_ = p_.pick_locked(prompt);
+            p_.slots_[(size_t)slot_]->busy = true;
+            ++p_.wait_serving_;
+            p_.cv_.notify_all();
+            p_.lock_engine(lk);
+            p_.pipe_.activate_slot(slot_);
+        }
+        ~Turn() {
+            std::lock_guard<std::mutex> lk(p_.mu_);
+            auto& s = *p_.slots_[(size_t)slot_];
+            s.busy = false;
+            s.last_used = ++p_.clock_;
+            p_.engine_busy_ = false;
+            p_.cv_.notify_all();
+        }
+        Turn(const Turn&) = delete;
+        Turn& operator=(const Turn&) = delete;
+        // Lets every waiting request take its turn first. Only between whole engine calls.
+        void yield() {
+            std::unique_lock<std::mutex> lk(p_.mu_);
+            if (p_.engine_next_ == p_.engine_serving_) return; // nobody waits
+            p_.engine_busy_ = false;
+            p_.cv_.notify_all();
+            p_.lock_engine(lk);
+            p_.pipe_.activate_slot(slot_);
+        }
+        bool others_waiting() const {
+            std::lock_guard<std::mutex> lk(p_.mu_);
+            return p_.engine_next_ != p_.engine_serving_;
+        }
+        bool cancelled() const { return cancelled_; }
+        NcLineageCache* cache() { return &p_.slots_[(size_t)slot_]->cache; }
+
+    private:
+        NemoChonkSlotPool& p_;
+        int slot_ = -1;
+        bool cancelled_ = false;
+    };
+    uint64_t cache_bytes() {
+        std::lock_guard<std::mutex> lk(mu_);
+        uint64_t b = 0;
+        for (auto& s : slots_) if (!s->busy) b += s->cache.cur_bytes();
+        return b;
+    }
+
+private:
+    bool free_slot_locked() const {
+        for (auto& s : slots_) if (!s->busy) return true;
+        return false;
+    }
+    // Free slot that can reuse the longest prefix; among equals the one unused for longest.
+    int pick_locked(const std::vector<int>& prompt) {
+        int best = -1, best_len = -1;
+        for (int i = 0; i < (int)slots_.size(); ++i) {
+            const Slot& s = *slots_[(size_t)i];
+            if (s.busy) continue;
+            const int len = s.cache.reusable_len(prompt);
+            if (len > best_len || (len == best_len && s.last_used < slots_[(size_t)best]->last_used)) {
+                best = i;
+                best_len = len;
+            }
+        }
+        return best;
+    }
+    void lock_engine(std::unique_lock<std::mutex>& lk) {
+        const uint64_t t = engine_next_++;
+        cv_.wait(lk, [&] { return t == engine_serving_ && !engine_busy_; });
+        ++engine_serving_;
+        engine_busy_ = true;
+    }
+    xe2::NemoChonkPipeline& pipe_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<std::unique_ptr<Slot>> slots_;
+    uint64_t wait_next_ = 0, wait_serving_ = 0, engine_next_ = 0, engine_serving_ = 0, clock_ = 0;
+    bool engine_busy_ = false;
+};
+
 // Mistral 5 / NemoChonk session (Nano 95B-A7B & Flash 422B-A24B): lineage prefix cache + Depth-3 MoE MTP
 // (exact greedy ndiff=0 and lossless sampled rejection sampling via glm5_spec_decode).
 static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
@@ -7307,7 +7410,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                  const SessionIO& io = {},
                                  NcLineageCache* prefix_cache = nullptr,
                                  int system_prefix_tokens = 0,
-                                 int think_open_id = -1) {
+                                 int think_open_id = -1,
+                                 NemoChonkSlotPool::Turn* turn = nullptr) {
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab_size;
     const int max_seq = pipe.max_seq_len();
@@ -7362,8 +7466,23 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         prompt, cached_tokens, system_prefix_tokens, think_open_id,
         prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0);
     int cur_pos = cached_tokens;
+    // With other requests waiting, long prompts run in segments and the engine changes hands between them.
+    auto run_shared_segs = [&](int target_pos) -> bool {
+        constexpr int kSeg = 8192;
+        while (turn && target_pos - cur_pos > kSeg + kSeg / 2) {
+            turn->yield();
+            if (!turn->others_waiting()) break;
+            std::vector<int32_t> sub(p32.begin(), p32.begin() + cur_pos + kSeg);
+            const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, want_mtp, abort_cb, /*skip_output=*/true);
+            if (rc < 0 && io.should_abort()) return false;
+            cur_pos += kSeg;
+        }
+        if (turn) turn->yield();
+        return true;
+    };
     auto run_checkpoint_seg = [&](int target_pos) -> bool {
         if (target_pos <= cur_pos) return true;
+        if (!run_shared_segs(target_pos)) return false;
         std::vector<int32_t> sub(p32.begin(), p32.begin() + target_pos);
         const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, want_mtp, abort_cb, /*skip_output=*/true);
         if (rc < 0 && io.should_abort()) return false;
@@ -7378,7 +7497,15 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
         return 0;
     }
+    if (bp.history_think_pos > cur_pos && !run_checkpoint_seg(bp.history_think_pos)) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
     if (bp.pre_think_pos > cur_pos && !run_checkpoint_seg(bp.pre_think_pos)) {
+        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+        return 0;
+    }
+    if (!run_shared_segs(n_prompt)) {
         prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
         return 0;
     }
@@ -7458,7 +7585,10 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         cfg.vocab = vocab;
         cfg.greedy = !do_sample;
         cfg.eos = &eos_ids;
-        cfg.abort = [&]() { return io.should_abort(); };
+        cfg.abort = [&]() {  // once per round, between whole engine calls
+            if (turn) turn->yield();
+            return io.should_abort();
+        };
         auto pick = [&](const float* row) { return sampler.sample_one(row, vocab, sp); };
         auto emit = [&](int t, bool& hit) { emit_token_if_cb(io, t, hit, is_eos(t), stop_on_eos, nullptr); };
         // Zero-full-vocab-D2H multi-row GPU argmax for greedy MTP verify (32 bytes D2H vs 4.2 MiB!)
@@ -7563,6 +7693,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     } else {
         std::vector<xe2::NemoChonkTopKRow> tk_rows;
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
+            if (turn) turn->yield();
             if (io.should_abort()) { hit_eos = true; break; }
             const int prev = tok;
             if (gpu_topk_eligible) {
@@ -9919,8 +10050,8 @@ static int run_main(int argc, char** original_argv) {
     if (glm5_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
         throw std::runtime_error("glm5_next supports --pp N|auto, batch 1, no --tp / --pp-split / --moe-cache-slots / --dflash / --loop");
     }
-    if (nemochonk_type && (tp_size > 2 || (tp_size > 1 && (ep_size > 1 || (pp_set && pp_size > 1))) || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
-        throw std::runtime_error("nemochonk supports --tp 2, --pp N|auto, or --ep 2 (exclusive), batch 1, no --pp-split / --moe-cache-slots / --dflash / --loop");
+    if (nemochonk_type && (tp_size > 2 || (tp_size > 1 && (ep_size > 1 || (pp_set && pp_size > 1))) || moe_cache.enabled || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
+        throw std::runtime_error("nemochonk supports --tp 2, --pp N|auto, or --ep 2 (exclusive), no --pp-split / --moe-cache-slots / --dflash / --loop");
     }
     if (muse_glimmer_type && (tp_size > 2 || (tp_size > 1 && (pp_set && pp_size > 1)) || ep_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || mtp_k > 0 || !pp_split_arg.empty())) {
         throw std::runtime_error("muse_glimmer supports 1x GPU, --tp 2, or --pp N|auto (exclusive), --dflash [dir], --kv-quant bf16|int4, batch 1, no --ep / --pp-split / --moe-cache-slots / --mtp-k / --loop");
@@ -10150,8 +10281,11 @@ static int run_main(int argc, char** original_argv) {
             throw std::runtime_error("Dense batching supports live Llama/Qwen3 prefixes only; no host budget");
         }
     }
-    if (max_concurrent > 1 && !qwen4_full_type && !dense_batch) {
-        throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe, serve-mode llama/qwen3, and serve-mode inkling2_loop only (got model_type=" +
+    if (nemochonk_type && max_concurrent > 1 && (!serve_mode || max_concurrent > 4)) {
+        throw std::runtime_error("nemochonk: --max-concurrent must be 1..4 and needs serve mode");
+    }
+    if (max_concurrent > 1 && !qwen4_full_type && !dense_batch && !nemochonk_type) {
+        throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe, serve-mode llama/qwen3, serve-mode inkling2_loop, and serve-mode nemochonk only (got model_type=" +
                                  model_type + "); it would be silently ignored");
     }
     if (max_concurrent > 8 && moe_cache.enabled) {
@@ -11236,6 +11370,7 @@ static int run_main(int argc, char** original_argv) {
         const int nc_mtp_k = nc_no_mtp ? 0 : (mtp_k_set ? mtp_k : (nc_cfg.has_mtp ? std::min(nc_cfg.mtp_depth, xe2::kNemoChonkMtpMaxK) : 0));
         po.model.rollback = (nc_mtp_k > 0);
         po.model.mtp_disable = nc_no_mtp;
+        po.model.slots = serve_mode ? std::max(1, max_concurrent) : 1;
         xe2::NemoChonkPipeline pipe(model_dir, po);
         const int eff_mtp_k = pipe.has_mtp() ? nc_mtp_k : 0;
         std::printf("[nemochonk] %s | mtp_k=%d\n", pipe.describe().c_str(), eff_mtp_k);
@@ -11270,6 +11405,25 @@ static int run_main(int argc, char** original_argv) {
             hc.prefix_cache = nc_pc.enabled();
             hc.prefix_cache_bytes = [&nc_pc] { return nc_pc.cur_bytes(); };
             const int nc_think_open = tok.reasoning_block(model_type).open_id;
+            if (max_concurrent > 1) {
+                hc.max_concurrent = max_concurrent;
+                NemoChonkSlotPool slot_pool(pipe, max_concurrent, prefix_cache_enabled, nc_pc_budget);
+                hc.prefix_cache = prefix_cache_enabled;
+                hc.prefix_cache_bytes = [&slot_pool] { return slot_pool.cache_bytes(); };
+                std::printf("[slots] %d sequences share the engine in turns; prefix cache %s, %llu MiB checkpoints per slot\n",
+                            max_concurrent, prefix_cache_enabled ? "on" : "off", (unsigned long long)(nc_pc_budget >> 20));
+                return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                    GenerateStats st;
+                    SessionIO io = make_server_io(req, std::move(cb), st);
+                    NemoChonkSlotPool::Turn turn(slot_pool, req.prompt_ids, [&io] { return io.should_abort(); });
+                    if (turn.cancelled()) return st;
+                    if (req.on_start) req.on_start();
+                    run_nemochonk_session(pipe, req.prompt_ids, req.max_tokens, eff_mtp_k, prefill_chunk,
+                                          req.stop_on_eos, eos_ids, req.sampling, "", io, turn.cache(),
+                                          req.system_prefix_tokens, nc_think_open, &turn);
+                    return st;
+                });
+            }
             std::printf("[prefix-cache] %s (%s)\n",
                         nc_pc.enabled() ? "enabled" : "disabled",
                         nc_pc.enabled()

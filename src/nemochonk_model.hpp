@@ -33,6 +33,7 @@ struct NemoChonkOptions {
     int block_end = -1;                        // half-open block range [block_begin, block_end); -1 = all blocks
     uint64_t vram_reserve_bytes = 0;
     bool rollback = false;                     // allocate GDP/conv verify snapshots for MTP rollback()
+    int slots = 1;                             // independent sequences (KV, recurrent and MTP state each); see activate_slot()
     bool mtp_disable = false;                  // --no-mtp: skip loading built-in MTP block
     bool use_fp8_dense = true;                 // quantize qscale_weight BF16 linears to FP8 1x32 UE8M0 on load
     std::string moe_hot_profile;               // --moe-hot-profile: preload/save hottest VRAM+RAM experts (.nchp)
@@ -147,6 +148,7 @@ public:
     };
 
     StagePrefixSnap capture_prefix_snapshot();
+    void activate_slot(int slot);
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
     void rollback(int keep_pos);
     void reset();
@@ -244,6 +246,9 @@ public:
     void read_last_logits_row(int row, std::vector<float>& out_row);
     void rollback(int keep_pos);
     void reset();
+    // All later calls work on this sequence. The caller serialises calls and switches only between whole calls.
+    void activate_slot(int slot);
+    int num_slots() const { return opt_.model.slots; }
 
     const NemoChonkConfig& config() const;
     int max_seq_len() const;
