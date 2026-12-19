@@ -7381,7 +7381,8 @@ public:
             ++p_.writers_;
         }
         void stop_writing() {
-            std::lock_guard<std::mutex> lk(p_.mu_);
+            std::unique_lock<std::mutex> lk(p_.mu_);
+            if (!held_ && keep_ >= 0) hold_locked(lk);
             if (writer_) --p_.writers_;
             writer_ = false;
             p_.cv_.notify_all();
@@ -7400,12 +7401,26 @@ public:
             hold_locked(lk);
             return true;
         }
-        // Next token of this request, computed together with the other writers' next tokens.
-        void step(int token, int pos, xe2::NemoChonkTopKRow& out) {
+        // Drops the positions from `keep` on: now if this request holds the engine, otherwise before its next step.
+        void rollback(int keep) {
+            std::lock_guard<std::mutex> lk(p_.mu_);
+            if (held_) p_.pipe_.rollback_slot(slot_, keep);
+            else keep_ = keep;
+        }
+        // Takes the draft of an MTP row; false: too unlikely to be worth a row. Runs while the request waits in step().
+        using DraftFn = std::function<bool(const xe2::NemoChonkTopKRow&, int32_t&)>;
+        // Next token of this request, computed together with the other writers' next tokens. With `draft` and room in the
+        // step, out[1] is the row after the drafted token; returns the number of drafts (0 or 1).
+        int step(const std::vector<int32_t>& hist, int pos, const DraftFn* draft, std::array<xe2::NemoChonkTopKRow, 2>& out) {
             std::unique_lock<std::mutex> lk(p_.mu_);
             let_go_locked();
             StepReq rq;
-            rq.row = {slot_, (int32_t)token, pos};
+            rq.slot = slot_;
+            rq.pos = pos;
+            rq.hist = &hist;
+            rq.draft = draft;
+            rq.keep = keep_;
+            keep_ = -1;
             p_.pending_.push_back(&rq);
             p_.cv_.notify_all();
             // A writer whose client reads slowly must not hold up the others for long.
@@ -7422,6 +7437,7 @@ public:
             }
             if (rq.error) std::rethrow_exception(rq.error);
             out = rq.out;
+            return rq.drafts;
         }
         bool cancelled() const { return cancelled_; }
         NcLineageCache* cache() { return &p_.slots_[(size_t)slot_]->cache; }
@@ -7436,10 +7452,13 @@ public:
             p_.lock_engine(lk);
             held_ = true;
             p_.pipe_.activate_slot(slot_);
+            if (keep_ >= 0) p_.pipe_.rollback_slot(slot_, keep_);
+            keep_ = -1;
         }
         NemoChonkSlotPool& p_;
         int slot_ = -1;
         bool cancelled_ = false, held_ = false, writer_ = false;
+        int keep_ = -1; // rollback still to do, see rollback()
     };
     uint64_t cache_bytes() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -7450,8 +7469,11 @@ public:
 
 private:
     struct StepReq {
-        xe2::NemoChonkSlotRow row;
-        xe2::NemoChonkTopKRow out;
+        int slot = 0, pos = 0, keep = -1, drafts = 0;
+        int32_t drafted = 0;
+        const std::vector<int32_t>* hist = nullptr;
+        const Turn::DraftFn* draft = nullptr;
+        std::array<xe2::NemoChonkTopKRow, 2> out;
         std::exception_ptr error;
         bool done = false;
     };
@@ -7463,19 +7485,39 @@ private:
         lk.unlock();
         std::vector<xe2::NemoChonkSlotRow> rows;
         std::vector<xe2::NemoChonkTopKRow> out;
-        for (auto* r : reqs) rows.push_back(r->row);
         std::exception_ptr error;
         try {
+            for (auto* r : reqs) if (r->keep >= 0) pipe_.rollback_slot(r->slot, r->keep);
+            // A step takes four rows at the price of its large linear layers, so two writers get a draft each.
+            if (2 * reqs.size() <= (size_t)xe2::kNemoChonkMaxSlotRows) {
+                std::vector<xe2::NemoChonkSlotDraft> ask;
+                std::vector<StepReq*> who;
+                for (auto* r : reqs) {
+                    if (!r->draft) continue;
+                    ask.push_back({r->slot, r->hist, r->pos});
+                    who.push_back(r);
+                }
+                std::vector<bool> ok;
+                if (!ask.empty()) pipe_.mtp_propose_slots(ask, out, ok);
+                for (size_t i = 0; i < who.size(); ++i) {
+                    if (ok[i] && (*who[i]->draft)(out[i], who[i]->drafted)) who[i]->drafts = 1;
+                }
+            }
+            for (auto* r : reqs) {
+                rows.push_back({r->slot, r->hist->back(), r->pos});
+                if (r->drafts) rows.push_back({r->slot, r->drafted, r->pos + 1});
+            }
             pipe_.forward_slots_topk(rows, out);
             if (out.size() != rows.size()) throw std::logic_error("nemochonk: shared step returned the wrong number of rows");
         } catch (...) {
             error = std::current_exception();
         }
         lk.lock();
-        for (size_t i = 0; i < reqs.size(); ++i) {
-            if (error) reqs[i]->error = error;
-            else reqs[i]->out = out[i];
-            reqs[i]->done = true;
+        size_t row = 0;
+        for (auto* r : reqs) {
+            if (error) r->error = error;
+            else for (int i = 0; i <= r->drafts; ++i) r->out[(size_t)i] = out[row++];
+            r->done = true;
         }
         ++rounds_;
         stepping_ = engine_busy_ = false;
@@ -7720,35 +7762,81 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         if (shares_steps) shared_round = !turn->alone();
         else if (turn) turn->yield();
     };
-    xe2::NemoChonkTopKRow shared_row;
-    auto shared_token = [&](int token, int at) {
-        turn->step(token, at, shared_row);
-        return do_sample ? sampler.sample_from_topk(shared_row.val, shared_row.idx, shared_row.count, sp) : shared_row.idx[0];
+    std::array<xe2::NemoChonkTopKRow, 2> shared_rows;
+    int shared_pos = -1;  // position whose shared step already ran, together with its draft
+    auto pick_shared = [&](const xe2::NemoChonkTopKRow& row) {
+        return do_sample ? sampler.sample_from_topk(row.val, row.idx, row.count, sp) : row.idx[0];
+    };
+    // Step for the last token of `hist`, which stands at position `at`.
+    auto shared_token = [&](const std::vector<int32_t>& hist, int at) {
+        if (shared_pos != at) turn->step(hist, at, nullptr, shared_rows);
+        shared_pos = -1;
+        return pick_shared(shared_rows[0]);
+    };
+    const float draft_conf = [] {
+        const char* e = std::getenv("XE_NC_MTP_SHARED_CONF");
+        return e ? std::strtof(e, nullptr) : 0.5f;
+    }();
+    // Draft and shared step in one go: the rows wait in shared_rows for the verify that follows.
+    auto shared_propose = [&](const std::vector<int32_t>& hist, int at, std::vector<int32_t>& out_d,
+                              std::vector<std::vector<int>>* q_ids, std::vector<std::vector<float>>* q_probs) {
+        std::vector<int> ids;
+        std::vector<float> probs;
+        const NemoChonkSlotPool::Turn::DraftFn draft = [&](const xe2::NemoChonkTopKRow& row, int32_t& t) {
+            if (row.count <= 0) return false;
+            if (!do_sample) {
+                t = row.idx[0];
+                return true;
+            }
+            t = sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
+            for (size_t i = 0; i < ids.size() && i < probs.size(); ++i) {
+                if (ids[i] == t) return probs[i] >= draft_conf;
+            }
+            return false;
+        };
+        int32_t drafted = 0;
+        const NemoChonkSlotPool::Turn::DraftFn keep = [&](const xe2::NemoChonkTopKRow& row, int32_t& t) {
+            const bool ok = draft(row, t);
+            drafted = t;
+            return ok;
+        };
+        const int n = turn->step(hist, at, draft_conf <= 1.0f ? &keep : nullptr, shared_rows);  // above 1: no drafts
+        shared_pos = at;
+        if (n == 0) return 0;
+        out_d.push_back(drafted);
+        if (q_ids) q_ids->push_back(std::move(ids));
+        if (q_probs) q_probs->push_back(std::move(probs));
+        return 1;
     };
     if (spec_on) {
         struct Target {
             xe2::NemoChonkPipeline& p;
             std::vector<int>& kv;
-            std::function<int(int, int)> shared;  // set while the round is shared
+            std::function<int(const std::vector<int32_t>&, int)> shared;  // set while the round is shared
             const bool& shared_round;
+            NemoChonkSlotPool::Turn* turn;
             int forward(const std::vector<int32_t>& t, int at, std::vector<float>* l, bool all) {
-                const int r = shared_round && t.size() == 1 && !l ? shared(t[0], at) : p.forward(t, at, l, all);
+                const int r = shared_round && t.size() == 1 && !l ? shared(t, at) : p.forward(t, at, l, all);
                 kv.resize((size_t)at);
                 for (int32_t id : t) kv.push_back((int)id);
                 return r;
             }
             void rollback(int keep) {
-                p.rollback(keep);
+                if (turn) turn->rollback(keep);
+                else p.rollback(keep);
                 if (keep >= 0 && (size_t)keep < kv.size()) kv.resize((size_t)keep);
             }
-        } target{pipe, kv_tokens, shared_token, shared_round};
+        } target{pipe, kv_tokens, shared_token, shared_round, turn};
         struct Drafter {
             xe2::NemoChonkPipeline& p;
             const bool& shared_round;
+            std::function<int(const std::vector<int32_t>&, int, std::vector<int32_t>&)> shared;
             int mtp_propose(const std::vector<int32_t>& hist, int at, int k, std::vector<int32_t>& out) {
-                return shared_round ? 0 : p.mtp_propose(hist, at, k, out);
+                return shared_round ? shared(hist, at, out) : p.mtp_propose(hist, at, k, out);
             }
-        } drafter{pipe, shared_round};
+        } drafter{pipe, shared_round, [&](const std::vector<int32_t>& hist, int at, std::vector<int32_t>& out) {
+                      return shared_propose(hist, at, out, nullptr, nullptr);
+                  }};
         xe2::Glm5SpecConfig cfg;
         cfg.plan = plan;
         cfg.max_tokens = max_tokens;
@@ -7764,7 +7852,12 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         auto emit = [&](int t, bool& hit) { emit_token_if_cb(io, t, hit, is_eos(t), stop_on_eos, nullptr); };
         // Zero-full-vocab-D2H multi-row GPU argmax for greedy MTP verify (32 bytes D2H vs 4.2 MiB!)
         cfg.forward_argmax_rows = [&](const std::vector<int32_t>& t, int at, std::vector<int>& out_toks) {
-            pipe.forward_argmax_rows(t, at, out_toks);
+            if (shared_pos == at) {
+                shared_pos = -1;
+                out_toks = {shared_rows[0].idx[0], shared_rows[1].idx[0]};
+            } else {
+                pipe.forward_argmax_rows(t, at, out_toks);
+            }
             kv_tokens.resize((size_t)at);
             for (int32_t id : t) kv_tokens.push_back((int)id);
         };
@@ -7773,7 +7866,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                 cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int p, int k_req,
                                            std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
                                            std::vector<std::vector<float>>& q_probs) {
-                    if (shared_round) return 0;
+                    if (shared_round) return shared_propose(hist, p, out_d, &q_ids, &q_probs);
                     auto sample_tk = [&](const xe2::NemoChonkTopKRow& row, std::vector<int>& ids, std::vector<float>& probs) {
                         if (topk_row_is_exact(row)) {
                             return sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
@@ -7786,7 +7879,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                 };
                 cfg.serial_sample_fast = [&](const std::vector<int32_t>& t, int at) -> int {
                     if (shared_round) {
-                        const int next = shared_token(t[0], at);
+                        const int next = shared_token(t, at);
                         kv_tokens.resize((size_t)at);
                         kv_tokens.push_back((int)t[0]);
                         return next;
@@ -7807,7 +7900,12 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                            const std::vector<std::vector<float>>& q_probs,
                                            int& out_acc, int& out_bonus) {
                     std::vector<xe2::NemoChonkTopKRow> rows;
-                    pipe.forward_topk(t, at, true, rows);
+                    if (shared_pos == at) {
+                        shared_pos = -1;
+                        rows.assign(shared_rows.begin(), shared_rows.end());
+                    } else {
+                        pipe.forward_topk(t, at, true, rows);
+                    }
                     kv_tokens.resize((size_t)at);
                     for (int32_t id : t) kv_tokens.push_back((int)id);
                     out_acc = 0;
@@ -7875,7 +7973,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             if (io.should_abort()) { hit_eos = true; break; }
             const int prev = tok;
             if (shared_round) {
-                tok = shared_token(tok, pos);
+                tok = shared_token({(int32_t)tok}, pos);
                 kv_tokens.push_back(prev);
             } else if (gpu_topk_eligible) {
                 pipe.forward_topk({(int32_t)tok}, pos, false, tk_rows);

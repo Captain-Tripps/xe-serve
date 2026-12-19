@@ -206,6 +206,9 @@ struct DevLinear {
     bool is_fp8 = false;
     bool is_i8_row = false;
     bool is_i4_g32 = false;
+    int exl3_bits2 = 0;         // EXL3 output head: w_dev holds the packed trellis, suh / svh FP16 scales
+    void* suh = nullptr;
+    void* svh = nullptr;
     void* w_dev = nullptr;      // BF16 [N, K], FP8 E4M3 [N, K], INT8 [N, K], or Q4_0 [N, K/2]
     void* w_sc_dev = nullptr;   // UE8M0 [N, K/32] when is_fp8, FP32 [N] when is_i8_row, or BF16 [N, K/32] when is_i4_g32
     size_t bytes = 0;
@@ -1377,6 +1380,8 @@ struct NemoChonkModel::Impl {
                    s_moe_tiles, nt, s_moe_y, P, L, I, E, 1);
     }
     void x3_load_kernels();
+    ze_kernel_handle_t k_x3_head_rot = nullptr, k_x3_head_dec = nullptr;
+    void* x3_head_a = nullptr;  // [16, K] FP16 rotated input of the output head
     void x3_load_experts(SafetensorsStore& st, bool with_mtp);
 
     int tp_size() const { return std::max(1, opt.tp_size); }
@@ -1624,7 +1629,25 @@ struct NemoChonkModel::Impl {
         int top = 0;
         uint32_t used = 0;
         seq_store(seqs[(size_t)active_seq]);
-        for (const auto& r : rows) {
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto& r = rows[i];
+            if (i > 0 && rows[i - 1].slot == r.slot) {  // a draft after the slot's pending token
+                SeqState& q = seqs[(size_t)r.slot];
+                if (!opt.rollback || r.pos != rows[i - 1].pos + 1) {
+                    throw std::runtime_error("NemoChonk: shared step got an invalid draft row");
+                }
+                if (q.verify_len == 0) {
+                    q.bak_pos = q.cur_pos;
+                    q.bak_valid = q.verify_pending_commit = true;
+                    q.synced_pos_bak = q.synced_pos;
+                    q.verify_len = 1;
+                }
+                if (++q.verify_len > GdpWeights::kVerifySnapCap) throw std::runtime_error("NemoChonk: too many draft rows");
+                kv_need(r.slot, r.pos + 1);
+                toks.push_back(r.token);
+                top = std::max(top, r.pos);
+                continue;
+            }
             if (r.slot < 0 || r.slot >= (int)seqs.size() || (used & (1u << r.slot)) || r.pos < 1) {
                 throw std::runtime_error("NemoChonk: shared step got an invalid row");
             }
@@ -2361,6 +2384,39 @@ struct NemoChonkModel::Impl {
         return lin;
     }
 
+    // EXL3 output head as stored: half the bytes of the INT8 copy and no second rounding.
+    DevLinear upload_exl3_head(const SafetensorsStore& st, const std::string& base) {
+        const auto& tr = st.get(base + ".trellis");
+        const auto& su = st.get(base + ".suh");
+        const auto& sv = st.get(base + ".svh");
+        DevLinear lin;
+        lin.K = (int)su.shape.at(0);
+        lin.N = (int)sv.shape.at(0);
+        lin.exl3_bits2 = (int)tr.shape.at(2) / 8;
+        if (lin.K != cfg.dim || lin.N != cfg.vocab_size || lin.K % 128 || lin.N % 128 || su.dtype != "F16" || sv.dtype != "F16") {
+            throw std::runtime_error("NemoChonk EXL3: unexpected output head layout");
+        }
+        std::vector<uint32_t> w;
+        exl3_pack_supertile(reinterpret_cast<const uint16_t*>(tr.data), lin.K, lin.N, lin.exl3_bits2, w);
+        lin.w_dev = rt->alloc_device(w.size() * 4);
+        lin.suh = rt->alloc_device((size_t)lin.K * 2);
+        lin.svh = rt->alloc_device((size_t)lin.N * 2);
+        {
+            L0Runtime::DmaUnwindGuard guard(*rt);
+            rt->h2d(lin.w_dev, w.data(), w.size() * 4);
+            rt->h2d(lin.suh, su.data, (size_t)lin.K * 2);
+            rt->h2d(lin.svh, sv.data, (size_t)lin.N * 2);
+            rt->sync();
+        }
+        ze_module_handle_t m128 = rt->load_module(opt.kernel_dir, "qwen4_exl3_decode128", "-cl-std=CL3.0 -cl-mad-enable");
+        k_x3_head_rot = rt->get_kernel(m128, "exl3_input_had128_bf16");
+        k_x3_head_dec = rt->get_kernel(m128, "exl3_mul1_lmhead_dec_b" + std::to_string(lin.exl3_bits2));
+        x3_head_a = rt->alloc_device((size_t)16 * (size_t)lin.K * 2);
+        lin.bytes = w.size() * 4 + (size_t)(lin.K + lin.N) * 2;
+        weight_vram_bytes += lin.bytes;
+        return lin;
+    }
+
     DevLinear upload_i8_row_linear(const SafetensorsStore& st, SafetensorsStore::H2DStream& stream,
                                    const std::string& base_name, DevLinear* out_q4_shadow = nullptr) {
         const auto& tv = st.get(base_name + ".weight");
@@ -2422,6 +2478,20 @@ struct NemoChonkModel::Impl {
                     int c_stride, int c_col_off = 0, bool out_f32 = false,
                     int ts_layer = -2, const char* ts_name = nullptr) {
         auto dispatch = [&]() {
+            if (W.exl3_bits2 != 0) {
+                if (!out_f32 || c_col_off != 0 || a_stride != W.K || c_stride != W.N) {
+                    throw std::runtime_error("NemoChonk: the EXL3 output head writes whole FP32 rows");
+                }
+                for (int r0 = 0; r0 < M; r0 += 16) {
+                    const int nr = std::min(16, M - r0);
+                    rt->launch(k_x3_head_rot, (uint32_t)(W.K / 128), (uint32_t)nr, 1, 16, 1, 1,
+                               static_cast<uint8_t*>(A) + (size_t)r0 * (size_t)W.K * 2, W.suh, x3_head_a, nr, W.K);
+                    rt->launch(k_x3_head_dec, (uint32_t)((W.N + 127) / 128), 1, 1, 512, 1, 1,
+                               x3_head_a, W.w_dev, W.svh, static_cast<uint8_t*>(C) + (size_t)r0 * (size_t)W.N * 4,
+                               nr, W.N, W.K, 1);
+                }
+                return;
+            }
             if (W.is_i4_g32) {
                 if (M != 1 || !out_f32 || c_col_off != 0 || k_q4_0_gemv == nullptr) {
                     throw std::runtime_error("NemoChonk: Q4_0 shadow head requires M==1 FP32 output");
@@ -3769,7 +3839,8 @@ struct NemoChonkModel::Impl {
     // Produces post-mtp_norm hidden states in s_mtp_x [M, D] BF16.
     // When kv_only=true (prefill sync & mtp_catchup), only populates MTP DSA KV + indexer K cache
     // using zero-VRAM wkv_only (N=512, 9x-17x less GEMM than full wqkv) and skips attention + MoE!
-    void run_mtp_forward(const std::vector<int32_t>& tokens, void* h_in_dev, int start_pos, bool kv_only = false) {
+    void run_mtp_forward(const std::vector<int32_t>& tokens, void* h_in_dev, int start_pos, bool kv_only = false,
+                         const std::vector<NemoChonkSlotRow>* slot_rows = nullptr) {
         const int M = (int)tokens.size();
         const int D = cfg.dim;
         ensure_scratch(M);
@@ -3833,7 +3904,20 @@ struct NemoChonkModel::Impl {
         }
 
         // 5. DSA Sparse MQA (BF16 KV cache!) -> s_mixer_out
-        run_dsa(mtp.dsa, s_x, s_mixer_out, M, start_pos, cfg.mtp_dsa_fp8_kv_cache, cfg.mtp_dsa_topk);
+        if (slot_rows) {  // every row belongs to its own sequence
+            const int H256 = local_dsa_heads() * cfg.head_dim;
+            run_linear(mtp.dsa.wqkv, s_x, s_dsa_qkv, M, D, H256 + 512, 0, false);
+            for (int r = 0; r < M; ++r) {
+                const auto& sr = (*slot_rows)[(size_t)r];
+                const auto& qm = seqs[(size_t)sr.slot].mtp_p;
+                const DsaRow dr{r, qm[0], qm[1], qm[2]};
+                run_dsa(mtp.dsa, static_cast<uint8_t*>(s_x) + (size_t)r * (size_t)D * 2, nullptr, 1, sr.pos,
+                        cfg.mtp_dsa_fp8_kv_cache, cfg.mtp_dsa_topk, -2, false, &dr);
+            }
+            run_linear(mtp.dsa.wo, s_dsa_attn, s_mixer_out, M, H256, D, 0, false);
+        } else {
+            run_dsa(mtp.dsa, s_x, s_mixer_out, M, start_pos, cfg.mtp_dsa_fp8_kv_cache, cfg.mtp_dsa_topk);
+        }
 
         // 6. residual += attn_out; normed_ffn = RMSNorm(residual, ffn_norm) -> s_x
         rt->launch(k_rmsnorm, (uint32_t)M, 1, 1, 256, 1, 1,
@@ -4451,8 +4535,10 @@ struct NemoChonkModel::Impl {
 
                 void* live_c = gdp_live_c(g);
                 void* live_s = gdp_live_s(g);
-                for (int r = 0; slot_rows && r < M; ++r) {
+                for (int r = 0, nr = 1; slot_rows && r < M; r += nr) {
                     const SeqState& q = seqs[(size_t)(*slot_rows)[(size_t)r].slot];
+                    nr = std::max(1, q.verify_len);  // the pending token and its drafts
+                    const int snap = nr > 1 ? ((q.gdp_cur_slot + 1) % GdpWeights::kStateRingSlots) + 1 : 0;
                     const size_t s_b = (size_t)Hv * 64 * 128 * sizeof(float), c_b = 3ULL * (size_t)QKV * 2;
                     void* q_s = static_cast<uint8_t*>(q.blk[bi][0]) + (size_t)q.gdp_cur_slot * s_b;
                     void* q_c = static_cast<uint8_t*>(q.blk[bi][1]) + (size_t)q.gdp_cur_slot * c_b;
@@ -4460,10 +4546,10 @@ struct NemoChonkModel::Impl {
                     void* conv_r = static_cast<uint8_t*>(s_gdp_conv) + (size_t)r * (size_t)QKV * 2;
                     void* o_r = static_cast<uint8_t*>(s_gdp_o) + (size_t)r * (size_t)GO * 2;
                     rt->launch(k_gdp_conv_silu, (uint32_t)((QKV + 255) / 256), 1, 1, 256, 1, 1,
-                               in_r, g.qkv_conv_w, q_c, q_c, conv_r, 1, QKV, qkvg_stride, 1, 1, 0);
+                               in_r, g.qkv_conv_w, q_c, nr > 1 ? q.blk[bi][1] : q_c, conv_r, nr, QKV, qkvg_stride, 1, nr > 1 ? 0 : 1, snap);
                     rt->launch(k_gdp_recur_h3, (uint32_t)(Hv * 8), 1, 1, 32, 1, 1,
-                               conv_r, in_r, g.a_log, g.dt_bias, q_s, q_s, o_r, 1, Hv, qkvg_stride, QKV + GO,
-                               cfg.gdp_has_decay_lower_bound ? 1 : 0, cfg.gdp_decay_lower_bound, 1, 0);
+                               conv_r, in_r, g.a_log, g.dt_bias, q_s, nr > 1 ? q.blk[bi][0] : q_s, o_r, nr, Hv, qkvg_stride, QKV + GO,
+                               cfg.gdp_has_decay_lower_bound ? 1 : 0, cfg.gdp_decay_lower_bound, nr > 1 ? 0 : 1, snap);
                 }
                 const int snap_code = do_verify_snap ? (((gdp_cur_slot + 1) % GdpWeights::kStateRingSlots) + 1) : 0;
                 if (slot_rows) {
@@ -4507,11 +4593,12 @@ struct NemoChonkModel::Impl {
             } else if (slot_rows) {
                 const int H256 = local_dsa_heads() * cfg.head_dim;
                 run_linear(b.dsa.wqkv, s_x, s_dsa_qkv, M, D, H256 + 512, 0, false, sp.block_idx, "dsa_wqkv");
-                for (int r = 0; r < M; ++r) {
+                for (int r = 0, nr = 1; r < M; r += nr) {
                     const auto& sr = (*slot_rows)[(size_t)r];
                     const auto& qb = seqs[(size_t)sr.slot].blk[bi];
+                    nr = std::max(1, seqs[(size_t)sr.slot].verify_len);
                     const DsaRow dr{r, qb[2], qb[3], qb[4]};
-                    run_dsa(b.dsa, static_cast<uint8_t*>(s_x) + (size_t)r * (size_t)D * 2, nullptr, 1, sr.pos,
+                    run_dsa(b.dsa, static_cast<uint8_t*>(s_x) + (size_t)r * (size_t)D * 2, nullptr, nr, sr.pos,
                             cfg.dsa_fp8_kv_cache, cfg.dsa_topk, sp.block_idx, false, &dr);
                 }
                 run_linear(b.dsa.wo, s_dsa_attn, s_mixer_out, M, H256, D, 0, false, sp.block_idx, "dsa_wo");
@@ -6270,7 +6357,9 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
             const int vc = d.local_vocab();
             DevLinear* q4_mtp = (!bf16_head && load_mtp && cfg.dim <= 4096 && tp > 1 && !env_flag_on("XE_NC_NO_MTP_Q4_HEAD"))
                                     ? &d.lm_head_mtp_i4 : nullptr;
-            d.lm_head = bf16_head ? d.upload_linear_sharded(st, stream, "output", /*allow_fp8=*/false, v0, vc, 0, cfg.dim)
+            const bool exl3_head = cfg.exl3_mul1 && !bf16_head && opt.tp_size <= 1 && !env_flag_on("XE_NC_HEAD_I8");
+            d.lm_head = exl3_head ? d.upload_exl3_head(st, "lm_head")
+                        : bf16_head ? d.upload_linear_sharded(st, stream, "output", /*allow_fp8=*/false, v0, vc, 0, cfg.dim)
                                   : d.upload_i8_row_linear_sharded(st, stream, "output", v0, vc, q4_mtp);
         }
     }
@@ -6923,6 +7012,58 @@ void NemoChonkModel::restore_prefix_snapshot(const StagePrefixSnap& snap) {
 }
 
 void NemoChonkModel::activate_slot(int slot) { impl_->activate_slot(slot); }
+
+void NemoChonkModel::rollback_slot(int slot, int keep_pos) {
+    auto& d = *impl_;
+    const int was = d.active_seq;
+    d.activate_slot(slot);
+    rollback(keep_pos);
+    // Hidden states of rejected drafts are no basis for the next draft.
+    d.mtp.recent_h_count = std::clamp(keep_pos - d.mtp.recent_h_start, 0, d.mtp.recent_h_count);
+    d.activate_slot(was);
+}
+
+void NemoChonkModel::mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows,
+                                       std::vector<bool>& ok) {
+    auto& d = *impl_;
+    out_rows.assign(reqs.size(), {});
+    ok.assign(reqs.size(), false);
+    if (!d.mtp.loaded || reqs.empty()) return;
+    if ((int)reqs.size() > kNemoChonkMaxSlotRows) throw std::runtime_error("NemoChonk: too many slots for one draft pass");
+    const int was = d.active_seq;
+    std::vector<int32_t> toks;
+    std::vector<NemoChonkSlotRow> rows;
+    std::vector<std::pair<size_t, const void*>> src;  // request, hidden state of its last position
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        const auto& r = reqs[i];
+        d.activate_slot(r.slot);
+        d.kv_need(r.slot, r.pos + 1);
+        mtp_catchup(*r.hist, r.pos - 1);
+        const int idx = r.pos - 1 - d.mtp.recent_h_start;
+        if (idx < 0 || idx >= d.mtp.recent_h_count) continue;
+        src.push_back({i, static_cast<const uint8_t*>(d.mtp.recent_h_dev) + (size_t)idx * (size_t)cfg_.dim * 2});
+        toks.push_back(r.hist->at((size_t)r.pos));
+        rows.push_back({r.slot, toks.back(), r.pos - 1});
+        d.mtp.synced_pos = std::max(d.mtp.synced_pos, r.pos);
+    }
+    d.activate_slot(was);
+    if (rows.empty()) return;
+    d.ensure_scratch((int)rows.size());
+    for (size_t j = 0; j < src.size(); ++j) {
+        rt_->d2d(static_cast<uint8_t*>(d.s_streams) + j * (size_t)cfg_.dim * 2, src[j].second, (size_t)cfg_.dim * 2);
+    }
+    d.imm_dirty = true;
+    d.seq_store(d.seqs[(size_t)was]);
+    d.run_mtp_forward(toks, d.s_streams, 0, /*kv_only=*/false, &rows);
+    std::vector<NemoChonkTopKRow> got;
+    d.run_lm_head_and_topk(d.s_mtp_x, (int)rows.size(), /*all_rows=*/true, got, /*use_mtp_head=*/true);
+    for (size_t j = 0; j < src.size() && j < got.size(); ++j) {
+        out_rows[src[j].first] = got[j];
+        ok[src[j].first] = true;
+    }
+    d.mtp.proposed_total += (uint64_t)src.size();
+    ++d.mtp.calls_total;
+}
 bool NemoChonkModel::slot_memory_fits(int slot, int tokens) { return impl_->kv_fits(slot, tokens); }
 void NemoChonkModel::release_slot_memory(int slot) { impl_->kv_release(slot); }
 void NemoChonkModel::set_make_room(std::function<bool()> fn) { impl_->kv_make_room = std::move(fn); }

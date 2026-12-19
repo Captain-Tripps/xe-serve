@@ -76,11 +76,27 @@ int main(int argc, char** argv) {
         }
     };
     Rows alone[4], alone2[4], shared[4], verify[4], one;
+    Rows mtp_alone[4], mtp_shared[4], mtp_same[4], pair[4], pair_same[4];
+    auto hist_at = [&](int s, int i) {  // tokens up to the pending one
+        std::vector<int32_t> h = prompt[(size_t)s];
+        h.insert(h.end(), forced[(size_t)s].begin(), forced[(size_t)s].begin() + i + 1);
+        return h;
+    };
     for (int pass = 0; pass < 2; ++pass) {
         fill();
         for (int s = 0; s < 4; ++s) {
             pipe.activate_slot(s);
             for (int i = 0; i < steps; ++i) {
+                if (pass) {
+                    std::vector<int32_t> d;
+                    std::vector<std::vector<int>> qi;
+                    std::vector<std::vector<float>> qp;
+                    auto take = [&](const NemoChonkTopKRow& row, std::vector<int>&, std::vector<float>&) {
+                        mtp_alone[s].push_back(row);
+                        return row.idx[0];
+                    };
+                    (void)pipe.mtp_propose_sampled_topk(hist_at(s, i), lens[s] + i, 1, take, d, qi, qp);
+                }
                 pipe.forward_topk({forced[(size_t)s][(size_t)i]}, lens[s] + i, false, one);
                 (pass ? alone2 : alone)[s].push_back(one[0]);
             }
@@ -108,8 +124,44 @@ int main(int argc, char** argv) {
         pipe.forward_slots_topk(rows, one);
         for (int k = 0; k < 4; ++k) shared[(k + i) % 4].push_back(one[(size_t)k]);
     }
+    fill();  // rounds of two sequences with one draft each; every third draft is wrong and taken back
+    for (int first = 0; first < 2; ++first) {
+        const int who[2] = {first, first + 2};
+        int at[2] = {0, 0};
+        for (int round = 0; at[0] + 2 <= steps && at[1] + 2 <= steps; ++round) {
+            std::vector<int32_t> h[2] = {hist_at(who[0], at[0]), hist_at(who[1], at[1])};
+            std::vector<NemoChonkSlotDraft> ask;
+            for (int k = 0; k < 2; ++k) ask.push_back({who[k], &h[k], lens[who[k]] + at[k]});
+            std::vector<bool> ok;
+            pipe.mtp_propose_slots(ask, one, ok);
+            for (int k = 0; k < 2; ++k) {
+                if (!ok[(size_t)k]) { std::printf("no draft for sequence %d at %d\n", who[k], at[k]); return 1; }
+                mtp_shared[who[k]].push_back(one[(size_t)k]);
+                mtp_same[who[k]].push_back(mtp_alone[who[k]][(size_t)at[k]]);
+            }
+            std::vector<NemoChonkSlotRow> rows;
+            bool wrong[2];
+            for (int k = 0; k < 2; ++k) {
+                const auto& f = forced[(size_t)who[k]];
+                wrong[k] = (round + k) % 3 == 2;
+                rows.push_back({who[k], f[(size_t)at[k]], lens[who[k]] + at[k]});
+                rows.push_back({who[k], wrong[k] ? 777 : f[(size_t)at[k] + 1], lens[who[k]] + at[k] + 1});
+            }
+            pipe.forward_slots_topk(rows, one);
+            for (int k = 0; k < 2; ++k) {
+                for (int d = 0; d < (wrong[k] ? 1 : 2); ++d) {
+                    pair[who[k]].push_back(one[(size_t)(2 * k + d)]);
+                    pair_same[who[k]].push_back(alone[who[k]][(size_t)(at[k] + d)]);
+                }
+                at[k] += wrong[k] ? 1 : 2;
+                if (wrong[k]) pipe.rollback_slot(who[k], lens[who[k]] + at[k]);
+            }
+        }
+    }
     for (int s = 0; s < 4; ++s) {
         std::printf("sequence %d, prompt %d\n", s, lens[s]);
+        compare("  alone / shared rounds with drafts", pair_same[s], pair[s]);
+        compare("  MTP draft alone / shared", mtp_same[s], mtp_shared[s]);
         compare("  alone / alone again", alone[s], alone2[s]);
         alone2[s].resize(verify[s].size());
         std::copy(alone[s].begin(), alone[s].begin() + (long)verify[s].size(), alone2[s].begin());

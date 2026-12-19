@@ -62,13 +62,20 @@ struct NemoChonkValidateReport {
 
 // Exact GPU top-K readback row for fast zero-full-vocab-D2H sampling (greedy, top_k <= 64, or min_p certificate).
 // Every unreturned vocabulary logit is strictly <= tail_bound (max of shard kTopK-th logits).
-// Next token of one sequence slot for a shared decode step.
+// Next token of one sequence slot for a shared decode step. Several rows of one slot are its pending token and the drafts
+// after it: consecutive rows, consecutive positions.
 struct NemoChonkSlotRow {
     int slot = 0;
     int32_t token = 0;
     int pos = 0;
 };
 constexpr int kNemoChonkMaxSlotRows = 4;
+// One MTP draft for a slot: `hist` holds the tokens 0..pos, the pending token last.
+struct NemoChonkSlotDraft {
+    int slot = 0;
+    const std::vector<int32_t>* hist = nullptr;
+    int pos = 0;
+};
 
 struct NemoChonkTopKRow {
     static constexpr int kShardK = 64;
@@ -162,6 +169,9 @@ public:
     // Several slots share one KV memory. slot_memory_fits gives the slot memory for that many tokens, false when the pool
     // is short; the make-room callback runs when a request outgrows its memory and frees an idle slot's.
     bool slot_memory_fits(int slot, int tokens);
+    // First MTP draft of several slots in one pass. ok[i] is false when the slot has no hidden state to draft from.
+    void mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows, std::vector<bool>& ok);
+    void rollback_slot(int slot, int keep_pos);
     void release_slot_memory(int slot);
     void set_make_room(std::function<bool()> fn);
     int slot_memory_tokens() const;
@@ -266,6 +276,10 @@ public:
     // All later calls work on this sequence. The caller serialises calls and switches only between whole calls.
     void activate_slot(int slot);
     int num_slots() const { return opt_.model.slots; }
+    void mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows, std::vector<bool>& ok) {
+        stages_[0]->mtp_propose_slots(reqs, out_rows, ok);
+    }
+    void rollback_slot(int slot, int keep_pos) { stages_[0]->rollback_slot(slot, keep_pos); }
     bool slot_memory_fits(int slot, int tokens) { return stages_[0]->slot_memory_fits(slot, tokens); }
     void release_slot_memory(int slot) { stages_[0]->release_slot_memory(slot); }
     void set_make_room(std::function<bool()> fn) { stages_[0]->set_make_room(std::move(fn)); }
