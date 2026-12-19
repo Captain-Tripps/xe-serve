@@ -42,7 +42,7 @@
   "payload_normalization": "xe-serve-public-hygiene-v1",
   "schema_version": 1,
   "source_tree_state": "clean",
-  "synced_at_utc": "2026-12-19T00:25:41Z",
-  "upstream_base_commit_sha": "57459f800845d5c9be222ce0bb2963516971838e",
+  "synced_at_utc": "2026-12-19T00:34:30Z",
+  "upstream_base_commit_sha": "5713be034f12e01f77ca6dfe98a77c867f213392",
   "upstream_repo": "https://github.com/SergiioB/intel-xpu-inference-optimisation-skill"
 }
