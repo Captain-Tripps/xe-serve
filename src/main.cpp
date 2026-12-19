@@ -9874,6 +9874,8 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("nemochonk supports --tp 2, --pp N|auto, or --ep 2 (exclusive), batch 1, no --pp-split / --moe-cache-slots / --dflash / --loop");
     }
     const bool muse_batch_mode = muse_glimmer_type && max_concurrent > 1;
+    if (muse_batch_mode && (cli_sampling.repetition_guard || cli_sampling.max_generation_seconds > 0))
+        throw std::runtime_error("Muse batching does not support --repetition-guard or --max-generation-seconds");
     if (muse_batch_mode && (!serve_mode || repl_mode || max_concurrent > 4 || tp_size != 1 ||
                             pp_auto || (pp_set && pp_size != 1) || !no_vision || prefix_cache_enabled ||
                             kv_quant_str != "int4" || thinking_token_budget > 0 || prefill_chunk > 0)) {

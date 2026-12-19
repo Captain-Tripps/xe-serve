@@ -83,13 +83,20 @@ def run(directory, repeats, widths, parity, adaptive=False):
     wave([payload(0, PROMPTS[0], 32)])
     if parity:
         from urllib.error import HTTPError
-        for invalid in (dict(top_k=65), dict(presence_penalty=0.1), dict(logprobs=True)):
-            try:
-                with request({**payload(0, PROMPTS[0], 4), **invalid}):
-                    raise AssertionError(f"server accepted unsupported sampling {invalid}")
-            except HTTPError as err:
-                if err.code != 400:
-                    raise
+        for invalid in (dict(top_k=65), dict(presence_penalty=0.1), dict(logprobs=True),
+                        dict(repetition_guard=True), dict(max_generation_seconds=0.25)):
+            for stream in (False, True):
+                try:
+                    with request({**payload(0, PROMPTS[0], 4), **invalid, "stream": stream}):
+                        raise AssertionError(f"server accepted unsupported sampling {invalid}")
+                except HTTPError as err:
+                    if err.code != 400:
+                        raise
+        # Explicitly disabling the guards must keep the normal request path.
+        with request({**payload(0, PROMPTS[0], 4), "repetition_guard": False,
+                      "max_generation_seconds": 0}) as response:
+            if not json.load(response)["choices"]:
+                raise AssertionError("disabled guards should be accepted")
         for label, cases in [
             ("ring", boundaries()),
             ("tails", [payload(i, p, n, True) for i, (p, n) in enumerate(zip(PROMPTS, (1, 2, 5, 33)))]),

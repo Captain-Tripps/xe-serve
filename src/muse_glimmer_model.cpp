@@ -2651,8 +2651,8 @@ struct MuseGlimmerModel::Impl {
 
     // Exact CandidateSelector lattice scoring + path walk (matches sglang_dflash.py lines 2019-2172 bit-for-bit!).
     int dflash_finish_selector(int anchor_tok, int k,
-                               const std::vector<MuseGlimmerTopKRow>& merged_unary,
-                               const std::vector<uint16_t>& sel_h_bf16,
+                               std::span<const MuseGlimmerTopKRow> merged_unary,
+                               std::span<const uint16_t> sel_h_bf16,
                                std::vector<int32_t>& out_drafts,
                                const SamplingParams* sp, Sampler* sampler,
                                std::vector<std::vector<int>>* out_q_ids,
@@ -2958,8 +2958,8 @@ void MuseGlimmerModel::propose_batch(const std::vector<Proposal>& jobs) {
     for (const auto& job : jobs) {
         const int k = job.span.rows - 1;
         int got = d.dflash_finish_selector(job.anchor, k,
-            {unary.begin() + off, unary.begin() + off + k},
-            {hidden.begin() + off * rank, hidden.begin() + (off + k) * rank},
+            std::span(unary).subspan(off, k),
+            std::span(hidden).subspan(size_t(off) * rank, size_t(k) * rank),
             *job.drafts, job.sampling, job.sampler, job.ids, job.probs);
         if (got != k) throw std::logic_error("unexpected proposal length");
         off += k;

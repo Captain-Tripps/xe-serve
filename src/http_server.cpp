@@ -2312,6 +2312,10 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     }
     if (cfg.model_family == "muse_glimmer" && cfg.max_concurrent > 1) {
         const auto& sampling = greq.sampling;
+        if (sampling.repetition_guard || sampling.max_generation_seconds > 0) {
+            e.message = "Muse batching does not support repetition_guard or max_generation_seconds";
+            return false;
+        }
         if (greq.structured || sampling.has_penalties() || sampling.reports_logprobs() ||
             sampling.suppressed_token_id >= 0 || !greq.images.empty() ||
             (sampling.temperature > 0 && (sampling.top_k <= 0 || sampling.top_k > 64))) {

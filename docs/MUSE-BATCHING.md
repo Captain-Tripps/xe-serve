@@ -25,17 +25,35 @@ their local directories. Start with a context limit that fits the GPU.
   count even if fewer clients arrive. Model weights are shared.
 - Omit both DFlash options for target-only batching. With an assistant and
   no explicit K, the maximum draft depth is seven, reduced by recent misses
-  and the number of decoding slots. Two or more active decoders cap K at three.
-  Each row group fits 16 rows including
-  anchors. An explicit K must be at most seven and fit all configured slots,
+  and the number of decoding slots. For one through four
+  active decoders the respective caps are 7, 3, 4 and 3. Recent misses
+  can reduce the cap to 3. Each group fits 16 rows including anchors.
+  An explicit K must be at most seven and fit all configured slots,
   e.g. K=3 at four slots or K=7 at two. The existing speculative backoff
   can temporarily disable drafts after repeated rejections.
 - Use greedy decoding or sampling with top_k from 1 through 64.
   For structured output, logprobs, penalties, logit bias, thinking budgets,
-  vision or prefix caching, use the single-slot server.
-- One prompt chunk can run between decode steps. A short arrival can bypass
-  one long prompt chunk before scheduling returns to that prompt. Long
-  prefills can still increase inter-token latency. A GPU error terminates
+  vision or prefix caching, use the single-slot server. Enabling
+  `repetition_guard` or `max_generation_seconds` also requires one slot.
+  The multi-slot server rejects these options at startup or with HTTP 400
+  before a stream starts. Explicit false and zero remain valid.
+- One prompt chunk can run between decode steps. A prompt that fits in one
+  chunk may bypass a runnable long prompt once. The last chunk of a long
+  prompt keeps its original priority. Long
+  prefills can still increase inter-token latency. During active decode,
+  a 4,096-row prefill chunk yields after 2,048 rows if at least 1,536 rows
+  remain in that chunk. Subsequent chunks keep their original boundaries.
+- When two multi-chunk requests compete for decode and prefill, the worker
+  normally reserves 100 ms of decode time between chunks. If pending input
+  reaches 128 rows per remaining output token of the closest-to-finished
+  decoder, the worker favors finishing one prompt and allows 400 ms between
+  chunks or up to 4 s after a prompt completes. These B70 heuristics trade
+  time to first token for fewer pauses in active streams. Short answers may
+  finish sequentially. The worker keeps decoding during these windows and
+  immediately resumes prefill when no long-context decoder is writable.
+  During a window, further single-chunk arrivals may run without extending
+  it. After a bypass, the waiting long prompt gets the next eligible turn.
+- A GPU error terminates
   the scheduler and fails outstanding jobs. Restart the server after a GPU fault.
 
 ## Check correctness and throughput

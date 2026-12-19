@@ -4,6 +4,7 @@
 
 // One GPU worker owns the model. HTTP threads own their callbacks and drain bounded queues.
 #include "spec_adaptive_backoff.hpp"
+#include "exl3_dense_prefill_plan.hpp"
 #include "http_server.hpp"
 #include "muse_glimmer_model.hpp"
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <cstdio>
 #include <utility>
 #include <mutex>
 #include <thread>
@@ -19,6 +21,15 @@ using namespace std;
 using Clock = chrono::steady_clock;
 using Model = MuseGlimmerModel;
 static double since(Clock::time_point t) { return chrono::duration<double, milli>(Clock::now() - t).count(); }
+// Yield to active decoders halfway through a large prefill. Keep the
+// original chunk boundaries even if the other client leaves mid-chunk.
+// Both halves must stay above the FP16 strip dispatch threshold.
+inline int prefill_rows(int limit, int pos, int remaining, bool decoding) {
+    const int rows = min(limit - pos % limit, remaining);
+    if (decoding && limit == 4096 && rows >= 2048 + kExl3DpMinRowsFp16)
+        return 2048;
+    return rows;
+}
 struct Job {
     const GenerateRequest &req;
     mutex output_mu;
@@ -26,21 +37,27 @@ struct Job {
     deque<int> tokens;
     atomic<bool> cancelled{false};
     bool finished = false;
-    exception_ptr error;
+    // Give each consumer its own diagnostic. Do not rethrow a single
+    // worker exception concurrently on all client threads.
+    array<char, 512> error{};
     // A slow client can buffer at most 64 tokens before the scheduler skips it.
     bool writable() {
         lock_guard lock(output_mu);
         return tokens.size() <= 56;
     }
-    void finish(exception_ptr e = {}) {
+    void finish(const char* message = nullptr) {
         {
             lock_guard lock(output_mu);
             finished = true;
-            error = e;
+            if (message)
+                snprintf(error.data(), error.size(), "%s", *message ? message : "Muse worker failed");
         }
         output_ready.notify_one();
     }
-    GenerateStats consume(TokenCallback emit, const function<void()> &remove_pending) {
+    // No type erasure or heap allocation for the callback after queue admission.
+    // The GPU worker borrows req until finish() and consume must wait for it.
+    template<class QueueEvent>
+    GenerateStats consume(TokenCallback emit, QueueEvent&& queue_event) {
         exception_ptr failure;
         int observed = 0;
         bool notified = false;
@@ -56,7 +73,9 @@ struct Job {
             int t = has ? tokens.front() : 0;
             if (has)
                 tokens.pop_front();
+            const bool resumed = has && tokens.size() == 56;
             lock.unlock();
+            if (resumed) queue_event(false);
             try {
                 if (!cancelled) {
                     if (has) {
@@ -75,14 +94,14 @@ struct Job {
             // Never take the queue lock while holding output_mu.
             if (cancelled && !notified) {
                 notified = true;
-                remove_pending();
+                queue_event(true);
             }
             lock.lock();
         }
         if (failure)
             rethrow_exception(failure);
-        if (error)
-            rethrow_exception(error);
+        if (error[0])
+            throw runtime_error(error.data());
         // EOS counts as a generated token under the server contract.
         if (cancelled && observed < req.max_tokens) stats.finish_reason = "stop";
         stats.completion_tokens = observed;
@@ -108,7 +127,10 @@ struct Job {
     Clock::time_point start, decode;
     Job(const GenerateRequest &r, int k) : req(r), sampler(r.sampling, r.prompt_ids), backoff(config(k)) {}
     int depth(int active, int K, bool adaptive) const {
-        int cap = adaptive ? ((reduced || active > 1) ? 3 : 7) : K;
+        // Three decoders can share 15 verification rows, four need all 16.
+        int cap = K;
+        if (adaptive)
+            cap = reduced ? 3 : active == 1 ? 7 : active == 3 ? 4 : 3;
         return backoff.choose_k(min(cap, req.max_tokens - stats.completion_tokens - 1));
     }
     void observe(int k, int accepted) {
@@ -122,10 +144,38 @@ struct Job {
             reduced = false;
     }
 };
+// Give a long-context decoder a head start when the queued prefill work
+// dwarfs its remaining output budget. At roughly 1k prefill vs 30-45 decode
+// tokens/s on B70, 128 input tokens cost several times one decode token.
+// The threshold preserves joint decode opportunities for longer answers.
+// A bypassing short prompt never extends a window.
+struct DecodeWindow {
+    Clock::time_point until{};
+    static bool under_pressure(int64_t pending_rows, int remaining) {
+        return remaining > 0 && pending_rows >= int64_t(remaining) * 128;
+    }
+    void after_chunk(bool large, bool last, bool pressure, Clock::time_point now) {
+        if (large)
+            until = now + (pressure ? (last ? chrono::seconds(4) : chrono::milliseconds(400))
+                                    : chrono::milliseconds(100));
+    }
+    bool defer(bool large, bool has_decoder, Clock::time_point now) {
+        if (!has_decoder) until = {};
+        return large && now < until;
+    }
+};
+// A separate clock for decode windows keeps scheduling tests deterministic.
+// Cancellation and stall callbacks run under the queue lock and must not
+// block, throw or re-enter.
+struct NoEvents {
+    Clock::time_point window_now() const noexcept { return Clock::now(); }
+    void cancelled() const noexcept {}
+    void stalled() const noexcept {}
+};
 // The caller owns the server lifetime. All HTTP workers finish before serve returns.
-template<class Serve>
-int run(Model& model, const HttpServerConfig& cfg, const std::set<int>& eos,
-        int K, bool adaptive, Serve&& serve) {
+template<class Device, class Serve, class Events = NoEvents>
+int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
+        int K, bool adaptive, Serve&& serve, const Events& events = {}) {
     if (cfg.max_concurrent < 2 || cfg.max_concurrent > 4 || K < 0 || K > 7 ||
         (adaptive && K != 7) || (!adaptive && (1 + K) * cfg.max_concurrent > 16))
         throw invalid_argument("invalid Muse slot or draft budget");
@@ -136,11 +186,19 @@ int run(Model& model, const HttpServerConfig& cfg, const std::set<int>& eos,
     thread gpu([&] {
         shared_ptr<Job> slots[4] = {};
 
-        auto complete = [&](int i, exception_ptr err = nullptr) {
+        auto complete = [&](int i, const char* err = nullptr) {
             auto j = exchange(slots[i], nullptr);
             if (j->stats.completion_tokens > 0)
                 j->stats.decode_ms = since(j->decode);
             j->finish(err);
+        };
+        auto fail_all = [&](const char* message) {
+            // Caller holds mu. Failure reporting must not allocate on the worker.
+            done = true;
+            for (int i = 0; i < cfg.max_concurrent; ++i)
+                if (slots[i]) complete(i, message);
+            for (auto& j : pending) j->finish(message);
+            pending.clear();
         };
         auto send = [&](int i, int token) {
             Job &j = *slots[i];
@@ -168,18 +226,14 @@ int run(Model& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         };
         int cursor = 0;
         bool gave_priority = false;
+        DecodeWindow window;
         for (;;) {
             {
                 unique_lock lock(mu);
                 if (none_of(begin(slots), end(slots), [](const auto &j) { return bool(j); }))
                     wake.wait(lock, [&] { return done || !pending.empty(); });
                 if (done) {
-                    auto err = make_exception_ptr(runtime_error("scheduler stopped"));
-                    for (auto &j : pending)
-                        j->finish(err);
-                    for (int i = 0; i < 4; i++)
-                        if (slots[i])
-                            complete(i, err);
+                    fail_all("scheduler stopped");
                     break;
                 }
                 for (int l = 0; l < cfg.max_concurrent; l++)
@@ -195,6 +249,9 @@ int run(Model& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                 vector<MuseGlimmerTopKRow> rows;
                 vector<int> decoding;
                 int pre = -1, short_job = -1;
+                bool long_decoder = false;
+                int64_t backlog = 0;
+                int remaining = cfg.max_seq;
                 for (int a = 0; a < 4; a++) {
                     int i = (cursor + a) % 4;
                     if (!slots[i])
@@ -205,19 +262,27 @@ int run(Model& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         continue;
                     }
                     if (j.pos < (int)j.req.prompt_ids.size()) {
+                        backlog += int(j.req.prompt_ids.size()) - j.pos;
                         if (pre < 0)
                             pre = i;
-                        if (short_job < 0 && int(j.req.prompt_ids.size()) - j.pos <= model.chunk_limit())
+                        if (short_job < 0 && int(j.req.prompt_ids.size()) <= model.chunk_limit())
                             short_job = i;
-                    } else if (j.writable())
+                    } else if (j.writable()) {
                         decoding.push_back(i);
+                        if (int(j.req.prompt_ids.size()) > model.chunk_limit()) {
+                            long_decoder = true;
+                            remaining = min(remaining, j.req.max_tokens - j.stats.completion_tokens);
+                        }
+                    }
                 }
-                // Let a one-chunk request bypass a long prefill once, then return
-                // to the interrupted cursor even under a stream of short arrivals.
-                gave_priority = !gave_priority && short_job >= 0 && short_job != pre;
-                if (gave_priority) pre = short_job;
-                // One bounded prefill quantum per decode iteration. Favor first completion
-                // while no stream is decoding. Rotate pending prompts under active decode.
+                // A long prompt stays long even on its last chunk. While it
+                // cannot run, use available turns for single-chunk arrivals.
+                // Keep its cursor and its right to run when the window expires.
+                const bool deferred = window.defer(pre >= 0 && pre != short_job,
+                                                   long_decoder, events.window_now());
+                const bool bypass = short_job >= 0 && short_job != pre && (deferred || !gave_priority);
+                if (bypass) pre = short_job;
+                else if (deferred) pre = -1;
                 if (pre >= 0) {
                     auto &j = *slots[pre];
                     auto &r = j.req;
@@ -227,21 +292,41 @@ int run(Model& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         j.start = Clock::now();
                         j.stats.prompt_tokens = r.prompt_ids.size();
                     }
-                    // Keep EXL3 dispatch identical across scheduling orders.
                     const int limit = model.chunk_limit();
-                    int n = min(limit, int(r.prompt_ids.size()) - j.pos);
+                    int n = prefill_rows(limit, j.pos, int(r.prompt_ids.size()) - j.pos, !decoding.empty());
                     vector<int> ids(r.prompt_ids.begin() + j.pos, r.prompt_ids.begin() + j.pos + n);
                     model.prefill_batch({pre, j.pos, n}, ids, r.prompt_ids.size(), rows);
                     j.pos += n;
                     j.stats.prefill_tokens += n;
                     bool last = j.pos == (int)r.prompt_ids.size();
-                    if (!gave_priority) cursor = last || !decoding.empty() ? (pre + 1) % 4 : pre;
+                    gave_priority = bypass;
+                    if (last && r.max_tokens > 1)
+                        remaining = min(remaining, r.max_tokens - 1);
+                    const bool pressure = DecodeWindow::under_pressure(backlog - n, remaining);
+                    window.after_chunk(pre != short_job, last, pressure, events.window_now());
+                    if (!gave_priority)
+                        cursor = last || (!pressure && !decoding.empty()) ? (pre + 1) % 4 : pre;
                     if (last) {
                         const auto &row = rows.at(0);
                         send(pre, j.sampler.sample_from_topk(row.val, row.idx, row.count, r.sampling));
                     }
                 } else if (decoding.empty()) {
-                    this_thread::sleep_for(chrono::milliseconds(1));
+                    // Consumers release output_mu before taking mu. Recheck under
+                    // the queue lock to avoid missing a drain or cancellation.
+                    unique_lock lock(mu);
+                    wake.wait(lock, [&] {
+                        if (done) return true;
+                        for (int l = 0; l < cfg.max_concurrent; ++l) {
+                            if (!slots[l]) {
+                                if (!pending.empty()) return true;
+                            } else if (slots[l]->cancelled || slots[l]->writable()) {
+                                return true;
+                            }
+                        }
+                        events.stalled();
+                        return false;
+                    });
+                    continue;
                 }
                 vector<Model::Proposal> proposals;
                 for (int i : decoding) {
@@ -321,13 +406,13 @@ int run(Model& model, const HttpServerConfig& cfg, const std::set<int>& eos,
             } catch (...) {
                 // A failed shared GPU operation invalidates the device state. Fail closed.
                 lock_guard lock(mu);
-                done = true;
-                for (int i = 0; i < 4; i++)
-                    if (slots[i])
-                        complete(i, current_exception());
-                for (auto &j : pending)
-                    j->finish(current_exception());
-                pending.clear();
+                try {
+                    throw;
+                } catch (const std::exception& e) {
+                    fail_all(e.what());
+                } catch (...) {
+                    fail_all("unknown Muse worker failure");
+                }
                 break;
             }
         }
@@ -342,12 +427,26 @@ int run(Model& model, const HttpServerConfig& cfg, const std::set<int>& eos,
     };
     auto submit = [&](const GenerateRequest &r, TokenCallback cb) {
         const auto &s = r.sampling;
+        if (s.repetition_guard || s.max_generation_seconds > 0)
+            throw invalid_argument("Muse batching does not support repetition_guard or max_generation_seconds");
         if (r.structured || s.has_penalties() || s.reports_logprobs() || s.suppressed_token_id >= 0 ||
             (s.temperature > 0 && (s.top_k <= 0 || s.top_k > 64)) || r.prompt_ids.empty() ||
             r.thinking_budget.enabled() || !r.images.empty() || r.max_tokens < 1 ||
             r.prompt_ids.size() + r.max_tokens > size_t(cfg.max_seq))
             throw runtime_error("Muse text batching: greedy or top_k 1..64 required");
         auto j = make_shared<Job>(r, K);
+        auto queue_event = [&](bool cancel) {
+            lock_guard lock(mu);
+            if (cancel) {
+                events.cancelled();
+                auto it = find(pending.begin(), pending.end(), j);
+                if (it != pending.end()) {
+                    pending.erase(it);
+                    j->finish();
+                }
+            }
+            wake.notify_one();
+        };
         {
             lock_guard lock(mu);
             if (done || pending.size() >= 16)
@@ -355,14 +454,7 @@ int run(Model& model, const HttpServerConfig& cfg, const std::set<int>& eos,
             pending.push_back(j);
         }
         wake.notify_one();
-        return j->consume(move(cb), [&] {
-            lock_guard lock(mu);
-            auto it = find(pending.begin(), pending.end(), j);
-            if (it != pending.end()) {
-                pending.erase(it);
-                j->finish();
-            }
-        });
+        return j->consume(move(cb), queue_event);
     };
     int rc;
     try {
