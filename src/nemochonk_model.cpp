@@ -1400,6 +1400,23 @@ struct NemoChonkModel::Impl {
 
     // Embeddings (shared host RAM across stages!) + final norm / readout / lm_head
     std::shared_ptr<std::vector<uint16_t>> tok_emb_host_ptr; // [vocab, dim] BF16 (shared across TP2/PP2 stages!)
+    // Per-position input-embedding overrides (vision [IMG] rows), sorted by pos; empty outside multimodal prefill.
+    std::vector<NemoChonkEmbedSpan> emb_overrides;
+
+    // Overwrite rows of a host [M, dim] BF16 embedding block covering absolute positions [start_pos, start_pos + M).
+    void apply_embed_overrides(uint16_t* dst, int start_pos, int M) const {
+        if (emb_overrides.empty() || start_pos < 0) return;
+        const size_t D = (size_t)cfg.dim;
+        const int end = start_pos + M;
+        for (const auto& sp : emb_overrides) {
+            const int lo = std::max(sp.pos, start_pos);
+            const int hi = std::min(sp.pos + sp.count, end);
+            if (lo >= hi) continue;
+            std::memcpy(dst + (size_t)(lo - start_pos) * D,
+                        sp.rows_bf16 + (size_t)(lo - sp.pos) * D,
+                        (size_t)(hi - lo) * D * sizeof(uint16_t));
+        }
+    }
     void* final_read_logit = nullptr;   // [3] BF16
     void* final_norm_w = nullptr;       // [dim] BF16
     DevLinear lm_head;                  // [vocab, dim] BF16 or INT8 (last stage, rank 0 in EP=2)
@@ -3770,7 +3787,7 @@ struct NemoChonkModel::Impl {
         }
     }
 
-    void stage_embed_tokens_pinned(const std::vector<int32_t>& tokens) {
+    void stage_embed_tokens_pinned(const std::vector<int32_t>& tokens, int start_pos = -1) {
         const int M = (int)tokens.size();
         const int D = cfg.dim;
         const uint16_t* emb_base = tok_emb_host_ptr->data();
@@ -3784,14 +3801,16 @@ struct NemoChonkModel::Impl {
                         emb_base + (size_t)tid * (size_t)D,
                         (size_t)D * sizeof(uint16_t));
         }
+        apply_embed_overrides(dst, start_pos, M);
     }
 
-    void embed_tokens_to_dev(const std::vector<int32_t>& tokens, void* dst_dev) {
+    // start_pos >= 0 applies emb_overrides for absolute positions [start_pos, start_pos + M).
+    void embed_tokens_to_dev(const std::vector<int32_t>& tokens, void* dst_dev, int start_pos = -1) {
         const int M = (int)tokens.size();
         const int D = cfg.dim;
         const uint16_t* emb_base = tok_emb_host_ptr->data();
         if (M <= kMaxVerify && emb_pinned_host != nullptr) {
-            if (!active_pos_dev) stage_embed_tokens_pinned(tokens);
+            if (!active_pos_dev) stage_embed_tokens_pinned(tokens, start_pos);
             rt->h2d(dst_dev, emb_pinned_host, (size_t)M * (size_t)D * sizeof(uint16_t));
             return;
         }
@@ -3816,6 +3835,7 @@ struct NemoChonkModel::Impl {
                             emb_base + (size_t)tid * (size_t)D,
                             (size_t)D * sizeof(uint16_t));
             }
+            apply_embed_overrides(dst, start_pos, M);
             rt->h2d(dst_dev, emb_prefill_pinned[sl], (size_t)M * (size_t)D * sizeof(uint16_t));
             emb_prefill_busy[sl] = true;
             return;
@@ -3830,6 +3850,7 @@ struct NemoChonkModel::Impl {
                         emb_base + (size_t)tid * (size_t)D,
                         (size_t)D * sizeof(uint16_t));
         }
+        apply_embed_overrides(host_emb.data(), start_pos, M);
         L0Runtime::DmaUnwindGuard guard(*rt);
         rt->h2d(dst_dev, host_emb.data(), host_emb.size() * sizeof(uint16_t));
         rt->sync();
@@ -4397,7 +4418,7 @@ struct NemoChonkModel::Impl {
         } rec_guard{rt, &active_pos_dev, false};
 
         if (can_replay) {
-            stage_embed_tokens_pinned(tokens);
+            stage_embed_tokens_pinned(tokens, start_pos);
             const int seq_len = start_pos + M;
             pos_pinned_host[0] = start_pos;
             pos_pinned_host[1] = seq_len;
@@ -4444,7 +4465,7 @@ struct NemoChonkModel::Impl {
 
         // Stage input: first stage embeds tokens -> 3 wide residual streams; later stages receive streams
         if (bb == 0) {
-            embed_tokens_to_dev(tokens, s_emb);
+            embed_tokens_to_dev(tokens, s_emb, start_pos);
             const uint32_t tot = (uint32_t)(M * D);
             rt->launch(k_wide_init, (tot + 255) / 256, 1, 1, 256, 1, 1, s_emb, s_streams, M, D);
         } else {
@@ -5243,7 +5264,7 @@ struct NemoChonkModel::Impl {
                     if (abort_fn && (*abort_fn) && (*abort_fn)()) { rt->sync(); return -1; }
                     const int n_s = std::min(kStrip, M_wide - t0);
                     std::vector<int32_t> sl(tokens.begin() + t0, tokens.begin() + t0 + n_s);
-                    embed_tokens_to_dev(sl, s_emb);
+                    embed_tokens_to_dev(sl, s_emb, start_pos + t0);
                     const uint32_t tot = (uint32_t)(n_s * D);
                     rt->launch(k_wide_init, (tot + 255) / 256, 1, 1, 256, 1, 1, s_emb, s_streams, n_s, D);
                     rt->d2h(h_streams + (size_t)t0 * 3ULL * (size_t)D, s_streams,
@@ -7080,6 +7101,21 @@ void NemoChonkModel::rollback(int keep_pos) {
     }
 }
 
+void NemoChonkModel::set_embed_overrides(std::vector<NemoChonkEmbedSpan> spans) {
+    std::sort(spans.begin(), spans.end(), [](const NemoChonkEmbedSpan& a, const NemoChonkEmbedSpan& b) { return a.pos < b.pos; });
+    for (size_t i = 0; i < spans.size(); ++i) {
+        if (spans[i].count <= 0 || spans[i].pos < 0 || spans[i].rows_bf16 == nullptr) {
+            throw std::runtime_error("NemoChonk: invalid embedding override span");
+        }
+        if (i > 0 && spans[i - 1].pos + spans[i - 1].count > spans[i].pos) {
+            throw std::runtime_error("NemoChonk: overlapping embedding override spans");
+        }
+    }
+    impl_->emb_overrides = std::move(spans);
+}
+
+void NemoChonkModel::clear_embed_overrides() { impl_->emb_overrides.clear(); }
+
 void NemoChonkModel::reset() {
     impl_->reset_states();
 }
@@ -8157,6 +8193,14 @@ void NemoChonkPipeline::rollback(int keep_pos) {
     } else {
         for (auto& st : stages_) st->rollback(keep_pos);
     }
+}
+
+void NemoChonkPipeline::set_embed_overrides(const std::vector<NemoChonkEmbedSpan>& spans) {
+    for (auto& s : stages_) s->set_embed_overrides(spans);
+}
+
+void NemoChonkPipeline::clear_embed_overrides() {
+    for (auto& s : stages_) s->clear_embed_overrides();
 }
 
 void NemoChonkPipeline::reset() {
