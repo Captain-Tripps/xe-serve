@@ -1585,7 +1585,8 @@ bool extract_message_content(const JsonVal& content_val, bool vision_enabled,
                         }
                         img.content_hash = xe2::vision::hash_bytes_fnv1a64(img.bytes.data(), img.bytes.size());
                         images.push_back(std::move(img));
-                        parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", images.back().num_tokens});
+                        parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", images.back().num_tokens,
+                                                        images.back().grid_w / 2});
                         has_image = true;
                         continue;
                     }

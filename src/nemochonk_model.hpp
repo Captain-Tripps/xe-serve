@@ -22,6 +22,14 @@ namespace xe2 {
 
 inline constexpr int kNemoChonkMtpMaxK = 3;
 
+// A run of consecutive prompt positions whose input embeddings come from `rows_bf16` ([count, dim] BF16,
+// owned by the caller and alive until cleared) instead of tok_embeddings: Pixtral vision [IMG] rows.
+struct NemoChonkEmbedSpan {
+    int pos = 0;
+    int count = 0;
+    const uint16_t* rows_bf16 = nullptr;
+};
+
 struct NemoChonkOptions {
     std::string kernel_dir = "kernels";
     int device = 0;
@@ -124,6 +132,9 @@ public:
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                       bool all_rows, std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, float* dst_shard);
+    // Input-embedding overrides for prompt positions this stage embeds (sorted, non-overlapping spans).
+    void set_embed_overrides(std::vector<NemoChonkEmbedSpan> spans);
+    void clear_embed_overrides();
 
     // Compact host-RAM checkpoint of the stage's recurrent/ring state (GDP FP32 states + conv rings +
     // MTP hidden state). Large DSA FP8 KV and indexer caches stay in VRAM at 0..pos-1 along token lineage.
@@ -242,6 +253,10 @@ public:
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                       std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, std::vector<float>& out_row);
+    // Vision: replace the input embeddings of prompt positions (applied on every stage that embeds tokens).
+    void set_embed_overrides(const std::vector<NemoChonkEmbedSpan>& spans);
+    void clear_embed_overrides();
+    L0Runtime& primary_runtime() { return *runtimes_.at(0); }
     void rollback(int keep_pos);
     void reset();
 
