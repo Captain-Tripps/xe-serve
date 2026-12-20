@@ -5,14 +5,21 @@ description: Use when creating or reviewing xe-serve release charts, social laun
 
 # xe-serve release visuals & consumer storytelling
 
-> **Jump:** §1 Canonical `3200×1800` 5-layer glassmorphic pipeline · §2 Visual tokens & 3-panel launch-card anatomy · §3 Six hard truth & visual gates · §4 Release asset kit & plain-text social copy rules
+> **Jump:** §1 Visual system split (v2 Social Brand Trio vs Dark Glassmorphic Release Cards) · §2 Rendering pipeline & tokens · §3 Six hard truth & visual gates · §4 Release asset kit & plain-text social copy rules
 
 Every asset must be understood by an Intel Arc owner in **5 seconds** (one takeaway, plain-English headline, honest Win-vs-Lose trade-offs) while upholding `xe-serve-contracts §6`.
 
-## 1. Canonical rendering pipeline (NEVER fall back to flat-navy `1440×860` boxes or `matplotlib` walls)
+## 1. Visual system split (STANDING DEFAULT — ALWAYS FOLLOW)
 
-- **Static Launch & Systems Cards (`1600×900` @ `2×` DPI = `3200×1800` 16:9 HTML/CSS + inline SVG → headless Chromium):**
-  Author self-contained HTML/SVG templates in an untracked scratch folder and load every number directly from verified receipts (`docs/BENCHMARKS.md`, `CHANGELOG.md`, `tools/xe_release_bench.py` JSON), never hand-invented:
+| Surface | Required Style | Canvas & Palette |
+|---|---|---|
+| **X / Social posts, research receipts, KL Pareto charts, comparisons & showoffs** | **v2 Production Brand Trio** (**Riso Ink** light flagship, **Ember Screen** dark silicon, **Thermal Receipt** silicon proof) | `1600×1000` @ `2×` DPI (`3200×2000`), `Inter Tight` + `Plus Jakarta Sans` + `JetBrains Mono`, chamfered 4-tile `Xe2` diamond monogram, zero `#HEX` swatch chips, `SergiioB/xe-serve` + `XE2 · 0-SPILL` signature footer. **Riso Ink** (`#F6F1E7` archival cream + `#141824` ink + `#3A5BFF` cobalt / `#FF4F7B` coral / `#FFB800` marigold feathered halftone + diagonal Xe2 louver + 4-corner `+` marks) is the default social flagship; **Ember Screen** (`#110705` + `#FFEAD0` + `#FF5A1F` vermilion + 5-fin GPU heatsink louver) for dark silicon; **Thermal Receipt** (`#F8F7F4` micro-serrated receipt + `#FF4500` stamp + barcode + Braun ledger) for receipts/proofs. |
+| **Official GitHub Releases (`v0.XX.0` Launch Cards & Systems Cards)** | **Keep canonical 5-layer dark glassmorphic release card style** (`v0.15+` standard) | `1600×900` @ `2×` DPI (`3200×1800`), `#0B0E13` base + cobalt `#4F7DFF` / mint `#2DD4BF` / copper `#E0954A` glass cards (`§2` below). |
+
+## 2. Canonical rendering pipeline (NEVER fall back to flat-navy `1440×860` boxes or `matplotlib` walls)
+
+- **Static Cards (`1600×1000` @ `2×` = `3200×2000` for v2 Brand Trio social cards; `1600×900` @ `2×` = `3200×1800` for Release Launch Cards):**
+  Author self-contained HTML/SVG templates in an untracked scratch folder and load every number directly from verified receipts (`docs/BENCHMARKS.md`, `CHANGELOG.md`, `same_harness_pareto.json`, `tools/xe_release_bench.py` JSON), never hand-invented. Render via Node `puppeteer-core` (`chrome-headless-shell`, `deviceScaleFactor: 2`, awaiting `document.fonts.ready`) or headless Chromium:
   ```bash
   chromium --headless=new --disable-gpu --no-sandbox --hide-scrollbars --no-first-run --disable-extensions \
     --font-render-hinting=none --force-device-scale-factor=2 --window-size=1600,900 \
