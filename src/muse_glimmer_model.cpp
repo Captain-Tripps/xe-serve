@@ -1362,7 +1362,7 @@ struct MuseGlimmerModel::Impl {
                 throw std::runtime_error("MuseGlimmer: fail-closed invalid EXL3 bits2=" + std::to_string(part.bits2));
             }
             if (!use_dec && exl3_dp_enabled) {
-                const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/false,
+                const Exl3DpPath dp = exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/true,
                                                      part.bits2, M, part.N, part.K);
                 if (dp != Exl3DpPath::Legacy) {
                     Exl3DpPart dpp;

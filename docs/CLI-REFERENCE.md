@@ -13,7 +13,7 @@ Defaults are compiled into the binary. When a model has a narrower limit than th
 | `xe-serve run --model <dir>` | Zero-flag alias for `xe-serve serve --auto --model <dir>`: maps local GPUs/RAM via `doctor` and applies optimal topology, KV, context, and MTP defaults (explicit CLI flags always override) |
 | `xe-serve launcher` / `ui` | Embedded zero-dep Web UI & process manager (`--host 127.0.0.1 --port 8080 --serve-port 8000 --models-dir ~/models --api-key <key> --open`) |
 | `xe-serve inspect <dir> [--verify-sha256] [--json]` | Audit a checkpoint (counts EXL3 `.trellis` groups; fails closed on legacy or non-`mul1` files) |
-| `xe-serve bench [options]` | Native C++20 real-sampling benchmark & quant-viability client for `xecores.com/results` (`--endpoint --concurrency --prompt-tokens --output-tokens --kv-quant --drafter --effective-bpw --submit`) |
+| `xe-serve bench [options]` | Native C++20 real-sampling benchmark, hardware-coverage checker & quant-viability client for `xecores.com/results` (`--endpoint --concurrency --prompt-tokens --output-tokens --kv-quant --drafter --effective-bpw --check-coverage --hf-auth --hf-token --submit`) |
 | `xe-serve [serve] --model <dir>` | One generation, or the HTTP server (`serve` = `--serve`) |
 | `xe-serve repl --model <dir>` | Interactive terminal chat |
 | `xe-serve agent <harness>` / `launch <harness>` | Start or reuse a server and configure a coding harness (`--model --host --port --max-seq --tp --devices --device --max-concurrent --api-key --idle-exit --keep --sync --dry-run --list`, harness args after `--`) |
@@ -296,6 +296,7 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_GLM5_HC_XMX` | GLM-5.3-Flash prefill: `1` (default) mixes the hyper-connections of row blocks of `>= 32` on the matrix engines (`glm5_hc_fn_split` + `glm5_hc_mix_xmx` + `glm5_hc_sinkhorn`), smaller blocks keep the per-token mix; `0` keeps the per-token mix everywhere. Same output to rounding; with `1` logits are likewise not bit-identical across `--prefill-chunk` sizes. Needs a kernel pack that carries the three kernels; anything but `0`/`1` fails closed |
 | `XE_EXL3_DENSE_I8` | `1` (default): unpack `>= 6 bpw` EXL3 spine to INT8 at load. `0`: keep native (makes `--tp 2` match 1 GPU token for token) |
 | `XE_EXL3_DENSE_STRIP` | `0` restores per-tile dense EXL3 prefill kernels (same-binary A/B) |
+| `XE_NO_EXL3_ROW_I8` | `1` disables pure-`int32` per-row INT8 L2-strip EXL3 prefill (`exl3_dp_gemm_i8_row`) and restores `g128` (`exl3_dp_gemm_i8`) |
 | `XE_EXL3_NO_SK` | `1` (exact string): every engine runs EXL3 dense decode (`M <= 16`) with the single-pass kernel. Default: narrow projections split their K blocks over up to 8 work-groups (Split-K), chosen from the shape and the Xe core count only, never from `M`. Serial and speculative decoding stay token-identical either way; the two modes differ in FP32 summation order |
 | `XE_EXL3_MOE_PRE_TILE` | Qwen4 EXL3 MoE prefill tile: `auto`, `32`, `128` |
 | `XE_DSV41_GROUPED_MOE` | DeepSeek-V4.1 EXL3 routed experts at `<= 16` rows (decode, DSpark verify and drafter): `1` (default) runs all experts of a layer in 5 launches, `0` restores the per-expert path (same output bit for bit) |

@@ -520,12 +520,14 @@ kernel void exl3_input_had128_actq_g128(
         const float inv_s = (gmax > 1e-12f) ? (127.0f / gmax) : 0.0f;
 
         int gsum = 0;
+        uchar8 q_vec;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int q = clamp((int)rint(v[j] * inv_s), -127, 127);
-            op[k0 + j * 16 + lane] = (char)q;
+            q_vec[j] = (uchar)(char)q;
             gsum += q;
         }
+        intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
         gsum = sub_group_reduce_add(gsum);
         if (lane == 0) {
             Sx[(long)blk * M + m] = scale;
@@ -723,12 +725,14 @@ kernel void exl3_moe_input_had128_actq_slab_g128(
         const float inv_s = (gmax > 1e-12f) ? (127.0f / gmax) : 0.0f;
 
         int gsum = 0;
+        uchar8 q_vec;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int q = clamp((int)rint(v[j] * inv_s), -127, 127);
-            op[k0 + j * 16 + lane] = (char)q;
+            q_vec[j] = (uchar)(char)q;
             gsum += q;
         }
+        intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
         gsum = sub_group_reduce_add(gsum);
         if (lane == 0) {
             Sx[(long)blk * P + m] = scale;
@@ -1308,12 +1312,14 @@ kernel void exl3_moe_input_had128_actq_g128(
         const float inv_s = (gmax > 1e-12f) ? (127.0f / gmax) : 0.0f;
 
         int gsum = 0;
+        uchar8 q_vec;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int q = clamp((int)rint(v[j] * inv_s), -127, 127);
-            op[k0 + j * 16 + lane] = (char)q;
+            q_vec[j] = (uchar)(char)q;
             gsum += q;
         }
+        intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
         gsum = sub_group_reduce_add(gsum);
         if (lane == 0) {
             Sx[(long)blk * P + pos] = scale;
@@ -1433,12 +1439,14 @@ kernel void exl3_moe_silu_mul_had128_actq_g128(
         const float inv_s = (gmax > 1e-12f) ? (127.0f / gmax) : 0.0f;
 
         int gsum = 0;
+        uchar8 q_vec;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int q = clamp((int)rint(v[j] * inv_s), -127, 127);
-            op[k0 + j * 16 + lane] = (char)q;
+            q_vec[j] = (uchar)(char)q;
             gsum += q;
         }
+        intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
         gsum = sub_group_reduce_add(gsum);
         if (lane == 0) {
             Sx[(long)blk * P + pos] = scale;

@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-334155?style=flat-square" alt="License" /></a>
 </p>
 
-<p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a></p>
+<p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <b>Need help or want to share your Arc rig? <a href="https://discord.gg/VvJ5urCfva">Join the Discord community</a></b></p>
 
 **`xe-serve`** is a standalone C++20 LLM inference engine built directly on Intel **Level-Zero** with prebuilt, hard-gated **0-spill Xe2** kernels for **discrete Intel Arc Battlemage GPUs (`B570`, `B580`, `Pro B50`, `Pro B60`, `Pro B65`, `Pro B65 Super`, `Pro B70`) on Linux**.
 
@@ -35,18 +35,18 @@
 # Prerequisites on Ubuntu/Debian (Intel Level-Zero GPU runtime + C++20 compiler; no oneAPI/SYCL/Python needed):
 sudo apt update && sudo apt install -y libze1 libze-dev libze-intel-gpu1 cmake g++
 
-# Linux Native (recommended — downloads the SHA-256-verified 111-file Xe2 kernel pack & builds xe-serve):
+# Linux Native (recommended — downloads the SHA-256-verified 114-file Xe2 kernel pack & builds xe-serve):
 git clone https://github.com/SergiioB/xe-serve.git && cd xe-serve
 ./install.sh --install-bin
 xe-serve --list-devices
 
-# Auto-detect your Arc GPU + host RAM and print your exact download + launch commands (or launch the embedded Web UI):
-xe-serve quickstart
-xe-serve launcher --open          # zero-dep Web UI on http://127.0.0.1:8080 (downloads, recipes, live KV & agent tabs)
-xe-serve run --model ~/models/... # zero-flag auto-profile (maps GPU/RAM & applies optimal flags; explicit flags override)
-xe-serve update                   # 1-command upgrade (source or --prebuilt; weights stay 100% compatible)
+# Everyday commands (zero-guesswork workflow):
+xe-serve quickstart                 # detect your Arc GPU + RAM and print exact download + launch flags
+xe-serve launcher --open            # embedded Web UI on http://127.0.0.1:8080 (downloads, recipes, live KV & agents)
+xe-serve run --model ~/models/...   # zero-flag auto-profile (maps GPU/RAM & applies optimal flags; explicit flags win)
+xe-serve update                     # 1-command upgrade (source or --prebuilt; weights stay 100% compatible)
 ```
-Prefer zero-build install? Use `xe-serve update --prebuilt` (prebuilt Linux x86_64 bundle attached to every release) or Docker `ghcr.io/sergiiob/xe-serve:stable` (`:edge` for pre-releases). See [`docs/UPGRADING.md`](docs/UPGRADING.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
+Prefer zero-build install? Use `xe-serve update --prebuilt` (prebuilt Linux x86_64 bundle attached to every release) or Docker `ghcr.io/sergiiob/xe-serve:stable` (`:edge` for pre-releases). Questions, rig tips, or benchmark receipts? **[Join Discord](https://discord.gg/VvJ5urCfva)** · [`docs/UPGRADING.md`](docs/UPGRADING.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ### 2. Download `Qwen4-35B-A3B`
 ```bash
@@ -112,7 +112,7 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 | What Matters on an Intel Arc PC | How `xe-serve` Handles It |
 |---|---|
 | **Standard HF weights, zero lock-in** | Runs standard public **EXL3 (`mul1`)** checkpoints directly across 9 EXL3 families with zero offline weight-baking or huge prep disk overhead (plus full XeBit and native Meta Muse INT4 QAT / DeepSeek / GLM / Mistral FP8/MXFP4 compatibility). |
-| **Zero oneAPI / SYCL / Python bloat** | Pure C++20 (`g++` + `libze1`) + prebuilt SHA-256-verified 111-file **0-spill** Xe2 kernel pack (`./install.sh --install-bin` or Docker). No multi-GB compiler SDK or fragile runtime pinning. |
+| **Zero oneAPI / SYCL / Python bloat** | Pure C++20 (`g++` + `libze1`) + prebuilt SHA-256-verified 114-file **0-spill** Xe2 kernel pack (`./install.sh --install-bin` or Docker). No multi-GB compiler SDK or fragile runtime pinning. |
 | **Every Arc card (`10–32 GB`) & `16 GB` RAM PCs** | Streams cold MoE experts (`VRAM -> RAM -> O_DIRECT NVMe`), uses `9.54 GiB` `LM4` PLE tables, and spills cold prefix cache to NVMe (`--prefix-cache-nvme-dir`) — no 45–64 GB RAM wall or workstation-only lock-in. |
 | **True `1M` single-card context & smooth concurrency** | Fits `1,048,576` tokens on one 32 GB GPU (`--kv-quant k8v4` on Qwen4, `--kv-quant int4` on Muse Glimmer 1.5 in `19.15 GiB`), cuts concurrent prefill decode stutter `p99 TBT` by **`9.5×`** (`--prefill-layer-slice 2`), and scales to `C=32` (`604.3 tok/s` sampled, XeBit4.9). |
 | **10 model families, 3 agent APIs & strict honesty** | **Meta Muse Glimmer 1.5 (`30B` + 50L Vision + `DFlash-2` + `1M`)**, Qwen4 (text + vision + `--loop` + `--lora` + **Glimpse v1**), **Mistral 5 / NemoChonk (`95B`/`422B` MXFP4)**, **DeepSeek-V4.1-Flash (`748B`/`763B`)**, **GLM-5.3-Flash (`318B`)**, Gemma-4, Qwen3.8 (`27B`/`180B`), NemotronH / **Cascade-3** (XML tools), Llama-3.1 and Inkling-2; OpenAI + Anthropic + Responses APIs; fast constrained JSON/tools; bit-exact speculative parity (`ndiff = 0`); real model-card sampling across full context curves. |
@@ -154,7 +154,7 @@ Every release number below follows our public measurement and quality gates in *
 `xe-serve` is built by a solo developer with limited test hardware. If you (or your coding agent) run `xe-serve` on a **B570, B580, Pro B50, Pro B60, Pro B65, Pro B65 Super, multi-GPU rig, or 16 GB RAM PC**, you can submit sanitized real-sampling speed + quant-viability receipts automatically to **[xecores.com/results](https://xecores.com/results)** (no GitHub issue needed):
 
 ```bash
-# 1. Built-in C++20 benchmark & quant-viability client (zero Python; omit --submit for local dry-run)
+# 1. Built-in C++20 benchmark & coverage-gap detector (checks xecores.com for your exact GPU/RAM/CPU config; add --submit --hf-auth to submit)
 xe-serve bench --endpoint http://127.0.0.1:8000/v1 \
   --kv-quant int8 --drafter mtp-k2 --effective-bpw 3.65 \
   --concurrency c1,c4 --prompt-tokens 4096 --output-tokens 128 --submit
