@@ -1736,7 +1736,17 @@ struct MuseGlimmerModel::Impl {
                                      std::to_string(df.cfg.target_layer_ids.size()) + ")");
         }
         n_taps = (int)df.cfg.target_layer_ids.size();
-        for (int t = 0; t < n_taps; ++t) tap_layer_ids[(size_t)t] = df.cfg.target_layer_ids[(size_t)t];
+        for (int t = 0; t < n_taps; ++t) {
+            const int lid = df.cfg.target_layer_ids[(size_t)t];
+            if (lid < 0 || lid >= cfg.num_hidden_layers) {
+                throw std::runtime_error("MuseDFlash: target_layer_ids[" + std::to_string(t) + "]=" +
+                                         std::to_string(lid) + " out of range [0, " +
+                                         std::to_string(cfg.num_hidden_layers - 1) + "]");
+            }
+            // target_layer_ids are 0-based layer indices; the drafter expects the residual AFTER
+            // layer lid, i.e. HF hidden_states[lid + 1] (captured via capture_tap_if_needed(l + 1)).
+            tap_layer_ids[(size_t)t] = lid + 1;
+        }
         // Per packed_quant_config.json & SGLang DFlash2DraftModel: target lm_head runs WITHOUT
         // output_multiplier / softcap (out_mult=1.0, softcap=0.0) unless opted in via env var.
         df.use_target_logit_transform = env_flag_on("XE_MG_DF_TARGET_LOGIT_TRANSFORM");

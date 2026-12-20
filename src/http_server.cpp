@@ -2973,14 +2973,20 @@ int run_openai_http_server(
                     sse_started = true;
                 }
 
-                if (stream && is_chat) {
+                // Defer the initial role chunk until the first generated token arrives (or finish
+                // on empty output) so streaming clients and benchmarks (e.g. llama-benchy ttfr)
+                // measure real post-prefill TTFT while SSE keepalive comments still cover prefill.
+                bool chat_init_sent = !(stream && is_chat);
+                auto emit_chat_init = [&](auto&& writer) -> bool {
+                    if (chat_init_sent) return true;
+                    chat_init_sent = true;
                     std::string init_chunk =
                         "data: {\"id\":" + json_escape(req_id) +
                         ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
                         ",\"model\":" + json_escape(cfg.model_id) +
                         ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n";
-                    if (!send_str(cfd, init_chunk)) return;
-                }
+                    return writer(init_chunk);
+                };
 
                 xe2::HttpSseHeartbeat heartbeat(cfd, heartbeat_interval);
                 if (!lease) {
@@ -2996,6 +3002,7 @@ int run_openai_http_server(
 
                 xe2::HttpLogprobReports token_reports;
                 auto chat_chunk = [&](const std::string& delta_obj) -> bool {
+                    if (!emit_chat_init(send_sse_frame)) return false;
                     const auto logprobs_field = token_reports.deliver(tok, true, true);
                     return send_sse_frame("data: {\"id\":" + json_escape(req_id) +
                                           ",\"object\":\"chat.completion.chunk\",\"created\":" + std::to_string(created) +
@@ -3057,6 +3064,9 @@ int run_openai_http_server(
 
                 if (stream) {
                     if (!client_disconnected && !xe2::peer_disconnected(cfd)) {
+                        if (is_chat) {
+                            emit_chat_init([&](const std::string& s) { return send_str(cfd, s); });
+                        }
                         std::string fin_chunk;
                         if (is_chat) {
                             fin_chunk = "data: {\"id\":" + json_escape(req_id) +
