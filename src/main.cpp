@@ -9043,7 +9043,7 @@ static void print_usage() {
         "           [--kv-quant bf16|int8|int4|manifold_2b|manifold_s4d2b|manifold_3b|manifold_4b|manifold_5b|k8v4] (full-attention KV cache, default bf16.\n"
         "                                       Qwen4 MoE: all modes, auto int8 with --moe-cache-slots at --max-seq >= 32768;\n"
         "                                       int8 ~2.0x, k8v4 ~2.6x, manifold_5b ~3.1x, int4 ~3.6x, manifold_4b ~3.9x, manifold_3b ~5.1x, manifold_s4d2b/2b ~7.5x.\n"
-        "                                       k8v4 (alias asym): K=int8 / V=manifold_4b, 1M context on one 32 GB card; --tp/--pp 1,\n"
+        "                                       k8v4 (alias asym): K=int8 / V=manifold_4b, 1M context on one 32 GB card.\n"
         "                                       --max-concurrent 1 and no vision only.\n"
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
@@ -12336,7 +12336,7 @@ static int run_main(int argc, char** original_argv) {
                                         std::min(xe2::kMaxMultiSlotVerifyM, max_concurrent * (std::min(dflash_k, 7) + 1)));
         }
         req_decode_batch = std::clamp(req_decode_batch, 8, std::min(32, chunk));
-        xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_quant,
+        xe2::Qwen4TPGroup tp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_layout,
                                     kv_unified, kv_pool_bytes, req_decode_batch);
         tp_engine.set_tp_prefill_int8(tp_prefill_int8);
         if (tp_prefill_int8) {
@@ -12365,7 +12365,7 @@ static int run_main(int argc, char** original_argv) {
         const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && max_concurrent > 1 && !moe_cache.enabled);
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
         const int req_decode_batch = std::clamp(std::max(8, max_concurrent), 8, std::min(32, chunk));
-        xe2::Qwen4PPGroup pp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_quant,
+        xe2::Qwen4PPGroup pp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_layout,
                                     pp_split, moe_cache, kv_unified, kv_pool_bytes, req_decode_batch);
         return serve_qwen4_group(pp_engine, chunk, "PP", pp_size);
     }

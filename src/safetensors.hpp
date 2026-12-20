@@ -30,6 +30,7 @@ class SafetensorsStore {
     };
     std::vector<MappedFile> files_;
     std::unordered_map<std::string, TensorView> tensors_;
+    std::unordered_map<std::string, std::string> metadata_;
     std::vector<std::function<void(void*)>> virtuals_;
 
     const std::function<void(void*)>& virtual_fill(const TensorView& tv) const;
@@ -96,6 +97,7 @@ public:
     const auto& tensors() const { return tensors_; }
     size_t num_tensors() const { return tensors_.size(); }
     size_t num_files() const { return files_.size(); }
+    const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
     const std::string& file_path(uint32_t idx) const { return files_.at(idx).path; }
 };
 

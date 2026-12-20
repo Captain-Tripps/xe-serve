@@ -567,7 +567,8 @@ static Q4Exl3Part load_exl3_part_slice(L0Runtime& l0, const SafetensorsStore& st
                                        const std::string& prefix, int expected_full_K,
                                        int k_start, int k_len, int n_start, int n_len,
                                        int col_offset, int num_threads = 0) {
-    const Exl3TensorMeta* meta = ecfg.find_matrix(prefix);
+    const Exl3TensorMeta meta_v = ecfg.matrix_meta_with_mtp_fallback(prefix);
+    const Exl3TensorMeta* meta = meta_v.is_exl3 ? &meta_v : nullptr;
     if (!meta) {
         throw std::runtime_error("Fail-closed: EXL3 tensor '" + prefix + "' missing from quantization_config.json");
     }
@@ -2053,9 +2054,6 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
         throw std::runtime_error("Fail-closed: a pipeline stage (--pp) cannot also be a tensor-parallel rank (--tp)");
     }
     q4_kv_layout_check(kv_layout_);
-    if (kv_asym() && (tp_size_ != 1 || layer_begin != 0 || layer_end >= 0)) {
-        throw std::runtime_error("Fail-closed: KV layout " + q4_kv_layout_name(kv_layout_) + " runs on one unsharded engine (no --tp / --pp)");
-    }
     // VER-014 opt-in: XE_GDN_SSTATE=fp32 (default, untouched) or bf16 (2.0x smaller S_state storage/traffic,
     // FP32 internal recurrence accumulators, strict dtype-tagged snapshots & graph keys).
     gdn_state_dtype_ = parse_gdn_sstate_dtype(std::getenv("XE_GDN_SSTATE"));
@@ -3033,41 +3031,51 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     if (moe_opt_.enabled) moe_store_ = &st;
     SafetensorsStore::H2DStream weight_stream(l0_);
 
-    // Load host-resident flat N-gram PLE table (auto-discover if path omitted)
+    // Load the host N-gram PLE table. Flat XE4NGR1 files remain the lowest-latency path;
+    // ngram_embedding.safetensors is the native zero-conversion EXL3 sidecar (row128/row160,
+    // monolithic or shard_N.trellis) and is auto-discovered with them.
     std::string ng_p = ngram_path;
     if (ng_p.empty()) {
-        // head_dim-160 (Flash-Next) names first: no 128-wide table can share them. The geometry check against config.json
-        // rejects a table of the wrong width, so a stale 128-wide file next to a Flash-Next checkpoint fails closed.
         for (const char* cand : {"ngram_lm4_row160.bin", "ngram_int8_row160.bin", "ngram_lm4.bin",
-                                 "ngram_int8_row128.bin", "ngram_lm4_row128.bin", "ngram_bf16.bin", "ngram_int4_had128.bin"}) {
+                                 "ngram_int8_row128.bin", "ngram_lm4_row128.bin", "ngram_bf16.bin", "ngram_int4_had128.bin",
+                                 "ngram_embedding.safetensors"}) {
             std::string full = model_dir + "/" + cand;
             std::ifstream tf(full);
             if (tf.good()) { ng_p = full; break; }
         }
     }
     if (ng_p.empty()) {
-        throw std::runtime_error("Fail-closed: no host N-gram table found in " + model_dir +
+        throw std::runtime_error("Fail-closed: no host N-gram table or ngram_embedding.safetensors sidecar found in " + model_dir +
                                  " (pass --ngram-table <path>)");
     }
+    const bool ng_exl3 = Qwen4PleTable::is_exl3_sidecar(ng_p);
     if (tp_rank_ == 0 && pp_front()) {
-        // The routed-expert mirror competes with the n-gram table for host RAM. The experts move MBs per miss, the table moves
-        // 130 B rows (and runs from NVMe on 8-16 GB hosts), so with the cache on `auto` keeps the table in RAM only when both fit.
-        size_t ngram_ram_reserve = 0;
-        if (moe_opt_.enabled) {
-            uint64_t routed = 0;
-            for (const auto& kv : st.tensors()) {
-                if (kv.first.find(".mlp.experts.") != std::string::npos) routed += kv.second.nbytes;
+        if (ng_exl3) {
+            ngram_table_.load_exl3_sidecar(ng_p, cfg_.eos_token_id);
+        } else {
+            // The routed-expert mirror competes with the n-gram table for host RAM. The experts move MBs per miss, the table moves
+            // 130 B rows (and runs from NVMe on 8-16 GB hosts), so with the cache on `auto` keeps the table in RAM only when both fit.
+            size_t ngram_ram_reserve = 0;
+            if (moe_opt_.enabled) {
+                uint64_t routed = 0;
+                for (const auto& kv : st.tensors()) {
+                    if (kv.first.find(".mlp.experts.") != std::string::npos) routed += kv.second.nbytes;
+                }
+                ngram_ram_reserve = (size_t)(routed + (4ULL << 30));
             }
-            ngram_ram_reserve = (size_t)(routed + (4ULL << 30));
+            ngram_table_.load_flat(ng_p, /*require_mlock=*/true, "", 256, ngram_ram_reserve);
         }
-        ngram_table_.load(ng_p, /*require_mlock=*/true, "", 256, ngram_ram_reserve);
-        Qwen4NgramTable::check_geometry(ngram_table_.num_heads, ngram_table_.heads_per_ngram, ngram_table_.head_dim,
-                                        cfg_.ple_embed_dim, cfg_.heads_per_ngram, cfg_.ngram_size);
+    } else if (ng_exl3) {
+        ngram_table_.load_exl3_sidecar(ng_p, cfg_.eos_token_id);
     } else {
-        ngram_table_.format = Qwen4NgramTable::peek_format(ng_p);
         const auto geo = Qwen4NgramTable::peek_geometry(ng_p);
-        Qwen4NgramTable::check_geometry(geo.num_heads, geo.heads_per_ngram, geo.head_dim, cfg_.ple_embed_dim, cfg_.heads_per_ngram, cfg_.ngram_size);
+        ngram_table_.close();
+        ngram_table_.flat.format = Qwen4NgramTable::peek_format(ng_p);
+        ngram_table_.flat.num_heads = geo.num_heads;
+        ngram_table_.flat.heads_per_ngram = geo.heads_per_ngram;
+        ngram_table_.flat.head_dim = geo.head_dim;
     }
+    ngram_table_.check_geometry(cfg_.ple_embed_dim, cfg_.heads_per_ngram, cfg_.ngram_size);
 
     // Precompute Hadamard signs for every projection-input width the checkpoint can reference.
     // The rotations are block-local (normally 128-wide), so the sign vector itself need not be a
@@ -3346,7 +3354,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
 
         if (l == cfg_.ple_layer_idx) {
             lw.has_ple = true;
-            bool fold_had128 = (ngram_table_.format == Qwen4NgramFormat::INT4_HAD128_ROW128);
+            bool fold_had128 = (ngram_table_.uses_int4_had128());
             if (is_exl3_ && st.has(lp + ".ple.key_proj.trellis")) {
                 lw.ple_key_proj = upload_exl3_unpacked_bf16(l0_, st, exl3_cfg, lp + ".ple.key_proj", ple_dim, hc_dim, fold_had128);
             } else if (fold_had128) {
@@ -3605,43 +3613,55 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         const bool mtp_is_exl3_trellis = mtp_src->has("mtp.fc_embedding.trellis") &&
                                          !mtp_src->has("mtp.fc_embedding.q_pack") &&
                                          !mtp_src->has("mtp.fc_embedding.weight");
-        if (mtp_is_exl3_trellis && mtp_src == &st) {
-            if (tp_rank_ == 0) {
-                std::fprintf(stderr,
-                    "[Qwen4-MTP] Auto-disabled embedded EXL3 MTP weights (trellis MTP is not yet supported); "
-                    "pass --mtp-weights <qwen4_mtp_1207_xebit4.safetensors> for MTP or --no-mtp to silence.\n");
-            }
-        } else {
-            cfg_.has_mtp = true;
+        if (mtp_is_exl3_trellis && mtp_src == &st && !is_exl3_) {
+            throw std::runtime_error("Fail-closed: embedded trellis MTP weights require an EXL3 checkpoint quantization_config.json");
         }
+        cfg_.has_mtp = true;
     }
     if (cfg_.has_mtp && tp_rank_ == 0) {
         const SafetensorsStore& mst = *mtp_src;
         mtp_pre_emb_norm_ = upload_bf16(l0_, mst, "mtp.pre_fc_norm_embedding.weight", H);
         mtp_pre_hid_norm_ = upload_bf16(l0_, mst, "mtp.pre_fc_norm_hidden.weight", hc_dim);
-        mtp_fc_emb_       = load_q4_linear(l0_, mst, {"mtp.fc_embedding"}, H, H, i8tab, &weight_stream);
-        mtp_fc_hid_       = load_q4_linear(l0_, mst, {"mtp.fc_hidden"}, H, H, i8tab, &weight_stream);
+        auto load_mtp_linear_auto = [&](const std::vector<std::string>& prefixes, int expected_K, int expected_N) -> Q4Linear {
+            int n_trellis = 0;
+            for (const auto& p : prefixes) n_trellis += mst.has(p + ".trellis") ? 1 : 0;
+            if (n_trellis == 0) return load_q4_linear(l0_, mst, prefixes, expected_K, expected_N, i8tab, &weight_stream);
+            if (mtp_src != &st || !is_exl3_ || n_trellis != (int)prefixes.size()) {
+                throw std::runtime_error("Fail-closed: embedded MTP mixes or mis-declares EXL3 trellis projections at " + prefixes[0]);
+            }
+            return load_exl3_linear(l0_, mst, exl3_cfg, prefixes, expected_K, expected_N, exl3_threads);
+        };
+        mtp_fc_emb_       = load_mtp_linear_auto({"mtp.fc_embedding"}, H, H);
+        mtp_fc_hid_       = load_mtp_linear_auto({"mtp.fc_hidden"}, H, H);
         mtp_mixer_        = load_hc(l0_, mst, "mtp.hyper_connection_mixer", hc_dim, hc_lr, false, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
 
         std::string mp = "mtp.layers.0";
         mtp_layer_.is_linear     = false;
         mtp_layer_.attn_hc       = load_hc(l0_, mst, mp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
         mtp_layer_.mlp_hc        = load_hc(l0_, mst, mp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
-        mtp_layer_.qkv_gate_proj = load_q4_linear(l0_, mst, {mp + ".self_attn.q_proj", mp + ".self_attn.k_proj", mp + ".self_attn.v_proj"}, H, qsa_qkvg_dim, i8tab, &weight_stream);
-        mtp_layer_.attn_o_proj   = load_q4_linear(l0_, mst, {mp + ".self_attn.o_proj"}, qsa_q_dim, H, i8tab, &weight_stream);
+        mtp_layer_.qkv_gate_proj = load_mtp_linear_auto({mp + ".self_attn.q_proj", mp + ".self_attn.k_proj", mp + ".self_attn.v_proj"}, H, qsa_qkvg_dim);
+        mtp_layer_.attn_o_proj   = load_mtp_linear_auto({mp + ".self_attn.o_proj"}, qsa_q_dim, H);
         mtp_layer_.q_norm        = upload_bf16(l0_, mst, mp + ".self_attn.q_norm.weight", cfg_.head_dim);
         mtp_layer_.k_norm        = upload_bf16(l0_, mst, mp + ".self_attn.k_norm.weight", cfg_.head_dim);
-        mtp_layer_.idx_qk_w      = upload_bf16(l0_, mst, mp + ".self_attn.indexer.index_qk_proj.weight", (size_t)idx_qk_dim * H);
+        mtp_layer_.idx_qk_w      = (is_exl3_ && mtp_src == &st && mst.has(mp + ".self_attn.indexer.index_qk_proj.trellis"))
+                                  ? upload_exl3_unpacked_bf16(l0_, mst, exl3_cfg, mp + ".self_attn.indexer.index_qk_proj", H, idx_qk_dim, false)
+                                  : upload_bf16(l0_, mst, mp + ".self_attn.indexer.index_qk_proj.weight", (size_t)idx_qk_dim * H);
         mtp_layer_.idx_q_ln      = upload_bf16(l0_, mst, mp + ".self_attn.indexer.q_layernorm.weight", cfg_.indexer_head_dim);
         mtp_layer_.idx_k_ln      = upload_bf16(l0_, mst, mp + ".self_attn.indexer.k_layernorm.weight", cfg_.indexer_head_dim);
         const std::string msh = q4_mlp_proj_prefix(cfg_.mlp(), mp);
-        mtp_layer_.sh_gate_up    = load_q4_linear(l0_, mst, {msh + ".gate_proj", msh + ".up_proj"}, H, 2 * I_sh, i8tab, &weight_stream);
-        mtp_layer_.sh_down       = load_q4_linear(l0_, mst, {msh + ".down_proj"}, I_sh, H, i8tab, &weight_stream);
+        mtp_layer_.sh_gate_up    = load_mtp_linear_auto({msh + ".gate_proj", msh + ".up_proj"}, H, 2 * I_sh);
+        mtp_layer_.sh_down       = load_mtp_linear_auto({msh + ".down_proj"}, I_sh, H);
         if (E > 0) {
             mtp_layer_.router_w    = upload_fused_bf16_rows(l0_, mst, {mp + ".mlp.gate.weight", mp + ".mlp.shared_expert_gate.weight"}, H, E + 1, &weight_stream);
             mtp_layer_.sh_gate_w   = mtp_layer_.router_w; // shared-expert gate is fused as row E
-            mtp_layer_.exp_gate_up = load_q4_moe(l0_, mst, mp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe, i8tab, moe_load_stage.get());
-            mtp_layer_.exp_down    = load_q4_moe(l0_, mst, mp + ".mlp.experts.down_proj",    E, I_moe, H, i8tab, moe_load_stage.get());
+            if (is_exl3_ && mtp_src == &st && mst.has(mp + ".mlp.experts.0.gate_proj.trellis")) {
+                mtp_layer_.exp_gate_up = load_exl3_moe_proj(l0_, mst, exl3_cfg, mp, "gate_proj", E, H, I_moe);
+                mtp_layer_.exp_exl3_up = load_exl3_moe_proj(l0_, mst, exl3_cfg, mp, "up_proj",   E, H, I_moe);
+                mtp_layer_.exp_down    = load_exl3_moe_proj(l0_, mst, exl3_cfg, mp, "down_proj", E, I_moe, H);
+            } else {
+                mtp_layer_.exp_gate_up = load_q4_moe(l0_, mst, mp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe, i8tab, moe_load_stage.get());
+                mtp_layer_.exp_down    = load_q4_moe(l0_, mst, mp + ".mlp.experts.down_proj",    E, I_moe, H, i8tab, moe_load_stage.get());
+            }
         }
     }
 
@@ -14053,7 +14073,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
                            const std::string& ngram_path,
                            int max_seq,
                            int max_batch,
-                           Q4KvQuant kv_quant,
+                           Q4KvLayout kv_layout,
                            bool kv_unified,
                            size_t kv_pool_bytes,
                            int max_decode_batch)
@@ -14091,7 +14111,7 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
         for (int r = 0; r < tp_size_; ++r) {
             ranks_[r] = std::make_unique<Qwen4Engine>(
                 *l0s_[r], kernel_dir, model_dir, ngram_path, max_seq, max_batch, r, tp_size_, &shared_st,
-                xe2::MoeCacheOptions{}, Q4KvLayout::symmetric(kv_quant), 0, -1, kv_unified, kv_pool_bytes, max_decode_batch_);
+                xe2::MoeCacheOptions{}, kv_layout, 0, -1, kv_unified, kv_pool_bytes, max_decode_batch_);
         }
 
         if (tp_size_ > 1) {
@@ -16496,7 +16516,7 @@ PPCensus qwen4_pp_census(const std::string& model_dir) {
 // =========================================================================
 Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
                            const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch,
-                           Q4KvQuant kv_quant, const std::vector<int>& split, const MoeCacheOptions& moe_cache,
+                           Q4KvLayout kv_layout, const std::vector<int>& split, const MoeCacheOptions& moe_cache,
                            bool kv_unified, size_t kv_pool_bytes, int max_decode_batch)
     : pp_size_((int)device_indices.size()), max_seq_(max_seq), max_decode_batch_(std::clamp(max_decode_batch, 8, 32)) {
     if (pp_size_ < 2) throw std::runtime_error("Qwen4PPGroup requires >= 2 devices (--pp N with N >= 2)");
@@ -16564,7 +16584,7 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
     // observe the RAM pinned by earlier stages.
     for (int s = 0; s < pp_size_; ++s) {
         ranks_[(size_t)s] = std::make_unique<Qwen4Engine>(*l0s_[(size_t)s], kernel_dir, model_dir, ngram_path, max_seq, max_batch,
-                                                          0, 1, nullptr, mo[(size_t)s], Q4KvLayout::symmetric(kv_quant), bounds_[(size_t)s], bounds_[(size_t)s + 1],
+                                                          0, 1, nullptr, mo[(size_t)s], kv_layout, bounds_[(size_t)s], bounds_[(size_t)s + 1],
                                                           kv_unified, kv_pool_bytes, max_decode_batch_);
     }
     cfg_ = ranks_[0]->cfg_;

@@ -84,7 +84,7 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | `--max-concurrent <1..32>` | `1` | NemoChonk on one GPU (`1..4`, `serve` mode), Qwen4 MoE (`1..32`, `<= 8` with expert caching), plus `serve`-mode `Llama`/`Qwen3` dense (`1..32`, with live idle-slot prefix reuse and `--log-requests`) and `Inkling-2` (`1..16`, `--log-requests`) via `DenseBatchScheduler v2` (`> 1` dense batching excludes `--prefix-cache-mb > 0`, `--dspark`, `--suffix-draft`, `--tp`, and `--pp`) |
 | `--kv-unified` / `--no-kv-unified`, `--kv-pool-mb <N>` | auto, `0` | Qwen4 hardware-MMU paged KV pool and its cap |
 | `--kv-dtype <bf16\|bf16-shared\|int8-shared>` | `bf16` | Gemma-4 KV layout only |
-| `--kv-quant <v>` | `bf16` | Qwen4: `bf16`, `int8`, `int4`, `manifold_2b..5b`, `manifold_s4d2b`, `k8v4` (alias `asym`; `--tp 1 --pp 1 --max-concurrent 1 --no-vision`). Muse Glimmer 1.5: `bf16`, `int4` (global Q4 KV; enables `1M` single-card context on 32 GB GPUs). Hybrid and dense: `bf16`, `int8` |
+| `--kv-quant <v>` | `bf16` | Qwen4: `bf16`, `int8`, `int4`, `manifold_2b..5b`, `manifold_s4d2b`, `k8v4` (alias `asym`; `--max-concurrent 1 --no-vision`). Muse Glimmer 1.5: `bf16`, `int4` (global Q4 KV; enables `1M` single-card context on 32 GB GPUs). Hybrid and dense: `bf16`, `int8` |
 | `--moe-cache-slots <N\|auto\|off>` | `off` | Routed-expert cache: Qwen4 `5..512` (per-layer `64..512`), Gemma-4 `16..128`; excludes `--tp > 1` |
 | `--moe-cache-policy <global\|per-layer\|rrip>` | `global` | Qwen4 only |
 | `--moe-host-gb <GiB\|auto\|off>` | `auto` | Pinned host expert tier (`off` disables persistent host tier on DeepSeek-V4.1-Flash, GLM-5.3-Flash, and Mistral 5 / NemoChonk). EXL3 `4.17` Qwen4 needs `16` for a full mirror |

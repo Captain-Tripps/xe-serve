@@ -331,6 +331,7 @@ void SafetensorsStore::close_all() {
     }
     files_.clear();
     tensors_.clear();
+    metadata_.clear();
     virtuals_.clear();
 }
 
@@ -430,6 +431,12 @@ void SafetensorsStore::open_file(const std::string& path) {
         const uint8_t* data_base = ptr + 8 + hlen;
         const uint64_t data_sz = (uint64_t)(fsz - 8 - hlen);
 
+        if (hdr.has("__metadata__") && hdr.at("__metadata__").type == JsonVal::Object) {
+            for (const auto& mv : hdr.at("__metadata__").obj) {
+                if (mv.second.type == JsonVal::String) metadata_[mv.first] = mv.second.str;
+                else if (mv.second.type == JsonVal::Number) metadata_[mv.first] = std::to_string(mv.second.i64);
+            }
+        }
         for (const auto& kv : hdr.obj) {
             if (kv.first == "__metadata__") continue;
             const auto& info = kv.second;
