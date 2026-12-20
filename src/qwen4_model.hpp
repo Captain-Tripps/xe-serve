@@ -26,6 +26,7 @@
 #include "qwen4_moe_route_order.hpp"
 #include "qwen4_moe_route_dump.hpp"
 #include "qwen4_moe_tiers.hpp"
+#include "qwen4_moe_iouring_policy.hpp"
 #include "qwen4_multislot_dispatch.hpp"
 #include "qwen4_ple_table.hpp"
 #include "qwen4_lora.hpp"
@@ -1288,6 +1289,7 @@ public:
         l0_.dma_fault_poisoned_ = true;
         if (cpu_cold_pool_) { cpu_cold_pool_->drain_noexcept(); (void)cpu_cold_pool_.release(); }
         if (moe_tier_) { moe_tier_->drain_io_noexcept(); (void)moe_tier_.release(); }
+        if (moe_ext_) { moe_ext_->pre_cold_ring.drain_noexcept(); moe_ext_->pre_cold_stage.clear(); }
         if (logits_d2h_stage_) {
             (void)logits_d2h_stage_.release();
             logits_d2h_stage_cap_ = 0;
@@ -1350,6 +1352,7 @@ public:
     std::chrono::steady_clock::time_point moe_route_t0_{};
     // Host tiers (--moe-host-gb below the routed size): null = every routed expert is mirrored in pinned host RAM (moe_host_)
     std::unique_ptr<MoeTierStore> moe_tier_;
+    std::unique_ptr<Q4MoeTierExt> moe_ext_;
     std::vector<std::vector<const uint8_t*>> moe_init_src_;   // [model layer][tensor]: expert-major bytes valid during init (mirror or mapped checkpoint)
     std::vector<const uint8_t*> moe_src_buf_;                 // sources of the loads being issued: [load * T + tensor]
     MoeIoPlan moe_io_plan_;                                      // prepared tier-3 reads of the load batch being staged

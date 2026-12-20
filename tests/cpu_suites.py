@@ -96,6 +96,7 @@ SUITES = [
     cpp("test_moe_kv_lend_hot_profile_cpu", flags=PTHREAD),
     cpp("test_moe_residency_cpu"),
     cpp("test_moe_tiers_cpu", flags=["-pthread"]),
+    cpp("test_qwen4_moe_iouring_cpu", flags=PTHREAD),
     cpp("test_moe_link_policy_cpu"),
     cpp("test_moe_tile256_epilogue_cpu", flags=["-ffp-contract=off"]),
     cpp("test_moe_w3a8_fused_gu_cpu", flags=["-ffp-contract=off"]),
