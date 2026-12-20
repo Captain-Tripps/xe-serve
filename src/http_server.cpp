@@ -2108,6 +2108,7 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
     p.tools_enabled = is_chat && !p.chat_opt.tools_json.empty();
 
     GenerateRequest& greq = p.greq;
+    if (!xe2::proto::parse_priority_weight(jbody, greq.priority_weight, e.message)) return false;
     if (is_chat) {
         if (!jbody.has("messages") || jbody.at("messages").type != JsonVal::Array || jbody.at("messages").arr.empty()) {
             e.message = "Missing non-empty 'messages' array";

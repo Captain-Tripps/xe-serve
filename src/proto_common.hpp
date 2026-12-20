@@ -160,6 +160,45 @@ inline std::string lower_ascii(const std::string& s) {
     return out;
 }
 
+// Optional request-priority contract used by experimental multi-slot schedulers.
+// Names are the stable public wire contract; numeric values are positive finite
+// weights clamped to a bounded ratio so one malformed huge/tiny value cannot
+// underflow every other lane in the allocator.  Null means omitted.
+inline constexpr double kMinRequestPriorityWeight = 0.0625;
+inline constexpr double kMaxRequestPriorityWeight = 16.0;
+
+inline bool parse_priority_weight(const JsonVal& body, double& out, std::string& err) {
+    out = 1.0;
+    const JsonVal* v = jget(body, "x_priority");
+    if (!v || v->type == JsonVal::Null) return true;
+    const char* expected = "x_priority must be \"interactive\", \"high\", \"normal\", \"background\", \"low\", or a positive finite number";
+    if (v->type == JsonVal::String) {
+        const std::string s = lower_ascii(trim_ascii(v->str));
+        if (s == "interactive" || s == "high") {
+            out = 4.0;
+            return true;
+        }
+        if (s == "normal") {
+            out = 1.0;
+            return true;
+        }
+        if (s == "background" || s == "low") {
+            out = 0.25;
+            return true;
+        }
+        err = expected;
+        return false;
+    }
+    if (v->type != JsonVal::Number || !std::isfinite(v->num) || v->num <= 0.0) {
+        err = expected;
+        return false;
+    }
+    out = v->num < kMinRequestPriorityWeight ? kMinRequestPriorityWeight
+          : v->num > kMaxRequestPriorityWeight ? kMaxRequestPriorityWeight
+          : v->num;
+    return true;
+}
+
 // Constant-time string equality for API key verification.
 inline bool constant_time_equal(const std::string& a, const std::string& b) {
     unsigned char diff = (unsigned char)(a.size() != b.size());

@@ -110,6 +110,7 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | Option | Default | Notes |
 |---|---|---|
 | `--dflash [dir]`, `--dflash-k <1..15>` | off, `7` | Block drafting (`ndiff = 0`); Gemma-4 dense `1..7`, Muse Glimmer 1.5 `1..15` (`Muse-Glimmer-1.5-30B-INT4-assistant` or EXL3 `mul1` assistant, `K=11` recommended on `1×`, `K=15` on `--tp 2`), needs the drafter dir. Excludes `--mtp-k > 0` |
+| `--swarm-row-alloc <uniform|dp>` | `uniform` | Experimental Qwen4 batched-DFlash row allocator. `uniform` is the legacy uniform/deficit-round-robin planner; `dp` opts into the exact finite-DP allocator using per-job acceptance telemetry and `x_priority` weights. `XE_SWARM_ROW_ALLOC_DP=1` is the environment default when the flag is absent |
 | `--dflash-vocab-map <ids.i32\|auto>` | auto | Compact draft vocabulary |
 | `--dflash2 <dir>`, `--dflash2-lmhead <file>`, `--draft-k <1..15>` | off, `7` | Qwen3.5/3.8 hybrid DFlash-2 |
 | `--suffix-draft <N>` | `0` | Exact n-gram suffix drafting (Inkling `<= 13`, Qwen `<= 15`, others `<= 7`) |
@@ -278,6 +279,7 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_NO_GPU_LOGIT_FILTER` | `1` forces CPU full-logit readback instead of in-place GPU sparse penalty + `logit_bias` + `32 KiB` JSON grammar bitmask filtering (`xe2_logit_sparse_penalties_f32` / `xe2_logit_bitmask_f32`) |
 | `XE_NO_FAST_QSA_I8` | `1` falls back from cooperative GQA + 16-token double-buffered `qwen4_qsa_sparse_attn_stage1_i8_fast` to `qwen4_qsa_sparse_attn_stage1_i8` (`0 ULP` identical) |
 | `XE_GLM5_MLA_XMX_MIN_M`, `XE_DSV41_XMX_SMALL` | GLM-5.3 `XE_GLM5_MLA_XMX_MIN_M` overrides the minimum row count for absorbed-MLA XMX (default `1` runs `M`-invariant 8-row XMX across `M=1..16`, `ndiff = 0`); DeepSeek-V4.1 `XE_DSV41_XMX_SMALL=1` opts into `S <= 16` XMX linear/indexer kernels (default `0` keeps `S=1..16` 100% `M`-invariant for DSpark greedy parity `#174`) |
+| `XE_SWARM_ROW_ALLOC_DP` | `1` selects the experimental exact finite-DP Qwen4 batched-DFlash row allocator when `--swarm-row-alloc` is absent; unset/`0` keeps the legacy `uniform` planner. Invalid boolean spellings fail closed. Set `XE_SWARM_TRACE=1` with DP mode for one scheduler diagnostic per planned round, including participant count, distinct priority weights, row allocation, and the cumulative active-DP counter |
 | `XE_TOOL_LOOP_GUARD`, `XE_PD_KEY` | Environment defaults for `--tool-loop-guard` (`0\|3..16`) and `--pd-key-env` shared `P4DX v1` authentication secret |
 | `XE_VISION_LEGACY_ATTN`, `XE_VISION_BCS_PREFETCH` | Qwen4 ViT: `XE_VISION_LEGACY_ATTN=1` falls back from single-launch `vis_sdpa_xmx_bf16` FlashAttention to legacy per-head launches; `XE_VISION_BCS_PREFETCH=0` disables double-buffered `BCS1` block prefetching under `--vision-residency ram` |
 | `XE_I8_DEC_M4`, `XE_MOE_ROUTER_M4` | Opt-in Qwen4 four-row INT8 decode (`XE_I8_DEC_M4=1`, incompatible with `XE_I8_DEC_KS`) and four-row MoE router (`XE_MOE_ROUTER_M4=1`) |

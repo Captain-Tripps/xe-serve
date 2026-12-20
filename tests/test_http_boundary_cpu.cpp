@@ -14,6 +14,7 @@
 #include "../src/model_residency.hpp"
 #include "../src/json_mini.hpp"
 #include "../src/sampler.hpp"
+#include "../src/proto_common.hpp"
 #include "http_test_client.hpp"
 
 #include <signal.h>
@@ -145,6 +146,11 @@ void test_scalar_types(int port) {
         {"/v1/completions", R"({"prompt":"a","top_p":"0.9"})", "top_p must be a number"},
         {"/v1/completions", R"({"prompt":"a","top_k":true})", "top_k must be a number"},
         {"/v1/completions", R"({"prompt":"a","seed":"7"})", "seed must be a number"},
+        {"/v1/completions", R"({"prompt":"a","x_priority":0})", "x_priority must be"},
+        {"/v1/completions", R"({"prompt":"a","x_priority":-1})", "x_priority must be"},
+        {"/v1/completions", R"({"prompt":"a","x_priority":1e999})", "x_priority must be"},
+        {"/v1/completions", R"({"prompt":"a","x_priority":"urgent"})", "x_priority must be"},
+        {"/v1/completions", R"({"prompt":"a","x_priority":true})", "x_priority must be"},
         {"/v1/chat/completions", R"({"messages":[{"role":"user","content":"a"}],"enable_thinking":"false"})",
          "enable_thinking must be a boolean"},
         {"/v1/chat/completions",
@@ -1712,6 +1718,37 @@ int main() {
                   "compact_threshold=0 omits X-Xe-Compact-Recommended on in-budget requests", r);
         });
     }
+
+
+    // x_priority is an opt-in scheduling hint: named values reach every protocol's GenerateRequest,
+    // numeric values are clamped, and omitted/null keeps the ordinary 1.0 weight.
+    with_server(tok, HttpServerConfig{}, [](int port) {
+        auto last_priority = [&] {
+            std::lock_guard lock(g_backend.mu);
+            return g_backend.last.priority_weight;
+        };
+        const std::string chat = R"({"messages":[{"role":"user","content":"a"}],"max_tokens":1,"x_priority":"interactive"})";
+        check(has(status_of(request(port, "/v1/chat/completions", chat)), " 200 "), "x_priority chat accepted");
+        check(last_priority() == 4.0, "x_priority interactive propagates as 4.0", std::to_string(last_priority()));
+        const std::string completion = R"({"prompt":"a","max_tokens":1,"x_priority":"background"})";
+        check(has(status_of(request(port, "/v1/completions", completion)), " 200 "), "x_priority completion accepted");
+        check(last_priority() == 0.25, "x_priority background propagates as 0.25", std::to_string(last_priority()));
+        const std::string numeric = R"({"prompt":"a","max_tokens":1,"x_priority":2.5})";
+        check(has(status_of(request(port, "/v1/completions", numeric)), " 200 "), "x_priority numeric accepted");
+        check(last_priority() == 2.5, "x_priority numeric propagates unchanged", std::to_string(last_priority()));
+        const std::string clamped = R"({"prompt":"a","max_tokens":1,"x_priority":1e99})";
+        check(has(status_of(request(port, "/v1/completions", clamped)), " 200 "), "x_priority finite huge accepted and clamped");
+        check(last_priority() == xe2::proto::kMaxRequestPriorityWeight, "x_priority huge clamps cleanly", std::to_string(last_priority()));
+        const std::string msg = R"({"max_tokens":1,"x_priority":"high","messages":[{"role":"user","content":"a"}]})";
+        check(has(status_of(request(port, "/v1/messages", msg)), " 200 "), "x_priority Messages accepted");
+        check(last_priority() == 4.0, "x_priority propagates through Messages translation", std::to_string(last_priority()));
+        const std::string resp = R"({"input":"a","max_output_tokens":1,"x_priority":"low"})";
+        check(has(status_of(request(port, "/v1/responses", resp)), " 200 "), "x_priority Responses accepted");
+        check(last_priority() == 0.25, "x_priority propagates through Responses translation", std::to_string(last_priority()));
+        const std::string omitted = R"({"prompt":"a","max_tokens":1})";
+        check(has(status_of(request(port, "/v1/completions", omitted)), " 200 "), "omitted x_priority accepted");
+        check(last_priority() == 1.0, "omitted x_priority defaults to 1.0", std::to_string(last_priority()));
+    });
 
     if (g_failures) {
         std::fprintf(stderr, "test_http_boundary_cpu: %d failure(s)\n", g_failures);
