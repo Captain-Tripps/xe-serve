@@ -32,10 +32,11 @@ struct Exl3DpKernels {
     ze_kernel_handle_t gemm_i8_row  = nullptr;
     ze_kernel_handle_t gemm_f16     = nullptr;
     // Input prep kernels (prep_i4/prep_i8_row from exl3_dense_prefill_l2; prep_f16/prep_i8 from qwen4_exl3_decode128).
-    ze_kernel_handle_t prep_i4      = nullptr;  // exl3_dp_actq_i4_g64
-    ze_kernel_handle_t prep_i8_row  = nullptr;  // exl3_dp_actq_i8_row
-    ze_kernel_handle_t prep_f16     = nullptr;  // exl3_input_had128_bf16
-    ze_kernel_handle_t prep_i8      = nullptr;  // exl3_input_had128_actq_g128
+    ze_kernel_handle_t prep_i4           = nullptr;  // exl3_dp_actq_i4_g64
+    ze_kernel_handle_t prep_i8_row       = nullptr;  // exl3_dp_actq_i8_row
+    ze_kernel_handle_t prep_silu_i8_row  = nullptr;  // exl3_dp_silu_mul_actq_i8_row
+    ze_kernel_handle_t prep_f16          = nullptr;  // exl3_input_had128_bf16
+    ze_kernel_handle_t prep_i8           = nullptr;  // exl3_input_had128_actq_g128
     bool int4_enabled   = false;                // opt-in via XE_EXL3_DP_INT4=1 or want_i4
     bool row_i8_enabled = false;                // default-ON when kernels present; rollback via XE_NO_EXL3_ROW_I8=1
     int cores = kExl3DpCores;               // Xe cores of the device = work-groups per GEMM wave (strip planner input)
@@ -63,6 +64,7 @@ struct Exl3DpPart {
     int col_off = 0;               // first output column of this part
     int apply_h128 = 1;            // 1 for every dense projection (output Hadamard)
     bool prep_done = false;        // the scratch already holds this x rotated with this suh (same M, K, path)
+    bool row_prep_done = false;    // the scratch already holds per-row INT8 (e.g. from fused SwiGLU prep)
 };
 
 inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kernel_dir, bool want_i8,
@@ -125,6 +127,9 @@ inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kern
                 k.prep_i8_row = zero_spill(pr, "exl3_dp_actq_i8_row");
                 k.gemm_i8_row = zero_spill(gr, "exl3_dp_gemm_i8_row");
                 k.row_i8_enabled = true;
+                if (ze_kernel_handle_t sr = l0.try_get_kernel(k.module, "exl3_dp_silu_mul_actq_i8_row")) {
+                    k.prep_silu_i8_row = zero_spill(sr, "exl3_dp_silu_mul_actq_i8_row");
+                }
             }
         }
     }
@@ -165,8 +170,8 @@ inline void exl3_dp_launch_part(L0Runtime& l0, const Exl3DpKernels& k, const Exl
         throw std::runtime_error("Fail-closed: exl3_dp_launch_part strip does not fit the scratch");
     }
 
-    const bool use_row_i8 = i8 && k.row_i8_enabled && !p.prep_done && p.K <= 65536;
-    if (p.prep_done) {
+    const bool use_row_i8 = i8 && k.row_i8_enabled && (!p.prep_done || p.row_prep_done) && p.K <= 65536;
+    if (p.prep_done || p.row_prep_done) {
     } else if (i4) {
         // Reuses s.a_i8 (at half width [M, K/2]) and s.sx (exact byte match via FP16 [K/64, M]): 0 extra VRAM!
         l0.launch(k.prep_i4, (uint32_t)p.M, 1u, 1u, 128u, 1u, 1u, p.x, p.suh, s.a_i8, s.sx, s.xhat, p.M, p.K);

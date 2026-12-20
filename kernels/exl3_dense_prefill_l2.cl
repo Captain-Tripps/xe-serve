@@ -1311,12 +1311,14 @@ kernel void exl3_dp_actq_i8_row(
     global float*        restrict Xhat_sum,
     const int M, const int K
 ) {
-    local float slm_red[8];
+    local float  slm_red[8];
+    local ushort slm_rot[8192]; // 16 KiB SLM: 1-pass GDDR6 read + 1-pass FWHT128 for all K <= 8192!
     const int m     = (int)get_group_id(0);
     const int sg    = (int)get_sub_group_id();
     const int lane  = (int)get_sub_group_local_id();
     if (m >= M) return;
     const int n_blk = K >> 7;
+    const bool use_slm = (K <= 8192);
 
     global const ushort* xp = X_bf16 + (long)m * K;
     global char*         op = Out_i8 + (long)m * K;
@@ -1330,6 +1332,112 @@ kernel void exl3_dp_actq_i8_row(
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+        }
+        xe2_fwht128_sg16(v, lane);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            sg_max = fmax(sg_max, fabs(v[j]));
+            if (use_slm) slm_rot[k0 + j * 16 + lane] = as_ushort((half)v[j]);
+        }
+    }
+    sg_max = sub_group_reduce_max(sg_max);
+    if (lane == 0) slm_red[sg] = sg_max;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float rmax = 0.0f;
+    #pragma unroll
+    for (int s_i = 0; s_i < 8; ++s_i) rmax = fmax(rmax, slm_red[s_i]);
+    const float scale = fmax(rmax / 127.0f, 1e-12f);
+    const float inv_s = (rmax > 1e-12f) ? (127.0f / rmax) : 0.0f;
+
+    int sg_qsum = 0;
+    if (use_slm) {
+        for (int blk = sg; blk < n_blk; blk += 8) {
+            const int k0 = blk * 128;
+            uchar8 q_vec;
+            int gsum = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float vj = (float)as_half(slm_rot[k0 + j * 16 + lane]);
+                const int q = clamp((int)rint(vj * inv_s), -127, 127);
+                q_vec[j] = (uchar)(char)q;
+                gsum += q;
+            }
+            intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
+            sg_qsum += sub_group_reduce_add(gsum);
+        }
+    } else {
+        for (int blk = sg; blk < n_blk; blk += 8) {
+            const int k0 = blk * 128;
+            const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+            const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+            float v[8];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+            }
+            xe2_fwht128_sg16(v, lane);
+            uchar8 q_vec;
+            int gsum = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int q = clamp((int)rint(v[j] * inv_s), -127, 127);
+                q_vec[j] = (uchar)(char)q;
+                gsum += q;
+            }
+            intel_sub_group_block_write_uc8((global uchar*)(op + k0), q_vec);
+            sg_qsum += sub_group_reduce_add(gsum);
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane == 0) slm_red[sg] = (float)sg_qsum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sg == 0 && lane == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int s_i = 0; s_i < 8; ++s_i) tot += slm_red[s_i];
+        Sx[m] = scale;
+        Xhat_sum[m] = scale * tot;
+    }
+}
+
+// Fused SwiGLU silu(gate) * up + H128 rotation + per-row INT8 quantization for dense EXL3 mlp_down.
+// Eliminates writing/reading the intermediate BF16 [M, K] activation buffer (486 MB/layer on Muse 4K).
+// Grid: (M, 1, 1), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void exl3_dp_silu_mul_actq_i8_row(
+    global const ushort* restrict Gate_bf16,
+    global const ushort* restrict Up_bf16,
+    global const half*   restrict Suh,
+    global char*         restrict Out_i8,
+    global float*        restrict Sx,
+    global float*        restrict Xhat_sum,
+    const int M, const int K
+) {
+    local float slm_red[8];
+    const int m     = (int)get_group_id(0);
+    const int sg    = (int)get_sub_group_id();
+    const int lane  = (int)get_sub_group_local_id();
+    if (m >= M) return;
+    const int n_blk = K >> 7;
+
+    global const ushort* gp = Gate_bf16 + (long)m * K;
+    global const ushort* up = Up_bf16   + (long)m * K;
+    global char*         op = Out_i8    + (long)m * K;
+
+    float sg_max = 0.0f;
+    for (int blk = sg; blk < n_blk; blk += 8) {
+        const int k0 = blk * 128;
+        const ushort8 graw = intel_sub_group_block_read_us8(gp + k0);
+        const ushort8 uraw = intel_sub_group_block_read_us8(up + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float gv = intel_convert_as_bfloat16_float(graw[j]);
+            const float uv = intel_convert_as_bfloat16_float(uraw[j]);
+            const float a  = (gv / (1.0f + native_exp(-gv))) * uv;
+            v[j] = a * (float)as_half(sraw[j]);
         }
         xe2_fwht128_sg16(v, lane);
         #pragma unroll
@@ -1347,12 +1455,16 @@ kernel void exl3_dp_actq_i8_row(
     int sg_qsum = 0;
     for (int blk = sg; blk < n_blk; blk += 8) {
         const int k0 = blk * 128;
-        const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+        const ushort8 graw = intel_sub_group_block_read_us8(gp + k0);
+        const ushort8 uraw = intel_sub_group_block_read_us8(up + k0);
         const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + k0));
         float v[8];
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+            const float gv = intel_convert_as_bfloat16_float(graw[j]);
+            const float uv = intel_convert_as_bfloat16_float(uraw[j]);
+            const float a  = (gv / (1.0f + native_exp(-gv))) * uv;
+            v[j] = a * (float)as_half(sraw[j]);
         }
         xe2_fwht128_sg16(v, lane);
         uchar8 q_vec;
