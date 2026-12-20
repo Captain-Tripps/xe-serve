@@ -9210,6 +9210,7 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
         std::fprintf(stderr, "Error: %s\n\n%s", err.c_str(), launcher_usage().c_str());
         return 2;
     }
+    // parse_launcher_args already copied every value into lcfg; hide --api-key from /proc/<pid>/cmdline.
     xe2::mask_secret_argv(argc, original_argv);
     if (lcfg.models_dir.empty()) {
         const char* home = std::getenv("HOME");
