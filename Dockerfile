@@ -75,7 +75,7 @@ RUN set -eux; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
     test "${count}" -ge 114
 
-FROM base AS runtime
+FROM base AS runtime-deps
 RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=xe-serve-resolute-lists,target=/var/lib/apt/lists,sharing=locked \
     apt-get --error-on=any -o Acquire::Retries=3 update \
@@ -84,8 +84,10 @@ RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=lo
         curl \
         libigc2 \
         libze-intel-gpu1 \
-        libze1
+        libze1 \
+        libwebp7
 
+FROM runtime-deps AS runtime
 WORKDIR /opt/xe-serve
 COPY --link --from=builder /build/xe-serve /opt/xe-serve/build/xe-serve
 COPY --link --from=kernels /src/kernels/*.bin /src/kernels/*.spv /opt/xe-serve/kernels/
