@@ -77,6 +77,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Muse batching keys live prefixes by committed input rows, wakes queued requests on cleanup failure and keeps sliding-window snapshot buffers alive through DMA. Sliding-window prefill uses the prior reduction order. Host cache metrics no longer read mutable scheduler state.
 - Qwen4 paged restores preserve shared blocks on misses and bypass non-live MTP snapshots. Paged copies publish only after sync. DeepSeek and dense batch failures no longer strand or re-finish peers, and PD shutdown joins completed workers.
 - Battlemage JIT uses portable SPIR-V. Installation, packaging and Docker reject packs missing required multi-slot symbols; build locally until a matching pack is available. Greedy results with missing drafts or failed repeats are unverified.
+- **`qwen4_exl3` grouped MoE INT8 prefill 0-spill gate (`kernels/qwen4_exl3.cl`):** split the MoE epilogue into a 2D block-write path for `Perm == 0` and a direct per-row scatter for `Perm != 0`, removing the `896–3328 B` `bmg_g21` spills from `exl3_mul1_moe_pre_i8_b{4,5,6,7,8,b10}` while preserving the `apply_out_h128 == 0` fallback.
 
 ---
 
