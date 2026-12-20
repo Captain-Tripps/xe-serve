@@ -1105,6 +1105,7 @@ struct MuseGlimmerModel::Impl {
         if (exl3_dp_enabled) {
             exl3_dp = exl3_dp_load_kernels(*rt, opt.kernel_dir, /*want_int8=*/true, k_exl3_in_f16, k_exl3_in_i8,
                                            exl3_prefill_dtype == Exl3PrefillDtype::Int4);
+            exl3_dp_attach_decode128_prep(*rt, exl3_dp, mod_exl3_128);
         }
         exl3_ready = true;
     }
@@ -2182,7 +2183,8 @@ struct MuseGlimmerModel::Impl {
                 const bool fused_exl3_down =
                     (lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1) &&
                     target_allow_xmx && (M > 16) && exl3_dp_enabled &&
-                    exl3_dp.row_i8_enabled && exl3_dp.prep_silu_i8_row != nullptr &&
+                    exl3_dp.row_i8_enabled &&
+                    (exl3_dp.prep_silu_i8_row_128 != nullptr || exl3_dp.prep_silu_i8_row != nullptr) &&
                     lw.mlp_down.exl3_parts.size() == 1 &&
                     lw.mlp_down.exl3_parts[0].K <= 65536 &&
                     exl3_dp_choose(exl3_prefill_dtype, /*auto_int8=*/true,
@@ -2191,9 +2193,15 @@ struct MuseGlimmerModel::Impl {
                 if (fused_exl3_down) {
                     const auto& part = lw.mlp_down.exl3_parts[0];
                     rt->ts_project(M, l, "mlp_down", [&] { return lw.mlp_down.weight_bytes; }, [&] {
-                        rt->launch(exl3_dp.prep_silu_i8_row, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
-                                   d_mlp_g, d_mlp_u, part.suh, exl3_dp_scratch.a_i8,
-                                   exl3_dp_scratch.sx, exl3_dp_scratch.xhat, M, part.K);
+                        if (exl3_dp.prep_silu_i8_row_128 != nullptr) {
+                            rt->launch(exl3_dp.prep_silu_i8_row_128, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                                       d_mlp_g, d_mlp_u, part.suh, d_mlp_act, exl3_dp_scratch.a_i8,
+                                       exl3_dp_scratch.sx, exl3_dp_scratch.xhat, M, part.K);
+                        } else {
+                            rt->launch(exl3_dp.prep_silu_i8_row, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
+                                       d_mlp_g, d_mlp_u, part.suh, exl3_dp_scratch.a_i8,
+                                       exl3_dp_scratch.sx, exl3_dp_scratch.xhat, M, part.K);
+                        }
                         Exl3DpPart dpp;
                         dpp.x = nullptr; dpp.suh = part.suh; dpp.w_pack = part.w_pack;
                         dpp.svh = part.svh; dpp.out = d_sub_out;
