@@ -2043,6 +2043,23 @@ struct StructuredVocabCache {
     std::shared_ptr<const xe2::StructuredVocabulary> vocab;
 };
 
+
+inline std::shared_ptr<xe2::LiveRepoConstraintRuntime> live_repo_runtime_for(
+    const HttpServerConfig& cfg, const Tokenizer& tok) {
+    if (cfg.repo_grounding_root.empty()) return nullptr;
+    // Keep one strong runtime per (root, model family, tokenizer shape) for the server
+    // lifetime. This is what makes the 256 MiB asynchronous SAM cache warm across
+    // requests instead of being rebuilt after every response.
+    static std::mutex mu;
+    static std::unordered_map<std::string, std::shared_ptr<xe2::LiveRepoConstraintRuntime>> cache;
+    const std::string key = cfg.repo_grounding_root + "\x1f" + cfg.model_family + "\x1f" +
+                            std::to_string(tok.vocab_size());
+    std::lock_guard<std::mutex> lock(mu);
+    auto& slot = cache[key];
+    if (!slot) slot = xe2::create_live_repo_runtime(tok, cfg.repo_grounding_root);
+    return slot;
+}
+
 bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, const JsonVal& jbody, bool is_chat,
                             bool count_only, PreparedChat& p, PrepError& e,
                             StructuredVocabCache* vocab_cache = nullptr,
@@ -2304,8 +2321,14 @@ bool prepare_openai_request(const HttpServerConfig& cfg, const Tokenizer& tok, c
                 // this veto is exact there (including while the grammar is in its reasoning phase).
                 if (prompt_reasoning == PromptReasoning::Closed)
                     greq.sampling.suppressed_token_id = greq.thinking_close_id;
+                std::shared_ptr<xe2::LiveRepoConstraintRuntime> live_repo;
+                try {
+                    live_repo = live_repo_runtime_for(cfg, tok);
+                } catch (const std::exception& ex) {
+                    throw std::invalid_argument(std::string("repo grounding root unavailable: ") + ex.what());
+                }
                 greq.structured = std::make_shared<xe2::StructuredOutput>(format, tok,
-                    vocab_cache->vocab, starts_in_thinking, rsplit.end_tag(), thinking_start);
+                    vocab_cache->vocab, starts_in_thinking, rsplit.end_tag(), thinking_start, std::move(live_repo));
             }
         } catch (const std::invalid_argument& ex) {
             e.message = ex.what();

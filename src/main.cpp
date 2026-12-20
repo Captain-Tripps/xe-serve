@@ -9070,6 +9070,7 @@ static void print_usage() {
         "  --keep-alive-timeout D        Max idle wait for the next request on a kept-alive connection (default: 60s)\n"
         "  --request-timeout D           Max time to receive a whole request, body included (default: 300s; streams are not bound)\n"
         "  --max-body-mb N               Max HTTP request body size in MiB (default: 64)\n"
+        "  --repo-grounding-root DIR     Enable descriptor-confined live-repository schema grounding (default: disabled)\n"
         "  --max-concurrent N           Qwen4 serve: continuous-batching slots (1..32). Llama/Qwen3 dense serve: batching up to 32\n"
         "                                (with live idle-slot prefix reuse); Inkling-2 serve: dense batching up to 16 (no prefix cache).\n"
         "                                Dense multi mode disables suffix/DSpark drafting. Qwen4 unified KV uses rolling admission by\n"
@@ -9664,6 +9665,7 @@ static int run_main(int argc, char** original_argv) {
     int max_tokens = 128;
     int default_max_tokens = 0;
     double compact_threshold = HttpServerConfig{}.compact_threshold;
+    std::string repo_grounding_root;
     bool compact_threshold_set = false;
     bool log_requests = false;
     int suffix_k = 0;
@@ -9824,6 +9826,7 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--decode-steps-per-prefill") decode_steps_per_prefill = parse_int(a, next_val(a, i));
         else if (a == "--prefill-layer-slice") prefill_layer_slice_arg = parse_int(a, next_val(a, i));
+        else if (a == "--repo-grounding-root") repo_grounding_root = next_val(a, i);
         else if (a == "--max-body-mb") {
             const int mb = parse_int(a, next_val(a, i));
             if (mb < 1) throw std::runtime_error("--max-body-mb must be >= 1 (got " + std::to_string(mb) + ")");
@@ -10087,6 +10090,15 @@ static int run_main(int argc, char** original_argv) {
     // trailing commas, negative ordinals and duplicates before the checkpoint is opened.
     const auto device_ids = devices_csv.empty() || devices_csv == "all" ? std::vector<int>{} : xe2::parse_device_ids(devices_csv);
     if (!pp_split_arg.empty()) (void)parse_csv_ints_named(pp_split_arg, "--pp-split");
+    if (!repo_grounding_root.empty()) {
+        std::error_code repo_ec;
+        if (!std::filesystem::is_directory(std::filesystem::path(repo_grounding_root), repo_ec) || repo_ec) {
+            std::fprintf(stderr, "Error: --repo-grounding-root must be an existing directory (got %s)\n",
+                         repo_grounding_root.c_str());
+            return 1;
+        }
+    }
+
     // API key (--api-key wins over XE_API_KEY). Fail closed: a key that is set but empty or malformed
     // must never start an unauthenticated server (e.g. XE_API_KEY=${UNSET_VAR} in a compose file).
     if (api_key_flag && !serve_mode) {
@@ -11441,6 +11453,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.host = host; hcfg.port = port; hcfg.cors_origin = cors_origin;
             hcfg.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hcfg.model_family = model_type;
+            hcfg.repo_grounding_root = repo_grounding_root;
             hcfg.device_name = tp_engine.l0s_[0]->device_name_ + " x" + std::to_string(par_size) + " (" + par_label + "=" + std::to_string(par_size) + ")";
             double vram_tot = 0.0;
             for (const auto& l : tp_engine.l0s_) vram_tot += (double)l->alloc_device_bytes_ / 1073741824.0;
@@ -11622,6 +11635,7 @@ static int run_main(int argc, char** original_argv) {
             hc.cors_origin = cors_origin;
             hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hc.model_family = model_type;
+            hc.repo_grounding_root = repo_grounding_root;
             hc.device_name = "pipeline x" + std::to_string(pipe.num_stages());
             hc.max_seq = pipe.max_seq_len();
             hc.default_max_tokens = default_max_tokens;
@@ -11772,6 +11786,7 @@ static int run_main(int argc, char** original_argv) {
             hc.cors_origin = cors_origin;
             hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hc.model_family = model_type;
+            hc.repo_grounding_root = repo_grounding_root;
             hc.device_name = (pipe.tp2() ? "tp2 x" : (pipe.ep2() ? "ep2 x" : "pipeline x")) + std::to_string(pipe.num_stages());
             hc.max_seq = pipe.max_seq_len();
             hc.default_max_tokens = default_max_tokens;
@@ -11916,6 +11931,7 @@ static int run_main(int argc, char** original_argv) {
             hc.cors_origin = cors_origin;
             hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hc.model_family = model_type;
+            hc.repo_grounding_root = repo_grounding_root;
             hc.device_name = (pipe.tp2() ? "tp2 x" : "pipeline x") + std::to_string(pipe.num_stages());
             hc.vram_gib = (double)pipe.allocated_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
             hc.vram_bytes = [&pipe] { return pipe.allocated_vram_bytes(); };
@@ -12094,6 +12110,7 @@ static int run_main(int argc, char** original_argv) {
             hc.cors_origin = cors_origin;
             hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hc.model_family = model_type;
+            hc.repo_grounding_root = repo_grounding_root;
             hc.device_name = "pipeline x" + std::to_string(pipe.num_stages());
             hc.max_seq = pipe.max_seq_len();
             hc.default_max_tokens = default_max_tokens;
@@ -12163,6 +12180,7 @@ static int run_main(int argc, char** original_argv) {
         hc.cors_origin = cors_origin;
         hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
         hc.model_family = model_type;
+        hc.repo_grounding_root = repo_grounding_root;
         hc.device_name = device_name;
         hc.vram_gib = (double)alloc_bytes / (1024.0 * 1024.0 * 1024.0);
         hc.max_seq = engine_max_seq;
