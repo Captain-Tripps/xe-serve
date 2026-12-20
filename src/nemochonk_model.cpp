@@ -3273,6 +3273,19 @@ struct NemoChonkModel::Impl {
         const int ep_sz = eff_ep_size();
         const int ep_rk = eff_ep_rank();
 
+        // ensure_scratch() keeps the grouped prefill buffer only for M > kMaxVerify (16). Short prompts
+        // with 5..16 rows would otherwise fall into the M <= 4 decode wave path and fail its pair cap.
+        if (M > 4 && !slot_step && s_moe_u_sorted == nullptr) {
+            s_moe_u_sorted = alloc_scratch((size_t)moe_subset_pairs_cap * (size_t)L * 2);
+        }
+        if (x3 && M > 4 && !slot_step && s_x3_ids == nullptr) {
+            s_x3_ids = alloc_scratch((moe_subset_pairs_cap + 16) * 4);
+            if ((int)moe_subset_pairs_cap + 16 > x3_ids_cap) {
+                if (x3_ids_pinned) rt->free_host(x3_ids_pinned);
+                x3_ids_cap = (int)moe_subset_pairs_cap + 16;
+                x3_ids_pinned = static_cast<int32_t*>(rt->alloc_host_cached((size_t)x3_ids_cap * 4, 4096));
+            }
+        }
         const bool use_grouped = (M > 4) && !slot_step && (s_moe_u_sorted != nullptr);
         if (slot_step && use_grouped) throw std::logic_error("NemoChonk: a shared step reached the grouped expert path");
         const int total_mk_est = M * TK;
