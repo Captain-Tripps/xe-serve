@@ -475,6 +475,7 @@ public:
     ze_kernel_handle_t k_qkv_gate_rope_asym_  = nullptr;
     ze_kernel_handle_t k_attn_dec_s1_asym_    = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_asym_  = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_asym_g12_ = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_ = nullptr;
     // gqa = 12 single-pass variant (24 subgroups); nullptr with XE_QSA_G12_SINGLE_PASS=0.
     ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_g12_ = nullptr;
@@ -581,6 +582,8 @@ public:
     Exl3DecSk exl3_sk_;   // Split-K dense decode for narrow-N projections (src/exl3_dense_dec_sk.hpp)
     std::array<ze_kernel_handle_t, 9> k_exl3_lmhead_dec_{};    // b8,b10,b12,b16 (128-GRF)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_dec_{};       // b4..b12 (128-GRF, grouped M=1..16 + dual gate/up)
+    std::array<ze_kernel_handle_t, 5> k_exl3_moe_dec_nk1_{};   // b4..b8 (128-GRF, 1 K-slice for n_blk in {5,6,7})
+    bool use_exl3_moe_nk1_ = true;
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_i8_{};  // b4..b10 (256-GRF)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8_{};    // b4..b10 (256-GRF)
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_f16_{}; // b4..b16 (256-GRF)
@@ -784,9 +787,12 @@ public:
     ze_kernel_handle_t k_idx_topk_hist_ = nullptr;
     ze_kernel_handle_t k_idx_topk_collect_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_g12_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_i8_ = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_i8_fast_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_i8_fast_g12_ = nullptr;
     bool use_fast_qsa_i8_ = true;
+    bool use_g12_sparse_dec_ = true;
     ze_kernel_handle_t k_qsa_tile8_union_  = nullptr;
     ze_kernel_handle_t k_moe_red_sh_ = nullptr;
     ze_kernel_handle_t k_moe_red_sh_inv_ = nullptr;

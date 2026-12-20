@@ -118,13 +118,13 @@ TARGETS = [
          "hf_moe_i8_scatter",
      )),
     # 144 = 142 (v0.16.1 pruned) + 1 (qwen4_hc_comb_norm_actq8_pre_bf16, #102) + 1 (qwen4_router_gemv_topk8_group_m4, #156).
-    # 145 = 144 + 1 (qwen4_qsa_sparse_attn_stage1_i8_fast cooperative GQA + 16-tok double-buffered decode).
+    # 147 = 145 + 2 (qwen4_qsa_sparse_attn_stage1_g12 & qwen4_qsa_sparse_attn_stage1_i8_fast_g12).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     145, True, None),
+     147, True, None),
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
-     121, False, (
+     123, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -149,13 +149,13 @@ TARGETS = [
          "qwen4_attn_gqa_i4_d256", "qwen4_qsa_sparse_attn_stage1_i4",
      )),
     # ManifoldKV QSA KV cache (--kv-quant manifold_{2b,s4d2b,3b,4b,5b}): XMX prefill from 256-GRF, store/decode/multislot from 128-GRF (#99).
-    # 46 = 25 symmetric (5 modes x 5) + 5 asymmetric K=INT8 / V=Manifold4b (*_ki8_vmf4) + 1 stage2_mf + 15 multislot (*_ms_*_m{2,s4d2,3..5}).
+    # 47 = 46 + 1 (qwen4_qsa_sparse_s1_ki8_vmf4_g12 1-pass GQA-12 sparse decode).
     ("qwen4_kv_manifold", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     46, True, None),
+     47, True, None),
     ("qwen4_kv_manifold_decode128", "qwen4_kv_manifold.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_KV_MANIFOLD_DECODE128_ONLY",
-     39, False, (
+     40, False, (
          "qwen4_qkv_gate_norm_rope_store_m", "qwen4_qkv_gate_norm_mrope_store_m",
          "qwen4_attn_gqa_m", "qwen4_attn_gqa_stage2_mf", "qwen4_qsa_sparse_attn_stage1_m",
          "qwen4_ms_qkv_gate_rope_store_m", "qwen4_ms_attn_gqa_m", "qwen4_ms_qsa_sparse_s1_m",
@@ -222,12 +222,13 @@ TARGETS = [
     # Dense: 10 decode + 12 Split-K (10 partial, 2 reduce) + 16 prefill, plus 4 LM-head projections.
     # MoE: 17 decode + 70 prefill + 7 pre32, including DeepSeek expert-slab kernels.
     # The remaining 13 handle input transforms, activations and weighted reduction.
+    # 156 = 151 + 5 (exl3_mul1_moe_dec_nk1_b{4..8} 1-K-slice MoE decode for n_blk in {5,6,7}).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     151, True, None),
+     156, True, None),
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     68, False, (
+     73, False, (
          "exl3_pair_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",

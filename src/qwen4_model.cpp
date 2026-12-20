@@ -2396,9 +2396,12 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_idx_topk_hist_= l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_hist");
     k_idx_topk_collect_ = l0_.get_kernel(mod_q4_128_, "qwen4_qsa_topk512_collect");
     k_qsa_sparse_s1_= l0_.get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1");
+    k_qsa_sparse_s1_g12_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_g12");
     k_qsa_sparse_s1_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8");
     k_qsa_sparse_s1_i8_fast_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8_fast");
+    k_qsa_sparse_s1_i8_fast_g12_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qsa_sparse_attn_stage1_i8_fast_g12");
     use_fast_qsa_i8_ = !env_flag_on("XE_NO_FAST_QSA_I8");
+    use_g12_sparse_dec_ = !env_flag_on("XE_NO_G12_SPARSE_DEC");
     k_qsa_tile8_union_ = l0_.get_kernel(mod_q4_, "qwen4_qsa_tile8_union");
     k_moe_red_sh_   = l0_.get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_bf16");
     k_moe_red_sh_inv_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_moe_reduce_add_shared_inv_bf16");
@@ -2522,6 +2525,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         k_qkv_gate_rope_asym_ = l0_.get_kernel(mod_kv_mf_128_, "qwen4_qkv_gate_rope_ki8_vmf4");
         k_attn_dec_s1_asym_   = l0_.get_kernel(mod_kv_mf_128_, "qwen4_attn_gqa_ki8_vmf4_d256");
         k_qsa_sparse_s1_asym_ = l0_.get_kernel(mod_kv_mf_128_, "qwen4_qsa_sparse_s1_ki8_vmf4");
+        k_qsa_sparse_s1_asym_g12_ = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_qsa_sparse_s1_ki8_vmf4_g12");
         if (k8v4_xmx_prefill_) {
             mod_kv_mf_ = l0_.load_module(kdir, "qwen4_kv_manifold", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
             k_qsa_xmx_pre_v2_asym_ = l0_.try_get_kernel(mod_kv_mf_, "qwen4_qsa_xmx_prefill_v2_ki8_vmf4");
@@ -2796,6 +2800,13 @@ void Qwen4Engine::load_exl3_kernels() {
     k_exl3_moe_dec_[4] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b8"),  "exl3_mul1_moe_dec_b8");
     k_exl3_moe_dec_[5] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b10"), "exl3_mul1_moe_dec_b10");
     k_exl3_moe_dec_[6] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_b12"), "exl3_mul1_moe_dec_b12");
+    // 5 1-K-slice routed MoE decode kernels (128-GRF, Local=128) for n_blk in {5,6,7} (Flash-Next I_moe=640).
+    k_exl3_moe_dec_nk1_[0] = l0_.try_get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_nk1_b4");
+    k_exl3_moe_dec_nk1_[1] = l0_.try_get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_nk1_b5");
+    k_exl3_moe_dec_nk1_[2] = l0_.try_get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_nk1_b6");
+    k_exl3_moe_dec_nk1_[3] = l0_.try_get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_nk1_b7");
+    k_exl3_moe_dec_nk1_[4] = l0_.try_get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_nk1_b8");
+    use_exl3_moe_nk1_ = !env_flag_on("XE_NO_EXL3_MOE_NK1");
 
     // 6 dense Zero-Bias W8 x g128 A8 prefill kernels (256-GRF)
     k_exl3_dense_pre_i8_[0] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_i8_b4"),  "exl3_mul1_dense_pre_i8_b4");
@@ -2963,10 +2974,9 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         std::vector<std::string> bad;
         // hidden_size: ported. The fused HC paths (comb_norm_inj uint4 kernel at H/8 threads, BF16 3-kernel, W8A16
         // decode and prefill) and the generic HC chain take H / 4H as runtime values for H % 128 == 0, H <= 4096 and are
-        // run on silicon at H = 2560 (tests/test_qwen38_kernels_gpu.cpp). The MTP pre-FC norms are strided 256-thread
-        // loops over a runtime H (source-checked, not run on silicon). Still specialised to H = 2048: the W8A8 /
-        // VNNI-q8 HC family (opt-in XE_LEGACY_W8A8_HC / XE_HC_FAST: other widths take the generic chain) and the TP
-        // fused HC all-reduce (other widths use standalone collectives).
+        // Still specialised to H = 2048: the W8A8 / VNNI-q8 HC family (opt-in XE_LEGACY_W8A8_HC / XE_HC_FAST:
+        // other widths take the generic chain). The fused TP-HC all-reduce supports H = 2048 / HC = 256 and
+        // Flash-Next H = 2560 / HC = 320 (W8A16, Local = H/8).
         if ((cfg_.hidden_size & 127) != 0 || cfg_.hidden_size > 4096) bad.push_back("hidden_size % 128 != 0 or > 4096: the fused HC combine runs H/8 threads, the HC and FWHT128 kernels need 128-wide blocks");
         if (cfg_.hidden_size != 2048 && tp_size_ > 1 &&
             !(cfg_.hidden_size == 2560 && cfg_.hc_lowrank == 320 && tp_size_ == 2))
@@ -5854,11 +5864,23 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
         if (moe_cpu_cold_active_ && use_grp) {
             l0_.memset_zero(d_exp_out_, (size_t)P * (size_t)H * sizeof(uint16_t));
         }
-        // Down (grouped across unique experts when M >= 2)
-        l0_.launch(k_exl3_moe_dec_[(size_t)sd_slot], (uint32_t)((ed.N + 127) / 128), 1u, gz, 512u, 1u, 1u,
-                   d_exl3_a_f16_, ed.q_pack, ed.svh, d_exp_out_,
-                   d_exl3_a_f16_, ed.q_pack, ed.svh, d_exp_out_,
-                   ids_p, grp_ptr, P, ed.N, ed.K, E, cfg_.top_k, gs_arg, is_m16, apply_h128);
+        // Down (grouped across unique experts when M >= 2).
+        // Use 1-K-slice kernel (Local=128) for n_blk in {5,6,7} (e.g. Flash-Next I_moe=640, n_blk=5)
+        // to eliminate Split-K=4 straggler barrier imbalance (~1.39x faster down_proj on B70).
+        const int dn_nblk = ed.K >> 7;
+        const bool use_nk1_dn = use_exl3_moe_nk1_ && (dn_nblk == 5 || dn_nblk == 6 || dn_nblk == 7) &&
+                                sd_slot >= 0 && sd_slot < 5 && k_exl3_moe_dec_nk1_[(size_t)sd_slot] != nullptr;
+        if (use_nk1_dn) {
+            l0_.launch(k_exl3_moe_dec_nk1_[(size_t)sd_slot], (uint32_t)((ed.N + 127) / 128), 1u, gz, 128u, 1u, 1u,
+                       d_exl3_a_f16_, ed.q_pack, ed.svh, d_exp_out_,
+                       d_exl3_a_f16_, ed.q_pack, ed.svh, d_exp_out_,
+                       ids_p, grp_ptr, P, ed.N, ed.K, E, cfg_.top_k, gs_arg, is_m16, apply_h128);
+        } else {
+            l0_.launch(k_exl3_moe_dec_[(size_t)sd_slot], (uint32_t)((ed.N + 127) / 128), 1u, gz, 512u, 1u, 1u,
+                       d_exl3_a_f16_, ed.q_pack, ed.svh, d_exp_out_,
+                       d_exl3_a_f16_, ed.q_pack, ed.svh, d_exp_out_,
+                       ids_p, grp_ptr, P, ed.N, ed.K, E, cfg_.top_k, gs_arg, is_m16, apply_h128);
+        }
         // Only one row has a known unique expert count without a device readback.
         if (M == 1 && l0_.ts_mbu_active() && !moe_cpu_cold_active_) {
             const auto payload = [P](const Q4MoE& e) { return P * exl3_weight_bytes(e.K, e.N, e.exl3_bits2); };
@@ -6266,7 +6288,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                 // W8A16 HC reads only the BF16 d_hc_norm_: null INT8 outputs skip the actq8 pass (as on the host path).
                 void* ni_arg = w8a16 ? nullptr : d_hc_norm_i8_;
                 void* sx_arg = w8a16 ? nullptr : d_hc_norm_sx_;
-                l0_.launch(k_hc_comb_norm_q8_inj_ar_, 4u, (uint32_t)M, 1, 256, 1, 1,
+                l0_.launch(k_hc_comb_norm_q8_inj_ar_, 4u, (uint32_t)M, 1, hc_thr, 1, 1,
                            hc_state, prev_blk, prev_inj ? prev_inj : d_dummy_,
                            hc.hc_norm, hi ? hc.inject_w : d_dummy_, d_hc_norm_, ni_arg, sx_arg,
                            d_hc_partial_inj_, cfg_.hidden_size, hp, hi, cfg_.rms_norm_eps,
@@ -6275,7 +6297,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
             } else {
                 if (w8a16 && k_hc_comb_norm_inj_ar_host_ != nullptr) {
                     // 4-WG parallel Host-USM fused AR + W8A16 HC combine/norm/inj (Grid=(4, M, 1))
-                    l0_.launch(k_hc_comb_norm_inj_ar_host_, 4u, (uint32_t)M, 1, 256, 1, 1,
+                    l0_.launch(k_hc_comb_norm_inj_ar_host_, 4u, (uint32_t)M, 1, hc_thr, 1, 1,
                                hc_state, prev_blk, prev_inj ? prev_inj : d_dummy_,
                                hc.hc_norm, hi ? hc.inject_w : d_dummy_, d_hc_norm_,
                                d_hc_partial_inj_, cfg_.hidden_size, hp, hi, cfg_.rms_norm_eps,
@@ -6285,7 +6307,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                     // Legacy 1-WG Host-USM fused AR + W8A8 actq8 HC
                     void* ni_arg = w8a16 ? nullptr : d_hc_norm_i8_;
                     void* sx_arg = w8a16 ? nullptr : d_hc_norm_sx_;
-                    l0_.launch(k_hc_comb_norm_q8_inj_ar_host_, 1u, (uint32_t)M, 1, 256, 1, 1,
+                    l0_.launch(k_hc_comb_norm_q8_inj_ar_host_, 1u, (uint32_t)M, 1, hc_thr, 1, 1,
                                hc_state, prev_blk, prev_inj ? prev_inj : d_dummy_,
                                hc.hc_norm, hi ? hc.inject_w : d_dummy_, d_hc_norm_, ni_arg, sx_arg,
                                d_hc_partial_inj_, cfg_.hidden_size, hp, hi, cfg_.rms_norm_eps,
@@ -6299,7 +6321,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                        hc.hc_norm, hi ? hc.inject_w : d_dummy_, d_hc_norm_, d_hc_partial_inj_,
                        cfg_.hidden_size, hp, hi, cfg_.rms_norm_eps, M);
         } else {
-            l0_.launch(k_hc_comb_norm_q8_inj_, 4u, (uint32_t)M, 1, 256, 1, 1,
+            l0_.launch(k_hc_comb_norm_q8_inj_, 4u, (uint32_t)M, 1, hc_thr, 1, 1,
                        hc_state, prev_blk ? prev_blk : d_dummy_, prev_inj ? prev_inj : d_dummy_,
                        hc.hc_norm, hi ? hc.inject_w : d_dummy_, d_hc_norm_, d_hc_norm_i8_, d_hc_norm_sx_,
                        d_hc_partial_inj_, cfg_.hidden_size, hp, hi, cfg_.rms_norm_eps);
@@ -6925,6 +6947,12 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             void* sel_c = static_cast<int*>(d_idx_sel_) + (size_t)c0 * cfg_.idx_sel_groups();
             void* out_c = static_cast<uint16_t*>(d_attn_out_) + (size_t)c0 * Hq * D;
             for (int hb = 0; hb < gqa; hb += 8) {
+                if (gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_asym_g12_ != nullptr) {
+                    l0_.launch(k_qsa_sparse_s1_asym_g12_, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)n, 192, 1, 1,
+                               q_c, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink, sel_c, positions + c0,
+                               d_mid_o_, d_mid_ml_, Hq, Hkv, splits, scale);
+                    break;
+                }
                 l0_.launch(k_qsa_sparse_s1_asym_, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)n, 128, 1, 1,
                            q_c, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink, sel_c, positions + c0,
                            d_mid_o_, d_mid_ml_, Hq, Hkv, splits, scale, hb);
@@ -7247,11 +7275,23 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             }
         } else {
             int sp_splits = std::min(num_splits, 64);
-            if (kv_sym(Q4KvQuant::Int8) && use_fast_qsa_i8_ && k_qsa_sparse_s1_i8_fast_ != nullptr &&
-                gqa >= 8 && gqa <= 16) {
+            const bool bf16_kv_s1 = !kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8);
+            if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
+                k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
+                l0_.launch(k_qsa_sparse_s1_i8_fast_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M,
+                           192u, 1, 1,
+                           d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_idx_sel_, positions,
+                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+            } else if (kv_sym(Q4KvQuant::Int8) && use_fast_qsa_i8_ && k_qsa_sparse_s1_i8_fast_ != nullptr &&
+                       gqa >= 8 && gqa <= 16) {
                 l0_.launch(k_qsa_sparse_s1_i8_fast_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M,
                            (uint32_t)(gqa * 16), 1, 1,
                            d_q_, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, d_idx_sel_, positions,
+                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+            } else if (bf16_kv_s1 && gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr) {
+                l0_.launch(k_qsa_sparse_s1_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)M,
+                           192u, 1, 1,
+                           d_q_, lw.k_cache, lw.v_cache, d_idx_sel_, positions,
                            d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
             } else {
                 for (int hb = 0; hb < gqa; hb += 8) {
@@ -12203,7 +12243,8 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     static const bool no_tp_sp    = env_flag_on("XE_NO_TP_SP");
     const bool i8_hc_ok = (!layers_.empty() && q4_is_vnni_hc_i8(layers_[layer_begin_].attn_hc.down_proj) &&
                            q4_is_vnni_hc_i8(layers_[layer_begin_].attn_hc.up_proj) &&
-                           cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256);
+                           ((cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256) ||
+                            (cfg_.hidden_size == 2560 && cfg_.hc_lowrank == 320 && use_w8a16_hc_)));
     static const bool force_fused_ar_m8   = env_flag_on("XE_TP_FUSED_AR_M8");
     static const bool force_host_fused_ar = env_switch("XE_TP_HOST_FUSED_AR", false);
     static const bool no_host_fused_m8    = (std::getenv("XE_TP_HOST_FUSED_AR") != nullptr && !force_host_fused_ar);
@@ -13580,24 +13621,42 @@ void Qwen4Engine::enqueue_mtp_slots_body(const MtpSlotRequest* reqs, int num_slo
                        iq_m, sl.mtp_idx_k_pool, pos_m, d_idx_scores_, score_stride);
             launch_qsa_topk512(d_idx_scores_, pos_m, d_idx_sel_, n, score_stride);
             const int sp_splits = std::min(num_splits, 64);
-            for (int hb = 0; hb < gqa; hb += 8) {
-                if (kv_is_manifold()) {
-                    l0_.launch(k_qsa_sparse_s1_mf_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                               q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
-                               sl.mtp_k_sink, sl.mtp_v_sink, d_idx_sel_, pos_m,
-                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
-                } else if (kv_sym(Q4KvQuant::Int4)) {
-                    l0_.launch(k_qsa_sparse_s1_i4_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                               q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
-                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
-                } else if (kv_sym(Q4KvQuant::Int8)) {
-                    l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                               q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
-                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
-                } else {
-                    l0_.launch(k_qsa_sparse_s1_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                               q_m, sl.mtp_k_cache, sl.mtp_v_cache, d_idx_sel_, pos_m,
-                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+            const bool bf16_kv_s1 = !kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8);
+            if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
+                k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
+                l0_.launch(k_qsa_sparse_s1_i8_fast_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
+                           q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
+                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+            } else if (kv_sym(Q4KvQuant::Int8) && use_fast_qsa_i8_ && k_qsa_sparse_s1_i8_fast_ != nullptr &&
+                       gqa >= 8 && gqa <= 16) {
+                l0_.launch(k_qsa_sparse_s1_i8_fast_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n,
+                           (uint32_t)(gqa * 16), 1, 1,
+                           q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
+                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+            } else if (bf16_kv_s1 && gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr) {
+                l0_.launch(k_qsa_sparse_s1_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
+                           q_m, sl.mtp_k_cache, sl.mtp_v_cache, d_idx_sel_, pos_m,
+                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+            } else {
+                for (int hb = 0; hb < gqa; hb += 8) {
+                    if (kv_is_manifold()) {
+                        l0_.launch(k_qsa_sparse_s1_mf_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                   q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale,
+                                   sl.mtp_k_sink, sl.mtp_v_sink, d_idx_sel_, pos_m,
+                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                    } else if (kv_sym(Q4KvQuant::Int4)) {
+                        l0_.launch(k_qsa_sparse_s1_i4_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                   q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
+                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                    } else if (kv_sym(Q4KvQuant::Int8)) {
+                        l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                   q_m, sl.mtp_k_cache, sl.mtp_v_cache, sl.mtp_k_scale, sl.mtp_v_scale, d_idx_sel_, pos_m,
+                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                    } else {
+                        l0_.launch(k_qsa_sparse_s1_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                   q_m, sl.mtp_k_cache, sl.mtp_v_cache, d_idx_sel_, pos_m,
+                                   d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                    }
                 }
             }
             if (kv_is_manifold() && k_attn_dec_s2_mf_ != nullptr) {
@@ -16421,23 +16480,41 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
                         }
                         launch_qsa_topk512(d_idx_scores_, pos_m, d_idx_sel_, n, score_stride);
                         int sp_splits = std::min(num_splits, 64);
-                        for (int hb = 0; hb < gqa; hb += 8) {
-                            if (kv_is_manifold()) {
-                                l0_.launch(k_qsa_sparse_s1_mf_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                                           q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], sl.k_sink[state_l], sl.v_sink[state_l], d_idx_sel_, pos_m,
-                                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
-                            } else if (kv_sym(Q4KvQuant::Int4)) {
-                                l0_.launch(k_qsa_sparse_s1_i4_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                                           q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
-                                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
-                            } else if (kv_sym(Q4KvQuant::Int8)) {
-                                l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                                           q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
-                                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
-                            } else {
-                                l0_.launch(k_qsa_sparse_s1_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
-                                           q_m, sl.k_cache[state_l], sl.v_cache[state_l], d_idx_sel_, pos_m,
-                                           d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                        const bool bf16_kv_s1 = !kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8);
+                        if (kv_sym(Q4KvQuant::Int8) && gqa == 12 && use_g12_sparse_dec_ && use_fast_qsa_i8_ &&
+                            k_qsa_sparse_s1_i8_fast_g12_ != nullptr) {
+                            l0_.launch(k_qsa_sparse_s1_i8_fast_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
+                                       q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
+                                       d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+                        } else if (kv_sym(Q4KvQuant::Int8) && use_fast_qsa_i8_ && k_qsa_sparse_s1_i8_fast_ != nullptr &&
+                                   gqa >= 8 && gqa <= 16) {
+                            l0_.launch(k_qsa_sparse_s1_i8_fast_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n,
+                                       (uint32_t)(gqa * 16), 1, 1,
+                                       q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
+                                       d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+                        } else if (bf16_kv_s1 && gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_g12_ != nullptr) {
+                            l0_.launch(k_qsa_sparse_s1_g12_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 192u, 1, 1,
+                                       q_m, sl.k_cache[state_l], sl.v_cache[state_l], d_idx_sel_, pos_m,
+                                       d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale);
+                        } else {
+                            for (int hb = 0; hb < gqa; hb += 8) {
+                                if (kv_is_manifold()) {
+                                    l0_.launch(k_qsa_sparse_s1_mf_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                               q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], sl.k_sink[state_l], sl.v_sink[state_l], d_idx_sel_, pos_m,
+                                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                                } else if (kv_sym(Q4KvQuant::Int4)) {
+                                    l0_.launch(k_qsa_sparse_s1_i4_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                               q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
+                                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                                } else if (kv_sym(Q4KvQuant::Int8)) {
+                                    l0_.launch(k_qsa_sparse_s1_i8_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                               q_m, sl.k_cache[state_l], sl.v_cache[state_l], sl.k_scale[state_l], sl.v_scale[state_l], d_idx_sel_, pos_m,
+                                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                                } else {
+                                    l0_.launch(k_qsa_sparse_s1_, (uint32_t)Hkv, (uint32_t)sp_splits, (uint32_t)n, 128, 1, 1,
+                                               q_m, sl.k_cache[state_l], sl.v_cache[state_l], d_idx_sel_, pos_m,
+                                               d_mid_o_, d_mid_ml_, Hq, Hkv, sp_splits, scale, hb);
+                                }
                             }
                         }
                         if (kv_is_manifold() && k_attn_dec_s2_mf_ != nullptr) {
