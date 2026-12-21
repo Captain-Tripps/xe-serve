@@ -30,7 +30,6 @@ namespace xe2 {
 
 namespace {
 
-constexpr size_t kImageCacheCapacity = 8;
 constexpr const char* kPatchConvKey = "vision_encoder.patch_conv.weight";
 
 uint32_t cdiv(int64_t a, int64_t b) { return (uint32_t)((a + b - 1) / b); }
@@ -159,8 +158,10 @@ struct NemoChonkVisionEncoder::Impl {
     void* arena = nullptr;
     uint64_t host_bytes = 0;
 
-    std::mutex gpu_mu, cache_mu;
-    std::vector<NcImageEmbeds> lru;
+    std::mutex gpu_mu;
+    Qwen4ImageCache cache;
+
+    explicit Impl(size_t cache_bytes) : cache(cache_bytes) {}
 
     ~Impl() {
         if (!rt) return;
@@ -264,7 +265,6 @@ struct NemoChonkVisionEncoder::Impl {
     }
 
     void forward(const ncv::NcPreprocessed& pp, std::vector<uint16_t>& out) {
-        std::lock_guard<std::mutex> lk(gpu_mu);
         const int D = cfg.hidden_size, I = cfg.intermediate_size, T = cfg.text_dim, H = cfg.num_attention_heads;
         const int HD = cfg.head_dim(), PK = cfg.pad_patch_k();
         const int N = pp.gh * pp.gw, Nt = pp.rows * pp.cols;
@@ -379,8 +379,8 @@ uint64_t NemoChonkVisionEncoder::planned_vram_bytes(const NcVisionConfig& c, boo
 }
 
 NemoChonkVisionEncoder::NemoChonkVisionEncoder(L0Runtime& rt, const std::string& kernel_dir,
-                                               const std::string& model_dir, bool resident_weights)
-    : impl_(std::make_unique<Impl>()) {
+                                               const std::string& model_dir, bool resident_weights, size_t cache_bytes)
+    : impl_(std::make_unique<Impl>(cache_bytes)) {
     Impl& d = *impl_;
     d.rt = &rt;
     d.cfg = NcVisionConfig::from_dir(model_dir);
@@ -513,37 +513,38 @@ bool NemoChonkVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int& 
     return true;
 }
 
+Qwen4ImageCache::Stats NemoChonkVisionEncoder::image_cache_stats() const {
+    return impl_->cache.stats();
+}
+
 NcImageEmbeds NemoChonkVisionEncoder::encode_image(const uint8_t* bytes, size_t len) {
     if (!bytes || len == 0 || len > (size_t)INT32_MAX) throw std::runtime_error("NemoChonkVision: empty image buffer");
-    const uint64_t hash = fnv1a64(bytes, len);
-    {
-        std::lock_guard<std::mutex> lk(impl_->cache_mu);
-        auto& lru = impl_->lru;
-        for (size_t i = 0; i < lru.size(); ++i) {
-            if (lru[i].content_hash == hash) {
-                NcImageEmbeds hit = lru[i];
-                lru.erase(lru.begin() + (ptrdiff_t)i);
-                lru.insert(lru.begin(), hit);
-                return hit;
-            }
+    const auto digest = sha256_bytes({bytes, len});
+    const auto hash = fnv1a64(bytes, len); // Preserve the existing prefix-cache identity.
+    auto reuse = [&](Qwen4ImageCache::Embeddings embeds) {
+        int w = 0, h = 0;
+        std::string err;
+        if (!image_dims(bytes, len, w, h, err)) throw std::runtime_error("NemoChonkVision: " + err);
+        const auto [cols, rows] = ncv::image_token_grid(w, h, impl_->cfg);
+        if (embeds->size() != (size_t)rows * cols * impl_->cfg.text_dim) {
+            throw std::runtime_error("NemoChonkVision: inconsistent cached image geometry");
         }
-    }
+        return NcImageEmbeds{cols, rows, hash, std::move(embeds)};
+    };
+    if (auto hit = impl_->cache.find(digest)) return reuse(std::move(hit));
+
+    // Recheck under the encoder lock: another request may have finished the
+    // same image. Shared ownership keeps overrides valid across LRU eviction.
+    std::lock_guard<std::mutex> lk(impl_->gpu_mu);
+    if (auto hit = impl_->cache.recheck(digest)) return reuse(std::move(hit));
     int w = 0, h = 0;
     std::vector<float> rgb;
     decode_rgb_over_white(bytes, len, w, h, rgb);
-    const ncv::NcPreprocessed pp = ncv::preprocess_rgb(rgb, w, h, impl_->cfg);
-
-    NcImageEmbeds r;
-    r.cols = pp.cols;
-    r.rows = pp.rows;
-    r.content_hash = hash;
-    impl_->forward(pp, r.embeds_bf16);
-    {
-        std::lock_guard<std::mutex> lk(impl_->cache_mu);
-        impl_->lru.insert(impl_->lru.begin(), r);
-        if (impl_->lru.size() > kImageCacheCapacity) impl_->lru.pop_back();
-    }
-    return r;
+    const auto pp = ncv::preprocess_rgb(rgb, w, h, impl_->cfg);
+    auto embeds = std::make_shared<std::vector<uint16_t>>();
+    impl_->forward(pp, *embeds);
+    impl_->cache.remember(digest, embeds);
+    return {pp.cols, pp.rows, hash, std::move(embeds)};
 }
 
 } // namespace xe2
