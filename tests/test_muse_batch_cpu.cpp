@@ -33,6 +33,8 @@ struct Fake {
     int token = 7;
     int chunk_limit() const { return 64; }
     int slot_pos(int slot) const { return slot_positions.at((size_t)slot); }
+    bool kv_zc_enabled() const { return false; }
+    void zc_release_slot(int) {}
     void reset_slot_kv(int slot) {
         slot_positions.at((size_t)slot) = 0;
         ++resets;

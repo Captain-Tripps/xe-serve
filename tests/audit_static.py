@@ -24,6 +24,7 @@ Catches:
 17. Concise evergreen README.md, translations, docs/CASCADIA.md & issue-template onboarding hygiene.
 18. Intel IGC dot_acc_sat non-uniform uchar4 constant miscompile hazard.
 19. Intel IGC intel_sub_group_2d_block_{write,read} vector-pointer cast miscompile hazard (libigc2 2.28.4 / ze_info 1.73).
+20. Raw host sleep gate across src/** (sleep_for/sleep_until/usleep/nanosleep outside the audited pidfd fallback).
 """
 import ast
 import glob
@@ -889,6 +890,30 @@ def check_hot_decode_no_sync():
     )
 
 
+def check_hot_path_no_raw_sleep():
+    """Ban raw host sleeps in inference/runtime sources; adaptive_wait's non-pidfd process-wait fallback is the one cold-path exception."""
+    sleep_pat = re.compile(r"\b(?:(?:std::)?this_thread::)?sleep_(?:for|until)\s*\(|\busleep\s*\(|\bnanosleep\s*\(")
+    bad = []
+    allowed_fallback = 0
+    files = sorted(glob.glob(f"{ROOT}/src/**/*.cpp", recursive=True) + glob.glob(f"{ROOT}/src/**/*.hpp", recursive=True))
+    for path in files:
+        raw = open(path).read()
+        nc = _blank_cpp_comments_and_strings(raw)
+        bn = os.path.basename(path)
+        for m in sleep_pat.finditer(nc):
+            line_no = raw.count("\n", 0, m.start()) + 1
+            line = raw.splitlines()[line_no - 1].strip()
+            if bn == "adaptive_wait.hpp" and "std::this_thread::sleep_for" in line:
+                allowed_fallback += 1
+                continue
+            bad.append(f"{bn}:{line_no}: raw host sleep in src hot-path surface: {line[:120]}")
+    if allowed_fallback != 1:
+        bad.append(f"adaptive_wait.hpp: expected exactly one audited pidfd-unavailable sleep_for fallback, found {allowed_fallback}")
+    if bad:
+        raise AssertionError("Raw host sleep gate violation(s):\n  " + "\n  ".join(bad[:30]))
+    print(f"[PASS] Raw host sleep gate ({len(files)} src files recursively, 0 sleep_for/sleep_until/usleep/nanosleep outside the pidfd fallback)")
+
+
 def check_header_modularity_budget():
     """G6: ratchet header size ceilings (no new src/**/*.hpp > 900 LOC) and contain #include \"qwen4_model.hpp\"."""
     max_new_header_lines = 900
@@ -1671,6 +1696,7 @@ if __name__ == "__main__":
     check_privacy()
     check_h2d_lifetimes()
     check_hot_decode_no_sync()
+    check_hot_path_no_raw_sleep()
     check_header_modularity_budget()
     check_docker_and_release_parity()
     check_tests_wired_into_ci()
