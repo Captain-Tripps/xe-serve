@@ -52,7 +52,7 @@ struct MoeWave {
 };
 
 struct MoeDecodePlan {
-    static constexpr int kMaxPairs = 64;
+    static constexpr int kMaxPairs = 128; // matches Q4_GRP_PAIRS_MAX (M=8 * top_k=16)
     int32_t slot_ids[kMaxPairs];   // slot per routed pair, in router order
     int n_pairs = 0;
     int n_distinct = 0;            // distinct experts of this step
@@ -343,7 +343,8 @@ public:
     MoeDecodePlan route_decode_partial(int layer, const int32_t* ids, const uint8_t* skip_pair, int P, int top_k,
                                        uint64_t clock, bool count_hits = true) {
         check_call(layer, ids, P, top_k);
-        if (P > MoeDecodePlan::kMaxPairs) throw std::invalid_argument("MoeResidency::route_decode: more than 64 routed pairs");
+        if (P > MoeDecodePlan::kMaxPairs)
+            throw std::invalid_argument("MoeResidency::route_decode: more than " + std::to_string(MoeDecodePlan::kMaxPairs) + " routed pairs");
         ++epoch_;
         prob_used_ = 0;
         uniq_.clear();

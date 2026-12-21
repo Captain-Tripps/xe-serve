@@ -1553,7 +1553,7 @@ inline void cpu_cold_reset_worker_affinity_if_pinned() noexcept {
 class CpuColdMoePool {
 public:
     static constexpr int kMaxRows = 8;
-    static constexpr int kMaxPairs = 64;
+    static constexpr int kMaxPairs = 128;
 
     CpuColdMoePool(int num_threads, int max_H, int max_I,
                    CpuColdMoeMode mode, CpuColdIsa isa = CpuColdIsa::Auto,

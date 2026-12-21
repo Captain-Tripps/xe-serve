@@ -153,8 +153,13 @@ static void test_fail_closed() {
     std::vector<int32_t> ids(8, 3);
     ids[0] = 256;
     CHECK(throws([&] { r.route_decode(0, ids.data(), 8, 8, 0); }), "expert id outside [0, E) must throw");
-    std::vector<int32_t> ids72(72, 1);
-    CHECK(throws([&] { r.route_decode(0, ids72.data(), 72, 8, 0); }), "more than 64 decode pairs must throw");
+    std::vector<int32_t> ids136(136, 1);
+    CHECK(throws([&] { r.route_decode(0, ids136.data(), 136, 8, 0); }), "more than 128 decode pairs must throw");
+    // Flash-Next top_k=10 at M=7 (P=70) and M=8 (P=80) must fit without throwing.
+    std::vector<int32_t> ids80(80, 0);
+    for (int p = 0; p < 80; ++p) ids80[(size_t)p] = p % 10;
+    CHECK(!throws([&] { (void)r.route_decode(0, ids80.data(), 70, 10, 0); }), "top_k=10 M=7 (70 pairs) must fit");
+    CHECK(!throws([&] { (void)r.route_decode(0, ids80.data(), 80, 10, 0); }), "top_k=10 M=8 (80 pairs) must fit");
 }
 
 static void test_random_decode(bool global, int L, int E, int S, int F, int steps, unsigned seed, bool rrip = false) {

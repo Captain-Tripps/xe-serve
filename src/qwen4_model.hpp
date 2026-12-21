@@ -1365,11 +1365,9 @@ public:
         uint64_t dec_steps = 0, dec_tokens = 0;  // decode / verify steps (M <= max_decode_batch_) seen by layer 0
         uint64_t pre_hits = 0, pre_misses = 0, pre_waves = 0, pre_chunks = 0;
         uint64_t bytes_h2d = 0, bytes_h2d_pre = 0; // all copies / the prefill share
-        double   stage_ms = 0.0;                 // host time in LRU planning + copy issue (+ prefill copy stalls)
-        double   route_ms = 0.0;                 // host time blocked on the router top-k D2H (blocking order: includes prerequisite compute)
-        uint64_t route_syncs = 0;                // decode routing steps that blocked the host (one per layer per step)
-        uint64_t route_overlapped = 0;           // of those, steps whose shared expert was queued before the wait (XE_MOE_ROUTE_OVERLAP=1)
-        uint64_t copy_cmds = 0;                  // H2D copy commands issued for expert loads (decode + prefill)
+        double   stage_ms = 0.0, route_ms = 0.0; // planning+copy issue; router D2H wait (decode+prefill)
+        double   route_dec_ms = 0.0, route_plan_ms = 0.0, route_issue_ms = 0.0, route_slot_h2d_ms = 0.0; // decode breakdown
+        uint64_t route_syncs = 0, route_overlapped = 0, copy_cmds = 0;
     };
     // MoE cache state (moe_slots_ == 0: every expert resident)
     MoeCacheOptions moe_opt_;
@@ -1386,8 +1384,9 @@ public:
     bool moe_loads_pending_ = false;      // decode: BCS copies queued for this layer whose wait is not yet on the compute list
     std::vector<MoeLoad> moe_deferred_loads_; // decode misses planned but not queued, so the shared expert can be queued first
     int moe_deferred_idx_ = -1;             // class of moe_deferred_loads_; -1 if none
-    bool moe_route_overlap_ = true;         // XE_MOE_ROUTE_OVERLAP; requires a copy event and standalone shared expert
-    bool moe_route_ev_ok_ = false;          // the copy-engine event pool has the router-readback event
+    bool moe_route_overlap_ = true, moe_route_ev_ok_ = false, moe_route_usm_flag_ = false;
+    uint32_t moe_route_spin_us_ = 200;      // 0 = blocking (XE_NO_ROUTE_SPIN_WAIT=1); override XE_ROUTE_SPIN_US
+    uint64_t* h_route_ts_ = nullptr;        // cached host-USM completion timestamp (XE_ROUTE_USM_FLAG=1)
     Q4MoeRoutePhase moe_route_phase_;       // armed between moe_cache_route_begin and _finish
     std::chrono::steady_clock::time_point moe_route_t0_{};
     // Host tiers (--moe-host-gb below the routed size): null = every routed expert is mirrored in pinned host RAM (moe_host_)

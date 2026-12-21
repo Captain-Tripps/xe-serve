@@ -13,7 +13,11 @@
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_exl3_mtp.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <cmath>
 #include <set>
 #include <cstdio>
@@ -2391,6 +2395,7 @@ Qwen4Engine::~Qwen4Engine() {
     stop_upload_worker();
     if (l0_.dma_fault_poisoned_) return;
     destroy_offload_replay_graphs();
+    if (h_route_ts_) { l0_.free_host(h_route_ts_); h_route_ts_ = nullptr; }
     if (offload_ev_pool_) {
         for (int i = 0; i < 2; ++i) {
             if (offload_ev_sh_[i]) { zeEventDestroy(offload_ev_sh_[i]); offload_ev_sh_[i] = nullptr; }
@@ -8161,7 +8166,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             l0_.sync();
             if (cnt_val != 0u) throw std::runtime_error("Fail-closed: fused E512 top-10 router left router counter non-zero (" + std::to_string(cnt_val) + ")");
         }
-        if (will_group) {
+        if (will_group && !(mc && M <= step_decode_rows_ && !fold_sh_cand)) {
             l0_.launch(exl3_grp_m32 ? k_moe_group_m32_ : (m16_grp ? k_moe_group_m16_ : k_moe_group_m8_),
                        1, 1, 1, (uint32_t)gs, 1, 1, d_topk_ids_, d_moe_grp_, P, cfg_.num_experts, cfg_.top_k);
         }
@@ -8189,7 +8194,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             }
             l0_.launch(k_router_gen_, (uint32_t)M, 1, 1, 256, 1, 1,
                        d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, cfg_.num_experts, cfg_.top_k);
-            if (will_group) {
+            if (will_group && !(mc && M <= step_decode_rows_ && !fold_sh_cand)) {
                 l0_.launch(exl3_grp_m32 ? k_moe_group_m32_ : (m16_grp ? k_moe_group_m16_ : k_moe_group_m8_),
                            1, 1, 1, (uint32_t)gs, 1, 1, d_topk_ids_, d_moe_grp_, P, cfg_.num_experts, cfg_.top_k);
             }
@@ -8882,9 +8887,15 @@ std::string Qwen4Engine::moe_cache_summary() const {
         const double dec_bytes = (double)(s.bytes_h2d - s.bytes_h2d_pre);
         const double toks = (double)std::max<uint64_t>(s.dec_tokens, 1);
         std::snprintf(rb, sizeof(rb),
-            "\n[moe-route] order=%s route-syncs=%llu (overlapped %llu) route-wait %.1f ms (%.1f us/sync) | decode H2D %.2f MiB/token | %llu copy cmds",
+            "\n[moe-route] order=%s route-syncs=%llu (overlapped %llu) route-wait %.1f ms (%.1f us/sync) "
+            "[spin=%uus usm=%d | plan %.1f ms (%.1f us) issue %.1f ms (%.1f us) slot_h2d %.1f ms (%.1f us)] | "
+            "decode H2D %.2f MiB/token | %llu copy cmds",
             moe_route_overlap_ ? "overlap" : "blocking", (unsigned long long)s.route_syncs, (unsigned long long)s.route_overlapped,
-            s.route_ms, s.route_syncs > 0 ? 1000.0 * s.route_ms / (double)s.route_syncs : 0.0,
+            s.route_dec_ms, s.route_syncs > 0 ? 1000.0 * s.route_dec_ms / (double)s.route_syncs : 0.0,
+            moe_route_spin_us_, moe_route_usm_flag_ ? 1 : 0,
+            s.route_plan_ms, s.route_syncs > 0 ? 1000.0 * s.route_plan_ms / (double)s.route_syncs : 0.0,
+            s.route_issue_ms, s.route_syncs > 0 ? 1000.0 * s.route_issue_ms / (double)s.route_syncs : 0.0,
+            s.route_slot_h2d_ms, s.route_syncs > 0 ? 1000.0 * s.route_slot_h2d_ms / (double)s.route_syncs : 0.0,
             dec_bytes / toks / 1048576.0, (unsigned long long)s.copy_cmds);
         out += rb;
     }
@@ -9611,6 +9622,18 @@ void Qwen4Engine::init_moe_cache() {
         std::fprintf(stderr, "[moe-cache] no copy-only engine on this device: expert uploads run on the compute list (no overlap)\n");
     }
     moe_route_overlap_ = q4_moe_route_parse_switch("XE_MOE_ROUTE_OVERLAP", std::getenv("XE_MOE_ROUTE_OVERLAP"), true);
+    if (env_flag_on("XE_NO_ROUTE_SPIN_WAIT")) {
+        moe_route_spin_us_ = 0;
+    } else if (const char* e = std::getenv("XE_ROUTE_SPIN_US")) {
+        const long v = std::strtol(e, nullptr, 10);
+        if (v < 0 || v > 20000) throw std::runtime_error("XE_ROUTE_SPIN_US must be in [0, 20000]");
+        moe_route_spin_us_ = (uint32_t)v;
+    }
+    moe_route_usm_flag_ = env_flag_on("XE_ROUTE_USM_FLAG");
+    if (moe_route_usm_flag_ && !h_route_ts_) {
+        h_route_ts_ = static_cast<uint64_t*>(l0_.alloc_host_cached(64, 64));
+        *h_route_ts_ = 0;
+    }
     if (moe_ext_) {
         const MoeBcsRouteIn bcs_in{moe_ext_->bcs1_req, l0_.has_copy_engine(), l0_.has_dual_copy_engine()};
         moe_ext_->bcs1 = moe_use_bcs1(bcs_in);
@@ -10835,6 +10858,11 @@ void Qwen4Engine::moe_cache_route_begin(const Q4LayerWeights& lw, int M, bool cp
     }
     l0_.event_host_reset(moe_ev_route(l0_));   // the previous layer's wait on this event retired before our router ran
     l0_.ccs_barrier_signal(moe_ev_route(l0_));
+    if (moe_route_usm_flag_ && h_route_ts_) {
+        std::atomic_ref<uint64_t>(*h_route_ts_).store(0u, std::memory_order_release);
+        ze_check(zeCommandListAppendWriteGlobalTimestamp(l0_.active_cl_, h_route_ts_, nullptr, 0, nullptr),
+                 "zeCommandListAppendWriteGlobalTimestamp(route)");
+    }
 }
 
 // Overlapped order, part 2 (after the shared expert is queued): wait for the readback event only, then plan.
@@ -10844,7 +10872,25 @@ void Qwen4Engine::moe_cache_route_finish(const Q4LayerWeights& lw, int M, bool c
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
     moe_route_phase_.finish();
-    l0_.event_host_sync(moe_ev_route(l0_));
+    if (moe_route_usm_flag_ && h_route_ts_ && moe_route_spin_us_ > 0) {
+        const auto spin_lim = std::chrono::microseconds(moe_route_spin_us_);
+        bool done = false;
+        for (;;) {
+            for (int i = 0; i < 64; ++i) {
+                if (std::atomic_ref<uint64_t>(*h_route_ts_).load(std::memory_order_acquire) != 0u) {
+                    done = true;
+                    break;
+                }
+#if defined(__x86_64__) || defined(_M_X64)
+                _mm_pause();
+#endif
+            }
+            if (done || (clk::now() - t0) >= spin_lim) break;
+        }
+        if (!done) l0_.event_host_sync_spin(moe_ev_route(l0_), 0);
+    } else {
+        l0_.event_host_sync_spin(moe_ev_route(l0_), moe_route_spin_us_);
+    }
     ++moe_stats_.route_overlapped;
     moe_cache_plan_decode(lw, M, /*defer_loads=*/false, cpu_cold, t0, clk::now());
 }
@@ -10869,6 +10915,7 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
     MoeDecodePlan plan;
     std::array<uint8_t, MoeDecodePlan::kMaxPairs> skip_pair{};
     bool used_cpu_cold = false;
+    auto t_plan_end = t1, t_issue_begin = t1, t_issue_end = t1, t_slot_end = t1;
     try {
     if (moe_canary_base_ >= 0) {   // >4 GiB canary: every expert e is already in slot base + e
         plan.n_pairs = P;
@@ -11015,11 +11062,19 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
     }
     if (lw.moe_layer == 0) { ++moe_stats_.dec_steps; moe_stats_.dec_tokens += (uint64_t)M; }
 
+    t_plan_end = clk::now();
+    t_issue_begin = t_plan_end;
+    t_issue_end = t_plan_end;
+    t_slot_end = t_plan_end;
     if (upload_slots_bcs) {
         l0_.event_host_reset(moe_ev_load(l0_, 0));
+        t_issue_begin = clk::now();
         if (!plan.loads.empty()) moe_cache_issue_decode_loads(mc, plan.loads, /*signal_last=*/false);
+        t_issue_end = clk::now();
         l0_.h2d_bcs(d_slot_ids_, h_slot_ids_, (size_t)P * sizeof(int), moe_ev_load(l0_, 0));
+        t_slot_end = clk::now();
     } else {
+        t_issue_begin = clk::now();
         if (!plan.loads.empty()) {
             if (defer_loads) {
                 if (moe_deferred_idx_ >= 0) throw std::logic_error("moe_cache_route: deferred loads already pending");
@@ -11029,14 +11084,21 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
                 moe_cache_issue_decode_loads(mc, plan.loads);
             }
         }
+        t_issue_end = clk::now();
         l0_.h2d(d_slot_ids_, h_slot_ids_, (size_t)P * sizeof(int));
+        t_slot_end = clk::now();
     }
     } catch (...) {
         moe_cache_rollback_on_error();
         throw;
     }
     const auto t2 = clk::now();
-    moe_stats_.route_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double wait_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    moe_stats_.route_ms += wait_ms;
+    moe_stats_.route_dec_ms += wait_ms;
+    moe_stats_.route_plan_ms += std::chrono::duration<double, std::milli>(t_plan_end - t1).count();
+    moe_stats_.route_issue_ms += std::chrono::duration<double, std::milli>(t_issue_end - t_issue_begin).count();
+    moe_stats_.route_slot_h2d_ms += std::chrono::duration<double, std::milli>(t_slot_end - t_issue_end).count();
     moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
 }
 
@@ -13654,9 +13716,10 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                 else           launch_linear(lw.gdn_out_proj, d_gdn_y_, out, M);
             } else if (use_gdn_fast_m8_ && M >= 1 && M <= 8 && !has_gdn_out_lora && !has_gdn_ab_lora && !disable_gdn_fused_m1 && !disable_bf16_fast_gdn &&
                        k_gdn_core_m8_ != nullptr && (H & 127) == 0 && H >= 2048 && ab_stride <= 128 &&
-                       env_switch("XE_GDN_FUSED_M8", false)) {
+                       !env_flag_on("XE_NO_GDN_FUSED_M8") &&
+                       (M >= 5 || env_switch("XE_GDN_FUSED_M8", false))) {
                 const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
-                const bool g_use_had = (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
+                const bool g_use_had = !lw.gdn_out_proj.is_exl3 && (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
                                        (Hv * 128) == lw.gdn_out_proj.K && !env_flag_on("XE_NO_D1B");
                 void* gsigns = g_use_had ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
                 void* gy_dst = g_use_had ? d_dense_x_rot_ : d_gdn_y_;
@@ -14166,7 +14229,7 @@ bool Qwen4Engine::execute_offload_replay_step(int M, int bucket, bool is_verify,
         l0_.submit_recorded(entry.spine_cls[(size_t)l]);
         const auto t0 = std::chrono::steady_clock::now();
         moe_cache_begin_forward(lw, M);
-        l0_.event_host_sync(ev_route);
+        l0_.event_host_sync_spin(ev_route, moe_route_spin_us_);
         ++moe_stats_.route_overlapped;
         l0_.event_host_reset(offload_ev_done_[p]);
         moe_cache_plan_decode(lw, M, /*defer_loads=*/false, /*cpu_cold=*/false, t0, std::chrono::steady_clock::now(),
