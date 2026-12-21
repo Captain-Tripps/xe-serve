@@ -3127,6 +3127,16 @@ int run_openai_http_server(
                 const std::string& full_content = gen.full_content;
                 const std::vector<ParsedToolCall>& all_tool_calls = gen.tool_calls;
 
+                // Reasoning-token count for usage.completion_tokens_details.reasoning_tokens
+                // (mirrors the /v1/responses path below): tokenize the reasoning block, capped at the
+                // completion total. Clients that read this field (Hermes usage accounting) otherwise
+                // leave the counter at 0 even when reasoning_content is full.
+                int reasoning_tokens = 0;
+                if (!full_reasoning.empty()) {
+                    reasoning_tokens = std::min(stats.completion_tokens,
+                        (int)tok.encode(full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
+                }
+
                 if (is_chat && !all_tool_calls.empty() && stats.finish_reason == "stop") {
                     stats.finish_reason = "tool_calls";
                 }
@@ -3159,7 +3169,9 @@ int run_openai_http_server(
                             uch += ",\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                    ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                                    ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                                   ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}";
+                                   ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
+                                   "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
+                                   "}}";
                         }
                         uch += ",\"timings\":" + build_timings_json(stats) + "}\n\n";
                         send_str(cfd, uch);
@@ -3194,7 +3206,9 @@ int run_openai_http_server(
                                "\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                                ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
+                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
+                               "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
+                               "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     } else {
                         body = "{\"id\":" + json_escape(req_id) +
@@ -3205,7 +3219,9 @@ int run_openai_http_server(
                                "\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                                ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
+                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
+                               "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
+                               "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     }
                     reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive,
