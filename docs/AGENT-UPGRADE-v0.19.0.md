@@ -5,6 +5,25 @@
 
 ---
 
+## What This Means for Your Hardware
+
+Start with the built-in detector — it reads your single or multi-GPU Arc lineup (`B570 / B580 / Pro B50 / Pro B60 / Pro B65 / Pro B70`) plus host RAM and prints ready-to-run flags:
+
+```bash
+xe-serve doctor && xe-serve quickstart
+```
+
+| Your Rig | What you will actually see in `v0.19.0` |
+|---|---|
+| **`1× B570 / B580` (`10–12 GB`)** *(and `16 GB` RAM PCs)* | **`XEH1` warm profile** (`+86.9%` decode / `2.19×` prefill, `-83.8%` NVMe prefill reads on `11.2 GiB` `VRAM-cap sim on B70`; native B580 receipts welcome), **Gemma-4 `12B` `+13.4%` at `32K`**, universal `10/10` repetition & timeout guards, clean `SIGINT`/`SIGTERM` shutdown (`#266`), and zero `JsonGrammar` whitespace loops (`#297`). |
+| **`2× B580` (`24 GB`)** | Every single-card fix above plus **`--tp 2` EXL3 `3.65`**, **Muse Glimmer 1.5 `30B` INT4 (`--no-vision`)**, and the NemotronH / Gemma-4 engine upgrades. |
+| **`1× Pro B50` (`16 GB`)** | **`XEH1` warm profile** for `EXL3 4.17` (`--moe-host-gb 16`), **Gemma-4 `32K` `+13.4%`**, and **Muse Glimmer 1.5 `30B` INT4 (`64K` resident)** with automatic paired EXL3 verify (`+31.4%` on `1× B70` native). |
+| **`1× & 2× Pro B60` (`24 / 48 GB`)** | `100%` resident Qwen4 + **`XE_KV_ZEROCOPY_PREFIX=1`** (`-3.10 GiB` KV VRAM for `C=2..8` swarms), **Muse Glimmer 1.5** paired verify (`+31.4%`) + XMX attention (`#256`) + `C=32` batching (`#260`/`#261`), and **NemoChonk `--tp 2`** `-0.6 GiB/GPU` (`#255`) + shared steps (`#247`). |
+| **`1× Pro B65 / B70` (`32 GB`)** | **NemotronH `C=8`** `2.97×` tok/s (`365.5 tok/s`, `35.9×` TTFT) + DFlash SSM prefix cache (`10–16.4×` turn TTFT), **Qwen4 `C=8`** Zero-Copy KV (`-3.10 GiB`) + **`C-RHT-2b` `4M` index** (`7.53×` smaller), **Muse Glimmer 1.5** `161 tok/s` (`+31.4%` `K=11` / `+18.7%` stacked), **NemoChonk Vision** `1.93×`, **Gemma-4 `32K`** `+13.4%`, **DeepSeek-V4.1** `+9.7%` @ `49K`, plus Intel compute-runtime `26.44` (`+0.95 GiB` usable VRAM). |
+| **`2× Pro B70` (`64 GB`)** | Everything above plus **`TP=2` fused EXL3 shared expert (`#314`)**, **NemoChonk `95B` `--tp 2`** (`#247`/`#255`) + Pixtral XMX Vision (`1.93×`), **DeepSeek-V4.1 & GLM-5.3 `PP2`/`EP2`** upgrades, and **`Qwen3.8-Flash-Next 180B`** (`--tp 2` / `--pp auto`) improvements. |
+
+---
+
 ## 1. Real End-to-End Highlights (`1× Arc Pro B70`, Real Model-Card Sampling)
 
 Every figure below uses **real model-card sampling** (`T=1.0, P=0.95`), `n=3` alternating AB/BA medians, and bit-exact greedy parity (`ndiff = 0`) — never greedy `temp=0` speed headlines or internal microbenchmark-only numbers.
