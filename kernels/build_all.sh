@@ -276,6 +276,10 @@ TARGETS = [
     ("qwen4_tree", "qwen4_tree_kernels.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      5, True, None),
+    # Optional C-RHT-2b 34 B/group QSA indexer kernels (XE_QSA_INDEX=crht2b, 7.53x vs BF16 idx_pool): pure 128-GRF, 0-spill gated.
+    ("qwen4_qsa_crht2b", "qwen4_qsa_crht2b.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     3, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

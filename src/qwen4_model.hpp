@@ -244,7 +244,8 @@ struct Q4LayerWeights {
     void* k_sink = nullptr;         // [4, Hkv, 256] rotated BF16 attention sinks (ManifoldKV only, 4 KiB)
     void* v_sink = nullptr;
     void* idx_raw_k_ring = nullptr; // [64, 128] BF16
-    void* idx_k_pool = nullptr;     // [max_seq/4, 128] BF16
+    void* idx_k_pool = nullptr;     // [max_seq/4, 128] BF16, or [max_seq/4, 32] packed 2-bit codes (XE_QSA_INDEX=crht2b)
+    void* idx_k_rms = nullptr;      // [max_seq/4] FP16 RMS plane (XE_QSA_INDEX=crht2b only; 2 B/group)
 
     // MoE + gated shared expert
     void* router_w = nullptr;       // [256, H] BF16
@@ -274,6 +275,7 @@ struct Q4SlotState {
     std::vector<void*> v_sink;         // [num_layers]
     std::vector<void*> idx_raw_k_ring; // [num_layers]
     std::vector<void*> idx_k_pool;     // [num_layers]
+    std::vector<void*> idx_k_rms;      // [num_layers] (XE_QSA_INDEX=crht2b only)
     // Per-slot native MTP state (allocated on rank 0 when cfg_.has_mtp so C>1 & interleaved prefill keep MTP!)
     void* mtp_k_cache = nullptr;
     void* mtp_v_cache = nullptr;
@@ -283,6 +285,7 @@ struct Q4SlotState {
     void* mtp_v_sink = nullptr;
     void* mtp_idx_raw_k_ring = nullptr;
     void* mtp_idx_k_pool = nullptr;
+    void* mtp_idx_k_rms = nullptr;
     void* mtp_h_save = nullptr;        // [max_decode_batch_, hc_dim] BF16 (128 KiB)
     // Hardware-MMU unified paged KV range IDs (L0Runtime::VmemRange indices; -1 when unpaged/linear)
     std::vector<int> vm_k_cache;
@@ -779,6 +782,20 @@ public:
     ze_kernel_handle_t k_idx_qk_mrope_ = nullptr;
     ze_kernel_handle_t k_idx_pool_mrope_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
+    // Optional C-RHT-2b 34 B/group QSA indexer (XE_QSA_INDEX=crht2b, 7.53x vs BF16 idx_pool).
+    bool use_crht2b_idx_ = false;
+    ze_module_handle_t mod_idx_crht2b_       = nullptr;
+    ze_kernel_handle_t k_idx_crht2b_prep_q_  = nullptr;
+    ze_kernel_handle_t k_idx_crht2b_pool_    = nullptr;
+    ze_kernel_handle_t k_idx_crht2b_score_   = nullptr;
+    void* d_idx_crht_mu_    = nullptr; // [128] FP32
+    void* d_idx_crht_signs_ = nullptr; // [128] FP32 {-1, +1}
+    void* d_idx_q_i8_       = nullptr; // [M, 4, 128] INT8
+    void* d_idx_q_scale_    = nullptr; // [M, 4] FP32
+    void* d_idx_q_bias_     = nullptr; // [M, 4] FP32
+    size_t idx_pool_code_bytes_per_group() const noexcept { return use_crht2b_idx_ ? 32u : ((size_t)cfg_.indexer_head_dim * 2u); }
+    size_t idx_pool_rms_bytes_per_group()  const noexcept { return use_crht2b_idx_ ? 2u : 0u; }
+    size_t idx_pool_bytes_per_group()      const noexcept { return idx_pool_code_bytes_per_group() + idx_pool_rms_bytes_per_group(); }
     ze_kernel_handle_t k_idx_topk512_ = nullptr;
     ze_kernel_handle_t k_idx_topk_hist_ = nullptr;
     ze_kernel_handle_t k_idx_topk_collect_ = nullptr;
