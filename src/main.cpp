@@ -279,6 +279,7 @@ struct SessionIO {
     // This session's copy of the request's budget; null = no budget. Shared so a copied SessionIO counts once.
     std::shared_ptr<xe2::ThinkingBudget> thinking_budget;
     std::function<void()> on_generated_token;
+    std::shared_ptr<std::atomic<int>> cache_read_tokens;
 
     bool should_abort() const { return abort_probe && abort_probe(); }
     // Drafted tokens skip the budget, so serial-only sessions draft only once the budget is settled.
@@ -294,6 +295,7 @@ static SessionIO make_server_io(const GenerateRequest& req, TokenCallback cb, Ge
     io.abort_probe = req.abort_probe;
     io.structured = req.structured.get();
     io.on_generated_token = req.on_generated_token;
+    io.cache_read_tokens = req.cache_read_tokens;
     if (req.thinking_budget.enabled()) io.thinking_budget = std::make_shared<xe2::ThinkingBudget>(req.thinking_budget);
     return io;
 }
@@ -348,6 +350,8 @@ static void fill_stats(const SessionIO& io, int n_prompt, int n_gen,
 // engine for the rest of a dead prefill. Returns true when the session should end here.
 static bool prefill_aborted(const SessionIO& io, int pos, int n_prompt,
                             std::chrono::steady_clock::time_point t_pre0, int cached_tokens = 0) {
+    if (io.cache_read_tokens && cached_tokens > 0)
+        io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
     if (!io.should_abort()) return false;
     double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pre0).count();
     fill_stats(io, n_prompt, 0, prefill_ms, 0.0, true, 0, 0, cached_tokens);
@@ -1070,6 +1074,7 @@ static int run_llama_session(SerialEngine& engine,
             xe2::NemotronHSnapshot snap;
             auto m = nh_cache->match_and_prepare(prompt, false, &snap);
             cached_tokens = m.matched_len;
+            if (io.cache_read_tokens) io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
             miss_pos = m.miss_pos;
             miss_reason = m.miss_reason;
             if (m.kind == xe2::NemotronHCache::MatchKind::Live) {
@@ -4566,6 +4571,7 @@ private:
                             prefix_cache_->saved_tokens += (uint64_t)snap_len;
                             if (job->upload) {
                                 // Text only. Defer context setup until the worker releases the slot.
+                                report_cache_read_tokens(job->req, job->cached_tokens);
                                 job->lookup_done = true;
                                 if (engine_.kv_unified()) job->kv_reserved = kv_need_tokens;
                                 slot_live_[(size_t)job->slot_id].invalidate();
@@ -4595,6 +4601,7 @@ private:
                             }
                         }
                         job->lookup_done = true;
+                        report_cache_read_tokens(job->req, job->cached_tokens);
                         if (auto* df = job->dflash) {
                             if (!use_live) {
                                 if (snap && snap_len > 0) df->restore_kv_snapshot(snap->df_k_cache, snap->df_v_cache);
@@ -5561,6 +5568,7 @@ static int run_qwen4_session(EngineT& engine,
     } else {
         engine.reset_state();
     }
+    if (io.cache_read_tokens) io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
     if (vision && vision->context.active()) {
         vision->encode_suffix(cached_tokens);
         engine.set_vision_context(vision->context);
@@ -7908,6 +7916,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             pipe.restore_prefix_snapshot(snap);
             pc_res = PrefixCacheResult::Snapshot;
         }
+        if (io.cache_read_tokens) io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
     }
     // Nothing reused: the recurrent state still belongs to the previous conversation.
     if (cached_tokens == 0) pipe.reset();
@@ -8422,6 +8431,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         } else {
             pipe.reset_kv();
         }
+        if (io.cache_read_tokens) io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
     }
 
     const std::vector<int32_t> p32(prompt.begin(), prompt.end());
@@ -8668,6 +8678,7 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
             pipe.restore_prefix_snapshot(snap);
             pc_res = PrefixCacheResult::Snapshot;
         }
+        if (io.cache_read_tokens) io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
     }
 
     const std::vector<int32_t> p32(prompt.begin(), prompt.end());
@@ -8921,6 +8932,7 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             pipe.restore_prefix_snapshot(snap);
             pc_res = PrefixCacheResult::Snapshot;
         }
+        if (io.cache_read_tokens) io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
     }
 
     const std::vector<int32_t> p32(prompt.begin(), prompt.end());

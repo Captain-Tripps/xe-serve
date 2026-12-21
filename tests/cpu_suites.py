@@ -107,6 +107,7 @@ SUITES = [
     cpp("test_prefill_glue_cpu", opt=["-O3", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
         flags=["-ffp-contract=off"]),
     cpp("test_protocols_and_agent"),
+    cpp("test_anthropic_cache_control_cpu"),
     cpp("test_q4_asymmetric_kv_cpu"),
     cpp("test_qwen3_exl3_cpu", flags=PTHREAD),
     cpp("test_queue_wait_stats", flags=PTHREAD),
