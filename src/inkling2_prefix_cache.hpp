@@ -11,9 +11,9 @@
 // into a fresh slot from host RAM (engine.restore_slot_prefix) and prefill resumes from there.
 //
 // Snapshot content per Ink2SlotPrefix: global visits keep rows [0, n); local visits keep only
-// their last kv_cap window rows (SWA reads never look back further than 1024 << kv_cap) and the
-// restore scatters them back by pos % kv_cap; every visit adds its four short-conv rings. All of
-// it is captured/restored in one device sync by the engine, on the scheduler worker thread.
+// their last sliding-window rows, packed in position order and scattered back by pos % kv_cap;
+// every visit adds its four short-conv rings. All of it is captured/restored in one device sync
+// by the engine, on the scheduler worker thread.
 
 #include "dense_batch_scheduler.hpp"
 #include "inkling2_model.hpp"
@@ -59,9 +59,13 @@ public:
         size_t best_len = 0;
         const size_t limit = prompt.size() - 1;   // the last prompt token is always computed this turn
         for (auto it = lru_.begin(); it != lru_.end(); ++it) {
-            const size_t n = std::min(it->tokens.size(), limit);
+            // A snapshot is a point-in-time state at its full token count, not a truncateable KV
+            // block chain: it is valid only when the complete captured conversation is a strict
+            // prefix of this prompt. Restoring a longer/divergent snapshot would leak future tokens.
+            if (it->tokens.size() != (size_t)it->n_tokens || it->tokens.size() > limit) continue;
             size_t i = 0;
-            while (i < n && it->tokens[(size_t)i] == prompt[(size_t)i]) ++i;
+            while (i < it->tokens.size() && it->tokens[(size_t)i] == prompt[(size_t)i]) ++i;
+            if (i != it->tokens.size()) continue;
             if (i > best_len) {
                 best_len = i;
                 best = it;
@@ -76,7 +80,7 @@ public:
             lru_.erase(best);
             return 0;
         }
-        best->lru = ++lru_tick_;
+        lru_.splice(lru_.begin(), lru_, best);   // most-recently restored entries evict last
         if (restore_ms != nullptr) {
             *restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         }
@@ -84,7 +88,7 @@ public:
     }
 
     int64_t capture(int slot, int n_tokens, const std::vector<int32_t>& tokens, double* capture_ms = nullptr) override {
-        if (!enabled_ || n_tokens < (int)tokens.size() || tokens.size() < 2) return -1;
+        if (!enabled_ || n_tokens != (int)tokens.size() || tokens.size() < 2) return -1;
         const Clock::time_point t0 = Clock::now();
         Ink2SlotPrefix snap;
         engine_.capture_slot_prefix(slot, n_tokens, snap);

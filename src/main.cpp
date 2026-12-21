@@ -9173,7 +9173,7 @@ static void print_usage() {
         "  --max-body-mb N               Max HTTP request body size in MiB (default: 64)\n"
         "  --repo-grounding-root DIR     Enable descriptor-confined live-repository schema grounding (default: disabled)\n"
         "  --max-concurrent N           Qwen4 serve: continuous-batching slots (1..32). Llama/Qwen3 dense serve: batching up to 32\n"
-        "                                (with live idle-slot prefix reuse); Inkling-2 serve: dense batching up to 16 (no prefix cache).\n"
+        "                                (with live idle-slot prefix reuse); Inkling-2 serve: dense batching up to 32 with Live + Tier-2 host prefixes.\n"
         "                                NemoChonk serve: shared decode steps up to 16 (one GPU, or --tp 2 with resident experts).\n"
         "                                Dense multi mode disables suffix/DSpark drafting. Qwen4 unified KV uses rolling admission by\n"
         "                                default; XE_KV_ADMIT_STRICT=1 restores strict prompt+max_tokens admission.\n"

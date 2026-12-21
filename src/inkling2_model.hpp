@@ -388,7 +388,7 @@ public:
     void* exl3_moe_ag_i8_ = nullptr;     // I8   [max_m * 8, 2304] i8u8 gate activations (sorted)
     void* exl3_moe_au_i8_ = nullptr;     // I8   [max_m * 8, 2304] i8u8 up activations (sorted)
     void* exl3_moe_gu_scales_ = nullptr; // F32  [4, max_m * 8] sx_g/sx_u/asum_g/asum_u
-    void* exl3_logits_pad_ = nullptr;    // F32  [16, unembed_exl3_.N] when padded
+    void* exl3_logits_pad_ = nullptr;    // F32  [32, unembed_exl3_.N] when padded
 
     int* h_slot_toks_ = nullptr;         // pinned host [32]
     int* h_slot_pos_ = nullptr;          // pinned host [32]
@@ -399,8 +399,8 @@ public:
     void* moe_xmx_ntiles_ = nullptr;     // I32  [1]
     void* moe_xmx_xg_ = nullptr;         // BF16 [max_m * 8, 2304] gathered MoE inputs (sorted order)
     void* moe_xmx_act_ = nullptr;        // BF16 [max_m * 8, 1152] SwiGLU output (sorted order)
-    float* h_topk_val_ = nullptr;        // pinned host [16 * 64]
-    int*   h_topk_idx_ = nullptr;        // pinned host [16 * 64]
+    float* h_topk_val_ = nullptr;        // pinned host [32 * 64]
+    int*   h_topk_idx_ = nullptr;        // pinned host [32 * 64]
     float* h_mass_ = nullptr;            // pinned host [16 * 2]
     float* h_logits_pinned_ = nullptr;   // pinned host [unpadded_vocab_size] for single-sync full-logits graph replay
 

@@ -139,6 +139,7 @@ bool dense_decode_slots_step_graph(Engine& engine, core::StepGraphCache<uint32_t
             for (int i = 0; i < n; ++i) {
                 engine.h_slot_toks_[i] = tok_ids[i];
                 engine.h_slot_pos_[i] = positions[i];
+                if constexpr (requires(Engine& e) { e.h_slot_ids_; }) engine.h_slot_ids_[i] = slot_ids[i];
             }
             engine.l0_.execute_recorded(result.graph);
             for (int i = 0; i < n; ++i) out[i] = engine.h_slot_out_[i];
@@ -336,7 +337,7 @@ class DenseBatchScheduler {
             --free_slots_;
             queue_stats_->set_gauges(pending_.size(), free_slots_);
             const int slot = chosen.first;
-            const size_t matched = chosen.second;
+            size_t matched = chosen.second;
             j->slot = slot;
             j->admitted = true;
             j->start = Clock::now();
@@ -349,11 +350,13 @@ class DenseBatchScheduler {
             bool had_history = false;
             int restored = 0;
             try {
-                // Ring-slot engines: only a cold start may reset. A matched history guarantees the
-                // slot still holds every token of [0, matched) (nothing evicts an idle slot), so
-                // prefill resumes from there; a mismatching slot is wiped before reuse.
+                // Ring-slot engines (Inkling-2's conv rings are not truncateable): reuse a slot
+                // only when the prompt strictly extends the slot's complete history. A partial
+                // match still has later-token state in its rings, so it must be wiped before reuse.
+                bool ring_live_hit = false;
                 if constexpr (ring) {
-                    if (!prefix_cache_enabled_ || matched == 0) engine_.reset_slot(slot);
+                    if (prefix_cache_enabled_) ring_live_hit = matched != 0 && matched == prefixes_[(size_t)slot].tokens.size();
+                    if (!ring_live_hit) { engine_.reset_slot(slot); matched = 0; }
                 }
                 if (prefix_cache_enabled_) {
                     auto& hist = prefixes_[(size_t)slot].tokens;

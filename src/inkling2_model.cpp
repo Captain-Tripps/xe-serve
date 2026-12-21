@@ -1147,7 +1147,7 @@ void Inkling2Engine::alloc_state_and_scratch() {
         exl3_moe_au_i8_   = l0_.alloc_device((size_t)max_m_ * 8 * (size_t)D, 64);
         exl3_moe_gu_scales_ = l0_.alloc_device((size_t)4 * (size_t)max_m_ * 8 * sizeof(float), 64);
         if (unembed_exl3_.is_exl3 && unembed_exl3_.N > cfg_.unpadded_vocab_size) {
-            exl3_logits_pad_ = l0_.alloc_device((size_t)16 * (size_t)unembed_exl3_.N * sizeof(float), 64);
+            exl3_logits_pad_ = l0_.alloc_device((size_t)32 * (size_t)unembed_exl3_.N * sizeof(float), 64);
         }
         if (exl3_dp_enabled_) {
             exl3_dp_scratch_.strip = l0_.alloc_device(exl3_dp_scratch_bytes(), 64);
@@ -2619,23 +2619,39 @@ void Inkling2Engine::capture_slot_prefix(int slot, int n_tokens, Ink2SlotPrefix&
     const size_t nvis = visits_by_slot_[(size_t)slot].size();
     out.visits.assign(nvis, Ink2VisitPrefixBlob{});
     out.rings.assign(nvis, Ink2VisitRingBlob{});
+    constexpr size_t kPosBytes = (size_t)128 * 2;   // one position in one KV head, BF16
     for (size_t vi = 0; vi < nvis; ++vi) {
         const auto& v = visits_by_slot_[(size_t)slot][vi];
-        const size_t row_bytes = (size_t)v.kv_cap * 8 * 128 * 2;
-        // Local layers only need their last kv_cap window rows (SWA window 1024 << kv_cap);
-        // global layers need every row written so far.
-        const int w0 = v.is_local ? std::max(0, n_tokens - v.kv_cap) : 0;
-        const int rows = n_tokens - w0;
+        // Local attention only reads the sliding window. The device cache is head-major
+        // [8, kv_cap, 128] with local positions stored modulo kv_cap, so snapshots are packed
+        // as [head][position-order row][128] and copied in contiguous per-head ring segments.
+        const int rows = v.is_local
+            ? std::min(n_tokens, std::min(v.kv_cap, cfg_.sliding_window))
+            : n_tokens;
+        const int w0 = n_tokens - rows;
         auto& blob = out.visits[vi];
         blob.is_local = v.is_local;
         blob.rows = rows;
-        blob.k.resize((size_t)rows * row_bytes);
-        blob.v.resize((size_t)rows * row_bytes);
+        const size_t head_bytes = (size_t)rows * kPosBytes;
+        blob.k.resize((size_t)8 * head_bytes);
+        blob.v.resize((size_t)8 * head_bytes);
         if (rows > 0) {
-            l0_.d2h(blob.k.data(), static_cast<const uint8_t*>(v.k_cache) + (size_t)w0 * row_bytes,
-                    blob.k.size());
-            l0_.d2h(blob.v.data(), static_cast<const uint8_t*>(v.v_cache) + (size_t)w0 * row_bytes,
-                    blob.v.size());
+            const int start = v.is_local ? (w0 % v.kv_cap) : w0;
+            const int first = v.is_local ? std::min(rows, v.kv_cap - start) : rows;
+            for (int h = 0; h < 8; ++h) {
+                const size_t head_off = (size_t)h * (size_t)v.kv_cap * kPosBytes;
+                uint8_t* dk = blob.k.data() + (size_t)h * head_bytes;
+                uint8_t* dv = blob.v.data() + (size_t)h * head_bytes;
+                const uint8_t* sk = static_cast<const uint8_t*>(v.k_cache) + head_off;
+                const uint8_t* sv = static_cast<const uint8_t*>(v.v_cache) + head_off;
+                l0_.d2h(dk, sk + (size_t)start * kPosBytes, (size_t)first * kPosBytes);
+                l0_.d2h(dv, sv + (size_t)start * kPosBytes, (size_t)first * kPosBytes);
+                if (first < rows) {
+                    const size_t tail = (size_t)(rows - first) * kPosBytes;
+                    l0_.d2h(dk + (size_t)first * kPosBytes, sk, tail);
+                    l0_.d2h(dv + (size_t)first * kPosBytes, sv, tail);
+                }
+            }
         }
         auto& r = out.rings[vi];
         r.k_ring.resize((size_t)16 * 1024 * 2);
@@ -2664,31 +2680,50 @@ void Inkling2Engine::restore_slot_prefix(int slot, const Ink2SlotPrefix& snap) {
     const int D = cfg_.hidden_size;
     invalidate_m1_sample_cache();
     reset_slot(slot);   // zero the short-conv rings; caches are written before ever read
+    constexpr size_t kPosBytes = (size_t)128 * 2;
     for (size_t vi = 0; vi < snap.visits.size(); ++vi) {
         const auto& v = visits_by_slot_[(size_t)slot][vi];
         const auto& blob = snap.visits[vi];
-        const size_t row_bytes = (size_t)v.kv_cap * 8 * 128 * 2;
-        const int w0 = blob.is_local ? std::max(0, snap.n_tokens - v.kv_cap) : 0;
-        if (blob.rows != snap.n_tokens - w0 ||
-            blob.k.size() != (size_t)blob.rows * row_bytes ||
-            blob.v.size() != (size_t)blob.rows * row_bytes) {
+        const int expected_rows = v.is_local
+            ? std::min(snap.n_tokens, std::min(v.kv_cap, cfg_.sliding_window))
+            : snap.n_tokens;
+        const int w0 = snap.n_tokens - expected_rows;
+        const size_t head_bytes = (size_t)expected_rows * kPosBytes;
+        if (blob.is_local != v.is_local || blob.rows != expected_rows ||
+            blob.k.size() != (size_t)8 * head_bytes ||
+            blob.v.size() != (size_t)8 * head_bytes) {
             throw std::runtime_error("Fail-closed Inkling-2 prefix snapshot size mismatch");
         }
         if (blob.rows > 0) {
-            l0_.h2d(static_cast<uint8_t*>(v.k_cache) + (size_t)w0 * row_bytes, blob.k.data(), blob.k.size());
-            l0_.h2d(static_cast<uint8_t*>(v.v_cache) + (size_t)w0 * row_bytes, blob.v.data(), blob.v.size());
+            const int start = v.is_local ? (w0 % v.kv_cap) : w0;
+            const int first = v.is_local ? std::min(blob.rows, v.kv_cap - start) : blob.rows;
+            for (int h = 0; h < 8; ++h) {
+                const size_t head_off = (size_t)h * (size_t)v.kv_cap * kPosBytes;
+                const uint8_t* sk = blob.k.data() + (size_t)h * head_bytes;
+                const uint8_t* sv = blob.v.data() + (size_t)h * head_bytes;
+                uint8_t* dk = static_cast<uint8_t*>(v.k_cache) + head_off;
+                uint8_t* dv = static_cast<uint8_t*>(v.v_cache) + head_off;
+                l0_.h2d(dk + (size_t)start * kPosBytes, sk, (size_t)first * kPosBytes);
+                l0_.h2d(dv + (size_t)start * kPosBytes, sv, (size_t)first * kPosBytes);
+                if (first < blob.rows) {
+                    const size_t tail = (size_t)(blob.rows - first) * kPosBytes;
+                    l0_.h2d(dk, sk + (size_t)first * kPosBytes, tail);
+                    l0_.h2d(dv, sv + (size_t)first * kPosBytes, tail);
+                }
+            }
         }
         const auto& r = snap.rings[vi];
         if (r.k_ring.size() != (size_t)16 * 1024 * 2 || r.v_ring.size() != (size_t)16 * 1024 * 2 ||
             r.attn_ring.size() != (size_t)16 * (size_t)D * 2 || r.mlp_ring.size() != (size_t)16 * (size_t)D * 2) {
             throw std::runtime_error("Fail-closed Inkling-2 prefix snapshot ring size mismatch");
         }
-        l0_.h2d(v.k_ring, r.k_ring.data(), r.k_ring.size());
-        l0_.h2d(v.v_ring, r.v_ring.data(), r.v_ring.size());
-        l0_.h2d(v.attn_ring, r.attn_ring.data(), r.attn_ring.size());
-        l0_.h2d(v.mlp_ring, r.mlp_ring.data(), r.mlp_ring.size());
+        l0_.h2d(v.k_ring, r.k_ring.data(), r.k_ring.size());  // h2d-batch-synced
+        l0_.h2d(v.v_ring, r.v_ring.data(), r.v_ring.size());  // h2d-batch-synced
+        l0_.h2d(v.attn_ring, r.attn_ring.data(), r.attn_ring.size());  // h2d-batch-synced
+        l0_.h2d(v.mlp_ring, r.mlp_ring.data(), r.mlp_ring.size());  // h2d-batch-synced
     }
     l0_.sync();   // snapshot host buffers stay alive until this final sync (h2d-batch-synced)
+
 }
 
 } // namespace xe2
