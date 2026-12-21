@@ -151,7 +151,12 @@ SUITES = [
     cpp("test_sampler_unit"),
     cpp("test_sampled_suffix_verify_cpu"),
     cpp("test_sampling_topk_need_cpu"),
-    cpp("test_repetition_guard_cpu"),
+    cpp("test_repetition_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_repetition_guard_asan_cpu",
+        opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_spiral_monitor_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_spiral_monitor_asan_cpu",
+        opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_spec_sampling_dist_cpu"),
     cpp("test_solospec_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_solospec_asan_cpu",
@@ -297,7 +302,7 @@ SUITES = [
     cpp("test_gpu_sampler_filter_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
     cpp("test_qwen4_vram_radix_cache_cpu", srcs=["src/l0_runtime.cpp"], flags=GC + PTHREAD + ["-lze_loader"]),
     cpp("test_dense_batch_v2_cpu", srcs=TOK + STRUCT, flags=CPU_ONLY + GC + PTHREAD),
-    cpp("test_tool_loop_guard_cpu"),
+    cpp("test_tool_loop_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
