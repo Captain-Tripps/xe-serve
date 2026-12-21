@@ -1664,7 +1664,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
             const int n_splits = 4;
             l0_.launch(k_attn_dec_split_, 8, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
                        q_clip_buf_, v.k_cache, v.v_cache, rel_bias_buf_,
-                       o_part_buf_, lse_part_buf_, pos_dev_, n_splits, v.kv_cap, 1, nullptr, (long)0);
+                       o_part_buf_, lse_part_buf_, pos_dev_, n_splits, v.kv_cap, 1);
             l0_.launch(kd(k_attn_combine_, k_attn_combine_128_), 24, (uint32_t)M, 1, 128, 1, 1,
                        o_part_buf_, lse_part_buf_, qside_buf_, attn_gated_buf_,
                        n_splits, QSIDE_N, QSIDE_G_OFF, QSIDE_S_OFF);
@@ -1672,7 +1672,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
             const int n_splits = 32;
             l0_.launch(k_attn_dec_split_, 8, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
                        q_clip_buf_, v.k_cache, v.v_cache, rel_bias_buf_,
-                       o_part_buf_, lse_part_buf_, pos_dev_, n_splits, v.kv_cap, 0, nullptr, (long)0);
+                       o_part_buf_, lse_part_buf_, pos_dev_, n_splits, v.kv_cap, 0);
             l0_.launch(kd(k_attn_combine_, k_attn_combine_128_), 24, (uint32_t)M, 1, 128, 1, 1,
                        o_part_buf_, lse_part_buf_, qside_buf_, attn_gated_buf_,
                        n_splits, QSIDE_N, QSIDE_G_OFF, QSIDE_S_OFF);
@@ -1863,7 +1863,7 @@ void Inkling2Engine::encode_forward(int M, bool compute_all_logits, bool capture
             }
             l0_.launch(kd(k_moe_reduce_sconv_, k_moe_reduce_sconv_128_), (uint32_t)((D + 255) / 256), 1, 1, 256, 1, 1,
                        moe_w2_part_, router_w_, lw.mlp_sconv_w, v.mlp_ring, next_partial,
-                       attn_out_buf_, residual_ptr, pos_dev_, M, D, has_res);
+                       attn_out_buf_, residual_ptr, pos_dev_, M, D, has_res, nullptr, (long)0);
             if (!next_restarts) {
                 attn_res((uint32_t)next_q, next_partial, dummy_dev_, next_query_ptr, next_norm_ptr,
                          inputs_bf16_, inputs_fp32_, num_blocks, 0, next_apply_norm);
