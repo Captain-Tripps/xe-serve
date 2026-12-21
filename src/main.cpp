@@ -109,6 +109,7 @@
 #include <limits>
 #include <thread>
 #include <set>
+#include <span>
 #include <sstream>
 #include <string>
 #include <type_traits>
@@ -2817,6 +2818,8 @@ public:
         int spec_rounds = 0;
         xe2::Qwen4DFlash2Drafter* dflash = nullptr;
         xe2::Qwen4AdaptiveK dflash_policy;
+        double priority_weight = 1.0;       // x_priority hint consumed only by opt-in DP swarm allocation
+        double swarm_acceptance_ema = 0.5;  // opt-in exact row allocator telemetry
         bool prefilling = true;
         bool finished = false;
         bool mtp_ready = false;
@@ -2904,7 +2907,7 @@ public:
         }
 
         Job(const GenerateRequest& r, TokenCallback cb)
-            : req(r), on_token(std::move(cb)),
+            : req(r), on_token(std::move(cb)), priority_weight(r.priority_weight),
               session_guard(xe2::core::XeSessionGuardConfig{r.sampling.repetition_guard, r.sampling.repetition_guard_window, r.sampling.max_generation_seconds}),
               sampler(r.sampling, r.prompt_ids) {
             // top_k 0 (disabled) or > 64 must not be silently truncated to the top 64 candidates.
@@ -2931,7 +2934,13 @@ public:
     std::function<xe2::Qwen4VisionEncoder*()> lazy_vision_;
     std::array<xe2::Qwen4DFlash2Drafter*, xe2::kSwarmMaxSlots> drafters_;
     int dflash_k_;
+    bool swarm_row_alloc_dp_ = false;
     xe2::SwarmRoundState swarm_state_;
+    std::array<uint8_t, 32> swarm_lane_lag_{};
+    std::atomic<uint64_t> swarm_dp_rounds_active_{0};
+    std::atomic<uint64_t> swarm_dp_zero_capacity_{0};
+    std::atomic<uint64_t> swarm_dp_invalid_telemetry_{0};
+    bool swarm_dp_invalid_logged_ = false;
     std::vector<xe2::Q4LiveSlotState> slot_live_;
     uint64_t slot_tick_ = 0;
     std::mutex mu_;
@@ -2972,13 +2981,15 @@ public:
                         std::array<xe2::Qwen4DFlash2Drafter*, xe2::kSwarmMaxSlots> drafters = {}, int dflash_k = 0,
                         int prefill_layer_slice = 0,
                         std::shared_ptr<xe2::QueueWaitStats> stats = {},
-                        std::function<xe2::Qwen4VisionEncoder*()> lazy_vision = {})
+                        std::function<xe2::Qwen4VisionEncoder*()> lazy_vision = {},
+                        bool swarm_row_alloc_dp = false)
         : engine_(engine), max_slots_(std::min(max_slots, 32)),
           prefill_chunk_(prefill_chunk), prefill_layer_slice_(prefill_layer_slice), mtp_k_(mtp_k),
           mtp_batch_k_(xe2::q4_mtp_batch_k(std::getenv("XE_MTP_BATCH_K"), mtp_k)),
           interleave_{std::max(1, decode_steps_per_prefill)}, eos_ids_(eos_ids),
           prefix_cache_(prefix_cache), vision_encoder_(vision_encoder), lazy_vision_(std::move(lazy_vision)),
-          drafters_(drafters), dflash_k_(dflash_k), slot_live_((size_t)std::min(max_slots, 32)) {
+          drafters_(drafters), dflash_k_(dflash_k), swarm_row_alloc_dp_(swarm_row_alloc_dp),
+          slot_live_((size_t)std::min(max_slots, 32)) {
         if (prefill_layer_slice_ < 0 || prefill_layer_slice_ > xe2::kQ4MaxLayerSlice) {
             throw std::runtime_error("Fail-closed: --prefill-layer-slice must be in 0.." +
                                      std::to_string(xe2::kQ4MaxLayerSlice));
@@ -3010,6 +3021,9 @@ public:
     }
 
     uint64_t kv_pool_exhausted() const { return kv_pool_exhausted_.load(std::memory_order_relaxed); }
+    uint64_t swarm_dp_rounds_active() const { return swarm_dp_rounds_active_.load(std::memory_order_relaxed); }
+    uint64_t swarm_dp_zero_capacity() const { return swarm_dp_zero_capacity_.load(std::memory_order_relaxed); }
+    uint64_t swarm_dp_invalid_telemetry() const { return swarm_dp_invalid_telemetry_.load(std::memory_order_relaxed); }
     std::shared_ptr<const xe2::QueueWaitStats> queue_wait_stats() const { return queue_stats_; }
     // --log-requests: one stderr line per request leaving the scheduler (see xe2::format_request_log).
     void set_request_log(bool on) { log_requests_.store(on, std::memory_order_relaxed); }
@@ -3272,9 +3286,50 @@ private:
 
     bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
                           std::vector<int>& free_slots) requires kBatchedDflash {
-        const int slots = (int)indices.size();
-        if (slots < 1 || slots > xe2::kSwarmMaxSlots) return false;
-        const int drafting_slots = (int)std::count_if(indices.begin(), indices.end(),
+        const int input_slots = (int)indices.size();
+        if (input_slots < 1 || input_slots > xe2::kSwarmMaxSlots) return false;
+        static const bool force_swarm_m32 = [] {
+            const char* e = std::getenv("XE_DFLASH_SWARM_M32");
+            return e != nullptr && std::string(e) == "1";
+        }();
+        const bool exl3_exact16 = engine_.is_exl3() && input_slots >= 2 && !force_swarm_m32;
+
+        // EXL3 exact grouped verify is M <= 16.  Uniform mode keeps the legacy
+        // C > 8 fallback bit-for-bit.  The opt-in DP mode instead selects a
+        // priority/deficit-fair subset (8 lanes for a 16-row budget), leaving
+        // enough rows for foreground drafts while bypassed lanes age into later
+        // rounds rather than starving.
+        std::array<size_t, xe2::kSwarmMaxSlots> input_storage{};
+        std::array<size_t, xe2::kSwarmMaxSlots> participant_storage{};
+        size_t participant_count = (size_t)input_slots;
+        for (int i = 0; i < input_slots; ++i) {
+            input_storage[(size_t)i] = indices[(size_t)i];
+            participant_storage[(size_t)i] = indices[(size_t)i];
+        }
+        if (exl3_exact16 && input_slots > 8) {
+            if (!swarm_row_alloc_dp_) return false;
+            const int effective_rows = std::min(engine_.max_decode_batch_, 16);
+            const int capacity = xe2::swarm_dp_participant_capacity(input_slots, effective_rows);
+            if (capacity < input_slots) {
+                std::array<xe2::SwarmParticipantCandidate, xe2::kSwarmMaxSlots> candidates{};
+                std::array<size_t, xe2::kSwarmMaxSlots> selected_lanes{};
+                for (int i = 0; i < input_slots; ++i) {
+                    const auto& j = *active[indices[(size_t)i]];
+                    candidates[(size_t)i] = xe2::SwarmParticipantCandidate{(size_t)i, j.slot_id, j.priority_weight};
+                }
+                participant_count = xe2::select_swarm_participants(
+                    std::span<const xe2::SwarmParticipantCandidate>(candidates.data(), (size_t)input_slots),
+                    swarm_lane_lag_, (size_t)capacity,
+                    std::span<size_t>(selected_lanes.data(), selected_lanes.size()));
+                if (participant_count == 0) return false;
+                for (size_t i = 0; i < participant_count; ++i) {
+                    participant_storage[i] = input_storage[selected_lanes[i]];
+                }
+            }
+        }
+        const std::span<const size_t> round_indices(participant_storage.data(), participant_count);
+        const int slots = (int)round_indices.size();
+        const int drafting_slots = (int)std::count_if(round_indices.begin(), round_indices.end(),
                                                       [&](size_t i) { return active[i]->dflash != nullptr; });
         if (!drafting_slots) return false;
 
@@ -3297,11 +3352,11 @@ private:
         std::array<int, max_rows * 64> topk_ids{};
         std::array<float, max_rows * 64> topk_vals{};
 
-        // Row budget: anchor per slot + k_i drafts, sum(1 + k_i) <= min(max_decode_batch_, 32).
+        // Row budget: anchor per selected slot + k_i drafts, sum(1 + k_i) <= min(max_decode_batch_, 32).
         std::array<int8_t, max_lanes> k_want;
         k_want.fill(-1);
         for (int i = 0; i < slots; ++i) {
-            const auto& j = *active[indices[i]];
+            const auto& j = *active[round_indices[(size_t)i]];
             if (!j.dflash) continue;
             const int k = j.thinking_budget.must_force_close() ? 0
                         : std::min({engine_.cfg_.qsa_index().cap_verify_draft(j.cur_pos, dflash_k_),
@@ -3310,18 +3365,63 @@ private:
             k_want[i] = (int8_t)std::max(0, k);
         }
         xe2::SwarmCaps swarm_caps{};
-        static const bool force_swarm_m32 = [] {
-            const char* e = std::getenv("XE_DFLASH_SWARM_M32");
-            return e != nullptr && std::string(e) == "1";
-        }();
-        if (engine_.is_exl3() && slots >= 2 && !force_swarm_m32) {
-            // Keep EXL3 multi-slot speculative verify within one exact grouped M <= 16 pass (avoids 2x slice reads);
-            // at C > 8 (budget 16 leaves < 1 draft/slot), fall back cleanly to pointer-table plain multi-slot.
-            if (slots > 8) return false;
+        if (exl3_exact16) {
+            // Keep EXL3 multi-slot speculative verify within one exact grouped M <= 16 pass (avoids 2x slice reads).
             swarm_caps.max_verify_rows = 16;
         }
+        // --swarm-row-alloc dp (or the XE_SWARM_ROW_ALLOC_DP environment
+        // default) is the explicit experimental opt-in for the exact finite-DP
+        // row allocator.  The default tuning is uniform weight 1.0 plus per-job
+        // acceptance telemetry; the uniform mode keeps the legacy planner unchanged.
+        xe2::SwarmRoundTuning swarm_tuning;
+        swarm_tuning.use_finite_dp = swarm_row_alloc_dp_;
+        for (int i = 0; i < slots; ++i) {
+            const auto& j = *active[round_indices[(size_t)i]];
+            swarm_tuning.priority_weight[(size_t)i] = j.priority_weight;
+            swarm_tuning.acceptance[(size_t)i] = j.swarm_acceptance_ema;
+        }
         const auto plan = xe2::plan_swarm_round(swarm_caps, engine_.max_decode_batch_,
-                                                (uint16_t)((1u << slots) - 1u), k_want, swarm_state_);
+                                                (uint16_t)((1u << slots) - 1u), k_want, swarm_state_,
+                                                &swarm_tuning);
+        static const bool swarm_trace = [] {
+            const char* e = std::getenv("XE_SWARM_TRACE");
+            return e != nullptr && std::string(e) == "1";
+        }();
+        if (swarm_row_alloc_dp_) {
+            if (plan.status == xe2::PlanStatus::Ok && plan.rows > 0) {
+                swarm_dp_rounds_active_.fetch_add(1, std::memory_order_relaxed);
+            } else if (plan.status == xe2::PlanStatus::ZeroCapacity) {
+                swarm_dp_zero_capacity_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                const uint64_t n = swarm_dp_invalid_telemetry_.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (!swarm_dp_invalid_logged_) {
+                    swarm_dp_invalid_logged_ = true;
+                    std::fprintf(stderr,
+                                 "[swarm-dp] invalid telemetry: planner failed closed (count=%llu); further occurrences are counted silently\n",
+                                 (unsigned long long)n);
+                }
+            }
+            if (swarm_trace) {
+                std::string weights;
+                std::string ks;
+                for (int i = 0; i < slots; ++i) {
+                    if (i) {
+                        weights += ',';
+                        ks += ',';
+                    }
+                    char buf[32];
+                    std::snprintf(buf, sizeof(buf), "%.2f", swarm_tuning.priority_weight[(size_t)i]);
+                    weights += buf;
+                    ks += std::to_string((int)plan.k_plan[(size_t)i]);
+                }
+                std::fprintf(stderr,
+                             "[swarm-dp] round=%llu status=%s input_slots=%d participants=%d rows=%u budget=%d dp_rounds_active=%llu weights=[%s] k=[%s]\n",
+                             (unsigned long long)plan.round_id, xe2::plan_status_name(plan.status), input_slots, slots,
+                             (unsigned)plan.rows, std::min(engine_.max_decode_batch_, swarm_caps.max_verify_rows),
+                             (unsigned long long)swarm_dp_rounds_active_.load(std::memory_order_relaxed),
+                             weights.c_str(), ks.c_str());
+            }
+        }
         if (plan.rows == 0) return false;
         int rows = 0;
         bool need_topk = false, need_full_vocab = false;
@@ -3333,7 +3433,7 @@ private:
         bool any_async_propose = false;
         std::array<int, max_lanes> prop_k{};
         for (int i = 0; i < slots; ++i) {
-            auto& j = *active[indices[i]];
+            auto& j = *active[round_indices[i]];
             auto& draft = drafts[i];
             if (auto* df = j.dflash) {
                 const int k = plan.k_plan[i];
@@ -3351,7 +3451,7 @@ private:
             std::array<xe2::Q4DFlash2BatchSlot, xe2::kQ4DraftMaxRows> bslots{};
             for (int s = 0; s < ch.n_slots; ++s) {
                 const int idx = ch.src_idx[(size_t)s];
-                auto& j = *active[indices[(size_t)idx]];
+                auto& j = *active[round_indices[(size_t)idx]];
                 bslots[(size_t)s] = xe2::Q4DFlash2BatchSlot{j.dflash, j.cur_tok, j.cur_pos, ch.k[(size_t)s], nullptr};
             }
             bool chunk_async = false;
@@ -3396,7 +3496,7 @@ private:
         if (all_can_par) {
             for (int i = 0; i < slots; ++i) {
                 if (drafts[i].k_prop <= 0) continue;
-                auto* df = active[indices[i]]->dflash;
+                auto* df = active[round_indices[i]]->dflash;
                 if (!df->can_parallel_finish()) { all_can_par = false; break; }
                 par_slots[(size_t)n_par++] = i;
             }
@@ -3407,7 +3507,7 @@ private:
             static xe2::ProposeFinishPool fin_pool;
             fin_pool.run(n_par, [&](int pi) {
                 const int i = par_slots[(size_t)pi];
-                auto& j = *active[indices[i]];
+                auto& j = *active[round_indices[i]];
                 auto& draft = drafts[i];
                 auto* df = j.dflash;
                 df->propose_finish(draft.k_prop, xe2::structured_draft_sampling(j.req.sampling, j.req.structured.get()),
@@ -3417,7 +3517,7 @@ private:
                                    /*record_finish=*/false);
             });
             for (int i = 0; i < slots; ++i) {
-                auto& j = *active[indices[i]];
+                auto& j = *active[round_indices[i]];
                 auto& draft = drafts[i];
                 draft.row = rows;
                 tokens[rows] = j.cur_tok;
@@ -3438,7 +3538,7 @@ private:
             }
         } else {
             for (int i = 0; i < slots; ++i) {
-                auto& j = *active[indices[i]];
+                auto& j = *active[round_indices[i]];
                 auto& draft = drafts[i];
                 draft.row = rows;
                 tokens[rows] = j.cur_tok;
@@ -3485,7 +3585,7 @@ private:
         int n_pending_ingests = 0;
         bool ingest_defer = true;
         for (int i = 0; i < slots; ++i) {
-            auto& j = *active[indices[i]];
+            auto& j = *active[round_indices[i]];
             const auto& draft = drafts[i];
             const auto& sp = j.req.sampling;
             int accepted = 0;
@@ -3560,6 +3660,11 @@ private:
                 ingest_defer = ingest_defer && defer;
                 j.dflash->commit_xedraft_history(j.cur_pos, tokens.data() + draft.row, n_commit);
                 j.dflash_policy.observe(draft.k, raw_accepted);
+                if (draft.k > 0) {
+                    const double beta = swarm_tuning.allocator_config.ema_beta;
+                    const double sample = (double)raw_accepted / (double)draft.k;
+                    j.swarm_acceptance_ema = beta * j.swarm_acceptance_ema + (1.0 - beta) * sample;
+                }
             }
             if (live.valid) live.tokens.insert(live.tokens.end(), tokens.data() + draft.row,
                                                tokens.data() + draft.row + n_commit);
@@ -3623,18 +3728,18 @@ private:
                          slots, rows, (unsigned long long)(engine_.graph_records() - rec0),
                          pre_ms, fin_ms, ver_ms, post_ms, pre_ms + ver_ms + post_ms);
         }
-        if (slots == 1 && drafts[0].k > 0 && active[indices[0]]->dflash && !finished[0]) {
+        if (slots == 1 && drafts[0].k > 0 && active[round_indices[0]]->dflash && !finished[0]) {
             const double verify_ms = std::chrono::duration<double, std::milli>(t_ver1 - t_ver0).count();
             const double fixed_ms = std::chrono::duration<double, std::milli>((t_ver0 - t_round0) + (t_round1 - t_ver1)).count();
             // A step that recorded a command list is not a timing sample.
-            if (engine_.graph_records() == rec0) active[indices[0]]->dflash->verify_cost().observe(rows, verify_ms, fixed_ms);
+            if (engine_.graph_records() == rec0) active[round_indices[0]]->dflash->verify_cost().observe(rows, verify_ms, fixed_ms);
         }
         // Deferred commits/ingests stay pipelined on the replay queue into the next round's propose_submit();
         // finish_job / admission / prefill / non-DFlash fallback drain explicitly when leaving DFlash rounds.
         for (int i = slots - 1; i >= 0; --i) {
             if (!finished[i]) continue;
-            finish_job(active[indices[i]], free_slots, errors[i]);
-            active.erase(active.begin() + indices[i]);
+            finish_job(active[round_indices[i]], free_slots, errors[i]);
+            active.erase(active.begin() + round_indices[i]);
         }
         return true;
     }
@@ -9042,7 +9147,7 @@ static void print_usage() {
         "                                       --max-concurrent 1 and no vision only.\n"
         "                                       Qwen3.5/3.8 hybrid: bf16|int8; Llama/Qwen dense: bf16|int8)\n"
         "           [--dflash2 <drafter_dir> [--dflash2-lmhead <c_int4.safetensors>] [--draft-k 1..15]] (also capped by the drafter's block_size - 1)\n"
-        "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
+        "           [--dflash [drafter_dir] [--dflash-k 1..15] [--dflash-vocab-map <ids.i32|auto>] [--swarm-row-alloc uniform|dp]] (alias --dflash-model; Qwen4 MoE and Qwen3.5/3.8 hybrid up to block_size - 1 <= 15, dense Gemma-4 1..7)\n"
         "           [--dspark N (Inkling-2 1..7; DeepSeek-V4.1 0..15)] [--suffix-draft 1..15] [--prefill-chunk N (DeepSeek-V4.1 up to 49152; GLM-5.3 up to 32768; Qwen4 MoE up to 8192; Qwen3.5 hybrid & Gemma-4 E4B up to 4096; Gemma-4 & Llama EXL3 up to 2048; default auto)] [--int8-lm-head] [--bf16-hc] [--bf16-head] [--mtp-k 0..7] [--mtp-model <dir>] [--mtp-weights <file_or_dir>] [--lora <adapter_dir>] [--lora-scale <float>] [--no-mtp] [--vram-cap <GiB>] [--vram-reserve-mb N] [--moe-cache-slots <N|auto|off>] [--moe-cache-policy global|per-layer|rrip] [--moe-host-gb <GiB|auto>] [--moe-cpu-cold auto|on|off] [--moe-kv-lend 0|1] [--moe-hot-profile <path>] [--prefix-cache-mb N] [--prefix-cache-nvme-dir <dir>] [--prefix-cache-nvme-gb N] [--prefix-cache-system-map 0..256] [--no-prefix-cache] [--no-update-check]\n           [--reasoning-effort off|low|high|xhigh] [--thinking-token-budget <N>] [--thinking-budget-message <text|default|none>] [--no-think]\n"
         "           [--chat <text> [--system <text>] | --prompt <text> | --prompt-ids <csv> | --prompt-file <path>]\n"
         "           [--max-tokens 128] [--greedy | --temp T --top-p P --top-k K --seed S]\n"
@@ -9591,6 +9696,7 @@ static int run_main(int argc, char** original_argv) {
     std::string dflash_vocab_map; // Qwen4 DFlash-2 compact draft head: raw int32 path, "auto", or "" (sidecar)
     int dflash_k = 7;
     bool set_dflash_k = false;
+    std::string swarm_row_alloc_arg;  // --swarm-row-alloc uniform|dp; empty = environment/default
     std::string ngram_table_path;
     int mtp_k = 0;
     bool mtp_k_set = false;           // --mtp-k was given (glm5_next: 0 turns the draft block off)
@@ -9894,6 +10000,7 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--dflash-k") { dflash_k = parse_int(a, next_val(a, i)); set_dflash_k = true; }
         else if (a == "--dflash-vocab-map") dflash_vocab_map = next_val(a, i);
+        else if (a == "--swarm-row-alloc") swarm_row_alloc_arg = next_val(a, i);
         else if (a == "--draft-k") { draft_k = parse_int(a, next_val(a, i)); set_draft_k = true; }
         else if (a == "--ngram-table") ngram_table_path = next_val(a, i);
         else if (a == "--ngram-residency") setenv("XE_NGRAM_RESIDENCY", next_val(a, i).c_str(), 1);
@@ -10262,6 +10369,14 @@ static int run_main(int argc, char** original_argv) {
     if (mtp_k < 0 || mtp_k > 7) throw std::runtime_error("--mtp-k must be in 0..7");
     if (dflash_k < 1 || dflash_k > 15) throw std::runtime_error("--dflash-k must be in 1..15");
     if (set_dflash_k && !want_dflash) throw std::runtime_error("--dflash-k needs --dflash [drafter_dir]");
+    bool swarm_row_alloc_dp = false;
+    if (swarm_row_alloc_arg.empty()) {
+        swarm_row_alloc_dp = xe2::env_flag_on("XE_SWARM_ROW_ALLOC_DP");
+    } else if (swarm_row_alloc_arg == "dp") {
+        swarm_row_alloc_dp = true;
+    } else if (swarm_row_alloc_arg != "uniform") {
+        throw std::runtime_error("--swarm-row-alloc must be uniform or dp (got '" + swarm_row_alloc_arg + "')");
+    }
     if (loop_depth != 0 && (loop_depth < 1 || loop_depth > 3)) throw std::runtime_error("--loop-depth must be 1, 2, or 3");
     if (loop_depth > 1 && !want_loop) throw std::runtime_error("--loop-depth > 1 requires --loop [adapter_dir]");
     if (tp_size > 1 && want_loop && (loop_depth == 0 || loop_depth > 1) && max_concurrent > 1)
@@ -11582,7 +11697,8 @@ static int run_main(int argc, char** original_argv) {
             if (max_concurrent > 1) {
                 Qwen4BatchScheduler<GroupT> sched(tp_engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                   &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
-                                                  drafter_ptrs, std::min(dflash_k, 7), 0, nullptr, lazy_vision);
+                                                  drafter_ptrs, std::min(dflash_k, 7), 0, nullptr, lazy_vision,
+                                                  swarm_row_alloc_dp);
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 hcfg.queue_wait = sched.queue_wait_stats();
                 sched.set_request_log(log_requests);
@@ -12821,7 +12937,8 @@ static int run_main(int argc, char** original_argv) {
                 Qwen4BatchScheduler<xe2::Qwen4Engine> sched(engine, max_concurrent, chunk, mtp_k, eos_ids,
                                                           &prefix_cache, vision_enc.get(), decode_steps_per_prefill,
                                                           drafter_ptrs, std::min(dflash_k, 7), prefill_layer_slice,
-                                                          residency ? residency->queue : nullptr, lazy_vision);
+                                                          residency ? residency->queue : nullptr, lazy_vision,
+                                                          swarm_row_alloc_dp);
                 hcfg.vram_gib = (double)l0.alloc_device_bytes_ / 1073741824.0;
                 hcfg.kv_pool_exhausted = [&sched] { return sched.kv_pool_exhausted(); };
                 hcfg.queue_wait = sched.queue_wait_stats();

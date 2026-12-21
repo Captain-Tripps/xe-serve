@@ -40,6 +40,10 @@ struct GenerateRequest {
     std::shared_ptr<xe2::StructuredOutput> structured;
     std::vector<std::string> stop_strings;
     bool stop_on_eos = true;
+    // Optional xe-serve scheduling hint parsed from x_priority. 1.0 is the
+    // ordinary default; experimental DP swarm allocation uses it only when
+    // explicitly enabled, so the uniform scheduler remains unchanged.
+    double priority_weight = 1.0;
     // Polled by backends on their owning thread between prefill chunks / queue waits: true means the
     // client is gone or the server is stopping, so the slot can be released before the first token.
     std::function<bool()> abort_probe;
