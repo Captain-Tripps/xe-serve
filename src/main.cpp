@@ -10386,11 +10386,11 @@ static int run_main(int argc, char** original_argv) {
     if (muse_batch_mode && (cli_sampling.repetition_guard || cli_sampling.max_generation_seconds > 0))
         throw std::runtime_error("Muse batching does not support --repetition-guard or --max-generation-seconds");
     if (muse_batch_mode && (!serve_mode || repl_mode || max_concurrent > 32 || tp_size != 1 ||
-                            pp_auto || (pp_set && pp_size != 1) || prefix_cache_enabled ||
+                            pp_auto || (pp_set && pp_size != 1) ||
                             (kv_quant_str != "int4" && kv_quant_str != "bf16") ||
                             thinking_token_budget > 0 || prefill_chunk > 0)) {
         throw std::runtime_error("Muse batching requires serve, 1 GPU, --max-concurrent 2..32, "
-                                 "--kv-quant int4|bf16 --no-prefix-cache, automatic prefill and no thinking budget");
+                                 "--kv-quant int4|bf16, automatic prefill and no thinking budget");
     }
     if (muse_glimmer_type && (tp_size > 2 || (tp_size > 1 && (pp_set && pp_size > 1)) || ep_size > 1 || moe_cache.enabled || suffix_k > 0 || want_loop || mtp_k > 0 || !pp_split_arg.empty())) {
         throw std::runtime_error("muse_glimmer supports 1x GPU, --tp 2, or --pp N|auto (exclusive), --dflash [dir], --kv-quant bf16|int4, no --ep / --pp-split / --moe-cache-slots / --mtp-k / --loop");
@@ -12010,14 +12010,25 @@ static int run_main(int argc, char** original_argv) {
             }
             if (muse_batch_mode) {
                 hc.max_concurrent = max_concurrent;
-                hc.prefix_cache = false;
+                const uint64_t mg_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
+                const int mg_think_open = tok.reasoning_block(model_type).open_id;
+                hc.prefix_cache = prefix_cache_enabled;
                 hc.thinking_budget_enforced = false;
                 const bool adaptive = eff_dflash_k > 0 && !set_dflash_k;
-                std::printf("[Muse] %d slots (%s, kv=%s), shared DFlash K=%d%s, prefix cache off\n",
+                xe2::muse_batch::PrefixCacheOptions pc_opt;
+                pc_opt.enabled = prefix_cache_enabled;
+                pc_opt.total_budget_bytes = mg_pc_budget;
+                pc_opt.think_open_id = mg_think_open;
+                std::printf("[Muse] %d slots (%s, kv=%s), shared DFlash K=%d%s, prefix cache %s%s\n",
                             max_concurrent, xe2::muse_quant_format_name(pipe.config().quant_format),
-                            kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "");
+                            kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "",
+                            prefix_cache_enabled ? "on" : "off",
+                            (prefix_cache_enabled && mg_pc_budget > 0)
+                                ? (" (budget=" + std::to_string(mg_pc_budget >> 20) + " MiB)").c_str()
+                                : "");
                 return xe2::muse_batch::run(pipe.batch_model(), hc, eos_ids, eff_dflash_k, adaptive,
-                    [&](GenerateFn generate) { return serve_or_repl(hc, tok, std::move(generate)); });
+                    [&](GenerateFn generate) { return serve_or_repl(hc, tok, std::move(generate)); },
+                    xe2::muse_batch::NoEvents{}, pc_opt);
             }
             const uint64_t mg_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
             MuseLineageCache mg_pc(prefix_cache_enabled, mg_pc_budget);
