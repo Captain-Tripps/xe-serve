@@ -84,6 +84,7 @@
 #include "qwen4_spec_commit.hpp"
 #include "qwen4_live_slot_mtp.hpp"
 #include "queue_wait_stats.hpp"
+#include "xe_core/engram_bridge.hpp"
 #include "xe_core/live_prefix_state.hpp"
 #include "xe_core/session_guards.hpp"
 #include "xe_core/session_telemetry.hpp"
@@ -9462,7 +9463,9 @@ static void print_usage() {
         "      --pp N|auto --devices all|<csv> --expert-vram-slots N --moe-host-gb GiB|auto\n"
         "      --engram-dir <dir> (repeatable) --engram-format auto|fp8|lm4 --vram-cap <GiB>\n"
         "      --yoco-prefill-keep N|auto (0 = every layer runs every prompt token) --yoco-prefill-mode exact|compact\n"
-        "      --dspark 0..15 (default dspark_block_size; above it the DSpark blocks chain, XE_DSPARK_CHAIN)\n");
+        "      --dspark 0..15 (default dspark_block_size; above it the DSpark blocks chain, XE_DSPARK_CHAIN)\n"
+        "  - Cross-model Engram graft scaffold (opt-in, fail-closed):\n"
+        "      --engram-graft-dir <dir> --engram-adapter <safetensors>\n");
 }
 
 static std::atomic<xe2::launcher::LauncherServer*> g_active_launcher{nullptr};
@@ -9901,6 +9904,8 @@ static int run_main(int argc, char** original_argv) {
     int ep_size = 1;
     std::vector<std::string> engram_dirs;        // deepseek_v41: --engram-dir (repeatable)
     std::string engram_format_arg = "auto";      // deepseek_v41: --engram-format auto|fp8|lm4
+    std::string engram_graft_dir;                // opt-in cross-model Engram graft donor dir
+    std::string engram_adapter_path;             // opt-in cross-model Engram Layer-1 adapter safetensors
     int expert_vram_slots = -1;                  // deepseek_v41: --expert-vram-slots N (per stage)
     float moe_cache_bias = 0.0f;                 // deepseek_v41: --moe-cache-bias <0..1> (opt-in near-tie cache routing)
     std::string yoco_keep_arg;                   // deepseek_v41: --yoco-prefill-keep N|auto (0 = off); env XE_DSV41_YOCO_KEEP
@@ -10087,6 +10092,8 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--ep") ep_arg = next_val(a, i);
         else if (a == "--engram-dir") engram_dirs.push_back(next_val(a, i));
         else if (a == "--engram-format") engram_format_arg = next_val(a, i);
+        else if (a == "--engram-graft-dir") engram_graft_dir = next_val(a, i);
+        else if (a == "--engram-adapter") engram_adapter_path = next_val(a, i);
         else if (a == "--expert-vram-slots") expert_vram_slots = parse_int(a, next_val(a, i));
         else if (a == "--yoco-prefill-keep") yoco_keep_arg = next_val(a, i);
         else if (a == "--yoco-prefill-mode") yoco_mode_arg = next_val(a, i);
@@ -10656,6 +10663,71 @@ static int run_main(int argc, char** original_argv) {
     }
     if ((glm5_type || nemochonk_type) && (!engram_dirs.empty() || engram_format_arg != "auto" || moe_cache_bias > 0.0f)) {
         throw std::runtime_error("--engram-dir / --engram-format / --moe-cache-bias are DeepSeek-V4.1 only");
+    }
+    if (engram_graft_dir.empty() != engram_adapter_path.empty()) {
+        throw std::runtime_error("--engram-graft-dir and --engram-adapter must be passed together");
+    }
+    if (!engram_graft_dir.empty()) {
+        if (dsv41_type) {
+            throw std::runtime_error("--engram-graft-dir / --engram-adapter are for cross-model grafting; use --engram-dir on deepseek_v41");
+        }
+        const std::filesystem::path graft_dir(engram_graft_dir);
+        const std::filesystem::path adapter_file(engram_adapter_path);
+        if (!std::filesystem::is_directory(graft_dir)) {
+            throw std::runtime_error("Fail-closed: --engram-graft-dir does not exist or is not a directory: " + engram_graft_dir);
+        }
+        if (!std::filesystem::is_regular_file(adapter_file)) {
+            throw std::runtime_error("Fail-closed: --engram-adapter does not exist or is not a regular file: " + engram_adapter_path);
+        }
+        const bool has_meta = std::filesystem::is_regular_file(graft_dir / "engram_meta.safetensors");
+        const bool has_lm4_l1 = std::filesystem::is_regular_file(graft_dir / "engram_layer_1_lm4.bin");
+        if (!has_meta && !has_lm4_l1) {
+            throw std::runtime_error("Fail-closed: --engram-graft-dir must contain engram_meta.safetensors or engram_layer_1_lm4.bin");
+        }
+        xe2::SafetensorsStore adapter_store;
+        adapter_store.open_file(engram_adapter_path);
+        std::vector<xe2::core::EngramAdapterTensorDesc> descs;
+        descs.reserve(adapter_store.num_tensors());
+        int64_t inferred_h = 0, inferred_d = 0, inferred_r = 0, inferred_s = 1;
+        for (const auto& [tname, tv] : adapter_store.tensors()) {
+            xe2::core::EngramAdapterTensorDesc d;
+            d.name = tname;
+            d.dtype = tv.dtype;
+            d.rank = static_cast<uint32_t>(std::min<size_t>(tv.shape.size(), d.shape.size()));
+            if (tv.shape.size() > d.shape.size()) {
+                throw std::runtime_error("Fail-closed: --engram-adapter tensor rank > 4: " + tname);
+            }
+            for (size_t k = 0; k < tv.shape.size(); ++k) d.shape[k] = tv.shape[k];
+            if (tname == "engram_graft.proj_k" && tv.shape.size() == 2) { inferred_h = tv.shape[0]; inferred_d = tv.shape[1]; }
+            else if (tname == "engram_graft.down_k" && tv.shape.size() == 2) { inferred_r = tv.shape[0]; inferred_d = tv.shape[1]; }
+            else if (tname == "engram_graft.up_k" && tv.shape.size() == 2) { inferred_h = tv.shape[0]; }
+            else if (tname == "engram_graft.q_weight" && tv.shape.size() == 2) { inferred_s = tv.shape[0]; }
+            descs.push_back(d);
+        }
+        if (inferred_h <= 0 || inferred_h > INT32_MAX || inferred_d <= 0 || inferred_d > INT32_MAX ||
+            inferred_r < 0 || inferred_r > INT32_MAX || inferred_s <= 0 || inferred_s > INT32_MAX) {
+            throw std::runtime_error("Fail-closed: --engram-adapter missing or out-of-range dimensions");
+        }
+        xe2::core::EngramGraftConfig gcfg;
+        gcfg.enabled = true;
+        gcfg.target_layer = 1;
+        gcfg.donor_layer_id = 1;
+        gcfg.n_streams = static_cast<int32_t>(inferred_s);
+        gcfg.hidden_dim = static_cast<int32_t>(inferred_h);
+        gcfg.donor_dim = static_cast<int32_t>(inferred_d);
+        gcfg.adapter_rank = static_cast<int32_t>(inferred_r);
+        gcfg.trunk_stream_mask = 1u;
+        const auto gst = xe2::core::engram_validate_adapter_tensors(gcfg, descs);
+        if (gst != xe2::core::EngramBridgeStatus::Ok) {
+            throw std::runtime_error(std::string("Fail-closed: --engram-adapter validation failed: ") +
+                                     xe2::core::engram_bridge_status_str(gst));
+        }
+        throw std::runtime_error(
+            "Fail-closed: --engram-graft-dir / --engram-adapter schema validated (" +
+            std::to_string(descs.size()) + " tensors, H=" + std::to_string(gcfg.hidden_dim) +
+            ", D=" + std::to_string(gcfg.donor_dim) +
+            ", rank=" + std::to_string(gcfg.adapter_rank) +
+            "), but runtime Layer-1 GPU grafting is not yet enabled for model_type=" + model_type);
     }
     if (!dsv41_type && (!yoco_keep_arg.empty() || !yoco_mode_arg.empty())) {
         throw std::runtime_error("--yoco-prefill-keep / --yoco-prefill-mode are DeepSeek-V4.1 only (got model_type=" + model_type + ")");
