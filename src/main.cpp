@@ -12537,23 +12537,28 @@ static int run_main(int argc, char** original_argv) {
                 };
             }
             if (muse_batch_mode) {
+                const bool zc_on = pipe.batch_model().kv_zc_enabled();
                 hc.max_concurrent = max_concurrent;
                 const uint64_t mg_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
                 const int mg_think_open = tok.reasoning_block(model_type).open_id;
                 hc.prefix_cache = prefix_cache_enabled;
+                if (zc_on) {
+                    hc.prefix_cache_bytes = [&pipe] { return pipe.batch_model().zc_cache_bytes(); };
+                }
                 hc.thinking_budget_enforced = false;
                 const bool adaptive = eff_dflash_k > 0 && !set_dflash_k;
                 xe2::muse_batch::PrefixCacheOptions pc_opt;
                 pc_opt.enabled = prefix_cache_enabled;
                 pc_opt.total_budget_bytes = mg_pc_budget;
                 pc_opt.think_open_id = mg_think_open;
-                std::printf("[Muse] %d slots (%s, kv=%s), shared DFlash K=%d%s, prefix cache %s%s\n",
+                const std::string pc_desc = zc_on
+                    ? (prefix_cache_enabled ? "zero-copy paged" : "off")
+                    : (prefix_cache_enabled
+                           ? ("on" + (mg_pc_budget > 0 ? " (budget=" + std::to_string(mg_pc_budget >> 20) + " MiB)" : ""))
+                           : "off");
+                std::printf("[Muse] %d slots (%s, kv=%s), shared DFlash K=%d%s, prefix cache %s\n",
                             max_concurrent, xe2::muse_quant_format_name(pipe.config().quant_format),
-                            kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "",
-                            prefix_cache_enabled ? "on" : "off",
-                            (prefix_cache_enabled && mg_pc_budget > 0)
-                                ? (" (budget=" + std::to_string(mg_pc_budget >> 20) + " MiB)").c_str()
-                                : "");
+                            kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "", pc_desc.c_str());
                 return xe2::muse_batch::run(pipe.batch_model(), hc, eos_ids, eff_dflash_k, adaptive,
                     [&](GenerateFn generate) { return serve_or_repl(hc, tok, std::move(generate)); },
                     xe2::muse_batch::NoEvents{}, pc_opt);

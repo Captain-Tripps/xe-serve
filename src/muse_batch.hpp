@@ -224,12 +224,14 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
         (adaptive && K == 0) || (!adaptive && K > 0 && (1 + K) * cfg.max_concurrent > 64))
         throw invalid_argument("invalid Muse slot or draft budget");
     const int n_slots = cfg.max_concurrent;
+    const bool zc_pc = pc_opt.enabled && model.kv_zc_enabled();
+    const bool lineage_pc = pc_opt.enabled && !model.kv_zc_enabled();
     const size_t max_pending = size_t(max(16, n_slots * 2));
-    const uint64_t per_slot_budget = pc_opt.enabled ? (pc_opt.total_budget_bytes / uint64_t(n_slots)) : 0;
+    const uint64_t per_slot_budget = lineage_pc ? (pc_opt.total_budget_bytes / uint64_t(n_slots)) : 0;
     vector<LineagePrefixCache<Model::StagePrefixSnap>> slot_pc;
     slot_pc.reserve((size_t)n_slots);
     for (int s = 0; s < n_slots; ++s) {
-        slot_pc.emplace_back(pc_opt.enabled, per_slot_budget);
+        slot_pc.emplace_back(lineage_pc, per_slot_budget);
     }
     mutex mu;
     condition_variable wake;
@@ -240,7 +242,8 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
 
         auto complete = [&](int i, const char* err = nullptr) {
             auto j = exchange(slots[i], nullptr);
-            if (pc_opt.enabled) {
+            if (model.kv_zc_enabled()) model.zc_release_slot(i);
+            if (lineage_pc) {
                 if (err == nullptr && j->prefill_done && j->pc_active &&
                     j->committed_tokens.size() == (size_t)model.slot_pos(i)) {
                     slot_pc[(size_t)i].set_live(move(j->committed_tokens), K > 0);
@@ -304,7 +307,7 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     const bool has_vis = !next_req.images.empty();
                     for (int l = 0; l < cfg.max_concurrent; l++) {
                         if (slots[l]) continue;
-                        if (!pc_opt.enabled) {
+                        if (!lineage_pc) {
                             best = l;
                             break;
                         }
@@ -376,8 +379,21 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             r.on_start();
                         j.start = Clock::now();
                         j.stats.prompt_tokens = r.prompt_ids.size();
+                        if constexpr (requires { model.zc_try_attach_prefix(0, r.prompt_ids, 0); }) {
+                            if (zc_pc && r.images.empty()) {
+                                const size_t hit = model.zc_try_attach_prefix(pre, r.prompt_ids, r.system_prefix_tokens);
+                                if (hit > 0) {
+                                    j.pos = static_cast<int>(hit);
+                                    j.stats.cached_tokens = static_cast<int>(hit);
+                                    j.stats.prefix_result = PrefixCacheResult::Snapshot;
+                                } else {
+                                    j.stats.prefix_result = PrefixCacheResult::Miss;
+                                }
+                            }
+                        }
                     }
                     int n = 0;
+                    const int prev_pos = j.pos;
                     if (j.encoding()) {
                         r.muse_vision->advance();
                         r.muse_vision->attach_cached();
@@ -386,9 +402,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             j.pc_checked = true;
                             if (!r.images.empty()) {
                                 slot_pc[(size_t)pre].invalidate_all();
-                                if (pc_opt.enabled) model.reset_slot_kv(pre);
+                                if (lineage_pc) model.reset_slot_kv(pre);
                                 j.pc_active = false;
-                            } else if (pc_opt.enabled) {
+                            } else if (lineage_pc) {
                                 Model::StagePrefixSnap snap;
                                 auto m = slot_pc[(size_t)pre].match_and_prepare(r.prompt_ids, K > 0, &snap);
                                 if (m.kind == LineagePrefixCache<Model::StagePrefixSnap>::MatchKind::Live &&
@@ -446,6 +462,20 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         }
                     }
                     bool last = j.pos == (int)r.prompt_ids.size();
+                    if constexpr (requires { model.zc_publish_prefix(0, r.prompt_ids, 0); }) {
+                        if (zc_pc && r.images.empty() && n > 0) {
+                            const int sys_full = (r.system_prefix_tokens >= 1024)
+                                                     ? (r.system_prefix_tokens / 1024) * 1024
+                                                     : 0;
+                            if (sys_full >= 1024 && prev_pos < sys_full && j.pos >= sys_full) {
+                                model.zc_publish_prefix(pre, r.prompt_ids, sys_full);
+                            }
+                            if (last && j.pos >= 1024) {
+                                const int full_end = (j.pos / 1024) * 1024;
+                                if (full_end != sys_full) model.zc_publish_prefix(pre, r.prompt_ids, full_end);
+                            }
+                        }
+                    }
                     gave_priority = bypass;
                     if (last && r.max_tokens > 1)
                         remaining = min(remaining, r.max_tokens - 1);
@@ -514,6 +544,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     input.insert(input.end(), j.drafts.begin(), j.drafts.end());
                 }
                 if (!input.empty()) {
+                    if constexpr (requires { model.zc_prepare_slot_write(0, 0, 0); }) {
+                        if (model.kv_zc_enabled()) {
+                            for (const auto& span : spans)
+                                model.zc_prepare_slot_write(span.slot, span.position, span.position + span.rows);
+                        }
+                    }
                     model.layout(spans);
                     model.forward_topk(input, 0, nullptr, true, rows);
                     vector<int> counts;

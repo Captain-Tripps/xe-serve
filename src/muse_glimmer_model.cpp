@@ -8,6 +8,7 @@
 #include "exl3_dense_dec_sk.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
 #include "safetensors.hpp"
+#include "xe_core/paged_kv_table.hpp"
 
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -128,6 +130,7 @@ struct MuseLinear {
 
 struct MuseLayerWeights {
     int layer_idx = 0;
+    int global_idx = -1; // 0..num_global-1 when is_global
     bool is_global = false;
     bool use_rope = true;
     float rope_theta = 500000.0f;
@@ -907,6 +910,128 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_df_bidir_attn_slm_s1 = nullptr;
     ze_kernel_handle_t k_df_bidir_attn_xmx = nullptr; // XMX drafter attention (B <= 16); null on older packs
     bool use_xmx_draft_attn = false;
+
+    struct MuseZcKvState {
+        static constexpr size_t kBlockTokens = 1024;
+        struct L0Backend {
+            L0Runtime& rt;
+            void* alloc_block(size_t bytes) { return rt.alloc_device(bytes, 64); }
+            void free_block(void* ptr, size_t bytes) noexcept {
+                try { rt.free_device(ptr, bytes); } catch (...) {}
+            }
+            void d2d(void* dst, const void* src, size_t bytes) { rt.d2d(dst, src, bytes); }
+            void sync() { rt.sync(); }
+        };
+        struct KeyHash {
+            size_t operator()(const core::PagedKvKey& k) const noexcept {
+                uint64_t h = k.prefix_chain_hash;
+                auto mix = [&](uint64_t v) noexcept { h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6) + (h >> 2); };
+                mix(k.block_idx); mix(k.kv_layout_wire); mix(k.state_dtype); mix(k.model_identity_hash);
+                return static_cast<size_t>(h);
+            }
+        };
+        struct SwaLayerBuf {
+            std::vector<uint8_t> k;
+            std::vector<uint8_t> v;
+        };
+        struct SwaSnap {
+            int full_end = 0;
+            int valid_rows = 0;
+            std::vector<SwaLayerBuf> layers;
+            std::list<core::PagedKvKey>::iterator lru_it;
+            uint64_t bytes() const noexcept {
+                uint64_t b = 0;
+                for (const auto& l : layers) b += l.k.size() + l.v.size();
+                return b;
+            }
+        };
+
+        L0Backend backend;
+        core::PagedKvGeom geom;
+        int max_slots = 0;
+        int max_blocks = 0;
+        size_t max_swa_snaps = 8;
+        uint64_t model_hash = 0;
+        uint64_t swa_snap_bytes = 0;
+        std::unique_ptr<core::PagedKvTable<L0Backend>> table;
+        void* d_tbl = nullptr;
+        uint64_t* h_tbl = nullptr;
+        size_t tbl_bytes = 0;
+        ze_module_handle_t mod = nullptr;
+        ze_kernel_handle_t k_qkv = nullptr;
+        ze_kernel_handle_t k_qkvg = nullptr;
+        ze_kernel_handle_t k_s1 = nullptr;
+        ze_kernel_handle_t k_pre_xmx = nullptr;
+        std::list<core::PagedKvKey> swa_lru;
+        std::unordered_map<core::PagedKvKey, SwaSnap, KeyHash> swa_snaps;
+
+        explicit MuseZcKvState(L0Runtime& r) : backend{r} {}
+        ~MuseZcKvState() {
+            swa_snaps.clear();
+            swa_lru.clear();
+            table.reset();
+            if (d_tbl) { try { backend.rt.free_device(d_tbl, tbl_bytes); } catch (...) {} d_tbl = nullptr; }
+            if (h_tbl) { try { backend.rt.free_host(h_tbl); } catch (...) {} h_tbl = nullptr; }
+        }
+        void init(const std::string& kernel_dir, const core::PagedKvGeom& g, int n_slots, int n_blocks,
+                  uint64_t mhash) {
+            geom = g;
+            max_slots = n_slots;
+            max_blocks = n_blocks;
+            model_hash = mhash;
+            mod = backend.rt.load_module(
+                kernel_dir, "muse_paged_kv",
+                "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
+            k_qkv     = backend.rt.get_kernel(mod, "mg_pg_qk_norm_kv_bf16");
+            k_qkvg    = backend.rt.get_kernel(mod, "mg_pg_qk_norm_kv_qkvg_bf16");
+            k_s1      = backend.rt.get_kernel(mod, "mg_pg_gqa_splitkv_s1_bf16_d128");
+            k_pre_xmx = backend.rt.get_kernel(mod, "mg_pg_gqa_prefill_xmx_d128");
+            for (ze_kernel_handle_t k : {k_qkv, k_qkvg, k_s1, k_pre_xmx}) {
+                ze_check(zeKernelSetIndirectAccess(k, ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE),
+                         "zeKernelSetIndirectAccess(muse_pg)");
+            }
+            const size_t max_cached = static_cast<size_t>(env_int("XE_MUSE_KV_ZEROCOPY_CACHE_BLOCKS", 256, 16, 4096));
+            max_swa_snaps = static_cast<size_t>(env_int("XE_MUSE_KV_ZEROCOPY_SWA_SNAPS", 8, 1, 64));
+            table = std::make_unique<core::PagedKvTable<L0Backend>>(
+                backend, geom, max_slots, max_blocks, max_cached);
+            tbl_bytes = static_cast<size_t>(geom.num_layers) * static_cast<size_t>(max_slots) *
+                        static_cast<size_t>(max_blocks) * sizeof(uint64_t);
+            d_tbl = backend.rt.alloc_device(tbl_bytes, 64);
+            h_tbl = static_cast<uint64_t*>(backend.rt.alloc_host(tbl_bytes, 64));
+            std::memset(h_tbl, 0, tbl_bytes);
+            backend.rt.h2d(d_tbl, h_tbl, tbl_bytes);
+            backend.rt.sync();
+        }
+        core::PagedKvKeyContext key_ctx() const noexcept { return {0, 0u, 0u, model_hash}; }
+        uint64_t* layer_tbl_dev(int gl) const noexcept {
+            return static_cast<uint64_t*>(d_tbl) +
+                   static_cast<size_t>(gl) * static_cast<size_t>(max_slots) * static_cast<size_t>(max_blocks);
+        }
+        uint64_t* slot_tbl_dev(int gl, int slot) const noexcept {
+            return layer_tbl_dev(gl) + static_cast<size_t>(slot) * static_cast<size_t>(max_blocks);
+        }
+        void sync_slot_tbl(int slot) {
+            if (!table || !table->take_slot_dirty(slot)) return;
+            const size_t row_bytes = static_cast<size_t>(max_blocks) * sizeof(uint64_t);
+            for (int gl = 0; gl < geom.num_layers; ++gl) {
+                uint64_t* h_row = h_tbl + (static_cast<size_t>(gl) * static_cast<size_t>(max_slots) +
+                                           static_cast<size_t>(slot)) * static_cast<size_t>(max_blocks);
+                table->fill_slot_layer_ptrs(gl, slot, h_row, max_blocks);
+                backend.rt.h2d(slot_tbl_dev(gl, slot), h_row, row_bytes); // h2d-batch-synced
+            }
+            backend.rt.sync();
+        }
+        void prepare_slot_write(int slot, int start_pos, int end_pos) {
+            if (!table) return;
+            if (table->prepare_slot_write(slot, start_pos, end_pos)) sync_slot_tbl(slot);
+        }
+        void release_slot(int slot) {
+            if (!table) return;
+            table->release_slot(slot);
+            sync_slot_tbl(slot);
+        }
+    };
+    std::unique_ptr<MuseZcKvState> zc;
     ze_kernel_handle_t k_tp2_ar_add = nullptr;
     ze_kernel_handle_t k_tp2_ar_p2p_bf16 = nullptr;
     ze_kernel_handle_t k_tp2_barrier_peer = nullptr;
@@ -1907,6 +2032,41 @@ struct MuseGlimmerModel::Impl {
         }
 
         layers.resize((size_t)(le - lb));
+        const bool zc_req = env_flag_on("XE_MUSE_KV_ZEROCOPY");
+        int num_global_layers = 0;
+        if (zc_req) {
+            if (opt.tp_size != 1 || lb != 0 || le != cfg.num_hidden_layers ||
+                opt.kv_quant != MuseKvQuant::BF16 || HD != 128 || !opt.dflash_dir.empty()) {
+                throw std::runtime_error(
+                    "Fail-closed: XE_MUSE_KV_ZEROCOPY=1 requires single-GPU full-model BF16 KV D=128 without --dflash");
+            }
+            for (int li = lb; li < le; ++li) {
+                if (cfg.is_global_layer(li)) ++num_global_layers;
+            }
+            if (num_global_layers > 0) {
+                uint64_t mh = 1469598103934665603ULL;
+                for (unsigned char ch : model_dir) mh = (mh ^ ch) * 1099511628211ULL;
+                auto mix = [&](uint64_t v) { mh ^= v + 0x9E3779B97F4A7C15ULL + (mh << 6) + (mh >> 2); };
+                mix(static_cast<uint64_t>(cfg.num_hidden_layers));
+                mix(static_cast<uint64_t>(Hkv));
+                mix(static_cast<uint64_t>(HD));
+                mix(static_cast<uint64_t>(cfg.sliding_window));
+                mix(static_cast<uint64_t>(cfg.quant_format));
+                const size_t blk_bytes = MuseZcKvState::kBlockTokens * (size_t)hkv_local * (size_t)HD * 2ULL * sizeof(uint16_t);
+                const int max_blocks = std::max(1, (opt.max_seq_len + (int)MuseZcKvState::kBlockTokens - 1) /
+                                                       (int)MuseZcKvState::kBlockTokens);
+                zc = std::make_unique<MuseZcKvState>(*rt);
+                zc->init(opt.kernel_dir, core::PagedKvGeom{MuseZcKvState::kBlockTokens, num_global_layers, blk_bytes},
+                         slots, max_blocks, mh);
+                std::fprintf(stderr,
+                             "[Muse-ZC] zero-copy paged global KV enabled: %d global layers, %.2f MiB/1024-tok blk, "
+                             "slots=%d, max_blocks=%d, static global KV avoided=%.2f GiB\n",
+                             num_global_layers, zc->geom.bundle_bytes() / 1048576.0, slots, max_blocks,
+                             ((double)slots * (double)opt.max_seq_len * (double)num_global_layers *
+                              (double)hkv_local * (double)HD * 4.0) / 1073741824.0);
+            }
+        }
+        int next_global_idx = 0;
         const int q_row_off = opt.tp_rank * hq_local * HD;
         const int kv_row_off = opt.tp_rank * hkv_local * HD;
         const int inter_off = opt.tp_rank * inter_local;
@@ -1915,6 +2075,7 @@ struct MuseGlimmerModel::Impl {
             auto& lw = layers[(size_t)(li - lb)];
             lw.layer_idx = li;
             lw.is_global = cfg.is_global_layer(li);
+            lw.global_idx = lw.is_global ? next_global_idx++ : -1;
             lw.use_rope = cfg.layer_uses_rope(li);
             lw.rope_theta = lw.use_rope ? cfg.layer_rope_theta[(size_t)li] : 0.0f;
 
@@ -1991,6 +2152,12 @@ struct MuseGlimmerModel::Impl {
                 lw.v_sc    = rt->alloc_device(sc_b);
                 lw.v_off   = rt->alloc_device(sc_b);
                 kv_vram_bytes += 2 * q4_b + 4 * sc_b;
+            } else if (zc) {
+                lw.kv_cap = opt.max_seq_len;
+                lw.ring_cap = 0;
+                lw.kv_q4 = false;
+                lw.kv_slot_elems = 0;
+                lw.sc_slot_elems = 0;
             } else {
                 lw.kv_cap = opt.max_seq_len;
                 lw.ring_cap = 0;
@@ -2401,7 +2568,55 @@ struct MuseGlimmerModel::Impl {
             //      - Single-span (slots == 1 or single-slot prefill_batch): direct slot-offset kernels.
             const int swa_win = lw.is_global ? 0 : cfg.sliding_window;
             const int n_splits = lw.is_global ? 32 : 16; // fixed per layer type -> 0-ULP M-invariant (ndiff = 0)!
-            if (multi_span) {
+            if (zc && lw.is_global) {
+                const int gl = lw.global_idx;
+                void* dummy_i32 = d_slot_ids ? d_slot_ids : d_tok_ids;
+                void* dummy_pos = d_pos_ids ? d_pos_ids : d_tok_ids;
+                if (multi_span) {
+                    uint64_t* blk_tbl = zc->layer_tbl_dev(gl);
+                    if (lw.fused_qkvg) {
+                        rt->launch(zc->k_qkvg, (uint32_t)(hq_local + hkv_local), (uint32_t)M, 1, 64, 1, 1,
+                                   d_qkvg, d_q, blk_tbl, d_slot_ids, d_pos_ids,
+                                   M, hq_local, hkv_local, HD, qkvg_stride, zc->max_blocks, 1, 0,
+                                   lw.use_rope ? 1 : 0, lw.rope_theta, cfg.qk_scale_factor, cfg.rms_norm_eps);
+                    } else {
+                        rt->launch(zc->k_qkv, (uint32_t)(hq_local + hkv_local), (uint32_t)M, 1, 64, 1, 1,
+                                   d_q, d_k, d_v, blk_tbl, d_slot_ids, d_pos_ids,
+                                   M, hq_local, hkv_local, HD, zc->max_blocks, 1, 0,
+                                   lw.use_rope ? 1 : 0, lw.rope_theta, cfg.qk_scale_factor, cfg.rms_norm_eps);
+                    }
+                    rt->launch(zc->k_s1, (uint32_t)hkv_local, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
+                               d_q, blk_tbl, d_slot_ids, d_pos_ids, d_skv_m, d_skv_l, d_skv_o,
+                               M, hq_local, hkv_local, zc->max_blocks, 1, 0, attn_scale, n_splits);
+                    rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                               d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                } else {
+                    const Span& sp = spans[0];
+                    if (gl == 0) zc->prepare_slot_write(sp.slot, sp.position, sp.position + M);
+                    uint64_t* slot_blks = zc->slot_tbl_dev(gl, sp.slot);
+                    if (lw.fused_qkvg) {
+                        rt->launch(zc->k_qkvg, (uint32_t)(hq_local + hkv_local), (uint32_t)M, 1, 64, 1, 1,
+                                   d_qkvg, d_q, slot_blks, dummy_i32, dummy_pos,
+                                   M, hq_local, hkv_local, HD, qkvg_stride, zc->max_blocks, 0, sp.position,
+                                   lw.use_rope ? 1 : 0, lw.rope_theta, cfg.qk_scale_factor, cfg.rms_norm_eps);
+                    } else {
+                        rt->launch(zc->k_qkv, (uint32_t)(hq_local + hkv_local), (uint32_t)M, 1, 64, 1, 1,
+                                   d_q, d_k, d_v, slot_blks, dummy_i32, dummy_pos,
+                                   M, hq_local, hkv_local, HD, zc->max_blocks, 0, sp.position,
+                                   lw.use_rope ? 1 : 0, lw.rope_theta, cfg.qk_scale_factor, cfg.rms_norm_eps);
+                    }
+                    if (M <= kMaxVerify) {
+                        rt->launch(zc->k_s1, (uint32_t)hkv_local, (uint32_t)n_splits, (uint32_t)M, 256, 1, 1,
+                                   d_q, slot_blks, dummy_i32, dummy_pos, d_skv_m, d_skv_l, d_skv_o,
+                                   M, hq_local, hkv_local, zc->max_blocks, 0, sp.position, attn_scale, n_splits);
+                        rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                                   d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                    } else {
+                        rt->launch(zc->k_pre_xmx, ceil_div_u32(M, 8), (uint32_t)hkv_local, 1, 256, 1, 1,
+                                   d_q, slot_blks, d_attn_o, M, hq_local, hkv_local, sp.position, attn_scale);
+                    }
+                }
+            } else if (multi_span) {
                 if (lw.fused_qkvg) {
                     if (lw.kv_q4) {
                         rt->launch(k_qk_norm_kv_q4_qkvg_batch, (uint32_t)(hq_local + hkv_local), (uint32_t)M, 1, 64, 1, 1,
@@ -3428,6 +3643,169 @@ void MuseGlimmerModel::layout(std::vector<Span> spans) {
 
 int MuseGlimmerModel::chunk_limit() const { return impl_->prefill_chunk_cap; }
 
+bool MuseGlimmerModel::kv_zc_enabled() const { return impl_->zc != nullptr; }
+
+void MuseGlimmerModel::zc_prepare_slot_write(int slot, int start_pos, int end_pos) {
+    if (impl_->zc) impl_->zc->prepare_slot_write(slot, start_pos, end_pos);
+}
+
+void MuseGlimmerModel::zc_release_slot(int slot) {
+    if (impl_->zc) impl_->zc->release_slot(slot);
+}
+
+uint64_t MuseGlimmerModel::zc_cache_bytes() const {
+    if (!impl_->zc || !impl_->zc->table) return 0;
+    return impl_->zc->table->stats().live_vram_bytes + impl_->zc->swa_snap_bytes;
+}
+
+void MuseGlimmerModel::zc_log_stats(const char* tag) const {
+    if (!impl_->zc || !impl_->zc->table) return;
+    const auto s = impl_->zc->table->stats();
+    const double ratio = s.live_vram_bytes > 0
+                             ? static_cast<double>(s.private_equiv_bytes) / static_cast<double>(s.live_vram_bytes)
+                             : 1.0;
+    std::fprintf(stderr,
+                 "[Muse-ZC %s] live=%.2f MiB pool=%.2f MiB priv_equiv=%.2f MiB (%.2fx) saved=%.2f MiB | "
+                 "zc_attach=%llu blks (%llu calls) | cow=%llu (%.2f MiB) | cached=%zu evict=%llu swa_snaps=%zu (%.1f MiB host)\n",
+                 tag ? tag : "stats", s.live_vram_bytes / 1048576.0, s.pool_vram_bytes / 1048576.0,
+                 s.private_equiv_bytes / 1048576.0, ratio, s.bytes_saved / 1048576.0,
+                 (unsigned long long)s.zc_attach_blocks, (unsigned long long)s.zc_attach_calls,
+                 (unsigned long long)s.cow_detaches, s.cow_bytes_copied / 1048576.0,
+                 s.cached_entries, (unsigned long long)s.evictions,
+                 impl_->zc->swa_snaps.size(), impl_->zc->swa_snap_bytes / 1048576.0);
+}
+
+void MuseGlimmerModel::zc_publish_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int full_end_tokens) {
+    auto& d = *impl_;
+    if (!d.zc || !d.zc->table) return;
+    constexpr int kBlk = (int)Impl::MuseZcKvState::kBlockTokens;
+    const int full_end = (full_end_tokens / kBlk) * kBlk;
+    if (full_end < kBlk || (size_t)full_end > prompt_tokens.size() || full_end > d.positions.at(slot)) return;
+    const int end_pos = d.positions[(size_t)slot];
+    if (end_pos - full_end > d.prefill_chunk_cap) return;
+
+    auto& zc = *d.zc;
+    const auto ctx = zc.key_ctx();
+    (void)zc.table->publish_prefix_blocks(slot, ctx, prompt_tokens.data(), (size_t)full_end);
+
+    uint64_t chain = core::paged_kv_seed_hash(ctx.split_len);
+    const size_t full_blocks = (size_t)(full_end / kBlk);
+    for (size_t b = 0; b < full_blocks; ++b) {
+        chain = core::paged_kv_extend_hash(chain, prompt_tokens.data() + b * kBlk, kBlk);
+    }
+    const core::PagedKvKey snap_key{chain, static_cast<uint32_t>(full_blocks - 1),
+                                    ctx.kv_layout_wire, ctx.model_identity_hash, ctx.state_dtype};
+    if (auto it = zc.swa_snaps.find(snap_key); it != zc.swa_snaps.end()) {
+        zc.swa_lru.splice(zc.swa_lru.end(), zc.swa_lru, it->second.lru_it);
+        return;
+    }
+    while (zc.swa_snaps.size() >= zc.max_swa_snaps && !zc.swa_lru.empty()) {
+        const auto old_k = zc.swa_lru.front();
+        zc.swa_lru.pop_front();
+        if (auto oit = zc.swa_snaps.find(old_k); oit != zc.swa_snaps.end()) {
+            zc.swa_snap_bytes -= oit->second.bytes();
+            zc.swa_snaps.erase(oit);
+        }
+    }
+
+    const size_t swa_row_b = (size_t)d.hkv_local * (size_t)cfg_.head_dim * sizeof(uint16_t);
+    const int swa_valid = std::min(full_end, cfg_.sliding_window);
+    const int swa_start = full_end - swa_valid;
+    Impl::MuseZcKvState::SwaSnap snap;
+    snap.full_end = full_end;
+    snap.valid_rows = swa_valid;
+    {
+        L0Runtime::DmaUnwindGuard guard(*rt_);
+        for (const auto& lw : d.layers) {
+            if (lw.is_global) continue;
+            Impl::MuseZcKvState::SwaLayerBuf lb;
+            lb.k.resize((size_t)swa_valid * swa_row_b);
+            lb.v.resize((size_t)swa_valid * swa_row_b);
+            int done = 0;
+            while (done < swa_valid) {
+                const int rslot = (swa_start + done) % lw.ring_cap;
+                const int seg = std::min(swa_valid - done, lw.ring_cap - rslot);
+                const size_t seg_b = (size_t)seg * swa_row_b;
+                const size_t kv_off_b = ((size_t)slot * lw.kv_slot_elems + (size_t)rslot * (size_t)d.hkv_local * (size_t)cfg_.head_dim) * sizeof(uint16_t);
+                rt_->d2h(lb.k.data() + (size_t)done * swa_row_b, static_cast<const uint8_t*>(lw.k_cache) + kv_off_b, seg_b);
+                rt_->d2h(lb.v.data() + (size_t)done * swa_row_b, static_cast<const uint8_t*>(lw.v_cache) + kv_off_b, seg_b);
+                done += seg;
+            }
+            snap.layers.push_back(std::move(lb));
+        }
+        rt_->sync();
+    }
+    zc.swa_snap_bytes += snap.bytes();
+    zc.swa_lru.push_back(snap_key);
+    snap.lru_it = std::prev(zc.swa_lru.end());
+    zc.swa_snaps.emplace(snap_key, std::move(snap));
+    zc_log_stats("publish");
+}
+
+size_t MuseGlimmerModel::zc_try_attach_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int /*sys_prefix_tokens*/) {
+    auto& d = *impl_;
+    if (!d.zc || !d.zc->table || prompt_tokens.size() <= Impl::MuseZcKvState::kBlockTokens) return 0;
+    constexpr size_t kBlk = Impl::MuseZcKvState::kBlockTokens;
+    const size_t max_full_blocks = (prompt_tokens.size() - 1) >> 10;
+    if (max_full_blocks == 0) return 0;
+
+    auto& zc = *d.zc;
+    const auto ctx = zc.key_ctx();
+    uint64_t chain = core::paged_kv_seed_hash(ctx.split_len);
+    size_t best_blocks = 0;
+    core::PagedKvKey best_key{};
+    for (size_t b = 0; b < max_full_blocks; ++b) {
+        chain = core::paged_kv_extend_hash(chain, prompt_tokens.data() + b * kBlk, kBlk);
+        const core::PagedKvKey key{chain, static_cast<uint32_t>(b),
+                                   ctx.kv_layout_wire, ctx.model_identity_hash, ctx.state_dtype};
+        if (zc.swa_snaps.find(key) != zc.swa_snaps.end()) {
+            best_blocks = b + 1;
+            best_key = key;
+        }
+    }
+    if (best_blocks == 0) return 0;
+
+    const size_t attached = zc.table->try_attach_shared_prefix(slot, ctx, prompt_tokens.data(), best_blocks * kBlk);
+    if (attached != best_blocks) {
+        if (attached > 0) zc.release_slot(slot);
+        return 0;
+    }
+
+    auto sit = zc.swa_snaps.find(best_key);
+    if (sit == zc.swa_snaps.end()) {
+        zc.release_slot(slot);
+        return 0;
+    }
+    auto& snap = sit->second;
+    zc.swa_lru.splice(zc.swa_lru.end(), zc.swa_lru, snap.lru_it);
+
+    const size_t swa_row_b = (size_t)d.hkv_local * (size_t)cfg_.head_dim * sizeof(uint16_t);
+    const int swa_start = snap.full_end - snap.valid_rows;
+    {
+        L0Runtime::DmaUnwindGuard guard(*rt_);
+        size_t si = 0;
+        for (const auto& lw : d.layers) {
+            if (lw.is_global) continue;
+            const auto& lb = snap.layers.at(si++);
+            int done = 0;
+            while (done < snap.valid_rows) {
+                const int rslot = (swa_start + done) % lw.ring_cap;
+                const int seg = std::min(snap.valid_rows - done, lw.ring_cap - rslot);
+                const size_t seg_b = (size_t)seg * swa_row_b;
+                const size_t kv_off_b = ((size_t)slot * lw.kv_slot_elems + (size_t)rslot * (size_t)d.hkv_local * (size_t)cfg_.head_dim) * sizeof(uint16_t);
+                rt_->h2d(static_cast<uint8_t*>(lw.k_cache) + kv_off_b, lb.k.data() + (size_t)done * swa_row_b, seg_b); // h2d-batch-synced
+                rt_->h2d(static_cast<uint8_t*>(lw.v_cache) + kv_off_b, lb.v.data() + (size_t)done * swa_row_b, seg_b); // h2d-batch-synced
+                done += seg;
+            }
+        }
+        rt_->sync();
+    }
+    zc.sync_slot_tbl(slot);
+    d.positions.at(slot) = snap.full_end;
+    zc_log_stats("attach");
+    return static_cast<size_t>(snap.full_end);
+}
+
 int MuseGlimmerModel::slot_pos(int slot) const {
     if (slot < 0 || slot >= impl_->slots) throw std::out_of_range("invalid Muse slot");
     return (impl_->slots == 1) ? impl_->cur_pos : impl_->positions[(size_t)slot];
@@ -3454,6 +3832,7 @@ void MuseGlimmerModel::prefill_batch(Span part, const std::vector<int32_t>& ids,
         part.position > total - part.rows || (part.position && part.position != d.positions[part.slot]))
         throw std::invalid_argument("invalid batched prefill");
     const int end = part.position + part.rows;
+    if (d.zc) d.zc->prepare_slot_write(part.slot, part.position, end);
     layout({part});
     if (end == total) {
         forward_topk(ids, part.position, nullptr, false, rows, vision);
@@ -3834,6 +4213,7 @@ void MuseGlimmerModel::reset_kv() {
     if (impl_->slots > 1) throw std::logic_error("single-slot operation unavailable on batch model");
     if (rt_) rt_->sync(); // drain prior prefill transfers before resetting the position
     auto& d = *impl_;
+    if (d.zc) d.zc->release_slot(0);
     d.cur_pos = 0;
     d.df.ctx_pos = 0;
     d.df.last_tap_rows = 0;
@@ -3959,14 +4339,15 @@ int MuseGlimmerModel::vocab_shard_size() const { return impl_->v_local; }
 
 std::string MuseGlimmerModel::describe() const {
     char buf[256];
+    const double kv_gib = (impl_->kv_vram_bytes + (impl_->zc && impl_->zc->table ? impl_->zc->table->stats().pool_vram_bytes : 0ULL)) / 1073741824.0;
     std::snprintf(buf, sizeof(buf),
                   "gpu%d[%s] layers=%d..%d fmt=%s kv=%s tp=%d/%d weights=%.2fGiB kv=%.2fGiB %s",
                   opt_.device, rt_->device_name_.c_str(), lb_, le_,
                   muse_quant_format_name(cfg_.quant_format),
-                  opt_.kv_quant == MuseKvQuant::Q4 ? "q4_global" : "bf16",
+                  impl_->zc ? "bf16_zc_paged" : (opt_.kv_quant == MuseKvQuant::Q4 ? "q4_global" : "bf16"),
                   opt_.tp_rank, opt_.tp_size,
                   impl_->weight_vram_bytes / 1073741824.0,
-                  impl_->kv_vram_bytes / 1073741824.0,
+                  kv_gib,
                   impl_->df.loaded ? "dflash2=on" : "dflash2=off");
     return buf;
 }
