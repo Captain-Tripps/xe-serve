@@ -695,8 +695,10 @@ uint64_t ds_scratch_bound_bytes(const DsScratchParams& p) {
             b += (uint64_t)G * slot + dsv41_woa_table_capacity(G);
         }
     }
-    // Multi-slot batched decode per-slot top-k / candidate-mask slices (forward_slots).
-    if (s > 1 && c.idx_topk > 0) b += s * ((uint64_t)std::max(1, c.idx_topk) * 4 + cand_nb + 128);
+    // Multi-slot batched decode per-slot top-k / candidate-mask slices (forward_slots). forward_slots is a
+    // decode-only path capped at kMaxVerify rows; large prefill chunks never allocate these per-slot slices.
+    if (s > 1 && s <= (uint64_t)DeepseekV41Model::kMaxVerify && c.idx_topk > 0)
+        b += s * ((uint64_t)std::max(1, c.idx_topk) * 4 + cand_nb + 128);
     // Output head (one row; verify adds the extra rows in ds_scratch_headroom_bytes).
     b += (uint64_t)c.vocab * 4 + (uint64_t)c.vocab * 2;
     // DSpark taps and seed / draft / propose scratch.
