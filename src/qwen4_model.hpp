@@ -342,10 +342,26 @@ class Qwen4DFlash2Drafter;
 struct Q4PrefixUpload {
     enum : int { Busy, Done, Failed, Undrained };
     struct Copy { uint8_t* dst; const uint8_t* src; size_t bytes; };
+    // Shared wake handle installed by the scheduler; the worker notifies without retaining a raw scheduler pointer.
+    struct Notifier {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool alive = true;
+        std::function<void()> on_done;
+    };
     std::shared_ptr<const Q4PrefixEntry> entry;
     std::vector<Copy> copies;
     std::atomic<int> state{Busy};
     std::exception_ptr error;
+    std::shared_ptr<Notifier> notifier;
+    void finish(int final_state) {
+        state.store(final_state, std::memory_order_release);
+        if (notifier) {
+            std::lock_guard<std::mutex> lk(notifier->mu);
+            notifier->cv.notify_all();
+            if (notifier->alive && notifier->on_done) notifier->on_done();
+        }
+    }
 };
 
 class Qwen4Engine {
@@ -1519,6 +1535,11 @@ public:
     std::mutex upload_mu_;
     std::condition_variable upload_cv_;
     std::deque<std::shared_ptr<Q4PrefixUpload>> upload_q_;
+    std::shared_ptr<Q4PrefixUpload::Notifier> upload_notifier_;
+    void set_prefix_upload_notifier(std::shared_ptr<Q4PrefixUpload::Notifier> n) {
+        std::lock_guard<std::mutex> lk(upload_mu_);
+        upload_notifier_ = std::move(n);
+    }
     // Names every buffer a restore of snap writes into the selected slot, for both restore paths.
     template <class Vec, class Cow> void visit_restore(const Q4RankSnapshot& snap, Vec&& upload_vec, Cow&& upload_cow);
     void run_prefix_upload(Q4PrefixUpload& u);

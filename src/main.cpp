@@ -56,6 +56,7 @@
 #include "propose_finish_pool.hpp"
 #include "qwen4_suffix_cascade.hpp"
 #include "sampler.hpp"
+#include "spin_wait.hpp"
 #include "checkpoint_inspect.hpp"
 #include "xecores_bench.hpp"
 #include "device_topology.hpp"
@@ -4288,6 +4289,31 @@ private:
         std::vector<std::shared_ptr<Job>> uploads;
         uploads.reserve(max_slots_);
         std::exception_ptr upload_fault;
+        uint64_t upload_done_seq = 0; // guarded by mu_
+        auto upload_notifier = std::make_shared<xe2::Q4PrefixUpload::Notifier>();
+        // Lock order is strictly notifier->mu -> mu_.
+        upload_notifier->on_done = [this, &upload_done_seq]() {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ++upload_done_seq;
+            }
+            cv_.notify_one();
+        };
+        struct UploadNotifierGuard {
+            EngineT& eng;
+            std::shared_ptr<xe2::Q4PrefixUpload::Notifier> n;
+            ~UploadNotifierGuard() {
+                if constexpr (requires { eng.set_prefix_upload_notifier(n); }) {
+                    eng.set_prefix_upload_notifier({});
+                }
+                std::lock_guard<std::mutex> lk(n->mu);
+                n->alive = false;
+                n->on_done = {};
+            }
+        } upload_notifier_guard{engine_, upload_notifier};
+        if constexpr (requires { engine_.set_prefix_upload_notifier(upload_notifier); }) {
+            engine_.set_prefix_upload_notifier(upload_notifier);
+        }
         // No proof the device stopped: keep the slot out of free_slots, including during batch recovery.
         // Its pages still count against the pool, so stop admissions until restart.
         auto quarantine_upload = [&](const std::shared_ptr<Job>& job) {
@@ -4405,8 +4431,10 @@ private:
         while (true) {
             queue_stats_->set_free_slots(free_slots.size());
             std::vector<std::string> deferred_log; // --log-requests lines produced while mu_ is held
+            uint64_t seen_upload_seq = 0;
             {
                 std::unique_lock<std::mutex> lk(mu_);
+                seen_upload_seq = upload_done_seq;
                 for (size_t ui = 0; ui < uploads.size();) {
                     auto job = uploads[ui];
                     const int state = job->upload->state.load(std::memory_order_acquire);
@@ -4684,8 +4712,12 @@ private:
             }
             for (const auto& l : deferred_log)
                 if (!l.empty()) std::fprintf(stderr, "%s\n", l.c_str());
-            if (active.empty() && !uploads.empty()) { // nothing to step until an upload lands
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (active.empty() && !uploads.empty()) { // nothing to step until an upload lands or work arrives
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+                    return stop_ || xe2::serve_stop_requested() || !pending_.empty() ||
+                           upload_done_seq != seen_upload_seq;
+                });
                 continue;
             }
             try {
@@ -5521,7 +5553,16 @@ private:
                     engine_.flush_async_prefix_entry();
                 }
                 for (auto& uj : uploads) { // a worker may still write these slots: wait, then fail them with the rest
-                    while (uj->upload->state.load(std::memory_order_acquire) == xe2::Q4PrefixUpload::Busy) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    if (uj->upload->notifier) {
+                        std::unique_lock<std::mutex> ulk(uj->upload->notifier->mu);
+                        uj->upload->notifier->cv.wait(ulk, [&]() {
+                            return uj->upload->state.load(std::memory_order_acquire) != xe2::Q4PrefixUpload::Busy;
+                        });
+                    } else {
+                        while (uj->upload->state.load(std::memory_order_acquire) == xe2::Q4PrefixUpload::Busy) {
+                            std::this_thread::yield();
+                        }
+                    }
                     if (uj->upload->state.load(std::memory_order_acquire) == xe2::Q4PrefixUpload::Undrained) {
                         quarantine_upload(uj);
                         continue;
@@ -7725,12 +7766,13 @@ public:
             p_.pending_.push_back(&rq);
             p_.cv_.notify_all();
             // A writer whose client reads slowly must not hold up the others for long.
-            const auto latest = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+            const auto latest = std::chrono::steady_clock::now() + p_.rendezvous_wait_;
             while (!rq.done) {
                 const bool first = !p_.stepping_ && !p_.pending_.empty() && p_.pending_.front() == &rq;
                 if (!first) {
                     p_.cv_.wait(lk);
-                } else if ((int)p_.pending_.size() < p_.writers_ && std::chrono::steady_clock::now() < latest) {
+                } else if (p_.rendezvous_wait_.count() > 0 && (int)p_.pending_.size() < p_.writers_ &&
+                           std::chrono::steady_clock::now() < latest) {
                     p_.cv_.wait_until(lk, latest);
                 } else {
                     p_.run_step_locked(lk);
@@ -7861,6 +7903,7 @@ private:
     bool stepping_ = false;
     uint64_t rounds_ = 0;
     int short_of_memory_ = 0;
+    const std::chrono::microseconds rendezvous_wait_{xe2::nc_rendezvous_wait_us(std::getenv("XE_NC_RENDEZVOUS_US"))};
 };
 
 // Mistral 5 / NemoChonk session (Nano 95B-A7B & Flash 422B-A24B): lineage prefix cache + Depth-3 MoE MTP

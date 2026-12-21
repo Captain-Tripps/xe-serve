@@ -426,6 +426,8 @@ public:
     // XE_L0_SPIN_SYNC=0 disables it (default on): sync()/sync_queue()/event_host_sync()/sync_bcs() poll with a zero
     // timeout (bounded pause spin, then yield) before they block.
     bool spin_sync_ = true;
+    uint32_t spin_us_ = 200;
+    uint32_t yield_limit_us_ = 2000;
     bool arg_cache_enabled_ = !env_flag_on("XE_L0_NO_ARG_CACHE");
     uint64_t arg_cache_hits_ = 0;
     uint64_t arg_cache_misses_ = 0;
@@ -518,6 +520,7 @@ private:
     void validate_kernel_dispatch(ze_kernel_handle_t k) const;
     void* alloc_device_impl(size_t bytes, size_t align, bool uncompressed);
     void* alloc_host_impl(size_t bytes, size_t align, uint32_t flags);
+    template <class Poll, class Wait> ze_result_t host_wait(Poll&& poll, Wait&& wait); // poll() / wait(timeout_ns)
     template <class Wait> ze_result_t host_wait(Wait&& wait); // wait(timeout_ns) -> ze_result_t
     void drain_before_imm_append() {
         if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) sync_queue();

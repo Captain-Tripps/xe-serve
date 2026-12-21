@@ -6258,7 +6258,7 @@ std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr
                     u->error = std::current_exception();
                     state = upload_undrained_ ? Q4PrefixUpload::Undrained : Q4PrefixUpload::Failed;
                 }
-                u->state.store(state, std::memory_order_release);
+                u->finish(state);
                 u.reset();
                 lk.lock();
             }
@@ -6280,7 +6280,11 @@ std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr
             for (const auto& blk : src.blocks) if (blk && !blk->empty()) { add(dst, off, blk->data(), blk->size()); off += blk->size(); }
         });
     u->entry = std::move(entry);
-    { std::lock_guard<std::mutex> lk(upload_mu_); upload_q_.push_back(u); }
+    {
+        std::lock_guard<std::mutex> lk(upload_mu_);
+        u->notifier = upload_notifier_;
+        upload_q_.push_back(u);
+    }
     upload_cv_.notify_one();
     return u;
 }
