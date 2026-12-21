@@ -127,13 +127,14 @@ TARGETS = [
     # 145 = 144 + 1 (qwen4_qsa_sparse_attn_stage1_i8_fast cooperative GQA + 16-tok double-buffered decode).
     # 147 = 145 + 2 (qwen4_qsa_sparse_attn_stage1_g12 & qwen4_qsa_sparse_attn_stage1_i8_fast_g12).
     # 152 = 147 + 5 (qwen4_ep_* pure Expert Parallelism helpers).
+    # 153 = 152 + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     152, True, None),
-    # 136 = 133 (qwen4_router_gemv_topk10_e512_m8 for M=5..8 verify) + 3 (qwen4_hc_comb_norm_inj_moered10_ar_bf16, qwen4_router_gemv_topk10_e512_m1_w32, qwen4_gdn_decode_core_m1_bf16s_exl3).
+     153, True, None),
+    # 137 = 136 (main #324) + 1 (qwen4_router_topk_e512_k10_sg16 zero-barrier SG16 E=512 top-10 router).
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
-     136, False, (
+     137, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",

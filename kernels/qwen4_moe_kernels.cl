@@ -5356,15 +5356,14 @@ kernel void qwen4_moe_reduce_add_shared_inv_w_bf16(
         Q4RW_ADD(sgate, cur0, 0)
         Q4RW_ADD(sgate, cur1, 16)
     } else if (top_k == 10) {
+        const int8   idx0 = vload8(0, inv_perm + tk);
+        const int2   idx1 = vload2(0, inv_perm + tk + 8);
+        const float8 w0   = vload8(0, topk_w + tk);
+        const float2 w1   = vload2(0, topk_w + tk + 8);
+        const int   rr[10] = { idx0.s0, idx0.s1, idx0.s2, idx0.s3, idx0.s4, idx0.s5, idx0.s6, idx0.s7, idx1.s0, idx1.s1 };
+        const float ww[10] = { w0.s0, w0.s1, w0.s2, w0.s3, w0.s4, w0.s5, w0.s6, w0.s7, w1.s0, w1.s1 };
         const float sgate = sh_gate[m];
-        int rr[10];
-        float ww[10];
-        #pragma unroll
-        for (int r = 0; r < 10; ++r) {
-            rr[r] = inv_perm[tk + r];
-            ww[r] = topk_w[tk + r];
-        }
-        // Double-buffered 2-row streaming matching top_k == 8 (128-GRF, 2x occupancy)
+        // Double-buffered 2-row streaming: keeps 2 KiB in flight per SG while fitting 128-GRF (2x occupancy!)
         global const uint* b0 = (global const uint*)routed_out + (long)rr[0] * hq + coff;
         uint8 cur0 = intel_sub_group_block_read8(b0);
         uint8 cur1 = intel_sub_group_block_read8(b0 + 128);

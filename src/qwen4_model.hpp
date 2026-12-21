@@ -776,6 +776,7 @@ public:
     ze_kernel_handle_t k_router_e512_m8_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_gen_ = nullptr; // width-generic combine + grouped RMSNorm (H % 8 == 0, H <= 4096)
     ze_kernel_handle_t k_router_gen_      = nullptr; // E<=512, top_k<=16 router from logits
+    ze_kernel_handle_t k_router_e512_k10_sg16_ = nullptr; // E=512, top_k=10 zero-barrier SG16 router
     ze_kernel_handle_t k_lm_head_gemv_   = nullptr;
     ze_kernel_handle_t k_ple_gate_norm_ = nullptr;
     ze_kernel_handle_t k_ple_conv_add_ = nullptr;

@@ -2700,6 +2700,81 @@ kernel void qwen4_router_topk_from_logits_gen(
     }
 }
 
+// 11d. Fast ZERO-barrier, ZERO-SLM 1-SG16-per-token MoE Router Top-10 for E = 512 (Flash-Next).
+//      Replaces 256-thread WG (12 barriers/token, 16x redundant SLM fold) with 16 tokens per 256-thread WG.
+//      Exact FP32 exp() softmax, exact lowest-index tie-break, exact BF16-rounded renormalised weights.
+//      Grid: (ceil(M / 16), 1, 1), Local: (256, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_router_topk_e512_k10_sg16(
+    global const ushort* restrict router_logits, // [M, 513] BF16 (col 512 = shared-gate logit)
+    global int*          restrict topk_ids,      // [M, 10]
+    global float*        restrict topk_w,        // [M, 10]
+    global float*        restrict sh_gate,       // [M]
+    const int M
+) {
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int m    = (int)get_group_id(0) * 16 + sg;
+    if (m >= M) return;
+    const long row_off = (long)m * 513;
+
+    if (lane == 0) {
+        const float sh_l = bf16_to_f32(router_logits[row_off + 512]);
+        sh_gate[m] = 1.0f / (1.0f + native_exp(-sh_l));
+    }
+
+    float v[32];
+    float lmax = -1e30f;
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const float x = bf16_to_f32(router_logits[row_off + j * 16 + lane]);
+        v[j] = x;
+        lmax = fmax(lmax, x);
+    }
+    const float gmax = sub_group_reduce_max(lmax);
+
+    float lsum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        const float p = exp(v[j] - gmax);
+        v[j] = p;
+        lsum += p;
+    }
+    const float inv_sum = 1.0f / sub_group_reduce_add(lsum);
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) v[j] *= inv_sum;
+
+    int   best_i[10];
+    float best_v[10];
+    #pragma unroll
+    for (int k = 0; k < 10; ++k) {
+        float cm = -1.0f;
+        int   ci = 9999;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const int idx = j * 16 + lane;
+            if (v[j] > cm) { cm = v[j]; ci = idx; }
+        }
+        const float win_v = sub_group_reduce_max(cm);
+        const int   cand  = (cm == win_v) ? ci : 9999;
+        const int   win_i = sub_group_reduce_min(cand);
+        best_i[k] = win_i;
+        best_v[k] = win_v;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            if (j * 16 + lane == win_i) v[j] = -1.0f;
+        }
+    }
+
+    if (lane < 10) {
+        const float wsum = ((((best_v[0] + best_v[1]) + best_v[2]) + best_v[3]) + best_v[4])
+                         + ((((best_v[5] + best_v[6]) + best_v[7]) + best_v[8]) + best_v[9]);
+        const float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 0.0f;
+        topk_ids[(long)m * 10 + lane] = best_i[lane];
+        topk_w[(long)m * 10 + lane]   = bf16_to_f32(f32_to_bf16(best_v[lane] * inv_w));
+    }
+}
+
 inline void q4_hc_unpack8(const uint4 u, float* v) {
     v[0] = as_float((u.x & 0xFFFFu) << 16); v[1] = as_float(u.x & 0xFFFF0000u);
     v[2] = as_float((u.y & 0xFFFFu) << 16); v[3] = as_float(u.y & 0xFFFF0000u);
@@ -4767,8 +4842,11 @@ kernel void qwen4_gdn_conv_silu_prefill_bf16(
     #undef LOAD_HALO8
 
     if (cbase + 128 <= C) {
+        ushort8 rb = intel_sub_group_block_read_us8(raw_in + (long)(t_off + m0) * in_stride + cbase);
         for (int m = m0; m < m_end; ++m) {
-            ushort8 rb = intel_sub_group_block_read_us8(raw_in + (long)(t_off + m) * in_stride + cbase);
+            ushort8 rb_next = (m + 1 < m_end)
+                ? intel_sub_group_block_read_us8(raw_in + (long)(t_off + m + 1) * in_stride + cbase)
+                : rb;
             float x3[8], y[8];
             x3[0] = bf16_to_f32(rb.s0); x3[1] = bf16_to_f32(rb.s1);
             x3[2] = bf16_to_f32(rb.s2); x3[3] = bf16_to_f32(rb.s3);
@@ -4782,6 +4860,7 @@ kernel void qwen4_gdn_conv_silu_prefill_bf16(
             }
             ushort8 yb = intel_convert_bfloat168_as_ushort8((float8)(y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7]));
             intel_sub_group_block_write_us8(qkv_conv + (long)m * C + cbase, yb);
+            rb = rb_next;
         }
     } else {
         for (int m = m0; m < m_end; ++m) {

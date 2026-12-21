@@ -3513,6 +3513,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_router_e512_m8_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk10_e512_m8");
     no_m16_single_pass_ = env_switch("XE_NO_M16_SINGLE_PASS", false);
     k_router_gen_     = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_topk_from_logits_gen");
+    k_router_e512_k10_sg16_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_topk_e512_k10_sg16");
     k_lm_head_gemv_ = l0_.get_kernel(mod_ops_, "lm_head_bf16_gemv_softcap");
     k_ple_gate_norm_= l0_.get_kernel(mod_q4_, "qwen4_ple_gate_norm_bf16");
     k_ple_conv_add_ = l0_.get_kernel(mod_q4_, "qwen4_ple_dilated_conv_add_bf16");
@@ -7997,7 +7998,7 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                        d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out,
                        rs->dst, rs->err_flag, H, cfg_.top_k, M, rs->row0, rs->rows);
             if (rs->fused) *rs->fused = true;
-        } else if ((cfg_.top_k == 8 || cfg_.top_k == 10) && (H & 511) == 0 && k_moe_red_sh_inv_w_ != nullptr) {
+        } else if ((cfg_.top_k == 8 || (cfg_.top_k == 10 && !env_flag_on("XE_NO_MOE_RED_PRE_OPT"))) && (H & 511) == 0 && k_moe_red_sh_inv_w_ != nullptr) {
             l0_.launch(k_moe_red_sh_inv_w_, (uint32_t)(((size_t)M * (H >> 9) + 15) / 16), 1u, 1u, 256u, 1u, 1u,
                        d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k, M);
         } else {
@@ -8560,7 +8561,9 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
 // XE_WY_SUB sets the sub-range in tokens (rounded down to 64; below 64 = one launch).
 void Qwen4Engine::launch_gdn_wy(void* S_state, int M, int Hk, int Hv, int commit_flag) {
     static const int sub_env = [] { const char* e = std::getenv("XE_WY_SUB"); return e ? std::atoi(e) : -1; }();
-    const int sub_cfg = (sub_env >= 0) ? sub_env : ((Hv <= 16) ? 1024 : 256);
+    static const bool no_gdn_pre_opt = env_flag_on("XE_NO_GDN_PREFILL_OPT");
+    const int sub_cfg = (sub_env >= 0) ? sub_env
+                      : ((Hv <= 16) ? 1024 : ((!no_gdn_pre_opt && Hv <= 24) ? 512 : 256));
     // An uncommitted pass must leave S_state untouched, so it cannot be split.
     const int sub = (commit_flag && sub_cfg >= 64) ? (sub_cfg & ~63) : M;
     const size_t qkv_row = (size_t)2 * Hk * cfg_.gdn_k_head_dim + (size_t)Hv * cfg_.gdn_v_head_dim;
@@ -8593,9 +8596,11 @@ void Qwen4Engine::launch_gdn_wy_l2_pipe(const Q4LayerWeights& lw, int M, int Hk,
                                         int commit_flag, void* out_buf, int row0) {
     auto* positions = static_cast<int*>(d_positions_) + row0;
     // Track A3 Win B + L2-aware head scaling: keep d_wy_* inside L2 while filling Xe2 waves on sharded Hv <= 16.
-    // Hv <= 16 (TP2) -> 1024 tokens (~18 MiB, 2.0 waves, 4x fewer launches); Hv > 16 (1x) -> 256 tokens (~9 MiB L2-hot).
+    // Hv <= 16 (TP2) -> 1024 tokens (~18 MiB, 2.0 waves, 4x fewer launches); Hv <= 24 (180B TP2) -> 512 tokens (~14 MiB L2-hot, 2x fewer launches).
     static const int sub_env = [] { const char* e = std::getenv("XE_WY_SUB"); return e ? std::atoi(e) : -1; }();
-    const int sub_cfg = (sub_env >= 0) ? sub_env : ((Hv <= 16) ? 1024 : 256);
+    static const bool no_gdn_pre_opt = env_flag_on("XE_NO_GDN_PREFILL_OPT");
+    const int sub_cfg = (sub_env >= 0) ? sub_env
+                      : ((Hv <= 16) ? 1024 : ((!no_gdn_pre_opt && Hv <= 24) ? 512 : 256));
     const int sub = (commit_flag && sub_cfg >= 64) ? (sub_cfg & ~63) : M;
     const size_t o_row = (size_t)Hv * cfg_.gdn_v_head_dim;
     const int write_out = 1;
@@ -9743,11 +9748,17 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             }
         } else {
             // E <= 512, top_k <= 16: one 256-thread workgroup per token (Flash-Next E=512, top_k=10).
-            if (k_router_gen_ == nullptr) {
-                throw std::runtime_error("Fail-closed: checkpoint geometry (num_experts != 256 or top_k != 8) requires qwen4_router_topk_from_logits_gen, missing from the loaded kernel pack");
+            if (cfg_.num_experts == 512 && cfg_.top_k == 10 &&
+                !env_flag_on("XE_NO_ROUTER_TOPK_PRE_OPT") && k_router_e512_k10_sg16_ != nullptr) {
+                l0_.launch(k_router_e512_k10_sg16_, (uint32_t)((M + 15) / 16), 1, 1, 256, 1, 1,
+                           d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, M);
+            } else {
+                if (k_router_gen_ == nullptr) {
+                    throw std::runtime_error("Fail-closed: checkpoint geometry (num_experts != 256 or top_k != 8) requires qwen4_router_topk_from_logits_gen, missing from the loaded kernel pack");
+                }
+                l0_.launch(k_router_gen_, (uint32_t)M, 1, 1, 256, 1, 1,
+                           d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, cfg_.num_experts, cfg_.top_k);
             }
-            l0_.launch(k_router_gen_, (uint32_t)M, 1, 1, 256, 1, 1,
-                       d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_, cfg_.num_experts, cfg_.top_k);
             if (will_group && !(mc && M <= step_decode_rows_ && !fold_sh_cand)) {
                 l0_.launch(exl3_grp_m32 ? k_moe_group_m32_ : (m16_grp ? k_moe_group_m16_ : k_moe_group_m8_),
                            1, 1, 1, (uint32_t)gs, 1, 1, d_topk_ids_, d_moe_grp_, P, cfg_.num_experts, cfg_.top_k);
@@ -10392,8 +10403,8 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                        d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out,
                        rs->dst, rs->err_flag, H, cfg_.top_k, M, rs->row0, rs->rows);
             if (rs->fused) *rs->fused = true;
-        } else if (cfg_.top_k == 8 && (H & 511) == 0 && k_moe_red_sh_inv_w_ != nullptr) {
-            // Track 2: 16 sub-groups per work-group, each a contiguous 512-element chunk of the 9 rows of a
+        } else if ((cfg_.top_k == 8 || (cfg_.top_k == 10 && !env_flag_on("XE_NO_MOE_RED_PRE_OPT"))) && (H & 511) == 0 && k_moe_red_sh_inv_w_ != nullptr) {
+            // Track 2: 16 sub-groups per work-group, each a contiguous 512-element chunk of the routed+shared rows of a
             // token (flat over M * H / 512 chunks), same per-element accumulation order as the kernel below.
             l0_.launch(k_moe_red_sh_inv_w_, (uint32_t)(((size_t)M * (H >> 9) + 15) / 16), 1u, 1u, 256, 1, 1,
                        d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k, M);
@@ -13879,11 +13890,17 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     l0_.launch(k_router_from_lg_, (uint32_t)Mc, 1, 1, 16, 1, 1,
                                d_router_logits_, d_mixed_, lw.sh_gate_w, d_topk_ids_, topk_w_buf[(size_t)c], sh_gate_buf[(size_t)c], H);
                 } else {
-                    if (k_router_gen_ == nullptr) {
-                        throw std::runtime_error("Fail-closed: layer-major prefill of checkpoint geometry (num_experts != 256 or top_k != 8) requires qwen4_router_topk_from_logits_gen, missing from the loaded kernel pack");
+                    if (E == 512 && top_k == 10 &&
+                        !env_flag_on("XE_NO_ROUTER_TOPK_PRE_OPT") && k_router_e512_k10_sg16_ != nullptr) {
+                        l0_.launch(k_router_e512_k10_sg16_, (uint32_t)((Mc + 15) / 16), 1, 1, 256, 1, 1,
+                                   d_router_logits_, d_topk_ids_, topk_w_buf[(size_t)c], sh_gate_buf[(size_t)c], Mc);
+                    } else {
+                        if (k_router_gen_ == nullptr) {
+                            throw std::runtime_error("Fail-closed: layer-major prefill of checkpoint geometry (num_experts != 256 or top_k != 8) requires qwen4_router_topk_from_logits_gen, missing from the loaded kernel pack");
+                        }
+                        l0_.launch(k_router_gen_, (uint32_t)Mc, 1, 1, 256, 1, 1,
+                                   d_router_logits_, d_topk_ids_, topk_w_buf[(size_t)c], sh_gate_buf[(size_t)c], E, top_k);
                     }
-                    l0_.launch(k_router_gen_, (uint32_t)Mc, 1, 1, 256, 1, 1,
-                               d_router_logits_, d_topk_ids_, topk_w_buf[(size_t)c], sh_gate_buf[(size_t)c], E, top_k);
                 }
                 l0_.d2d(static_cast<int*>(d_lm_topk_ids_) + (size_t)c_off[(size_t)c] * top_k,
                         d_topk_ids_, (size_t)Mc * top_k * sizeof(int));
