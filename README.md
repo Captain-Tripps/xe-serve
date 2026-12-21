@@ -75,16 +75,16 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 
 ## Verified Performance (Real Sampling, `T > 0`)
 
-All figures below use real model-card sampling (`T > 0`, thinking on) and lossless speculative parity (`ndiff = 0`) per [`docs/RELEASE-CONDITIONS.md`](docs/RELEASE-CONDITIONS.md). We never publish greedy (`temp=0`) decode speeds as headlines. Browse live community results across Arc rigs on **[xecores.com/results](https://xecores.com/results)**, or check full tables and `4K` to `256K+` context curves in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`CHANGELOG.md`](CHANGELOG.md).
+All figures below use real model-card sampling (`T > 0`, thinking on); speculative paths are verified bit-exact (`ndiff = 0`) under greedy controls per [`docs/RELEASE-CONDITIONS.md`](docs/RELEASE-CONDITIONS.md). We never publish greedy (`temp=0`) decode speeds as headlines. Browse live community results across Arc rigs on **[xecores.com/results](https://xecores.com/results)**, or check full tables and `4K` to `256K+` context curves in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`CHANGELOG.md`](CHANGELOG.md).
 
 | Hardware | Provenance | Model & Quant | Real-Sampling Result |
 |---|---|---|---|
 | **1x Arc B570 (10 GB)** | `VRAM-cap sim on B70` (`9.2 GiB`, not native) | `Qwen4-35B-A3B` EXL3 `3.17` / `XeBit4.3` | `94.2` serial / `123.7` MTP-K2 (`EXL3 3.17` sim); `66.6–93.1 tok/s` 3-tier NVMe (`XeBit4.3`, `ndiff = 0`) |
 | **1x Arc B580 (12 GB)** | Native ([`#151`](https://github.com/SergiioB/xe-serve/issues/151), [`#148`](https://github.com/SergiioB/xe-serve/issues/148)) | `Qwen4-35B-A3B` EXL3 `3.65` / `XeBit4.3` | `83.0` serial, `108–120` MTP-K2/K3 + Vision (`EXL3 3.65`); `85.2` / `114.2` MTP-K2 (`XeBit4.3`) |
-| **1x Arc Pro B50 (16 GB)** | Native ([`#187`](https://github.com/SergiioB/xe-serve/issues/187), [`#175`](https://github.com/SergiioB/xe-serve/issues/175)) | `Qwen4-35B-A3B` EXL3 `3.65` / `4.17` | `81.2` MTP-K2, `101.0` DFlash-K7, `62.3 tok/s @ 512K` live (`EXL3 3.65` + `LM4`); `47.6` / `61.7` (`4.17`, Gen3 x8) |
+| **1x Arc Pro B50 (16 GB)** | Native ([`#187`](https://github.com/SergiioB/xe-serve/issues/187), [`#175`](https://github.com/SergiioB/xe-serve/issues/175)) | `Qwen4-35B-A3B` EXL3 `3.65` / `4.17` | `81.2` MTP-K2 / `101.0` DFlash-K7 warm decode, `62.3 tok/s @ 512K` live (`EXL3 3.65` + `LM4`); `47.6` / `61.7` (`4.17`, Gen3 x8) |
 | **1x Arc Pro B60 (24 GB)** | Native ([`#181`](https://github.com/SergiioB/xe-serve/issues/181), [`#133`](https://github.com/SergiioB/xe-serve/issues/133)) | `Qwen4-35B-A3B` EXL3 `4.17` | `97.9` serial, `142.6` MTP-K2, `287.0` at `C=8`, `p99 TBT` `137.5 -> 16.8 ms` (`--prefill-layer-slice 2`) |
 | **1x Arc Pro B65 / B70 (32 GB)** | Native (`v0.15.0`, [`#106`](https://github.com/SergiioB/xe-serve/issues/106), [`#165`](https://github.com/SergiioB/xe-serve/issues/165)) | `Qwen4-35B-A3B` EXL3 `4.17` / `XeBit4.9` | `125.1` serial, `219.4` MTP-K2, `298.2` DFlash-7, `562.9` at `C=16`; `1,048,320` (`1M`) live `k8v4` on B65 (`78.2 tok/s`) |
-| **2x Arc B580 / B60 / B70** | Native ([`#164`](https://github.com/SergiioB/xe-serve/issues/164), [`#132`](https://github.com/SergiioB/xe-serve/issues/132), `v0.16.1`) | `Qwen4`, `NemoChonk 95B`, `DeepSeek 748B` (`TP=2`) | `2x B580` `183.0` MTP-K3; `2x B60` `217.0 @ 256K`; `2x B70` `374.9` Glimpse v1, `NemoChonk 95B` `163–172` MTP-K3, `DeepSeek 748B` `21.1` |
+| **2x Arc B580 / B60 / B70** | Native ([`#164`](https://github.com/SergiioB/xe-serve/issues/164), [`#132`](https://github.com/SergiioB/xe-serve/issues/132), `v0.16.1`) | `Qwen4` / `NemoChonk 95B` (`--tp 2`), `DeepSeek 748B` (`--pp auto` / `--ep 2`) | `2x B580` `183.0` MTP-K3; `2x B60` `217.0 @ 256K`; `2x B70` `374.9` Glimpse v1, `NemoChonk 95B` `163–172` MTP-K3, `DeepSeek 748B` `21.1` |
 
 ---
 
@@ -119,7 +119,7 @@ If you run `xe-serve` on a B570, B580, Pro B50, Pro B60, Pro B65, Pro B65 Super,
 
 ```bash
 # Built-in benchmark against a running server (add --submit to upload to xecores.com)
-xe-serve bench --endpoint http://127.0.0.1:8000/v1 --kv-quant int8 --drafter mtp-k2 --effective-bpw 3.65 --concurrency c1,c4 --prompt-tokens 4096 --output-tokens 128
+xe-serve bench --endpoint http://127.0.0.1:8000/v1 --concurrency c1,c4 --prompt-tokens 4096 --output-tokens 128
 
 # Local multi-depth Markdown report for a GitHub issue (never auto-uploads)
 python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3 --profile quick --out hardware_report.md
