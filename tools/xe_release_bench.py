@@ -1349,6 +1349,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     is_glm53 = model_type.startswith(("glm5_next", "glm53"))
     is_nemochonk = model_type.startswith(("nemochonk", "mistral5", "mistral_large5"))
     is_muse_glimmer = model_type.startswith("muse_glimmer")
+    # Engines with a GDN S_state and the opt-in BF16 storage (XE_GDN_SSTATE): Qwen4 and the Qwen3.5/3.8 hybrids.
+    gdn_sstate_family = is_qwen4 or bool(model_info.get("is_qwen3_hybrid"))
     extra_tokens = (args.extra_args or "").split()
     extra_flags = {t.split("=", 1)[0] for t in extra_tokens}  # "--tp=2" is the flag "--tp"
     mtp_weights = getattr(args, "mtp_weights", "") or ""
@@ -1752,7 +1754,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     elif is_qwen4:
         scenarios["S4b_long_k8v4_1m"] = {"status": "unsupported", "note": "requires xe-serve v0.14.0+ (--kv-quant k8v4)"}
 
-    if is_qwen4 and caps["gdn_sstate_bf16"]:
+    if gdn_sstate_family and caps["gdn_sstate_bf16"]:
         print(f"[S4c] Long-context ({long_toks} tok) opt-in BF16 GDN S_state (2x less state VRAM)...", flush=True)
         s4_bf16s = run_cli_scenario(
             bin_path,
@@ -1766,7 +1768,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         scenarios["S4c_long_gdn_bf16_sstate"] = s4_bf16s
         print(f"      -> pre={s4_bf16s.get('prefill_tps_median')} tok/s | dec={s4_bf16s.get('decode_tps_median')} tok/s | VRAM={s4_bf16s.get('vram_allocated_gib')} GiB", flush=True)
-    elif is_qwen4:
+    elif gdn_sstate_family:
         scenarios["S4c_long_gdn_bf16_sstate"] = {"status": "unsupported", "note": "requires xe-serve v0.14.0+ (XE_GDN_SSTATE=bf16)"}
 
     # S5..S7: Concurrent serve, layer-sliced TBT, and prefix cache (standard / monster)

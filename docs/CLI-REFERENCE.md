@@ -333,7 +333,7 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_DSV41_TS_CALL` | DeepSeek-V4.1 profiling: `1` with `XE_SERVE_TS_PROFILE=1` prints GPU busy time, idle gaps and host prologue for each stage call |
 | `XE_SERVE_TS_MBU_GBPS` | With `XE_SERVE_TS_PROFILE=1`, set a positive reference bandwidth in decimal GB/s (`0` default, off). Prints [single-row projection weight bandwidth](EXL3-CONVERSION-GUIDE.md#projection-bandwidth), not hardware traffic counters. |
 | `XE_HC_G32` | Qwen4 INT8 group-32 Hyper-Connections (`1` default; set `0` on native Arc B580 to recover `~5%` MTP-K2 decode speed while keeping `ndiff = 0`) |
-| `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: Qwen4 recurrent state `60 → 30 MiB/slot` |
+| `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: GDN recurrent state stored as BF16 with the recurrence still FP32 (opt-in: the state is rounded to BF16 at every store). Qwen4 `60 → 30 MiB/slot`; Qwen3.5/3.8 hybrids too (Qwen3.8-27B: `144 → 72 MiB` resident, `-151 MB` state traffic per decode token). Any other value fails closed |
 | `XE_SERVE_RESIDENCY_KEY` | Enable [local model residency](#local-model-residency) for batched single-device Qwen4 serving |
 | `XE_API_KEY`, `XE_SERVE_API_KEY`; `XE_NO_UPDATE_CHECK`, `XE_SERVE_NO_UPDATE_CHECK`; `XE_COMPACT_THRESHOLD` | Auth key when `--api-key` is absent (`XE_API_KEY` wins); opt out of update checks (`DO_NOT_TRACK`, `CI` too); soft compaction threshold (`--compact-threshold`) |
 | `XE_VRAM_RESERVE_MB`, `XE_VRAM_CAP_GIB`, `XE_MOE_CACHE_SLOTS`, `XE_MOE_CACHE_POLICY`, `XE_MOE_HOST_GB`, `XE_NGRAM_RESIDENCY`, `XE_NGRAM_CACHE_MB` | Alternatives to the matching flags (prefer the flags) |
