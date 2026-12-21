@@ -26,8 +26,32 @@ struct Fake {
     std::function<void(Model::Span)> on_prefill;
     std::vector<Model::Span> layout_rows;
     std::vector<int> committed;
+    std::vector<int> slot_positions = std::vector<int>(32, 0);
+    std::vector<int> prefill_starts;
+    std::vector<int> prefill_slots;
+    int captures = 0, restores = 0, resets = 0;
     int token = 7;
     int chunk_limit() const { return 64; }
+    int slot_pos(int slot) const { return slot_positions.at((size_t)slot); }
+    void reset_slot_kv(int slot) {
+        slot_positions.at((size_t)slot) = 0;
+        ++resets;
+    }
+    Model::StagePrefixSnap capture_slot_prefix_snapshot(int slot) {
+        ++captures;
+        Model::StagePrefixSnap s;
+        s.cur_pos = slot_positions.at((size_t)slot);
+        s.has_dflash = true;
+        s.df_ctx_pos = s.cur_pos;
+        s.swa_rings.resize(1);
+        s.swa_rings[0].valid_rows = 1;
+        s.swa_rings[0].k_ring.assign(8, (uint8_t)slot);
+        return s;
+    }
+    void restore_slot_prefix_snapshot(int slot, const Model::StagePrefixSnap& snap) {
+        ++restores;
+        slot_positions.at((size_t)slot) = snap.cur_pos;
+    }
     Row row() const {
         Row r{};
         r.count = 1;
@@ -35,9 +59,12 @@ struct Fake {
         return r;
     }
     void prefill_batch(Model::Span part, const std::vector<int>&, int total, std::vector<Row>& out,
-                       const xe2::MuseGlimmerVisionContext* vision) {
+                       const xe2::MuseGlimmerVisionContext* vision, bool /*capture_dflash_full*/ = false) {
+        prefill_starts.push_back(part.position);
+        prefill_slots.push_back(part.slot);
         if (on_vision) on_vision(vision);
         if (on_prefill) on_prefill(part);
+        slot_positions.at((size_t)part.slot) = part.position + part.rows;
         if (part.position + part.rows == total) out.assign(1, row());
     }
     void propose_batch(const std::vector<Model::Proposal>& proposals) {
@@ -50,8 +77,10 @@ struct Fake {
     }
     void commit_batch(const std::vector<int>& counts) {
         assert(counts.size() == layout_rows.size());
-        for (size_t i = 0; i < counts.size(); ++i)
+        for (size_t i = 0; i < counts.size(); ++i) {
             assert(counts[i] >= 0 && counts[i] <= layout_rows[i].rows);
+            slot_positions.at((size_t)layout_rows[i].slot) += counts[i];
+        }
         committed = counts;
     }
 };
@@ -739,4 +768,78 @@ int main() {
     int emitted = 0;
     auto stats = eos.consume([&](int t, auto*) { ++emitted; return t == 7; }, [](bool) {});
     assert(emitted == 1 && stats.completion_tokens == 2 && reported == 3);
+
+    // Per-slot lineage prefix cache: live hit, slot affinity, checkpoint restore, and vision isolation.
+    {
+        Fake m;
+        HttpServerConfig cfg;
+        cfg.max_concurrent = 2;
+        cfg.max_seq = 4096;
+        xe2::muse_batch::PrefixCacheOptions pc;
+        pc.enabled = true;
+        pc.total_budget_bytes = 4096; // enough for Fake snapshots (8 B each)
+        pc.think_open_id = 99;
+        xe2::muse_batch::run(m, cfg, {}, 0, false, [&](auto submit) {
+            // Conv A turn 1: lands on slot 0 (16 tokens, ends with think_open_id=99 -> pre_think snapshot at 15).
+            GenerateRequest a1;
+            a1.prompt_ids.assign(16, 10);
+            a1.prompt_ids.back() = 99;
+            a1.max_tokens = 2;
+            auto st_a1 = submit(a1, emit);
+            assert(st_a1.cached_tokens == 0 && st_a1.prefill_tokens == 16);
+            assert(m.captures >= 1);
+
+            // Conv B turn 1 (concurrent-free slot 1): distinct tokens -> lands on slot 1, does not evict slot 0.
+            GenerateRequest b1;
+            b1.prompt_ids.assign(20, 20);
+            b1.max_tokens = 2;
+            auto st_b1 = submit(b1, emit);
+            assert(st_b1.cached_tokens == 0 && st_b1.prefill_tokens == 20);
+            assert(m.prefill_slots.back() == 1);
+
+            // Conv A turn 2: strips trailing <think> (diverges at pos 15) -> slot affinity picks slot 0 & restores snapshot!
+            GenerateRequest a2;
+            a2.prompt_ids.assign(15, 10);
+            a2.prompt_ids.push_back(30);
+            a2.prompt_ids.push_back(31);
+            a2.max_tokens = 1;
+            auto st_a2 = submit(a2, emit);
+            assert(st_a2.cached_tokens == 15 && st_a2.prefill_tokens == 2);
+            assert(m.restores >= 1 && m.prefill_slots.back() == 0);
+
+            // Conv A turn 3: exact live extension of a2's prompt -> 0 restores, live VRAM hit!
+            const int prev_restores = m.restores;
+            GenerateRequest a3;
+            a3.prompt_ids = a2.prompt_ids;
+            a3.prompt_ids.push_back(32);
+            a3.max_tokens = 1;
+            auto st_a3 = submit(a3, emit);
+            assert(st_a3.cached_tokens == (int)a2.prompt_ids.size() && st_a3.prefill_tokens == 1);
+            assert(m.restores == prev_restores && m.prefill_slots.back() == 0);
+
+            // Conv B turn 2: live extension of b1 (slot 1 held b1; slot 0 now holds a3) -> picks slot 1!
+            GenerateRequest b2;
+            b2.prompt_ids = b1.prompt_ids;
+            b2.prompt_ids.push_back(21);
+            b2.max_tokens = 1;
+            auto st_b2 = submit(b2, emit);
+            assert(st_b2.cached_tokens == (int)b1.prompt_ids.size() && st_b2.prefill_tokens == 1);
+            assert(m.prefill_slots.back() == 1);
+
+            // Vision turn picks slot with smallest held_tokens (slot 0: 18 vs slot 1: 21) and invalidates only that slot.
+            auto vis = image_request(1);
+            auto st_v = submit(vis, emit);
+            assert(st_v.cached_tokens == 0);
+            assert(m.prefill_slots.back() == 0);
+
+            // Slot 1's cached Conv B turn 3 is untouched!
+            GenerateRequest b3;
+            b3.prompt_ids = b2.prompt_ids;
+            b3.prompt_ids.push_back(22);
+            b3.max_tokens = 1;
+            auto st_b3 = submit(b3, emit);
+            assert(st_b3.cached_tokens == (int)b2.prompt_ids.size() && m.prefill_slots.back() == 1);
+            return 0;
+        }, xe2::muse_batch::NoEvents{}, pc);
+    }
 }
