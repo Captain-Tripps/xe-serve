@@ -8475,6 +8475,31 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
     if (offload_phase != 2) {
     // 2. Shared expert (Wave 3B: pre-rotate X ONCE for BOTH sh_gate_up AND routed MoE when M <= moe_dec_max!)
     //    An int8_had128 shared expert reuses that rotation (same signs, same K); int8_g128 never takes one.
+    const int I_shared = lw.sh_down.K;
+    const bool has_sh_down_lora = lw.lora_scale != 0.0f &&
+                                  lw.lora[(size_t)qwen4_lora_module_index(Qwen4LoraModule::SharedDownProj)].active();
+    const bool has_sh_gu_lora = lw.lora_scale != 0.0f &&
+                                (lw.lora[(size_t)qwen4_lora_module_index(Qwen4LoraModule::SharedGateProj)].active() ||
+                                 lw.lora[(size_t)qwen4_lora_module_index(Qwen4LoraModule::SharedUpProj)].active());
+    const size_t sh_fused_begin = l0_.ts_cursor_;
+    const bool sh_fused_ok = !has_sh_gu_lora && !has_sh_down_lora &&
+                             M <= kMaxSingleVerifyM &&
+                             lw.sh_gate_up.is_exl3 && lw.sh_gate_up.exl3_parts.size() == 2 &&
+                             lw.sh_down.is_exl3 && lw.sh_down.exl3_parts.size() == 1 &&
+                             exl3_sh_fused_b8_launch(l0_, exl3_sk_,
+                                                     lw.sh_gate_up.exl3_parts[0], lw.sh_gate_up.exl3_parts[1],
+                                                     lw.sh_down.exl3_parts[0], x, d_sh_out_, M, /*apply_h128=*/1);
+    if (sh_fused_ok) {
+        if (M == 1 && l0_.ts_mbu_active()) {
+            const auto& p0 = lw.sh_gate_up.exl3_parts[0];
+            const auto& p1 = lw.sh_gate_up.exl3_parts[1];
+            const auto& pd = lw.sh_down.exl3_parts[0];
+            const size_t bytes = exl3_weight_bytes(p0.K, p0.N, p0.bits2) +
+                                 exl3_weight_bytes(p1.K, p1.N, p1.bits2) +
+                                 exl3_weight_bytes(pd.K, pd.N, pd.bits2);
+            l0_.ts_mbu_.push_back({sh_fused_begin, l0_.ts_cursor_, q4_ts_layer(layers_, lw) + ".shared.fused.exl3", bytes});
+        }
+    } else {
     void* shared_x_rot = nullptr;
     if (M <= moe_dec_max && (eg.bits == 4 || eg.bits == 3)) {
         if (!x_rot_ready) l0_.launch(k_fwht128_bf16_, (uint32_t)(eg.K / 128), (uint32_t)M, 1, 16, 1, 1,
@@ -8505,9 +8530,6 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         pre_gathered_i8 = true;
     }
 
-    const int I_shared = lw.sh_down.K;
-    const bool has_sh_down_lora = lw.lora_scale != 0.0f &&
-                                  lw.lora[(size_t)qwen4_lora_module_index(Qwen4LoraModule::SharedDownProj)].active();
     if (!has_sh_down_lora && q4_is_i8_tier(lw.sh_down) && lw.sh_down.had_block == 128 && (I_shared & 127) == 0 && k_i8_silu_had_) {
         void* shd_signs = lw.sh_down.signs ? lw.sh_down.signs : signs_by_k_.at(lw.sh_down.K);
         // Live B70 A/B: fused SiLU+Had128 row decode regressed M=1 (-3.2 tok/s); opt-in XE_SILU_ROW_FUSE=1.
@@ -8538,6 +8560,7 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         launch_linear(lw.sh_down, d_sh_act_, d_sh_out_, M, nullptr, exact_m1);
     }
     launch_lora_shared_down(lw, d_sh_out_, M);
+    } // !sh_fused_ok
     if (offload_phase == 1) {
         l0_.ccs_barrier_signal(offload_ev_sh_[lw.moe_layer & 1]);
         return;
@@ -13837,7 +13860,7 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                            q4_is_vnni_hc_i8(layers_[layer_begin_].attn_hc.up_proj) &&
                            ((cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256) ||
                             (cfg_.hidden_size == 2560 && cfg_.hc_lowrank == 320 && use_w8a16_hc_)));
-    static const bool force_fused_ar_m8   = env_flag_on("XE_TP_FUSED_AR_M8");
+    static const bool force_fused_ar_m8   = env_switch("XE_TP_FUSED_AR_M8", true);
     static const bool force_host_fused_ar = env_switch("XE_TP_HOST_FUSED_AR", false);
     static const bool no_host_fused_m8    = (std::getenv("XE_TP_HOST_FUSED_AR") != nullptr && !force_host_fused_ar);
     // P2P fused AR uses WG(0,0) for all M rows (optimal at M=1).

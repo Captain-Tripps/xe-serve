@@ -72,6 +72,13 @@ int main() {
     CHECK(exl3_rot_asum_n_part(6144) == 48, "K=6144 n_part=%d expected 48", exl3_rot_asum_n_part(6144));
     CHECK(exl3_rot_asum_n_part(8192) == 48, "K=8192 n_part=%d expected 48", exl3_rot_asum_n_part(8192));
     CHECK(exl3_rot_asum_n_part(128)  == 1,  "K=128 n_part=%d expected 1", exl3_rot_asum_n_part(128));
+    // Paired Split-K shared-expert planner (exl3_sh_b8_sk): 180B TP=2 shards (N=256/384, K=2560) pick SK=5.
+    CHECK(exl3_sh_b8_sk(256, 2560, 64) == 5, "TP=2 shared N=256 K=2560 B70: sk=%d expected 5", exl3_sh_b8_sk(256, 2560, 64));
+    CHECK(exl3_sh_b8_sk(384, 2560, 64) == 5, "TP=2 shared N=384 K=2560 B70: sk=%d expected 5", exl3_sh_b8_sk(384, 2560, 64));
+    CHECK(exl3_sh_b8_sk(256, 2560, 40) == 5, "TP=2 shared N=256 K=2560 B60: sk=%d expected 5", exl3_sh_b8_sk(256, 2560, 40));
+    CHECK(exl3_sh_b8_sk(384, 2560, 40) == 5, "TP=2 shared N=384 K=2560 B60: sk=%d expected 5", exl3_sh_b8_sk(384, 2560, 40));
+    CHECK(exl3_sh_b8_sk(2048, 2560, 64) == 0, "wide pair N=2048 should not split: sk=%d", exl3_sh_b8_sk(2048, 2560, 64));
+    CHECK(exl3_sh_b8_sk(256, 512, 64) == 0, "short K=512 should not split: sk=%d", exl3_sh_b8_sk(256, 512, 64));
     std::printf("test_exl3_dec_sk_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
