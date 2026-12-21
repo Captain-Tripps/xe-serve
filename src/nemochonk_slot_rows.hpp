@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -106,14 +107,76 @@ inline int nc_slot_scratch_rows(int prefill_step, int mtp_catchup_rows, int step
     return r;
 }
 
-// Device memory a slot-mode load keeps free after the experts. The serial reserve `serial_reserve` covers the scratch
-// growth of later prefills; with the scratch already allocated (`presized` bytes) only the rest remains, but never less
-// than the driver margin plus `rest_floor` for the buffers allocated after the experts (TP all-reduce slots, staging).
-inline uint64_t nc_slot_vram_reserve(uint64_t serial_reserve, uint64_t presized, uint64_t driver_margin,
-                                     uint64_t rest_floor) {
-    const uint64_t floor = driver_margin + rest_floor;
-    const uint64_t left = serial_reserve > presized ? serial_reserve - presized : 0;
-    return left > floor ? left : floor;
+// Device bytes a slot-mode load still allocates after the routed experts are sized, with every expert resident: one
+// int32 slot map of `num_experts` per MoE layer (MTP's included), the peer buffers of --tp 2 / --ep (two all-reduce
+// slots of `ar_rows` rows, the INT8 pack buffer, flags, sync word and the two peer tables) and the 64-byte position
+// buffer. The scratch and the whole KV memory are taken before the experts, so no request allocates afterwards.
+inline uint64_t nc_slot_after_experts_bytes(int moe_layers, int num_experts, bool peer_bufs, int dim, int latent,
+                                            int ar_rows) {
+    uint64_t b = (uint64_t)moe_layers * (uint64_t)num_experts * sizeof(int32_t) + 64;
+    if (peer_bufs) {
+        const uint64_t row_b = ((uint64_t)dim * 2 > (uint64_t)latent * 4) ? (uint64_t)dim * 2 : (uint64_t)latent * 4;
+        const uint64_t wide = (uint64_t)(dim > latent ? dim : latent);
+        const uint64_t pack = ((((uint64_t)ar_rows * wide) + 15ULL) & ~15ULL) + (uint64_t)ar_rows * sizeof(float);
+        b += 2ULL * (uint64_t)ar_rows * row_b + pack + 64 + 256 + 2 * sizeof(uint64_t) + 2 * sizeof(uint64_t);
+    }
+    return b;
+}
+
+// Device memory a slot-mode load keeps free after the experts: the driver margin (--vram-reserve-mb /
+// XE_VRAM_RESERVE_MB, which L0Runtime also enforces on every allocation) plus any extra reserve, each counted once, plus
+// what the load allocates after the experts. The scratch is already allocated, so no scratch term remains.
+inline uint64_t nc_slot_vram_reserve(uint64_t driver_margin, uint64_t after_experts) {
+    return driver_margin + after_experts;
+}
+
+// KV memory of one slot: every KV array of the slot (FP8 / BF16 KV rows, indexer keys, key scales of every DSA layer
+// and of MTP) in one virtual range, so that the range rounds up to whole pages once instead of once per array. The range
+// is cut in blocks of kNcKvBlockTokens tokens; inside a block each array keeps its rows contiguous. Row `pos` of array
+// `a` is at off[a] + (pos >> kNcKvBlockShift) * block + (pos % kNcKvBlockTokens) * row[a] (nc_kv_off in
+// kernels/nemochonk_ops.cl). An array of its own ([max_seq, row]) is the same formula with block = kNcKvBlockTokens * row.
+inline constexpr int kNcKvBlockShift = 7;  // NC_KV_BLK_SHIFT in kernels/nemochonk_ops.cl
+inline constexpr int kNcKvBlockTokens = 1 << kNcKvBlockShift;
+
+struct NcKvLayout {
+    std::vector<uint64_t> row;  // bytes per token of each array (0 = the array does not exist)
+    std::vector<uint64_t> off;  // byte offset of each array inside a block
+    uint64_t block = 0;         // bytes of one block (all arrays, kNcKvBlockTokens tokens)
+    uint64_t row_sum() const { return block / (uint64_t)kNcKvBlockTokens; }
+    // Bytes from the start of the range that hold tokens [0, tokens) of every array.
+    uint64_t bytes_for(int tokens) const {
+        return tokens <= 0 ? 0 : ((uint64_t)tokens + kNcKvBlockTokens - 1) / kNcKvBlockTokens * block;
+    }
+};
+
+// Rows must be multiples of 4 bytes, so that every array of every block starts 512-byte aligned (the kernels read
+// 16-byte vectors); block must stay below 4 GiB (a 32-bit kernel argument). Throws otherwise (fail-closed).
+inline NcKvLayout nc_kv_layout(const std::vector<uint64_t>& rows) {
+    NcKvLayout l;
+    l.row = rows;
+    for (uint64_t r : rows) {
+        if (r % 4 != 0) throw std::runtime_error("NemoChonk: a KV row of the slots' layout is not a multiple of 4 bytes");
+        l.off.push_back(l.block);
+        l.block += r * (uint64_t)kNcKvBlockTokens;
+    }
+    if (l.block >= (1ULL << 32)) throw std::runtime_error("NemoChonk: the slots' KV block exceeds 4 GiB");
+    return l;
+}
+
+// Byte offset of row `pos` of an array in a range laid out in blocks (the kernels' nc_kv_off).
+inline uint64_t nc_kv_off(int pos, uint64_t block, uint64_t row) {
+    return (uint64_t)(pos >> kNcKvBlockShift) * block + (uint64_t)(pos & (kNcKvBlockTokens - 1)) * row;
+}
+
+// Physical memory of the slots' KV pool: `pool_tokens` tokens of every array shared by all slots, plus per slot one block
+// and one page, the most a slot's range can round up (so `pool_tokens` tokens always fit, however they are spread).
+inline uint64_t nc_kv_pool_bytes(uint64_t pool_tokens, const NcKvLayout& l, int slots, uint64_t page) {
+    return pool_tokens * l.row_sum() + (uint64_t)slots * (l.block + page);
+}
+
+// Pages that hold `tokens` tokens of one slot's range.
+inline uint64_t nc_kv_slot_pages(const NcKvLayout& l, int tokens, uint64_t page) {
+    return (l.bytes_for(tokens) + page - 1) / page;
 }
 
 // Grows the KV memory of one slot on every rank before a parallel forward. `fits(rank)` maps the memory on that rank

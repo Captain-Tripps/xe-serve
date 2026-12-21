@@ -4498,6 +4498,16 @@ kernel void nc_ep2_latent_sum_rmsnorm_bf16(
 // 5. DSA Sparse MQA (head_dim=256, n_kv_heads=1, NoPE) + 528B FP8 KV Cache + FP8 Lightning Indexer
 // ------------------------------------------------------------------------------------------------------------
 
+// Every KV array (FP8 / BF16 KV rows, indexer keys, key scales) is addressed in blocks of 128 rows: row `pos` lives at
+// (pos >> 7) * blk + (pos & 127) * row bytes. An array of its own ([max_seq, row]) passes blk = 128 * row, which is
+// pos * row; the slots' KV memory groups every array of a slot in one range (blk = the bytes of all its arrays per
+// 128 tokens), so that the range rounds to whole pages once. Only the address changes; no value does.
+#define NC_KV_BLK_SHIFT 7
+inline long nc_kv_off(const int pos, const uint blk, const uint row) {
+    return (long)((ulong)(uint)(pos >> NC_KV_BLK_SHIFT) * (ulong)blk +
+                  (ulong)((uint)(pos & ((1 << NC_KV_BLK_SHIFT) - 1)) * row));
+}
+
 // Store M tokens of K[M,256] and V[M,256] into 528-byte FP8 rows:
 //   [K_fp8(256B) | V_fp8(256B) | 4 x FP32 pow2_ceil scales (1 per 128 elems)]
 // Grid: (M, 4, 1), Local: (128, 1, 1)  [group_id(1) = 0:K0, 1:K1, 2:V0, 3:V1]
@@ -4508,7 +4518,8 @@ kernel void nc_dsa_kv_store_fp8(
     global const ushort* restrict v_bf16,    // [M, v_stride] (V at col v_off)
     global uchar*        restrict kv_cache,  // [max_seq, 528]
     const int start_pos, const int k_stride, const int k_off, const int v_stride, const int v_off,
-    global const int*    restrict pos_ptr
+    global const int*    restrict pos_ptr,
+    const uint kv_blk                        // bytes per 128-row block (128 * 528 for an array of its own)
 ) {
     const int sp = (pos_ptr[0] >= 0) ? pos_ptr[0] : start_pos;
     const int m = (int)get_group_id(0);
@@ -4531,7 +4542,7 @@ kernel void nc_dsa_kv_store_fp8(
     float scale = nc_pow2_ceil(amax * (1.0f / 448.0f));
     float inv = (scale == 0.0f) ? 0.0f : (1.0f / scale);
 
-    global uchar* row = kv_cache + (long)(sp + m) * 528L;
+    global uchar* row = kv_cache + nc_kv_off(sp + m, kv_blk, 528u);
     row[grp * 128 + tid] = nc_f_to_e4m3(x * inv);
     if (tid == 0) {
         global float* scales = (global float*)(row + 512);
@@ -4550,7 +4561,7 @@ kernel void nc_dsa_kv_store_fp8_slots(
     global const ulong*  restrict kv_tab,    // [n_slots] -> slot KV [max_seq, 528]
     global const int*    restrict row_slot,  // [M]
     global const int*    restrict row_pos,   // [M] absolute position of the row inside its session
-    const int max_seq, const int k_stride, const int k_off, const int v_stride, const int v_off
+    const int max_seq, const int k_stride, const int k_off, const int v_stride, const int v_off, const uint kv_blk
 ) {
     const int m = (int)get_group_id(0);
     const int grp = (int)get_group_id(1); // 0..3
@@ -4575,7 +4586,7 @@ kernel void nc_dsa_kv_store_fp8_slots(
     float scale = nc_pow2_ceil(amax * (1.0f / 448.0f));
     float inv = (scale == 0.0f) ? 0.0f : (1.0f / scale);
 
-    global uchar* row = (global uchar*)kv_tab[max(slot, 0)] + (long)pos * 528L;
+    global uchar* row = (global uchar*)kv_tab[max(slot, 0)] + nc_kv_off(pos, kv_blk, 528u);
     row[grp * 128 + tid] = nc_f_to_e4m3(x * inv);
     if (tid == 0) {
         global float* scales = (global float*)(row + 512);
@@ -4592,12 +4603,13 @@ kernel void nc_dsa_kv_store_bf16(
     global const ushort* restrict v_bf16,
     global ushort*       restrict kv_cache, // [max_seq, 512]
     const int start_pos, const int k_stride, const int k_off, const int v_stride, const int v_off,
-    global const int*    restrict pos_ptr
+    global const int*    restrict pos_ptr,
+    const uint kv_blk
 ) {
     const int sp = (pos_ptr[0] >= 0) ? pos_ptr[0] : start_pos;
     const int m = (int)get_group_id(0);
     const int tid = (int)get_local_id(0);
-    global ushort* row = kv_cache + (long)(sp + m) * 512L;
+    global ushort* row = (global ushort*)((global uchar*)kv_cache + nc_kv_off(sp + m, kv_blk, 1024u));
     row[tid]       = k_bf16[(long)m * k_stride + k_off + tid];
     row[256 + tid] = v_bf16[(long)m * v_stride + v_off + tid];
 }
@@ -4613,7 +4625,8 @@ kernel void nc_dsa_idx_k_store_fp8(
     global uchar*        restrict k_fp8,    // [max_seq, 128]
     global float*        restrict k_scale,  // [max_seq]
     const int start_pos, const int k_stride, const float eps,
-    global const int*    restrict pos_ptr
+    global const int*    restrict pos_ptr,
+    const uint k_blk, const uint sc_blk
 ) {
     const int sp = (pos_ptr[0] >= 0) ? pos_ptr[0] : start_pos;
     const int m = (int)get_group_id(0);
@@ -4650,8 +4663,8 @@ kernel void nc_dsa_idx_k_store_fp8(
     float scale = nc_pow2_ceil(amax * (1.0f / 448.0f));
     float inv = (scale == 0.0f) ? 0.0f : (1.0f / scale);
 
-    k_fp8[(long)(sp + m) * 128 + tid] = nc_f_to_e4m3(normed * inv);
-    if (tid == 0) k_scale[sp + m] = scale;
+    k_fp8[nc_kv_off(sp + m, k_blk, 128u) + tid] = nc_f_to_e4m3(normed * inv);
+    if (tid == 0) *(global float*)((global uchar*)k_scale + nc_kv_off(sp + m, sc_blk, 4u)) = scale;
 }
 
 // Multi-slot fused DSA Indexer K LayerNorm(128) + FP8 quantize + store. Same arithmetic as nc_dsa_idx_k_store_fp8
@@ -4667,13 +4680,14 @@ kernel void nc_dsa_idx_k_store_fp8_slots(
     global const ulong*  restrict idxsc_tab,    // [n_slots] -> slot indexer key scales [max_seq] FP32
     global const int*    restrict row_slot,     // [M]
     global const int*    restrict row_pos,      // [M]
-    const int max_seq, const int k_stride, const float eps
+    const int max_seq, const int k_stride, const float eps,
+    const uint k_blk, const uint sc_blk
 ) {
     const int m = (int)get_group_id(0);
     const int tid = (int)get_local_id(0);
     const int slot = row_slot[m];
     if (slot < 0 || row_pos[m] < 0 || row_pos[m] >= max_seq) return;  // padding row / defence in depth
-    const long dst = row_pos[m];
+    const int dst = row_pos[m];
     global uchar* k_fp8_pool = (global uchar*)idxk_tab[max(slot, 0)];
     global float* k_scale_pool = (global float*)idxsc_tab[max(slot, 0)];
     float x = nc_bf2f(k_raw[(long)m * k_stride + tid]);
@@ -4708,8 +4722,8 @@ kernel void nc_dsa_idx_k_store_fp8_slots(
     float scale = nc_pow2_ceil(amax * (1.0f / 448.0f));
     float inv = (scale == 0.0f) ? 0.0f : (1.0f / scale);
 
-    k_fp8_pool[dst * 128 + tid] = nc_f_to_e4m3(normed * inv);
-    if (tid == 0) k_scale_pool[dst] = scale;
+    k_fp8_pool[nc_kv_off(dst, k_blk, 128u) + tid] = nc_f_to_e4m3(normed * inv);
+    if (tid == 0) *(global float*)((global uchar*)k_scale_pool + nc_kv_off(dst, sc_blk, 4u)) = scale;
 }
 
 // Quantize DSA Indexer Q[M, n_idx_heads, 128] -> FP8 + fold q_scale * weights_scale into w_scaled[M, n_idx_heads].
@@ -4758,7 +4772,8 @@ kernel void nc_dsa_idx_score_fp8(
     global const float* restrict k_scale,   // [max_seq]
     global float*       restrict scores,    // [M, seq_len]
     const int start_pos, const int seq_len, const int n_idx_heads,
-    global const int*   restrict pos_ptr
+    global const int*   restrict pos_ptr,
+    const uint k_blk, const uint sc_blk
 ) {
     const int sp = (pos_ptr[0] >= 0) ? pos_ptr[0] : start_pos;
     const int sl = (pos_ptr[0] >= 0) ? pos_ptr[1] : seq_len;
@@ -4798,7 +4813,7 @@ kernel void nc_dsa_idx_score_fp8(
                 if (lane == 0) s_dst[s] = -INFINITY;
                 continue;
             }
-            const uint2 kv = *(global const uint2*)(k_fp8 + (long)s * 128L + lane * 8);
+            const uint2 kv = *(global const uint2*)(k_fp8 + nc_kv_off(s, k_blk, 128u) + lane * 8);
             const float8 kf = nc_e4m3_u32x2_to_f8(kv.x, kv.y);
             float d0 = sub_group_reduce_add(q0.s0*kf.s0 + q0.s1*kf.s1 + q0.s2*kf.s2 + q0.s3*kf.s3
                                           + q0.s4*kf.s4 + q0.s5*kf.s5 + q0.s6*kf.s6 + q0.s7*kf.s7);
@@ -4811,7 +4826,7 @@ kernel void nc_dsa_idx_score_fp8(
             if (lane == 0) {
                 float total = (d0 > 0.0f ? w0 * d0 : 0.0f) + (d1 > 0.0f ? w1 * d1 : 0.0f)
                             + (d2 > 0.0f ? w2 * d2 : 0.0f) + (d3 > 0.0f ? w3 * d3 : 0.0f);
-                s_dst[s] = total * (k_scale[s] * 65536.0f);
+                s_dst[s] = total * (*(global const float*)((global const uchar*)k_scale + nc_kv_off(s, sc_blk, 4u)) * 65536.0f);
             }
         }
         return;
@@ -4822,7 +4837,7 @@ kernel void nc_dsa_idx_score_fp8(
             if (lane == 0) s_dst[s] = -INFINITY;
             continue;
         }
-        uchar8 kv = vload8(0, k_fp8 + (long)s * 128L + lane * 8);
+        uchar8 kv = vload8(0, k_fp8 + nc_kv_off(s, k_blk, 128u) + lane * 8);
         float8 kf = (float8)(nc_e4m3_raw(kv.s0), nc_e4m3_raw(kv.s1), nc_e4m3_raw(kv.s2), nc_e4m3_raw(kv.s3),
                              nc_e4m3_raw(kv.s4), nc_e4m3_raw(kv.s5), nc_e4m3_raw(kv.s6), nc_e4m3_raw(kv.s7));
         float total = 0.0f;
@@ -4835,7 +4850,7 @@ kernel void nc_dsa_idx_score_fp8(
             float hd = sub_group_reduce_add(d);
             if (hd > 0.0f) total += w_scaled[(long)m * n_idx_heads + h] * hd;
         }
-        if (lane == 0) s_dst[s] = total * (k_scale[s] * 65536.0f);
+        if (lane == 0) s_dst[s] = total * (*(global const float*)((global const uchar*)k_scale + nc_kv_off(s, sc_blk, 4u)) * 65536.0f);
     }
 }
 
@@ -4852,7 +4867,7 @@ kernel void nc_dsa_idx_score_fp8_slots(
     global float*       restrict scores,       // [M, score_stride]
     global const int*   restrict row_slot,     // [M] (< 0 = padding)
     global const int*   restrict row_pos,      // [M] position of the row's token inside its session
-    const int score_stride, const int n_idx_heads
+    const int score_stride, const int n_idx_heads, const uint k_blk, const uint sc_blk
 ) {
     const int m = (int)get_group_id(1);
     const int slot = row_slot[m];
@@ -4895,7 +4910,7 @@ kernel void nc_dsa_idx_score_fp8_slots(
                 if (lane == 0) s_dst[s] = -INFINITY;
                 continue;
             }
-            const uint2 kv = *(global const uint2*)(k_fp8 + (long)s * 128L + lane * 8);
+            const uint2 kv = *(global const uint2*)(k_fp8 + nc_kv_off(s, k_blk, 128u) + lane * 8);
             const float8 kf = nc_e4m3_u32x2_to_f8(kv.x, kv.y);
             float d0 = sub_group_reduce_add(q0.s0*kf.s0 + q0.s1*kf.s1 + q0.s2*kf.s2 + q0.s3*kf.s3
                                           + q0.s4*kf.s4 + q0.s5*kf.s5 + q0.s6*kf.s6 + q0.s7*kf.s7);
@@ -4908,7 +4923,7 @@ kernel void nc_dsa_idx_score_fp8_slots(
             if (lane == 0) {
                 float total = (d0 > 0.0f ? w0 * d0 : 0.0f) + (d1 > 0.0f ? w1 * d1 : 0.0f)
                             + (d2 > 0.0f ? w2 * d2 : 0.0f) + (d3 > 0.0f ? w3 * d3 : 0.0f);
-                s_dst[s] = total * (k_scale[s] * 65536.0f);
+                s_dst[s] = total * (*(global const float*)((global const uchar*)k_scale + nc_kv_off(s, sc_blk, 4u)) * 65536.0f);
             }
         }
         return;
@@ -4919,7 +4934,7 @@ kernel void nc_dsa_idx_score_fp8_slots(
             if (lane == 0) s_dst[s] = -INFINITY;
             continue;
         }
-        uchar8 kv = vload8(0, k_fp8 + (long)s * 128L + lane * 8);
+        uchar8 kv = vload8(0, k_fp8 + nc_kv_off(s, k_blk, 128u) + lane * 8);
         float8 kf = (float8)(nc_e4m3_raw(kv.s0), nc_e4m3_raw(kv.s1), nc_e4m3_raw(kv.s2), nc_e4m3_raw(kv.s3),
                              nc_e4m3_raw(kv.s4), nc_e4m3_raw(kv.s5), nc_e4m3_raw(kv.s6), nc_e4m3_raw(kv.s7));
         float total = 0.0f;
@@ -4932,7 +4947,7 @@ kernel void nc_dsa_idx_score_fp8_slots(
             float hd = sub_group_reduce_add(d);
             if (hd > 0.0f) total += w_scaled[(long)m * n_idx_heads + h] * hd;
         }
-        if (lane == 0) s_dst[s] = total * (k_scale[s] * 65536.0f);
+        if (lane == 0) s_dst[s] = total * (*(global const float*)((global const uchar*)k_scale + nc_kv_off(s, sc_blk, 4u)) * 65536.0f);
     }
 }
 
@@ -4959,7 +4974,7 @@ kernel void nc_dsa_idx_score_fp8_xmx(
     global const uchar* restrict k_fp8,     // [max_seq, 128]
     global const float* restrict k_scale,   // [max_seq]
     global float*       restrict scores,    // [M, seq_len]
-    const int M, const int start_pos, const int seq_len, const int n_idx_heads
+    const int M, const int start_pos, const int seq_len, const int n_idx_heads, const uint k_blk, const uint sc_blk
 ) {
     const int wg_s0 = (int)get_group_id(0) * 128;
     const int m0 = (int)get_group_id(1) * 16;
@@ -4989,7 +5004,7 @@ kernel void nc_dsa_idx_score_fp8_xmx(
     const int qr = tid >> 3;
     const int qseg = tid & 7;
     const int qd = qseg * 16;
-    global const uchar* krow = s_ok ? (k_fp8 + (long)s * 128L) : k_fp8;
+    global const uchar* krow = s_ok ? (k_fp8 + nc_kv_off(s, k_blk, 128u)) : k_fp8;
 
     float8 tot0 = (float8)(0.0f);
     float8 tot1 = (float8)(0.0f);
@@ -5089,7 +5104,7 @@ kernel void nc_dsa_idx_score_fp8_xmx(
     }
 
     if (s < seq_len) {
-        const float ksc = s_ok ? k_scale[s] : 0.0f;
+        const float ksc = s_ok ? *(global const float*)((global const uchar*)k_scale + nc_kv_off(s, sc_blk, 4u)) : 0.0f;
         const int n0 = min(8, nm);
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
@@ -5628,7 +5643,7 @@ kernel void nc_dsa_mqa_attn_fp8_bf16(
     global const int*    restrict topk_idx,  // [M, topk] (unused when is_sparse==0)
     global ushort*       restrict out_bf16,  // [M, n_heads * 256]
     const int start_pos, const int n_heads, const int q_stride,
-    const int topk, const int is_sparse, const float scale
+    const int topk, const int is_sparse, const float scale, const uint kv_blk
 ) {
     const int h = (int)get_group_id(0) * 4 + (int)get_sub_group_id();
     const int m = (int)get_group_id(1);
@@ -5653,7 +5668,7 @@ kernel void nc_dsa_mqa_attn_fp8_bf16(
     for (int i = 0; i < n_steps; ++i) {
         int pos = is_sparse ? topk_idx[(long)m * topk + i] : i;
         if (pos < 0) continue;
-        global const uchar* row = kv_cache + (long)pos * 528L;
+        global const uchar* row = kv_cache + nc_kv_off(pos, kv_blk, 528u);
         global const float* scales = (global const float*)(row + 512);
         float ksc = scales[grp] * 256.0f;
         uint4 kq = *(global const uint4*)(row + d0);
@@ -5706,7 +5721,7 @@ kernel void nc_dsa_mqa_attn_bf16_bf16(
     global const int*    restrict topk_idx,
     global ushort*       restrict out_bf16,
     const int start_pos, const int n_heads, const int q_stride,
-    const int topk, const int is_sparse, const float scale
+    const int topk, const int is_sparse, const float scale, const uint kv_blk
 ) {
     const int h = (int)get_group_id(0) * 4 + (int)get_sub_group_id();
     const int m = (int)get_group_id(1);
@@ -5730,7 +5745,7 @@ kernel void nc_dsa_mqa_attn_bf16_bf16(
     for (int i = 0; i < n_steps; ++i) {
         int pos = is_sparse ? topk_idx[(long)m * topk + i] : i;
         if (pos < 0) continue;
-        global const ushort* row = kv_cache + (long)pos * 512L;
+        global const ushort* row = (global const ushort*)((global const uchar*)kv_cache + nc_kv_off(pos, kv_blk, 1024u));
         global const uint4* kp = (global const uint4*)(row + d0);
         ushort8 k0 = as_ushort8(kp[0]);
         ushort8 k1 = as_ushort8(kp[1]);
@@ -5778,7 +5793,8 @@ kernel void nc_dsa_mqa_attn_fp8_splitk(
     global float*        restrict part_out,  // [M, n_heads, n_splits, 256]
     const int start_pos, const int n_heads, const int q_stride,
     const int topk, const int is_sparse, const float scale, const int n_splits,
-    global const int*    restrict pos_ptr
+    global const int*    restrict pos_ptr,
+    const uint kv_blk
 ) {
     const int sp = (pos_ptr[0] >= 0) ? pos_ptr[0] : start_pos;
     const int h = (int)get_group_id(0) * 4 + (int)get_sub_group_id();
@@ -5814,7 +5830,7 @@ kernel void nc_dsa_mqa_attn_fp8_splitk(
     for (int i = i0; i < i1; ++i) {
         int pos = is_sparse ? topk_idx[(long)m * topk + i] : i;
         if (pos < 0) continue;
-        global const uchar* row = kv_cache + (long)pos * 528L;
+        global const uchar* row = kv_cache + nc_kv_off(pos, kv_blk, 528u);
         global const float* scales = (global const float*)(row + 512);
         const float ksc = scales[grp] * 256.0f;
         const uint4 kq = *(global const uint4*)(row + d0);
@@ -5857,7 +5873,7 @@ kernel void nc_dsa_mqa_attn_fp8_splitk_slots(
     global const int*    restrict row_slot,  // [M] (< 0 = padding)
     global const int*    restrict row_pos,   // [M]
     const int n_heads, const int q_stride,
-    const int topk, const int has_indexer, const float scale, const int n_splits
+    const int topk, const int has_indexer, const float scale, const int n_splits, const uint kv_blk
 ) {
     const int h = (int)get_group_id(0) * 4 + (int)get_sub_group_id();
     const int m = (int)get_group_id(1);
@@ -5895,7 +5911,7 @@ kernel void nc_dsa_mqa_attn_fp8_splitk_slots(
     for (int i = i0; i < i1; ++i) {
         int pos = is_sparse ? topk_idx[(long)m * topk + i] : i;
         if (pos < 0) continue;
-        global const uchar* row = kv_cache + (long)pos * 528L;
+        global const uchar* row = kv_cache + nc_kv_off(pos, kv_blk, 528u);
         global const float* scales = (global const float*)(row + 512);
         const float ksc = scales[grp] * 256.0f;
         const uint4 kq = *(global const uint4*)(row + d0);
@@ -5934,7 +5950,8 @@ kernel void nc_dsa_mqa_attn_bf16_splitk(
     global float*        restrict part_out,
     const int start_pos, const int n_heads, const int q_stride,
     const int topk, const int is_sparse, const float scale, const int n_splits,
-    global const int*    restrict pos_ptr
+    global const int*    restrict pos_ptr,
+    const uint kv_blk
 ) {
     const int sp = (pos_ptr[0] >= 0) ? pos_ptr[0] : start_pos;
     const int h = (int)get_group_id(0) * 4 + (int)get_sub_group_id();
@@ -5969,7 +5986,7 @@ kernel void nc_dsa_mqa_attn_bf16_splitk(
     for (int i = i0; i < i1; ++i) {
         int pos = is_sparse ? topk_idx[(long)m * topk + i] : i;
         if (pos < 0) continue;
-        global const ushort* row = kv_cache + (long)pos * 512L;
+        global const ushort* row = (global const ushort*)((global const uchar*)kv_cache + nc_kv_off(pos, kv_blk, 1024u));
         global const uint4* kp = (global const uint4*)(row + d0);
         ushort8 k0 = as_ushort8(kp[0]);
         ushort8 k1 = as_ushort8(kp[1]);
@@ -6209,7 +6226,7 @@ kernel void nc_dsa_mqa_attn_fp8_xmx_prefill(
     global const int*    restrict topk_idx,  // [M, topk] (unused when is_sparse==0)
     global ushort*       restrict out_bf16,  // [M, n_heads * 256]
     const int start_pos, const int n_heads, const int q_stride,
-    const int topk, const int is_sparse, const float scale
+    const int topk, const int is_sparse, const float scale, const uint kv_blk
 ) {
     const int h0 = (int)get_group_id(0) * 8;
     const int m = (int)get_group_id(1);
@@ -6271,7 +6288,7 @@ kernel void nc_dsa_mqa_attn_fp8_xmx_prefill(
 
             local uint4* kdst0 = (local uint4*)(&K_slm[j0][kv_col16]);
             if (kvp0 >= 0) {
-                global const uchar* row = kv_cache + (long)kvp0 * 528L;
+                global const uchar* row = kv_cache + nc_kv_off(kvp0, kv_blk, 528u);
                 global const float* scs = (global const float*)(row + 512);
                 const float ksc = scs[kv_grp16];
                 const uint k_e8 = (ksc == 0.0f) ? 0u : ((as_uint(ksc) >> 23) & 0xFFu);
@@ -6299,7 +6316,7 @@ kernel void nc_dsa_mqa_attn_fp8_xmx_prefill(
 
             local uint4* kdst1 = (local uint4*)(&K_slm[j1][kv_col16]);
             if (kvp1 >= 0) {
-                global const uchar* row = kv_cache + (long)kvp1 * 528L;
+                global const uchar* row = kv_cache + nc_kv_off(kvp1, kv_blk, 528u);
                 global const float* scs = (global const float*)(row + 512);
                 const float ksc = scs[kv_grp16];
                 const uint k_e8 = (ksc == 0.0f) ? 0u : ((as_uint(ksc) >> 23) & 0xFFu);
@@ -6422,7 +6439,7 @@ kernel void nc_dsa_mqa_attn_fp8_xmx_prefill_m4(
     global const ushort* restrict q_bf16,    // [M, q_stride] BF16
     global const uchar*  restrict kv_cache,  // [max_seq, 528]
     global ushort*       restrict out_bf16,  // [M, n_heads * 256]
-    const int M, const int start_pos, const int n_heads, const int q_stride, const float scale
+    const int M, const int start_pos, const int n_heads, const int q_stride, const float scale, const uint kv_blk
 ) {
     const int h0 = (int)get_group_id(0) * 8;
     const int m_base = (int)get_group_id(1) * 4;
@@ -6477,7 +6494,7 @@ kernel void nc_dsa_mqa_attn_fp8_xmx_prefill_m4(
             local uint4* kdst = (local uint4*)(&K_slm[j][col16]);
             local uint4* vdst = (local uint4*)(&V_slm[j][col16]);
             if (kp < max_causal) {
-                global const uchar* row = kv_cache + (long)kp * 528L;
+                global const uchar* row = kv_cache + nc_kv_off(kp, kv_blk, 528u);
                 global const float* scs = (global const float*)(row + 512);
                 {
                     const float ksc = scs[grp16];
@@ -6588,12 +6605,12 @@ __attribute__((intel_reqd_sub_group_size(NC_SG)))
 kernel void nc_dsa_kv_dequant_fp8_to_bf16(
     global const uchar* restrict kv_fp8,   // [max_seq, 528]
     global ushort*      restrict kv_bf16,  // [seq_len, 512]
-    const int seq_len
+    const int seq_len, const uint kv_blk
 ) {
     const int pos = (int)get_group_id(0);
     const int lid = (int)get_local_id(0); // 0..63 -> 0..31 K (4 bytes each), 32..63 V (4 bytes each)
     if (pos >= seq_len) return;
-    global const uchar* row = kv_fp8 + (long)pos * 528L;
+    global const uchar* row = kv_fp8 + nc_kv_off(pos, kv_blk, 528u);
     global const float* scs = (global const float*)(row + 512);
     const int is_v = lid >> 5;             // 0: K, 1: V
     const int grp = (lid & 31) >> 4;       // 0 for d<128, 1 for d>=128
