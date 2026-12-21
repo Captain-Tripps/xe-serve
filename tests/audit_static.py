@@ -889,7 +889,7 @@ def check_hot_decode_no_sync():
 
 
 def check_header_modularity_budget():
-    """G6: ratchet header size ceilings (no new src/*.hpp > 900 LOC) and contain #include \"qwen4_model.hpp\"."""
+    """G6: ratchet header size ceilings (no new src/**/*.hpp > 900 LOC) and contain #include \"qwen4_model.hpp\"."""
     max_new_header_lines = 900
     # Existing >900-line headers grandfathered at baseline + 40 lines slack (can only shrink over time).
     grandfathered_headers = {
@@ -914,38 +914,36 @@ def check_header_modularity_budget():
     allowed_qwen4_model_includers = {
         "main.cpp",
         "qwen4_model.cpp",
-        "qwen4_dflash2.cpp",
-        "qwen3_hybrid_model.cpp",
-        "gemma4_dflash.cpp",
-        "nemotron_h_dflash.cpp",
+        "qwen4_dflash2.hpp",
     }
 
+    src_root = os.path.join(ROOT, "src")
     bad = []
-    headers = sorted(glob.glob(f"{ROOT}/src/*.hpp"))
+    headers = sorted(glob.glob(f"{src_root}/**/*.hpp", recursive=True))
     for path in headers:
-        bn = os.path.basename(path)
+        rel = os.path.relpath(path, src_root).replace(os.sep, "/")
         n_lines = len(open(path).read().splitlines())
-        limit = grandfathered_headers.get(bn, max_new_header_lines)
+        limit = grandfathered_headers.get(rel, max_new_header_lines)
         if n_lines > limit:
-            kind = "grandfathered ceiling" if bn in grandfathered_headers else f"new-header limit ({max_new_header_lines})"
-            bad.append(f"src/{bn}: {n_lines} lines exceeds {kind} of {limit} lines")
+            kind = "grandfathered ceiling" if rel in grandfathered_headers else f"new-header limit ({max_new_header_lines})"
+            bad.append(f"src/{rel}: {n_lines} lines exceeds {kind} of {limit} lines")
 
     q4_inc_pat = re.compile(r'^\s*#\s*include\s*"qwen4_model\.hpp"', re.M)
-    cpps = sorted(glob.glob(f"{ROOT}/src/*.cpp"))
+    cpps = sorted(glob.glob(f"{src_root}/**/*.cpp", recursive=True))
     q4_includers = []
-    for path in cpps:
-        bn = os.path.basename(path)
+    for path in sorted(cpps + headers):
+        rel = os.path.relpath(path, src_root).replace(os.sep, "/")
         code = strip_cpp_comments(open(path).read())
         if q4_inc_pat.search(code):
-            q4_includers.append(bn)
-            if bn not in allowed_qwen4_model_includers:
-                bad.append(f"src/{bn}: forbidden #include \"qwen4_model.hpp\" (outside grandfathered set)")
+            q4_includers.append(rel)
+            if rel not in allowed_qwen4_model_includers:
+                bad.append(f"src/{rel}: forbidden #include \"qwen4_model.hpp\" (outside grandfathered set)")
 
     if bad:
         raise AssertionError("G6 header modularity budget violation(s):\n  " + "\n  ".join(bad[:30]))
     print(
         f"[PASS] G6 header modularity budget ({len(headers)} headers within limits, "
-        f"{len(q4_includers)}/{len(cpps)} .cpp files include qwen4_model.hpp)"
+        f"{len(q4_includers)}/{len(cpps) + len(headers)} .cpp/.hpp files include qwen4_model.hpp)"
     )
 
 

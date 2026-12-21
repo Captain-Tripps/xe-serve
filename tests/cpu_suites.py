@@ -233,6 +233,7 @@ SUITES = [
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_lineage_prefix_cache_cpu"),
     cpp("test_xe_core_cpu"),
+    cpp("test_xe_core_concepts_cpu"),
     cpp("test_xecores_bench_cpu", srcs=["src/xecores_bench.cpp"], flags=PTHREAD),
     cpp("test_media_residency_cpu", flags=PTHREAD),
     cpp("test_quickstart_and_mem_summary_cpu"),

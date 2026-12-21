@@ -6,7 +6,7 @@
 #include "loader_common.hpp"
 #include "vram_reserve.hpp"
 #include "qwen3_exl3.hpp"
-#include "qwen4_model.hpp"
+#include "int8_vnni_upload.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 #include "qwen4_i8_tiers.hpp"
@@ -574,7 +574,7 @@ bool q3_is_slm_attn(const L0Runtime& rt, ze_kernel_handle_t k) {
 } // namespace
 
 Q3PackedLinear upload_q3_i8_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K) {
-    Q4Linear lin4 = upload_bf16_rows_as_int8_vnni(l0, rows, N, K);
+    core::XeLinear lin4 = upload_bf16_rows_as_int8_vnni(l0, rows, N, K);
     Q3PackedLinear out;
     out.q_pack = lin4.q_pack;
     out.d_row = lin4.d_row;
