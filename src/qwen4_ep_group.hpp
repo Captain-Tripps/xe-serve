@@ -5,6 +5,11 @@
 // Pure Expert Parallelism (--ep 2) group for Qwen4 (qwen4_exp / qwen4_moe).
 // Included at the end of src/qwen4_model.hpp after Qwen4Engine is complete.
 
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
+
 namespace xe2 {
 
 // Every layer, dense spine, shared expert, embed_tokens, final_mixer, and lm_head are replicated on both GPUs.
@@ -26,15 +31,75 @@ public:
     bool last_was_mtp_ = false;
     Dsv41EpPeer ep_peer_;
 
+    struct EpWorker {
+        std::mutex mu;
+        std::condition_variable cv_go, cv_done;
+        std::function<void()> task;
+        std::exception_ptr err;
+        bool busy = false, stopping = false;
+        std::thread th;
+        void start() {
+            if (th.joinable()) return;
+            th = std::thread([this]() {
+                for (;;) {
+                    std::function<void()> fn;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_go.wait(lk, [this]() { return busy || stopping; });
+                        if (stopping && !busy) return;
+                        fn = std::move(task);
+                    }
+                    std::exception_ptr e;
+                    try { fn(); } catch (...) { e = std::current_exception(); }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        err = e;
+                        busy = false;
+                    }
+                    cv_done.notify_one();
+                }
+            });
+        }
+        void submit(std::function<void()> fn) {
+            if (!th.joinable()) start();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                task = std::move(fn);
+                err = nullptr;
+                busy = true;
+            }
+            cv_go.notify_one();
+        }
+        std::exception_ptr wait() {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [this]() { return !busy; });
+            return std::exchange(err, nullptr);
+        }
+        void stop() {
+            if (!th.joinable()) return;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stopping = true;
+            }
+            cv_go.notify_one();
+            th.join();
+        }
+    } worker_;
+
     Qwen4EPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
                  const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch,
-                 Q4KvQuant kv_quant, bool kv_unified = false, size_t kv_pool_bytes = 0,
+                 Q4KvLayout kv_layout, bool kv_unified = false, size_t kv_pool_bytes = 0,
                  int max_decode_batch = 8);
     ~Qwen4EPGroup();
 
     void set_use_graph_replay(bool v) {
-        use_graph_replay_ = v && peer_p2p_;
+        const char* no_ep = std::getenv("XE_NO_EP_REPLAY");
+        const bool disabled = (no_ep != nullptr && std::atoi(no_ep) != 0);
+        use_graph_replay_ = v && peer_p2p_ && !disabled;
         for (auto& rk : ranks_) rk->use_graph_replay_ = false;
+    }
+    uint64_t graph_records() const {
+        return ranks_.empty() ? 0 : (uint64_t)ranks_[0]->graph_step_.size();
     }
     void warmup_graphs(int, bool) {}
     void check_tp_errors();

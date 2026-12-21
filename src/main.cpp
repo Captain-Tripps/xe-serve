@@ -12627,7 +12627,7 @@ static int run_main(int argc, char** original_argv) {
         const bool kv_unified = (kv_unified_flag == 1);
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
         const int req_decode_batch = std::clamp(std::max(8, max_concurrent), 8, std::min(32, chunk));
-        xe2::Qwen4EPGroup ep_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_quant,
+        xe2::Qwen4EPGroup ep_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_layout,
                                     kv_unified, kv_pool_bytes, req_decode_batch);
         return serve_qwen4_group(ep_engine, chunk, "EP", ep_size);
     }

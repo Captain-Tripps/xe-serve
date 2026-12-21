@@ -14926,10 +14926,12 @@ kernel void qwen4_ep_exch_rows_bf16(
     global const ulong* restrict peer_bufs,       // [2] device pointers to 2-slot recv buffers
     global const ulong* restrict peer_flags,      // [2] device pointers to uint[2] flags
     global uint*        restrict sync,            // [0] epoch, [8] arrival counter, [16] error flag
+    global uint*        restrict err_flag,        // [0] optional zero-copy host error flag
     const int rank,
     const int top_k,
     const int H,
-    const int slot_stride_u16
+    const int slot_stride_u16,
+    const int posted_flag                         // 1: posted MemWr via q4_tp_p2p_publish
 ) {
     const int m    = (int)get_group_id(0);
     const int lid  = (int)get_local_id(0);
@@ -14967,14 +14969,13 @@ kernel void qwen4_ep_exch_rows_bf16(
             atomic_store_explicit(cnt, 0u, memory_order_relaxed, memory_scope_device);
             sync[0] = ep;
             atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
-            volatile global atomic_uint* pf = (volatile global atomic_uint*)(uintptr_t)peer_flags[peer];
-            atomic_store_explicit(&pf[rank], ep, memory_order_release, memory_scope_all_svm_devices);
+            q4_tp_p2p_publish(peer_flags, rank, 2, ep, posted_flag);
         }
         volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
         int bail = 0;
         uint spins = 0u;
         while ((int)(atomic_load_explicit(&mf[peer], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
-            if (++spins > 0x3FFFFFFFu) { sync[16] = 1u; bail = 1; break; }
+            if (++spins > 0x3FFFFFFFu) { sync[16] = 1u; if (err_flag) err_flag[0] = 1u; bail = 1; break; }
         }
         bail_slm = bail;
     }

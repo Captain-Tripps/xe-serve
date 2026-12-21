@@ -656,6 +656,71 @@ static Q4Linear load_exl3_linear(L0Runtime& l0, const SafetensorsStore& st, cons
     return lin;
 }
 
+static Q4Exl3Part load_exl3_part_merged_col_slices(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
+                                                   const std::string& prefix, int expected_full_K,
+                                                   const std::vector<ColSliceSpec>& group, int col_offset,
+                                                   int num_threads = 0) {
+    if (group.size() == 1) {
+        return load_exl3_part_slice(l0, st, ecfg, prefix, expected_full_K, 0, expected_full_K,
+                                    group[0].col_start, group[0].col_len, col_offset, num_threads);
+    }
+    const Exl3TensorMeta meta_v = ecfg.matrix_meta_with_mtp_fallback(prefix);
+    if (!meta_v.is_exl3 || !exl3_valid_bits2(meta_v.bits2)) {
+        throw std::runtime_error("Fail-closed: EXL3 merged slice tensor invalid: " + prefix);
+    }
+    const auto& tv_tr = st.get(prefix + ".trellis");
+    if (tv_tr.dtype != "I16" || tv_tr.shape.size() != 3) {
+        throw std::runtime_error("Fail-closed EXL3 trellis shape/dtype for " + prefix);
+    }
+    const int full_K = (int)tv_tr.shape[0] * 16;
+    const int full_N = (int)tv_tr.shape[1] * 16;
+    const int words_per_tile = (int)tv_tr.shape[2];
+    const int bits2 = exl3_mtp_shape_bits2(ecfg, prefix, words_per_tile);
+    if (full_K != expected_full_K || words_per_tile != 8 * bits2 || (full_K & 127) != 0 || (full_N & 127) != 0) {
+        throw std::runtime_error("Fail-closed EXL3 merged slice geometry mismatch for " + prefix);
+    }
+    int merged_N = 0;
+    for (const auto& sp : group) {
+        if (sp.col_start < 0 || sp.col_len <= 0 || (sp.col_start & 127) != 0 || (sp.col_len & 127) != 0 ||
+            sp.col_start + sp.col_len > full_N) {
+            throw std::runtime_error("Fail-closed EXL3 merged TP slice bounds mismatch for " + prefix);
+        }
+        merged_N += sp.col_len;
+    }
+    auto suh_h = exl3_read_f16_vec(st, prefix + ".suh", (size_t)full_K);
+    auto svh_full = exl3_read_f16_vec(st, prefix + ".svh", (size_t)full_N);
+    std::vector<uint16_t> svh_h;
+    svh_h.reserve((size_t)merged_N);
+    const int n_rows = (full_K / 128) * (2 * bits2);
+    std::vector<uint32_t> merged_w((size_t)n_rows * (size_t)merged_N);
+    int dst_col = 0;
+    for (const auto& sp : group) {
+        svh_h.insert(svh_h.end(), svh_full.begin() + sp.col_start, svh_full.begin() + sp.col_start + sp.col_len);
+        std::vector<uint32_t> st_buf;
+        exl3_pack_supertile_slice(reinterpret_cast<const uint16_t*>(tv_tr.data), full_K, full_N, bits2,
+                                  0, full_K, sp.col_start, sp.col_len, st_buf, num_threads);
+        for (int r = 0; r < n_rows; ++r) {
+            std::memcpy(merged_w.data() + (size_t)r * (size_t)merged_N + (size_t)dst_col,
+                        st_buf.data() + (size_t)r * (size_t)sp.col_len,
+                        (size_t)sp.col_len * sizeof(uint32_t));
+        }
+        dst_col += sp.col_len;
+    }
+    Q4Exl3Part part;
+    part.bits2 = bits2;
+    part.K = full_K;
+    part.N = merged_N;
+    part.col_offset = col_offset;
+    part.suh = l0.alloc_device(suh_h.size() * sizeof(uint16_t), 64);
+    part.svh = l0.alloc_device(svh_h.size() * sizeof(uint16_t), 64);
+    part.w_pack = l0.alloc_device(merged_w.size() * sizeof(uint32_t), 64);
+    l0.h2d(part.suh, suh_h.data(), suh_h.size() * sizeof(uint16_t));
+    l0.h2d(part.svh, svh_h.data(), svh_h.size() * sizeof(uint16_t));
+    l0.h2d(part.w_pack, merged_w.data(), merged_w.size() * sizeof(uint32_t));
+    l0.sync();
+    return part;
+}
+
 static Q4Linear load_exl3_linear_col_slices(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
                                             const std::vector<ColSliceSpec>& specs, int expected_K,
                                             int num_threads = 0) {
@@ -668,11 +733,17 @@ static Q4Linear load_exl3_linear_col_slices(L0Runtime& l0, const SafetensorsStor
     lin.N = total_N;
     int col_off = 0;
     lin.exl3_parts.reserve(specs.size());
-    for (const auto& sp : specs) {
-        Q4Exl3Part part = load_exl3_part_slice(l0, st, ecfg, sp.prefix, expected_K,
-                                               0, expected_K, sp.col_start, sp.col_len, col_off, num_threads);
+    for (size_t i = 0; i < specs.size(); ) {
+        // Merge consecutive column slices from the same tensor prefix (e.g. TP=2 [q|k|v] of in_proj_qkv)
+        // into one Q4Exl3Part so exl3_pair_b8_launch fires identically to TP=1 (12 -> 2 launches/layer).
+        size_t j = i + 1;
+        while (j < specs.size() && specs[j].prefix == specs[i].prefix) ++j;
+        std::vector<ColSliceSpec> group(specs.begin() + (ptrdiff_t)i, specs.begin() + (ptrdiff_t)j);
+        Q4Exl3Part part = load_exl3_part_merged_col_slices(l0, st, ecfg, specs[i].prefix, expected_K,
+                                                           group, col_off, num_threads);
         col_off += part.N;
         lin.exl3_parts.push_back(part);
+        i = j;
     }
     return lin;
 }
@@ -2447,6 +2518,7 @@ Qwen4Engine::~Qwen4Engine() {
         if (d_ep_peer_bufs_) { l0_.free_device(d_ep_peer_bufs_, 2 * sizeof(uint64_t)); d_ep_peer_bufs_ = nullptr; }
         if (d_ep_peer_flags_) { l0_.free_device(d_ep_peer_flags_, 2 * sizeof(uint64_t)); d_ep_peer_flags_ = nullptr; }
         if (d_ep_sync_) { l0_.free_device(d_ep_sync_, 256); d_ep_sync_ = nullptr; }
+        if (d_ep_err_) { l0_.free_host(d_ep_err_); d_ep_err_ = nullptr; }
         if (d_ep_flags_) { l0_.free_device(d_ep_flags_, 64); d_ep_flags_ = nullptr; }
         if (d_ep_recv_) { l0_.free_device(d_ep_recv_, ep_recv_bytes_); d_ep_recv_ = nullptr; }
         if (h_ep_host_) { l0_.free_host(h_ep_host_); h_ep_host_ = nullptr; }
@@ -4236,10 +4308,14 @@ void Qwen4Engine::alloc_scratch_and_kv() {
             d_ep_recv_       = l0_.alloc_device_peer(ep_recv_bytes_, 4096);
             d_ep_flags_      = l0_.alloc_device_peer(64, 64);
             d_ep_sync_       = l0_.alloc_device_peer(256, 64);
+            d_ep_err_        = l0_.alloc_host(64, 64);
             d_ep_peer_bufs_  = l0_.alloc_device_peer(2 * sizeof(uint64_t), 64);
             d_ep_peer_flags_ = l0_.alloc_device_peer(2 * sizeof(uint64_t), 64);
+            const char* ep_pf = std::getenv("XE_EP_P2P_POSTED_FLAG");
+            ep_p2p_posted_flag_ = (ep_pf != nullptr && *ep_pf != '\0') ? (std::atoi(ep_pf) != 0 ? 1 : 0) : 1;
             l0_.memset_zero(d_ep_sync_, 256);
             l0_.memset_zero(d_ep_flags_, 64);
+            std::memset(d_ep_err_, 0, 64);
             ze_kernel_indirect_access_flags_t ind = ZE_KERNEL_INDIRECT_ACCESS_FLAG_DEVICE |
                                                     ZE_KERNEL_INDIRECT_ACCESS_FLAG_HOST |
                                                     ZE_KERNEL_INDIRECT_ACCESS_FLAG_SHARED;
@@ -15496,7 +15572,8 @@ void Qwen4Engine::setup_tp_peers(const std::vector<void*>& peer_recv_ptrs,
         if (k) ze_check(zeKernelSetIndirectAccess(k, ind), "zeKernelSetIndirectAccess(tp_opt)");
     }
     auto env_on = [](const char* name) { const char* v = std::getenv(name); return v != nullptr && std::atoi(v) != 0; };
-    tp_p2p_posted_flag_ = env_on("XE_TP_P2P_POSTED_FLAG") ? 1 : 0;
+    const char* pf_env = std::getenv("XE_TP_P2P_POSTED_FLAG");
+    tp_p2p_posted_flag_ = (pf_env != nullptr && *pf_env != '\0') ? (std::atoi(pf_env) != 0 ? 1 : 0) : 1;
     tp_ar_small_1wg_    = env_on("XE_TP_AR_SMALL_1WG") || k_tp_ar_small_rows_ == nullptr;
     size_t recv_bytes  = (size_t)2 * tp_size_ * tp_slot_stride_ * 2;
     size_t flag_bytes  = (size_t)tp_size_ * sizeof(uint32_t);
@@ -19282,11 +19359,17 @@ void Qwen4Engine::reset_ep_sync_state() {
     ep_epoch_ = 0;
     if (d_ep_sync_) l0_.memset_zero(d_ep_sync_, 256);
     if (d_ep_flags_) l0_.memset_zero(d_ep_flags_, 64);
+    if (d_ep_err_) std::memset(d_ep_err_, 0, 64);
     if (d_ep_sync_ || d_ep_flags_) l0_.sync();
 }
 
 void Qwen4Engine::check_ep_errors() {
     if (!ep_active() || !ep_peer_ || !ep_peer_->p2p || !d_ep_sync_) return;
+    if (d_ep_err_) {
+        const uint32_t err = *static_cast<const volatile uint32_t*>(d_ep_err_);
+        dsv41_ep_check_sync_error(err, ep_rank_);
+        return;
+    }
     uint32_t err = 0;
     l0_.d2h(&err, static_cast<uint8_t*>(d_ep_sync_) + 16u * sizeof(uint32_t), sizeof(uint32_t));
     l0_.sync();
@@ -19328,12 +19411,14 @@ void Qwen4Engine::ep_exch_rows_bf16(void* exp_out, const void* orig_ids, int M, 
     if (!d_ep_recv_ || !ep_peer_recv_ || !d_ep_sync_ || !d_ep_peer_bufs_ || !d_ep_peer_flags_) {
         throw std::runtime_error("Fail-closed: Qwen4 --ep 2 peer buffers are not linked");
     }
-    ep_peer_->host_barrier(2);
+    if (!ep_recording_) ep_peer_->host_barrier(2);
     ++ep_epoch_;
     const int slot_stride_u16 = (int)(ep_slot_bytes_ / sizeof(uint16_t));
     l0_.launch(k_ep_exch_rows_, (uint32_t)M, 1u, 1u, 256u, 1u, 1u,
                exp_out, orig_ids, d_ep_peer_bufs_, d_ep_peer_flags_,
-               reinterpret_cast<uint32_t*>(d_ep_sync_), ep_rank_, top_k, H, slot_stride_u16);
+               reinterpret_cast<uint32_t*>(d_ep_sync_),
+               reinterpret_cast<uint32_t*>(d_ep_err_),
+               ep_rank_, top_k, H, slot_stride_u16, ep_p2p_posted_flag_);
 }
 
 void Qwen4Engine::ep_allreduce_routed_f32(void* acc, int M) {
@@ -19403,7 +19488,7 @@ void Qwen4Engine::ep_allreduce_routed_f32(void* acc, int M) {
 // =========================================================================
 Qwen4EPGroup::Qwen4EPGroup(const std::vector<int>& device_indices, bool force_spirv, const std::string& kernel_dir,
                            const std::string& model_dir, const std::string& ngram_path, int max_seq, int max_batch,
-                           Q4KvQuant kv_quant, bool kv_unified, size_t kv_pool_bytes, int max_decode_batch)
+                           Q4KvLayout kv_layout, bool kv_unified, size_t kv_pool_bytes, int max_decode_batch)
     : ep_size_((int)device_indices.size()), max_seq_(max_seq), max_decode_batch_(std::clamp(max_decode_batch, 8, 32)) {
     if (ep_size_ != 2) throw std::runtime_error("Fail-closed: Qwen4EPGroup requires exactly 2 devices (--ep 2)");
     if (device_indices[0] == device_indices[1]) {
@@ -19431,7 +19516,7 @@ Qwen4EPGroup::Qwen4EPGroup(const std::vector<int>& device_indices, bool force_sp
             ranks_[(size_t)r] = std::make_unique<Qwen4Engine>(
                 *l0s_[(size_t)r], kernel_dir, model_dir, ngram_path, max_seq, max_batch,
                 /*tp_rank=*/0, /*tp_size=*/1, /*tp_shared=*/nullptr, no_cache,
-                Q4KvLayout::symmetric(kv_quant), /*layer_begin=*/0, /*layer_end=*/-1,
+                kv_layout, /*layer_begin=*/0, /*layer_end=*/-1,
                 kv_unified, kv_pool_bytes, max_decode_batch_,
                 /*ep_rank=*/r, /*ep_size=*/2, /*ep_peer=*/&ep_peer_);
         }
@@ -19440,6 +19525,8 @@ Qwen4EPGroup::Qwen4EPGroup(const std::vector<int>& device_indices, bool force_sp
             ranks_[(size_t)r]->reset_ep_sync_state();
             ranks_[(size_t)r]->use_graph_replay_ = false;
         }
+        set_use_graph_replay(true);
+        if (peer_p2p_) worker_.start();
         cfg_ = ranks_[0]->cfg_;
         cfg_.has_mtp = ranks_[0]->cfg_.has_mtp && ranks_[1]->cfg_.has_mtp;
         max_decode_batch_ = ranks_[0]->max_decode_batch_;
@@ -19448,11 +19535,14 @@ Qwen4EPGroup::Qwen4EPGroup(const std::vector<int>& device_indices, bool force_sp
                          q4_ep_local_count(cfg_.num_experts, 0, 2),
                          q4_ep_local_count(cfg_.num_experts, 1, 2));
         }
-        std::fprintf(stderr, "[Qwen4-EP2] sharded %d routed experts as %d/%d (e %% 2 == ep_rank); dense spine + shared expert replicated\n",
+        std::fprintf(stderr, "[Qwen4-EP2] sharded %d routed experts as %d/%d (e %% 2 == ep_rank); dense spine + shared expert replicated; replay=%s posted_flag=%d\n",
                      cfg_.num_experts,
                      q4_ep_local_count(cfg_.num_experts, 0, 2),
-                     q4_ep_local_count(cfg_.num_experts, 1, 2));
+                     q4_ep_local_count(cfg_.num_experts, 1, 2),
+                     use_graph_replay_ ? "ON" : "OFF",
+                     ranks_[0]->ep_p2p_posted_flag_);
     } catch (...) {
+        worker_.stop();
         ep_peer_.notify_failure();
         ranks_.clear();
         for (int r = (int)l0s_.size() - 1; r >= 0; --r) l0s_[(size_t)r].reset();
@@ -19461,6 +19551,7 @@ Qwen4EPGroup::Qwen4EPGroup(const std::vector<int>& device_indices, bool force_sp
 }
 
 Qwen4EPGroup::~Qwen4EPGroup() {
+    worker_.stop();
     ranks_.clear();
     for (int r = (int)l0s_.size() - 1; r >= 0; --r) l0s_[(size_t)r].reset();
     l0s_.clear();
@@ -19618,36 +19709,109 @@ void Qwen4EPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     r0.gather_host_inputs(tok_ids, positions[0], M, /*commit_hist=*/!is_verify);
     ranks_[1]->copy_host_stage_from(r0, M);
     const int bucket = r0.depth_bucket(positions[M - 1]);
-    std::exception_ptr errs[2];
-    {
-        std::thread t0([&]() {
-            try {
-                ranks_[0]->enqueue_step_body(M, bucket, compute_lm_head, is_verify, compute_topk);
-                if (compute_lm_head && dump_last_logits != nullptr) {
-                    void* last_lg = static_cast<float*>(ranks_[0]->d_logits_) + (is_verify ? (size_t)(M - 1) * cfg_.vocab_size : 0);
-                    ranks_[0]->l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+    const bool replay_ok = use_graph_replay_ && peer_p2p_ && !r0.l0_.ts_enabled_ && !r0.mrope_step_active_ &&
+                           !r0.profile_enabled_ && compute_lm_head && dump_last_logits == nullptr &&
+                           ((M == 1 && !is_verify) ||
+                            (is_verify && M >= 1 && M <= std::min(max_decode_batch_, Qwen4Engine::kMaxSingleVerifyM)));
+    if (replay_ok) {
+        // Phase 1: record/lookup both command lists before submitting either rank (zero barrier spin while recording).
+        ze_command_list_handle_t cl[2] = {nullptr, nullptr};
+        Qwen4Engine::CachedGraph* cg[2] = {nullptr, nullptr};
+        for (int r = 0; r < 2; ++r) {
+            Qwen4Engine& rk = *ranks_[r];
+            if (rk.imm_dirty_) { rk.l0_.sync(); rk.imm_dirty_ = false; }
+            const bool lm = (r == 0) ? compute_lm_head : false;
+            const bool tk = (r == 0) ? compute_topk : false;
+            const Q4StepGraphKey key{M, rk.active_slot_, bucket, lm, is_verify,
+                                     rk.step_qsa_shape(M, bucket, /*replayable=*/true, is_verify), 0,
+                                     static_cast<uint8_t>(rk.gdn_state_dtype_)};
+            auto it = rk.graph_step_.find(key);
+            if (it == rk.graph_step_.end()) {
+                rk.make_room_for_graph(rk.graph_step_, Qwen4Engine::kStepGraphCacheSize);
+                ze_command_list_handle_t rec = rk.l0_.begin_record();
+                rk.ep_recording_ = true;
+                try {
+                    rk.enqueue_step_body(M, bucket, lm, is_verify, tk, /*replayable=*/true);
+                    rk.ep_recording_ = false;
+                    rk.l0_.end_record(rec);
+                } catch (...) {
+                    rk.ep_recording_ = false;
+                    try { rk.l0_.destroy_recorded(rec); } catch (...) {}
+                    throw;
                 }
-                ranks_[0]->l0_.sync();
-            } catch (...) {
-                errs[0] = std::current_exception();
-                ep_peer_.notify_failure();
+                it = rk.graph_step_.emplace(key, Qwen4Engine::CachedGraph{rec, 0}).first;
             }
-        });
-        std::thread t1([&]() {
+            cl[r] = it->second.commands;
+            cg[r] = &it->second;
+        }
+        // Phase 2: submit both recorded command lists back-to-back and wait on both queues.
+        std::exception_ptr errs[2];
+        worker_.submit([&]() {
             try {
-                ranks_[1]->enqueue_step_body(M, bucket, /*compute_lm_head=*/false, is_verify, /*compute_topk=*/false);
-                ranks_[1]->l0_.sync();
+                ranks_[1]->l0_.submit_recorded(cl[1]);
+                cg[1]->last_submission = ranks_[1]->l0_.submit_seq_;
+                ranks_[1]->l0_.sync_queue();
             } catch (...) {
                 errs[1] = std::current_exception();
                 ep_peer_.notify_failure();
             }
         });
-        t0.join();
-        t1.join();
+        try {
+            ranks_[0]->l0_.submit_recorded(cl[0]);
+            cg[0]->last_submission = ranks_[0]->l0_.submit_seq_;
+            ranks_[0]->l0_.sync_queue();
+        } catch (...) {
+            errs[0] = std::current_exception();
+            ep_peer_.notify_failure();
+        }
+        if (auto e1 = worker_.wait(); !errs[1]) errs[1] = e1;
+        if (errs[0] || errs[1]) {
+            for (auto& rk : ranks_) rk->recover_step_on_error(true);
+            std::rethrow_exception(errs[0] ? errs[0] : errs[1]);
+        }
+        check_tp_errors();
+        for (auto& rk : ranks_) rk->imm_dirty_ = false;
+        r0.topk_ready_ = compute_lm_head && compute_topk;
+        if (compute_lm_head && out_next_tokens) {
+            const int lm_M = is_verify ? M : 1;
+            for (int i = 0; i < lm_M; ++i) out_next_tokens[i] = r0.h_out_tok_[i];
+        }
+        return;
     }
+
+    auto t_ts0 = std::chrono::steady_clock::now();
+    if (r0.l0_.ts_enabled_) r0.l0_.ts_begin();
+    std::exception_ptr errs[2];
+    worker_.submit([&]() {
+        try {
+            ranks_[1]->enqueue_step_body(M, bucket, /*compute_lm_head=*/false, is_verify, /*compute_topk=*/false);
+            ranks_[1]->l0_.sync();
+        } catch (...) {
+            errs[1] = std::current_exception();
+            ep_peer_.notify_failure();
+        }
+    });
+    try {
+        ranks_[0]->enqueue_step_body(M, bucket, compute_lm_head, is_verify, compute_topk);
+        if (compute_lm_head && dump_last_logits != nullptr) {
+            void* last_lg = static_cast<float*>(ranks_[0]->d_logits_) + (is_verify ? (size_t)(M - 1) * cfg_.vocab_size : 0);
+            ranks_[0]->l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+        }
+        ranks_[0]->l0_.sync();
+    } catch (...) {
+        errs[0] = std::current_exception();
+        ep_peer_.notify_failure();
+    }
+    if (auto e1 = worker_.wait(); !errs[1]) errs[1] = e1;
     if (errs[0] || errs[1]) {
         for (auto& rk : ranks_) rk->recover_step_on_error(false);
         std::rethrow_exception(errs[0] ? errs[0] : errs[1]);
+    }
+    if (r0.l0_.ts_enabled_) {
+        double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ts0).count();
+        char tag[96];
+        std::snprintf(tag, sizeof(tag), "EP2 M=%d pos0=%d bkt=%d ver=%d", M, positions[0], bucket, is_verify ? 1 : 0);
+        r0.l0_.ts_dump(tag, wms);
     }
     check_tp_errors();
     for (auto& rk : ranks_) rk->imm_dirty_ = false;
@@ -19672,28 +19836,23 @@ void Qwen4EPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
     r0.gather_multi_slot_host_inputs(slot_ids, tok_ids, positions, M, verify);
     ranks_[1]->copy_host_stage_from(r0, M);
     std::exception_ptr errs[2];
-    {
-        std::thread t0([&]() {
-            try {
-                ranks_[0]->enqueue_multi_slot_step_body(slot_ids, positions, M, compute_topk, verify);
-                ranks_[0]->l0_.sync();
-            } catch (...) {
-                errs[0] = std::current_exception();
-                ep_peer_.notify_failure();
-            }
-        });
-        std::thread t1([&]() {
-            try {
-                ranks_[1]->enqueue_multi_slot_step_body(slot_ids, positions, M, false, verify);
-                ranks_[1]->l0_.sync();
-            } catch (...) {
-                errs[1] = std::current_exception();
-                ep_peer_.notify_failure();
-            }
-        });
-        t0.join();
-        t1.join();
+    worker_.submit([&]() {
+        try {
+            ranks_[1]->enqueue_multi_slot_step_body(slot_ids, positions, M, false, verify);
+            ranks_[1]->l0_.sync();
+        } catch (...) {
+            errs[1] = std::current_exception();
+            ep_peer_.notify_failure();
+        }
+    });
+    try {
+        ranks_[0]->enqueue_multi_slot_step_body(slot_ids, positions, M, compute_topk, verify);
+        ranks_[0]->l0_.sync();
+    } catch (...) {
+        errs[0] = std::current_exception();
+        ep_peer_.notify_failure();
     }
+    if (auto e1 = worker_.wait(); !errs[1]) errs[1] = e1;
     if (errs[0] || errs[1]) {
         for (auto& rk : ranks_) rk->recover_multi_slot_on_error();
         std::rethrow_exception(errs[0] ? errs[0] : errs[1]);
@@ -19715,28 +19874,23 @@ void Qwen4EPGroup::mtp_forward(const int* tok_ids, const int* positions, int M, 
     last_was_mtp_ = true;
     for (auto& rk : ranks_) rk->check_not_poisoned();
     std::exception_ptr errs[2];
-    {
-        std::thread t0([&]() {
-            try {
-                ranks_[0]->mtp_forward(tok_ids, positions, M, from_target_h, out_next_tok,
-                                       compute_lm_head, compute_topk);
-            } catch (...) {
-                errs[0] = std::current_exception();
-                ep_peer_.notify_failure();
-            }
-        });
-        std::thread t1([&]() {
-            try {
-                ranks_[1]->mtp_forward(tok_ids, positions, M, from_target_h, nullptr,
-                                       /*compute_lm_head=*/false, /*compute_topk=*/false);
-            } catch (...) {
-                errs[1] = std::current_exception();
-                ep_peer_.notify_failure();
-            }
-        });
-        t0.join();
-        t1.join();
+    worker_.submit([&]() {
+        try {
+            ranks_[1]->mtp_forward(tok_ids, positions, M, from_target_h, nullptr,
+                                   /*compute_lm_head=*/false, /*compute_topk=*/false);
+        } catch (...) {
+            errs[1] = std::current_exception();
+            ep_peer_.notify_failure();
+        }
+    });
+    try {
+        ranks_[0]->mtp_forward(tok_ids, positions, M, from_target_h, out_next_tok,
+                               compute_lm_head, compute_topk);
+    } catch (...) {
+        errs[0] = std::current_exception();
+        ep_peer_.notify_failure();
     }
+    if (auto e1 = worker_.wait(); !errs[1]) errs[1] = e1;
     if (errs[0] || errs[1]) {
         for (auto& rk : ranks_) rk->recover_step_on_error(false);
         std::rethrow_exception(errs[0] ? errs[0] : errs[1]);
