@@ -193,9 +193,10 @@ TARGETS = [
     # Intel_Symbol_Table_Void_Program.
     # 28 = 26 + 2 (glm5_topk64_mass_s1, glm5_topk64_mass_s2 certified GPU top-64 + mass reduction).
     # 30 = 28 + 2 (glm5_mla_qback_vnni_bf16, glm5_mla_vproj_vnni_bf16 VNNI-packed MLA + single-pass M=9..16).
+    # 32 = 30 + 2 (grouped multi-expert FP8 XMX prefill + pair-row weighted accumulation).
     ("glm5_next_ops", "glm5_next_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     30, True, None),
+     32, True, None),
     # Same source without the prefill-only kernels (GLM5_DECODE128_ONLY): the decode and verify kernels at 128 GRF.
     ("glm5_next_ops_decode128", "glm5_next_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DGLM5_DECODE128_ONLY",
