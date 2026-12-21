@@ -3795,7 +3795,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
         bool first_user_seen = false;
         // mistral-common encode_user_content: text and image chunks in request order; each image is
         // ([IMG] x cols + [IMG_BREAK]) x rows with the final [IMG_BREAK] replaced by [IMG_END].
-        auto emit_nc_user_content = [&](const ChatMessage& msg) {
+        auto emit_nc_content = [&](const ChatMessage& msg) {
             if (msg.parts.empty()) {
                 dt(msg.content);
                 return;
@@ -3804,7 +3804,17 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             const int32_t img_id = token_to_id("[IMG]");
             const int32_t brk_id = token_to_id("[IMG_BREAK]");
             const int32_t end_id = token_to_id("[IMG_END]");
-            for (const auto& part : msg.parts) {
+            // Tekken v15 inherits v13 tool encoding. A single trailing image
+            // follows the reference's force_img_first rule; interleaved images
+            // keep their order and the request's original image indices.
+            const auto& parts = msg.parts;
+            const bool image_first = msg.role == "tool" && parts.size() > 1 &&
+                parts.back().kind == ChatContentPart::Kind::Image &&
+                std::all_of(parts.begin(), parts.end() - 1, [](const auto& p) {
+                    return p.kind == ChatContentPart::Kind::Text;
+                });
+            for (size_t i = 0; i < parts.size(); ++i) {
+                const auto& part = image_first ? parts[i == 0 ? parts.size() - 1 : i - 1] : parts[i];
                 if (part.kind == ChatContentPart::Kind::Text) {
                     dt(part.text);
                     continue;
@@ -3866,7 +3876,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                     emit_tools_and_settings();
                 }
                 sp("[INST]");
-                emit_nc_user_content(m);
+                emit_nc_content(m);
                 sp("[/INST]");
             } else if (m.role == "assistant") {
                 if (!m.reasoning.empty()) {
@@ -3892,7 +3902,7 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 sp("</s>");
             } else if (m.role == "tool") {
                 sp("[TOOL_RESULTS]");
-                dt(m.content);
+                emit_nc_content(m);
                 sp("[/TOOL_RESULTS]");
             } else {
                 throw std::invalid_argument("nemochonk chat template: unsupported role '" + m.role + "'");

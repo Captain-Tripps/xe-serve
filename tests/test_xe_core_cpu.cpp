@@ -8,6 +8,7 @@
 // CommandPipeline runtime concept and that the forward-declared handle types match ze_api.h.
 #include "xe_core/command_pipeline.hpp"
 #include "xe_core/draft_pipeline.hpp"
+#include "xe_core/engram_bridge.hpp"
 #include "xe_core/engine_concepts.hpp"
 #include "xe_core/linear_desc.hpp"
 #include "xe_core/manifest_v2.hpp"
@@ -95,6 +96,9 @@ struct NoopKvBackend {
 static_assert(PagedKvBackend<NoopKvBackend>);
 static_assert(!std::is_polymorphic_v<PagedKvTable<NoopKvBackend>>);
 static_assert(!std::is_polymorphic_v<XeBitManifest>);
+static_assert(!std::is_polymorphic_v<DonorByteTrie>);
+static_assert(!std::is_polymorphic_v<Utf8SuffixBridge>);
+static_assert(std::is_trivially_copyable_v<EngramSuffixState>);
 static_assert(std::is_trivially_copyable_v<XeDraftProposal>);
 static_assert(std::is_trivially_copyable_v<XeDraftCapabilities>);
 static_assert(std::is_trivially_copyable_v<XeVerifyOutcome>);

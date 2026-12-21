@@ -456,12 +456,23 @@ else
 fi
 
 echo "==> Building xe-serve (Release)..."
+if command -v ccache >/dev/null 2>&1; then
+  export CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS:-pch_defines,time_macros}"
+  echo "    Using ccache compiler cache (set XE_SERVE_USE_CCACHE=OFF to disable)."
+elif command -v sccache >/dev/null 2>&1; then
+  echo "    Using sccache compiler cache (set XE_SERVE_USE_CCACHE=OFF to disable)."
+fi
 cmake_gen_args=()
+for xe_cmake_opt in XE_USE_PCH XE_SERVE_USE_PCH XE_SERVE_USE_CCACHE XE_SERVE_USE_FAST_LINKER XE_SERVE_LTO; do
+  if [ -n "${!xe_cmake_opt+x}" ]; then
+    cmake_gen_args+=("-D${xe_cmake_opt}=${!xe_cmake_opt}")
+  fi
+done
 if command -v ninja >/dev/null 2>&1; then
   if [ -f build/CMakeCache.txt ] && ! grep -q '^CMAKE_GENERATOR:INTERNAL=Ninja$' build/CMakeCache.txt 2>/dev/null; then
     rm -rf build
   fi
-  cmake_gen_args=(-G Ninja)
+  cmake_gen_args+=(-G Ninja)
 fi
 cmake -B build "${cmake_gen_args[@]}" -DCMAKE_BUILD_TYPE=Release >/dev/null
 cmake --build build --parallel "$(nproc)"

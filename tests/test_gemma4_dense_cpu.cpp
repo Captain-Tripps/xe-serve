@@ -418,9 +418,18 @@ void test_xmx_policy() {
           "E4B prefill chunk rejects 15");
     check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(e4b, 4097); }, "[16, 4096]"),
           "E4B prefill chunk rejects 4097");
-    check(xe2::gemma4_prefill_max_batch(dense, 128) == 128, "dense 12B keeps the 128-row prefill batch");
-    check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(dense, 129); }, "needs Gemma-4 E4B or 26B-A4B"),
+    check(xe2::gemma4_prefill_max_batch(dense, 0) == 1024 && xe2::gemma4_prefill_max_batch(dense, 2048) == 2048 &&
+              xe2::gemma4_prefill_max_batch(dense, 4096) == 4096,
+          "dense 12B defaults to 1024 prefill chunk and accepts the 16..4096 multiple-of-16 contract");
+    check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(dense, 129); }, "multiple of 16"),
           "dense 12B rejects --prefill-chunk 129");
+    check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(dense, 4097); }, "[16, 4096]"),
+          "dense 12B rejects --prefill-chunk 4097");
+    check(xe2::gemma4_clamp_prefill_chunk_for_vram(dense, 1024, 20ULL << 30, false, 128) == 1024,
+          "dense 12B keeps default chunk 1024 with 20 GiB free VRAM");
+    check(xe2::gemma4_clamp_prefill_chunk_for_vram(dense, 1024, 512ULL << 20, false, 128) < 1024 &&
+              xe2::gemma4_clamp_prefill_chunk_for_vram(dense, 1024, 64ULL << 20, false, 128) == 128,
+          "dense 12B clamps default prefill chunk down cleanly under tight VRAM headroom");
     check(xe2::gemma4_prefill_max_batch(moe, 0) == 1024 && xe2::gemma4_prefill_max_batch(moe, 4096) == 4096,
           "26B-A4B prefill chunk default is 1024 and accepts the 16..4096 contract");
     check(throws_with([&] { (void)xe2::gemma4_prefill_max_batch(moe, 129); }, "multiple of 16"),

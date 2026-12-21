@@ -164,6 +164,12 @@ inline uint mg_quant4_pack(float a, float b, float c, float d, float inv_sc, int
            (((uint)(uchar)(char)q2) << 16) | (((uint)(uchar)(char)q3) << 24);
 }
 
+// Unpack 8 OCP E2M1 nibbles * blk_sc_raw -> 4 packed BF16 pairs for BF16 DPAS B-operand.
+inline uint4 mg_nvfp4_u32_to_bf16x8(uint u, float blk_sc_raw) {
+    const float8 w = mg_e2m1_u32_to_f8_raw(u) * blk_sc_raw;
+    return mg_pack_bf16_8(w);
+}
+
 // Exact BF16-rounded silu(gate) * up for 8 packed BF16 elements (0-ULP identical to mg_silu_mul_bf16 -> readback).
 inline float8 mg_silu_mul_bfr8(uint4 gp, uint4 up) {
     const float8 g = mg_unpack_bf16_8(gp);
@@ -5379,6 +5385,223 @@ kernel void mg_q4_xmx_m32_sk4_i8_f32(
     }
 }
 
+// N1a. Single-Launch Direct Register-Unpack M<=16 NVFP4 XMX BF16 Verify GEMM -> BF16 (128-GRF, 0 B SLM, 0 barriers!).
+//      Reads Wp/Wsc_e4m3 ONCE directly into registers. K % 32 == 0, N % 16 == 0.
+// Grid: (ceil(N / 64), ceil(M / 16), 1), Local: (64, 1, 1)
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_nvfp4_xmx_m16_bf16(
+    const global ushort* restrict A,
+    const global uchar*  restrict Wp,
+    const global uchar*  restrict Wsc_e4m3,
+    const float Wsc2,
+    global ushort*       restrict C,
+    const int M, const int K, const int N
+) {
+    const int sg   = (int)get_sub_group_id();       // 0..3
+    const int lane = (int)get_sub_group_local_id(); // 0..15
+    const int n0   = (int)get_group_id(0) * 64 + sg * 16;
+    const int rm0  = (int)get_group_id(1) * 16;
+    if (rm0 >= M || n0 >= N) return;
+
+    const int col  = n0 + lane;
+    const int wcol = min(col, N - 1);
+    const int K2   = K >> 1;
+    const int K16  = K >> 4;
+    const int a_pitch = K * 2;
+    const float sc2_16k = Wsc2 * 16384.0f;
+    const global uchar* wrow = Wp       + (size_t)wcol * (size_t)K2;
+    const global uchar* srow = Wsc_e4m3 + (size_t)wcol * (size_t)K16;
+
+    const bool has_m1 = (rm0 + 8 < M);
+    float8 f0 = (float8)(0.0f), f1 = (float8)(0.0f);
+
+    #pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        const uint4 wq = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
+        const uint sp  = (uint)(*(const global ushort*)(srow + (k0 >> 4)));
+        short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
+        {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A, a_pitch, M, a_pitch, (int2)(k0, rm0), ab);
+            a00 = as_short8(vload8(0, &ab[0]));
+            a01 = as_short8(vload8(0, &ab[8]));
+        }
+        if (has_m1) {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A, a_pitch, M, a_pitch, (int2)(k0, rm0 + 8), ab);
+            a10 = as_short8(vload8(0, &ab[0]));
+            a11 = as_short8(vload8(0, &ab[8]));
+        }
+        {
+            const float s0 = mg_e4m3_to_f(sp & 0xFFu) * sc2_16k;
+            const int8 b0 = as_int8((uint8)(mg_nvfp4_u32_to_bf16x8(wq.x, s0),
+                                            mg_nvfp4_u32_to_bf16x8(wq.y, s0)));
+            f0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a00, b0, f0);
+            if (has_m1) f1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a10, b0, f1);
+        }
+        {
+            const float s1 = mg_e4m3_to_f(sp >> 8) * sc2_16k;
+            const int8 b1 = as_int8((uint8)(mg_nvfp4_u32_to_bf16x8(wq.z, s1),
+                                            mg_nvfp4_u32_to_bf16x8(wq.w, s1)));
+            f0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a01, b1, f0);
+            if (has_m1) f1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a11, b1, f1);
+        }
+    }
+
+    if (col < N) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (rm0 + r < M)     C[(size_t)(rm0 + r)     * (size_t)N + (size_t)col] = mg_f2bf(f0[r]);
+            if (rm0 + 8 + r < M) C[(size_t)(rm0 + 8 + r) * (size_t)N + (size_t)col] = mg_f2bf(f1[r]);
+        }
+    }
+}
+
+// N1b. Single-Launch Direct Register-Unpack M<=16 NVFP4 XMX BF16 LM-Head Verify GEMM -> FP32 + softcap (0 B SLM, 0 barriers!).
+// Grid: (ceil(N / 64), ceil(M / 16), 1), Local: (64, 1, 1)
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_nvfp4_xmx_m16_f32(
+    const global ushort* restrict A,
+    const global uchar*  restrict Wp,
+    const global uchar*  restrict Wsc_e4m3,
+    const float Wsc2,
+    global float*        restrict C,
+    const int M, const int K, const int N,
+    const float out_mult, const float softcap
+) {
+    const int sg   = (int)get_sub_group_id();       // 0..3
+    const int lane = (int)get_sub_group_local_id(); // 0..15
+    const int n0   = (int)get_group_id(0) * 64 + sg * 16;
+    const int rm0  = (int)get_group_id(1) * 16;
+    if (rm0 >= M || n0 >= N) return;
+
+    const int col  = n0 + lane;
+    const int wcol = min(col, N - 1);
+    const int K2   = K >> 1;
+    const int K16  = K >> 4;
+    const int a_pitch = K * 2;
+    const float sc2_16k = Wsc2 * 16384.0f;
+    const global uchar* wrow = Wp       + (size_t)wcol * (size_t)K2;
+    const global uchar* srow = Wsc_e4m3 + (size_t)wcol * (size_t)K16;
+
+    const bool has_m1 = (rm0 + 8 < M);
+    float8 f0 = (float8)(0.0f), f1 = (float8)(0.0f);
+
+    #pragma unroll 1
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        const uint4 wq = *(const global uint4*)(wrow + ((size_t)k0 >> 1));
+        const uint sp  = (uint)(*(const global ushort*)(srow + (k0 >> 4)));
+        short8 a00, a01, a10 = (short8)(0), a11 = (short8)(0);
+        {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A, a_pitch, M, a_pitch, (int2)(k0, rm0), ab);
+            a00 = as_short8(vload8(0, &ab[0]));
+            a01 = as_short8(vload8(0, &ab[8]));
+        }
+        if (has_m1) {
+            ushort ab[16];
+            intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A, a_pitch, M, a_pitch, (int2)(k0, rm0 + 8), ab);
+            a10 = as_short8(vload8(0, &ab[0]));
+            a11 = as_short8(vload8(0, &ab[8]));
+        }
+        {
+            const float s0 = mg_e4m3_to_f(sp & 0xFFu) * sc2_16k;
+            const int8 b0 = as_int8((uint8)(mg_nvfp4_u32_to_bf16x8(wq.x, s0),
+                                            mg_nvfp4_u32_to_bf16x8(wq.y, s0)));
+            f0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a00, b0, f0);
+            if (has_m1) f1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a10, b0, f1);
+        }
+        {
+            const float s1 = mg_e4m3_to_f(sp >> 8) * sc2_16k;
+            const int8 b1 = as_int8((uint8)(mg_nvfp4_u32_to_bf16x8(wq.z, s1),
+                                            mg_nvfp4_u32_to_bf16x8(wq.w, s1)));
+            f0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a01, b1, f0);
+            if (has_m1) f1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a11, b1, f1);
+        }
+    }
+
+    if (col < N) {
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (rm0 + r < M)     C[(size_t)(rm0 + r)     * (size_t)N + (size_t)col] = mg_softcap(f0[r], out_mult, softcap);
+            if (rm0 + 8 + r < M) C[(size_t)(rm0 + 8 + r) * (size_t)N + (size_t)col] = mg_softcap(f1[r], out_mult, softcap);
+        }
+    }
+}
+
+// N2. L2-Strip Dequant-Once NVFP4 -> VNNI BF16 (0 WG barriers, 100% coalesced 64B Wp reads + 512B VNNI W_strip writes).
+//     Dequants Wp[n_begin..n_begin+n_cnt, 0..K) into W_strip[n_cnt/16][K/16][8][16] (packed BF16 pairs).
+//     n_cnt % 16 == 0, K % 128 == 0. Grid: (ceil(n_cnt / 64), K / 128, 1), Local: (64, 1, 1).
+__attribute__((reqd_work_group_size(64, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_nvfp4_strip_dequant_bf16(
+    const global uchar* restrict Wp,
+    const global uchar* restrict Wsc_e4m3,
+    const float Wsc2,
+    global uint*        restrict W_strip,
+    const int n_begin, const int n_cnt, const int K
+) {
+    const int sg     = (int)get_sub_group_id();       // 0..3
+    const int lane   = (int)get_sub_group_local_id(); // 0..15
+    const int nt     = (int)get_group_id(0) * 4 + sg;
+    const int nt_tot = n_cnt >> 4;
+    if (nt >= nt_tot) return;
+
+    const int G      = K >> 7;
+    const int K2     = K >> 1;
+    const int K16    = K >> 4;
+    const int kb_tot = K16;
+    const int n0     = n_begin + nt * 16;
+    const int blk_l  = lane >> 1;        // 0..7 (8 gs=16 blocks per 128-K group)
+    const int p0     = (lane & 1) << 2;  // 0 or 4 (4 packed BF16 pairs per uint)
+    const int g_step = (int)get_num_groups(1);
+    const float sc2_16k = Wsc2 * 16384.0f;
+
+    global uint* wt = W_strip + (long)nt * (long)kb_tot * 128L;
+    local uint s_T[4][8][8][17];
+
+    for (int g = (int)get_group_id(1); g < G; g += g_step) {
+        const size_t ku = ((size_t)g << 4) + (size_t)lane;
+        const size_t su = ((size_t)g << 3) + (size_t)blk_l;
+        #pragma unroll 1
+        for (int r = 0; r < 16; r += 4) {
+            const uint w0 = ((const global uint*)(Wp + (size_t)(n0 + r + 0) * (size_t)K2))[ku];
+            const uint w1 = ((const global uint*)(Wp + (size_t)(n0 + r + 1) * (size_t)K2))[ku];
+            const uint w2 = ((const global uint*)(Wp + (size_t)(n0 + r + 2) * (size_t)K2))[ku];
+            const uint w3 = ((const global uint*)(Wp + (size_t)(n0 + r + 3) * (size_t)K2))[ku];
+            const float s0 = mg_e4m3_to_f((uint)Wsc_e4m3[(size_t)(n0 + r + 0) * (size_t)K16 + su]) * sc2_16k;
+            const float s1 = mg_e4m3_to_f((uint)Wsc_e4m3[(size_t)(n0 + r + 1) * (size_t)K16 + su]) * sc2_16k;
+            const float s2 = mg_e4m3_to_f((uint)Wsc_e4m3[(size_t)(n0 + r + 2) * (size_t)K16 + su]) * sc2_16k;
+            const float s3 = mg_e4m3_to_f((uint)Wsc_e4m3[(size_t)(n0 + r + 3) * (size_t)K16 + su]) * sc2_16k;
+            const uint4 q0 = mg_nvfp4_u32_to_bf16x8(w0, s0);
+            const uint4 q1 = mg_nvfp4_u32_to_bf16x8(w1, s1);
+            const uint4 q2 = mg_nvfp4_u32_to_bf16x8(w2, s2);
+            const uint4 q3 = mg_nvfp4_u32_to_bf16x8(w3, s3);
+            s_T[sg][blk_l][p0 + 0][r + 0] = q0.x; s_T[sg][blk_l][p0 + 1][r + 0] = q0.y;
+            s_T[sg][blk_l][p0 + 2][r + 0] = q0.z; s_T[sg][blk_l][p0 + 3][r + 0] = q0.w;
+            s_T[sg][blk_l][p0 + 0][r + 1] = q1.x; s_T[sg][blk_l][p0 + 1][r + 1] = q1.y;
+            s_T[sg][blk_l][p0 + 2][r + 1] = q1.z; s_T[sg][blk_l][p0 + 3][r + 1] = q1.w;
+            s_T[sg][blk_l][p0 + 0][r + 2] = q2.x; s_T[sg][blk_l][p0 + 1][r + 2] = q2.y;
+            s_T[sg][blk_l][p0 + 2][r + 2] = q2.z; s_T[sg][blk_l][p0 + 3][r + 2] = q2.w;
+            s_T[sg][blk_l][p0 + 0][r + 3] = q3.x; s_T[sg][blk_l][p0 + 1][r + 3] = q3.y;
+            s_T[sg][blk_l][p0 + 2][r + 3] = q3.z; s_T[sg][blk_l][p0 + 3][r + 3] = q3.w;
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        const int kb_base = g << 3;
+        #pragma unroll 1
+        for (int b = 0; b < 8; ++b) {
+            global uint* dst = wt + (long)(kb_base + b) * 128L;
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                dst[p * 16 + lane] = s_T[sg][b][p][lane];
+            }
+        }
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    }
+}
+
 // ============================================================================================================
 // 23-28. 256-GRF ONLY: Xe2 XMX DPAS High-Throughput Prefill Kernels (BF16, NVFP4, L2-Strip exact QAT INT8)
 // ============================================================================================================
@@ -5395,12 +5618,6 @@ inline uint4 mg_q4_u32_to_bf16x8(uint u, float sc, float bias) {
     const uint p3 = (uint)mg_f2bf(fma((float)((u >> 24) & 15u), sc, bias))
                   | ((uint)mg_f2bf(fma((float)((u >> 28) & 15u), sc, bias)) << 16);
     return (uint4)(p0, p1, p2, p3);
-}
-
-// Unpack 8 OCP E2M1 nibbles * blk_sc_raw -> 4 packed BF16 pairs for BF16 DPAS B-operand.
-inline uint4 mg_nvfp4_u32_to_bf16x8(uint u, float blk_sc_raw) {
-    const float8 w = mg_e2m1_u32_to_f8_raw(u) * blk_sc_raw;
-    return mg_pack_bf16_8(w);
 }
 
 // 23. Xe2 XMX BF16 DPAS fractional_q4 (gs=256) GEMM -> BF16 (32M x 64N/WG, 4 SGs, transposed Wsc_T/Woff_T [G, N]).
@@ -6706,6 +6923,162 @@ kernel void mg_dp_gemm_i8_sm(
     }
 }
 
+// 28c. L2-Strip NVFP4 Dequant-Once BF16 XMX DPAS Prefill GEMM -> BF16 (0 SLM, 0 barriers, PANEL_M=4 L2 swizzle).
+//      WG_TM=128, WG_TN=128, 16 SGs (4x4, 32M x 32N/SG). Consumes W_strip[n_cnt/16][K/16][8][16] (packed BF16 pairs).
+// Grid: (ceil(n_cnt / 128), ceil(M / 128), 1), Local: (256, 1, 1)
+#define MG_NVP_PANEL_M 4
+#define MG_NVP_WG_SWIZZLE(WG_X, WG_Y) \
+    const int _gx_tot = (int)get_num_groups(0); \
+    const int _gy_tot = (int)get_num_groups(1); \
+    const int _lin    = (int)get_group_id(1) * _gx_tot + (int)get_group_id(0); \
+    const int _wpp    = MG_NVP_PANEL_M * _gx_tot; \
+    const int _pid    = _lin / _wpp; \
+    const int _rem    = _lin - _pid * _wpp; \
+    const int _fny    = _pid * MG_NVP_PANEL_M; \
+    const int _pnh    = min(MG_NVP_PANEL_M, _gy_tot - _fny); \
+    const int WG_X    = _rem / _pnh; \
+    const int WG_Y    = _fny + (_rem - WG_X * _pnh);
+
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_nvfp4_dp_gemm_bf16(
+    const global ushort* restrict A,
+    const global uint*   restrict W_strip,
+    global ushort*       restrict C,
+    const int M, const int n_cnt, const int K, const int N_full, const int n_begin
+) {
+    MG_NVP_WG_SWIZZLE(wg_x, wg_y)
+    const int sg     = (int)get_sub_group_id();       // 0..15
+    const int lane   = (int)get_sub_group_local_id(); // 0..15
+    const int sgm    = sg >> 2;                       // 0..3
+    const int sgn    = sg & 3;                        // 0..3
+    const int rm0    = wg_y * 128 + sgm * 32;
+    const int nt_tot = n_cnt >> 4;
+    const int nt0    = wg_x * 8 + sgn * 2;
+    if (rm0 >= M || nt0 >= nt_tot) return;
+
+    const bool live_n1 = (nt0 + 1 < nt_tot);
+    const int ntc1     = live_n1 ? (nt0 + 1) : 0;
+    const int kb_tot   = K >> 4;
+    const int a_pitch  = K * 2;
+    const global uint* wt0 = W_strip + (long)nt0  * (long)kb_tot * 128L;
+    const global uint* wt1 = W_strip + (long)ntc1 * (long)kb_tot * 128L;
+
+    const int colx0 = n_begin + nt0 * 16;
+    const int colx1 = colx0 + 16;
+
+    float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0, f4 = f0, f5 = f0, f6 = f0, f7 = f0;
+
+    #pragma unroll 1
+    for (int kbh = 0; kbh < kb_tot; kbh += 2) {
+        const int kp = kbh + 4;
+        if (kp < kb_tot) {
+            if (sgn == 0) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A, a_pitch, M, a_pitch, (int2)(kp * 16, rm0));
+            }
+            if (sgm == 0) {
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+            }
+        }
+        const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+            (long)A, a_pitch - 1, M - 1, a_pitch - 1, (int2)(kbh * 16, rm0));
+        const int8 b00 = MG_DP_LDB(wt0, kbh),     b01 = MG_DP_LDB(wt1, kbh);
+        const int8 b10 = MG_DP_LDB(wt0, kbh + 1), b11 = MG_DP_LDB(wt1, kbh + 1);
+        f0 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 0), b00, f0); f4 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 0), b01, f4);
+        f1 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 1), b00, f1); f5 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 1), b01, f5);
+        f2 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 2), b00, f2); f6 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 2), b01, f6);
+        f3 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 3), b00, f3); f7 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 3), b01, f7);
+        f0 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 4), b10, f0); f4 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 4), b11, f4);
+        f1 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 5), b10, f1); f5 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 5), b11, f5);
+        f2 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 6), b10, f2); f6 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 6), b11, f6);
+        f3 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 7), b10, f3); f7 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 7), b11, f7);
+    }
+
+    MG_DP_STORE8_BF16(colx0, rm0 +  0, f0);
+    MG_DP_STORE8_BF16(colx0, rm0 +  8, f1);
+    MG_DP_STORE8_BF16(colx0, rm0 + 16, f2);
+    MG_DP_STORE8_BF16(colx0, rm0 + 24, f3);
+    if (live_n1) {
+        MG_DP_STORE8_BF16(colx1, rm0 +  0, f4);
+        MG_DP_STORE8_BF16(colx1, rm0 +  8, f5);
+        MG_DP_STORE8_BF16(colx1, rm0 + 16, f6);
+        MG_DP_STORE8_BF16(colx1, rm0 + 24, f7);
+    }
+}
+
+// 28d. Small-M / narrow-strip NVFP4 BF16 XMX variant: WG_TM=64, WG_TN=128 (8 SGs = 2x4).
+// Grid: (ceil(n_cnt / 128), ceil(M / 64), 1), Local: (128, 1, 1)
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_nvfp4_dp_gemm_bf16_sm(
+    const global ushort* restrict A,
+    const global uint*   restrict W_strip,
+    global ushort*       restrict C,
+    const int M, const int n_cnt, const int K, const int N_full, const int n_begin
+) {
+    MG_NVP_WG_SWIZZLE(wg_x, wg_y)
+    const int sg     = (int)get_sub_group_id();       // 0..7
+    const int lane   = (int)get_sub_group_local_id(); // 0..15
+    const int sgm    = sg >> 2;                       // 0..1
+    const int sgn    = sg & 3;                        // 0..3
+    const int rm0    = wg_y * 64 + sgm * 32;
+    const int nt_tot = n_cnt >> 4;
+    const int nt0    = wg_x * 8 + sgn * 2;
+    if (rm0 >= M || nt0 >= nt_tot) return;
+
+    const bool live_n1 = (nt0 + 1 < nt_tot);
+    const int ntc1     = live_n1 ? (nt0 + 1) : 0;
+    const int kb_tot   = K >> 4;
+    const int a_pitch  = K * 2;
+    const global uint* wt0 = W_strip + (long)nt0  * (long)kb_tot * 128L;
+    const global uint* wt1 = W_strip + (long)ntc1 * (long)kb_tot * 128L;
+
+    const int colx0 = n_begin + nt0 * 16;
+    const int colx1 = colx0 + 16;
+
+    float8 f0 = (float8)(0.0f), f1 = f0, f2 = f0, f3 = f0, f4 = f0, f5 = f0, f6 = f0, f7 = f0;
+
+    #pragma unroll 1
+    for (int kbh = 0; kbh < kb_tot; kbh += 2) {
+        const int kp = kbh + 4;
+        if (kp < kb_tot) {
+            if (sgn == 0) {
+                intel_sub_group_2d_block_prefetch_16b_32r16x2c((global void*)A, a_pitch, M, a_pitch, (int2)(kp * 16, rm0));
+            }
+            if (sgm == 0) {
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt0, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+                intel_sub_group_2d_block_prefetch_32b_16r16x1c((global void*)wt1, 64, kb_tot * 8, 64, (int2)(0, kp * 8));
+            }
+        }
+        const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+            (long)A, a_pitch - 1, M - 1, a_pitch - 1, (int2)(kbh * 16, rm0));
+        const int8 b00 = MG_DP_LDB(wt0, kbh),     b01 = MG_DP_LDB(wt1, kbh);
+        const int8 b10 = MG_DP_LDB(wt0, kbh + 1), b11 = MG_DP_LDB(wt1, kbh + 1);
+        f0 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 0), b00, f0); f4 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 0), b01, f4);
+        f1 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 1), b00, f1); f5 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 1), b01, f5);
+        f2 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 2), b00, f2); f6 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 2), b01, f6);
+        f3 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 3), b00, f3); f7 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 3), b01, f7);
+        f0 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 4), b10, f0); f4 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 4), b11, f4);
+        f1 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 5), b10, f1); f5 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 5), b11, f5);
+        f2 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 6), b10, f2); f6 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 6), b11, f6);
+        f3 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 7), b10, f3); f7 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 7), b11, f7);
+    }
+
+    MG_DP_STORE8_BF16(colx0, rm0 +  0, f0);
+    MG_DP_STORE8_BF16(colx0, rm0 +  8, f1);
+    MG_DP_STORE8_BF16(colx0, rm0 + 16, f2);
+    MG_DP_STORE8_BF16(colx0, rm0 + 24, f3);
+    if (live_n1) {
+        MG_DP_STORE8_BF16(colx1, rm0 +  0, f4);
+        MG_DP_STORE8_BF16(colx1, rm0 +  8, f5);
+        MG_DP_STORE8_BF16(colx1, rm0 + 16, f6);
+        MG_DP_STORE8_BF16(colx1, rm0 + 24, f7);
+    }
+}
+
+#undef MG_NVP_WG_SWIZZLE
+#undef MG_NVP_PANEL_M
 #undef MG_DP_STORE8_BF16
 #undef MG_DP_LDB
 #undef MG_DP_WG_SWIZZLE
