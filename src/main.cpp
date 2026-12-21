@@ -3507,6 +3507,9 @@ private:
         st.spec_batched_steps = j->spec_batched_steps;
         st.spec_rounds = j->spec_rounds;
         st.finish_reason = j->finish_reason;
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+            if (engine_.kv_zc_enabled()) engine_.zc_log_stats("job-end");
+        }
         log_job_end(*j, j->cancelled.load(std::memory_order_relaxed) ? "cancelled" : "ok", j->finish_reason.c_str());
         free_slots.push_back(j->slot_id);
         j->finish_with_stats(st);
@@ -4633,6 +4636,9 @@ private:
                         continue;
                     }
                     if (engine_.kv_unified()) job->kv_reserved = kv_need_tokens;
+                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) {
+                        if (engine_.kv_zc_enabled()) engine_.zc_log_stats("admit");
+                    }
                     start_job(job, xe2::q4_job_mtp_ready(want_mtp, use_live, live_choice.mtp_in_sync), pc_on);
                 }
                 // Whatever is still queued was held back this iteration: remember why (see stop_epoch_) and count it.
@@ -13022,7 +13028,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
             xe2::Q4PrefixCache prefix_cache(prefix_cache_enabled, prefix_cache_mb);
             if (prefix_cache_system_map > 0) prefix_cache.set_system_map_limit(prefix_cache_system_map);
-            if (!xe2::env_flag_on("XE_NO_VRAM_RADIX_CACHE") && prefix_cache.max_bytes() && l0.vmem_cache_available()) {
+            if (!engine.kv_zc_enabled() && !xe2::env_flag_on("XE_NO_VRAM_RADIX_CACHE") && prefix_cache.max_bytes() && l0.vmem_cache_available()) {
                 prefix_cache.vram = {std::make_shared<xe2::Q4VramRadixCache>(l0), nvme_identity(engine, "single")};
             }
             // A cancelled session can return before its final flush. The cache dies before the engine.
