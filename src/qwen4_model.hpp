@@ -1460,7 +1460,8 @@ public:
     int*  h_moe_nt_ = nullptr;            // pinned [64] prefill: tiles per wave
     std::vector<MoeWave> moe_waves_;
     MoeRouteDump moe_route_dump_;         // XE_MOE_ROUTE_DUMP=<path>: router ids per decode step and layer (off: one bool test per layer)
-    // --moe-kv-lend: class 0's slab is elastic; the lender sizes the slots borrowed from the unified KV pool.
+    // --moe-kv-lend: the slab of class moe_lend_class_ is elastic; the lender sizes the slots borrowed from the unified KV pool.
+    size_t moe_lend_class_ = 0;               // residency class with the most layers (moe_lend_class_index)
     std::optional<MoeLendGeometry> moe_lend_geom_;
     std::unique_ptr<MoeKvLender> moe_lend_;   // built at the first forward call, once the KV pool cap is final
     // --moe-hot-profile: router counts, saved on shutdown and every kMoeHotSaveSeconds; warm start + tier-2 pre-staging at init.
