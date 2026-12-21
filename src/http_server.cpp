@@ -1843,22 +1843,28 @@ std::string build_timings_json(const GenerateStats& st) {
     // cache_n/processed follow the http_metrics.hpp contract: cached clamped to [0, prompt].
     const int cache_n = st.cached_tokens < 0 ? 0 : std::min(st.cached_tokens, std::max(0, st.prompt_tokens));
     const int new_prompt_toks = std::max(0, st.prompt_tokens - cache_n);
-    double pre_tps = (st.prefill_ms > 0.0) ? (1000.0 * (new_prompt_toks > 0 ? new_prompt_toks : st.prompt_tokens) / st.prefill_ms) : 0.0;
+    const double pre_token_ms = (new_prompt_toks > 0 && st.prefill_ms > 0.0)
+                                    ? st.prefill_ms / new_prompt_toks : 0.0;
+    const double pre_tps = (new_prompt_toks > 0 && st.prefill_ms > 0.0)
+                               ? 1000.0 * new_prompt_toks / st.prefill_ms : 0.0;
     const int decoded = st.decode_tokens();
-    double dec_tps = (decoded > 0 && st.decode_ms > 0.0) ? (1000.0 * decoded / st.decode_ms) : 0.0;
+    const double dec_token_ms = (decoded > 0 && st.decode_ms > 0.0)
+                                    ? st.decode_ms / decoded : 0.0;
+    const double dec_tps = (decoded > 0 && st.decode_ms > 0.0)
+                               ? 1000.0 * decoded / st.decode_ms : 0.0;
     // prompt_n is the llama-server contract: tokens actually processed
     // (prompt_tokens - cached_tokens); the whole prompt is prompt_n + cache_n.
-    char buf[768];
+    char buf[1024];
     std::string json;
     if (st.spec_drafted > 0) {
         double acc = 100.0 * (double)st.spec_accepted / (double)st.spec_drafted;
         std::snprintf(buf, sizeof(buf),
-            "{\"prompt_n\":%d,\"cache_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
-            "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f,"
+            "{\"prompt_n\":%d,\"cache_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_token_ms\":%.2f,\"prompt_per_second\":%.2f,"
+            "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_token_ms\":%.2f,\"predicted_per_second\":%.2f,"
             "\"spec_drafted\":%d,\"spec_accepted\":%d,\"spec_accept_rate\":%.2f,"
             "\"draft_n\":%d,\"draft_n_accepted\":%d",
-            new_prompt_toks, cache_n, st.prefill_ms, pre_tps,
-            st.completion_tokens, st.decode_ms, dec_tps,
+            new_prompt_toks, cache_n, st.prefill_ms, pre_token_ms, pre_tps,
+            st.completion_tokens, st.decode_ms, dec_token_ms, dec_tps,
             st.spec_drafted, st.spec_accepted, acc,
             st.spec_drafted, st.spec_accepted);
         json = buf;
@@ -1868,10 +1874,10 @@ std::string build_timings_json(const GenerateStats& st) {
             json += ",\"draft_rounds\":" + std::to_string(st.spec_rounds);
     } else {
         std::snprintf(buf, sizeof(buf),
-            "{\"prompt_n\":%d,\"cache_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,"
-            "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_second\":%.2f",
-            new_prompt_toks, cache_n, st.prefill_ms, pre_tps,
-            st.completion_tokens, st.decode_ms, dec_tps);
+            "{\"prompt_n\":%d,\"cache_n\":%d,\"prompt_ms\":%.2f,\"prompt_per_token_ms\":%.2f,\"prompt_per_second\":%.2f,"
+            "\"predicted_n\":%d,\"predicted_ms\":%.2f,\"predicted_per_token_ms\":%.2f,\"predicted_per_second\":%.2f",
+            new_prompt_toks, cache_n, st.prefill_ms, pre_token_ms, pre_tps,
+            st.completion_tokens, st.decode_ms, dec_token_ms, dec_tps);
         json = buf;
     }
     if (st.prefix_result != PrefixCacheResult::Disabled) {
@@ -3080,19 +3086,20 @@ int run_openai_http_server(
                                         ",\"choices\":[{\"index\":0,\"text\":\"\",\"finish_reason\":" + json_escape(stats.finish_reason) + "}]}\n\n";
                         }
                         send_str(cfd, fin_chunk);
+                        std::string uch =
+                            "data: {\"id\":" + json_escape(req_id) +
+                            ",\"object\":" + json_escape(is_chat ? "chat.completion.chunk" : "text_completion") +
+                            ",\"created\":" + std::to_string(created) +
+                            ",\"model\":" + json_escape(cfg.model_id) +
+                            ",\"choices\":[]";
                         if (prep.include_usage) {
-                            std::string uch =
-                                "data: {\"id\":" + json_escape(req_id) +
-                                ",\"object\":" + json_escape(is_chat ? "chat.completion.chunk" : "text_completion") +
-                                ",\"created\":" + std::to_string(created) +
-                                ",\"model\":" + json_escape(cfg.model_id) +
-                                ",\"choices\":[],\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
-                                ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
-                                ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                                ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
-                                "}},\"timings\":" + build_timings_json(stats) + "}\n\n";
-                            send_str(cfd, uch);
+                            uch += ",\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
+                                   ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
+                                   ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
+                                   ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}";
                         }
+                        uch += ",\"timings\":" + build_timings_json(stats) + "}\n\n";
+                        send_str(cfd, uch);
                         send_str(cfd, "data: [DONE]\n\n");
                     }
                 } else {
