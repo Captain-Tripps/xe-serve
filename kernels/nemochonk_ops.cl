@@ -164,27 +164,37 @@ inline uint4 nc_e2m1_u32_to_bf16x8_fast(uint v, uint e8) {
 }
 
 // Exact 2 * E2M1 nibble -> signed int8 byte in {-12,-8,-6,-4,-3,-2,-1,0,+1,+2,+3,+4,+6,+8,+12} (ZERO quant error!).
-inline uint nc_e2m1_nib_to_i8_u8(uint c) {
-    const uint mag = c & 7u;
-    int v = (int)mag;
-    if (mag == 5u) v = 6;
-    else if (mag == 6u) v = 8;
-    else if (mag == 7u) v = 12;
-    if (c & 8u) v = -v;
-    return (uint)(uchar)(char)v;
+// Carry-free 4-lane SWAR: nibbles in bits [3:0], [11:8], [19:16], [27:24] -> signed int8 bytes.
+inline uint nc_e2m1_swar4_to_i8x4(uint nib) {
+    const uint e    = (nib >> 1) & 0x03030303u;
+    const uint m    = nib & 0x01010101u;
+    const uint nz   = (e | (e >> 1)) & 0x01010101u;
+    const uint mant = (nz << 1) + m;
+    const uint sh   = e - nz;
+    const uint s1   = sh & 0x01010101u;
+    const uint s2   = (sh >> 1) & 0x01010101u;
+    const uint m1   = (s1 << 8) - s1;
+    const uint m2   = (s2 << 8) - s2;
+    uint mag        = mant + (mant & m1);
+    mag             = (mag & ~m2) | ((mag & m2) << 2);
+    const uint sbit = (nib >> 3) & 0x01010101u;
+    const uint sb   = (sbit << 8) - sbit;
+    const uint x    = mag ^ sb;
+    return ((x & 0x7F7F7F7Fu) + sbit) ^ (x & 0x80808080u);
 }
 
 inline uint2 nc_e2m1_u32_to_i8x8(uint v) {
-    const uint b0 = nc_e2m1_nib_to_i8_u8(v & 15u);
-    const uint b1 = nc_e2m1_nib_to_i8_u8((v >> 4) & 15u);
-    const uint b2 = nc_e2m1_nib_to_i8_u8((v >> 8) & 15u);
-    const uint b3 = nc_e2m1_nib_to_i8_u8((v >> 12) & 15u);
-    const uint b4 = nc_e2m1_nib_to_i8_u8((v >> 16) & 15u);
-    const uint b5 = nc_e2m1_nib_to_i8_u8((v >> 20) & 15u);
-    const uint b6 = nc_e2m1_nib_to_i8_u8((v >> 24) & 15u);
-    const uint b7 = nc_e2m1_nib_to_i8_u8((v >> 28) & 15u);
-    return (uint2)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24),
-                   b4 | (b5 << 8) | (b6 << 16) | (b7 << 24));
+    const uint e4 = nc_e2m1_swar4_to_i8x4(v & 0x0F0F0F0Fu);
+    const uint o4 = nc_e2m1_swar4_to_i8x4((v >> 4) & 0x0F0F0F0Fu);
+    const uint lo = (e4 & 0x000000FFu)
+                  | ((o4 & 0x000000FFu) << 8)
+                  | ((e4 & 0x0000FF00u) << 8)
+                  | ((o4 & 0x0000FF00u) << 16);
+    const uint hi = ((e4 >> 16) & 0x000000FFu)
+                  | ((o4 >> 8)  & 0x0000FF00u)
+                  | ((e4 >> 8)  & 0x00FF0000u)
+                  | (o4         & 0xFF000000u);
+    return (uint2)(lo, hi);
 }
 
 // Fast exact-to-BF16 clamped ReLU^2: skips all v <= 0 (50%+ of activations) and uses 1-op hardware exp2 for tanh(z>0)!
