@@ -4,6 +4,7 @@
 #include "eos_ids.hpp"
 #include "tokenizer.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
@@ -60,6 +61,9 @@ std::filesystem::path write_fixture() {
     {"rank": 7, "token_str": "[TOOL_RESULTS]", "is_control": true},
     {"rank": 8, "token_str": "[/TOOL_RESULTS]", "is_control": true},
     {"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true},
+    {"rank": 10, "token_str": "[IMG]", "is_control": true},
+    {"rank": 12, "token_str": "[IMG_BREAK]", "is_control": true},
+    {"rank": 13, "token_str": "[IMG_END]", "is_control": true},
     {"rank": 32, "token_str": "[ARGS]", "is_control": true},
     {"rank": 33, "token_str": "[CALL_ID]", "is_control": true},
     {"rank": 34, "token_str": "[THINK]", "is_control": false},
@@ -206,6 +210,28 @@ int main(int argc, char** argv) {
         "[TOOL_RESULTS]Sunny 20C[/TOOL_RESULTS]"
         "[INST]Thanks[/INST]";
     assert(rendered == expected);
+
+    {
+        auto pictured = msgs;
+        using Kind = ChatContentPart::Kind;
+        auto& tool = pictured.at(3);
+        tool.parts = {{Kind::Text, "x"}, {Kind::Image, "", 4, 2}};
+        auto check_parts = [&](std::vector<int> want) {
+            const auto got = tok.encode_chat("nemochonk", pictured, opt);
+            const auto start = std::find(got.begin(), got.end(), 7);
+            assert(start != got.end() && std::vector<int>(start, std::find(start, got.end(), 8)) == want);
+        };
+        check_parts({7, 10, 10, 12, 10, 10, 13, 1000 + 'x'});
+        tool.parts.push_back({Kind::Image, "", 1, 1});
+        check_parts({7, 1000 + 'x', 10, 10, 12, 10, 10, 13, 10, 13});
+        tool.parts = {{Kind::Image, "", 1, 1}};
+        check_parts({7, 10, 13});
+        tool.parts[0].image_cols = 2;
+        bool rejected = false;
+        try { (void)tok.encode_chat("nemochonk", pictured, opt); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        assert(rejected);
+    }
 
     // 3b. Thinking OFF appends closed [THINK][/THINK] generation prompt
     ChatTemplateOptions off_opt;
