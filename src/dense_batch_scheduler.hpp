@@ -795,9 +795,14 @@ public:
             bool have_token = false, done = false, empty = false, probe = false;
             {
                 std::unique_lock<std::mutex> lk(j->mu);
-                (void)j->cv.wait_for(lk, std::chrono::milliseconds(50), [&] {
+                auto ready = [&] {
                     return !j->tokens.empty() || j->done || j->probe_due.load(std::memory_order_acquire);
-                });
+                };
+                if (req.abort_probe) {
+                    (void)j->cv.wait_for(lk, std::chrono::milliseconds(50), ready);
+                } else {
+                    j->cv.wait(lk, ready);
+                }
                 if (!j->tokens.empty()) {
                     t = std::move(j->tokens.front());
                     j->tokens.pop_front();

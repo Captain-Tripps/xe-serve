@@ -266,12 +266,13 @@ void NemotronHEngine::verify_rows(const int* tok_ids, int pos, int M, int* out_n
     const auto t0 = std::chrono::steady_clock::now();
     const int b = nh_split_bucket(pos);
     if (use_graph_replay_ && !l0_.ts_enabled_ && b == nh_split_bucket(pos + M - 1)) {
-        l0_.sync();  // drain any immediate drafter context ingest before the replay queue uses the taps
+        if (imm_dirty_) { l0_.sync(); imm_dirty_ = false; }  // drain any immediate drafter context ingest before replay uses the taps
         replay(l0_, verify_graphs_[b][M - 1], body);
     } else {
-        if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times
+        if (l0_.ts_enabled_) { l0_.sync(); imm_dirty_ = false; l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times
         body();
         l0_.sync();
+        imm_dirty_ = false;
         if (l0_.ts_enabled_) {
             const std::string tag = "nemotron_h verify M=" + std::to_string(M) + " pos=" + std::to_string(pos);
             l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -308,6 +309,7 @@ void NemotronHEngine::commit_verify(int n) {
     if (use_graph_replay_ && !l0_.ts_enabled_) {
         replay(l0_, commit_graphs_[n - 1], [&] { commit_body(n); });
     } else {
+        imm_dirty_ = true;
         commit_body(n);
     }
     set_pos(0, verify_pos_ + n);

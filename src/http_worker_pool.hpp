@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "adaptive_wait.hpp"
+
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -25,6 +27,23 @@ namespace xe2 {
 
 inline std::atomic<int> serve_stop{0};
 static_assert(std::atomic<int>::is_always_lock_free);
+inline std::atomic<int> serve_wake_eventfd{-1};
+static_assert(std::atomic<int>::is_always_lock_free);
+// Process-lifetime eventfd: never closed while signal handlers are installed, avoiding close/write races.
+inline int serve_wake_fd() noexcept {
+    int fd = serve_wake_eventfd.load(std::memory_order_acquire);
+    if (fd >= 0) return fd;
+    static WakeEventFd s_wake;
+    fd = s_wake.fd();
+    if (fd >= 0) serve_wake_eventfd.store(fd, std::memory_order_release);
+    return fd;
+}
+inline void serve_wake_drain() noexcept {
+    const int fd = serve_wake_eventfd.load(std::memory_order_relaxed);
+    if (fd < 0) return;
+    uint64_t v = 0;
+    while (::read(fd, &v, sizeof(v)) == static_cast<ssize_t>(sizeof(v))) {}
+}
 inline bool serve_stop_requested() noexcept {
     return serve_stop.load(std::memory_order_relaxed) != 0;
 }
@@ -34,9 +53,12 @@ inline void serve_signal(int sig) noexcept {
     if (serve_stop.exchange(1, std::memory_order_relaxed) != 0) {
         ::signal(sig, SIG_DFL);
         ::raise(sig);
+        return;
     }
+    signal_eventfd_async_safe(serve_wake_eventfd.load(std::memory_order_relaxed));
 }
 inline void install_serve_signals() {
+    (void)serve_wake_fd();
     if (::signal(SIGINT, serve_signal) == SIG_ERR || ::signal(SIGTERM, serve_signal) == SIG_ERR)
         throw std::runtime_error("failed to install serve signal handlers");
 }

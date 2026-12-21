@@ -13,6 +13,7 @@
 // persistent worker pool, and accumulates weighted SwiGLU expert outputs into a caller-owned
 // FP32 [M, H] accumulator. Pure host C++20 with no Level-Zero dependency.
 
+#include "adaptive_wait.hpp"
 #include "qwen4_exl3.hpp"
 
 #include <algorithm>
@@ -772,9 +773,7 @@ public:
 
     void drain_noexcept() noexcept {
         if (!active_) return;
-        while (!job_done_.load(std::memory_order_acquire)) {
-            cpu_pause();
-        }
+        spin_until_bounded([&] { return job_done_.load(std::memory_order_acquire); });
         active_ = false;
     }
 
@@ -944,7 +943,7 @@ private:
         if (done0_.fetch_add(1, std::memory_order_acq_rel) == nt_ - 1) {
             ready0_.store(true, std::memory_order_release);
         }
-        while (!ready0_.load(std::memory_order_acquire)) cpu_pause();
+        spin_until_bounded([&] { return ready0_.load(std::memory_order_acquire); });
 
         for (;;) {
             const int i = next1_.fetch_add(1, std::memory_order_relaxed);
@@ -954,7 +953,7 @@ private:
         if (done1_.fetch_add(1, std::memory_order_acq_rel) == nt_ - 1) {
             ready1_.store(true, std::memory_order_release);
         }
-        while (!ready1_.load(std::memory_order_acquire)) cpu_pause();
+        spin_until_bounded([&] { return ready1_.load(std::memory_order_acquire); });
 
         for (;;) {
             const int i = next2a_.fetch_add(1, std::memory_order_relaxed);
@@ -964,7 +963,7 @@ private:
         if (done2a_.fetch_add(1, std::memory_order_acq_rel) == nt_ - 1) {
             ready2a_.store(true, std::memory_order_release);
         }
-        while (!ready2a_.load(std::memory_order_acquire)) cpu_pause();
+        spin_until_bounded([&] { return ready2a_.load(std::memory_order_acquire); });
 
         for (;;) {
             const int i = next2b_.fetch_add(1, std::memory_order_relaxed);
