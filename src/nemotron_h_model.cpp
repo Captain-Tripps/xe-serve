@@ -139,6 +139,9 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     k_conv_chunk_ = l0_.get_kernel(mod_xe2_, "nh_mamba_conv_silu_chunk_bf16");
     k_conv_state_ = l0_.get_kernel(mod_xe2_, "nh_mamba_conv_state_chunk_bf16");
     k_ssm_chunk_ = l0_.get_kernel(mod_xe2_, "nh_mamba_ssm_chunk_bf16");
+    if (c.ssm_state_size == 128 && c.mamba_head_dim % 16 == 0) {
+        k_ssm_rows128_ = l0_.try_get_kernel(mod_xe2_, "nh_mamba_ssm_rows128_bf16");
+    }
     k_attn_pre_ = l0_.get_kernel(mod_xe2_, "attn_prefill_gqa_xmx_d128");
     if (num_slots_ > 1) {  // multi-slot decode kernels of the same module; a pack without them fails closed here
         k_conv_slots_ = l0_.get_kernel(mod_xe2_, "nh_mamba_conv_silu_step_slots_bf16");
@@ -641,6 +644,13 @@ void NemotronHEngine::mamba_ssm_rows(const Layer& L, void* conv, void* dt, void*
     l0_.launch(k_ssm_chunk_, (uint32_t)c.mamba_num_heads, (uint32_t)((c.mamba_head_dim + 63) / 64), 1u, 256u, 1u, 1u,
                conv, dt, L.dt_bias, L.A_log, L.Dskip, ssm_state, d_y_, c.mamba_num_heads, c.mamba_head_dim, c.mamba_n_groups,
                c.ssm_state_size, c.time_step_limit_min, c.time_step_limit_max, c.mamba_conv_dim(), zx_n_, M);
+}
+
+void NemotronHEngine::ssm_rows128(const Layer& L, void* conv, void* dt, void* src, void* dst, void* y, int M, int stride) {
+    const NemotronHConfig& c = cfg_;
+    l0_.launch(k_ssm_rows128_, (uint32_t)c.mamba_num_heads, (uint32_t)(c.mamba_head_dim / 16), 1u, 128u, 1u, 1u,
+               conv, dt, L.dt_bias, L.A_log, L.Dskip, src, dst, y, c.mamba_num_heads, c.mamba_head_dim, c.mamba_n_groups,
+               c.time_step_limit_min, c.time_step_limit_max, c.mamba_conv_dim(), zx_n_, M, stride);
 }
 
 // M prompt tokens (2 <= M <= kMaxChunk, positions in d_pos_) of one slot's sequence through every layer in one pass,
