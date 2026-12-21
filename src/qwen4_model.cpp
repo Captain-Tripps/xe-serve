@@ -3898,6 +3898,7 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_hc_up_w8g32_pre_v3_         = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_pre_v3");
     k_hc_down_w8g32_pre_m64_n64_  = l0_.try_get_kernel(mod_i8_tiers_,    "qwen4_hc_down_w8g32_pre_m64_n64");
     k_hc_down_w8g32_pre_m32_n256_ = l0_.try_get_kernel(mod_i8_tiers_,    "qwen4_hc_down_w8g32_pre_m32_n256");
+    k_hc_down_w8g32_pre_m32_n320_ = l0_.try_get_kernel(mod_i8_tiers_,    "qwen4_hc_down_w8g32_pre_m32_n320");
     k_hc_up_w8g32_pre_m64_        = l0_.try_get_kernel(mod_i8_tiers_,    "qwen4_hc_up_w8g32_pre_m64");
     k_i8_g128_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_g128_prefill");
     k_i8_row_pre_      = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_row_prefill");
@@ -3935,6 +3936,9 @@ void Qwen4Engine::load_exl3_kernels() {
     k_exl3_moe_in_gu_pos_f16_= assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_input_had128_gu_pos_f16"), "exl3_moe_input_had128_gu_pos_f16");
     k_exl3_moe_in_gu_pos_i8_  = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_input_had128_gu_pos_i8"), "exl3_moe_input_had128_gu_pos_i8");
     k_exl3_moe_in_gu_tok_i8_  = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_input_had128_gu_tok_i8"), "exl3_moe_input_had128_gu_tok_i8");
+    if (auto kh = l0_.try_get_kernel(mod_exl3_, "exl3_moe_input_had128_gu_tok_i8_k2560")) {
+        k_exl3_moe_in_gu_tok_i8_k2560_ = assert_zero_spill(kh, "exl3_moe_input_had128_gu_tok_i8_k2560");
+    }
     k_exl3_moe_in_i8_         = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_input_had128_actq_g128"), "exl3_moe_input_had128_actq_g128");
     k_exl3_moe_silu_f16_ = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_silu_mul_had128_f16"), "exl3_moe_silu_mul_had128_f16");
     k_exl3_moe_silu_i8_  = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_silu_mul_had128_actq_g128"), "exl3_moe_silu_mul_had128_actq_g128");
@@ -3952,10 +3956,12 @@ void Qwen4Engine::load_exl3_kernels() {
     k_exl3_dense_dec_[8] = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_mul1_dense_dec_b16"), "exl3_mul1_dense_dec_b16");
     exl3_sk_ = exl3_dec_sk_load(l0_, mod_exl3_128_);   // Split-K narrow-N decode (XE_EXL3_NO_SK=1 disables)
     if (exl3_dp_parse_enable_env(std::getenv("XE_EXL3_DENSE_STRIP"))) {
+        const bool dense_auto_i8 = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
         exl3_sk_.prefill = exl3_dp_load_kernels(l0_, kernel_dir_,
-                                                 exl3_prefill_dtype_ == Exl3PrefillDtype::Int8,
+                                                 dense_auto_i8 || exl3_prefill_dtype_ == Exl3PrefillDtype::Int8,
                                                  k_exl3_in_f16_, k_exl3_in_i8_,
                                                  exl3_prefill_dtype_ == Exl3PrefillDtype::Int4);
+        exl3_dp_attach_decode128_prep(l0_, exl3_sk_.prefill, mod_exl3_128_);
         exl3_sk_.strip = l0_.alloc_device(exl3_dp_scratch_bytes(), 64);
     }
 
@@ -4038,18 +4044,25 @@ void Qwen4Engine::load_exl3_kernels() {
         k_exl3_moe_pre_raw_t256_[(size_t)s]      = assert_zero_spill(l0_.get_kernel(mod_exl3_, n256.c_str()),  n256.c_str());
         k_exl3_moe_pre_raw_t256_silu_[(size_t)s] = assert_zero_spill(l0_.get_kernel(mod_exl3_, n256s.c_str()), n256s.c_str());
     }
-    // 30 Fast Zero-Bias i8 x u8 (367 TOPS INT8 DPAS) MoE prefill kernels (t256, t256_silu, t256_silu_row, t512, t512_silu_row x b4..b10, 256-GRF, 0 B spill)
+    // 36 Fast Zero-Bias i8 x u8 (367 TOPS INT8 DPAS) MoE prefill kernels (t128, t256, t256_silu, t256_silu_row, t512, t512_silu_row x b4..b10, 256-GRF, 0 B spill)
     for (int s = 0; s < 6; ++s) {
+        const std::string n128    = std::string("exl3_mul1_moe_pre_i8u8_t128_") + kExl3MoeBitSuffix[s];
         const std::string n256    = std::string("exl3_mul1_moe_pre_i8u8_t256_") + kExl3MoeBitSuffix[s];
         const std::string n256s   = std::string("exl3_mul1_moe_pre_i8u8_t256_silu_") + kExl3MoeBitSuffix[s];
         const std::string n256sr  = std::string("exl3_mul1_moe_pre_i8u8_t256_silu_row_") + kExl3MoeBitSuffix[s];
         const std::string n512    = std::string("exl3_mul1_moe_pre_i8u8_t512_") + kExl3MoeBitSuffix[s];
         const std::string n512sr  = std::string("exl3_mul1_moe_pre_i8u8_t512_silu_row_") + kExl3MoeBitSuffix[s];
+        if (auto kh = l0_.try_get_kernel(mod_exl3_, n128.c_str())) {
+            k_exl3_moe_pre_i8u8_t128_[(size_t)s]      = assert_zero_spill(kh, n128.c_str());
+        }
         k_exl3_moe_pre_i8u8_t256_[(size_t)s]          = assert_zero_spill(l0_.get_kernel(mod_exl3_, n256.c_str()),   n256.c_str());
         k_exl3_moe_pre_i8u8_t256_silu_[(size_t)s]     = assert_zero_spill(l0_.get_kernel(mod_exl3_, n256s.c_str()),  n256s.c_str());
         k_exl3_moe_pre_i8u8_t256_silu_row_[(size_t)s] = assert_zero_spill(l0_.get_kernel(mod_exl3_, n256sr.c_str()), n256sr.c_str());
         k_exl3_moe_pre_i8u8_t512_[(size_t)s]          = assert_zero_spill(l0_.get_kernel(mod_exl3_, n512.c_str()),   n512.c_str());
         k_exl3_moe_pre_i8u8_t512_silu_row_[(size_t)s] = assert_zero_spill(l0_.get_kernel(mod_exl3_, n512sr.c_str()), n512sr.c_str());
+    }
+    if (auto kh = l0_.try_get_kernel(mod_exl3_, "exl3_moe_silu_mul_had128_actq_row")) {
+        k_exl3_moe_silu_row_ = assert_zero_spill(kh, "exl3_moe_silu_mul_had128_actq_row");
     }
 
     exl3_loaded_ = true;
@@ -7402,7 +7415,8 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
             throw std::runtime_error("Fail-closed: launch_exl3_linear invalid bits2=" + std::to_string(part.bits2));
         }
         if (!use_dec && exl3_sk_.prefill.ready()) {
-            const auto path = exl3_dp_choose_opt(exl3_prefill_dtype_, false, exl3_sk_.prefill.int4_enabled,
+            static const bool dense_auto_i8 = !env_flag_on("XE_NO_EXL3_DENSE_AUTO_I8");
+            const auto path = exl3_dp_choose_opt(exl3_prefill_dtype_, dense_auto_i8, exl3_sk_.prefill.int4_enabled,
                                                  part.bits2, M, part.N, part.K);
             if (path != Exl3DpPath::Legacy) {
                 const Exl3DpScratch scratch{exl3_sk_.strip, d_exl3_a_f16_, d_xi8_, d_exl3_sx_, d_exl3_xhat_};
@@ -7654,7 +7668,97 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                                   (std::max(H, I) / 128) >= 4 && cfg_.top_k <= 8 &&
                                   k_exl3_moe_in_gu_pos_f16_ != nullptr &&
                                   k_g_fast != nullptr && k_u_fast != nullptr && k_d_fast_128 != nullptr;
-    if (use_fast_raw_moe) {
+    static const bool no_i8u8_gen = env_flag_on("XE_EXL3_NO_I8U8_GEN");
+    ze_kernel_handle_t k_g_i8u8_128 = (sg_slot < 6) ? k_exl3_moe_pre_i8u8_t128_[(size_t)sg_slot] : nullptr;
+    ze_kernel_handle_t k_u_i8u8_128 = (su_slot < 6) ? k_exl3_moe_pre_i8u8_t128_[(size_t)su_slot] : nullptr;
+    ze_kernel_handle_t k_d_i8u8_128 = (sd_slot < 6) ? k_exl3_moe_pre_i8u8_t128_[(size_t)sd_slot] : nullptr;
+    const bool use_i8u8_gen = !use_fast_raw_moe && !no_i8u8_gen && !no_i8u8_gu && !no_i8u8_dn &&
+                              !force_layer_fp16 && all_f16 && !use_t32 && use_inv_perm &&
+                              apply_h128 != 0 && !no_fused_moe_pre &&
+                              exl3_prefill_dtype_ != Exl3PrefillDtype::Fp16 &&
+                              eg.exl3_bits2 <= 10 && eu.exl3_bits2 <= 10 && ed.exl3_bits2 <= 10 &&
+                              eg.K == eu.K && eg.K == H && eg.N == I && eu.N == I && ed.K == I &&
+                              (eg.K & 127) == 0 && (I & 127) == 0 && (ed.N & 127) == 0 &&
+                              (eg.K / 128) >= 6 &&
+                              (size_t)2 * (size_t)P * (size_t)eg.K <= exl3_a_f16_elems_ * 2u &&
+                              (size_t)P * (size_t)I <= exl3_a_f16_elems_ * 2u &&
+                              k_exl3_moe_in_gu_pos_i8_ != nullptr &&
+                              k_g_i8u8_128 != nullptr && k_u_i8u8_128 != nullptr &&
+                              (k_d_i8u8 != nullptr || k_d_i8u8_128 != nullptr) &&
+                              k_exl3_moe_silu_row_ != nullptr;
+    if (use_i8u8_gen) {
+        // Generalized Zero-Bias i8 x u8 (367 TOPS INT8 DPAS) MoE prefill for any I % 128 == 0 & any top_k (e.g. 180B I=640/384, top_k=10).
+        void* null_ptr  = nullptr;
+        void* a_gate_i8 = d_exl3_a_f16_;
+        void* a_up_i8   = static_cast<char*>(d_exl3_a_f16_) + (size_t)P * (size_t)eg.K;
+        void* sx_g      = d_exl3_sx_;
+        void* sx_u      = static_cast<float*>(d_exl3_sx_) + (size_t)P;
+        void* asum_g    = static_cast<float*>(d_exl3_sx_) + (size_t)2 * (size_t)P;
+        void* asum_u    = static_cast<float*>(d_exl3_sx_) + (size_t)3 * (size_t)P;
+        void* sx_d      = static_cast<float*>(d_exl3_sx_) + (size_t)4 * (size_t)P;
+        void* asum_d_r  = static_cast<float*>(d_exl3_sx_) + (size_t)5 * (size_t)P;
+        static const bool no_gu_tok_k2560 = env_flag_on("XE_NO_GU_TOK_K2560");
+        if (!no_gu_tok_k2560 && !no_tok_in && eg.K == 2560 && cfg_.top_k <= 10 &&
+            k_exl3_moe_in_gu_tok_i8_k2560_ != nullptr) {
+            l0_.launch(k_exl3_moe_in_gu_tok_i8_k2560_, (uint32_t)M, 1u, 1u, 320u, 1u, 1u,
+                       x, eg.suh, eu.suh, ids_p, d_moe_inv_perm_,
+                       a_gate_i8, a_up_i8, sx_g, sx_u, asum_g, asum_u, M, eg.K, E, cfg_.top_k);
+        } else {
+            l0_.launch(k_exl3_moe_in_gu_pos_i8_, (uint32_t)P, 1u, 1u, 256u, 1u, 1u,
+                       x, eg.suh, eu.suh, ids_p, d_moe_perm_,
+                       a_gate_i8, a_up_i8, sx_g, sx_u, asum_g, asum_u, P, eg.K, E, cfg_.top_k);
+        }
+        if (I == 512 && k_g_i8u8_512 != nullptr) {
+            l0_.launch(k_g_i8u8_512, (uint32_t)max_tiles, 1u, 1u, 512u, 1u, 1u,
+                       a_gate_i8, sx_g, asum_g, eg.q_pack, eg.svh, null_perm,
+                       d_moe_tiles_, d_moe_ntiles_, gate_buf,
+                       P, eg.N, eg.K, E);
+        } else if ((I & 255) == 0 && k_g_i8u8 != nullptr) {
+            l0_.launch(k_g_i8u8, (uint32_t)(max_tiles * (eg.N / 256)), 1u, 1u, 256u, 1u, 1u,
+                       a_gate_i8, sx_g, asum_g, eg.q_pack, eg.svh, null_perm,
+                       d_moe_tiles_, d_moe_ntiles_, null_ptr, null_ptr, gate_buf, null_ptr,
+                       P, eg.N, eg.K, E);
+        } else {
+            l0_.launch(k_g_i8u8_128, (uint32_t)(max_tiles * (eg.N / 128)), 1u, 1u, 128u, 1u, 1u,
+                       a_gate_i8, sx_g, asum_g, eg.q_pack, eg.svh, null_perm,
+                       d_moe_tiles_, d_moe_ntiles_, null_ptr, null_ptr, gate_buf, null_ptr,
+                       P, eg.N, eg.K, E);
+        }
+        void* a_down_i8 = d_exl3_a_f16_;
+        if (I == 256 && k_u_i8u8_r2 != nullptr) {
+            a_down_i8 = up_buf;
+            l0_.launch(k_u_i8u8_r2, (uint32_t)max_tiles, 1u, 1u, 256u, 1u, 1u,
+                       a_up_i8, sx_u, asum_u, eu.q_pack, eu.svh,
+                       d_moe_tiles_, d_moe_ntiles_, gate_buf, ed.suh, a_down_i8, sx_d, asum_d_r,
+                       P, eu.N, eu.K, E);
+        } else if (I == 512 && k_u_i8u8_r5 != nullptr) {
+            a_down_i8 = up_buf;
+            l0_.launch(k_u_i8u8_r5, (uint32_t)max_tiles, 1u, 1u, 512u, 1u, 1u,
+                       a_up_i8, sx_u, asum_u, eu.q_pack, eu.svh,
+                       d_moe_tiles_, d_moe_ntiles_, gate_buf, ed.suh, a_down_i8, sx_d, asum_d_r,
+                       P, eu.N, eu.K, E);
+        } else {
+            l0_.launch(k_u_i8u8_128, (uint32_t)(max_tiles * (eu.N / 128)), 1u, 1u, 128u, 1u, 1u,
+                       a_up_i8, sx_u, asum_u, eu.q_pack, eu.svh, null_perm,
+                       d_moe_tiles_, d_moe_ntiles_, null_ptr, null_ptr, up_buf, null_ptr,
+                       P, eu.N, eu.K, E);
+            const uint32_t silu_gx = (I <= 512) ? (uint32_t)((P + 1) / 2) : (uint32_t)P;
+            l0_.launch(k_exl3_moe_silu_row_, silu_gx, 1u, 1u, 128u, 1u, 1u,
+                       gate_buf, up_buf, ed.suh, ids_p, d_moe_perm_,
+                       a_down_i8, sx_d, asum_d_r, P, I, E);
+        }
+        if ((ed.N & 255) == 0 && k_d_i8u8 != nullptr) {
+            l0_.launch(k_d_i8u8, (uint32_t)(max_tiles * (ed.N / 256)), 1u, 1u, 256u, 1u, 1u,
+                       a_down_i8, sx_d, asum_d_r, ed.q_pack, ed.svh, dn_perm,
+                       d_moe_tiles_, d_moe_ntiles_, null_ptr, null_ptr, d_exp_out_, null_ptr,
+                       P, ed.N, ed.K, E);
+        } else {
+            l0_.launch(k_d_i8u8_128, (uint32_t)(max_tiles * (ed.N / 128)), 1u, 1u, 128u, 1u, 1u,
+                       a_down_i8, sx_d, asum_d_r, ed.q_pack, ed.svh, dn_perm,
+                       d_moe_tiles_, d_moe_ntiles_, null_ptr, null_ptr, d_exp_out_, null_ptr,
+                       P, ed.N, ed.K, E);
+        }
+    } else if (use_fast_raw_moe) {
         const bool use_i8u8_gu = !no_i8u8_gu && !force_layer_fp16 && exl3_prefill_dtype_ == Exl3PrefillDtype::Auto &&
                                  eg.exl3_bits2 <= 10 && eu.exl3_bits2 <= 10 &&
                                  (std::max(H, I) / 128) >= 6 &&
@@ -7871,7 +7975,7 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                        d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out,
                        rs->dst, rs->err_flag, H, cfg_.top_k, M, rs->row0, rs->rows);
             if (rs->fused) *rs->fused = true;
-        } else if (cfg_.top_k == 8 && (H & 511) == 0 && k_moe_red_sh_inv_w_ != nullptr) {
+        } else if ((cfg_.top_k == 8 || cfg_.top_k == 10) && (H & 511) == 0 && k_moe_red_sh_inv_w_ != nullptr) {
             l0_.launch(k_moe_red_sh_inv_w_, (uint32_t)(((size_t)M * (H >> 9) + 15) / 16), 1u, 1u, 256u, 1u, 1u,
                        d_exp_out_, d_moe_inv_perm_, d_topk_w_, d_sh_out_, d_sh_gate_, out, H, cfg_.top_k, M);
         } else {
@@ -8221,7 +8325,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                 const char* v = std::getenv("XE_HC_PRE_M_SUB");
                 return v ? std::max(64, std::atoi(v) & ~63) : 0;
             }();
-            const int hc_m_sub = (hc_m_sub_env > 0) ? hc_m_sub_env : ((H > 2048 || w8a8) ? 512 : 1024);
+            const int hc_m_sub = (hc_m_sub_env > 0) ? hc_m_sub_env : (w8a8 ? 512 : 1024);
             const int m_sub = (M > hc_m_sub) ? hc_m_sub : M;
             const bool w8a8_fused = w8a8 && (k_hc_comb_norm_actq8_inj_ != nullptr) && H <= 4096 && (H & 127) == 0 && (int)hc_thr == H / 8;
             if (w8a8 && ((!w8a8_fused && k_hc_norm_q8_pre_ == nullptr) || k_hc_down_w8a8_pre_ == nullptr || k_hc_up_w8a8_pre_ == nullptr)) {
@@ -8243,11 +8347,19 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                     }();
                     static const bool no_hc_g32_fast = env_flag_on("XE_HC_G32_NO_FAST");
                     static const bool no_hc_m32_n256 = env_flag_on("XE_HC_NO_M32_N256");
+                    static const bool no_hc_m32_n320 = env_flag_on("XE_HC_NO_M32_N320");
                     l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
                                hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
                                d_hc_norm_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
                     if (ms <= hc_s16_max_m_g32) {
                         l0_.launch(k_hc_down_w8g32_pre_s16_, (uint32_t)((hc.down_proj.N + 15) / 16), (uint32_t)((ms + 7) / 8), 1, 64, 1, 1,
+                                   d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32,
+                                   d_hc_partial_inj_, d_hc_lr_, io_s,
+                                   ms, hc.down_proj.N, hc.down_proj.K, hi);
+                    } else if (!no_hc_g32_fast && !no_hc_m32_n320 && ms >= 512 &&
+                               hc.down_proj.N == 320 && (hc.down_proj.K & 31) == 0 &&
+                               k_hc_down_w8g32_pre_m32_n320_ != nullptr) {
+                        l0_.launch(k_hc_down_w8g32_pre_m32_n320_, 1u, (uint32_t)((ms + 31) / 32), 1, 320, 1, 1,
                                    d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32,
                                    d_hc_partial_inj_, d_hc_lr_, io_s,
                                    ms, hc.down_proj.N, hc.down_proj.K, hi);
@@ -14506,7 +14618,9 @@ void Qwen4Engine::launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, 
 namespace {
 
 bool q4tp_overlap_hc_eligible(const Qwen4Engine& e, const Q4HyperConn& hc) {
-    if (!e.use_w8a16_hc_ || e.cfg_.hidden_size != 2048 || e.cfg_.hc_lowrank != 256 || e.cfg_.hc_count != 4) {
+    const bool shape_ok = (e.cfg_.hidden_size == 2048 && e.cfg_.hc_lowrank == 256) ||
+                          (e.cfg_.hidden_size == 2560 && e.cfg_.hc_lowrank == 320 && !env_flag_on("XE_NO_TP_OVERLAP_H2560"));
+    if (!e.use_w8a16_hc_ || !shape_ok || e.cfg_.hc_count != 4) {
         return false;
     }
     if (q4_is_vnni_g32_i8(hc.down_proj) && q4_is_vnni_g32_i8(hc.up_proj)) {
@@ -17854,9 +17968,11 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
         }
         if (want_overlap) {
             tp_overlap_serial_ = env_switch("XE_TP_NO_OVERLAP", false);
-            if (ranks_[0]->cfg_.hidden_size != 2048) {
+            const int ov_h = ranks_[0]->cfg_.hidden_size;
+            const bool ov_h_ok = (ov_h == 2048) || (ov_h == 2560 && !env_flag_on("XE_NO_TP_OVERLAP_H2560"));
+            if (!ov_h_ok) {
                 if (explicit_overlap) {
-                    throw std::runtime_error("Fail-closed: XE_TP_OVERLAP=1 currently requires hidden_size 2048; generic H runs use the non-overlap TP path");
+                    throw std::runtime_error("Fail-closed: XE_TP_OVERLAP=1 currently requires hidden_size 2048 or 2560; generic H runs use the non-overlap TP path");
                 }
                 want_overlap = false;
                 want_full_overlap = false;
@@ -20790,9 +20906,54 @@ int Qwen4PPGroup::forward_prefill_pp_pipe(const int* tok_ids, int pos0, int n_to
     if (do_mtp_feed) mtp_pos_back.resize((size_t)max_len);
 
     static const bool stats = env_flag_on("XE_PP_HOP_STATS");
+    static const bool overlap_gather = !env_flag_on("XE_NO_PP_GATHER_OVERLAP");
     double gather_ms = 0.0, wave_ms = 0.0;
     const auto t_start = std::chrono::steady_clock::now();
     std::vector<double> stage_ms((size_t)pp_size_, 0.0);
+
+    // Pre-build immutable token history for race-free background PLE+embed prefetch of chunk `wave + 1`.
+    // Background thread writes ONLY to bg_{ple,emb,pos} and is joined via RAII before leaving scope.
+    std::vector<int32_t> full_hist;
+    std::vector<uint16_t> bg_ple, bg_emb;
+    std::vector<int> bg_pos;
+    std::thread bg_gather_th;
+    std::exception_ptr bg_gather_err;
+    int bg_gather_chunk = -1;
+    const bool use_bg_gather = overlap_gather && !front.vision_ctx_.active() && front.vision_ctx_.spans.empty() &&
+                               n_chunks >= 2;
+    if (use_bg_gather) {
+        if ((int)front.token_history_.size() < pos0 + n_tokens) {
+            front.token_history_.resize((size_t)(pos0 + n_tokens), cfg_.eos_token_id);
+        }
+        for (int i = 0; i < n_tokens; ++i) {
+            const int tid = tok_ids[i];
+            if (tid < 0 || tid >= cfg_.vocab_size) throw std::runtime_error("Token ID out of range");
+            front.token_history_[(size_t)(pos0 + i)] = tid;
+        }
+        full_hist.assign(front.token_history_.begin(), front.token_history_.begin() + (pos0 + n_tokens));
+        bg_ple.resize((size_t)max_len * (size_t)cfg_.ple_embed_dim);
+        bg_emb.resize((size_t)max_len * (size_t)cfg_.hidden_size);
+        bg_pos.resize((size_t)max_len);
+    }
+    struct BgGatherJoinGuard {
+        std::thread& th;
+        ~BgGatherJoinGuard() noexcept { if (th.joinable()) th.join(); }
+    } bg_guard{bg_gather_th};
+    auto start_bg_gather = [&](int chunk_idx) {
+        if (!use_bg_gather || chunk_idx >= n_chunks) return;
+        const auto& ch = chunks[(size_t)chunk_idx];
+        bg_gather_chunk = chunk_idx;
+        bg_gather_err = nullptr;
+        bg_gather_th = std::thread([&, chunk_idx, ch]() {
+            try {
+                front.ngram_table_.gather_batch_with_embeds(full_hist.data(), pos0 + ch.offset, ch.len,
+                                                            bg_ple.data(), front.h_embed_tokens_.data(),
+                                                            cfg_.hidden_size, bg_emb.data(), bg_pos.data());
+            } catch (...) {
+                bg_gather_err = std::current_exception();
+            }
+        });
+    };
 
     bool completed = false;
     try {
@@ -20823,12 +20984,32 @@ int Qwen4PPGroup::forward_prefill_pp_pipe(const int* tok_ids, int pos0, int n_to
                 if (wave < n_chunks) {
                     const auto& ch = chunks[(size_t)wave];
                     const int slot = q4_pp_hop_slot(wave);
-                    front.gather_host_inputs(tok_ids + ch.offset, pos0 + ch.offset, ch.len, /*commit_hist=*/true);
+                    if (use_bg_gather && bg_gather_chunk == wave) {
+                        if (bg_gather_th.joinable()) bg_gather_th.join();
+                        if (bg_gather_err) std::rethrow_exception(bg_gather_err);
+                        front.active_stage_bank_ = 0;
+                        front.prefetch_ready_bank_ = -1;
+                        front.mrope_step_active_ = false;
+                        std::memcpy(front.h_ple_stage_, bg_ple.data(), (size_t)ch.len * (size_t)cfg_.ple_embed_dim * 2u);
+                        std::memcpy(front.h_emb_stage_, bg_emb.data(), (size_t)ch.len * (size_t)cfg_.hidden_size * 2u);
+                        std::memcpy(front.h_pos_stage_, bg_pos.data(), (size_t)ch.len * sizeof(int));
+                    } else if (use_bg_gather) {
+                        front.active_stage_bank_ = 0;
+                        front.prefetch_ready_bank_ = -1;
+                        front.mrope_step_active_ = false;
+                        front.ngram_table_.gather_batch_with_embeds(full_hist.data(), pos0 + ch.offset, ch.len,
+                                                                    front.h_ple_stage_, front.h_embed_tokens_.data(),
+                                                                    cfg_.hidden_size, front.h_emb_stage_, front.h_pos_stage_);
+                    } else {
+                        front.gather_host_inputs(tok_ids + ch.offset, pos0 + ch.offset, ch.len, /*commit_hist=*/true);
+                    }
                     std::memcpy(pos_saved[(size_t)slot].data(), front.h_pos_stage_, (size_t)ch.len * sizeof(int));
                     if (need_ple_relay) {
                         std::memcpy(ple_saved[(size_t)slot].data(), front.h_ple_stage_,
                                     (size_t)ch.len * (size_t)cfg_.ple_embed_dim * 2u);
                     }
+                    // Kick off chunk `wave + 1` gather concurrently with this wave's GPU compute.
+                    start_bg_gather(wave + 1);
                 }
                 if (stats) {
                     gather_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();

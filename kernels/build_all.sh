@@ -209,7 +209,7 @@ TARGETS = [
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     53, True, None),
+     54, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_I8_TIERS_DECODE128_ONLY",
      39, False, (
@@ -232,10 +232,10 @@ TARGETS = [
     # Dense: 10 decode + 12 Split-K (10 partial, 2 reduce) + 16 prefill, plus 4 LM-head projections.
     # MoE: 17 decode + 70 prefill + 7 pre32, including DeepSeek expert-slab kernels.
     # The remaining 13 handle input transforms, activations and weighted reduction.
-    # 157 = 156 + 1 (exl3_mul1_moe_dec_nk2_b6 2-K-slice b6 MoE decode for n_blk=20 / Flash-Next gate_up).
+    # 165 = 164 + 1 (exl3_moe_input_had128_gu_tok_i8_k2560 single-pass token-order K=2560 top_k<=10).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     157, True, None),
+     165, True, None),
     # 81 = 79 (#310) + 2 (exl3_pair_sk_rot_b8 + exl3_sh_sk_silu_down_b8 fused 2-launch shared-expert EXL3 b8).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",

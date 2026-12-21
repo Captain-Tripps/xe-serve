@@ -526,6 +526,7 @@ public:
     ze_kernel_handle_t k_hc_up_w8g32_pre_v3_         = nullptr; // qwen4_hc_up_w8g32_pre_v3 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m64_n64_  = nullptr; // qwen4_hc_down_w8g32_pre_m64_n64 (256-GRF, 0-spill, bit-exact 64M)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n256_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n256 (256-GRF, 0-spill, SK=2 32Mx256N)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n320_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n320 (256-GRF, 0-spill, 0-SLM 32Mx320N)
     ze_kernel_handle_t k_hc_up_w8g32_pre_m64_        = nullptr; // qwen4_hc_up_w8g32_pre_m64 (256-GRF, 0-spill, bit-exact 64M x 64H)
     bool has_hc_g32_kernels() const {
         return k_hc_down_w8g32_dec_sk4_ != nullptr && k_hc_down_w8g32_dec_sk4_m16_ != nullptr &&
@@ -561,6 +562,7 @@ public:
     ze_kernel_handle_t k_exl3_moe_in_gu_pos_f16_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_pos_i8_  = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_tok_i8_  = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_gu_tok_i8_k2560_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_i8_         = nullptr;
     ze_kernel_handle_t k_exl3_moe_silu_f16_  = nullptr;
     ze_kernel_handle_t k_exl3_moe_silu_i8_   = nullptr;
@@ -581,11 +583,13 @@ public:
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_raw_t128_{};      // b4..b12 (256-GRF, 128Mx128N pure)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_raw_t256_{};      // b4..b12 (256-GRF, 128Mx256N pure gate/down)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_raw_t256_silu_{}; // b4..b12 (256-GRF, 128Mx256N fused up+SiLU)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t128_{};             // b4..b10 (256-GRF, 128Mx128N i8xu8 gate/up/down, any N%128==0)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t256_{};             // b4..b10 (256-GRF, 128Mx256N i8xu8 gate/down)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t256_silu_{};        // b4..b10 (256-GRF, 128Mx256N i8xu8 fused up+SiLU -> FP16)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t256_silu_row_{};    // b4..b10 (256-GRF, 128Mx256N i8xu8 fused up+SiLU -> per-row INT8, I=256)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t512_{};             // b4..b10 (256-GRF, 128Mx512N i8xu8 gate, reads A_gate 1x)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t512_silu_row_{};    // b4..b10 (256-GRF, 128Mx512N i8xu8 fused up+SiLU -> per-row INT8, I=512)
+    ze_kernel_handle_t k_exl3_moe_silu_row_ = nullptr;                         // fused SwiGLU+suh+FWHT128 -> per-row INT8 for i8u8 down
     Q4Linear lm_head_exl3_;
     void* d_exl3_a_f16_    = nullptr; // [max(M*max_lin_k, P_max*max(H,I_moe), 2*P_dec*H)] FP16
     size_t exl3_a_f16_elems_ = 0;

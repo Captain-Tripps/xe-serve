@@ -5355,6 +5355,31 @@ kernel void qwen4_moe_reduce_add_shared_inv_w_bf16(
         }
         Q4RW_ADD(sgate, cur0, 0)
         Q4RW_ADD(sgate, cur1, 16)
+    } else if (top_k == 10) {
+        const float sgate = sh_gate[m];
+        int rr[10];
+        float ww[10];
+        #pragma unroll
+        for (int r = 0; r < 10; ++r) {
+            rr[r] = inv_perm[tk + r];
+            ww[r] = topk_w[tk + r];
+        }
+        // Double-buffered 2-row streaming matching top_k == 8 (128-GRF, 2x occupancy)
+        global const uint* b0 = (global const uint*)routed_out + (long)rr[0] * hq + coff;
+        uint8 cur0 = intel_sub_group_block_read8(b0);
+        uint8 cur1 = intel_sub_group_block_read8(b0 + 128);
+        #pragma unroll
+        for (int r = 0; r < 10; ++r) {
+            global const uint* bn = (r < 9) ? ((global const uint*)routed_out + (long)rr[r + 1] * hq + coff) : s_base;
+            const uint8 nxt0 = intel_sub_group_block_read8(bn);
+            const uint8 nxt1 = intel_sub_group_block_read8(bn + 128);
+            Q4RW_ADD(ww[r], cur0, 0)
+            Q4RW_ADD(ww[r], cur1, 16)
+            cur0 = nxt0;
+            cur1 = nxt1;
+        }
+        Q4RW_ADD(sgate, cur0, 0)
+        Q4RW_ADD(sgate, cur1, 16)
     } else {
         for (int r = 0; r < top_k; ++r) {
             global const uint* b = (global const uint*)routed_out + (long)inv_perm[tk + r] * hq + coff;
