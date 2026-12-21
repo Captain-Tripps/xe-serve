@@ -460,7 +460,7 @@ private:
     void pre_record_m1_graph();
     ze_command_list_handle_t get_or_record_m1_mass_graph(bool capture_taps, float temperature);
     void launch_exl3_linear(const Ink2Exl3Linear& lin, void* x, void* out, int M, int out_stride = 0);
-    void launch_exl3_moe(const Inkling2LayerWeights& lw, int M);
+    void launch_exl3_moe(const Inkling2LayerWeights& lw, int M, bool prefill = true);
     void encode_forward(int M, bool compute_all_logits, bool capture_taps, int slot = 0,
                         int out_mode = 0, float mass_temp = 0.0f);
     // Batched C-slot forward: slot assignment is data (slot_ids_dev_), so any slot set —

@@ -1301,7 +1301,7 @@ void Inkling2Engine::launch_exl3_linear(const Ink2Exl3Linear& lin, void* x, void
     }
 }
 
-void Inkling2Engine::launch_exl3_moe(const Inkling2LayerWeights& lw, int M) {
+void Inkling2Engine::launch_exl3_moe(const Inkling2LayerWeights& lw, int M, bool prefill) {
     const int D = cfg_.hidden_size;
     const int I = cfg_.intermediate_size;
     const int E = cfg_.n_experts;
@@ -1326,7 +1326,7 @@ void Inkling2Engine::launch_exl3_moe(const Inkling2LayerWeights& lw, int M) {
     if (M > 16 && k_exl3_moe_in_gu_pos_f16_ != nullptr && k_exl3_swiglu_sorted_asum_ != nullptr &&
         k_exl3_moe_pre_raw_t128_[(size_t)sg] != nullptr && k_exl3_moe_pre_raw_t128_[(size_t)su] != nullptr &&
         k_exl3_moe_pre_raw_t256_[(size_t)sd] != nullptr && (D % 256) == 0 && (I % 128) == 0) {
-        const bool use_i8u8 = !no_i8u8_gu && k_exl3_moe_in_gu_pos_i8_ != nullptr && sg < 6 && su < 6 &&
+        const bool use_i8u8 = prefill && !no_i8u8_gu && k_exl3_moe_in_gu_pos_i8_ != nullptr && sg < 6 && su < 6 &&
                               k_exl3_moe_pre_i8u8_t128_[(size_t)sg] != nullptr &&
                               k_exl3_moe_pre_i8u8_t128_[(size_t)su] != nullptr &&
                               (cfg_.exl3_prefill_dtype == Exl3PrefillDtype::Int8 ||
@@ -2229,7 +2229,7 @@ void Inkling2Engine::encode_slots_forward(int C) {
         }
 
         if (lw.moe_exl3.is_exl3) {
-            launch_exl3_moe(lw, C);
+            launch_exl3_moe(lw, C, false);
         } else if (!lw.is_mxfp8) {
             // Grouped NVFP4 MoE: expert-sorted routes, one launch per projection (was C*8 per-route WGs).
             l0_.launch(k_moe_group_routes_, 1, 1, 1, 128, 1, 1,
