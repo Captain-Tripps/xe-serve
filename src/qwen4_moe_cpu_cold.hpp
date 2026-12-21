@@ -188,7 +188,7 @@ inline CpuColdMoeConfig parse_cpu_cold_moe_config_from_env() {
 // Maximum routed experts per token supported by GPU routed-expert kernels (Q4_TOPK_MAX = 16).
 // Covers both Qwen4-35B-A3B (E=256, top_k=8) and Qwen3.8-Flash-Next (E=512, top_k=10).
 inline constexpr int kCpuColdMaxTopK = 16;
-inline constexpr int kCpuColdMaxPairs = 64;
+inline constexpr int kCpuColdMaxPairs = 128;
 
 inline constexpr bool cpu_cold_moe_layer_eligible(int gu_bits, int dn_bits, bool gu_i8, bool dn_i8,
                                                   int top_k, int H, int I, int gu_K, int gu_N, int dn_N) noexcept {
@@ -1553,7 +1553,7 @@ inline void cpu_cold_reset_worker_affinity_if_pinned() noexcept {
 class CpuColdMoePool {
 public:
     static constexpr int kMaxRows = 8;
-    static constexpr int kMaxPairs = 128;
+    static constexpr int kMaxPairs = kCpuColdMaxPairs;
 
     CpuColdMoePool(int num_threads, int max_H, int max_I,
                    CpuColdMoeMode mode, CpuColdIsa isa = CpuColdIsa::Auto,

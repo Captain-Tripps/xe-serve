@@ -341,7 +341,7 @@ public:
     bool resident(int layer, int expert) const { return slot_of(layer, expert) >= 0; }
     const MoeResidencyStats& stats() const { return stats_; }
 
-    // Decode / verify step: P = M * top_k routed pairs (P <= 64). Hits are pinned first, then every miss takes a victim
+    // Decode / verify step: P = M * top_k routed pairs (P <= 128). Hits are pinned first, then every miss takes a victim
     // that is not pinned. The caller issues plan.loads, uploads plan.slot_ids and runs the routed kernels on slot ids.
     // count_hits: decode passes true (durable LFU hits); verify / draft passes false so rejected rows are committed
     // later through the route journal (journal_entries / journal_clear) only for accepted rows.

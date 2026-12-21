@@ -147,6 +147,7 @@ SUITES = [
     cpp("test_sampler_partial_sort_cpu"),
     cpp("test_sampler_nucleus_topk_cpu"),
     cpp("test_sampler_unit"),
+    cpp("test_sampled_suffix_verify_cpu"),
     cpp("test_sampling_topk_need_cpu"),
     cpp("test_repetition_guard_cpu"),
     cpp("test_spec_sampling_dist_cpu"),

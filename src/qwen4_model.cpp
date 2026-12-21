@@ -3331,7 +3331,7 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             throw std::runtime_error(msg);
         }
     }
-    // The routed-expert cache plans P = M * top_k <= 64 decode pairs (MoeDecodePlan::kMaxPairs): cap the decode batch to fit.
+    // The routed-expert cache plans P = M * top_k <= 128 decode pairs (MoeDecodePlan::kMaxPairs): cap the decode batch to fit.
     if (moe_opt_.enabled && max_decode_batch_ * cfg_.top_k > MoeDecodePlan::kMaxPairs)
         max_decode_batch_ = std::max(1, MoeDecodePlan::kMaxPairs / cfg_.top_k);
     step_decode_rows_ = max_decode_batch_;
@@ -9003,8 +9003,8 @@ void Qwen4Engine::init_moe_cache() {
     // 1. Fail-closed census. Verified formats:
     //    - XeBit3 (3/3), XeBit4.3 (3/4), XeBit4.9 (4/4)
     //    - Native EXL3 (mul1, b4..b12 per-layer uniform bitrates across gate/up/down; 9 cached tensors/layer)
-    // top_k: the decode planner holds P = M * top_k <= MoeDecodePlan::kMaxPairs (64) pairs, so the engine caps max_decode_batch_
-    // at 64 / top_k when the cache is on (6 rows for top_k = 10). Larger steps take the prefill planner. The routed decode and
+    // top_k: the decode planner holds P = M * top_k <= MoeDecodePlan::kMaxPairs (128) pairs, so the engine caps max_decode_batch_
+    // at 128 / top_k when the cache is on (covers M=8 at top_k <= 16). Larger steps take the prefill planner. The routed decode and
     // prefill kernels, the router and the group tables take top_k at launch (top_k <= 16).
     if (cfg_.top_k < 1 || cfg_.top_k > 16) throw std::runtime_error("Fail-closed: --moe-cache-slots needs 1 <= top_k <= 16 (got " + std::to_string(cfg_.top_k) + ")");
     const bool exl3_moe = (n_layers > 0 && layers_[L0].exp_gate_up.is_exl3);
@@ -9666,7 +9666,7 @@ void Qwen4Engine::init_moe_cache() {
         }
     }
 
-    // 5. Pinned staging + slot-id buffer. Decode uses P <= 64 pairs; prefill plans a whole chunk (EXL3 prefill also uses d_slot_ids_).
+    // 5. Pinned staging + slot-id buffer. Decode uses P <= 128 pairs; prefill plans a whole chunk (EXL3 prefill also uses d_slot_ids_).
     const int P_max = max_batch_ * cfg_.top_k;
     const int max_tiles = P_max / 32 + E + 1;
     d_slot_ids_  = l0_.alloc_device((size_t)P_max * sizeof(int), 64);
@@ -10845,7 +10845,7 @@ void Qwen4Engine::moe_cache_flush_deferred_loads() {
     moe_stats_.stage_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// Decode / verify (M <= max_decode_batch_): at most 64 distinct experts; the planner pins this step's resident experts
+// Decode / verify (M <= max_decode_batch_): at most 128 distinct experts; the planner pins this step's resident experts
 // and picks an unpinned victim for every miss.
 void Qwen4Engine::moe_cache_route(const Q4LayerWeights& lw, int M, bool defer_loads, bool cpu_cold, void* x_in) {
     using clk = std::chrono::steady_clock;
@@ -10953,7 +10953,7 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
         constexpr int kMaxColdTensors = 12;
         if (T > kMaxColdTensors) throw std::logic_error("moe_cache_plan_decode: unexpected MoE tensor count");
 
-        // Deduplicate experts in this step (at most P <= 64) and decide GPU-hit vs CPU-cold vs BCS-promote.
+        // Deduplicate experts in this step (at most P <= 128) and decide GPU-hit vs CPU-cold vs BCS-promote.
         std::array<int, MoeDecodePlan::kMaxPairs> dist_e{};
         std::array<uint8_t, MoeDecodePlan::kMaxPairs> dist_cpu{};
         std::array<std::array<const uint8_t*, kMaxColdTensors>, MoeDecodePlan::kMaxPairs> dist_ptrs{};

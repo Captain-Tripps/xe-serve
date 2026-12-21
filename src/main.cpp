@@ -1572,8 +1572,9 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
     }
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab_size = engine.cfg_.vocab_size;
+    const bool sampled_suffix_off_q3 = xe2::env_flag_on("XE_NO_SAMPLED_SUFFIX");
     if (!xe2::structured_spec_allowed(io.structured) || sp.reports_logprobs()) suffix_k = 0;
-    if (use_mtp && (sp.needs_cpu_selection() || io.structured)) suffix_k = 0;
+    if (use_mtp && (io.structured || (sp.needs_cpu_selection() && sampled_suffix_off_q3))) suffix_k = 0;
     const bool do_sample = (sp.needs_cpu_selection() || io.structured != nullptr);
     const bool use_gpu_topk = use_mtp && sp.uses_gpu_topk() && !io.structured;
     xe2::Sampler sampler(sp, prompt);
@@ -1732,28 +1733,39 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                 }
 
                 xe2::SuffixMatch suffix;
-                if (use_mtp && suffix_k > 0 && !do_sample && !io.structured && !io.thinking_budget && k_want > 1) {
+                std::vector<uint8_t> draft_is_suffix((size_t)k_want, 0);
+                if (use_mtp && suffix_k > 0 && (!do_sample || !sampled_suffix_off_q3) &&
+                    !io.structured && !io.thinking_budget && k_want > 1) {
                     suffix = drafter->mtp_tail(draft_toks[0], k_want, suffix_k);
                 }
 
                 for (int d = 1; d < k_want; ++d) {
-                    int dp = pos + d - 1;
-                    int dt = draft_toks[d - 1];
-                    int dg = 0;
-                    engine.mtp_forward(&dt, &dp, 1, /*from_target_h=*/false,
-                                       &dg, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk);
-                    if (!sample_draft) {
-                        draft_toks[d] = dg;
-                    } else if (use_gpu_topk) {
-                        engine.read_topk_logits(1, 64, tk_vals.data(), tk_idxs.data());
-                        draft_toks[d] = sampler.sample_topk_with_probs(tk_vals.data(), tk_idxs.data(), 64, sp,
-                                                                       q_ids[d], q_probs[d]);
-                    } else {
-                        engine.read_all_logits(logits_host.data(), 1);
-                        draft_toks[d] = sampler.sample_with_probs(logits_host.data(), vocab_size, sp,
-                                                                  q_ids[d], q_probs[d]);
+                    const bool is_suf = (d <= suffix.num_draft);
+                    const bool need_mtp_state = !is_suf || (suffix.num_draft < k_want - 1);
+                    if (need_mtp_state) {
+                        int dp = pos + d - 1;
+                        int dt = draft_toks[d - 1];
+                        int dg = 0;
+                        engine.mtp_forward(&dt, &dp, 1, /*from_target_h=*/false,
+                                           &dg, /*compute_lm_head=*/!is_suf, /*compute_topk=*/(!is_suf && use_gpu_topk));
+                        if (!is_suf) {
+                            if (!sample_draft) {
+                                draft_toks[d] = dg;
+                            } else if (use_gpu_topk) {
+                                engine.read_topk_logits(1, 64, tk_vals.data(), tk_idxs.data());
+                                draft_toks[d] = sampler.sample_topk_with_probs(tk_vals.data(), tk_idxs.data(), 64, sp,
+                                                                               q_ids[d], q_probs[d]);
+                            } else {
+                                engine.read_all_logits(logits_host.data(), 1);
+                                draft_toks[d] = sampler.sample_with_probs(logits_host.data(), vocab_size, sp,
+                                                                          q_ids[d], q_probs[d]);
+                            }
+                        }
                     }
-                    if (d <= suffix.num_draft) draft_toks[d] = suffix.tokens[(size_t)d - 1];
+                    if (is_suf) {
+                        draft_toks[d] = suffix.tokens[(size_t)d - 1];
+                        draft_is_suffix[(size_t)d] = 1;
+                    }
                 }
                 auto td1 = std::chrono::steady_clock::now();
                 draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
@@ -1791,7 +1803,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                         const float* rv = tk_vals.data() + (size_t)d * 64;
                         const int*   ri = tk_idxs.data() + (size_t)d * 64;
                         int repl = 0;
-                        bool ok = sample_draft
+                        bool ok = (sample_draft && !draft_is_suffix[(size_t)d] && !q_ids[d].empty())
                             ? sampler.verify_draft_token_dist_topk(rv, ri, 64, draft_toks[d],
                                                                    q_ids[d].data(), q_probs[d].data(),
                                                                    (int)q_ids[d].size(), sp, repl)
@@ -1814,7 +1826,7 @@ static int run_qwen3_hybrid_session(xe2::Qwen3HybridEngine& engine,
                     for (int d = 0; d < k_want; ++d) {
                         const float* row = logits_host.data() + (size_t)d * vocab_size;
                         int repl = 0;
-                        bool ok = sample_draft
+                        bool ok = (sample_draft && !draft_is_suffix[(size_t)d] && !q_ids[d].empty())
                             ? sampler.verify_draft_token_dist(row, vocab_size, draft_toks[d],
                                                               q_ids[d].data(), q_probs[d].data(),
                                                               (int)q_ids[d].size(), sp, repl)
@@ -5549,7 +5561,7 @@ static int run_qwen4_session(EngineT& engine,
 
     xe2::host_profile_reset();
     auto t_pre0 = std::chrono::steady_clock::now();
-    const int max_spec_k = std::max({mtp_k, solospec_k, 1});
+    const int max_spec_k = std::min(15, std::max({mtp_k + (suffix_k > 0 ? suffix_k : 0), solospec_k, suffix_k, 1}));
     std::vector<float> logits_host;
     if ((do_sample && !use_gpu_topk) || !dump_logits_path.empty()) {
         logits_host.resize((size_t)(1 + max_spec_k) * vocab_size);
@@ -5720,12 +5732,17 @@ static int run_qwen4_session(EngineT& engine,
         solospec.emplace(scfg);
         solospec->ingest_prompt(prompt.data(), n_prompt);
     }
+    const bool sampled_suffix_off = xe2::env_flag_on("XE_NO_SAMPLED_SUFFIX");
+    const bool allow_suffix = suffix_k > 0 && (!do_sample || !sampled_suffix_off) &&
+                              !io.structured && !io.thinking_budget && !sp.reports_logprobs();
     std::optional<xe2::SuffixDrafter> mtp_suffix;
-    if (use_mtp && suffix_k > 0 && !do_sample && !io.structured && !io.thinking_budget) {
+    if (allow_suffix && (use_mtp || !solospec)) {
         mtp_suffix.emplace(2, 5);
         mtp_suffix->ingest(prompt.data(), prompt.size());
     }
     size_t indexed_gen = 0;
+    int suffix_drafted = 0;
+    int suffix_accepted = 0;
 
     if (!io.quiet) {
         std::printf("[sampling] temp=%.2f top_p=%.2f top_k=%d seed=%llu (%s)\n",
@@ -5909,6 +5926,114 @@ static int run_qwen4_session(EngineT& engine,
                 continue;
             }
         }
+        if (mtp_suffix && !use_mtp && !solospec && !io.budget_blocks_drafts()) {
+            const int k_suf_cap = std::min({engine.cfg_.qsa_index().cap_verify_draft(pos, suffix_k),
+                                            remaining - 1, engine.max_seq_ - pos - 2,
+                                            engine.max_decode_batch_ - 1, max_spec_k});
+            const auto sm = mtp_suffix->match_tail(nullptr, 0, k_suf_cap);
+            if (sm.num_draft > 0) {
+                auto td0 = std::chrono::steady_clock::now();
+                const int k_suf = sm.num_draft;
+                const int M_ver = 1 + k_suf;
+                int v_toks[16]{}, v_pos[16]{}, next_toks[16]{};
+                int draft_ints[15]{};
+                v_toks[0] = cur_tok;
+                v_pos[0] = pos;
+                for (int d = 0; d < k_suf; ++d) {
+                    draft_ints[d] = sm.tokens[(size_t)d];
+                    v_toks[1 + d] = draft_ints[d];
+                    v_pos[1 + d] = pos + 1 + d;
+                }
+                engine.forward_batch(v_toks, v_pos, M_ver, next_toks, /*compute_lm_head=*/true, nullptr,
+                                     /*is_verify=*/true, /*compute_topk=*/use_gpu_topk);
+                int n_acc = 0;
+                int bonus = 0;
+                if (!do_sample) {
+                    for (int d = 0; d < k_suf; ++d) {
+                        if (next_toks[d] == draft_ints[d]) ++n_acc;
+                        else break;
+                    }
+                    bonus = next_toks[n_acc];
+                } else if (use_gpu_topk) {
+                    engine.read_topk_logits(M_ver, 64, topk_vals.data(), topk_idxs.data());
+                    bool rejected = false;
+                    for (int d = 0; d < k_suf; ++d) {
+                        int repl = 0;
+                        if (sampler.verify_draft_token_topk(topk_vals.data() + (size_t)d * 64,
+                                                            topk_idxs.data() + (size_t)d * 64,
+                                                            64, draft_ints[d], sp, repl)) {
+                            ++n_acc;
+                        } else {
+                            bonus = repl;
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if (!rejected) {
+                        bonus = sampler.sample_from_topk(topk_vals.data() + (size_t)k_suf * 64,
+                                                         topk_idxs.data() + (size_t)k_suf * 64, 64, sp);
+                    }
+                } else {
+                    engine.read_all_logits(logits_host.data(), M_ver);
+                    bool rejected = false;
+                    for (int d = 0; d < k_suf; ++d) {
+                        int repl = 0;
+                        if (sampler.verify_draft_token(logits_host.data() + (size_t)d * vocab_size,
+                                                       vocab_size, draft_ints[d], sp, repl)) {
+                            ++n_acc;
+                        } else {
+                            bonus = repl;
+                            rejected = true;
+                            break;
+                        }
+                    }
+                    if (!rejected) {
+                        bonus = sampler.sample_one(logits_host.data() + (size_t)k_suf * vocab_size, vocab_size, sp);
+                    }
+                }
+                auto tv1 = std::chrono::steady_clock::now();
+                verify_ms += std::chrono::duration<double, std::milli>(tv1 - td0).count();
+                xe2::clamp_spec_accepted_tokens(draft_ints, n_acc, bonus,
+                                                (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
+                const int n_commit = xe2::q4_spec_commit_count(
+                    draft_ints, n_acc, (int)gen.size(), max_tokens,
+                    [&](int t) { return stop_on_eos && is_eos(t); });
+                engine.commit_verify(v_toks, pos, n_commit, /*defer=*/false);
+                if (live_state && live_state->valid) {
+                    for (int cc = 0; cc < n_commit; ++cc) live_state->tokens.push_back(v_toks[cc]);
+                }
+                decode_steps += 1;
+                total_drafted += k_suf;
+                suffix_drafted += k_suf;
+                spec_rounds += 1;
+                total_accepted += n_acc;
+                suffix_accepted += n_acc;
+                for (int d = 0; d < n_acc && (int)gen.size() < max_tokens; ++d) {
+                    const int tok = draft_ints[d];
+                    gen.push_back(tok);
+                    gpu_filter_plan.push_generated(tok);
+                    const bool eos_tok = stop_on_eos && is_eos(tok);
+                    emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos);
+                    if (hit_eos || (int)gen.size() >= max_tokens) {
+                        if (live_state && live_state->valid &&
+                            xe2::q4_spec_live_slot_invalidate(n_commit, d, eos_tok, hit_eos && !eos_tok)) {
+                            live_state->invalidate();
+                        }
+                        break;
+                    }
+                }
+                if (!hit_eos && (int)gen.size() < max_tokens) {
+                    gen.push_back(bonus);
+                    gpu_filter_plan.push_generated(bonus);
+                    const bool eos_tok = stop_on_eos && is_eos(bonus);
+                    emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
+                    if (hit_eos && !eos_tok && live_state && live_state->valid) live_state->invalidate();
+                }
+                pos += n_commit;
+                cur_tok = bonus;
+                continue;
+            }
+        }
         const int k_cap = use_mtp ? std::min({engine.cfg_.qsa_index().cap_verify_draft(pos, mtp_k),
                                               remaining - 1, engine.max_seq_ - pos - 2}) : 0;
         int k_want = k_cap;
@@ -5980,46 +6105,63 @@ static int run_qwen4_session(EngineT& engine,
             }
 
             xe2::SuffixMatch suffix;
-            if (mtp_suffix && k_want > 1) {
-                suffix = mtp_suffix->mtp_tail(draft_toks[0], k_want, suffix_k);
+            const int k_ext_cap = mtp_suffix
+                ? std::min({engine.max_decode_batch_ - 1, max_spec_k,
+                            engine.cfg_.qsa_index().cap_verify_draft(pos, max_spec_k),
+                            remaining - 1, engine.max_seq_ - pos - 2})
+                : k_want;
+            if (mtp_suffix && k_ext_cap > 1) {
+                suffix = mtp_suffix->mtp_tail(draft_toks[0], k_ext_cap, suffix_k);
             }
+            const int k_ver = (suffix.num_draft > 0) ? std::max(k_want, 1 + suffix.num_draft) : k_want;
+            if (k_ver > k_want) {
+                draft_toks.resize((size_t)k_ver);
+                q_ids.resize((size_t)k_ver);
+                q_probs.resize((size_t)k_ver);
+            }
+            std::vector<uint8_t> draft_is_suffix((size_t)k_ver, 0);
 
-            // Chain draft_toks[1..k_want-1] using MTP's own d_mtp_h_.
-            // When greedy suffix matching covers the whole remaining chain, skip the redundant GPU MTP steps:
-            // next round's from_target_h=true pass refills mtp_k_cache for all committed tokens from target state.
-            if (mtp_suffix && suffix.num_draft >= k_want - 1) {
-                for (int d = 1; d < k_want; ++d) draft_toks[d] = suffix.tokens[(size_t)d - 1];
-            } else {
-                for (int d = 1; d < k_want; ++d) {
+            // Chain draft_toks[1..k_ver-1] using MTP's own d_mtp_h_, skipping lm_head/sampling on suffix positions.
+            // When suffix matching covers the entire remaining chain (suffix.num_draft >= k_ver - 1), all GPU MTP steps
+            // are skipped: next round's from_target_h=true pass refills mtp_k_cache for all committed tokens from target state.
+            for (int d = 1; d < k_ver; ++d) {
+                const bool is_suf = (d <= suffix.num_draft);
+                const bool need_mtp_state = !is_suf || (suffix.num_draft < k_ver - 1);
+                if (need_mtp_state) {
                     int dp = pos + d - 1;
                     int dt = draft_toks[d - 1];
                     int dg = 0;
                     engine.mtp_forward(&dt, &dp, 1, /*from_target_h=*/false,
-                                       &dg, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk);
-                    if (!sample_draft) {
-                        draft_toks[d] = dg;
-                    } else if (use_gpu_topk) {
-                        engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
-                        draft_toks[d] = sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64, sp,
-                                                                       q_ids[d], q_probs[d]);
-                    } else {
-                        const int draft_vocab = engine.read_mtp_logits(logits_host.data());
-                        draft_toks[d] = sampler.sample_with_probs(logits_host.data(), draft_vocab, sp,
-                                                                  q_ids[d], q_probs[d]);
+                                       &dg, /*compute_lm_head=*/!is_suf, /*compute_topk=*/(!is_suf && use_gpu_topk));
+                    if (!is_suf) {
+                        if (!sample_draft) {
+                            draft_toks[d] = dg;
+                        } else if (use_gpu_topk) {
+                            engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                            draft_toks[d] = sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64, sp,
+                                                                           q_ids[d], q_probs[d]);
+                        } else {
+                            const int draft_vocab = engine.read_mtp_logits(logits_host.data());
+                            draft_toks[d] = sampler.sample_with_probs(logits_host.data(), draft_vocab, sp,
+                                                                      q_ids[d], q_probs[d]);
+                        }
                     }
-                    if (d <= suffix.num_draft) draft_toks[d] = suffix.tokens[(size_t)d - 1];
+                }
+                if (is_suf) {
+                    draft_toks[d] = suffix.tokens[(size_t)d - 1];
+                    draft_is_suffix[(size_t)d] = 1;
                 }
             }
             auto td1 = std::chrono::steady_clock::now();
             draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
 
-            // Verify batch [cur_tok, draft_toks[0..k_want-1]] at [pos .. pos+k_want]
+            // Verify batch [cur_tok, draft_toks[0..k_ver-1]] at [pos .. pos+k_ver]
             auto tv0 = std::chrono::steady_clock::now();
-            int M_ver = 1 + k_want;
+            int M_ver = 1 + k_ver;
             std::vector<int> v_toks(M_ver), v_pos(M_ver), next_toks(M_ver);
             v_toks[0] = cur_tok;
             v_pos[0] = pos;
-            for (int d = 0; d < k_want; ++d) {
+            for (int d = 0; d < k_ver; ++d) {
                 v_toks[1 + d] = draft_toks[d];
                 v_pos[1 + d] = pos + 1 + d;
             }
@@ -6032,11 +6174,11 @@ static int run_qwen4_session(EngineT& engine,
             if (io.structured) {
                 engine.read_all_logits(logits_host.data(), M_ver);
                 const auto verdict = xe2::verify_structured_draft_tokens(sampler, logits_host.data(), vocab_size,
-                    draft_toks.data(), k_want, sp, *io.structured, eos_ids, io.thinking_budget.get());
+                    draft_toks.data(), k_ver, sp, *io.structured, eos_ids, io.thinking_budget.get());
                 n_acc = verdict.accepted;
                 bonus = verdict.bonus;
             } else if (!do_sample) {
-                for (int d = 0; d < k_want; ++d) {
+                for (int d = 0; d < k_ver; ++d) {
                     if (next_toks[d] == draft_toks[d]) ++n_acc;
                     else break;
                 }
@@ -6044,13 +6186,16 @@ static int run_qwen4_session(EngineT& engine,
             } else if (use_gpu_topk) {
                 engine.read_topk_logits(M_ver, 64, topk_vals.data(), topk_idxs.data());
                 bool rejected = false;
-                for (int d = 0; d < k_want; ++d) {
+                for (int d = 0; d < k_ver; ++d) {
                     const float* rv = topk_vals.data() + (size_t)d * 64;
                     const int*   ri = topk_idxs.data() + (size_t)d * 64;
                     int repl = 0;
-                    if (sampler.verify_draft_token_dist_topk(rv, ri, 64, draft_toks[d],
-                                                             q_ids[d].data(), q_probs[d].data(),
-                                                             (int)q_ids[d].size(), sp, repl)) {
+                    const bool ok = (sample_draft && !draft_is_suffix[(size_t)d] && !q_ids[d].empty())
+                        ? sampler.verify_draft_token_dist_topk(rv, ri, 64, draft_toks[d],
+                                                               q_ids[d].data(), q_probs[d].data(),
+                                                               (int)q_ids[d].size(), sp, repl)
+                        : sampler.verify_draft_token_topk(rv, ri, 64, draft_toks[d], sp, repl);
+                    if (ok) {
                         ++n_acc;
                     } else {
                         bonus = repl;
@@ -6059,17 +6204,17 @@ static int run_qwen4_session(EngineT& engine,
                     }
                 }
                 if (!rejected) {
-                    const float* rv = topk_vals.data() + (size_t)k_want * 64;
-                    const int*   ri = topk_idxs.data() + (size_t)k_want * 64;
+                    const float* rv = topk_vals.data() + (size_t)k_ver * 64;
+                    const int*   ri = topk_idxs.data() + (size_t)k_ver * 64;
                     bonus = sampler.sample_from_topk(rv, ri, 64, sp);
                 }
             } else {
                 engine.read_all_logits(logits_host.data(), M_ver);
                 bool rejected = false;
-                for (int d = 0; d < k_want; ++d) {
+                for (int d = 0; d < k_ver; ++d) {
                     const float* row = logits_host.data() + (size_t)d * vocab_size;
                     int repl = 0;
-                    const bool ok = (sample_draft && !q_ids[d].empty())
+                    const bool ok = (sample_draft && !draft_is_suffix[(size_t)d] && !q_ids[d].empty())
                         ? sampler.verify_draft_token_dist(row, vocab_size, draft_toks[d],
                                                           q_ids[d].data(), q_probs[d].data(),
                                                           (int)q_ids[d].size(), sp, repl)
@@ -6083,7 +6228,7 @@ static int run_qwen4_session(EngineT& engine,
                     }
                 }
                 if (!rejected) {
-                    bonus = sampler.sample_one(logits_host.data() + (size_t)k_want * vocab_size, vocab_size, sp);
+                    bonus = sampler.sample_one(logits_host.data() + (size_t)k_ver * vocab_size, vocab_size, sp);
                 }
             }
             accept_phase.reset();
@@ -6096,7 +6241,7 @@ static int run_qwen4_session(EngineT& engine,
             xe2::clamp_spec_accepted_tokens(draft_toks.data(), n_acc, bonus,
                                             (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
             if (io.thinking_budget && !io.structured) io.thinking_budget->apply_verify(draft_toks.data(), n_acc, bonus);
-            mtp_backoff.on_round(k_want, raw_acc);
+            mtp_backoff.on_round(k_ver, raw_acc);
             const int n_commit = xe2::q4_spec_commit_count(
                 draft_toks.data(), n_acc, (int)gen.size(), max_tokens,
                 [&](int t) { return stop_on_eos && is_eos(t); });
@@ -6108,12 +6253,18 @@ static int run_qwen4_session(EngineT& engine,
             commit_ms += std::chrono::duration<double, std::milli>(tc1 - tc0).count();
 
             decode_steps += 1;
-            total_drafted += k_want;
-            if (k_want > 0) spec_rounds += 1;
+            total_drafted += k_ver;
+            if (k_ver > 0) spec_rounds += 1;
             total_accepted += n_acc;
-            for (int d = 0; d < k_want && d < 8; ++d) {
-                if (d <= n_acc) mtp_reached[d] += 1;
-                if (d < n_acc)  mtp_acc_d[d] += 1;
+            for (int d = 0; d < k_ver; ++d) {
+                if (draft_is_suffix[(size_t)d]) {
+                    ++suffix_drafted;
+                    if (d < n_acc) ++suffix_accepted;
+                }
+                if (d < 8) {
+                    if (d <= n_acc) mtp_reached[d] += 1;
+                    if (d < n_acc)  mtp_acc_d[d] += 1;
+                }
             }
 
             xe2::q4_mtp_fill_accepted_tail(draft_toks.data(), n_acc, bonus,
@@ -6241,6 +6392,11 @@ static int run_qwen4_session(EngineT& engine,
         if (nucleus_fallbacks > 0) std::printf(" [top-p beyond the GPU top-64: %d steps]", nucleus_fallbacks);
         if (solospec && total_drafted > 0) {
             std::printf(" %s", solospec->summary().c_str());
+        } else if (!use_mtp && suffix_drafted > 0) {
+            std::printf(" [suffix-draft: drafted=%d accepted=%d accept_rate=%.1f%% avg_tok_per_step=%.2f]",
+                        suffix_drafted, suffix_accepted,
+                        100.0 * suffix_accepted / suffix_drafted,
+                        (double)gen_after_first / std::max(1, decode_steps));
         } else if (total_drafted > 0) {
             std::printf(" [mtp-K%d: drafted=%d accepted=%d accept_rate=%.1f%% avg_tok_per_step=%.2f | draft=%.2fms verify=%.2fms commit=%.2fms | by_d:",
                         mtp_k, total_drafted, total_accepted,
@@ -6252,6 +6408,10 @@ static int run_qwen4_session(EngineT& engine,
             for (int d = 0; d < mtp_k && d < 8; ++d) {
                 std::printf(" d%d=%d/%d(%.0f%%)", d, mtp_acc_d[d], mtp_reached[d],
                             mtp_reached[d] > 0 ? 100.0 * mtp_acc_d[d] / mtp_reached[d] : 0.0);
+            }
+            if (suffix_drafted > 0) {
+                std::printf(" | suffix=%d/%d(%.0f%%)", suffix_accepted, suffix_drafted,
+                            100.0 * suffix_accepted / suffix_drafted);
             }
             std::printf("]");
         }
@@ -10912,10 +11072,6 @@ static int run_main(int argc, char** original_argv) {
         setenv("XE_NO_MTP", "1", 1);
     }
     if (qwen4_moe_type && suffix_k > 0) {
-        if (dflash_dir.empty() && mtp_k <= 0) {
-            std::fprintf(stderr, "Error: --suffix-draft on Qwen4 MoE requires --dflash or --mtp-k (greedy C=1 suffix extension)\n");
-            return 1;
-        }
         if (suffix_k > 15) {
             std::fprintf(stderr, "Error: --suffix-draft on Qwen4 MoE must be in 0..15 (got %d)\n", suffix_k);
             return 1;
