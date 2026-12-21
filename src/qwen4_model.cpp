@@ -1440,12 +1440,22 @@ static std::string exl3_ensure_pack_file(const SafetensorsStore& st, const std::
 static void* upload_exl3_unpacked_bf16(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
                                        const std::string& prefix, int K, int N, bool fold_had128 = false) {
     const auto& tv_tr = st.get(prefix + ".trellis");
-    if (tv_tr.dtype != "I16" || tv_tr.shape.size() != 3) {
+    if (tv_tr.dtype != "I16" || tv_tr.shape.size() != 3 ||
+        tv_tr.shape[0] != K / 16 || tv_tr.shape[1] != N / 16) {
         throw std::runtime_error("Fail-closed EXL3 aux trellis shape/dtype for " + prefix);
     }
-    const int bits2 = exl3_mtp_shape_bits2(ecfg, prefix, (int)tv_tr.shape[2]);
-    if (tv_tr.shape[0] != K / 16 || tv_tr.shape[1] != N / 16 || tv_tr.shape[2] != 8 * bits2) {
-        throw std::runtime_error("Fail-closed EXL3 aux trellis shape/dtype for " + prefix);
+    const int bits2 = exl3_resolve_aux_bits2(ecfg, prefix, (int)tv_tr.shape[2]);
+    if (!ecfg.find_matrix(prefix)) {
+        const auto& tv_mul = st.get(prefix + ".mul1");
+        uint32_t mul_val = 0;
+        if ((tv_mul.dtype != "I32" && tv_mul.dtype != "U32") || tv_mul.nbytes != 4) {
+            throw std::runtime_error("Fail-closed EXL3 aux mul1 dtype/size mismatch for " + prefix);
+        }
+        std::memcpy(&mul_val, tv_mul.data, sizeof(mul_val));
+        if (mul_val != kExl3Mul1Const) {
+            throw std::runtime_error("Fail-closed EXL3 aux codebook multiplier mismatch for " + prefix +
+                                     " (only 'mul1' 0x83DCD12D is supported)");
+        }
     }
     auto suh_h = exl3_read_f16_vec(st, prefix + ".suh", (size_t)K);
     auto svh_h = exl3_read_f16_vec(st, prefix + ".svh", (size_t)N);
