@@ -3,6 +3,7 @@
 
 #include "nemotron_h_model.hpp"
 
+#include "env_flag.hpp"
 #include "hadamard_signs.hpp"
 #include "json_mini.hpp"
 #include "nemotron_h_exl3.hpp"
@@ -51,6 +52,7 @@ NemotronHEngine::NemotronHEngine(L0Runtime& l0, const std::string& kernel_dir, c
 }
 
 void NemotronHEngine::load(const std::string& kernel_dir, const std::string& model_dir) {
+    prefill_w8a8_ = !env_flag_on("XE_I8_PREFILL_BF16");
     std::ifstream ifs(model_dir + "/config.json");
     if (!ifs) nh_fail("cannot open " + model_dir + "/config.json");
     const JsonVal root = JsonParser::parse(std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>()));
@@ -108,6 +110,9 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     mod_i8_pre_ = l0_.load_module(kernel_dir, "qwen4_i8_tiers",
                                   "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread "
                                   "-ze-opt-large-register-file");
+    if (prefill_w8a8_) {
+        mod_q4_128_ = l0_.load_module(kernel_dir, "qwen4_ops_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt");
+    }
     k_embed_ = l0_.get_kernel(mod_xe2_, "embed_lookup_scale_bf16");
     k_rmsnorm_ = l0_.get_kernel(mod_xe2_, "rmsnorm_bf16");
     k_add_rmsnorm_ = l0_.get_kernel(mod_xe2_, "add_rmsnorm_bf16");
@@ -131,6 +136,10 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     k_down_ = l0_.get_kernel(mod_moe_, "qwen4_moe_x4_down_red_prerot");
     k_i8_ = l0_.get_kernel(mod_i8_, "qwen4_i8_row_decode_pf");
     k_i8_pre_ = l0_.get_kernel(mod_i8_pre_, "qwen4_i8_row_prefill");
+    if (prefill_w8a8_) {
+        k_i8_w8a8_pre_ = l0_.get_kernel(mod_i8_pre_, "qwen4_i8_row_w8a8_prefill");
+        k_actq8_rows_ = l0_.get_kernel(mod_q4_128_, "qwen4_actq8_rows");
+    }
     k_bucket_hist_ = l0_.get_kernel(mod_moe_, "qwen4_moe_bucket_slm_hist");
     k_bucket_scatter_ = l0_.get_kernel(mod_moe_, "qwen4_moe_bucket_slm_scatter");
     k_up_tile_ = l0_.get_kernel(mod_moe_pre_, "nh_pf_moe_x4_up_relu2_xmx_t64");
@@ -424,6 +433,7 @@ void NemotronHEngine::load(const std::string& kernel_dir, const std::string& mod
     //   shared expert scratch (d_su_/d_sa_/d_sar_) <- routed act arena: shared expert finishes into d_sh_ before
     //   the routed experts run; d_sar_ is also the fwht destination of d_sa_ after d_su_ is dead (ping-pong).
     d_xr_ = dev(R * wide * 2);
+    if (prefill_w8a8_) { d_xi8_ = dev(R * wide); d_sx_ = dev(R * 4); }
     d_gr_ = d_xr_;
     const size_t conv_ctx_bytes = std::max<size_t>(R * CD * 2, R * wide * 2);
     d_conv_ = dev(conv_ctx_bytes);
@@ -525,8 +535,19 @@ void NemotronHEngine::i8(const I8Linear& lin, void* x, void* y) {
     l0_.launch(k_i8_, gx, 1u, 1u, 128u, 1u, 1u, x, lin.w, lin.sc, y, 1, lin.N, lin.K, lin.ks, 4);
 }
 
-// M-row W8A16 XMX GEMM (64 x 128 output tile per work-group) on FWHT128-rotated BF16 rows, same VNNI weights as i8().
+// M-row dense GEMM on FWHT128-rotated rows, same VNNI weights as i8(). Prompt tiles use native W8A8 INT8 DPAS
+// (row-wise activation quantization of the already rotated rows); XE_I8_PREFILL_BF16=1 keeps the W8A16 BF16-DPAS path.
 void NemotronHEngine::i8_rows(const I8Linear& lin, void* x, void* y, int M) {
+    if (prefill_w8a8_ && M > 16 && (lin.K & 127) == 0 && (lin.N & 15) == 0) {
+        l0_.launch(k_actq8_rows_, (uint32_t)M, 1u, 1u, 256u, 1u, 1u, x, d_xi8_, d_sx_, lin.K);
+        const uint32_t gx = (uint32_t)((lin.N + 255) / 256);
+        uint32_t lsz = (M >= 256 && gx * (uint32_t)((M + 255) / 256) >= 32u) ? 512u : 256u;
+        if (lsz == 256u && gx * (uint32_t)((M + 127) / 128) < 32u) lsz = 128u;
+        const int m_tile = (int)(lsz >> 1);
+        const uint32_t gy = (uint32_t)((M + m_tile - 1) / m_tile);
+        l0_.launch(k_i8_w8a8_pre_, gx, gy, 1u, lsz, 1u, 1u, d_xi8_, d_sx_, lin.w, lin.sc, y, M, lin.N, lin.K);
+        return;
+    }
     l0_.launch(k_i8_pre_, (uint32_t)((lin.N + 127) / 128), (uint32_t)((M + 63) / 64), 1u, 128u, 1u, 1u, x, lin.w, lin.sc, y,
                M, lin.N, lin.K);
 }
