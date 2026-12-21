@@ -3309,7 +3309,7 @@ struct NemoChonkModel::Impl {
             const int total_mk = M * TK;
             const int max_tiles = std::min(total_mk, (total_mk + 127) / 128 + moe.local_E);
             const bool use_i8_moe = (M >= 64) && (k_moe_w1_grouped_i8 != nullptr) && (L % 32 == 0) && (I % 32 == 0) &&
-                                    nc_env_default_on("XE_NC_MOE_I8_XMX");
+                                    env_flag_on("XE_NC_MOE_I8_XMX");
             rt->launch(k_moe_group_prefill_plan, 1, 1, 1, 256, 1, 1,
                        s_moe_ids, moe.slot_map_dev, s_moe_tiles, s_moe_ptok, s_moe_pmk, s_moe_tile_cnt,
                        M, TK, E, moe.local_E);
@@ -3423,7 +3423,7 @@ struct NemoChonkModel::Impl {
                 // Helper to run grouped XMX w1+w2 for an arbitrary subset of (expert_id, vram_slot) pairs,
                 // automatically chunking into <= moe_subset_pairs_cap mini-batches so M=4096 uses fixed 224 MiB s_moe_h!
                 const bool use_i8_fa = (M >= 64) && (k_moe_w1_grouped_i8 != nullptr) && (L % 32 == 0) && (I % 32 == 0) &&
-                                       nc_env_default_on("XE_NC_MOE_I8_XMX") && !x3;
+                                       env_flag_on("XE_NC_MOE_I8_XMX") && !x3;
                 auto dispatch_chunk = [&](const std::pair<int, int>* sub_ptr, size_t sub_n, int sub_pairs, int tiles_bank = 0) {
                     if (sub_n == 0 || sub_pairs == 0) return;
                     std::vector<int32_t> tiles_v, ptok_v, pmk_v;
@@ -5148,7 +5148,7 @@ struct NemoChonkModel::Impl {
                 const int total_mk = M * TK;
                 const int max_tiles = std::min(total_mk, (total_mk + 127) / 128 + moe.local_E);
                 const bool use_i8_moe = (M >= 64) && (k_moe_w1_grouped_i8 != nullptr) && (L % 32 == 0) && (I % 32 == 0) &&
-                                        nc_env_default_on("XE_NC_MOE_I8_XMX");
+                                        env_flag_on("XE_NC_MOE_I8_XMX");
                 rt->launch(k_moe_group_prefill_plan, 1, 1, 1, 256, 1, 1,
                            s_moe_ids, moe.slot_map_dev, s_moe_tiles, s_moe_ptok, s_moe_pmk, s_moe_tile_cnt,
                            M, TK, E, moe.local_E);
@@ -6027,7 +6027,7 @@ struct NemoChonkModel::Impl {
                     rt->sync();
                 }
                 const bool use_i8_wide = (k_moe_w1_grouped_i8 != nullptr) && (L % 32 == 0) && (I % 32 == 0) &&
-                                         nc_env_default_on("XE_NC_MOE_I8_XMX") && !x3;
+                                         env_flag_on("XE_NC_MOE_I8_XMX") && !x3;
                 if (use_i8_wide) {
                     const int sc_stride = (int)moe_subset_pairs_cap;
                     void* s_u_sc = static_cast<uint8_t*>(s_moe_u_sorted) + (((size_t)moe_subset_pairs_cap * (size_t)L + 255ULL) & ~255ULL);
