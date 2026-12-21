@@ -5,16 +5,28 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(CheckCXXCompilerFlag)
 
+option(XE_USE_PCH "Use precompiled headers to accelerate C++ builds" ON)
 option(XE_SERVE_USE_PCH "Use precompiled headers to accelerate C++ builds" ON)
 option(XE_SERVE_USE_CCACHE "Use ccache or sccache compiler launcher when available" ON)
 option(XE_SERVE_USE_FAST_LINKER "Use mold or lld linker when available" ON)
 option(XE_SERVE_LTO "Enable interprocedural optimization (LTO) for release builds" OFF)
 
+set(XE_SERVE_PCH_ENABLED OFF)
+if(XE_USE_PCH AND XE_SERVE_USE_PCH)
+    set(XE_SERVE_PCH_ENABLED ON)
+endif()
+
 if(XE_SERVE_USE_CCACHE AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
     find_program(XE_CCACHE_PROGRAM ccache)
     if(XE_CCACHE_PROGRAM)
-        set(CMAKE_CXX_COMPILER_LAUNCHER "${XE_CCACHE_PROGRAM}")
-        message(STATUS "xe-serve: using ccache (${XE_CCACHE_PROGRAM})")
+        set(XE_CCACHE_SLOPPINESS "$ENV{CCACHE_SLOPPINESS}" CACHE STRING "ccache sloppiness used for reproducible PCH cache hits")
+        if(NOT XE_CCACHE_SLOPPINESS)
+            set(XE_CCACHE_SLOPPINESS "pch_defines,time_macros")
+        endif()
+        set(CMAKE_CXX_COMPILER_LAUNCHER
+            "${CMAKE_COMMAND}" "-E" "env" "CCACHE_SLOPPINESS=${XE_CCACHE_SLOPPINESS}" "${XE_CCACHE_PROGRAM}"
+        )
+        message(STATUS "xe-serve: using ccache (${XE_CCACHE_PROGRAM}, sloppiness=${XE_CCACHE_SLOPPINESS})")
     else()
         find_program(XE_SCCACHE_PROGRAM sccache)
         if(XE_SCCACHE_PROGRAM)
@@ -40,6 +52,12 @@ if(XE_SERVE_LTO)
     else()
         message(WARNING "xe-serve: XE_SERVE_LTO=ON requested, but compiler does not support -flto")
     endif()
+endif()
+
+set(XE_PIPE_FLAG "")
+check_cxx_compiler_flag("-pipe" XE_HAS_PIPE)
+if(XE_HAS_PIPE)
+    set(XE_PIPE_FLAG "-pipe")
 endif()
 
 set(XE_FAST_LINKER_FLAG "")
@@ -91,6 +109,7 @@ set(XE_SERVE_PCH_HEADERS
     <utility>
     <vector>
     <level_zero/ze_api.h>
+    <json_mini.hpp>
 )
 
 # Dedicated -O2 and -Os object libraries give large CLI/HTTP/launcher glue TUs their own
@@ -99,7 +118,7 @@ add_library(xe_serve_cli_os OBJECT
     src/main.cpp
 )
 target_include_directories(xe_serve_cli_os PRIVATE src)
-target_compile_options(xe_serve_cli_os PRIVATE -Os -Wall -Wextra ${XE_LTO_FLAG})
+target_compile_options(xe_serve_cli_os PRIVATE -Os -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
 
 add_library(xe_serve_http_o2 OBJECT
     src/http_server.cpp
@@ -108,7 +127,7 @@ add_library(xe_serve_http_o2 OBJECT
     src/xecores_bench.cpp
 )
 target_include_directories(xe_serve_http_o2 PRIVATE src)
-target_compile_options(xe_serve_http_o2 PRIVATE -O2 -Wall -Wextra ${XE_LTO_FLAG})
+target_compile_options(xe_serve_http_o2 PRIVATE -O2 -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
 
 # Longest TUs are listed first so parallel builds schedule the critical path at t=0.
 add_executable(xe-serve
@@ -142,7 +161,7 @@ add_executable(xe-serve
     src/l0_runtime.cpp
 )
 target_include_directories(xe-serve PRIVATE src)
-target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra ${XE_LTO_FLAG})
+target_compile_options(xe-serve PRIVATE -O3 -Wall -Wextra ${XE_LTO_FLAG} ${XE_PIPE_FLAG})
 target_link_libraries(xe-serve PRIVATE ze_loader Threads::Threads)
 if(XE_FAST_LINKER_FLAG)
     target_link_options(xe-serve PRIVATE ${XE_FAST_LINKER_FLAG})
@@ -154,7 +173,7 @@ endif()
 # Hot inference engine TUs share the -O3 PCH; CLI (-Os) and HTTP/launcher (-O2) glue TUs
 # each get a matching PCH so incremental rebuilds of src/main.cpp and src/http_server.cpp
 # skip reparsing STL and Level-Zero headers.
-if(XE_SERVE_USE_PCH)
+if(XE_SERVE_PCH_ENABLED)
     target_precompile_headers(xe-serve PRIVATE ${XE_SERVE_PCH_HEADERS})
     target_precompile_headers(xe_serve_cli_os PRIVATE ${XE_SERVE_PCH_HEADERS})
     target_precompile_headers(xe_serve_http_o2 PRIVATE ${XE_SERVE_PCH_HEADERS})
