@@ -2721,9 +2721,12 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_hc_up_w8a8_pre_      = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_up_w8a8_pre");
     k_hc_down_w8g32_dec_sk4_      = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8g32_dec_sk4");
     k_hc_down_w8g32_dec_sk4_m16_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8g32_dec_sk4_m16");
+    k_hc_down_w8g32_dec_sk8_      = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8g32_dec_sk8");
     k_hc_up_w8g32_dec_fast_sk4_m1_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk4_m1");
     k_hc_up_w8g32_dec_fast_sk4_m8_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk4_m8");
     k_hc_up_w8g32_dec_fast_sk4_m16_ = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk4_m16");
+    k_hc_up_w8g32_dec_fast_sk8_m1_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk8_m1");
+    k_hc_up_w8g32_dec_fast_sk8_m8_  = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_dec_fast_sk8_m8");
     k_hc_down_w8g32_pre_s16_      = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8g32_pre_s16");
     k_hc_down_w8g32_pre_n64_      = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_down_w8g32_pre_n64");
     k_hc_up_w8g32_pre_v3_         = l0_.try_get_kernel(mod_i8_tiers128_, "qwen4_hc_up_w8g32_pre_v3");
@@ -3589,12 +3592,22 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
     }
 
-    exl3_draft_cols_ = no_mtp ? 0 : q4_exl3_mtp_cols(std::getenv("XE_EXL3_MTP_COLS"), vocab_local_);
-    if (exl3_draft_cols_) {
-        if (!lm_head_exl3_.is_exl3 || has_shadow_lm_head_ || tp_size_ != 1 || pp_stage())
-            throw std::invalid_argument("XE_EXL3_MTP_COLS requires a single-device EXL3 head without a shadow head");
-        std::fprintf(stderr, "[Qwen4-MTP] EXL3 draft vocabulary %d of %d, target unchanged\n",
-                     exl3_draft_cols_, vocab_local_);
+    exl3_draft_cols_ = 0;
+    const char* raw_mtp_cols = std::getenv("XE_EXL3_MTP_COLS");
+    if (!no_mtp && tp_rank_ == 0 && pp_back()) {
+        if (raw_mtp_cols != nullptr && std::string_view(raw_mtp_cols) != "0") {
+            if (!lm_head_exl3_.is_exl3 || has_shadow_lm_head_)
+                throw std::invalid_argument("XE_EXL3_MTP_COLS requires an EXL3 head without a shadow head on rank 0");
+            exl3_draft_cols_ = q4_exl3_mtp_cols(raw_mtp_cols, vocab_local_);
+        } else if (raw_mtp_cols == nullptr && lm_head_exl3_.is_exl3 && !has_shadow_lm_head_ && !pp_stage()) {
+            // Safe draft-vocab shortlist for large-vocab EXL3 heads (target verify always runs full vocab, ndiff = 0).
+            // XE_EXL3_MTP_COLS=0 opts out to full vocab; cap at vocab_local_/2 for overlap-free M>1 compaction.
+            exl3_draft_cols_ = q4_exl3_mtp_auto_cols(vocab_local_, cfg_.vocab_size, tp_size_);
+        }
+        if (exl3_draft_cols_) {
+            std::fprintf(stderr, "[Qwen4-MTP] EXL3 draft vocabulary %d of %d (tp_size=%d), target unchanged\n",
+                         exl3_draft_cols_, vocab_local_, tp_size_);
+        }
     }
 
     // Native MTP layer (Rank 0 only in TP mode -> 0 exchanges during draft!)
@@ -5744,6 +5757,19 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
     const int apply_h128 = 1;
     if (M == 1 && lin.exl3_parts.size() == 2 &&
         exl3_dec_pair_m1(l0_, exl3_sk_, lin.exl3_parts[0], lin.exl3_parts[1], x, out, lin.N)) return;
+    if (use_dec && lin.exl3_parts.size() == 2 &&
+        lin.exl3_parts[0].bits2 == 8 && lin.exl3_parts[1].bits2 == 8 &&
+        lin.exl3_parts[0].col_offset == 0 &&
+        lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
+        lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
+        exl3_pair_b8_launch(l0_, exl3_sk_, lin.exl3_parts[0], &lin.exl3_parts[1],
+                            x, d_exl3_a_f16_, exl3_a_f16_elems_ * sizeof(uint16_t),
+                            out, static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
+                            M, apply_h128, /*cat_out=*/true)) return;
+    if (use_dec && lin.exl3_parts.size() == 1 && lin.exl3_parts[0].bits2 == 8 &&
+        exl3_pair_b8_launch(l0_, exl3_sk_, lin.exl3_parts[0], nullptr,
+                            x, d_exl3_a_f16_, exl3_a_f16_elems_ * sizeof(uint16_t),
+                            out, nullptr, M, apply_h128, /*cat_out=*/false)) return;
 
     for (const auto& part : lin.exl3_parts) {
         const int slot = exl3_bits2_index(part.bits2);
@@ -5771,10 +5797,29 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
             }
         }
         if (use_dec) {
-            l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
-                       x, part.suh, d_exl3_a_f16_, M, part.K);
-            exl3_dense_dec_launch(l0_, exl3_sk_, k_exl3_dense_dec_[(size_t)slot], part.bits2, d_exl3_a_f16_, part.w_pack,
-                                  part.svh, dst, M, part.N, part.K, apply_h128);
+            // For narrow b8 projections with balanced 3-way K splits (e.g. out_proj/o_proj K=6144/3072, N=2560),
+            // hoisted-Asum sk=3 avoids the 2:1 SG imbalance of sk=8/sk=4 and keeps M=1..16 bit-exact (ndiff = 0).
+            const bool use_sk3_b8 = (part.bits2 == 8 && !multi_part && exl3_sk_.pair_b8_enabled &&
+                                     exl3_sk_.pair_rot_asum != nullptr && exl3_sk_.sk_b8_ha != nullptr &&
+                                     exl3_sk_.reduce != nullptr && exl3_sk_.pair_asum != nullptr &&
+                                     (part.N / 128) < exl3_sk_.target_wgs &&
+                                     (part.K % 1536) == 0 && (part.K / 128) >= 24 &&
+                                     (size_t)M * (size_t)part.K <= exl3_a_f16_elems_ &&
+                                     exl3_dec_sk_part_bytes(3, M, part.N) <= exl3_dec_sk_max_part_bytes(exl3_sk_.target_wgs));
+            if (use_sk3_b8) {
+                const uint32_t n_wg = (uint32_t)((part.N + 127) / 128);
+                l0_.launch(exl3_sk_.pair_rot_asum, (uint32_t)M, 1u, 1u, 512u, 1u, 1u,
+                           x, part.suh, part.suh, d_exl3_a_f16_, exl3_sk_.pair_asum, M, part.K);
+                l0_.launch(exl3_sk_.sk_b8_ha, n_wg, 3u, 1u, 512u, 1u, 1u,
+                           d_exl3_a_f16_, exl3_sk_.pair_asum, part.w_pack, exl3_sk_.part, M, part.N, part.K, apply_h128);
+                l0_.launch(exl3_sk_.reduce, n_wg, (uint32_t)M, 1u, 128u, 1u, 1u,
+                           exl3_sk_.part, part.svh, dst, M, part.N, 3, apply_h128);
+            } else {
+                l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)M, 1u, 16u, 1u, 1u,
+                           x, part.suh, d_exl3_a_f16_, M, part.K);
+                exl3_dense_dec_launch(l0_, exl3_sk_, k_exl3_dense_dec_[(size_t)slot], part.bits2, d_exl3_a_f16_, part.w_pack,
+                                      part.svh, dst, M, part.N, part.K, apply_h128);
+            }
         } else if (exl3_prefill_uses_int8(exl3_prefill_dtype_, part.bits2, /*is_routed_moe=*/false, /*is_lm_head=*/false)) {
             l0_.launch(k_exl3_in_i8_, (uint32_t)M, 1u, 1u, 128u, 1u, 1u,
                        x, part.suh, d_xi8_, d_exl3_sx_, d_exl3_xhat_, M, part.K);
@@ -6199,10 +6244,22 @@ void Qwen4Engine::launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M,
         void* xr = static_cast<uint16_t*>(h_rows) + (size_t)r0 * (size_t)part.K;
         void* yr = static_cast<float*>(out_f32) + (size_t)r0 * (size_t)part.N;
         const size_t begin = l0_.ts_cursor_;
-        l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)rm, 1u, 16u, 1u, 1u,
-                   xr, part.suh, d_exl3_a_f16_, rm, part.K);
-        l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((cols + 127) / 128), 1u, 1u, 512u, 1u, 1u,
-                   d_exl3_a_f16_, part.w_pack, part.svh, yr, rm, part.N, part.K, apply_h128);
+        // Always use hoisted-Asum for ALL rm in 1..16 so M=1 and verify M=2..16 stay bit-identical (ndiff = 0).
+        const bool use_lmh_ha = (part.bits2 == 12 && exl3_sk_.pair_b8_enabled &&
+                                 exl3_sk_.pair_rot_asum != nullptr && exl3_sk_.lmhead_b12_ha != nullptr &&
+                                 exl3_sk_.pair_asum != nullptr &&
+                                 (size_t)rm * (size_t)part.K <= exl3_a_f16_elems_);
+        if (use_lmh_ha) {
+            l0_.launch(exl3_sk_.pair_rot_asum, (uint32_t)rm, 1u, 1u, 512u, 1u, 1u,
+                       xr, part.suh, part.suh, d_exl3_a_f16_, exl3_sk_.pair_asum, rm, part.K);
+            l0_.launch(exl3_sk_.lmhead_b12_ha, (uint32_t)((cols + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                       d_exl3_a_f16_, exl3_sk_.pair_asum, part.w_pack, part.svh, yr, rm, part.N, part.K, apply_h128);
+        } else {
+            l0_.launch(k_exl3_in_f16_, (uint32_t)(part.K / 128), (uint32_t)rm, 1u, 16u, 1u, 1u,
+                       xr, part.suh, d_exl3_a_f16_, rm, part.K);
+            l0_.launch(k_exl3_lmhead_dec_[(size_t)slot], (uint32_t)((cols + 127) / 128), 1u, 1u, 512u, 1u, 1u,
+                       d_exl3_a_f16_, part.w_pack, part.svh, yr, rm, part.N, part.K, apply_h128);
+        }
         if (M == 1 && !draft_cols && l0_.ts_mbu_active()) {
             l0_.ts_mbu_.push_back({begin, l0_.ts_cursor_, "lm_head.exl3", exl3_weight_bytes(part.K, part.N, part.bits2)});
         }
@@ -6343,6 +6400,27 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                                d_hc_dn_part_, hc.up_proj.q_pack, hc.up_proj.s_g32,
                                d_hc_norm_, mixed_out, M, cfg_.hidden_size,
                                rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+                } else if (cfg_.hc_lowrank == 320 && cfg_.hidden_size == 2560 &&
+                           (hc.down_proj.K % 2048) == 0 && (hc.down_proj.N % 16) == 0 &&
+                           k_hc_down_w8g32_dec_sk8_ != nullptr &&
+                           k_hc_up_w8g32_dec_fast_sk8_m1_ != nullptr &&
+                           k_hc_up_w8g32_dec_fast_sk8_m8_ != nullptr &&
+                           !env_flag_on("XE_HC_NO_SK8")) {
+                    // 160 WGs = exact 5.0 WGs/core on 32 Xe-cores (eliminates 80-WG 2.5 WGs/core tail imbalance).
+                    l0_.launch(k_hc_down_w8g32_dec_sk8_, (uint32_t)(8 * n_dn), 1, 1, 128, 1, 1,
+                               d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32, d_hc_partial_inj_, d_hc_dn_part_,
+                               hi ? inj_out : d_dummy_, M, hc.down_proj.N, hc.down_proj.K, hi, ep_bump);
+                    if (M == 1) {
+                        l0_.launch(k_hc_up_w8g32_dec_fast_sk8_m1_, (uint32_t)(cfg_.hidden_size / 16), 1, 1, 128, 1, 1,
+                                   d_hc_dn_part_, hc.up_proj.q_pack, hc.up_proj.s_g32,
+                                   d_hc_norm_, mixed_out, cfg_.hidden_size,
+                                   rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+                    } else {
+                        l0_.launch(k_hc_up_w8g32_dec_fast_sk8_m8_, (uint32_t)(cfg_.hidden_size / 16), 1, 1, 128, 1, 1,
+                                   d_hc_dn_part_, hc.up_proj.q_pack, hc.up_proj.s_g32,
+                                   d_hc_norm_, mixed_out, M, cfg_.hidden_size,
+                                   rot ? rot_signs : nullptr, rot ? rot_out : nullptr, up_cnt, cfg_.hc_lowrank);
+                    }
                 } else {
                     l0_.launch(k_hc_down_w8g32_dec_sk4_, (uint32_t)(4 * n_dn), 1, 1, 128, 1, 1,
                                d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32, d_hc_partial_inj_, d_hc_dn_part_,
@@ -15353,7 +15431,7 @@ void Qwen4TPGroup::read_all_logits(float* dst, int rows) {
     const int V = cfg_.vocab_size;
     if (last_was_mtp_) {
         auto& r0 = *ranks_[0];
-        const int eff_V = r0.has_shadow_lm_head_ ? r0.lm_head_draft_.N : r0.vocab_local_;
+        const int eff_V = r0.mtp_draft_vocab();
         if (eff_V == V) {
             r0.read_all_logits(dst, rows);
             return;
