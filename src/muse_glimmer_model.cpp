@@ -4356,6 +4356,10 @@ int MuseGlimmerPipeline::prefill_from(const std::vector<int32_t>& prompt, int st
     }
 
     // Standard chunked prefill (1x GPU, TP=2, or PP with DFlash-2 tap ingestion)
+    // A chunk whose output is skipped is only queued, so the polls below would all pass before the GPU ran any of
+    // it (#266). One GPU: the gate keeps the host one chunk ahead. Several: wait for every runtime before the poll.
+    std::optional<L0PrefillAbortGate> abort_gate;
+    if (abort_fn && runtimes_.size() == 1 && runtimes_[0]) abort_gate.emplace(*runtimes_[0], true);
     for (int p = start_pos; p < total; p += step) {
         if (abort_fn && abort_fn()) {
             for (auto& rt : runtimes_) if (rt) rt->sync();
@@ -4366,6 +4370,11 @@ int MuseGlimmerPipeline::prefill_from(const std::vector<int32_t>& prompt, int st
         std::vector<int32_t> slice(prompt.begin() + p, prompt.begin() + p + n);
         const bool do_skip = skip_output || !is_last_chunk;
         tok = forward(slice, p, do_skip ? nullptr : logits, false, do_skip, vision);
+        if (abort_gate) {
+            abort_gate->chunk_queued();
+        } else if (abort_fn) {
+            for (auto& rt : runtimes_) if (rt) rt->sync();
+        }
         if (abort_fn && abort_fn()) {
             for (auto& rt : runtimes_) if (rt) rt->sync();
             return -1;

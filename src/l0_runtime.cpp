@@ -1084,6 +1084,13 @@ bool L0Runtime::create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_ha
     return true;
 }
 
+void L0Runtime::destroy_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) noexcept {
+    if (ev0) zeEventDestroy(ev0);
+    if (ev1) zeEventDestroy(ev1);
+    if (pool) zeEventPoolDestroy(pool);
+    pool = nullptr; ev0 = nullptr; ev1 = nullptr;
+}
+
 void L0Runtime::bcs_wait(ze_event_handle_t ev) {
     if (!copy_cl_) throw std::runtime_error("bcs_wait without a copy engine (call init_copy_engine first)");
     ze_check(zeCommandListAppendWaitOnEvents(copy_cl_, 1, &ev), "bcs_wait");

@@ -106,6 +106,7 @@ SUITES = [
     cpp("test_nvme_prefix_cache_cpu", flags=PTHREAD),
     cpp("test_ple_simd_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"], flags=PTHREAD,
         env_runs=[{}, {"XE_PLE_SCALAR": "1"}]),
+    cpp("test_prefill_abort_gate_cpu"),
     cpp("test_prefill_glue_cpu", opt=["-O3", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
         flags=["-ffp-contract=off"]),
     cpp("test_protocols_and_agent"),
