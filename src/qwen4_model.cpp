@@ -8930,7 +8930,7 @@ std::string Qwen4Engine::moe_cache_summary() const {
             "tier-3 reads %llu (%.2f GiB, %.3f GiB/chunk, %.0f ms)",
             moe_io_mode_name(moe_tier_->mode()),
             moe_tier_->io_uring_active() ? "io_uring-128QD" : "pread-pool",
-            (moe_ext_ && moe_ext_->exclusive_slab) ? " exclusive" : " inclusive",
+            (!exl3_raw_repack_ && moe_ext_ && moe_ext_->exclusive_slab) ? " exclusive" : " inclusive",
             moe_tier_->host().resident(), moe_tier_->host_slots(), moe_tier_->chunk_count(), (unsigned long long)p.t2_admits,
             (unsigned long long)d.t2_hits, (unsigned long long)d.t3_reads,
             s.dec_tokens > 0 ? (double)d.t3_reads / (double)s.dec_tokens : 0.0, d.t3_bytes / gib, d.t3_ms,
@@ -8975,6 +8975,7 @@ std::string Qwen4Engine::moe_cache_summary() const {
 
 void Qwen4Engine::init_moe_cache() {
     moe_prefill_stream_ = qwen4_parse_prefill_stream(std::getenv("XE_QWEN4_PREFILL_STREAM"));
+    (void)qwen4_parse_prefill_freq_residency(std::getenv("XE_NO_PREFILL_FREQ_RESIDENCY"));
     moe_cpu_cold_cfg_ = parse_cpu_cold_moe_config_from_env();
     const char* route_dump_path = std::getenv("XE_MOE_ROUTE_DUMP");
     if (!moe_opt_.enabled) {
@@ -9825,10 +9826,10 @@ void Qwen4Engine::init_moe_cache() {
         }
     }
     std::fprintf(stderr,
-        "[moe-cache] K=%d of %d slots/layer x %d layers (policy %s, S=%d slots in %zu class%s, wave %d, float %d): VRAM %.2f GiB (free before %.2f GiB), "
+        "[moe-cache] K=%d of %d slots/layer x %d layers (policy %s, S=%d slots in %zu class%s, wave %d, float %d, freq_res=%d): VRAM %.2f GiB (free before %.2f GiB), "
         "pinned host %.2f GiB, %s copy engine; device total %.2f GiB of %.2f GiB\n",
         moe_slots_ / n_layers, E, n_layers, rrip ? "rrip" : (global ? "global" : "per-layer"), moe_slots_, moe_classes_.size(), moe_classes_.size() == 1 ? "" : "es",
-        moe_wave_, moe_classes_[0].res->float_slots(), moe_slot_vram_bytes_ / (double)GiB, free_bytes / (double)GiB,
+        moe_wave_, moe_classes_[0].res->float_slots(), moe_classes_[0].res->prefill_freq_residency() ? 1 : 0, moe_slot_vram_bytes_ / (double)GiB, free_bytes / (double)GiB,
         moe_pinned_bytes_ / (double)GiB, l0_.has_copy_engine() ? "BCS" : "no", l0_.alloc_device_bytes_ / (double)GiB, total / (double)GiB);
     if (moe_tier_) {
         std::fprintf(stderr,
@@ -9837,7 +9838,7 @@ void Qwen4Engine::init_moe_cache() {
             moe_tier_->host_slots(), (double)host_slots * slot_bytes / (double)GiB, slot_bytes / 1048576.0, moe_tier_->chunk_count(), ring_slots,
             moe_io_mode_name(moe_tier_->mode()), moe_tier_->mode_note().c_str(),
             moe_tier_->io_uring_active() ? "io_uring-128QD" : "pread-pool",
-            (moe_ext_ && moe_ext_->exclusive_slab) ? ", exclusive" : ", inclusive",
+            (!exl3_raw_repack_ && moe_ext_ && moe_ext_->exclusive_slab) ? ", exclusive" : ", inclusive",
             (moe_ext_ && moe_ext_->bcs1) ? 1 : 0,
             (moe_ext_ && moe_ext_->pre_cold_on) ? 1 : 0,
             (moe_ext_ && moe_ext_->d_demote_stage != nullptr) ? moe_ext_->demote_stage_cap : 0,
@@ -9886,8 +9887,13 @@ void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups,
             layers_[layer_begin_ + l].moe_layer = l;   // stage-local index: 0 opens a forward call, and keys the tier store
         }
         const int prob = qwen4_prob_slots((int)mc.layers.size(), mc.S, moe_wave_, global, moe_prefill_stream_);
+        const bool prefill_freq = moe_prefill_stream_ && qwen4_parse_prefill_freq_residency(std::getenv("XE_NO_PREFILL_FREQ_RESIDENCY"));
         mc.res = std::make_unique<MoeResidency>((int)mc.layers.size(), E, mc.S, moe_wave_, global, -1, rrip, prob,
-                                                moe_prefill_stream_, moe_prefill_stream_ ? 2 : 0);
+                                                moe_prefill_stream_, moe_prefill_stream_ ? 2 : 0, prefill_freq);
+        if (prefill_freq) {
+            const uint64_t decay = std::max<uint64_t>(65536ULL, (uint64_t)cfg_.num_layers * (uint64_t)cfg_.top_k * 512ULL);
+            mc.res->set_freq_decay(decay);
+        }
         moe_slots_ += mc.S;
     }
 }
