@@ -292,6 +292,7 @@ private:
     size_t verify_vmid_bytes_ = 0;  // bytes of d_vmid_o_, idle after verify_body: reused for batched top-k partials
     int verify_m_ = 0;              // rows of the pending verify (0: none)
     int verify_pos_ = 0;
+    bool imm_dirty_ = true;         // conservative: tracks un-synced immediate-list work before graph replay
 
     void alloc_verify();
     void verify_body(int M);

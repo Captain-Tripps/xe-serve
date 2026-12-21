@@ -69,8 +69,14 @@ struct Job {
         while (true) {
             if (tokens.empty() && finished)
                 break;
-            if (tokens.empty())
-                output_ready.wait_for(lock, chrono::milliseconds(100));
+            if (tokens.empty()) {
+                auto ready = [&] { return !tokens.empty() || finished; };
+                if (req.abort_probe) {
+                    output_ready.wait_for(lock, chrono::milliseconds(100), ready);
+                } else {
+                    output_ready.wait(lock, ready);
+                }
+            }
             if (tokens.empty() && finished)
                 break;
             const bool has = !tokens.empty();

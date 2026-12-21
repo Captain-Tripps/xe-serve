@@ -13,6 +13,7 @@
 // Pure host C++20 (no Level Zero dependency), so CPU unit tests cover parsers, exact math,
 // SIMD/scalar parity, promotion policy, and thread-pool concurrency directly.
 
+#include "adaptive_wait.hpp"
 #include "qwen4_moe_cpu_cold_exl3.hpp"
 #include "exl3_cpu_cold_avx2_fast.hpp"
 
@@ -1624,9 +1625,7 @@ public:
     ~CpuColdMoePool() {
         drain_noexcept();
         if (n_workers_ > 0) {
-            while (epoch_workers_rem_.load(std::memory_order_acquire) != 0) {
-                cpu_pause();
-            }
+            spin_until_bounded([&] { return epoch_workers_rem_.load(std::memory_order_acquire) == 0; });
         }
         {
             std::lock_guard<std::mutex> lk(sleep_mtx_);
@@ -1663,9 +1662,7 @@ public:
         }
 
         if (n_workers_ > 0) {
-            while (epoch_workers_rem_.load(std::memory_order_acquire) != 0) {
-                cpu_pause();
-            }
+            spin_until_bounded([&] { return epoch_workers_rem_.load(std::memory_order_acquire) == 0; });
         }
 
         t_submit_ = std::chrono::steady_clock::now();
@@ -1783,9 +1780,7 @@ public:
             if (job_n_groups_ >= 2) {
                 run_pairs_worker(n_workers_);
             }
-            while (!job_done_.load(std::memory_order_acquire)) {
-                cpu_pause();
-            }
+            spin_until_bounded([&] { return job_done_.load(std::memory_order_acquire); }, static_cast<uint32_t>(std::max(0, spin_us_)));
         }
         const auto t_done = std::chrono::steady_clock::now();
         active_ = false;
@@ -1802,9 +1797,7 @@ public:
             active_ = false;
             return;
         }
-        while (!job_done_.load(std::memory_order_acquire)) {
-            cpu_pause();
-        }
+        spin_until_bounded([&] { return job_done_.load(std::memory_order_acquire); });
         active_ = false;
     }
 
@@ -1981,7 +1974,7 @@ private:
                 }
                 ks_phase2_ready_.store(ep, std::memory_order_release);
             } else {
-                while (ks_phase2_ready_.load(std::memory_order_acquire) != ep) cpu_pause();
+                spin_until_bounded([&] { return ks_phase2_ready_.load(std::memory_order_acquire) == ep; });
             }
             const int n_nb_h = H / 128, ns_dn = std::min(n_workers_, n_nb_h);
             if (wid < ns_dn) {
@@ -2029,9 +2022,7 @@ private:
             cpu_cold_quantize_x_groups_f32(ks_act_rot_.data(), ks_qi_.data(), I);
             ks_phase2_ready_.store(ep, std::memory_order_release);
         } else {
-            while (ks_phase2_ready_.load(std::memory_order_acquire) != ep) {
-                cpu_pause();
-            }
+            spin_until_bounded([&] { return ks_phase2_ready_.load(std::memory_order_acquire) == ep; });
         }
 
         const int n_kb_dn = I >> 6;

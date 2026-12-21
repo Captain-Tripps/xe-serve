@@ -500,6 +500,7 @@ void NemotronHEngine::reset_slot(int slot) {
         l0_.memset_zero(ssm_state_at(L, slot), (size_t)cfg_.mamba_inner() * cfg_.ssm_state_size * 4);
     }
     l0_.sync();
+    imm_dirty_ = false;
     set_pos(slot, 0);
 }
 
@@ -890,6 +891,7 @@ void NemotronHEngine::prefill_slot(int slot, const int* tok_ids, const int* posi
             ze_command_list_handle_t& g = graphs_[b][head ? 1 : 0];
             if (g == nullptr) {
                 l0_.sync();
+                imm_dirty_ = false;
                 g = l0_.begin_record();
                 l0_.h2d(d_tok_, h_graph_tok_, 4);
                 l0_.h2d(d_pos_, h_graph_pos_, 4);
@@ -910,13 +912,16 @@ void NemotronHEngine::prefill_slot(int slot, const int* tok_ids, const int* posi
             l0_.h2d(d_pos_, &h_pos_[rs], 4);
             const auto t0 = std::chrono::steady_clock::now();
             if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1 with --no-graph: one step
+            imm_dirty_ = true;
             step_body(kSplits[b], head);
             if (head) {
                 l0_.d2h(h_out_, d_out_tok_, 4);
                 l0_.sync();
+                imm_dirty_ = false;
             }
             if (l0_.ts_enabled_) {
                 l0_.sync();
+                imm_dirty_ = false;
                 const std::string tag = "nemotron_h step pos=" + std::to_string(pos);
                 l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             }
@@ -948,11 +953,13 @@ void NemotronHEngine::prefill_slot(int slot, const int* tok_ids, const int* posi
             l0_.h2d(d_pos_, hpos, (size_t)n * sizeof(int));
             const auto t0 = std::chrono::steady_clock::now();
             if (n >= 2) {
-                if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times
+                if (l0_.ts_enabled_) { l0_.sync(); imm_dirty_ = false; l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times
+                imm_dirty_ = true;
                 chunk_body(n, head, slot);
                 if (head) l0_.d2h(h_out_, d_out_tok_, 4);
                 if (l0_.ts_enabled_) {
                     l0_.sync();
+                    imm_dirty_ = false;
                     const std::string tag = "nemotron_h chunk M=" + std::to_string(n) + " pos0=" + std::to_string(positions[i0]);
                     l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
                 }
@@ -968,6 +975,7 @@ void NemotronHEngine::prefill_slot(int slot, const int* tok_ids, const int* posi
         // DMA rule: the pinned token is read only after the sync of this call (the slot step's D2H is asynchronous).
         if (dump_last_logits) l0_.d2h(dump_last_logits, head_is_slot ? d_vlogits_ : d_logits_, (size_t)cfg_.vocab_size * 4);
         l0_.sync();  // also leaves the recurrent state / KV writes complete for the next call
+        imm_dirty_ = false;
         if (compute_lm_head && out_next_tokens) out_next_tokens[M - 1] = head_is_slot ? h_slot_out_[0] : h_out_[0];
         return;
     }
@@ -988,6 +996,7 @@ void NemotronHEngine::prefill_slot(int slot, const int* tok_ids, const int* posi
     set_pos(slot, positions[0] + 1);
     if (dump_last_logits) l0_.d2h(dump_last_logits, d_vlogits_, (size_t)cfg_.vocab_size * 4);
     l0_.sync();  // the step's D2H, and its pinned staging before the next call rewrites it
+    imm_dirty_ = false;
     if (compute_lm_head && out_next_tokens) out_next_tokens[M - 1] = h_slot_out_[0];
 }
 
@@ -1015,10 +1024,12 @@ void NemotronHEngine::run_slot_rows(int n, const SlotRun* runs, int n_runs, bool
     l0_.h2d(d_slot_, h_slot_ids_, (size_t)n * sizeof(int));
     const auto t0 = std::chrono::steady_clock::now();
     if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times
+    imm_dirty_ = true;
     step_rows(n, head, runs, n_runs);
     if (head) l0_.d2h(h_slot_out_, d_vout_, (size_t)n * sizeof(int));
     if (l0_.ts_enabled_) {
         l0_.sync();
+        imm_dirty_ = false;
         const std::string tag = "nemotron_h slots M=" + std::to_string(n) + " pos0=" + std::to_string(h_slot_pos_[0]);
         l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     }
@@ -1179,6 +1190,7 @@ void NemotronHEngine::decode_slots(int n, const int* slot_ids, const int* tok_id
         }
     }
     l0_.sync();  // the tokens (and the staged inputs of the immediate path) are complete
+    imm_dirty_ = false;
     for (int i = 0; i < n; ++i) {
         out_next_tokens[i] = h_slot_out_[row_rank_[(size_t)i]];
         set_pos(slot_ids[i], positions[i] + 1);

@@ -752,7 +752,11 @@ struct Glm5NextModel::Impl {
     void* embed = nullptr;
     bool embed_host_ = false;
     const TensorView* embed_tv_ = nullptr;
-    void* h_embed_stage_ = nullptr;
+    void* h_embed_stage_[2] = {nullptr, nullptr};
+    ze_event_pool_handle_t embed_ev_pool_ = nullptr;
+    ze_event_handle_t embed_ev_[2] = {nullptr, nullptr};
+    bool embed_ev_armed_[2] = {false, false};
+    int embed_lane_ = 0;
     void* d_embed_stage_ = nullptr;
     void* d_embed_seq_ids_ = nullptr;
     void* final_norm = nullptr;
@@ -1252,7 +1256,17 @@ struct Glm5NextModel::Impl {
         free_host_buf(pre_pw_h);
         free_host_buf(pre_ord_h);
         free_host_buf(pre_tab_h);
-        if (h_embed_stage_) { rt.free_host(h_embed_stage_); h_embed_stage_ = nullptr; }
+        for (int i = 0; i < 2; ++i) {
+            if (h_embed_stage_[i]) { rt.free_host(h_embed_stage_[i]); h_embed_stage_[i] = nullptr; }
+            embed_ev_armed_[i] = false;
+        }
+        if (embed_ev_pool_) {
+            for (int i = 0; i < 2; ++i) {
+                if (embed_ev_[i]) { zeEventDestroy(embed_ev_[i]); embed_ev_[i] = nullptr; }
+            }
+            zeEventPoolDestroy(embed_ev_pool_);
+            embed_ev_pool_ = nullptr;
+        }
         if (d_embed_stage_) { rt.free_device(d_embed_stage_, (size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u); d_embed_stage_ = nullptr; }
         if (d_embed_seq_ids_) { rt.free_device(d_embed_seq_ids_, (size_t)kEmbedHostStrip * 4u); d_embed_seq_ids_ = nullptr; }
         if (mtp_argmax_dev_) { rt.free_device(mtp_argmax_dev_, 64); mtp_argmax_dev_ = nullptr; }
@@ -4061,7 +4075,14 @@ struct Glm5NextModel::Impl {
             if (embed_host_) {
                 need(emb.nbytes == (size_t)cfg.vocab * (size_t)cfg.hidden * 2u, "embed_tokens byte size mismatch");
                 embed_tv_ = &emb;
-                h_embed_stage_ = rt.alloc_host((size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u, 64);
+                h_embed_stage_[0] = rt.alloc_host((size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u, 64);
+                if (rt.create_host_event_pair(embed_ev_pool_, embed_ev_[0], embed_ev_[1])) {
+                    h_embed_stage_[1] = rt.alloc_host((size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u, 64);
+                } else {
+                    embed_ev_pool_ = nullptr;
+                    embed_ev_[0] = nullptr;
+                    embed_ev_[1] = nullptr;
+                }
                 d_embed_stage_ = rt.alloc_device((size_t)kEmbedHostStrip * (size_t)cfg.hidden * 2u, 64);
                 d_embed_seq_ids_ = rt.alloc_device((size_t)kEmbedHostStrip * 4u, 64);
                 std::vector<int32_t> seq((size_t)kEmbedHostStrip);
@@ -6594,19 +6615,30 @@ struct Glm5NextModel::Impl {
         if (lb == 0) {
             if (embed_host_) {
                 const size_t row_b = (size_t)cfg.hidden * 2u;
-                auto* eh = static_cast<uint8_t*>(h_embed_stage_);
+                const bool pipe_embed = (h_embed_stage_[1] != nullptr && embed_ev_[0] != nullptr && embed_ev_[1] != nullptr);
                 for (int r0 = 0; r0 < M; r0 += kEmbedHostStrip) {
                     const int nr = std::min(kEmbedHostStrip, M - r0);
+                    const int lane = pipe_embed ? (embed_lane_++ & 1) : 0;
+                    if (pipe_embed && embed_ev_armed_[lane]) {
+                        rt.event_host_sync(embed_ev_[lane]);
+                        rt.event_host_reset(embed_ev_[lane]);
+                        embed_ev_armed_[lane] = false;
+                    }
+                    auto* eh = static_cast<uint8_t*>(h_embed_stage_[lane]);
                     for (int i = 0; i < nr; ++i) {
                         const int tok = tokens[(size_t)(r0 + i)];
                         need(tok >= 0 && tok < cfg.vocab, "token id outside vocabulary");
                         std::memcpy(eh + (size_t)i * row_b, embed_tv_->data + (size_t)tok * row_b, row_b);
                     }
                     rt.h2d(d_embed_stage_, eh, (size_t)nr * row_b);
+                    if (pipe_embed) {
+                        rt.ccs_barrier_signal(embed_ev_[lane]);
+                        embed_ev_armed_[lane] = true;
+                    }
                     uint8_t* dst_hc = static_cast<uint8_t*>(x_hc) + (size_t)r0 * kHc * row_b;
                     rt.launch(k_.embed_expand, (uint32_t)((cfg.hidden + 255) / 256), (uint32_t)nr, 1u, 256u, 1u, 1u,
                               d_embed_seq_ids_, d_embed_stage_, dst_hc, cfg.hidden);
-                    if (r0 + nr < M) rt.sync();
+                    if (!pipe_embed && r0 + nr < M) rt.sync();
                 }
             } else {
                 auto* ih = static_cast<int32_t*>(ids_host);

@@ -320,6 +320,7 @@ SUITES = [
     cpp("test_gpu_sampler_filter_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
     cpp("test_qwen4_vram_radix_cache_cpu", srcs=["src/l0_runtime.cpp"], flags=GC + PTHREAD + ["-lze_loader"]),
     cpp("test_dense_batch_v2_cpu", srcs=TOK + STRUCT, flags=CPU_ONLY + GC + PTHREAD),
+    cpp("test_wait_elimination_all_engines_cpu", flags=PTHREAD),
     cpp("test_tool_loop_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
