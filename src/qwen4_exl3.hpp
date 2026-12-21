@@ -352,9 +352,13 @@ struct Exl3Config {
     // quantization_config.json currently omits every mtp.* tensor_storage entry. The root-level
     // mtp_bits scalar is the checkpoint contract for those matrices; expose it only for mtp.*
     // names and let the shape validator (words_per_tile == 8*bits2) fail closed on any mismatch.
+    static bool is_mtp_base(const std::string& base) {
+        return base.rfind("mtp.", 0) == 0 || base.rfind("model.mtp.", 0) == 0;
+    }
+
     Exl3TensorMeta mtp_fallback_meta(const std::string& base) const {
         Exl3TensorMeta meta;
-        if (base.rfind("mtp.", 0) == 0 && mtp_bits2() != 0) {
+        if (is_mtp_base(base) && mtp_bits2() != 0) {
             meta.is_exl3 = true;
             meta.bits2 = mtp_bits2();
             meta.codebook = "mul1";

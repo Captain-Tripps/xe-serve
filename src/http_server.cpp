@@ -3496,6 +3496,10 @@ int run_openai_http_server(
                 const std::string timings = build_timings_json(gen.stats);
                 const std::string final_items = asm_resp.finish_items();
                 asm_resp.stored(response_history.remember(asm_resp.id(), std::move(history), asm_resp.output_items()));
+                const auto gen_headers = build_generation_headers(cfg, gen.stats, prep.greq.sampling);
+                history = {};
+                prep = {};
+                history_lease.reset();
                 if (stream) {
                     send_str(cfd, final_items + asm_resp.finish(usage, incomplete, timings, inc_reason));
                 } else {
@@ -3503,7 +3507,7 @@ int run_openai_http_server(
                         incomplete ? "incomplete" : "completed", &usage, incomplete, timings, inc_reason);
                     reused = send_http_json(cfd, 200, "OK", json,
                                             cfg.cors_origin, keep_alive,
-                                            build_generation_headers(cfg, gen.stats, prep.greq.sampling)) && keep_alive;
+                                            gen_headers) && keep_alive;
                 }
                 return;
             }

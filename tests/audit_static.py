@@ -986,8 +986,34 @@ def check_docker_and_release_parity():
     if not re.search(r"^ARG APT_SNAPSHOT=\d{8}T\d{6}Z$", df_txt, re.M):
         raise AssertionError("Pin the Ubuntu archive snapshot in UTC")
     with open(os.path.join(ROOT, ".github", "workflows", "docker.yml")) as workflow:
-        if not re.search(r"^\s+BUILD_KERNELS=pack$", workflow.read(), re.M):
+        workflow_txt = workflow.read()
+        if not re.search(r"^\s+BUILD_KERNELS=pack$", workflow_txt, re.M):
             raise AssertionError("Published images must require the verified kernel pack")
+        if not re.search(r"^\s+cache-from: type=gha,scope=\S+$", workflow_txt, re.M):
+            raise AssertionError("Docker workflow must restore the scoped GitHub Actions BuildKit cache")
+        if not re.search(r"^\s+cache-to: type=gha,mode=max,scope=\S+", workflow_txt, re.M):
+            raise AssertionError("Docker workflow must export the scoped GitHub Actions BuildKit cache in mode=max")
+
+    # Docker production hardening / incremental-rebuild contract. /build is a cache mount,
+    # so the compiled binary must be copied out of it before the RUN ends; otherwise the
+    # builder stage would contain no executable at all.
+    docker_required = {
+        "BuildKit syntax directive": r"^# syntax=docker/dockerfile:",
+        "persistent CMake/Ninja build cache": r"--mount=type=cache,id=xe-serve-cmake-build,target=/build",
+        "persistent ccache cache": r"--mount=type=cache,id=xe-serve-ccache,target=/ccache",
+        "binary copied out of cache-mounted /build": r"install -D -m 0755 /build/xe-serve /out/xe-serve",
+        "stripped runtime binary": r"strip --strip-unneeded /out/xe-serve",
+        "healthcheck against /health": r"^HEALTHCHECK .*\n?\s*CMD curl .*127\.0\.0\.1:8000/health",
+        "non-root runtime user": r"^USER xe$",
+        "OCI revision label": r"org\.opencontainers\.image\.revision",
+        "parallel IGC artifact stage": r"^FROM scratch AS intel-igc-artifact$",
+        "parallel Level Zero artifact stage": r"^FROM scratch AS level-zero-artifact$",
+    }
+    missing = [name for name, pattern in docker_required.items() if not re.search(pattern, df_txt, re.M)]
+    if missing:
+        raise AssertionError("Docker pipeline contract violation(s): " + ", ".join(missing))
+    if "/out/xe-serve" not in df_txt or "COPY --link --from=builder /out/xe-serve" not in df_txt:
+        raise AssertionError("Runtime must copy /out/xe-serve because cache-mounted /build is not committed to the image")
 
     # 2. Keep Dockerfile kernel binary count gate aligned with 3 * len(KERNEL_STEMS) in install.sh.
     m_stems = re.search(r'^KERNEL_STEMS="([^"]+)"', inst_txt, re.M)

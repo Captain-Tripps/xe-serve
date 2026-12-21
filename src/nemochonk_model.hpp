@@ -11,6 +11,7 @@
 #include "l0_runtime.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_slot_rows.hpp"
+#include "sampler.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -97,6 +98,14 @@ struct NemoChonkTopKRow {
     float tail_bound = -1e38f;
 };
 
+struct NemoChonkTop64MassRow {
+    GpuTop64Mass s0{};
+    GpuTop64Mass s1{};
+    int v0 = 0;
+    int v1 = 0;
+    bool is_tp2 = false;
+};
+
 // Strict total order for GPU top-K candidates: descending value, smaller token id on ties, NaNs last.
 inline bool nc_topk_better(float av, int aid, float bv, int bid) noexcept {
     const bool a_nan = (av != av);
@@ -153,6 +162,7 @@ public:
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                       bool all_rows, std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, float* dst_shard);
+    void read_top64_and_mass_rows(int rows, const float* temperatures, GpuTop64Mass* out);
     // Input-embedding overrides for prompt positions this stage embeds (sorted, non-overlapping spans).
     void set_embed_overrides(std::vector<NemoChonkEmbedSpan> spans);
     void clear_embed_overrides();
@@ -291,6 +301,7 @@ public:
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                       std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, std::vector<float>& out_row);
+    void read_top64_and_mass_rows(int rows, const float* temperatures, NemoChonkTop64MassRow* out);
     // Vision: replace the input embeddings of prompt positions (applied on every stage that embeds tokens).
     void set_embed_overrides(const std::vector<NemoChonkEmbedSpan>& spans);
     void clear_embed_overrides();
