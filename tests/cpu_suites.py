@@ -310,6 +310,7 @@ SUITES = [
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_xe_census"),
     py("test_xe_exl3_allocate"),
+    py("test_xe_moe_profile_xeh1"),
     py("test_xe_release_bench"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_collapse_qwen4_moe_lora"),
@@ -319,6 +320,7 @@ SUITES = [
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_mxfp4_census", "py-torch"),  # numpy only; runs in the job that installs numpy
+    py("test_xe_exl3_pqtsr", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_gemma4_gptq_cpu", "py-torch"),
     py("test_quantize_nemotron_h_xebit4", "py-torch"),
     py("test_quantize_gemma4_12b_cpu", "py-torch"),
