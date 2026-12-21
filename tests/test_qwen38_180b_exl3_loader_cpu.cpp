@@ -11,6 +11,7 @@
 //   /tmp/test_qwen38_180b_exl3_loader_cpu
 
 #include "../src/qwen4_ngram_exl3.hpp"
+#include "../src/qwen4_exl3_mtp.hpp"
 #include "../src/hardware_policy.hpp"
 
 #include <cstdio>
@@ -105,6 +106,15 @@ int main() {
     Exl3TensorMeta mm = cfg.mtp_fallback_meta("mtp.layers.0.mlp.experts.0.down_proj");
     CHECK(mm.is_exl3 && mm.bits2 == 5 && mm.codebook == "mul1");
     CHECK(cfg.mtp_fallback_meta("model.language_model.layers.0.mlp.experts.0.down_proj").bits2 == 0);
+    Exl3Config mtp4 = Exl3Config::parse_json(R"({"quant_method":"exl3","bits":2.52,"head_bits":6,"mtp_bits":4,"codebook":"mul1","tensor_storage":{}})");
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.mlp.experts.0.down_proj", 64) == 8);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.fc_embedding", 80) == 10);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.self_attn.q_proj", 96) == 12);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.self_attn.q_proj", 81) == 8);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "mtp.layers.0.self_attn.q_proj", 72) == 8);
+    CHECK(exl3_mtp_shape_bits2(mtp4, "model.language_model.layers.0.self_attn.q_proj", 96) == 0);
+    Exl3Config explicit_mtp = Exl3Config::parse_json(R"({"quant_method":"exl3","bits":2.52,"head_bits":6,"mtp_bits":4,"codebook":"mul1","tensor_storage":{"mtp.fc_embedding":{"quant_format":"exl3","bits_per_weight":4,"stored_tensors":{"w.mul1":{}}}}})");
+    CHECK(exl3_mtp_shape_bits2(explicit_mtp, "mtp.fc_embedding", 80) == 8);
 
     using namespace xe2::hwpolicy;
     auto topo180 = [](int gpus) {

@@ -11,6 +11,7 @@
 #include "qwen4_i8_tiers.hpp"
 #include "qwen4_lora.hpp"
 #include "qwen4_adaptive_k.hpp"
+#include "qwen4_exl3_mtp.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -584,10 +585,11 @@ static Q4Exl3Part load_exl3_part_slice(L0Runtime& l0, const SafetensorsStore& st
     const int words_per_tile = (int)tv_tr.shape[2];
     const int full_K = k_tiles * 16;
     const int full_N = n_tiles * 16;
-    if (full_K != expected_full_K || words_per_tile != 8 * meta->bits2 || (full_K & 127) != 0 || (full_N & 127) != 0) {
+    const int bits2 = exl3_mtp_shape_bits2(ecfg, prefix, words_per_tile);
+    if (full_K != expected_full_K || words_per_tile != 8 * bits2 || (full_K & 127) != 0 || (full_N & 127) != 0) {
         throw std::runtime_error("Fail-closed EXL3 geometry mismatch for " + prefix +
                                  " (K=" + std::to_string(full_K) + ", N=" + std::to_string(full_N) +
-                                 ", words=" + std::to_string(words_per_tile) + ", bits2=" + std::to_string(meta->bits2) + ")");
+                                 ", words=" + std::to_string(words_per_tile) + ", bits2=" + std::to_string(bits2) + ")");
     }
     if (k_start < 0 || k_len <= 0 || (k_start & 127) != 0 || (k_len & 127) != 0 || k_start + k_len > full_K ||
         n_start < 0 || n_len <= 0 || (n_start & 127) != 0 || (n_len & 127) != 0 || n_start + n_len > full_N) {
@@ -600,11 +602,11 @@ static Q4Exl3Part load_exl3_part_slice(L0Runtime& l0, const SafetensorsStore& st
     std::vector<uint16_t> suh_h(suh_full.begin() + k_start, suh_full.begin() + k_start + k_len);
     std::vector<uint16_t> svh_h(svh_full.begin() + n_start, svh_full.begin() + n_start + n_len);
     std::vector<uint32_t> st_buf;
-    exl3_pack_supertile_slice(reinterpret_cast<const uint16_t*>(tv_tr.data), full_K, full_N, meta->bits2,
+    exl3_pack_supertile_slice(reinterpret_cast<const uint16_t*>(tv_tr.data), full_K, full_N, bits2,
                               k_start, k_len, n_start, n_len, st_buf, num_threads);
 
     Q4Exl3Part part;
-    part.bits2 = meta->bits2;
+    part.bits2 = bits2;
     part.K = k_len;
     part.N = n_len;
     part.col_offset = col_offset;
