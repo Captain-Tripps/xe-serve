@@ -9,9 +9,11 @@
 #include "qwen4_mlp_geometry.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -120,19 +122,33 @@ inline void q4_ep_run_rank_loads(int ep_size, bool parallel, const std::function
 
     std::exception_ptr err0;
     std::exception_ptr err1;
-    std::atomic<bool> rank0_entered{false};
+    std::mutex start_mu;
+    std::condition_variable start_cv;
+    bool rank0_entered = false;
     std::thread rank1([&]() {
         try {
-            while (!rank0_entered.load(std::memory_order_acquire)) std::this_thread::yield();
+            {
+                std::unique_lock<std::mutex> lk(start_mu);
+                start_cv.wait(lk, [&] { return rank0_entered; });
+            }
             load_rank(1);
         } catch (...) {
             err1 = std::current_exception();
         }
     });
     try {
-        rank0_entered.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(start_mu);
+            rank0_entered = true;
+        }
+        start_cv.notify_one();
         load_rank(0);
     } catch (...) {
+        {
+            std::lock_guard<std::mutex> lk(start_mu);
+            rank0_entered = true;
+        }
+        start_cv.notify_one();
         err0 = std::current_exception();
     }
     rank1.join();
