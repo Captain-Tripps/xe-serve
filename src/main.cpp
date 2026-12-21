@@ -12125,13 +12125,18 @@ static int run_main(int argc, char** original_argv) {
                 };
             }
             if (muse_batch_mode) {
+                const bool zc_on = pipe.batch_model().kv_zc_enabled();
                 hc.max_concurrent = max_concurrent;
-                hc.prefix_cache = false;
+                hc.prefix_cache = zc_on;
+                if (zc_on) {
+                    hc.prefix_cache_bytes = [&pipe] { return pipe.batch_model().zc_cache_bytes(); };
+                }
                 hc.thinking_budget_enforced = false;
                 const bool adaptive = eff_dflash_k > 0 && !set_dflash_k;
-                std::printf("[Muse] %d slots (%s, kv=%s), shared DFlash K=%d%s, prefix cache off\n",
+                std::printf("[Muse] %d slots (%s, kv=%s), shared DFlash K=%d%s, prefix cache %s\n",
                             max_concurrent, xe2::muse_quant_format_name(pipe.config().quant_format),
-                            kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "");
+                            kv_quant_str.c_str(), eff_dflash_k, adaptive ? " adaptive" : "",
+                            zc_on ? "zero-copy paged" : "off");
                 return xe2::muse_batch::run(pipe.batch_model(), hc, eos_ids, eff_dflash_k, adaptive,
                     [&](GenerateFn generate) { return serve_or_repl(hc, tok, std::move(generate)); });
             }

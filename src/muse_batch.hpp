@@ -216,6 +216,9 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
 
         auto complete = [&](int i, const char* err = nullptr) {
             auto j = exchange(slots[i], nullptr);
+            if constexpr (requires { model.zc_release_slot(0); }) {
+                if (model.kv_zc_enabled()) model.zc_release_slot(i);
+            }
             if (j->stats.completion_tokens > 0)
                 j->stats.decode_ms = since(j->decode);
             j->finish(err);
@@ -326,8 +329,21 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                             r.on_start();
                         j.start = Clock::now();
                         j.stats.prompt_tokens = r.prompt_ids.size();
+                        if constexpr (requires { model.zc_try_attach_prefix(0, r.prompt_ids, 0); }) {
+                            if (model.kv_zc_enabled() && r.images.empty()) {
+                                const size_t hit = model.zc_try_attach_prefix(pre, r.prompt_ids, r.system_prefix_tokens);
+                                if (hit > 0) {
+                                    j.pos = static_cast<int>(hit);
+                                    j.stats.cached_tokens = static_cast<int>(hit);
+                                    j.stats.prefix_result = PrefixCacheResult::Snapshot;
+                                } else {
+                                    j.stats.prefix_result = PrefixCacheResult::Miss;
+                                }
+                            }
+                        }
                     }
                     int n = 0;
+                    const int prev_pos = j.pos;
                     if (j.encoding()) {
                         r.muse_vision->advance();
                         r.muse_vision->attach_cached();
@@ -341,6 +357,20 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                         j.stats.prefill_tokens += n;
                     }
                     bool last = j.pos == (int)r.prompt_ids.size();
+                    if constexpr (requires { model.zc_publish_prefix(0, r.prompt_ids, 0); }) {
+                        if (model.kv_zc_enabled() && r.images.empty() && n > 0) {
+                            const int sys_full = (r.system_prefix_tokens >= 1024)
+                                                     ? (r.system_prefix_tokens / 1024) * 1024
+                                                     : 0;
+                            if (sys_full >= 1024 && prev_pos < sys_full && j.pos >= sys_full) {
+                                model.zc_publish_prefix(pre, r.prompt_ids, sys_full);
+                            }
+                            if (last && j.pos >= 1024) {
+                                const int full_end = (j.pos / 1024) * 1024;
+                                if (full_end != sys_full) model.zc_publish_prefix(pre, r.prompt_ids, full_end);
+                            }
+                        }
+                    }
                     gave_priority = bypass;
                     if (last && r.max_tokens > 1)
                         remaining = min(remaining, r.max_tokens - 1);
@@ -400,6 +430,12 @@ int run(Device& model, const HttpServerConfig& cfg, const std::set<int>& eos,
                     input.insert(input.end(), j.drafts.begin(), j.drafts.end());
                 }
                 if (!input.empty()) {
+                    if constexpr (requires { model.zc_prepare_slot_write(0, 0, 0); }) {
+                        if (model.kv_zc_enabled()) {
+                            for (const auto& span : spans)
+                                model.zc_prepare_slot_write(span.slot, span.position, span.position + span.rows);
+                        }
+                    }
                     model.layout(spans);
                     model.forward_topk(input, 0, nullptr, true, rows);
                     vector<int> counts;
