@@ -11241,6 +11241,9 @@ static int run_main(int argc, char** original_argv) {
                                  "--max-concurrent 1.." + std::to_string(xe2::DeepseekV41Model::kMaxSlots) +
                                  " (single GPU), no --moe-cache-slots / --dflash / --loop");
     }
+    if (dsv41_type && max_concurrent > 1 && !serve_mode) {
+        throw std::runtime_error("deepseek_v41 --max-concurrent > 1 is serve-mode only; it would be silently ignored in one-shot generation");
+    }
     if (dsv41_type && max_concurrent > 1 && (pp_size > 1 || pp_auto || ep_size > 1 || (dspark_set && dspark_k > 0))) {
         throw std::runtime_error("deepseek_v41 --max-concurrent > 1 requires a single GPU (--pp 1, no --ep) and no --dspark > 0");
     }
@@ -11420,8 +11423,9 @@ static int run_main(int argc, char** original_argv) {
     if (nemochonk_type && max_concurrent > 1 && (ep_size > 1 || (pp_set && pp_size > 1))) {
         throw std::runtime_error("nemochonk: --max-concurrent > 1 runs on one GPU or --tp 2 (no --ep / --pp)");
     }
-    if (max_concurrent > 1 && !qwen4_full_type && !dense_batch && !muse_batch_mode && !nemochonk_type && model_type != "nemotron_h") {
-        throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe, serve-mode llama/qwen3, Muse Glimmer, serve-mode inkling2_loop, serve-mode nemochonk, and serve-mode nemotron_h only (got model_type=" +
+    if (max_concurrent > 1 && !qwen4_full_type && !dense_batch && !muse_batch_mode && !nemochonk_type &&
+        !dsv41_type && model_type != "nemotron_h") {
+        throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe, serve-mode llama/qwen3, Muse Glimmer, serve-mode inkling2_loop, serve-mode nemochonk, serve-mode nemotron_h, and serve-mode deepseek_v41 only (got model_type=" +
                                  model_type + "); it would be silently ignored");
     }
     if (max_concurrent > 8 && moe_cache.enabled) {
