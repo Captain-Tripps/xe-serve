@@ -597,6 +597,8 @@ public:
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t256_silu_row_{};    // b4..b10 (256-GRF, 128Mx256N i8xu8 fused up+SiLU -> per-row INT8, I=256)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t512_{};             // b4..b10 (256-GRF, 128Mx512N i8xu8 gate, reads A_gate 1x)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t512_silu_row_{};    // b4..b10 (256-GRF, 128Mx512N i8xu8 fused up+SiLU -> per-row INT8, I=512)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t384_{};             // b4..b10 (256-GRF, 128Mx384N i8xu8 gate/down, I=384 TP=2)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t384_silu_row_{};    // b4..b10 (256-GRF, 128Mx384N i8xu8 fused up+SiLU -> per-row INT8, I=384)
     ze_kernel_handle_t k_exl3_moe_silu_row_ = nullptr;                         // fused SwiGLU+suh+FWHT128 -> per-row INT8 for i8u8 down
     Q4Linear lm_head_exl3_;
     void* d_exl3_a_f16_    = nullptr; // [max(M*max_lin_k, P_max*max(H,I_moe), 2*P_dec*H)] FP16
@@ -1895,6 +1897,12 @@ private:
     void moe_hot_save(const char* when) noexcept;
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
+    bool try_launch_exl3_moe_wave_i8u8(const Q4LayerWeights& lw, void* x, void* slot_ids,
+                                       void* perm_w, void* tiles_w, void* nt_w,
+                                       void* gate_buf, void* up_buf, void* exp_out,
+                                       int rows, int nt, int I, int top_k,
+                                       bool all_f16, bool use_t32,
+                                       int sg_slot, int su_slot, int sd_slot);
     void moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int M, int I);
     // Tile GEMM kernel of one XeBit3 / XeBit4 routed projection. The bucket pass emits a single
     // tile size for both projections, so a tile is only used when each projection has a kernel
