@@ -4055,10 +4055,10 @@ private:
                 engine_.drain_deferred();
                 engine_.flush_async_prefix_entry();
                 engine_.select_slot(j->slot_id);
-                const auto& hist = [&]() -> const std::vector<int32_t>& {
-                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) return engine_.token_history_;
-                    else return engine_.ranks_[0]->token_history_;
-                }();
+                const std::vector<int32_t>* hist_ptr = nullptr;
+                if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) hist_ptr = &engine_.token_history_;
+                else hist_ptr = &engine_.ranks_[0]->token_history_;
+                const auto& hist = *hist_ptr;
                 if (hist.size() < (size_t)j->cur_pos) throw std::logic_error("KV parking: incomplete committed history");
                 const uint64_t snapshot_bytes = (uint64_t)engine_.prefix_snapshot_bytes(j->cur_pos, false);
                 const uint64_t avail = xe2::mem_available_bytes();
@@ -12420,6 +12420,16 @@ static int run_main(int argc, char** original_argv) {
         return cfg;
     };
 
+    // Only discrete Arc parts are supported: an empty arch tag means the device
+    // is either an integrated GPU or an unknown stepping, and both must not run
+    // kernels here (the fork's kernels are AOT per arch). --force-spirv is the
+    // explicit opt-in for portable testing.
+    auto check_supported_device = [&](const xe2::L0Runtime& l0) {
+        if (l0.arch_tag_.empty() && !force_spirv) {
+            throw std::runtime_error("device " + std::to_string(device_idx) + " is not a supported discrete Intel Arc target (no AOT arch); integrated GPUs are refused - pick the Arc card with --device, or pass --force-spirv");
+        }
+    };
+
     auto serve_dense_batch = [&](xe2::L0Runtime& l0_rt, auto& engine, int chunk) {
         auto hcfg = device_http_cfg(l0_rt, engine.max_seq_);
         hcfg.max_concurrent = max_concurrent;
@@ -12435,6 +12445,7 @@ static int run_main(int argc, char** original_argv) {
     if (model_type == "inkling2_loop") {
         xe2::L0Runtime l0(device_idx);
         l0.force_spirv_ = force_spirv;
+        check_supported_device(l0);
         if (kv_dtype_str != "bf16") {
             std::fprintf(stderr, "Inkling-2-Mini supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
@@ -12501,6 +12512,7 @@ static int run_main(int argc, char** original_argv) {
         xe2::L0Runtime l0(device_idx);
         l0.teardown_confirmed_ = release;
         l0.force_spirv_ = force_spirv;
+        check_supported_device(l0);
         apply_vision_auto_decision(l0.total_vram_bytes_);
         recalc_vision_reserve();
         if (kv_dtype_str != "bf16") {
@@ -12919,6 +12931,7 @@ static int run_main(int argc, char** original_argv) {
 
     xe2::L0Runtime l0(device_idx);
     l0.force_spirv_ = force_spirv;
+    check_supported_device(l0);
     auto make_http_cfg = [&](int engine_max_seq) { return device_http_cfg(l0, engine_max_seq); };
 
     if (qwen3_hybrid_type) {
