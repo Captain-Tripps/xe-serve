@@ -3,6 +3,7 @@
 
 #include "xecores_bench.hpp"
 #include "json_mini.hpp"
+#include "secret_args.hpp"
 #include "sha256.hpp"
 #include "version.hpp"
 
@@ -1048,6 +1049,8 @@ BenchOptions parse_bench_args(int argc, char** argv, bool& out_help) {
         else if (a == "--output") opt.output_path = need(i, "--output");
         else throw std::invalid_argument("Unknown xe-serve bench option: " + a);
     }
+    // Every flag above is copied into opt; hide --api-key / --hf-token from /proc/<pid>/cmdline.
+    xe2::mask_secret_argv(argc, argv);
 
     (void)parse_http_endpoint(opt.endpoint);
     validate_api_base(opt.api_base);

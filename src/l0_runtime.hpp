@@ -5,6 +5,7 @@
 #include "env_flag.hpp"
 #include "kernel_spill_gate.hpp"
 #include "host_profile.hpp"
+#include "prefill_abort_gate.hpp"
 #include "ts_mbu.hpp"
 #include <level_zero/ze_api.h>
 #include <array>
@@ -374,6 +375,8 @@ public:
     ze_event_handle_t copy_event(uint32_t i) const { return copy_events_.at(i); }
     void event_host_reset(ze_event_handle_t ev);
     void event_host_sync(ze_event_handle_t ev);   // blocks the host until `ev` is signalled (it must already be queued to signal)
+    // Low-latency bounded spin-poll using zeEventQueryStatus (checking the clock every 32 pauses) before yielding and blocking.
+    void event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us);
     void copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
                   uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void h2d_bcs(void* dst_dev, const void* src_host, size_t bytes, ze_event_handle_t signal_or_null);
@@ -386,6 +389,7 @@ public:
                   uint32_t wait_count = 0, ze_event_handle_t* waits = nullptr);
     void bcs2_wait(ze_event_handle_t ev);
     bool create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1);
+    void destroy_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) noexcept;
     void bcs_wait(ze_event_handle_t ev);
     void ccs_wait(ze_event_handle_t ev);
     void ccs_barrier_signal(ze_event_handle_t ev);
@@ -519,5 +523,7 @@ private:
         if (deferred_seq_ > synced_seq_ && active_cl_ == cmdlist_) sync_queue();
     }
 };
+
+using L0PrefillAbortGate = PrefillAbortGate<L0Runtime, ze_event_pool_handle_t, ze_event_handle_t>;
 
 } // namespace xe2
