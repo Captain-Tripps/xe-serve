@@ -2,7 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
-// FIFO dense multi-slot scheduler shared by the Llama/Qwen dense, Inkling-2 and NemotronH engines.
+// FIFO dense multi-slot scheduler shared by the Llama/Qwen dense, Qwen3.5/3.8 hybrid, Inkling-2 and NemotronH engines.
 // A single worker thread owns all engine access. HTTP worker threads only queue requests and
 // drain per-job token queues, so request callbacks never run under scheduler or engine locks.
 //
@@ -41,8 +41,25 @@
 namespace xe2 {
 
 inline bool dense_batch_model(std::string_view type) noexcept {
-    return type == "llama" || type == "qwen3" || type == "inkling2_loop";
+    return type == "llama" || type == "qwen3" || type == "qwen3_5" || type == "qwen3_5_text" ||
+           type == "inkling2_loop";
 }
+
+// Optional Tier-2 prefix store behind the scheduler: host snapshots of a slot's restoreable state,
+// so a conversation whose slot was reused can resume without re-prefilling (Inkling-2 today).
+// All calls run on the scheduler worker thread, which owns the engine; implementers only need
+// their own locking for diagnostic reads from other threads.
+struct DensePrefixTier2 {
+    virtual ~DensePrefixTier2() = default;
+    // Restore the longest cached strict prefix of `prompt` into a freshly reset slot.
+    // Returns the restored token count (0 = miss). Sets `restore_ms` when non-null.
+    virtual int restore(int slot, const std::vector<int32_t>& prompt, double* restore_ms = nullptr) = 0;
+    // Snapshot the slot's live state covering `n_tokens` (prompt + generated). Returns bytes stored, or -1 when skipped.
+    virtual int64_t capture(int slot, int n_tokens, const std::vector<int32_t>& tokens, double* capture_ms = nullptr) = 0;
+    // Diagnostics.
+    virtual size_t entries() const = 0;
+    virtual size_t bytes() const = 0;
+};
 
 // Canonical multi-slot decode through the engine-owned recorded command lists. The cache is a
 // non-owning key/index layer: recording is deliberately done by the engine's ordinary decode_slots
@@ -123,6 +140,7 @@ bool dense_decode_slots_step_graph(Engine& engine, core::StepGraphCache<uint32_t
             for (int i = 0; i < n; ++i) {
                 engine.h_slot_toks_[i] = tok_ids[i];
                 engine.h_slot_pos_[i] = positions[i];
+                if constexpr (requires(Engine& e) { e.h_slot_ids_; }) engine.h_slot_ids_[i] = slot_ids[i];
             }
             engine.l0_.execute_recorded(result.graph);
             for (int i = 0; i < n; ++i) out[i] = engine.h_slot_out_[i];
@@ -202,6 +220,9 @@ class DenseBatchScheduler {
     uint64_t decode_ticks_ = 0;
     struct Prefix { std::vector<int32_t> tokens; uint64_t last_use = 0; };
     std::vector<Prefix> prefixes_;
+    DensePrefixTier2* tier2_ = nullptr;   // optional host-snapshot store (not owned)
+    // Skip Tier-2 snapshots of tiny contexts: re-prefilling them is cheaper than snapshot + restore.
+    static constexpr int kTier2MinTokens = 2048;
     size_t free_slots_ = 0;
     uint64_t tick_ = 0;
     uint64_t next_id_ = 0;
@@ -258,6 +279,15 @@ class DenseBatchScheduler {
 
     // Worker-thread completion. No callback runs here.
     void finish_job(std::shared_ptr<Job> j, std::exception_ptr error = {}) {
+        // Tier-2: snapshot long conversations as they finish so the next turn can skip re-prefill
+        // even after the slot is handed to a different conversation (worker thread owns the engine).
+        if (tier2_ != nullptr && prefix_cache_enabled_ && !error &&
+            !j->cancelled.load(std::memory_order_relaxed) && j->slot >= 0 &&
+            j->pos >= kTier2MinTokens && j->pos <= engine_.max_seq_) {
+            double capture_ms = 0.0;
+            const int64_t stored = tier2_->capture(j->slot, j->pos, prefixes_[(size_t)j->slot].tokens, &capture_ms);
+            if (stored > 0) j->stats.tier2_capture_ms = capture_ms;
+        }
         release_slot_locked(j, error != nullptr);
         const Clock::time_point now = Clock::now();
         if (j->stats.completion_tokens > 0) {
@@ -308,7 +338,7 @@ class DenseBatchScheduler {
             --free_slots_;
             queue_stats_->set_gauges(pending_.size(), free_slots_);
             const int slot = chosen.first;
-            const size_t matched = chosen.second;
+            size_t matched = chosen.second;
             j->slot = slot;
             j->admitted = true;
             j->start = Clock::now();
@@ -319,23 +349,43 @@ class DenseBatchScheduler {
             const auto setup_begin = Clock::now();
             std::exception_ptr admission_error;
             bool had_history = false;
+            int restored = 0;
             try {
-                if constexpr (ring) engine_.reset_slot(slot);
+                // Ring-slot engines (Inkling-2's conv rings are not truncateable): reuse a slot
+                // only when the prompt strictly extends the slot's complete history. A partial
+                // match still has later-token state in its rings, so it must be wiped before reuse.
+                bool ring_live_hit = false;
+                if constexpr (ring) {
+                    if (prefix_cache_enabled_) ring_live_hit = matched != 0 && matched == prefixes_[(size_t)slot].tokens.size();
+                    if (!ring_live_hit) { engine_.reset_slot(slot); matched = 0; }
+                }
                 if (prefix_cache_enabled_) {
                     auto& hist = prefixes_[(size_t)slot].tokens;
                     had_history = !hist.empty();
                     hist.resize(matched);
                     hist.reserve(std::min((size_t)engine_.max_seq_, j->req.prompt_ids.size() + (size_t)j->req.max_tokens));
+                    if (matched == 0 && tier2_ != nullptr) {
+                        // Tier-2: bring an earlier conversation's snapshot back into this fresh slot.
+                        double restore_ms = 0.0;
+                        restored = tier2_->restore(slot, j->req.prompt_ids, &restore_ms);
+                        if (restored > 0) {
+                            hist.assign(j->req.prompt_ids.begin(), j->req.prompt_ids.begin() + restored);
+                            j->stats.tier2_restore_ms = restore_ms;
+                        }
+                    }
                 }
             } catch (...) {
                 admission_error = std::current_exception();
             }
             queue_stats_->start_end(ms_since(setup_begin, Clock::now()) / 1000.0);
-            j->prefill_pos = j->stats.cached_tokens = (int)matched;
-            report_cache_read_tokens(j->req, (int)matched);
+            const int cached = restored > 0 ? restored : (int)matched;
+            j->prefill_pos = j->stats.cached_tokens = cached;
+            report_cache_read_tokens(j->req, cached);
             if (prefix_cache_enabled_) {
-                j->stats.prefix_result = matched ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
-                if (!matched) {
+                j->stats.prefix_result = cached ? (matched ? PrefixCacheResult::Live
+                                                           : PrefixCacheResult::Snapshot)
+                                                : PrefixCacheResult::Miss;
+                if (!cached) {
                     j->stats.cache_miss_pos = 0;
                     j->stats.cache_miss_reason = had_history ? "token_mismatch" : "empty";
                 }
@@ -678,14 +728,16 @@ class DenseBatchScheduler {
 public:
     DenseBatchScheduler(Engine& engine, int chunk, const std::set<int>& eos, int interval = 1,
                         bool enable_prefix_cache = false, bool log_requests = false,
-                        std::function<void(const std::string&)> log_sink = {})
+                        std::function<void(const std::string&)> log_sink = {},
+                        DensePrefixTier2* tier2 = nullptr)
         : engine_(engine), chunk_(chunk), vocab_(engine_vocab(engine)), interval_(std::max(1, interval)), eos_(eos),
-          prefix_cache_enabled_(enable_prefix_cache), log_requests_(log_requests), log_sink_(std::move(log_sink)) {
+          prefix_cache_enabled_(enable_prefix_cache), log_requests_(log_requests), log_sink_(std::move(log_sink)),
+          tier2_(tier2) {
         if (chunk_ <= 0) throw std::invalid_argument("dense scheduler prefill chunk must be positive");
         if (vocab_ <= 0) throw std::invalid_argument("dense scheduler engine vocab must be positive");
-        if constexpr (ring) {
-            if (prefix_cache_enabled_) throw std::invalid_argument("dense scheduler prefix cache cannot reuse ring slots");
-        }
+        // Ring-slot engines (e.g. Inkling-2) support Live/Tier-2 prefixes: a slot's window state stays
+        // intact for its exact history since the last reset, and admit_pending only skips the reset
+        // when the matched history guarantees that.
         const int nslots = engine_slots(engine);
         if (nslots <= 0) throw std::invalid_argument("dense scheduler engine slot count must be positive");
         free_slots_ = (size_t)nslots;
