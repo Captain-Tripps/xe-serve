@@ -2,7 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
-// FIFO dense multi-slot scheduler shared by the Llama/Qwen dense, Inkling-2 and NemotronH engines.
+// FIFO dense multi-slot scheduler shared by the Llama/Qwen dense, Qwen3.5/3.8 hybrid, Inkling-2 and NemotronH engines.
 // A single worker thread owns all engine access. HTTP worker threads only queue requests and
 // drain per-job token queues, so request callbacks never run under scheduler or engine locks.
 //
@@ -41,7 +41,8 @@
 namespace xe2 {
 
 inline bool dense_batch_model(std::string_view type) noexcept {
-    return type == "llama" || type == "qwen3" || type == "inkling2_loop";
+    return type == "llama" || type == "qwen3" || type == "qwen3_5" || type == "qwen3_5_text" ||
+           type == "inkling2_loop";
 }
 
 // Canonical multi-slot decode through the engine-owned recorded command lists. The cache is a
