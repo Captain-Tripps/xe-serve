@@ -153,7 +153,7 @@ void test_geometry() {
             assert(!a.ks && !a.vs && lay.scale_bytes == 0);
     }
     assert(xe2::dense_batch_model("llama") && xe2::dense_batch_model("qwen3") &&
-           xe2::dense_batch_model("inkling2_loop"));
+           xe2::dense_batch_model("inkling2_loop") && xe2::dense_batch_model("gemma4"));
     assert(!xe2::dense_batch_model("qwen3_hybrid") && !xe2::dense_batch_model("qwen4"));
     struct FakeRing : FakeDense {
         void reset_slot(int) {}

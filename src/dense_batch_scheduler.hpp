@@ -42,7 +42,7 @@ namespace xe2 {
 
 inline bool dense_batch_model(std::string_view type) noexcept {
     return type == "llama" || type == "qwen3" || type == "qwen3_5" || type == "qwen3_5_text" ||
-           type == "inkling2_loop";
+           type == "inkling2_loop" || type == "gemma4";
 }
 
 // Optional Tier-2 prefix store behind the scheduler: host snapshots of a slot's restoreable state,

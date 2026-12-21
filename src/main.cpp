@@ -740,6 +740,20 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
             live->has_dflash = dflash;
         }
     }
+    // Tier-2 COW host prefix cache (gemma4_t2_v2): restores target KV (+ DFlash K/V planes when attached).
+    // MTP shares target KV directly and computes d_norm_ from the uncached tail (>= 1 token).
+    if (engine.t2_cache_) {
+        const xe2::Gemma4T2Hit hit = engine.t2_restore(prompt, cached_tokens);
+        if (hit.len > cached_tokens) {
+            cached_tokens = hit.len;
+            if (live) {
+                live->clear();
+                live->has_dflash = dflash;
+                live->tokens.assign(prompt.begin(), prompt.begin() + hit.len);
+                live->note_kv_write(hit.kv_written);
+            }
+        }
+    }
     int pos = cached_tokens;
     int first_tok = 0;
     const int n_prompt = (int)prompt.size();
@@ -772,6 +786,8 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
     }
     xe2::host_profile_report("prefill");
     const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pre0).count();
+    // Snapshot before decode overwrites ring slots (captures both target KV and attached DFlash K/V planes).
+    if (engine.t2_cache_) engine.t2_capture(prompt);
     if (!io.quiet) {
         xe2::core::xe_print_sampling_banner({
             sp.temperature, sp.top_p, sp.min_p, false, sp.top_k, sp.seed,
@@ -10869,8 +10885,14 @@ static int run_main(int argc, char** original_argv) {
         if (model_type == "inkling2_loop" && max_concurrent > 32) {
             throw std::runtime_error("--max-concurrent must be <= 32 on inkling2_loop (got " + std::to_string(max_concurrent) + ")");
         }
+        if (model_type == "gemma4" && max_concurrent > 16) {
+            throw std::runtime_error("--max-concurrent must be <= 16 on gemma4 (got " + std::to_string(max_concurrent) + ")");
+        }
         if (suffix_k > 0 || dspark_k > 0) {
             throw std::runtime_error("--max-concurrent > 1 dense batching does not support --suffix-draft or --dspark");
+        }
+        if (model_type == "gemma4" && (!dflash_dir.empty() || mtp_k > 0)) {
+            throw std::runtime_error("--max-concurrent > 1 on gemma4 cannot combine with --dflash or --mtp-k");
         }
         if (tp_size != 1 || pp_size != 1 || pp_auto) {
             throw std::runtime_error("--max-concurrent > 1 dense batching does not support --tp or --pp");
@@ -12790,7 +12812,7 @@ static int run_main(int argc, char** original_argv) {
         auto hcfg = device_http_cfg(l0_rt, engine.max_seq_);
         hcfg.max_concurrent = max_concurrent;
         hcfg.thinking_budget_enforced = true;
-        hcfg.prefix_cache = prefix_cache_enabled;
+        hcfg.prefix_cache = prefix_cache_enabled && model_type != "gemma4";
         xe2::DenseBatchScheduler scheduler(engine, chunk, eos_ids, decode_steps_per_prefill, hcfg.prefix_cache,
                                            log_requests, {}, tier2);
         hcfg.queue_wait = scheduler.queue_wait_stats();
@@ -13454,9 +13476,11 @@ static int run_main(int argc, char** original_argv) {
     else if (kv_dtype_str == "int8-shared") kv_dtype = xe2::KvDtype::INT8_SHARED;
     else { std::fprintf(stderr, "Unsupported --kv-dtype: %s\n", kv_dtype_str.c_str()); return 1; }
     const bool g4_has_drafter = !dflash_dir.empty() || mtp_k > 0;
+    const int g4_slots = (serve_mode && max_concurrent > 1 && !g4_has_drafter) ? max_concurrent : 1;
     xe2::Gemma4Engine engine(l0, kernel_dir, model_dir, max_seq, kv_dtype, moe_cache, prefill_chunk,
-                             /*allow_t2_default=*/prefix_cache_enabled, /*has_drafter=*/g4_has_drafter);
-    // The engine owns its prefill row limit (128, or the E4B chunk); never exceed it.
+                             /*allow_t2_default=*/prefix_cache_enabled, /*has_drafter=*/g4_has_drafter,
+                             /*num_slots=*/g4_slots);
+    // The engine owns its prefill row limit (default 1024 clamped for VRAM headroom); never exceed it.
     int chunk = (prefill_chunk > 0) ? std::min(prefill_chunk, engine.max_batch_) : engine.max_batch_;
     if (no_graph) engine.use_graph_replay_ = false;
     if (!eval_seq_in.empty()) return run_gemma4_eval_seq_logits(engine, eval_seq_in, eval_seq_out, eval_prefill_split, chunk);
@@ -13465,10 +13489,6 @@ static int run_main(int argc, char** original_argv) {
     if (!dflash_dir.empty()) g4_dflash = std::make_unique<xe2::Gemma4DFlashDrafter>(engine, kernel_dir, dflash_dir);
     std::unique_ptr<xe2::Gemma4MtpDrafter> g4_mtp;
     if (mtp_k > 0) g4_mtp = std::make_unique<xe2::Gemma4MtpDrafter>(engine, mtp_model_dir);
-    if (engine.t2_cache_ && (g4_dflash || g4_mtp)) {
-        throw std::runtime_error("Fail-closed: XE_GEMMA4_PREFIX_CACHE=1 (gemma4_t2_v1) does not snapshot drafter state; "
-                                 "drop --dflash / --mtp-k or set XE_GEMMA4_PREFIX_CACHE=0");
-    }
     // Logprobs, --dump-logits, a thinking budget and structured output under XE_NO_STRUCTURED_SPEC=1 use the serial path.
     auto run_gemma4_any = [&](const std::vector<int>& p, int max_tok, bool stop_eos, const xe2::SamplingParams& s,
                               const std::string& dump_path, const SessionIO& io, SimpleLivePrefixState* live = nullptr) {
@@ -13479,6 +13499,7 @@ static int run_main(int argc, char** original_argv) {
         return run_gemma4_session(engine, p, chunk, max_tok, suffix_k, stop_eos, eos_ids, s, dump_path, io, live);
     };
     if (serve_mode) {
+        if (g4_slots > 1) return serve_dense_batch(l0, engine, chunk);
         auto hcfg = make_http_cfg(engine.max_seq_);
         hcfg.prefix_cache = prefix_cache_enabled;
         hcfg.drafter = g4_mtp ? "mtp" : (g4_dflash ? "dflash" : "none");
