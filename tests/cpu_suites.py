@@ -306,6 +306,8 @@ SUITES = [
     cpp("test_dsv41_hc_split_cpu", flags=["-ffp-contract=off"]),
     cpp("test_dsv41_engram_prefetch_cpu", srcs=["src/deepseek_v41_engram.cpp", "src/safetensors.cpp"],
         flags=CPU_ONLY + PTHREAD),
+    cpp("test_engram_bridge_cpu", srcs=["src/deepseek_v41_engram.cpp", "src/safetensors.cpp"],
+        opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=CPU_ONLY + PTHREAD),
     cpp("test_cpu_cache_info_cpu"),
     cpp("test_l0_arg_cache_cpu"),
     cpp("test_pd_http_bridge_cpu", flags=PTHREAD),
