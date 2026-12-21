@@ -1325,7 +1325,6 @@ struct NemoChonkModel::Impl {
     ze_kernel_handle_t k_x3_rot = nullptr;
     ze_kernel_handle_t k_x3_dec[2] = {nullptr, nullptr};  // [w1, w2]
     ze_kernel_handle_t k_x3_pre[2] = {nullptr, nullptr};
-    ze_kernel_handle_t k_x3_accum = nullptr;
     void* s_x3_ids = nullptr;       // [moe_subset_pairs_cap + 16] I32: slot of every sorted pair, then the tile count
     int32_t* x3_ids_pinned = nullptr;
     int x3_ids_cap = 0;
@@ -1394,15 +1393,18 @@ struct NemoChonkModel::Impl {
     }
 
     // Prompt rows: s_moe_u_sorted holds the gathered inputs of P pairs sorted by expert, `tiles` (slot, first pair, <= 128
-    // pairs) is already on the device in s_moe_tiles. perm = pair -> output row of s_moe_y (null: sorted order).
-    void x3_run_tiles(const int32_t* tiles, int n_tiles, int P, void* perm) {
+    // pairs) is already on the device in s_moe_tiles. perm = sorted pair -> output row in original routing order.
+    void x3_run_tiles(const int32_t* tiles, int n_tiles, int P, void* perm, void* output, int tiles_bank) {
         const int L = cfg.expert_latent_dim, I = cfg.expert_hidden_dim, E = tier.num_slots;
         if (P + 1 > x3_ids_cap) throw std::runtime_error("NemoChonk EXL3: pair batch exceeds its buffer");
+        // Async prefill lets two stripes coexist. The same completion event that guards
+        // a bank of tile descriptors must also guard that bank's EXL3 ID upload.
+        int32_t* host_ids = x3_ids_pinned + (size_t)tiles_bank * x3_ids_cap;
         for (int t = 0; t < n_tiles; ++t) {
-            for (int k = 0; k < tiles[3 * t + 2]; ++k) x3_ids_pinned[tiles[3 * t + 1] + k] = tiles[3 * t];
+            for (int k = 0; k < tiles[3 * t + 2]; ++k) host_ids[tiles[3 * t + 1] + k] = tiles[3 * t];
         }
-        x3_ids_pinned[P] = n_tiles;
-        rt->h2d(s_x3_ids, x3_ids_pinned, (size_t)(P + 1) * 4);
+        host_ids[P] = n_tiles;
+        rt->h2d(s_x3_ids, host_ids, (size_t)(P + 1) * 4);
         void* nt = static_cast<uint8_t*>(s_x3_ids) + (size_t)P * 4;
         void* none = nullptr;
         // The rotation writes exactly the 128 columns it has read, so it can run in place.
@@ -1413,7 +1415,7 @@ struct NemoChonkModel::Impl {
         x3_relu2(P);
         rt->launch(k_x3_rot, (uint32_t)(I / 128), (uint32_t)P, 1, 16, 1, 1, s_moe_h, x3_suh(1), s_x3_ids, none, s_moe_h, P, I, E, 1);
         rt->launch(k_x3_pre[1], (uint32_t)(n_tiles * (L / 128)), 1, 1, 128, 1, 1, s_moe_h, tier.w2_slab, x3_svh(1), perm,
-                   s_moe_tiles, nt, s_moe_y, P, L, I, E, 1);
+                   s_moe_tiles, nt, output, P, L, I, E, 1);
     }
     void x3_load_kernels();
     ze_kernel_handle_t k_x3_head_rot = nullptr, k_x3_head_dec = nullptr;
@@ -1532,9 +1534,11 @@ struct NemoChonkModel::Impl {
     void* s_moe_tile_cnt = nullptr;     // [1] I32 (GPU-side small-M tile count)
     void* s_moe_lat_f32 = nullptr;      // [M, L] F32
     void* s_moe_lat_bf16 = nullptr;     // [M, L] BF16
-    void* s_wide_u = nullptr;           // [wide_cap_rows, L] BF16 (aliased inside phase_arena for 0-VRAM wide prefill!)
+    void* s_wide_u = nullptr;           // [wide_cap_rows, L] BF16 (s_moe_y for EXL3, phase_arena otherwise)
     void* s_wide_lat_f32 = nullptr;     // [wide_cap_rows, L] F32  (aliased inside phase_arena!)
     void* s_wide_w = nullptr;           // [wide_cap_rows, TK] F32 (aliased inside phase_arena!)
+    void* s_wide_y = nullptr;           // EXL3 [wide_cap_rows, TK, L] BF16, in router order
+    void* s_wide_ids = nullptr;         // EXL3 [wide_cap_rows, TK] I32
     int   wide_cap_rows = 0;
     void* s_shared_h = nullptr;         // [M, I] BF16
     void* s_mtp_cat = nullptr;          // [M, 2*D] BF16
@@ -1983,6 +1987,7 @@ struct NemoChonkModel::Impl {
         if (argmax_tok_pinned && rt) rt->free_host(argmax_tok_pinned);
         if (argmax_val_pinned && rt) rt->free_host(argmax_val_pinned);
         if (tp_host_buf && rt) rt->free_host(tp_host_buf);
+        if (x3_ids_pinned && rt) rt->free_host(x3_ids_pinned);
         if (moe_ids_pinned && rt) rt->free_host(moe_ids_pinned);
         if (moe_tiles_pinned && rt) rt->free_host(moe_tiles_pinned);
         if (moe_ptok_pinned && rt) rt->free_host(moe_ptok_pinned);
@@ -2098,7 +2103,8 @@ struct NemoChonkModel::Impl {
         } else {
             s_wy_w = s_wy_u = s_wy_kd = s_wy_qd = s_wy_qk = s_wy_gend = nullptr;
         }
-        if (wide_cap_rows > 0) {
+        s_wide_y = s_wide_ids = nullptr;
+        if (wide_cap_rows > 0 && !x3) {
             const size_t wu = ((size_t)wide_cap_rows * L * 2 + 255) & ~255ULL;
             const size_t wl = ((size_t)wide_cap_rows * L * 4 + 255) & ~255ULL;
             s_wide_u = phase_arena;
@@ -2140,13 +2146,26 @@ struct NemoChonkModel::Impl {
         if (x3 && want > kMaxVerify) {
             s_x3_ids = alloc_scratch((moe_subset_pairs_cap + 16) * 4);
             if ((int)moe_subset_pairs_cap + 16 > x3_ids_cap) {
+                const int cap = (int)moe_subset_pairs_cap + 16;
+                auto* ids = static_cast<int32_t*>(rt->alloc_host_cached(2ULL * cap * sizeof(int32_t), 4096));
                 if (x3_ids_pinned) rt->free_host(x3_ids_pinned);
-                x3_ids_cap = (int)moe_subset_pairs_cap + 16;
-                x3_ids_pinned = static_cast<int32_t*>(rt->alloc_host_cached((size_t)x3_ids_cap * 4, 4096));
+                x3_ids_pinned = ids;
+                x3_ids_cap = cap;
             }
         }
         s_dense_h = s_moe_h;
         s_moe_y = alloc_scratch(M * TK * L * 2);
+        if (x3 && wide_cap_rows > 0) {
+            // Wide pass 2 runs between mixer strips. Reuse their entire arena and the
+            // ordinary MoE output buffer, keeping the existing VRAM reservation.
+            wide_cap_rows = nc_exl3_wide_rows(wide_cap_rows, std::max(mixer_total_b, wide_total_b),
+                                               M * TK, cfg.expert_latent_dim, cfg.num_experts_per_tok);
+            const size_t pairs = (size_t)wide_cap_rows * TK;
+            s_wide_u = s_moe_y;
+            s_wide_y = phase_arena;
+            s_wide_w = phase_arena + pairs * L * sizeof(uint16_t);
+            s_wide_ids = phase_arena + pairs * (L * sizeof(uint16_t) + sizeof(float));
+        }
         s_w_bf16_elems = (want > kMaxVerify)
                              ? (tier.active ? ((cfg.dim >= 4096) ? (32768ULL * 512ULL) : (4096ULL * 6144ULL))
                                             : (10240ULL * 4096ULL))
@@ -3476,7 +3495,7 @@ struct NemoChonkModel::Impl {
                     if (x3) {
                         rt->launch(k_moe_gather_bf16, (uint32_t)sub_pairs, 1, 1, 256, 1, 1,
                                    s_moe_u, s_moe_ptok, s_moe_u_sorted, L);
-                        x3_run_tiles(tiles_p, n_tiles, sub_pairs, s_moe_pmk);
+                        x3_run_tiles(tiles_p, n_tiles, sub_pairs, s_moe_pmk, s_moe_y, tiles_bank);
                         return;
                     }
                     if (use_i8_fa) {
@@ -5615,7 +5634,7 @@ struct NemoChonkModel::Impl {
     // 1-Sweep Strip-Layered Wide Prefill for 3-tier Flash 422B / 1x-GPU Nano 95B:
     // Sweeps each ShortcutMoE layer's 512 experts ONCE across up to 32,768 tokens (sorted monotonic
     // O_DIRECT io_uring NVMe reads + BCS VRAM overlap) while keeping VRAM scratch <= 1.0 GiB (kStrip=2048)
-    // and extra VRAM = 0 B (aliases s_wide_u / s_wide_lat_f32 / s_wide_w inside dead phase_arena!).
+    // with no additional VRAM. EXL3 bounds the sweep by the scratch available for ordered reduction.
     int forward_stage_wide_3tier(const std::vector<int32_t>& tokens, int start_pos, uint16_t* h_streams,
                                  std::vector<float>* logits, bool skip_logits,
                                  const std::function<bool()>* abort_fn) {
@@ -5626,9 +5645,10 @@ struct NemoChonkModel::Impl {
             throw std::runtime_error("NemoChonk: wide prefill sequence length exceeds max_seq_len");
         }
         kv_need(active_seq, start_pos + M_wide);
-        const int kStrip = 2048;
+        const int kStrip = kNcWideStrip;
         ensure_scratch(std::min(M_wide, kStrip));
-        if (s_wide_u == nullptr || s_wide_lat_f32 == nullptr || s_wide_w == nullptr || M_wide > wide_cap_rows) {
+        const bool has_results = x3 ? (s_wide_y && s_wide_ids) : s_wide_lat_f32 != nullptr;
+        if (!s_wide_u || !s_wide_w || !has_results || M_wide > wide_cap_rows) {
             throw std::runtime_error("NemoChonk: wide prefill exceeds phase_arena capacity");
         }
 
@@ -5914,7 +5934,8 @@ struct NemoChonkModel::Impl {
             // Pass 2: ONE 512-expert sweep across ALL M_wide tokens (using phase_arena -> 0 B extra VRAM!)
             rt->h2d(s_wide_u, wg.h_u, h_u_elems * sizeof(uint16_t));
             rt->h2d(s_wide_w, wg.h_w, h_tk_elems * sizeof(float));
-            rt->memset_zero(s_wide_lat_f32, h_u_elems * sizeof(float));
+            if (x3) rt->h2d(s_wide_ids, wg.h_ids, h_tk_elems * sizeof(int32_t));
+            else rt->memset_zero(s_wide_lat_f32, h_u_elems * sizeof(float));
 
             const int total_mk = M_wide * TK;
             std::vector<int32_t> exp_counts((size_t)E, 0);
@@ -6048,9 +6069,9 @@ struct NemoChonkModel::Impl {
                     rt->launch(k_moe_gather_bf16, (uint32_t)sub_pairs, 1, 1, 256, 1, 1,
                                s_wide_u, s_moe_ptok, s_moe_u_sorted, L);
                     if (x3) {
-                        x3_run_tiles(tiles_p, n_tiles, sub_pairs, nullptr);
-                        rt->launch(k_x3_accum, (uint32_t)((L + 15) / 16), (uint32_t)sub_pairs, 1, 16, 1, 1, s_moe_y, s_moe_ptok,
-                                   s_moe_pmk, s_wide_w, s_wide_lat_f32, sub_pairs, L);
+                        // Scatter each expert output directly into its unique (token, rank)
+                        // row. Atomic accumulation depended on execution order and residency.
+                        x3_run_tiles(tiles_p, n_tiles, sub_pairs, s_moe_pmk, s_wide_y, tiles_bank);
                         return;
                     }
                     rt->launch(k_moe_w1_grouped, (uint32_t)((I + 127) / 128), (uint32_t)n_tiles, 1, 256, 1, 1,
@@ -6305,7 +6326,13 @@ struct NemoChonkModel::Impl {
             }
             const bool fuse_trailing = (bi + 1 < blocks.size());
             const bool fuse_direct_moe = (next_moe == bi + 1 && next_moe < blocks.size());
-            if (ep_sz > 1) {
+            if (x3) {
+                // EXL3 is single-rank. Use the same ordered reduction as ordinary
+                // prefill. do_norm=1 writes only s_wide_u, never the FP32 scratch.
+                rt->launch(k_moe_reduce_rmsnorm, (uint32_t)M_wide, 1, 1, 256, 1, 1,
+                           s_wide_y, s_wide_w, s_wide_ids, moe.latent_norm_w, s_moe_lat_f32,
+                           s_wide_u, TK, L, cfg.norm_eps, 0, 1, 1);
+            } else if (ep_sz > 1) {
                 ep2_allreduce_latent(M_wide, L, s_wide_lat_f32, moe.latent_norm_w, s_wide_u);
             } else {
                 rt->launch(k_lat_f32_to_rmsnorm, (uint32_t)M_wide, 1, 1, 256, 1, 1,
@@ -6549,7 +6576,6 @@ void NemoChonkModel::Impl::x3_load_kernels() {
         k_x3_dec[p] = rt->get_kernel(m128, "exl3_mul1_moe_dec_b" + std::to_string(bits[p]));
         k_x3_pre[p] = rt->get_kernel(m256, "exl3_mul1_moe_pre_f16_b" + std::to_string(bits[p]));
     }
-    k_x3_accum = rt->get_kernel(rt->load_module(opt.kernel_dir, "nemochonk_exl3_ops", "-cl-std=CL3.0"), "nc_exl3_accum_lat_f32");
     const size_t dec_b = 2ULL * kX3DecInts * 4;
     x3_dec_dev = rt->alloc_device(dec_b);
     x3_dec_pinned = static_cast<int32_t*>(rt->alloc_host_cached(dec_b, 4096));
@@ -7467,6 +7493,11 @@ int NemoChonkModel::forward_stage(const std::vector<int32_t>& tokens, int start_
                                   std::vector<float>* logits, bool all_logits, bool skip_logits,
                                   const std::function<bool()>* abort_fn) {
     return impl_->forward_stage(tokens, start_pos, io, logits, all_logits, skip_logits, abort_fn);
+}
+
+int NemoChonkModel::prepare_exl3_wide_rows() {
+    impl_->ensure_scratch(kNcWideStrip);
+    return impl_->wide_cap_rows;
 }
 
 int NemoChonkModel::forward_stage_wide_3tier(const std::vector<int32_t>& tokens, int start_pos, uint16_t* h_streams,
@@ -8676,12 +8707,19 @@ int NemoChonkPipeline::prefill_from(const std::vector<int32_t>& prompt, int star
     const int rem_toks = total - start_pos;
     // 1-Sweep Strip-Layered Wide Prefill for 3-tier Flash 422B (--pp 2 & --tp 2!) / 1x-GPU Nano 95B:
     // Reads all 512 experts per MoE layer ONCE across up to 32,768 tokens (parallel 256+256 on --tp 2 -> 1,000-1,800+ tok/s!).
-    if (is_3tier && !ep_mode_ && rem_toks > 2048 && !env_flag_on("XE_NC_NO_WIDE_PREFILL")) {
-        int wide_max = 32768;
-        if (const char* ev = std::getenv("XE_NC_WIDE_MAX")) {
-            const int v = std::atoi(ev);
-            if (v >= 2048 && v <= 65536) wide_max = v;
+    int wide_max = 0;
+    if (is_3tier && !ep_mode_ && rem_toks > kNcWideStrip && !env_flag_on("XE_NC_NO_WIDE_PREFILL")) {
+        if (config().exl3_mul1) {
+            wide_max = stages_.front()->prepare_exl3_wide_rows();
+        } else {
+            wide_max = 32768;
+            if (const char* ev = std::getenv("XE_NC_WIDE_MAX")) {
+                const int v = std::atoi(ev);
+                if (v >= kNcWideStrip && v <= 65536) wide_max = v;
+            }
         }
+    }
+    if (wide_max > 0) {
         const int max_block = std::min(rem_toks, wide_max);
         // Single shared pinned USM h_streams in shared Level-Zero context -> -2.21 GiB RAM & 14 GB/s DMA on ALL GPUs!
         struct PinnedStreamsGuard {
