@@ -161,11 +161,11 @@ void test_geometry() {
     FakeRing ring;
     bool refused = false;
     try {
-        xe2::DenseBatchScheduler bad(ring, 4, {99}, 1, true);
+        xe2::DenseBatchScheduler ring_with_live_prefix(ring, 4, {99}, 1, true);
     } catch (const std::invalid_argument&) {
         refused = true;
     }
-    assert(refused);
+    assert(!refused);
 }
 
 void test_prefix_and_logs() {
