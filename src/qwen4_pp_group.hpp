@@ -5,6 +5,7 @@
 // Pipeline-parallel group declaration. This header is included at the end of qwen4_model.hpp because Qwen4Config
 // and Qwen4Engine are defined there; keeping the PP surface separate contains the size of the main engine header.
 #include "qwen4_model.hpp"
+#include "qwen4_pp_pipe.hpp"
 #include "qwen4_pp_replay.hpp"
 
 #include <unordered_map>
@@ -25,6 +26,9 @@ public:
     bool last_was_mtp_ = false;
     std::vector<int> bounds_;                           // pp_size_ + 1 layer boundaries, bounds_[0] = 0, bounds_.back() = num_layers
     void* h_hop_ = nullptr;                             // pinned host bounce buffer for the no-P2P hop
+    std::vector<void*> d_pp_hop_;                       // [2 * (pp_size - 1)] double-buffered P2P hop slots (on src stage)
+    std::vector<void*> h_pp_hop_;                       // [2 * (pp_size - 1)] double-buffered pinned host hop slots (!peer_p2p_)
+    size_t pp_hop_bytes_ = 0;
     uint64_t hop_count_ = 0;
     struct PendingGroupSnap {
         bool active = false;
@@ -64,6 +68,15 @@ public:
     // Hop timing: copies M rows of hc state stage 0 -> 1 `iters` times, each followed by a sync; microseconds.
     void bench_hop(int M, int iters, double& mean_us, double& min_us);
     void hop(int from_stage, int M);
+    void ensure_pp_pipe_hops(size_t bytes);
+    void free_pp_pipe_hops() noexcept;
+    bool can_pp_prefill_pipe(int n_chunks) const;
+    // Returns tokens processed (>0), 0 if ineligible (caller falls back to serial forward_batch), or -1 if aborted.
+    int forward_prefill_pp_pipe(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
+                                int* out_next_token, bool compute_lm_head,
+                                float* dump_last_logits = nullptr, bool compute_topk = true,
+                                const std::function<bool()>& abort_probe = nullptr,
+                                bool feed_mtp = false);
 
     void init_pp_replay_events() noexcept;
     void reset_pp_replay_events();

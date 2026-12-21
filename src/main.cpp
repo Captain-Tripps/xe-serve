@@ -4843,8 +4843,40 @@ private:
                                 engine_.set_next_prefill_hint(j->req.prompt_ids.data(), n_prompt, next_pos, next_m);
                         }
                     }
-                    engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
-                                          is_last ? &out_tok : nullptr, is_last, nullptr, false);
+                    bool pp_pipelined = false;
+                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
+                        if (active.size() == 1 && !has_decoding && j->tier2.system_len == 0 &&
+                            (!prefix_cache_ || !prefix_cache_->enabled()) && !j->dflash && !j->vision.context.active()) {
+                            const int rem = n_prompt - j->prefill_pos;
+                            const int n_ch = (rem + prefill_chunk_ - 1) / prefill_chunk_;
+                            if (engine_.can_pp_prefill_pipe(n_ch)) {
+                                int pp_out_tok = 0;
+                                const auto abort_probe = [j]() { return j->cancelled.load(std::memory_order_relaxed); };
+                                const int pp_done = engine_.forward_prefill_pp_pipe(
+                                    &j->req.prompt_ids[j->prefill_pos], j->prefill_pos, rem, prefill_chunk_,
+                                    &pp_out_tok, /*compute_lm_head=*/true, nullptr, /*compute_topk=*/true,
+                                    abort_probe, /*feed_mtp=*/j->mtp_ready);
+                                if (pp_done < 0) {
+                                    j->finish_reason = "stop";
+                                    finish_job(j, free_slots);
+                                    active.erase(active.begin() + i);
+                                    break;
+                                }
+                                if (pp_done > 0) {
+                                    ch = ((rem % prefill_chunk_) == 0) ? prefill_chunk_ : (rem % prefill_chunk_);
+                                    j->prefill_pos = n_prompt - ch;
+                                    for (int k = 0; k < ch; ++k) pos_buf[k] = j->prefill_pos + k;
+                                    is_last = true;
+                                    out_tok = pp_out_tok;
+                                    pp_pipelined = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!pp_pipelined) {
+                        engine_.forward_batch(&j->req.prompt_ids[j->prefill_pos], pos_buf.data(), ch,
+                                              is_last ? &out_tok : nullptr, is_last, nullptr, false);
+                    }
                 }
                 if (auto* df = j->dflash) {
                     const int end = j->prefill_pos + ch;
@@ -5652,7 +5684,40 @@ static int run_qwen4_session(EngineT& engine,
         }
         int out_tok = 0;
         bool need_full_logits = is_last && (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
-        if (prefill_layer_slice > 0) {
+        bool pp_pipelined = false;
+        if constexpr (std::is_same_v<EngineT, xe2::Qwen4PPGroup>) {
+            if (prefill_layer_slice == 0 && !(vision && vision->context.active()) && !pc_on &&
+                plan.system_len == 0 && pos < n_prompt) {
+                const int rem = n_prompt - pos;
+                const int n_ch = (rem + prefill_chunk - 1) / prefill_chunk;
+                if (engine.can_pp_prefill_pipe(n_ch)) {
+                    const bool want_full_logits = (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
+                    int pp_out_tok = 0;
+                    const int pp_done = engine.forward_prefill_pp_pipe(
+                        &prompt[pos], pos, rem, prefill_chunk,
+                        &pp_out_tok, /*compute_lm_head=*/true,
+                        want_full_logits ? logits_host.data() : nullptr,
+                        /*compute_topk=*/use_gpu_topk,
+                        io.abort_probe, /*feed_mtp=*/use_mtp);
+                    if (pp_done < 0) {
+                        prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens);
+                        return 0;
+                    }
+                    if (pp_done > 0) {
+                        chunk = ((rem % prefill_chunk) == 0) ? prefill_chunk : (rem % prefill_chunk);
+                        pos = n_prompt - chunk;
+                        is_last = true;
+                        for (int i = 0; i < chunk; ++i) positions_buf[i] = pos + i;
+                        out_tok = pp_out_tok;
+                        need_full_logits = want_full_logits;
+                        pp_pipelined = true;
+                    }
+                }
+            }
+        }
+        if (pp_pipelined) {
+            // Fall through to the shared final-chunk sampling, MTP feed, and checkpoint block below.
+        } else if (prefill_layer_slice > 0) {
             xe2::PrefillSliceState sl;
             sl.begin_chunk(0, pos, pos + chunk, engine.cfg_.num_layers, prefill_layer_slice, is_last,
                            engine.cfg_.ple_layer_idx);

@@ -134,6 +134,7 @@ SUITES = [
     cpp("test_qwen4_ngram_geometry", flags=PTHREAD),
     cpp("test_qwen4_pd_protocol_cpu"),
     cpp("test_qwen4_pp_split_cpu"),
+    cpp("test_qwen4_pp_pipe_cpu", flags=PTHREAD),
     cpp("test_qwen4_pp_replay_cpu"),
     cpp("test_device_topology_multigpu_cpu"),
     cpp("test_qwen4_prefill_opt_cpu", flags=["-ffp-contract=off"]),

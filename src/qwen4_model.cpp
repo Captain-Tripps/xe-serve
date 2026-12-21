@@ -18532,6 +18532,7 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
                      pp_size_, (double)cfg_.hc_dim() * 2 / 1024.0, mean1, min1, Mbig, (double)Mbig * cfg_.hc_dim() * 2 / 1048576.0, meanM, minM);
     }
     } catch (...) {
+        free_pp_pipe_hops();
         ranks_.clear();
         if (h_hop_ && !l0s_.empty() && l0s_[0]) {
             try {
@@ -18548,6 +18549,7 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
 Qwen4PPGroup::~Qwen4PPGroup() {
     clear_pp_replay_graphs();
     destroy_pp_replay_events();
+    free_pp_pipe_hops();
     ranks_.clear();
     if (h_hop_ && !l0s_.empty() && l0s_[0]) {
         try { l0s_[0]->free_host(h_hop_); } catch (...) {}
@@ -18760,6 +18762,234 @@ void Qwen4PPGroup::bench_hop(int M, int iters, double& mean_us, double& min_us) 
     }
     mean_us = sum / iters;
     min_us = mn;
+}
+
+void Qwen4PPGroup::free_pp_pipe_hops() noexcept {
+    if (d_pp_hop_.empty() && h_pp_hop_.empty()) {
+        pp_hop_bytes_ = 0;
+        return;
+    }
+    for (auto& rt : l0s_) {
+        if (!rt) continue;
+        try { rt->sync(); } catch (...) {}
+    }
+    for (size_t i = 0; i < d_pp_hop_.size(); ++i) {
+        if (!d_pp_hop_[i]) continue;
+        const size_t src_stage = i / 2;
+        if (src_stage < l0s_.size() && l0s_[src_stage]) {
+            try { l0s_[src_stage]->free_device(d_pp_hop_[i], pp_hop_bytes_); } catch (...) {}
+        }
+        d_pp_hop_[i] = nullptr;
+    }
+    d_pp_hop_.clear();
+    for (void* p : h_pp_hop_) {
+        if (!p || l0s_.empty() || !l0s_[0]) continue;
+        try { l0s_[0]->free_host(p); } catch (...) {}
+    }
+    h_pp_hop_.clear();
+    pp_hop_bytes_ = 0;
+}
+
+void Qwen4PPGroup::ensure_pp_pipe_hops(size_t bytes) {
+    if (bytes == 0 || pp_size_ < 2) return;
+    const size_t n_slots = (size_t)(pp_size_ - 1) * 2u;
+    const bool ready = peer_p2p_ ? (d_pp_hop_.size() == n_slots) : (h_pp_hop_.size() == n_slots);
+    if (ready && bytes <= pp_hop_bytes_) return;
+    free_pp_pipe_hops();
+    try {
+        pp_hop_bytes_ = bytes;
+        if (peer_p2p_) {
+            d_pp_hop_.assign(n_slots, nullptr);
+            for (int s = 0; s + 1 < pp_size_; ++s) {
+                for (int slot = 0; slot < 2; ++slot) {
+                    void* ptr = l0s_[(size_t)s]->alloc_device_peer(bytes, 64);
+                    d_pp_hop_[(size_t)s * 2u + (size_t)slot] = ptr;
+                    ze_check(zeContextMakeMemoryResident(l0s_[(size_t)s + 1]->context_,
+                                                         l0s_[(size_t)s + 1]->device_, ptr, bytes),
+                             "zeContextMakeMemoryResident(pp pipe hop)");
+                }
+            }
+        } else {
+            h_pp_hop_.assign(n_slots, nullptr);
+            for (size_t i = 0; i < n_slots; ++i) {
+                h_pp_hop_[i] = l0s_[0]->alloc_host(bytes, 64);
+            }
+        }
+    } catch (...) {
+        free_pp_pipe_hops();
+        throw;
+    }
+}
+
+bool Qwen4PPGroup::can_pp_prefill_pipe(int n_chunks) const {
+    Q4PPPipeEligibilityInput in;
+    in.rollback_env = env_flag_on("XE_NO_PP_PREFILL_PIPE");
+    in.pp_size = pp_size_;
+    in.n_chunks = n_chunks;
+    for (const auto& rk : ranks_) {
+        if (!rk) return false;
+        if (rk->vision_ctx_.active()) in.vision_active = true;
+        if (rk->profile_enabled_) in.profile_enabled = true;
+        if (rk->l0_.ts_enabled_) in.ts_enabled = true;
+    }
+    return q4_pp_prefill_pipe_eligible(in);
+}
+
+int Qwen4PPGroup::forward_prefill_pp_pipe(const int* tok_ids, int pos0, int n_tokens, int chunk_size,
+                                          int* out_next_token, bool compute_lm_head,
+                                          float* dump_last_logits, bool compute_topk,
+                                          const std::function<bool()>& abort_probe,
+                                          bool feed_mtp) {
+    if (!tok_ids || n_tokens <= 0 || chunk_size < 1 || ranks_.size() < 2) return 0;
+    const auto chunks = q4_pp_build_prefill_chunks(n_tokens, chunk_size);
+    const int n_chunks = (int)chunks.size();
+    if (!can_pp_prefill_pipe(n_chunks)) return 0;
+
+    Qwen4Engine& front = *ranks_[0];
+    Qwen4Engine& back = *ranks_.back();
+    if (chunk_size > front.max_batch_) {
+        throw std::runtime_error("Qwen4PPGroup::forward_prefill_pp_pipe chunk_size exceeds max_batch");
+    }
+    if (pos0 < 0 || pos0 + n_tokens > max_seq_) {
+        throw std::runtime_error("Position exceeds max_seq");
+    }
+
+    last_was_mtp_ = false;
+    flush_async_prefix_entry();
+    for (auto& rk : ranks_) {
+        if (rk->imm_dirty_) { rk->l0_.sync(); rk->imm_dirty_ = false; }
+        rk->ensure_slot_kv_capacity(rk->active_slot_, pos0 + n_tokens);
+    }
+
+    int max_len = 0;
+    for (const auto& ch : chunks) max_len = std::max(max_len, ch.len);
+    const size_t hc_bytes_per_row = (size_t)cfg_.hc_dim() * 2u;
+    ensure_pp_pipe_hops((size_t)max_len * hc_bytes_per_row);
+
+    // Save positions (and PLE staging rows only if a non-front stage owns ple_layer_idx) indexed by chunk parity.
+    // All reads/writes of these vectors happen in before_wave while every worker is idle; worker threads only
+    // read pos_saved[t.chunk & 1] during the wave for MTP position arguments.
+    std::array<std::vector<int>, 2> pos_saved;
+    pos_saved[0].resize((size_t)max_len);
+    pos_saved[1].resize((size_t)max_len);
+    bool need_ple_relay = false;
+    for (size_t s = 1; s < ranks_.size(); ++s) {
+        if (ranks_[s]->owns_layer(cfg_.ple_layer_idx)) need_ple_relay = true;
+    }
+    std::array<std::vector<uint16_t>, 2> ple_saved;
+    if (need_ple_relay) {
+        const size_t ple_elems = (size_t)max_len * (size_t)cfg_.ple_embed_dim;
+        ple_saved[0].resize(ple_elems);
+        ple_saved[1].resize(ple_elems);
+    }
+
+    const bool do_mtp_feed = feed_mtp && cfg_.has_mtp;
+    std::vector<int> mtp_pos_back;
+    if (do_mtp_feed) mtp_pos_back.resize((size_t)max_len);
+
+    static const bool stats = env_flag_on("XE_PP_HOP_STATS");
+    double gather_ms = 0.0, wave_ms = 0.0;
+    const auto t_start = std::chrono::steady_clock::now();
+    std::vector<double> stage_ms((size_t)pp_size_, 0.0);
+
+    bool completed = false;
+    try {
+        completed = q4_pp_run_wave_schedule(
+            pp_size_, n_chunks,
+            [&](int wave) -> bool {
+                if (abort_probe && abort_probe()) return false;
+                const auto tg0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                const auto wtasks = q4_pp_wave_tasks(pp_size_, n_chunks, wave);
+                // 1. Copy saved inputs into stages >= 1 BEFORE stage 0 overwrites the parity slot with chunk `wave`.
+                for (const auto& t : wtasks) {
+                    if (t.stage == 0) continue;
+                    const auto& ch = chunks[(size_t)t.chunk];
+                    const int slot = q4_pp_hop_slot(t.chunk);
+                    std::memcpy(ranks_[(size_t)t.stage]->h_pos_stage_, pos_saved[(size_t)slot].data(),
+                                (size_t)ch.len * sizeof(int));
+                    if (ranks_[(size_t)t.stage]->owns_layer(cfg_.ple_layer_idx)) {
+                        std::memcpy(ranks_[(size_t)t.stage]->h_ple_stage_, ple_saved[(size_t)slot].data(),
+                                    (size_t)ch.len * (size_t)cfg_.ple_embed_dim * 2u);
+                    }
+                    if (do_mtp_feed && t.is_last_stage && !t.is_last_chunk) {
+                        std::memcpy(mtp_pos_back.data(), pos_saved[(size_t)slot].data(),
+                                    (size_t)ch.len * sizeof(int));
+                    }
+                    ++hop_count_;
+                }
+                // 2. Gather host embeddings + PLE for stage 0's new chunk (if wave < n_chunks).
+                if (wave < n_chunks) {
+                    const auto& ch = chunks[(size_t)wave];
+                    const int slot = q4_pp_hop_slot(wave);
+                    front.gather_host_inputs(tok_ids + ch.offset, pos0 + ch.offset, ch.len, /*commit_hist=*/true);
+                    std::memcpy(pos_saved[(size_t)slot].data(), front.h_pos_stage_, (size_t)ch.len * sizeof(int));
+                    if (need_ple_relay) {
+                        std::memcpy(ple_saved[(size_t)slot].data(), front.h_ple_stage_,
+                                    (size_t)ch.len * (size_t)cfg_.ple_embed_dim * 2u);
+                    }
+                }
+                if (stats) {
+                    gather_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count();
+                }
+                return true;
+            },
+            [&](const Q4PPPipeTask& t) {
+                const auto ts0 = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                Qwen4Engine& e = *ranks_[(size_t)t.stage];
+                const auto& ch = chunks[(size_t)t.chunk];
+                const size_t bytes = (size_t)ch.len * hc_bytes_per_row;
+                const int bucket = front.depth_bucket(pos0 + ch.offset + ch.len - 1);
+                if (t.stage > 0) {
+                    const size_t idx = (size_t)(t.stage - 1) * 2u + (size_t)t.hop_read_slot;
+                    if (peer_p2p_) {
+                        e.l0_.d2d(e.d_hc_state_, d_pp_hop_[idx], bytes);
+                    } else {
+                        e.l0_.h2d(e.d_hc_state_, h_pp_hop_[idx], bytes);
+                    }
+                }
+                const bool want_lm = t.is_last_stage && t.is_last_chunk && compute_lm_head;
+                e.enqueue_step_body(ch.len, bucket, want_lm, /*is_verify=*/false, compute_topk);
+                if (want_lm && dump_last_logits != nullptr) {
+                    e.l0_.d2h(dump_last_logits, e.d_logits_, (size_t)cfg_.vocab_size * sizeof(float));
+                }
+                if (t.stage + 1 < pp_size_) {
+                    const size_t idx = (size_t)t.stage * 2u + (size_t)t.hop_write_slot;
+                    if (peer_p2p_) {
+                        e.l0_.d2d(d_pp_hop_[idx], e.d_hc_state_, bytes);
+                    } else {
+                        e.l0_.d2h(h_pp_hop_[idx], e.d_hc_state_, bytes);
+                    }
+                }
+                e.l0_.sync();
+                // Overlap non-last-chunk MTP hidden ingestion on the final stage with stage 0's next chunk.
+                // The caller feeds the final chunk after sampling `first_tok`.
+                if (do_mtp_feed && t.is_last_stage && !t.is_last_chunk) {
+                    e.mtp_forward(tok_ids + ch.offset + 1, mtp_pos_back.data(), ch.len,
+                                  /*from_target_h=*/true, nullptr,
+                                  /*compute_lm_head=*/false, /*compute_topk=*/false);
+                }
+                if (stats) {
+                    stage_ms[(size_t)t.stage] +=
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                }
+            });
+    } catch (...) {
+        for (auto& rk : ranks_) rk->recover_step_on_error(true);
+        throw;
+    }
+
+    for (auto& rk : ranks_) rk->imm_dirty_ = false;
+    if (!completed) return -1;
+    back.topk_ready_ = compute_lm_head && compute_topk;
+    if (compute_lm_head && out_next_token) *out_next_token = back.h_out_tok_[0];
+    if (stats) {
+        wave_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+        std::fprintf(stderr, "[Qwen4-PP%d] prefill pipe: %d tok / %d chunks (%s), total=%.1f ms (gather=%.1f ms",
+                     pp_size_, n_tokens, n_chunks, peer_p2p_ ? "P2P" : "host", wave_ms, gather_ms);
+        for (int s = 0; s < pp_size_; ++s) std::fprintf(stderr, " s%d=%.1fms", s, stage_ms[(size_t)s]);
+        std::fprintf(stderr, ")\n");
+    }
+    return n_tokens;
 }
 
 void Qwen4PPGroup::reset_state() { flush_async_prefix_entry(); for (auto& rk : ranks_) rk->reset_state(); }
