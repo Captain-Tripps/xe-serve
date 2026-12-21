@@ -38,9 +38,11 @@ TARGETS = [
     # 85 = 81 + 4 NemotronH multi-slot decode kernels (nh_mamba_conv_silu_step_slots_bf16,
     # nh_mamba_ssm_step_slots_bf16, nh_qkv_rope_store_slots_bf16, attn_gqa_bf16_d128_slots).
     # 86 = 85 + nh_mamba_ssm_rows128_bf16 (direct register scan with optional speculative checkpoints).
+    # 87 = 86 + gelu_tanh_mul_split_bf16 (eliminates 2x d2d_2d copies on Gemma-4 EXL3 MoE).
+    # 94 = 87 + 7 Llama M9 multi-slot / m32 kernels.
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     93, True, None),
+     94, True, None),
     ("xe2_ops_decode128", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE2_OPS_DECODE128_ONLY",
      14, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_")),
@@ -259,10 +261,10 @@ TARGETS = [
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     100, True, None),
+     107, True, None),
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
-     66, False, ("nc_",)),
+     73, False, ("nc_",)),
     # NemoChonk EXL3 experts: weighted accumulation for the wide prefill (the projections run in qwen4_exl3).
     ("nemochonk_exl3_ops", "nemochonk_exl3_ops.cl",
      "-cl-std=CL3.0",

@@ -366,7 +366,7 @@ static void test_source_contracts() {
     CHECK(llama.find("decode_slots_planned") != std::string::npos);
     CHECK(llama.find("h_slot_ids_") != std::string::npos);
     CHECK(llama.find("d_slot_ids_") != std::string::npos);
-    CHECK(sched.find("llama_slot_table") != std::string::npos);
+    CHECK(glue.find("llama_slot_table") != std::string::npos);
     CHECK(sched.find("decode_slots_planned") != std::string::npos);
     CHECK(glue.find("decode_slots_planned(") != std::string::npos);
     CHECK(sched.find("planned_mode = 2") != std::string::npos);
