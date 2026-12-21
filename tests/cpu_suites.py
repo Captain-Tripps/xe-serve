@@ -411,6 +411,7 @@ EXCLUDED = {
     "test_dsv41_gemm_gpu": "needs a GPU (bitwise parity of the blocked Engram BF16 XMX linear)",
     "test_dsv41_router_mt_gpu": "needs a GPU (DeepSeek-V4.1 multi-token router parity and microbenchmark)",
     "test_dsv41_dspark_gpu": "needs a GPU (real-shape DeepSeek-V4.1 DSpark drafter sub-op parity, cross-pack digests and microbenchmark)",
+    "test_dsv41_xmx_small_gpu": "needs a GPU (bitwise M-invariance of the BF16 linear kernels across M=1..16 and the XMX small-batch microbenchmark)",
     "test_dsv41_attn_kernels_gpu": "needs a GPU (DeepSeek-V4.1 indexer score, candidate blocks, top-k and sparse attention exactness + microbenchmark)",
     "test_dsv41_grouped_moe_gpu": "needs a GPU (real-shape DeepSeek-V4.1 grouped vs per-expert EXL3 MoE exactness + microbenchmark)",
     "test_dsv41_repack_gpu": "needs a GPU (real-shape DeepSeek-V4.1 cold-expert GPU repack byte parity vs exl3_pack_supertile + microbenchmark)",
