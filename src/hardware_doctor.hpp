@@ -1434,7 +1434,7 @@ inline Report collect_report(const Options& input_opts) {
                       "Run on an AVX2-or-newer x86-64 host to use --moe-cpu-cold.");
         } else {
             add_check(r, "cpu.isa", "cpu", Status::Pass, "CPU: " + cpu_line.str(),
-                      std::string("CPU-cold kernels run the ") + hwpolicy::cpu_isa_name(hwpolicy::cpu_cold_kernel_isa(topo.cpu.isa)) + " path.");
+                      std::string("CPU-cold kernels run the ") + hwpolicy::cpu_isa_name(topo.cpu.isa) + " path.");
         }
 
         if (topo.cpu.logical_cores > 0 && topo.cpu.isa != hwpolicy::CpuIsa::Scalar && topo.mem.budget > (3ULL << 30)) {
@@ -1568,7 +1568,7 @@ inline std::string policy_json(const PolicyReport& p) {
     std::string o;
     o += "  \"hardware\": {\n";
     o += "    \"cpu\": {\"isa\": " + json_escape(hwpolicy::cpu_isa_name(t.cpu.isa)) +
-         ", \"cpu_cold_kernel_isa\": " + json_escape(hwpolicy::cpu_isa_name(hwpolicy::cpu_cold_kernel_isa(t.cpu.isa))) +
+         ", \"cpu_cold_kernel_isa\": " + json_escape(hwpolicy::cpu_isa_name(t.cpu.isa)) +
          ", \"logical_cores\": " + std::to_string(t.cpu.logical_cores) +
          ", \"physical_cores\": " + std::to_string(t.cpu.physical_cores) +
          ", \"l3_mib\": " + std::to_string(t.cpu.l3_bytes >> 20) + "},\n";
