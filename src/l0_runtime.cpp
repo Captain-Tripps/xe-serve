@@ -819,8 +819,12 @@ void L0Runtime::free_device(void* ptr, size_t bytes) {
 void* L0Runtime::alloc_host_impl(size_t bytes, size_t align, uint32_t flags) {
     if (bytes == 0) bytes = 64;
     if (!HostPinBudget::process().try_acquire(bytes, pin_current_available(bytes))) {
+        const uint64_t hr = HostPinBudget::process().headroom_bytes();
+        char hr_buf[64];
+        std::snprintf(hr_buf, sizeof(hr_buf), "%.0f MiB (%.2f GiB)", hr / 1048576.0, hr / 1073741824.0);
         throw std::runtime_error("pinned host allocation of " + std::to_string(bytes) +
-                                 " bytes refused: host memory budget requires 4 GiB of MemAvailable headroom");
+                                 " bytes refused: host memory budget requires " + std::string(hr_buf) +
+                                 " of MemAvailable headroom (override with XE_HOST_PIN_HEADROOM_MB=<MiB>)");
     }
     HostPinReservation pin(bytes);
     ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;

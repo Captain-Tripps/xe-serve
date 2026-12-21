@@ -10827,11 +10827,14 @@ static int run_main(int argc, char** original_argv) {
             xe2::serve_stop.store(0, std::memory_order_relaxed);
             xe2::install_serve_signals();
         }
-        (void)xe2::HostPinBudget::process();
+        const auto& pin_budget = xe2::HostPinBudget::process();
         const uint64_t mem_now = xe2::mem_available_bytes();
-        if (mem_now != 0 && mem_now <= xe2::HostPinBudget::headroom)
-            std::fprintf(stderr, "[host] warning: only %.2f GiB memory available; the pinned-memory budget keeps a 4 GiB floor\n",
-                         mem_now / 1073741824.0);
+        const uint64_t pin_hr = pin_budget.headroom_bytes();
+        if (mem_now != 0 && mem_now <= pin_hr)
+            std::fprintf(stderr,
+                         "[host] warning: only %.2f GiB memory available; the pinned-memory budget keeps a %.0f MiB (%.2f GiB) floor "
+                         "(override with XE_HOST_PIN_HEADROOM_MB=<MiB>)\n",
+                         mem_now / 1073741824.0, pin_hr / 1048576.0, pin_hr / 1073741824.0);
         const char* api_key_env = std::getenv("XE_API_KEY");
         const char* legacy_env = std::getenv("XE_SERVE_API_KEY");
         const char* env_src = nullptr;
