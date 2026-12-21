@@ -130,6 +130,12 @@ std::string request(int port, std::string_view path, std::string_view json) {
     return c.response();
 }
 
+std::string request_closed(int port, std::string_view path, std::string_view json) {
+    Client c(port);
+    c.send(post(json, path, true));
+    return c.until_closed();
+}
+
 // --- scalar knobs of the wrong JSON type are refused, never replaced by a default ------------------
 
 void test_scalar_types(int port) {
@@ -1285,7 +1291,7 @@ void test_model_residency(const Tokenizer& tok) {
     check(has(status_of(control("/v1/unload", "X-XE-Residency-Key: x\r\n")), " 400 "), "duplicate key rejected");
     check(has(status_of(control("/v1/residency")), " 405 "), "wrong method rejected");
     g_backend.blocked = true;
-    const auto generate = [&] { return request(cfg.port, "/v1/completions", R"({"prompt":"a","max_tokens":2})"); };
+    const auto generate = [&] { return request_closed(cfg.port, "/v1/completions", R"({"prompt":"a","max_tokens":2})"); };
     std::string first;
     std::jthread active([&] { first = stream_to_end(cfg.port, "/v1/completions", R"({"prompt":"a","stream":true})"); });
     for (int attempt = 0; g_backend.calls == 0 && attempt < 400; ++attempt)
