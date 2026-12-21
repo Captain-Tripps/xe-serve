@@ -225,14 +225,14 @@ TARGETS = [
     # Dense: 10 decode + 12 Split-K (10 partial, 2 reduce) + 16 prefill, plus 4 LM-head projections.
     # MoE: 17 decode + 70 prefill + 7 pre32, including DeepSeek expert-slab kernels.
     # The remaining 13 handle input transforms, activations and weighted reduction.
-    # 156 = 151 + 5 (exl3_mul1_moe_dec_nk1_b{4..8} 1-K-slice MoE decode for n_blk in {5,6,7}).
+    # 157 = 156 + 1 (exl3_mul1_moe_dec_nk2_b6 2-K-slice b6 MoE decode for n_blk=20 / Flash-Next gate_up).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     156, True, None),
-    # 78 = 77 + 1 (exl3_pair_rot_asum_mwg multi-WG rotation + partial row sum for 1/2/3-part b8 & sk_b8_ha).
+     157, True, None),
+    # 79 = 78 (#299) + 1 (exl3_mul1_moe_dec_nk2_b6).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     78, False, (
+     79, False, (
          "exl3_pair_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",

@@ -3126,7 +3126,9 @@ void Qwen4Engine::load_exl3_kernels() {
     k_exl3_moe_dec_nk1_[2] = l0_.try_get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_nk1_b6");
     k_exl3_moe_dec_nk1_[3] = l0_.try_get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_nk1_b7");
     k_exl3_moe_dec_nk1_[4] = l0_.try_get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_nk1_b8");
+    k_exl3_moe_dec_nk2_b6_ = l0_.try_get_kernel(mod_exl3_128_, "exl3_mul1_moe_dec_nk2_b6");
     use_exl3_moe_nk1_ = !env_flag_on("XE_NO_EXL3_MOE_NK1");
+    use_exl3_moe_nk2_ = !env_flag_on("XE_NO_EXL3_MOE_NK2");
 
     // 6 dense Zero-Bias W8 x g128 A8 prefill kernels (256-GRF)
     k_exl3_dense_pre_i8_[0] = assert_zero_spill(l0_.get_kernel(mod_exl3_, "exl3_mul1_dense_pre_i8_b4"),  "exl3_mul1_dense_pre_i8_b4");
@@ -6322,7 +6324,12 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
             // Fused Gate+Up input Hadamard (reads X once!) + single-launch dual Gate+Up grouped decode
             l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(eg.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
                        x, eg.suh, eu.suh, ids_p, null_perm, a_gate, a_up, P, eg.K, E, cfg_.top_k);
-            l0_.launch(k_exl3_moe_dec_[(size_t)sg_slot], (uint32_t)((eg.N + 127) / 128), 2u, gz, 512u, 1u, 1u,
+            // 2-K-slice b6 kernel (Local=256) cuts tail-wave & barrier overhead on n_blk=20 gate_up (e.g. 180B H=2560, I=640).
+            // Strictly M-invariant across M=1..16 (ndiff=0). Rollback: XE_NO_EXL3_MOE_NK2=1.
+            const bool use_nk2_gu = use_exl3_moe_nk2_ && eg.exl3_bits2 == 6 && eg.K == 2560 && eg.N == 640 &&
+                                    k_exl3_moe_dec_nk2_b6_ != nullptr;
+            l0_.launch(use_nk2_gu ? k_exl3_moe_dec_nk2_b6_ : k_exl3_moe_dec_[(size_t)sg_slot],
+                       (uint32_t)((eg.N + 127) / 128), 2u, gz, use_nk2_gu ? 256u : 512u, 1u, 1u,
                        a_gate, eg.q_pack, eg.svh, gate_buf,
                        a_up,   eu.q_pack, eu.svh, up_buf,
                        ids_p, grp_ptr, P, eg.N, eg.K, E, cfg_.top_k, gs_arg, is_m16, apply_h128);

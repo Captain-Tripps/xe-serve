@@ -590,7 +590,9 @@ public:
     std::array<ze_kernel_handle_t, 9> k_exl3_lmhead_dec_{};    // b8,b10,b12,b16 (128-GRF)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_dec_{};       // b4..b12 (128-GRF, grouped M=1..16 + dual gate/up)
     std::array<ze_kernel_handle_t, 5> k_exl3_moe_dec_nk1_{};   // b4..b8 (128-GRF, 1 K-slice for n_blk in {5,6,7})
+    ze_kernel_handle_t k_exl3_moe_dec_nk2_b6_ = nullptr;       // b6 (128-GRF, 2 K-slices for n_blk=20 gate_up)
     bool use_exl3_moe_nk1_ = true;
+    bool use_exl3_moe_nk2_ = true;
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_i8_{};  // b4..b10 (256-GRF)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8_{};    // b4..b10 (256-GRF)
     std::array<ze_kernel_handle_t, 9> k_exl3_dense_pre_f16_{}; // b4..b16 (256-GRF)
