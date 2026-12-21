@@ -40,7 +40,24 @@ Every figure below uses **real model-card sampling** (`T=1.0, P=0.95`), `n=3` al
 
 ---
 
-## 3. Hardware Scope & Honesty Notes
+## 3. Exact Recommended Flags Per Model (`v0.19.0`)
+
+| Model | Recommended Launch Flags | Key `v0.19.0` Rule |
+|---|---|---|
+| **Qwen4-35B-A3B** (`10–16 GB` B570/B580/B50) | `[XE_HC_G32=0] --moe-cache-slots auto --moe-host-gb 4\|14\|16 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 --mtp-weights <mtp> --mtp-k 2 --kv-quant int8 --no-vision` | Always use `--moe-hot-profile` (`+86.9%` decode on `11.2 GiB` sim); cap `--moe-host-gb 4` on `16 GB` RAM (`14` on `32 GB`, `16` for `4.17` on B50). |
+| **Qwen4-35B-A3B** (`24–32 GB` B60/B65/B70) | `--dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2` | Add `XE_KV_ZEROCOPY_PREFIX=1` for `C=2..8` shared-repo agents (`-3.10 GiB` KV); add `XE_QSA_INDEX=crht2b` + `--kv-quant k8v4 --max-seq 1048576` for `1M–4M`. |
+| **NemotronH / Cascade-3 `30B-A3B`** | Multi-user: `--max-concurrent 8` · Fast single-user: `--dflash <drafter> --dflash-k 7` | `--max-concurrent 8` unlocks `2.97×` tok/s & `35.9×` TTFT (`+1.84 GiB`); `--dflash` keeps SSM prefix cache ON automatically (`10–16.4×` turn TTFT). |
+| **Muse Glimmer 1.5 `30B`** | `--dflash <drafter> --dflash-k 15 --kv-quant int4 --max-seq 262144` | Paired EXL3 verify (`+31.4%` `K=11` / `+13.2%` `K=15`) is automatic; enable `XE_MUSE_DFLASH_L2_HEAD=1` only when paired with a corpus vocab map. |
+| **Gemma-4 `12B`** | `--dflash <drafter> --dflash-k 4 --kv-dtype bf16-shared --max-seq 32768` | `4×` split-K `D=512` SLM (`+13.4%` at `32K`) is automatic; omit `--dflash` for default Tier-2 COW prefix cache. |
+| **NemoChonk `95B` / `422B`** | `95B` (`2× B70`): `--tp 2 --mtp-k 3 --max-seq 262144` · `422B` (`2× B70 + 64 GB`): `--tp 2 --moe-host-gb 42 --mtp-k 3 --moe-hot-profile <file>` | Pixtral XMX Vision (`1.93×` VRAM / `1.64×` RAM) and MXFP4 SWAR (`+8.6%` `16K` prefill) are automatic. |
+| **DeepSeek-V4.1 `748B/763B`** | `--pp auto --devices all --moe-host-gb 42 --max-seq 131072 --dspark 5 --yoco-prefill-keep auto --moe-hot-profile <file>` | 32-WG radix top-K (`+9.7%` decode, `-6.8 s` prompt wait at `49K`) is automatic; never exceed `--moe-host-gb 42` on `64 GB` RAM. |
+| **GLM-5.3 `318B`** | `--pp auto --devices all --moe-host-gb 44 --mtp-k 2 --prefix-cache --max-seq 131072` | `--pp auto` wins decode (`22.5 tok/s`); `--ep 2` wins `16K–32K` prefill (`1,283 tok/s`); always use `--mtp-k 2`. |
+
+Full copy-paste recipes by GPU × RAM: [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md#0-quick-copy-paste-i-have-x-gpu--y-ram--run-this).
+
+---
+
+## 4. Hardware Scope & Honesty Notes
 - All `1× B70` figures above were measured on native `1× Intel Arc Pro B70` (`32 GB`, `608 GB/s`) under real model-card sampling.
 - The `11.2 GiB` B580 `XEH1` warm-profile figure (`25.39 → 47.45 tok/s`) is a **`VRAM-cap sim on B70`**; native `B580` receipts are welcome via `xe-serve bench`.
 - `Qwen3` `XE_GDN_SSTATE=bf16` is verified at GPU kernel level (`0-ULP`, `1.63×` vs FP32 state) on `1× B70`; end-to-end `Qwen3.8-27B` live decode will be added when a checkpoint is staged.
