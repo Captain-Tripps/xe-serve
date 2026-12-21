@@ -15,7 +15,7 @@ namespace xe2 {
 // fallback, but the trellis word width uniquely encodes each matrix contract.
 inline int exl3_mtp_shape_bits2(const Exl3Config& ecfg, const std::string& base, int words_per_tile) {
     const int fallback = ecfg.matrix_meta_with_mtp_fallback(base).bits2;
-    if (base.rfind("mtp.", 0) != 0 || ecfg.find_matrix(base) || (words_per_tile & 7) != 0) return fallback;
+    if (!Exl3Config::is_mtp_base(base) || ecfg.find_matrix(base) || (words_per_tile & 7) != 0) return fallback;
     const int shaped = words_per_tile / 8;
     return exl3_valid_bits2(shaped) ? shaped : fallback;
 }
