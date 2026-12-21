@@ -118,14 +118,16 @@ TARGETS = [
          "hf_moe_i8_scatter",
      )),
     # 144 = 142 (v0.16.1 pruned) + 1 (qwen4_hc_comb_norm_actq8_pre_bf16, #102) + 1 (qwen4_router_gemv_topk8_group_m4, #156).
+    # 145 = 144 + 1 (qwen4_qsa_sparse_attn_stage1_i8_fast cooperative GQA + 16-tok double-buffered decode).
     # 147 = 145 + 2 (qwen4_qsa_sparse_attn_stage1_g12 & qwen4_qsa_sparse_attn_stage1_i8_fast_g12).
+    # 152 = 147 + 5 (qwen4_ep_* pure Expert Parallelism helpers).
     ("qwen4_ops", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     147, True, None),
-    # 127 = 123 + 4 (qwen4_router_gemv_topk10_e512_m{1,4}, qwen4_gdn_core_m4{,_bf16s}).
+     152, True, None),
+    # 132 = 127 (qwen4_router_gemv_topk10_e512_m{1,4}, qwen4_gdn_core_m4{,_bf16s}) + 5 (qwen4_ep_* pure EP).
     ("qwen4_ops_decode128", "qwen4_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_OPS_DECODE128_ONLY",
-     127, False, (
+     132, False, (
          "qwen4_embed_", "qwen4_hc_combine", "qwen4_hc_silu", "qwen4_hc_up_gate",
          "qwen4_hc_comb_norm_", "qwen4_hc_down_silu_", "qwen4_hc_up_mix_", "qwen4_hc_lr_actq8", "qwen4_hc_down_i8_vnni_dec", "qwen4_hc_up_i8_vnni_dec", "qwen4_lm_head_actq8", "qwen4_lm_head_i8_vnni_dpas",
          "qwen4_bf16_gemv", "qwen4_ple_",
@@ -134,7 +136,7 @@ TARGETS = [
          "qwen4_qsa_topk512", "qwen4_qsa_sparse_attn_stage1", "qwen4_router_",
          "qwen4_qkv_gate_norm_rope_store_i8", "qwen4_qkv_gate_norm_mrope_store_i8",
          "qwen4_attn_gqa_i8_d256", "qwen4_qsa_sparse_attn_stage1_i8",
-         "qwen4_moe_reduce", "qwen4_mtp_", "qwen4_bf16_to_f32", "qwen4_lm_head_i8_", "qwen4_tp_",
+         "qwen4_moe_reduce", "qwen4_mtp_", "qwen4_bf16_to_f32", "qwen4_lm_head_i8_", "qwen4_tp_", "qwen4_ep_",
          "qwen4_topk64_", "qwen4_actq8_rows", "qwen4_i8_vnni_dpas_m8",
          "qwen4_x4_bf16_dpas_", "qwen4_gdn_step_m8", "qwen4_gdn_conv_silu_m8", "qwen4_gdn_decode_core_m1",
          "qwen4_gdn_core_m4", "qwen4_gdn_core_m8", "qwen4_ue_",

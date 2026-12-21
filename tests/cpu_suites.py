@@ -117,6 +117,7 @@ SUITES = [
     cpp("test_qwen38_flashnext_v014_cpu", flags=PTHREAD),
     cpp("test_qwen4_dense_mlp_cpu"),
     cpp("test_qwen4_dflash2_tp_cpu"),
+    cpp("test_qwen4_ep_and_pp_mtp_cpu"),
     cpp("test_qwen4_exl3_cpu", flags=PTHREAD),
     cpp("test_qwen4_exl3_pp_census_cpu"),
     cpp("test_qwen4_exl3_ple_iouring_cpu", srcs=["src/safetensors.cpp"],

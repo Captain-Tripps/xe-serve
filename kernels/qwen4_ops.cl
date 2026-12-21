@@ -4450,7 +4450,7 @@ kernel void qwen4_hc_comb_norm_actq8_inj_ar_bf16(
             if (src == rank) continue;
             uint spins = 0u;
             while ((int)(atomic_load_explicit(&mf[src], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
-                if (++spins > 2097152u) { err_flag[0] = 1u; bail = 1; break; }
+                if (++spins > 0x3FFFFFFFu) { err_flag[0] = 1u; bail = 1; break; }
             }
         }
         ar_bail = bail;
@@ -4818,7 +4818,7 @@ kernel void qwen4_tp_ar_small_rows_bf16(
             if (src == rank) continue;
             uint spins = 0u;
             while ((int)(atomic_load_explicit(&mf[src], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
-                if (++spins > 2097152u) { err_flag[0] = 1u; bail = 1; break; }
+                if (++spins > 0x3FFFFFFFu) { err_flag[0] = 1u; bail = 1; break; }
             }
         }
         bail_slm = bail;
@@ -4903,7 +4903,7 @@ kernel void qwen4_tp_ar_small_bf16(
             if (src == rank) continue;
             uint spins = 0u;
             while ((int)(atomic_load_explicit(&mf[src], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
-                if (++spins > 2097152u) {
+                if (++spins > 0x3FFFFFFFu) {
                     err_flag[0] = 1u;
                     break;
                 }
@@ -4986,7 +4986,7 @@ kernel void qwen4_tp_barrier_peer(
         if (src == rank) continue;
         uint spins = 0u;
         while ((int)(atomic_load_explicit(&mf[src], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
-            if (++spins > 2097152u) {
+            if (++spins > 0x3FFFFFFFu) {
                 err_flag[0] = 1u;
                 return;
             }
@@ -11756,7 +11756,7 @@ inline void q4_tp_host_signal_and_wait(
             for (;;) {
                 atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
                 if ((int)(pf[0] - ep) >= 0) break;
-                if (++spins > 2097152u) {
+                if (++spins > 0x3FFFFFFFu) {
                     err_flag[0] = 1u;
                     bail = 1;
                     break;
@@ -12091,7 +12091,7 @@ kernel void qwen4_tp_barrier_host(
         for (;;) {
             atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
             if ((int)(pf[0] - ep) >= 0) break;
-            if (++spins > 2097152u) {
+            if (++spins > 0x3FFFFFFFu) {
                 err_flag[0] = 1u;
                 return;
             }
@@ -13735,7 +13735,7 @@ kernel void qwen4_hc_comb_norm_inj_ar_host_bf16(
                 for (;;) {
                     atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
                     if ((int)(pf[0] - ep) >= 0) break;
-                    if (++spins > 2097152u) {
+                    if (++spins > 0x3FFFFFFFu) {
                         err_flag[0] = 1u;
                         bail = 1;
                         break;
@@ -14893,3 +14893,180 @@ DEFINE_Q4_GDN_CORE_M4(qwen4_gdn_core_m4_bf16s, ushort, 1)
 #undef DEFINE_Q4_GDN_CORE_M4
 
 #endif // QWEN4_OPS_DECODE128_ONLY
+
+// =========================================================================
+// Pure Expert Parallelism (--ep 2) helpers for Qwen4 (qwen4_exp / qwen4_moe)
+// Compiled into both qwen4_ops (256-GRF) and qwen4_ops_decode128 (128-GRF).
+// =========================================================================
+
+// Map global routed expert IDs [0, E) to dense local IDs [0, E_local) for rank `ep_rank`
+// (`e % ep_size == ep_rank ? e / ep_size : -1`). Grid: (ceil(P / 256), 1, 1), Local: (256, 1, 1).
+kernel void qwen4_ep_mask_ids_i32(
+    global const int* restrict src_ids, // [P] global expert IDs
+    global int*       restrict dst_ids, // [P] local expert IDs or -1
+    const int P,
+    const int ep_rank,
+    const int ep_size
+) {
+    const int i = (int)get_global_id(0);
+    if (i >= P) return;
+    const int e = src_ids[i];
+    dst_ids[i] = (e >= 0 && (e % ep_size) == ep_rank) ? (e / ep_size) : -1;
+}
+
+// Exact 0-ULP EP=2 routed-expert BF16 row exchange for decode / verify (M <= 16).
+// Each rank pushes its owned rows p ((orig_ids[p] & 1) == rank) to the peer's recv slot,
+// executes a cross-GPU barrier with widened 0x3FFFFFFFu spin cap, then pulls peer-owned rows
+// into exp_out[p]. Both ranks then run the exact 1-GPU qwen4_moe_reduce_add_shared_bf16 kernel.
+// Grid: (M, 1, 1), Local: (256, 1, 1). M <= 16 guarantees co-residency on every Battlemage SKU.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_ep_exch_rows_bf16(
+    global ushort*      restrict exp_out,         // [M * top_k, H] BF16 (in-place)
+    global const int*   restrict orig_ids,        // [M * top_k] global expert IDs
+    global const ulong* restrict peer_bufs,       // [2] device pointers to 2-slot recv buffers
+    global const ulong* restrict peer_flags,      // [2] device pointers to uint[2] flags
+    global uint*        restrict sync,            // [0] epoch, [8] arrival counter, [16] error flag
+    const int rank,
+    const int top_k,
+    const int H,
+    const int slot_stride_u16
+) {
+    const int m    = (int)get_group_id(0);
+    const int lid  = (int)get_local_id(0);
+    const int peer = 1 - rank;
+    local uint ep_slm;
+    local int  bail_slm;
+    if (lid == 0) ep_slm = sync[0] + 1u;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint ep = ep_slm;
+    const uint slot = ep & 1u;
+    const long slot_off = (long)slot * (long)slot_stride_u16;
+    const int n_vec = H >> 3; // uint4 = 8 BF16
+    const int p_base = m * top_k;
+    global ushort* peer_recv = (global ushort*)(uintptr_t)peer_bufs[peer];
+    global const ushort* my_recv = (global const ushort*)(uintptr_t)peer_bufs[rank];
+
+    // 1. Push owned rows of token m to peer's recv buffer at the exact same pair index p.
+    for (int k = 0; k < top_k; ++k) {
+        const int p = p_base + k;
+        const int e = orig_ids[p];
+        if (e >= 0 && (e & 1) == rank) {
+            const long row_off = (long)p * (long)H;
+            global const uint4* src_v = (global const uint4*)(exp_out + row_off);
+            global uint4* dst_v = (global uint4*)(peer_recv + slot_off + row_off);
+            for (int v = lid; v < n_vec; v += 256) dst_v[v] = src_v[v];
+        }
+    }
+
+    // 2. Release peer stores across all SVM devices and wait on peer epoch (widened 0x3FFFFFFFu cap).
+    work_group_barrier(CLK_GLOBAL_MEM_FENCE, memory_scope_all_svm_devices);
+    if (lid == 0) {
+        volatile global atomic_uint* cnt = (volatile global atomic_uint*)(sync + 8);
+        const uint old = atomic_fetch_add_explicit(cnt, 1u, memory_order_acq_rel, memory_scope_device);
+        if ((int)old == (int)get_num_groups(0) - 1) {
+            atomic_store_explicit(cnt, 0u, memory_order_relaxed, memory_scope_device);
+            sync[0] = ep;
+            atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acq_rel, memory_scope_all_svm_devices);
+            volatile global atomic_uint* pf = (volatile global atomic_uint*)(uintptr_t)peer_flags[peer];
+            atomic_store_explicit(&pf[rank], ep, memory_order_release, memory_scope_all_svm_devices);
+        }
+        volatile global atomic_uint* mf = (volatile global atomic_uint*)(uintptr_t)peer_flags[rank];
+        int bail = 0;
+        uint spins = 0u;
+        while ((int)(atomic_load_explicit(&mf[peer], memory_order_acquire, memory_scope_all_svm_devices) - ep) < 0) {
+            if (++spins > 0x3FFFFFFFu) { sync[16] = 1u; bail = 1; break; }
+        }
+        bail_slm = bail;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (bail_slm) return;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+
+    // 3. Pull peer-owned rows of token m from local recv buffer into exp_out[p].
+    for (int k = 0; k < top_k; ++k) {
+        const int p = p_base + k;
+        const int e = orig_ids[p];
+        if (e >= 0 && (e & 1) != rank) {
+            const long row_off = (long)p * (long)H;
+            global const uint4* src_v = (global const uint4*)(my_recv + slot_off + row_off);
+            global uint4* dst_v = (global uint4*)(exp_out + row_off);
+            for (int v = lid; v < n_vec; v += 256) dst_v[v] = src_v[v];
+        }
+    }
+}
+
+// Local EP routed-MoE partial in FP32 (unsorted pair order, prefill M > 16).
+// Grid: (ceil(H / 256), M, 1), Local: (256, 1, 1).
+kernel void qwen4_ep_reduce_routed_f32(
+    global const ushort* restrict routed_out, // [M * top_k, H] BF16
+    global const int*    restrict orig_ids,   // [M * top_k] global expert IDs
+    global const float*  restrict topk_w,     // [M, top_k] FP32
+    global float*        restrict out_f32,    // [M, H] FP32
+    const int H,
+    const int top_k,
+    const int ep_rank,
+    const int ep_size
+) {
+    const int col = (int)get_global_id(0);
+    const int m   = (int)get_group_id(1);
+    if (col >= H) return;
+    const long tk_base = (long)m * top_k;
+    float acc = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        const int e = orig_ids[tk_base + k];
+        if (e >= 0 && (e % ep_size) == ep_rank) {
+            const float w = topk_w[tk_base + k];
+            const float y = bf16_to_f32(routed_out[(tk_base + k) * (long)H + col]);
+            acc = fma(w, y, acc);
+        }
+    }
+    out_f32[(long)m * (long)H + col] = acc;
+}
+
+// Local EP routed-MoE partial in FP32 (sorted inv_perm order, prefill M > 16).
+// Grid: (ceil(H / 256), M, 1), Local: (256, 1, 1).
+kernel void qwen4_ep_reduce_routed_inv_f32(
+    global const ushort* restrict routed_out, // [P, H] BF16 sorted by expert
+    global const int*    restrict inv_perm,   // [M, top_k] -> sorted row in [0, P)
+    global const int*    restrict orig_ids,   // [M * top_k] global expert IDs
+    global const float*  restrict topk_w,     // [M, top_k] FP32
+    global float*        restrict out_f32,    // [M, H] FP32
+    const int H,
+    const int top_k,
+    const int ep_rank,
+    const int ep_size
+) {
+    const int col = (int)get_global_id(0);
+    const int m   = (int)get_group_id(1);
+    if (col >= H) return;
+    const long tk_base = (long)m * top_k;
+    float acc = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        const int e = orig_ids[tk_base + k];
+        if (e >= 0 && (e % ep_size) == ep_rank) {
+            const int sr = inv_perm[tk_base + k];
+            const float w = topk_w[tk_base + k];
+            const float y = bf16_to_f32(routed_out[(long)sr * (long)H + col]);
+            acc = fma(w, y, acc);
+        }
+    }
+    out_f32[(long)m * (long)H + col] = acc;
+}
+
+// Add replicated gated shared expert once to the AllReduced FP32 routed partial and round to BF16.
+// Grid: (ceil(H / 256), M, 1), Local: (256, 1, 1).
+kernel void qwen4_ep_finish_shared_bf16(
+    global const float*  restrict routed_f32, // [M, H] FP32
+    global const ushort* restrict shared_out, // [M, H] BF16
+    global const float*  restrict sh_gate,    // [M] FP32
+    global ushort*       restrict out_bf16,   // [M, H] BF16
+    const int M,
+    const int H
+) {
+    const int col = (int)get_global_id(0);
+    const int m   = (int)get_group_id(1);
+    if (m >= M || col >= H) return;
+    const long idx = (long)m * (long)H + col;
+    const float val = fma(sh_gate[m], bf16_to_f32(shared_out[idx]), routed_f32[idx]);
+    out_bf16[idx] = f32_to_bf16(val);
+}

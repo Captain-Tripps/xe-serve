@@ -6248,6 +6248,11 @@ static uint64_t graph_records(const xe2::Qwen4PPGroup& g) {
     for (const auto& l : g.l0s_) n += l->records_;
     return n;
 }
+static uint64_t graph_records(const xe2::Qwen4EPGroup& g) {
+    uint64_t n = 0;
+    for (const auto& l : g.l0s_) n += l->records_;
+    return n;
+}
 
 // DFlash-2 block drafting for Qwen4 (RadixArk/Qwen4-35B-A3B-Dflash2). Each step: the drafter proposes K tokens
 // after cur_tok, one M=1+K target pass verifies them, commit_verify keeps the accepted prefix (GDN state, conv and
@@ -10307,10 +10312,20 @@ static int run_main(int argc, char** original_argv) {
         }
     }
     if (ep_size > 1) {
-        if (!dsv41_type && !glm5_type && !nemochonk_type) {
-            throw std::runtime_error("Fail-closed: --ep 2 is supported on DeepSeek-V4.1, GLM-5.3, and NemoChonk only (got model_type=" + model_type + ")");
+        const bool qwen4_ep_ok = qwen4_moe_type && !qwen4_dense_type;
+        if (!dsv41_type && !glm5_type && !nemochonk_type && !qwen4_ep_ok) {
+            throw std::runtime_error("Fail-closed: --ep 2 is supported on DeepSeek-V4.1, GLM-5.3, NemoChonk, and Qwen4 MoE only (got model_type=" + model_type + ")");
         }
         if (!pp_split_arg.empty()) throw std::runtime_error("Fail-closed: --ep 2 cannot combine with --pp-split");
+        if (qwen4_ep_ok) {
+            if (moe_cache.enabled) throw std::runtime_error("Fail-closed: Qwen4 --ep 2 does not yet support --moe-cache-slots");
+            if (want_loop) throw std::runtime_error("Fail-closed: Qwen4 --ep 2 cannot combine with --loop");
+            const char* ep_lora = std::getenv("XE_LORA");
+            if (ep_lora && ep_lora[0] != '\0') throw std::runtime_error("Fail-closed: Qwen4 --ep 2 cannot combine with --lora");
+            if (want_dflash) throw std::runtime_error("Fail-closed: Qwen4 --ep 2 cannot combine with --dflash");
+            if (solospec_flag || (solospec_k_set && solospec_k > 0)) throw std::runtime_error("Fail-closed: Qwen4 --ep 2 cannot combine with --solospec");
+            if (max_concurrent > 1) throw std::runtime_error("Fail-closed: Qwen4 --ep 2 supports --max-concurrent 1 only");
+        }
         if (device_set && devices_csv.empty()) {
             throw std::runtime_error("Fail-closed: --ep 2 runs on two GPUs; pass --devices <a,b> instead of --device");
         }
@@ -10841,8 +10856,12 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "Error: --mtp-weights and --dflash/--dflash2 cannot be combined\n");
             return 1;
         }
-        if (pp_size > 1 && !glm5_type) {  // GLM-5.3 loads the block on its last pipeline stage
+        if (pp_size > 1 && !glm5_type && !qwen4_moe_type) {  // GLM-5.3 and Qwen4 load the block on the final pipeline stage
             std::fprintf(stderr, "Error: --mtp-weights cannot combine with --pp > 1\n");
+            return 1;
+        }
+        if (ep_size > 1 && qwen4_moe_type) {
+            std::fprintf(stderr, "Error: --mtp-weights cannot combine with --ep > 1 on Qwen4 MoE\n");
             return 1;
         }
     }
@@ -12346,6 +12365,25 @@ static int run_main(int argc, char** original_argv) {
         return serve_qwen4_group(tp_engine, chunk, "TP", tp_size);
     }
 
+    if (ep_size > 1 && qwen4_moe_type) {
+        if (qwen4_dense_type) {
+            throw std::runtime_error("Fail-closed: --ep 2 requires routed MoE experts (got dense Qwen4 model_type=" + model_type + ")");
+        }
+        if (kv_dtype_str != "bf16") {
+            std::fprintf(stderr, "Qwen4 MoE engine supports --kv-dtype bf16 only\n");
+            return 1;
+        }
+        std::vector<int> dev_list = selected;
+        if ((int)dev_list.size() != ep_size) throw std::runtime_error("--devices count must match --ep " + std::to_string(ep_size));
+        int chunk = (prefill_chunk > 0) ? prefill_chunk : ((max_seq >= 2048) ? 2048 : 1024);
+        const bool kv_unified = (kv_unified_flag == 1);
+        const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
+        const int req_decode_batch = std::clamp(std::max(8, max_concurrent), 8, std::min(32, chunk));
+        xe2::Qwen4EPGroup ep_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_quant,
+                                    kv_unified, kv_pool_bytes, req_decode_batch);
+        return serve_qwen4_group(ep_engine, chunk, "EP", ep_size);
+    }
+
     if (pp_size > 1) {
         if (!qwen4_moe_type) {
             std::fprintf(stderr, "Error: --pp > 1 is currently supported on Qwen4 MoE model types (got %s)\n", model_type.c_str());
@@ -12356,7 +12394,6 @@ static int run_main(int argc, char** original_argv) {
             return 1;
         }
         if (!dflash_dir.empty()) throw std::runtime_error("--pp > 1 cannot combine with --dflash: speculative verify needs one engine");
-        if (mtp_k > 0) throw std::runtime_error("--pp > 1 cannot combine with --mtp-k > 0: the MTP head needs the embedding and the last hidden state on one GPU");
         if (q4_solospec_k > 0) throw std::runtime_error("--pp > 1 cannot combine with --solospec: speculative verify needs one engine");
         std::vector<int> dev_list = selected;
         if ((int)dev_list.size() != pp_size) throw std::runtime_error("--devices count must match --pp " + std::to_string(pp_size));
@@ -12367,6 +12404,11 @@ static int run_main(int argc, char** original_argv) {
         const int req_decode_batch = std::clamp(std::max(8, max_concurrent), 8, std::min(32, chunk));
         xe2::Qwen4PPGroup pp_engine(dev_list, force_spirv, kernel_dir, model_dir, ngram_table_path, max_seq, chunk, kv_layout,
                                     pp_split, moe_cache, kv_unified, kv_pool_bytes, req_decode_batch);
+        if (mtp_k > 0 && !pp_engine.cfg_.has_mtp) {
+            throw std::runtime_error("Fail-closed: --pp " + std::to_string(pp_size) +
+                                     " --mtp-k " + std::to_string(mtp_k) +
+                                     " requires embedded MTP weights or --mtp-weights on the final stage");
+        }
         return serve_qwen4_group(pp_engine, chunk, "PP", pp_size);
     }
 
