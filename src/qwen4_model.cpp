@@ -11,6 +11,7 @@
 #include "qwen4_i8_tiers.hpp"
 #include "qwen4_lora.hpp"
 #include "qwen4_adaptive_k.hpp"
+#include "qwen4_exl3_bcs_coalesce.hpp"
 #include "qwen4_exl3_mtp.hpp"
 #include <algorithm>
 #include <atomic>
@@ -9370,6 +9371,62 @@ void Qwen4Engine::init_moe_cache() {
     moe_init_src_.assign(n_layers, {});
     const bool want_cpu_cold = (moe_cpu_cold_cfg_.mode != CpuColdMoeMode::Off);
     if (exl3_moe) {
+        const bool want_pack_coalesce = q4_exl3_coalesce_bcs_enabled(std::getenv("XE_NO_COALESCE_BCS_H2D"));
+        auto try_enable_pack_coalesce = [&](bool for_full_mirror) -> bool {
+            if (!want_pack_coalesce) return false;
+            size_t max_span = 0;
+            uint64_t packed_total = 0;
+            for (int l = 0; l < n_layers; ++l) {
+                const auto& lay = exl3_layouts[(size_t)l];
+                const size_t sp = q4_exl3_packed_span_bytes(lay);
+                max_span = std::max(max_span, sp);
+                const uint64_t lbytes = (uint64_t)E * (uint64_t)lay.rec_bytes;
+                if (for_full_mirror && lbytes > kMoeMaxHostChunkBytes) return false;
+                packed_total += lbytes;
+            }
+            if (for_full_mirror && mem_avail < packed_total + 4 * GiB) return false;
+            const size_t pack_slot = moe_align_up(max_span);
+            const size_t need_1 = (size_t)moe_wave_ * pack_slot;
+            const int lanes = 1; // decode-only staging (prefill keeps direct BCS/BCS1 H2D with zero lookahead cap)
+            const size_t stage_bytes = need_1;
+            if (free_bytes <= need_1 + (64ULL << 20)) return false;
+            const uint64_t new_free = free_bytes - stage_bytes;
+            const double new_n_real = (double)new_free / (double)bytes_per_expert_all_layers;
+            std::vector<int> adj_S;
+            if (N == 0) {
+                adj_S.resize(groups.size());
+                for (size_t c = 0; c < groups.size(); ++c) {
+                    const int Lc = (int)groups[c].size();
+                    adj_S[c] = (int)std::floor(new_n_real * (double)Lc);
+                    if (l0_.max_alloc_bytes_ > 0) {
+                        uint64_t cap = UINT64_MAX;
+                        for (const auto& t : plan[groups[c][0]]) cap = std::min<uint64_t>(cap, l0_.max_alloc_bytes_ / t.per_expert);
+                        if ((uint64_t)adj_S[c] > cap) adj_S[c] = (int)cap;
+                    }
+                    try {
+                        const int prob = qwen4_prob_slots(Lc, adj_S[c], moe_wave_, global, moe_prefill_stream_);
+                        MoeResidency probe(Lc, E, adj_S[c], moe_wave_, global, -1, rrip, prob, moe_prefill_stream_, moe_prefill_stream_ ? 2 : 0);
+                    } catch (...) {
+                        return false;
+                    }
+                }
+                S_cls = std::move(adj_S);
+            }
+            free_bytes = new_free;
+            exl3_raw_slot_bytes_ = pack_slot;
+            exl3_raw_stage_slots_ = moe_wave_;
+            exl3_raw_lanes_ = lanes;
+            exl3_raw_stage_bytes_ = stage_bytes;
+            d_exl3_raw_stage_ = l0_.alloc_device(stage_bytes, 4096);
+            exl3_raw_layouts_ = exl3_layouts;
+            exl3_pack_coalesce_ = true;
+            std::fprintf(stderr,
+                "[moe-cache] EXL3 coalesced BCS H2D ON (9 -> 1 copy cmd/miss, %d lane%s x %d slots = %.1f MiB stage; rollback: XE_NO_COALESCE_BCS_H2D=1)\n",
+                lanes, lanes == 1 ? "" : "s", moe_wave_, (double)stage_bytes / 1048576.0);
+            return true;
+        };
+        const bool packed_mirror_on = full_mirror && try_enable_pack_coalesce(true);
+        if (packed_mirror_on) moe_host_packed_.assign((size_t)n_layers, nullptr);
         Exl3LayerPrefetcher mirror_prefetch;
         if (full_mirror && n_layers > 0) mirror_prefetch.start(st, L0);
         for (int l = 0; l < n_layers; ++l) {
@@ -9381,7 +9438,14 @@ void Qwen4Engine::init_moe_cache() {
             for (const auto& t : plan[l]) {
                 moe_tensors_[l].push_back({t.dev, t.per_expert});
             }
-            if (full_mirror) {
+            if (packed_mirror_on) {
+                const size_t nbytes = (size_t)E * exl3_layouts[(size_t)l].rec_bytes;
+                uint8_t* rec_host = static_cast<uint8_t*>(
+                    want_cpu_cold ? l0_.alloc_host_cached(nbytes, 4096) : l0_.alloc_host(nbytes, 4096));
+                moe_host_packed_[(size_t)l] = rec_host;
+                moe_pinned_bytes_ += nbytes;
+                exl3_repack_moe_layer_into_records(st, L0 + l, exl3_layouts[(size_t)l], E, rec_host);
+            } else if (full_mirror) {
                 uint8_t* dst_ptrs[kExl3MoeTensorsPerLayer]{};
                 for (int ti = 0; ti < kExl3MoeTensorsPerLayer; ++ti) {
                     const size_t nbytes = (size_t)E * plan[l][(size_t)ti].per_expert;
@@ -9637,6 +9701,7 @@ void Qwen4Engine::init_moe_cache() {
                     moe_ext_->io_uring_req, avoid_gtt_direct);
                 if (moe_tier_->slot_bytes() != slot_bytes) throw std::logic_error("init_moe_cache: EXL3 slot_bytes mismatch");
                 moe_pinned_bytes_ += (uint64_t)(host_slots + ring_slots) * slot_bytes;
+                (void)try_enable_pack_coalesce(false);
             }
         }
     } else {
@@ -10067,6 +10132,16 @@ void Qwen4Engine::moe_kv_lend_reclaim(uint64_t need_chunks) {
 // Uploads one expert (local layer `l`, expert `e`) into VRAM slot `dst_slot` during init_moe_cache().
 // Supports both mapped/pinned moe_init_src_ and EXL3 Tier-3 XEPK backing file (synchronizes before reusing `stage_buf`).
 void Qwen4Engine::moe_h2d_init_expert(const MoeClass& mc, int l, int e, int dst_slot, std::vector<uint8_t>& stage_buf) {
+    if (!moe_host_packed_.empty() && moe_host_packed_[(size_t)l] != nullptr) {
+        const auto& lay = exl3_raw_layouts_[(size_t)l];
+        const uint8_t* rec = moe_host_packed_[(size_t)l] + (size_t)e * lay.rec_bytes;
+        for (size_t t = 0; t < mc.tensors.size(); ++t) {
+            const auto& ct = mc.tensors[t];
+            l0_.h2d(static_cast<uint8_t*>(ct.dev) + (size_t)dst_slot * ct.per_expert,
+                    rec + lay.sub_off[t], ct.per_expert);
+        }
+        return;
+    }
     if (exl3_raw_repack_ && moe_init_src_[(size_t)l].empty()) {
         const auto& lay = exl3_raw_layouts_[(size_t)l];
         const auto& desc = exl3_raw_descs_[(size_t)l][(size_t)e];
@@ -10305,51 +10380,61 @@ struct TierDrainGuard {
 
 // Queues the copies of one expert load. `signal`, when non-null, is attached to that expert's final tensor copy.
 void Qwen4Engine::moe_cache_issue_one_load(MoeClass& mc, const MoeLoad& ld, size_t load_idx, bool via_bcs, bool prefill,
-                                           ze_event_handle_t signal, const uint8_t* const* src_tbl, int raw_lane) {
+                                           ze_event_handle_t signal, const uint8_t* const* src_tbl, int raw_lane,
+                                           bool allow_pack_stage) {
     if (moe_tier_ && !src_tbl) throw std::logic_error("moe_cache_issue_one_load: capped host RAM needs tier sources (no full mirror to read)");
     const int E = cfg_.num_experts;
     const size_t T = mc.tensors.size();
     const int local = ld.key / E, e = ld.key % E;
+    const int layer = mc.layers[(size_t)local];
     if (exl3_raw_repack_) {
         if (load_idx >= (size_t)exl3_raw_stage_slots_) {
             throw std::runtime_error("Fail-closed: raw EXL3 load_idx exceeds stage capacity");
         }
-        const int layer = mc.layers[(size_t)local];
         const auto& lay = exl3_raw_layouts_[(size_t)layer];
         const auto& desc = exl3_raw_descs_[(size_t)layer][(size_t)e];
         uint8_t* dst_base = static_cast<uint8_t*>(d_exl3_raw_stage_) +
                             ((size_t)raw_lane * (size_t)exl3_raw_stage_slots_ + load_idx) * exl3_raw_slot_bytes_;
         const uint8_t* src_base = src_tbl[load_idx];
-        if (desc.contiguous) {
-            // Strip any O_DIRECT skew (including odd safetensors header byte) on H2D so dst_base starts at
-            // byte 0 of span_off (4 KiB-aligned on GPU, all relative part offsets even).
-            const size_t skew = static_cast<size_t>(desc.span_off % kQ4Exl3RawAlign);
-            const size_t bytes = (size_t)desc.span_bytes + kQ4Exl3RawTailPad;
-            if (via_bcs) l0_.h2d_bcs(dst_base, src_base + skew, bytes, signal);
-            else l0_.h2d(dst_base, src_base + skew, bytes);
-            moe_stats_.bytes_h2d += bytes;
+        const auto cmds = q4_exl3_plan_raw_bcs_copies(lay, desc);
+        for (size_t ci = 0; ci < cmds.size(); ++ci) {
+            const auto& c = cmds[ci];
+            ze_event_handle_t sig = (ci + 1 == cmds.size()) ? signal : nullptr;
+            if (via_bcs) l0_.h2d_bcs(dst_base + c.dst_off, src_base + c.src_off, c.bytes, sig);
+            else l0_.h2d(dst_base + c.dst_off, src_base + c.src_off, c.bytes);
+            moe_stats_.bytes_h2d += c.bytes;
             ++moe_stats_.copy_cmds;
-            if (prefill) moe_stats_.bytes_h2d_pre += bytes;
-        } else {
-            size_t roff = 0;
-            for (int t = 0; t < kExl3MoeTensorsPerLayer; ++t) {
-                const size_t skew = static_cast<size_t>(desc.part_off[(size_t)t] % kQ4Exl3RawAlign);
-                const size_t nb = lay.tensor_bytes[(size_t)t];
-                ze_event_handle_t sig = (t + 1 == kExl3MoeTensorsPerLayer) ? signal : nullptr;
-                if (via_bcs) l0_.h2d_bcs(dst_base + lay.sub_off[(size_t)t], src_base + roff + skew, nb, sig);
-                else l0_.h2d(dst_base + lay.sub_off[(size_t)t], src_base + roff + skew, nb);
-                roff += q4_align_up_sz(skew + nb + kQ4Exl3RawTailPad, kQ4Exl3RawAlign);
-                moe_stats_.bytes_h2d += nb;
-                ++moe_stats_.copy_cmds;
-                if (prefill) moe_stats_.bytes_h2d_pre += nb;
-            }
+            if (prefill) moe_stats_.bytes_h2d_pre += c.bytes;
         }
         return;
+    }
+    const bool has_packed_mirror = !moe_host_packed_.empty() && moe_host_packed_[(size_t)layer] != nullptr;
+    if (exl3_pack_coalesce_ && allow_pack_stage && (src_tbl != nullptr || has_packed_mirror)) {
+        const auto& lay = exl3_raw_layouts_[(size_t)layer];
+        const uint8_t* const* ptrs = src_tbl ? (src_tbl + load_idx * T) : nullptr;
+        const auto cmds = q4_exl3_plan_packed_bcs_copies(lay, ptrs, T, /*coalesce_enabled=*/true);
+        if (cmds.size() == 1 && cmds[0].to_stage) {
+            if (load_idx >= (size_t)exl3_raw_stage_slots_) {
+                throw std::runtime_error("Fail-closed: coalesced EXL3 load_idx exceeds stage capacity");
+            }
+            const uint8_t* src_base = ptrs ? ptrs[0] : (moe_host_packed_[(size_t)layer] + (size_t)e * lay.rec_bytes);
+            uint8_t* dst_base = static_cast<uint8_t*>(d_exl3_raw_stage_) +
+                                ((size_t)raw_lane * (size_t)exl3_raw_stage_slots_ + load_idx) * exl3_raw_slot_bytes_;
+            if (via_bcs) l0_.h2d_bcs(dst_base, src_base, cmds[0].bytes, signal);
+            else l0_.h2d(dst_base, src_base, cmds[0].bytes);
+            moe_stats_.bytes_h2d += cmds[0].bytes;
+            ++moe_stats_.copy_cmds;
+            if (prefill) moe_stats_.bytes_h2d_pre += cmds[0].bytes;
+            return;
+        }
     }
     for (size_t t = 0; t < T; ++t) {
         const auto& ct = mc.tensors[t];
         void* dst = static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert;
-        const void* src = src_tbl ? src_tbl[load_idx * T + t] : moe_host_[mc.layers[local]][t] + (size_t)e * ct.per_expert;
+        const void* src = src_tbl ? src_tbl[load_idx * T + t]
+                                  : (has_packed_mirror
+                                         ? moe_host_packed_[(size_t)layer] + (size_t)e * exl3_raw_layouts_[(size_t)layer].rec_bytes + exl3_raw_layouts_[(size_t)layer].sub_off[t]
+                                         : moe_host_[layer][t] + (size_t)e * ct.per_expert);
         ze_event_handle_t sig = (t + 1 == T) ? signal : nullptr;
         if (via_bcs) l0_.h2d_bcs(dst, src, ct.per_expert, sig);
         else l0_.h2d(dst, src, ct.per_expert);
@@ -10361,11 +10446,13 @@ void Qwen4Engine::moe_cache_issue_one_load(MoeClass& mc, const MoeLoad& ld, size
 
 // Queues the copies of `loads`. via_bcs: on the copy engine, the last copy signals `signal`. Otherwise on the compute list.
 void Qwen4Engine::moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill,
-                                        ze_event_handle_t signal, const uint8_t* const* src_tbl, int raw_lane) {
+                                        ze_event_handle_t signal, const uint8_t* const* src_tbl, int raw_lane,
+                                        bool allow_pack_stage) {
     if (loads.empty()) return;
     if (moe_tier_ && !src_tbl) throw std::logic_error("moe_cache_issue_loads: capped host RAM needs tier sources (no full mirror to read)");
     for (size_t i = 0; i < loads.size(); ++i) {
-        moe_cache_issue_one_load(mc, loads[i], i, via_bcs, prefill, (i + 1 == loads.size()) ? signal : nullptr, src_tbl, raw_lane);
+        moe_cache_issue_one_load(mc, loads[i], i, via_bcs, prefill, (i + 1 == loads.size()) ? signal : nullptr,
+                                 src_tbl, raw_lane, allow_pack_stage);
     }
 }
 
@@ -10378,8 +10465,31 @@ void Qwen4Engine::moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<M
     ze_event_handle_t ev_sig = (via_bcs && signal_last) ? moe_ev_load(l0_, 0) : nullptr;
     if (ev_sig) l0_.event_host_reset(ev_sig);
     if (!moe_tier_) {
-        moe_cache_issue_loads(mc, loads, via_bcs, false, ev_sig, nullptr);
+        const bool use_pack_stage = exl3_pack_coalesce_ && signal_last;
+        const int E = cfg_.num_experts;
+        const int layer = mc.layers[(size_t)(loads[0].key / E)];
+        if (use_pack_stage && loads.size() > (size_t)exl3_raw_stage_slots_) {
+            for (size_t off = 0; off < loads.size(); off += (size_t)exl3_raw_stage_slots_) {
+                const size_t cn = std::min<size_t>((size_t)exl3_raw_stage_slots_, loads.size() - off);
+                for (size_t i = 0; i < cn; ++i) {
+                    moe_cache_issue_one_load(mc, loads[off + i], i, false, false, nullptr, nullptr, 0, true);
+                }
+                moe_repack_raw_loads(mc, layer, loads, 0, off, cn);
+                l0_.sync();
+            }
+            moe_loads_pending_ = false;
+            return;
+        }
+        moe_cache_issue_loads(mc, loads, via_bcs, false, ev_sig, nullptr, 0, use_pack_stage);
+        if (use_pack_stage && !via_bcs) {
+            moe_repack_raw_loads(mc, layer, loads, 0);
+        }
         moe_loads_pending_ = (via_bcs && signal_last);
+        if (use_pack_stage && via_bcs) {
+            moe_raw_pending_loads_ = loads;
+            moe_raw_pending_layer_ = layer;
+            moe_raw_pending_lane_ = 0;
+        }
         return;
     }
     const int E = cfg_.num_experts;
@@ -10439,27 +10549,32 @@ void Qwen4Engine::moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<M
                                  /*count_hits=*/!moe_step_is_verify_, excl, in_l1);
     TierDrainGuard drain_guard{*moe_tier_};
 
-    if (exl3_raw_repack_ && loads.size() > (size_t)exl3_raw_stage_slots_) {
-        // Rare large decode batch (> moe_wave_ misses): drain in stage-sized chunks so raw staging never overflows.
+    if ((exl3_raw_repack_ || exl3_pack_coalesce_) && loads.size() > (size_t)exl3_raw_stage_slots_) {
+        // Rare large decode batch (> moe_wave_ misses): drain in stage-sized chunks so staging never overflows.
         moe_tier_->run_decode_io(moe_io_plan_, 0, (int)loads.size());
         for (size_t off = 0; off < loads.size(); off += (size_t)exl3_raw_stage_slots_) {
             const size_t cn = std::min<size_t>((size_t)exl3_raw_stage_slots_, loads.size() - off);
             for (size_t i = 0; i < cn; ++i) {
-                moe_cache_issue_one_load(mc, loads[off + i], i, false, false, nullptr, moe_src_buf_.data() + off, 0);
+                moe_cache_issue_one_load(mc, loads[off + i], i, false, false, nullptr,
+                                         moe_src_buf_.data() + off * t_stride, 0, true);
             }
             for (size_t i = 0; i < cn; ++i) {
                 const auto& ld = loads[off + i];
-                const int e = ld.key % E;
                 const auto& lay = exl3_raw_layouts_[(size_t)layer];
-                const auto& desc = exl3_raw_descs_[(size_t)layer][(size_t)e];
-                const Dsv41Repack3 rp = q4_exl3_build_repack_args(lay, desc, exl3_raw_slot_bytes_);
                 const uint8_t* raw_src = static_cast<const uint8_t*>(d_exl3_raw_stage_) + i * exl3_raw_slot_bytes_;
-                l0_.launch(k_dsv41_repack_, dsv41_repack_groups(rp), 1u, 1u, 256u, 1u, 1u,
-                           raw_src, d_exl3_repack_stage_, rp);
+                const uint8_t* scatter_base = raw_src;
+                if (exl3_raw_repack_) {
+                    const int e = ld.key % E;
+                    const auto& desc = exl3_raw_descs_[(size_t)layer][(size_t)e];
+                    const Dsv41Repack3 rp = q4_exl3_build_repack_args(lay, desc, exl3_raw_slot_bytes_);
+                    l0_.launch(k_dsv41_repack_, dsv41_repack_groups(rp), 1u, 1u, 256u, 1u, 1u,
+                               raw_src, d_exl3_repack_stage_, rp);
+                    scatter_base = static_cast<const uint8_t*>(d_exl3_repack_stage_);
+                }
                 for (size_t t = 0; t < mc.tensors.size(); ++t) {
                     const auto& ct = mc.tensors[t];
                     l0_.d2d(static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert,
-                            static_cast<const uint8_t*>(d_exl3_repack_stage_) + lay.sub_off[t], ct.per_expert);
+                            scatter_base + lay.sub_off[t], ct.per_expert);
                 }
             }
             l0_.sync();
@@ -10500,8 +10615,8 @@ void Qwen4Engine::moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<M
 
     if (!via_bcs) {
         moe_tier_->run_decode_io(moe_io_plan_, 0, (int)loads.size());
-        moe_cache_issue_loads(mc, loads, false, false, nullptr, moe_src_buf_.data(), 0);
-        if (exl3_raw_repack_) moe_repack_raw_loads(mc, layer, loads, 0);
+        moe_cache_issue_loads(mc, loads, false, false, nullptr, moe_src_buf_.data(), 0, true);
+        if (exl3_raw_repack_ || exl3_pack_coalesce_) moe_repack_raw_loads(mc, layer, loads, 0);
         return;
     }
 
@@ -10560,14 +10675,14 @@ void Qwen4Engine::moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<M
     for (size_t h = 0; h < hits.size(); ++h) {
         const int idx = hits[h];
         ze_event_handle_t sig = (t3s.empty() && h + 1 == hits.size()) ? ev_sig : nullptr;
-        moe_cache_issue_one_load(mc, loads[(size_t)idx], (size_t)idx, true, false, sig, moe_src_buf_.data(), 0);
+        moe_cache_issue_one_load(mc, loads[(size_t)idx], (size_t)idx, true, false, sig, moe_src_buf_.data(), 0, signal_last);
     }
     if (uring_all) {
         moe_tier_->finish_io();
         for (size_t k = 0; k < t3s.size(); ++k) {
             const int idx = t3s[k];
             moe_cache_issue_one_load(mc, loads[(size_t)idx], (size_t)idx, true, false,
-                                     (k + 1 == t3s.size()) ? ev_sig : nullptr, moe_src_buf_.data(), 0);
+                                     (k + 1 == t3s.size()) ? ev_sig : nullptr, moe_src_buf_.data(), 0, signal_last);
         }
     } else {
         for (size_t k = 0; k < t3s.size(); ++k) {
@@ -10577,12 +10692,12 @@ void Qwen4Engine::moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<M
             }
             const int idx = t3s[k];
             moe_cache_issue_one_load(mc, loads[(size_t)idx], (size_t)idx, true, false,
-                                     (k + 1 == t3s.size()) ? ev_sig : nullptr, moe_src_buf_.data(), 0);
+                                     (k + 1 == t3s.size()) ? ev_sig : nullptr, moe_src_buf_.data(), 0, signal_last);
         }
     }
     if (!bcs1 && !demotes.empty()) issue_demote_drain(false);
     moe_loads_pending_ = signal_last;
-    if (exl3_raw_repack_ && signal_last) {
+    if ((exl3_raw_repack_ || exl3_pack_coalesce_) && signal_last) {
         moe_raw_pending_loads_ = loads;
         moe_raw_pending_layer_ = layer;
         moe_raw_pending_lane_ = 0;
@@ -10626,14 +10741,17 @@ void Qwen4Engine::moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const st
             if (use_bcs1_pre) l0_.bcs2_wait(moe_ev_done(l0_, fence)); else l0_.bcs_wait(moe_ev_done(l0_, fence));
         }
         if (use_bcs1_pre) {
+            const int E = cfg_.num_experts, T = (int)mc.tensors.size();
             for (size_t i = 0; i < loads.size(); ++i) {
-                const int E = cfg_.num_experts, T = (int)mc.tensors.size();
                 const int local = loads[i].key / E, e = loads[i].key % E;
+                const int ml = mc.layers[(size_t)local];
+                const bool packed = !moe_host_packed_.empty() && moe_host_packed_[(size_t)ml] != nullptr;
                 for (int t = 0; t < T; ++t) {
                     const auto& ct = mc.tensors[(size_t)t];
+                    const void* src = packed ? moe_host_packed_[(size_t)ml] + (size_t)e * exl3_raw_layouts_[(size_t)ml].rec_bytes + exl3_raw_layouts_[(size_t)ml].sub_off[(size_t)t]
+                                             : moe_host_[ml][(size_t)t] + (size_t)e * ct.per_expert;
                     ze_event_handle_t sig = (i + 1 == loads.size() && t + 1 == T) ? moe_ev_load(l0_, wave_idx) : nullptr;
-                    l0_.h2d_bcs2(static_cast<uint8_t*>(ct.dev) + (size_t)loads[i].slot * ct.per_expert,
-                                 moe_host_[mc.layers[(size_t)local]][(size_t)t] + (size_t)e * ct.per_expert, ct.per_expert, sig);
+                    l0_.h2d_bcs2(static_cast<uint8_t*>(ct.dev) + (size_t)loads[i].slot * ct.per_expert, src, ct.per_expert, sig);
                     moe_stats_.bytes_h2d += ct.per_expert;
                     moe_stats_.bytes_h2d_pre += ct.per_expert;
                     ++moe_stats_.copy_cmds;
@@ -10641,7 +10759,8 @@ void Qwen4Engine::moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const st
             }
             ++moe_ext_->bcs1_h2d_waves;
         } else {
-            moe_cache_issue_loads(mc, loads, via_bcs, true, via_bcs ? moe_ev_load(l0_, wave_idx) : nullptr, nullptr);
+            moe_cache_issue_loads(mc, loads, via_bcs, true, via_bcs ? moe_ev_load(l0_, wave_idx) : nullptr, nullptr, 0,
+                                  /*allow_pack_stage=*/false);
         }
         return;
     }
@@ -10686,13 +10805,13 @@ void Qwen4Engine::moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const st
             last_ring_wave[wave_idx & 1] = wave_idx;
         }
         moe_tier_->run_prefill_io(moe_io_plan_, 0, (int)loads.size());
-        moe_cache_issue_loads(mc, loads, false, true, nullptr, moe_src_buf_.data(), raw_lane);
+        moe_cache_issue_loads(mc, loads, false, true, nullptr, moe_src_buf_.data(), raw_lane, /*allow_pack_stage=*/false);
         if (exl3_raw_repack_) moe_repack_raw_loads(mc, layer, loads, raw_lane);
         return;
     }
 
     auto issue_pre_one = [&](size_t idx, ze_event_handle_t sig) {
-        if (!use_bcs1_pre) { moe_cache_issue_one_load(mc, loads[idx], idx, true, true, sig, moe_src_buf_.data(), raw_lane); return; }
+        if (!use_bcs1_pre) { moe_cache_issue_one_load(mc, loads[idx], idx, true, true, sig, moe_src_buf_.data(), raw_lane, /*allow_pack_stage=*/false); return; }
         const size_t T = mc.tensors.size();
         for (size_t t = 0; t < T; ++t) {
             const auto& ct = mc.tensors[t];
@@ -10865,11 +10984,11 @@ void Qwen4Engine::recover_multi_slot_on_error() noexcept {
 
 void Qwen4Engine::moe_repack_raw_loads(MoeClass& mc, int layer, const std::vector<MoeLoad>& loads, int lane,
                                        size_t offset, size_t count) {
-    if (!exl3_raw_repack_ || loads.empty() || offset >= loads.size()) return;
+    if ((!exl3_raw_repack_ && !exl3_pack_coalesce_) || loads.empty() || offset >= loads.size()) return;
     const size_t n = std::min(count, loads.size() - offset);
     if (n == 0) return;
     if (n > (size_t)exl3_raw_stage_slots_) {
-        throw std::runtime_error("Fail-closed: raw EXL3 repack batch exceeds stage capacity");
+        throw std::runtime_error("Fail-closed: staged EXL3 repack/scatter batch exceeds stage capacity");
     }
     const int E = cfg_.num_experts;
     const auto& lay = exl3_raw_layouts_[(size_t)layer];
@@ -10877,16 +10996,20 @@ void Qwen4Engine::moe_repack_raw_loads(MoeClass& mc, int layer, const std::vecto
                                    (size_t)lane * (size_t)exl3_raw_stage_slots_ * exl3_raw_slot_bytes_;
     for (size_t i = 0; i < n; ++i) {
         const MoeLoad& ld = loads[offset + i];
-        const int e = ld.key % E;
-        const auto& desc = exl3_raw_descs_[(size_t)layer][(size_t)e];
-        const Dsv41Repack3 rp = q4_exl3_build_repack_args(lay, desc, exl3_raw_slot_bytes_);
         const uint8_t* raw_src = raw_lane_base + (offset + i) * exl3_raw_slot_bytes_;
-        l0_.launch(k_dsv41_repack_, dsv41_repack_groups(rp), 1u, 1u, 256u, 1u, 1u,
-                   raw_src, d_exl3_repack_stage_, rp);
+        const uint8_t* scatter_base = raw_src;
+        if (exl3_raw_repack_) {
+            const int e = ld.key % E;
+            const auto& desc = exl3_raw_descs_[(size_t)layer][(size_t)e];
+            const Dsv41Repack3 rp = q4_exl3_build_repack_args(lay, desc, exl3_raw_slot_bytes_);
+            l0_.launch(k_dsv41_repack_, dsv41_repack_groups(rp), 1u, 1u, 256u, 1u, 1u,
+                       raw_src, d_exl3_repack_stage_, rp);
+            scatter_base = static_cast<const uint8_t*>(d_exl3_repack_stage_);
+        }
         for (size_t t = 0; t < mc.tensors.size(); ++t) {
             const auto& ct = mc.tensors[t];
             l0_.d2d(static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert,
-                    static_cast<const uint8_t*>(d_exl3_repack_stage_) + lay.sub_off[t], ct.per_expert);
+                    scatter_base + lay.sub_off[t], ct.per_expert);
         }
     }
 }
@@ -10896,7 +11019,7 @@ void Qwen4Engine::moe_cache_wait_loads() {
     try {
         l0_.ccs_wait(moe_ev_load(l0_, 0));
         moe_loads_pending_ = false;
-        if (exl3_raw_repack_ && !moe_raw_pending_loads_.empty()) {
+        if ((exl3_raw_repack_ || exl3_pack_coalesce_) && !moe_raw_pending_loads_.empty()) {
             const int layer = moe_raw_pending_layer_;
             const int lane = moe_raw_pending_lane_;
             auto pending = std::move(moe_raw_pending_loads_);
@@ -11078,9 +11201,11 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
                                 ++moe_cpu_cold_stats_.nvme_misses;
                             }
                         } else {
+                            const bool packed_m = !moe_host_packed_.empty() && moe_host_packed_[(size_t)layer] != nullptr;
                             for (int t = 0; t < T; ++t) {
-                                dist_ptrs[(size_t)d][(size_t)t] =
-                                    moe_host_[(size_t)layer][(size_t)t] + (size_t)e * moe_tensors_[(size_t)layer][(size_t)t].per_expert;
+                                dist_ptrs[(size_t)d][(size_t)t] = packed_m
+                                    ? moe_host_packed_[(size_t)layer] + (size_t)e * exl3_raw_layouts_[(size_t)layer].rec_bytes + exl3_raw_layouts_[(size_t)layer].sub_off[(size_t)t]
+                                    : moe_host_[(size_t)layer][(size_t)t] + (size_t)e * moe_tensors_[(size_t)layer][(size_t)t].per_expert;
                             }
                             dist_cpu[(size_t)d] = 1;
                             ++moe_cpu_cold_stats_.vram_evictions_saved;

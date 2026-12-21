@@ -617,10 +617,11 @@ public:
     std::vector<Exl3PackLayerDesc> exl3_pack_init_layers_;
     std::vector<std::array<size_t, kExl3MoeTensorsPerLayer>> exl3_pack_init_sub_off_;
     // Direct raw-safetensors + GPU-side cold EXL3 repack (default ON when !full_mirror; rollback: XE_EXL3_USE_XEPK=1).
-    bool exl3_raw_repack_ = false;
+    bool exl3_raw_repack_ = false, exl3_pack_coalesce_ = false; // coalesced 1-cmd BCS H2D (rollback: XE_NO_COALESCE_BCS_H2D=1)
     ze_module_handle_t mod_dsv41_repack_ = nullptr; ze_kernel_handle_t k_dsv41_repack_ = nullptr;
     std::vector<Exl3MoeExpertLayout> exl3_raw_layouts_; std::vector<std::vector<Q4Exl3RawExpertDesc>> exl3_raw_descs_;
     std::vector<std::vector<const uint8_t*>> exl3_raw_init_ptrs_; // valid only inside init_moe_cache()
+    std::vector<uint8_t*> moe_host_packed_;                       // [local layer]: AoS packed full-mirror records
     void *d_exl3_raw_stage_ = nullptr, *d_exl3_repack_stage_ = nullptr;
     size_t exl3_raw_slot_bytes_ = 0, exl3_raw_stage_bytes_ = 0, exl3_repack_stage_bytes_ = 0;
     int exl3_raw_stage_slots_ = 0, exl3_raw_lanes_ = 0, moe_raw_pending_layer_ = -1, moe_raw_pending_lane_ = 0;
@@ -1849,9 +1850,10 @@ private:
     void recover_multi_slot_on_error() noexcept;
     void moe_cache_begin_forward(const Q4LayerWeights& lw, int M);
     void moe_cache_issue_one_load(MoeClass& mc, const MoeLoad& ld, size_t load_idx, bool via_bcs, bool prefill,
-                                  ze_event_handle_t signal, const uint8_t* const* src_tbl, int raw_lane = 0);
+                                  ze_event_handle_t signal, const uint8_t* const* src_tbl, int raw_lane = 0,
+                                  bool allow_pack_stage = true);
     void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill, ze_event_handle_t signal,
-                               const uint8_t* const* src_tbl = nullptr, int raw_lane = 0);
+                               const uint8_t* const* src_tbl = nullptr, int raw_lane = 0, bool allow_pack_stage = true);
     void moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool signal_last = true);
     void moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const std::vector<MoeLoad>& loads, int wave_idx, int fence,
                                      bool via_bcs, const std::vector<uint8_t>& warm_admit, int last_ring_wave[2],
