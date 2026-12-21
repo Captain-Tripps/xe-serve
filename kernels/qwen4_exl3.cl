@@ -4228,6 +4228,129 @@ kernel void exl3_mul1_moe_dec_nk2_b6(
     }
 }
 
+#if !defined(EXL3_DECODE128_ONLY)
+// =========================================================================
+// Exact M = 17..32 Dense / lm_head Decode (256-GRF module only): one 32-row pass over W_pack,
+// eliminating the two 16-row weight double-reads of the 128-GRF decode path for C = 17..32
+// concurrent slots while preserving the strict M-invariant arithmetic of EXL3_DEC_MB_PAIR
+// (same per-row K order, same deferred affines, same H128 / Svh epilogue -> ndiff = 0 vs C = 1).
+// =========================================================================
+#define EXL3_DEC_MB32_PAIR(K_OFF, B0_T, B1_T) { \
+    { \
+        ushort _ab[16]; \
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_f16, K * 2, M, K * 2, (int2)((K_OFF), 0), _ab); \
+        const short8 _a0 = as_short8(vload8(0, &_ab[0])); \
+        const short8 _a1 = as_short8(vload8(0, &_ab[8])); \
+        acc0 = intel_sub_group_f16_f16_matrix_mad_k16(_a0, (B0_T), acc0); \
+        acc0 = intel_sub_group_f16_f16_matrix_mad_k16(_a1, (B1_T), acc0); \
+        _Pragma("unroll") for (int _r = 0; _r < 8; ++_r) asum0[_r] += (float)as_half(_ab[_r]) + (float)as_half(_ab[8 + _r]); \
+    } \
+    { \
+        ushort _ab[16]; \
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_f16, K * 2, M, K * 2, (int2)((K_OFF), 8), _ab); \
+        const short8 _a0 = as_short8(vload8(0, &_ab[0])); \
+        const short8 _a1 = as_short8(vload8(0, &_ab[8])); \
+        acc1 = intel_sub_group_f16_f16_matrix_mad_k16(_a0, (B0_T), acc1); \
+        acc1 = intel_sub_group_f16_f16_matrix_mad_k16(_a1, (B1_T), acc1); \
+        _Pragma("unroll") for (int _r = 0; _r < 8; ++_r) asum1[_r] += (float)as_half(_ab[_r]) + (float)as_half(_ab[8 + _r]); \
+    } \
+    { \
+        ushort _ab[16]; \
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_f16, K * 2, M, K * 2, (int2)((K_OFF), 16), _ab); \
+        const short8 _a0 = as_short8(vload8(0, &_ab[0])); \
+        const short8 _a1 = as_short8(vload8(0, &_ab[8])); \
+        acc2 = intel_sub_group_f16_f16_matrix_mad_k16(_a0, (B0_T), acc2); \
+        acc2 = intel_sub_group_f16_f16_matrix_mad_k16(_a1, (B1_T), acc2); \
+        _Pragma("unroll") for (int _r = 0; _r < 8; ++_r) asum2[_r] += (float)as_half(_ab[_r]) + (float)as_half(_ab[8 + _r]); \
+    } \
+    { \
+        ushort _ab[16]; \
+        intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_f16, K * 2, M, K * 2, (int2)((K_OFF), 24), _ab); \
+        const short8 _a0 = as_short8(vload8(0, &_ab[0])); \
+        const short8 _a1 = as_short8(vload8(0, &_ab[8])); \
+        acc3 = intel_sub_group_f16_f16_matrix_mad_k16(_a0, (B0_T), acc3); \
+        acc3 = intel_sub_group_f16_f16_matrix_mad_k16(_a1, (B1_T), acc3); \
+        _Pragma("unroll") for (int _r = 0; _r < 8; ++_r) asum3[_r] += (float)as_half(_ab[_r]) + (float)as_half(_ab[8 + _r]); \
+    } \
+}
+
+#define EXL3_DEC_MB32_STEP(P_IDX, B0_T, B1_T) \
+    EXL3_DEC_MB32_PAIR(blk * 128 + (P_IDX) * 32, (B0_T), (B1_T))
+
+#define EXL3_DEFINE_DENSE_DEC32(KNAME, ROWS_PER_BLK, BLK_MACRO, TILE_FN, OUT_T, STORE_FN) \
+__attribute__((intel_reqd_sub_group_size(16))) \
+kernel void KNAME( \
+    global const half* restrict A_f16, \
+    global const uint* restrict W_pack, \
+    global const half* restrict Svh, \
+    global OUT_T*      restrict Out, \
+    const int M, const int N, const int K, const int apply_out_h128 \
+) { \
+    local float slm_part[4][8][8][16]; \
+    const int wg_n0 = (int)get_group_id(0) * 128; \
+    const int sg    = (int)get_sub_group_id(); \
+    const int lane  = (int)get_sub_group_local_id(); \
+    const int ks    = sg >> 3; \
+    const int n_sg  = sg & 7; \
+    const int n0    = wg_n0 + n_sg * 16; \
+    const int col   = n0 + lane; \
+    const int ch    = lane >> 3; \
+    const int n_blk = K >> 7; \
+    const int total_rows = n_blk * (ROWS_PER_BLK); \
+    if (ks < n_blk) { \
+        intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_pack, N * 4, total_rows, N * 4, (int2)(n0, ks * (ROWS_PER_BLK))); \
+    } \
+    float8 acc0 = (float8)(0.0f), acc1 = (float8)(0.0f), acc2 = (float8)(0.0f), acc3 = (float8)(0.0f); \
+    float8 asum0 = (float8)(0.0f), asum1 = (float8)(0.0f), asum2 = (float8)(0.0f), asum3 = (float8)(0.0f); \
+    __attribute__((opencl_unroll_hint(1))) \
+    for (int blk = ks; blk < n_blk; blk += 4) { \
+        if (blk + 4 < n_blk) { \
+            intel_sub_group_2d_block_prefetch_32b_8r16x1c((global void*)W_pack, N * 4, total_rows, N * 4, (int2)(n0, (blk + 4) * (ROWS_PER_BLK))); \
+        } \
+        BLK_MACRO(W_pack, total_rows, blk, TILE_FN, EXL3_DEC_MB32_STEP); \
+    } \
+    _Pragma("unroll") for (int _r = 0; _r < 8; ++_r) asum0[_r] = sub_group_reduce_add(asum0[_r]); \
+    _Pragma("unroll") for (int _r = 0; _r < 8; ++_r) asum1[_r] = sub_group_reduce_add(asum1[_r]); \
+    _Pragma("unroll") for (int _r = 0; _r < 8; ++_r) asum2[_r] = sub_group_reduce_add(asum2[_r]); \
+    _Pragma("unroll") for (int _r = 0; _r < 8; ++_r) asum3[_r] = sub_group_reduce_add(asum3[_r]); \
+    const int n0_rows = min(M, 8); \
+    EXL3_DEC_EPI_SLICE_TYPED(acc0, asum0, 0, n0_rows, Out, Svh, STORE_FN); \
+    if (M > 8) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        EXL3_DEC_EPI_SLICE_TYPED(acc1, asum1, 8, min(M, 16) - 8, Out, Svh, STORE_FN); \
+    } \
+    if (M > 16) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        EXL3_DEC_EPI_SLICE_TYPED(acc2, asum2, 16, min(M, 24) - 16, Out, Svh, STORE_FN); \
+    } \
+    if (M > 24) { \
+        barrier(CLK_LOCAL_MEM_FENCE); \
+        EXL3_DEC_EPI_SLICE_TYPED(acc3, asum3, 24, M - 24, Out, Svh, STORE_FN); \
+    } \
+}
+
+// 9 dense 32-row decode kernels (b4..b16, BF16 output)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_dense_dec32_b4,   8, EXL3_BLK_STEP_b4,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_dense_dec32_b5,  10, EXL3_BLK_STEP_b5,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_dense_dec32_b6,  12, EXL3_BLK_STEP_b6,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_dense_dec32_b7,  14, EXL3_BLK_STEP_b7,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_dense_dec32_b8,  16, EXL3_BLK_STEP_b8,  exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_dense_dec32_b10, 20, EXL3_BLK_STEP_b10, exl3_tile_f16_raw_from_v4, ushort, EXL3_DEC_STORE_BF16)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_dense_dec32_b12, 24, EXL3_BLK_STEP_b12, exl3_b12_tile_f16_raw,     ushort, EXL3_DEC_STORE_BF16)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_dense_dec32_b14, 28, EXL3_BLK_STEP_b14, exl3_b14_tile_f16_raw,     ushort, EXL3_DEC_STORE_BF16)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_dense_dec32_b16, 32, EXL3_BLK_STEP_b16, exl3_b16_tile_f16_raw,     ushort, EXL3_DEC_STORE_BF16)
+
+// 4 lm_head FP32 32-row decode kernels (b8, b10, b12, b16)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_lmhead_dec32_b8,  16, EXL3_BLK_STEP_b8,  exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_lmhead_dec32_b10, 20, EXL3_BLK_STEP_b10, exl3_tile_f16_raw_from_v4, float, EXL3_DEC_STORE_F32)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_lmhead_dec32_b12, 24, EXL3_BLK_STEP_b12, exl3_b12_tile_f16_raw,     float, EXL3_DEC_STORE_F32)
+EXL3_DEFINE_DENSE_DEC32(exl3_mul1_lmhead_dec32_b16, 32, EXL3_BLK_STEP_b16, exl3_b16_tile_f16_raw,     float, EXL3_DEC_STORE_F32)
+
+#undef EXL3_DEFINE_DENSE_DEC32
+#undef EXL3_DEC_MB32_PAIR
+#undef EXL3_DEC_MB32_STEP
+#endif
+
 #undef EXL3_DEC_EPI_SLICE_MOE_NK2
 #undef EXL3_DEFINE_MOE_DEC_NK1
 #undef EXL3_DEC_EPI_SLICE_MOE_NK1
@@ -4363,6 +4486,8 @@ kernel void exl3_mul1_moe_dec_nk2_b6(
 //   Accumulates each K=64 half in int32 DPAS, then rescales with per-128-group Sx[blk, row].
 // =========================================================================
 #ifndef EXL3_DECODE128_ONLY
+
+
 
 #define EXL3_I8_DPAS_32R(A_PTR, MAX_H, K64_IDX, B0_I8, B1_I8, ROW_BASE, ROW_OFF, LIM, A0, A1, A2, A3) { \
     if ((ROW_OFF) < (LIM)) { \

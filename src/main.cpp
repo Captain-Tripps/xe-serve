@@ -951,6 +951,21 @@ static int run_llama_session(SerialEngine& engine,
         live->tokens.assign(prompt.begin(), prompt.begin() + cached_tokens);
         live->has_dflash = false;
         live->has_mtp = false;
+        if constexpr (requires { engine.restore_t2_prefix(prompt, 0, 0); engine.t2_prefix_cache_enabled(); }) {
+            if (engine.t2_prefix_cache_enabled()) {
+                const int min_restore = std::min<int>((int)prompt.size() - 1, std::max(xe2::kLlamaT2BlockTokens, cached_tokens + 1));
+                const auto t2 = engine.restore_t2_prefix(prompt, min_restore, 0);
+                if (t2.len > cached_tokens) {
+                    cached_tokens = t2.len;
+                    live->clear();
+                    live->tokens.assign(prompt.begin(), prompt.begin() + cached_tokens);
+                    live->note_kv_write(cached_tokens);
+                    miss_pos = -1;
+                    miss_reason.clear();
+                    pc_res = PrefixCacheResult::Snapshot;
+                }
+            }
+        }
     }
 
     constexpr bool is_nemotron_h = std::is_same_v<SerialEngine, xe2::NemotronHEngine>;
@@ -1196,6 +1211,10 @@ static int run_llama_session(SerialEngine& engine,
             if ((int)consumed.size() != pos) throw std::logic_error("NemotronH prefix cache: consumed history mismatch");
             nh_cache->set_live(std::move(consumed), false);
             nh_rollback.p = nullptr;
+        }
+    } else if constexpr (requires { engine.capture_t2_prefix(live->tokens, 0); engine.t2_prefix_cache_enabled(); }) {
+        if (live && engine.t2_prefix_cache_enabled() && !live->tokens.empty()) {
+            (void)engine.capture_t2_prefix(live->tokens, 0);
         }
     }
 
@@ -10741,8 +10760,8 @@ static int run_main(int argc, char** original_argv) {
         if (tp_size != 1 || pp_size != 1 || pp_auto) {
             throw std::runtime_error("--max-concurrent > 1 dense batching does not support --tp or --pp");
         }
-        if (prefix_cache_mb > 0 || (model_type == "inkling2_loop" && prefix_cache_asked)) {
-            throw std::runtime_error("Dense batching supports live Llama/Qwen3 prefixes only; no host budget");
+        if (model_type == "inkling2_loop" && (prefix_cache_mb > 0 || prefix_cache_asked)) {
+            throw std::runtime_error("Inkling-2 dense batching supports no prefix cache");
         }
     }
     if (nemochonk_type && max_concurrent > 1 && (!serve_mode || max_concurrent > xe2::kNemoChonkSlotRowsMax)) {
@@ -13198,12 +13217,13 @@ static int run_main(int argc, char** original_argv) {
             std::fprintf(stderr, "[llama] XE_LLAMA_KV_INT8=0: using BF16 KV despite --kv-quant int8\n");
         }
         xe2::LlamaDenseEngine engine(l0, kernel_dir, model_dir, max_seq, llama_kv_int8, max_concurrent);
+        if (prefix_cache_enabled) engine.init_t2_prefix_cache(model_dir, prefix_cache_mb);
         if (prefill_chunk > engine.max_batch_) {
             throw std::runtime_error("Fail-closed: Llama/Qwen3 --prefill-chunk must be in [1, " +
                                      std::to_string(engine.max_batch_) + "] (got " + std::to_string(prefill_chunk) + ")");
         }
         int chunk = (prefill_chunk > 0) ? prefill_chunk
-                                        : (engine.cfg_.is_exl3 ? engine.max_batch_ : 128);
+                                        : xe2::llama_default_prefill_chunk(engine.cfg_.is_exl3, engine.max_batch_);
         if (no_graph) engine.use_graph_replay_ = false;
         if (!eval_prefill_in.empty()) return run_llama_eval_prefill_logits(engine, eval_prefill_in, eval_prefill_out, chunk);
         if (serve_mode) {
@@ -13213,7 +13233,10 @@ static int run_main(int argc, char** original_argv) {
             hcfg.thinking_budget_enforced = true;
             SimpleLivePrefixState live_state;
             SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
-            std::printf("[prefix-cache] %s (live-slot reuse)\n", prefix_cache_enabled ? "enabled" : "disabled");
+            if (engine.t2_prefix_cache_enabled())
+                std::printf("[prefix-cache] %s (live-slot reuse + llama_t2_v1 COW host cache)\n", prefix_cache_enabled ? "enabled" : "disabled");
+            else
+                std::printf("[prefix-cache] %s (live-slot reuse)\n", prefix_cache_enabled ? "enabled" : "disabled");
             return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);

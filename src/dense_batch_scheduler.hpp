@@ -11,7 +11,7 @@
 // read_top64_and_mass_rows(n, temperatures, out) with read_last_logits_row(row, dst) let a row without top_k draw its
 // top-p nucleus from the GPU top-64 + softmax mass (Sampler::sample_nucleus_from_topk, the serial engines' path),
 // so its logits never cross to the host unless that draw asks for the full row.
-
+#include "dense_scheduler_prefix_glue.hpp"
 #include "http_server.hpp"
 #include "http_worker_pool.hpp"
 #include "llama_model.hpp"
@@ -53,13 +53,6 @@ bool dense_decode_slots_step_graph(Engine& engine, core::StepGraphCache<uint32_t
                                    const int* slot_ids, const int* tok_ids, const int* positions,
                                    int* out, bool full_logits) {
     if (full_logits || n < 2 || !engine.use_graph_replay_) return false;
-    bool canonical = true;
-    int max_pos = 0;
-    for (int i = 0; i < n; ++i) {
-        canonical = canonical && slot_ids[i] == i;
-        if (positions[i] > max_pos) max_pos = positions[i];
-    }
-    if (!canonical) return false;
 
     constexpr bool llama_shape = requires(Engine& e) {
         e.graph_slots_;
@@ -73,9 +66,23 @@ bool dense_decode_slots_step_graph(Engine& engine, core::StepGraphCache<uint32_t
         e.h_slot_pos_;
         e.h_slot_out_;
     };
+    constexpr bool llama_slot_table = requires(Engine& e) {
+        e.h_slot_ids_;
+        e.d_slot_ids_;
+    };
     if constexpr (!llama_shape && !inkling_shape) {
         return false;
     } else {
+        bool canonical = true;
+        int max_pos = 0;
+        for (int i = 0; i < n; ++i) {
+            canonical = canonical && slot_ids[i] == i;
+            if (positions[i] > max_pos) max_pos = positions[i];
+        }
+        // Llama's slot graphs read the slot table through the pointer-table kernels, so any slot
+        // assignment replays the same recorded graph. Engines without a slot table stay canonical-only.
+        if (!canonical && !(llama_shape && llama_slot_table)) return false;
+
         int head_dim = 128;
         if constexpr (requires { engine.cfg_.head_dim; }) head_dim = engine.cfg_.head_dim;
         const uint32_t key = llama_shape
@@ -103,6 +110,10 @@ bool dense_decode_slots_step_graph(Engine& engine, core::StepGraphCache<uint32_t
         if constexpr (requires { engine.cfg_.unpadded_vocab_size; }) vocab = engine.cfg_.unpadded_vocab_size;
         else vocab = engine.cfg_.vocab_size;
         for (int i = 0; i < n; ++i) {
+            if constexpr (llama_shape && llama_slot_table) {
+                if (slot_ids[i] < 0 || slot_ids[i] >= engine.num_slots_)
+                    throw std::invalid_argument("dense graph decode slot out of range");
+            }
             if (tok_ids[i] < 0 || tok_ids[i] >= vocab) throw std::invalid_argument("dense graph decode token out of range");
             if (positions[i] < 0 || positions[i] >= engine.max_seq_) throw std::invalid_argument("dense graph decode position out of range");
         }
@@ -116,6 +127,7 @@ bool dense_decode_slots_step_graph(Engine& engine, core::StepGraphCache<uint32_t
             for (int i = 0; i < n; ++i) {
                 engine.h_graph_tok_[i] = tok_ids[i];
                 engine.h_graph_pos_[i] = positions[i];
+                if constexpr (llama_slot_table) engine.h_slot_ids_[i] = slot_ids[i];
             }
             engine.l0_.execute_recorded(result.graph);
             for (int i = 0; i < n; ++i) out[i] = engine.h_graph_out_[i];
@@ -211,6 +223,7 @@ class DenseBatchScheduler {
         requires(Engine& e, const float* t, GpuTop64Mass* g) { e.read_top64_and_mass_rows(0, t, g); } &&
         requires(Engine& e, float* d) { e.read_last_logits_row(0, d); };
 
+
     static int engine_slots(Engine& e) {
         if constexpr (requires { e.num_slots_; }) return e.num_slots_;
         return 1;
@@ -258,6 +271,10 @@ class DenseBatchScheduler {
 
     // Worker-thread completion. No callback runs here.
     void finish_job(std::shared_ptr<Job> j, std::exception_ptr error = {}) {
+        if (!error && j && !j->cancelled.load(std::memory_order_relaxed) && j->slot >= 0 &&
+            (size_t)j->slot < active_.size() && active_[(size_t)j->slot] == j) {
+            dense_scheduler_t2_capture(engine_, prefix_cache_enabled_, prefixes_[(size_t)j->slot].tokens, j->slot);
+        }
         release_slot_locked(j, error != nullptr);
         const Clock::time_point now = Clock::now();
         if (j->stats.completion_tokens > 0) {
@@ -319,25 +336,35 @@ class DenseBatchScheduler {
             const auto setup_begin = Clock::now();
             std::exception_ptr admission_error;
             bool had_history = false;
+            size_t effective_match = matched;
+            bool t2_restored = false;
             try {
                 if constexpr (ring) engine_.reset_slot(slot);
                 if (prefix_cache_enabled_) {
+                    const auto t2 = dense_scheduler_t2_restore(engine_, true, j->req.prompt_ids, effective_match, slot);
+                    effective_match = t2.first;
+                    t2_restored = t2.second;
                     auto& hist = prefixes_[(size_t)slot].tokens;
                     had_history = !hist.empty();
-                    hist.resize(matched);
+                    hist.resize(effective_match);
                     hist.reserve(std::min((size_t)engine_.max_seq_, j->req.prompt_ids.size() + (size_t)j->req.max_tokens));
                 }
             } catch (...) {
                 admission_error = std::current_exception();
             }
             queue_stats_->start_end(ms_since(setup_begin, Clock::now()) / 1000.0);
-            j->prefill_pos = j->stats.cached_tokens = (int)matched;
-            report_cache_read_tokens(j->req, (int)matched);
+            j->prefill_pos = j->stats.cached_tokens = (int)effective_match;
+            report_cache_read_tokens(j->req, (int)effective_match);
             if (prefix_cache_enabled_) {
-                j->stats.prefix_result = matched ? PrefixCacheResult::Live : PrefixCacheResult::Miss;
-                if (!matched) {
+                j->stats.prefix_result = effective_match
+                    ? (t2_restored ? PrefixCacheResult::Snapshot : PrefixCacheResult::Live)
+                    : PrefixCacheResult::Miss;
+                if (!effective_match) {
                     j->stats.cache_miss_pos = 0;
                     j->stats.cache_miss_reason = had_history ? "token_mismatch" : "empty";
+                } else if (t2_restored) {
+                    j->stats.cache_miss_pos = -1;
+                    j->stats.cache_miss_reason.clear();
                 }
             } else {
                 j->stats.prefix_result = PrefixCacheResult::Disabled;
@@ -509,8 +536,33 @@ class DenseBatchScheduler {
                 logits = full_logits_.data();
             }
             bool executed = false;
-            if (!need_full) executed = dense_decode_slots_step_graph(engine_, graphs_, n, dec_slots_.data(), dec_toks_.data(),
-                                                                   dec_pos_.data(), dec_out_.data(), false);
+            if (!need_full) {
+                if constexpr (dense_has_planned_v<Engine>) {
+                    int planned_mode = 0;
+                    float planned_temp = 0.0f;
+                    if (use_gpu_topk || any_nucleus) {
+                        if (any_nucleus) {
+                            bool same = true;
+                            bool first = true;
+                            float t0 = 0.0f;
+                            for (int r = 0; r < n; ++r) {
+                                if (!nucleus_rows_[(size_t)r]) continue;
+                                const float t = decode_jobs_[(size_t)r]->req.sampling.temperature;
+                                if (first) { t0 = t; first = false; }
+                                else if (t != t0) same = false;
+                            }
+                            if (same && t0 > 0.0f) { planned_mode = 2; planned_temp = t0; }
+                            else planned_mode = 1;
+                        } else {
+                            planned_mode = 1;
+                        }
+                    }
+                    executed = engine_.decode_slots_planned(n, dec_slots_.data(), dec_toks_.data(),
+                                                            dec_pos_.data(), dec_out_.data(), planned_mode, planned_temp);
+                }
+                if (!executed) executed = dense_decode_slots_step_graph(engine_, graphs_, n, dec_slots_.data(), dec_toks_.data(),
+                                                                       dec_pos_.data(), dec_out_.data(), false);
+            }
             if (!executed) {
                 engine_.decode_slots(n, dec_slots_.data(), dec_toks_.data(), dec_pos_.data(), dec_out_.data(), logits);
             }
