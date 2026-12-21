@@ -12230,6 +12230,7 @@ static int run_main(int argc, char** original_argv) {
         po.model.max_seq_len = max_seq;
         if (expert_vram_slots > 0) po.model.expert_vram_slots = expert_vram_slots;
         po.model.host_tier_disabled = moe_host_off;
+        po.model.moe_hot_profile = moe_cache.hot_profile;
         if (!vram_reserve_arg.empty() || std::getenv("XE_VRAM_RESERVE_MB") != nullptr) {
             po.model.vram_reserve_bytes = xe2::vram_reserve_bytes();
         }
@@ -12303,6 +12304,7 @@ static int run_main(int argc, char** original_argv) {
                 run_glm5_session(pipe, req.prompt_ids, req.max_tokens, prefill_chunk, req.stop_on_eos,
                                  eos_ids, req.sampling, "", glm5_plan, io, glm5_pc.enabled() ? &glm5_pc : nullptr,
                                  req.system_prefix_tokens, glm5_think_open);
+                pipe.save_hot_profile();
                 return st;
             });
         }
@@ -12310,6 +12312,7 @@ static int run_main(int argc, char** original_argv) {
         SessionIO io = make_cli_io(dec);
         int rc = run_glm5_session(pipe, prompt, max_tokens, prefill_chunk, stop_on_eos, eos_ids, sp,
                                   dump_logits_path, glm5_plan, io);
+        pipe.save_hot_profile();
         finish_cli_io(dec);
         return rc;
     }
