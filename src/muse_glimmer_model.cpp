@@ -448,7 +448,8 @@ MuseLinear load_muse_linear(L0Runtime& rt, const SafetensorsStore& st, Safetenso
                             int row_off, int local_n, int col_off, int local_k,
                             size_t& weight_vram_acc,
                             const Exl3Config* exl3_cfg = nullptr,
-                            bool transpose_q4_scales = true) {
+                            bool transpose_q4_scales = true,
+                            bool host_resident = false) {
     MuseLinear lin;
     lin.N = local_n;
     lin.K = local_k;
@@ -683,8 +684,18 @@ MuseLinear load_muse_linear(L0Runtime& rt, const SafetensorsStore& st, Safetenso
     }
     lin.fmt = MuseQuantFormat::BF16;
     const size_t bytes = (size_t)local_n * (size_t)local_k * sizeof(uint16_t);
-    lin.w_dev = rt.alloc_device(bytes);
     const bool whole = (row_off == 0 && local_n == full_n && col_off == 0 && local_k == full_k);
+    if (host_resident && whole && tv_wp->dtype == "BF16") {
+        // Row-gather tables (embed_tokens) stay in pinned host USM: the GPU kernel reads only the
+        // rows it needs over PCIe, so the table costs 0 B of VRAM.
+        lin.w_dev = rt.alloc_host_cached(bytes);
+        stream.read_host(st, *tv_wp, lin.w_dev);
+        lin.w_bytes = bytes;
+        std::fprintf(stderr, "[muse_glimmer] embed_tokens: %.2f GiB BF16 in pinned host RAM (XE_EMBED_HOST=1)\n",
+                     (double)bytes / 1073741824.0);
+        return lin;
+    }
+    lin.w_dev = rt.alloc_device(bytes);
     if (whole && tv_wp->dtype == "BF16") {
         stream.upload(st, *tv_wp, lin.w_dev);
     } else {
@@ -2030,7 +2041,8 @@ struct MuseGlimmerModel::Impl {
         if (need_embed) {
             embed_tokens = load_muse_linear(*rt, st, stream, pfx + "embed_tokens", cfg.quant_format,
                                             cfg.vocab_size, D, 0, cfg.vocab_size, 0, D, weight_vram_bytes,
-                                            nullptr, /*transpose_q4_scales=*/false);
+                                            nullptr, /*transpose_q4_scales=*/false,
+                                            /*host_resident=*/env_flag_on("XE_EMBED_HOST"));
         }
 
         layers.resize((size_t)(le - lb));
