@@ -4269,6 +4269,7 @@ private:
         std::vector<int>   topk_idxs(64 * (size_t)std::max(engine_.max_decode_batch_, 8));
         std::vector<int>   pos_buf(std::max(prefill_chunk_, 16));
         std::vector<int>   slot_ids, tok_ids, cur_positions, next_toks;
+        size_t dec_rr_cursor = 0;
         // Requests sampled with top_k 0 (disabled) or > 64 read full-vocab logits instead: the GPU
         // top-64 path would silently truncate them to 64 candidates (the serial path already branches).
         const int vocab_size = engine_.cfg_.vocab_size;
@@ -4948,18 +4949,36 @@ private:
                 break; // Interleave 1 prefill chunk per decode step so active users get smooth SSE latency!
             }
 
-            // 2. Collect all decoding slots and run ONE batched multi-slot decode step (or C=1 MTP!)
+            // 2. Collect decoding slots and run ONE batched multi-slot decode step (or C=1 MTP!).
+            // When concurrent decoding slots exceed engine_.max_decode_batch_ (e.g. 180B top_k=10 with
+            // --moe-cache-slots clamps max_decode_batch_ to 64/10=6 while --max-concurrent allows up to 8),
+            // rotate fairly with round-robin and keep dec_indices sorted ascending for back-to-front erases.
             slot_ids.clear(); tok_ids.clear(); cur_positions.clear();
             std::vector<size_t> dec_indices;
-            for (size_t i = 0; i < active.size(); ++i) {
+            const size_t n_act = active.size();
+            const size_t max_dec_slots = (!drafters_[0] && engine_.max_decode_batch_ > 0)
+                                             ? (size_t)engine_.max_decode_batch_
+                                             : n_act;
+            const size_t rr_start = (n_act > 0) ? (dec_rr_cursor % n_act) : 0;
+            bool rr_wrapped = false;
+            for (size_t k = 0; k < n_act; ++k) {
+                const size_t i = (rr_start + k) % n_act;
                 if (!active[i]->prefilling) {
                     dec_indices.push_back(i);
-                    slot_ids.push_back(active[i]->slot_id);
-                    tok_ids.push_back(active[i]->cur_tok);
-                    cur_positions.push_back(active[i]->cur_pos);
+                    if (i < rr_start) rr_wrapped = true;
+                    if (dec_indices.size() >= max_dec_slots) {
+                        if (k + 1 < n_act) dec_rr_cursor = (i + 1) % n_act;
+                        break;
+                    }
                 }
             }
             if (dec_indices.empty()) continue;
+            if (rr_wrapped) std::sort(dec_indices.begin(), dec_indices.end());
+            for (size_t i : dec_indices) {
+                slot_ids.push_back(active[i]->slot_id);
+                tok_ids.push_back(active[i]->cur_tok);
+                cur_positions.push_back(active[i]->cur_pos);
+            }
             interleave_.on_decode();
 
             int M = (int)dec_indices.size();
