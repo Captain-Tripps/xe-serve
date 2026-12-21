@@ -2849,6 +2849,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_router_gemv_grp_m16_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_group_m16");
     k_router_e512_m1_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk10_e512_m1");
     k_router_e512_m4_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk10_e512_m4");
+    k_router_e512_m8_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk10_e512_m8");
     no_m16_single_pass_ = env_switch("XE_NO_M16_SINGLE_PASS", false);
     k_router_gen_     = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_topk_from_logits_gen");
     k_lm_head_gemv_ = l0_.get_kernel(mod_ops_, "lm_head_bf16_gemv_softcap");
@@ -8766,13 +8767,18 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
                !env_flag_on("XE_NO_ROUTER_E512_FUSE") &&
                d_router_cnt_ != nullptr && (H & 127) == 0 && H >= 1024 && H <= 8192 &&
                ((M == 1 && k_router_e512_m1_ != nullptr) ||
-                (M >= 2 && M <= 4 && k_router_e512_m4_ != nullptr))) {
+                (M >= 2 && M <= 4 && k_router_e512_m4_ != nullptr) ||
+                (M >= 5 && M <= 8 && k_router_e512_m8_ != nullptr))) {
         if (M == 1) {
             l0_.launch(k_router_e512_m1_, 64u, 1u, 1u, 512u, 1u, 1u,
                        x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
                        d_router_cnt_, H);
-        } else {
+        } else if (M <= 4) {
             l0_.launch(k_router_e512_m4_, 32u, 1u, 1u, 1024u, 1u, 1u,
+                       x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                       d_router_cnt_, M, H);
+        } else {
+            l0_.launch(k_router_e512_m8_, 32u, 1u, 1u, 1024u, 1u, 1u,
                        x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
                        d_router_cnt_, M, H);
         }
@@ -13464,11 +13470,14 @@ void Qwen4Engine::enqueue_lm_head(void* h_final, int M, bool use_shadow_draft, b
         const int draft_cols = use_shadow_draft ? exl3_draft_cols_ : 0;
         if (draft_cols) eff_V = draft_cols;
         launch_exl3_lm_head_logits(h_final, d_logits_, M, draft_cols);
-        const int argmax_wg = argmax_stage1_groups(eff_V);
-        l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, (uint32_t)M, 1, 256, 1, 1,
-                   d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);
-        l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
-                   d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
+        // On TP>1 target forward, merge_rank_topk reads d_topk_{val,idx}_ only and ignores d_out_tok_.
+        if (!(compute_topk && tp_size_ > 1 && !use_shadow_draft)) {
+            const int argmax_wg = argmax_stage1_groups(eff_V);
+            l0_.launch(k_argmax_s1_, (uint32_t)argmax_wg, (uint32_t)M, 1, 256, 1, 1,
+                       d_logits_, d_wg_max_val_, d_wg_max_idx_, eff_V, argmax_wg);
+            l0_.launch(k_argmax_s2_, (uint32_t)M, 1, 1, 256, 1, 1,
+                       d_wg_max_val_, d_wg_max_idx_, d_out_tok_, argmax_wg);
+        }
     } else if (use_int8_lmh_) {
         uint32_t nwg = (uint32_t)((eff_V + 127) / 128);
         const int H = cfg_.hidden_size;
@@ -14391,7 +14400,8 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
     // P2P fused AR uses WG(0,0) for all M rows (optimal at M=1).
     // Non-P2P Host-USM: 4-WG parallel qwen4_hc_comb_norm_inj_ar_host_bf16 wins at M=2..16 (-0.11 ms verify on B70),
     // while M=1 serial prefers unfused ar_host_small + 4-WG HC (+1.8 tok/s). XE_TP_HOST_FUSED_AR=0|1 overrides.
-    const bool hc_m16_ar_ok = exact_m1 && !layers_.empty() &&
+    const bool hc_m16_ar_ok = exact_m1 && (cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256) &&
+                              !layers_.empty() &&
                               hc_m16_single_pass_ok(layers_[layer_begin_].attn_hc) &&
                               hc_m16_single_pass_ok(layers_[layer_begin_].mlp_hc);
     const int  ar_max_m = hc_m16_ar_ok ? kMaxSingleVerifyM : 8;

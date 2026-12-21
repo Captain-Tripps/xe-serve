@@ -14604,6 +14604,130 @@ kernel void qwen4_router_gemv_topk10_e512_m4(
                              topk_w + (long)sg * 10, sh_gate + sg, lane);
 }
 
+// Fused M=5..8 MoE Router GEMV + Softmax Top-10 + Shared Gate for Flash-Next 180B (E=512, top_k=10).
+// Processes two <= 4-row sub-tiles in one kernel launch so register footprint stays identical to m4
+// (128-GRF, 0 B spill on bmg_g21 & bmg_g31) while keeping exact s8_m{M} K-order and parallel top-10.
+// Grid: (32, 1, 1), Local: (1024, 1, 1) [1 <= M <= 8, K % 128 == 0].
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void qwen4_router_gemv_topk10_e512_m8(
+    global const ushort* restrict X,             // [M, K] BF16
+    global const ushort* restrict W,             // [513, K] BF16
+    global ushort*                router_logits, // [M, 513] BF16
+    global int*          restrict topk_ids,      // [M, 10]
+    global float*        restrict topk_w,        // [M, 10]
+    global float*        restrict sh_gate,       // [M]
+    global uint*                  cnt,           // [1] arrival counter (0 on entry, reset to 0 by last WG)
+    const int                     M,
+    const int                     K
+) {
+    const int wg    = (int)get_group_id(0);      // 0..31
+    const int lid   = (int)get_local_id(0);      // 0..1023
+    const int sg    = (int)get_sub_group_id();   // 0..63
+    const int lane  = (int)get_sub_group_local_id();
+    const int r_loc = sg >> 3;                   // 0..7
+    const int ksg   = sg & 7;                    // 0..7 (exact s8_m{M} K-order)
+
+    local float slm[8][2][8][4];
+    local float slm_sh[8][4];
+    local int   is_last_slm;
+
+    const int col0 = wg * 16 + r_loc;
+    const int col1 = col0 + 8;
+    global const ushort* wr0 = W + (long)col0 * K;
+    global const ushort* wr1 = W + (long)col1 * K;
+
+    for (int m0 = 0; m0 < M; m0 += 4) {
+        const int rm = min(4, M - m0);
+        float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int k = ksg * 128; k < K; k += (8 * 128)) {
+            const ushort8 wv0 = intel_sub_group_block_read_us8(wr0 + k);
+            const ushort8 wv1 = intel_sub_group_block_read_us8(wr1 + k);
+            for (int m = 0; m < rm; ++m) {
+                const ushort8 xv = intel_sub_group_block_read_us8(X + (long)(m0 + m) * K + k);
+                const float x0 = intel_convert_as_bfloat16_float(xv.s0), x1 = intel_convert_as_bfloat16_float(xv.s1);
+                const float x2 = intel_convert_as_bfloat16_float(xv.s2), x3 = intel_convert_as_bfloat16_float(xv.s3);
+                const float x4 = intel_convert_as_bfloat16_float(xv.s4), x5 = intel_convert_as_bfloat16_float(xv.s5);
+                const float x6 = intel_convert_as_bfloat16_float(xv.s6), x7 = intel_convert_as_bfloat16_float(xv.s7);
+                float t0 = a0[m], t1 = a1[m];
+                t0 = fma(x0, intel_convert_as_bfloat16_float(wv0.s0), t0); t0 = fma(x1, intel_convert_as_bfloat16_float(wv0.s1), t0);
+                t0 = fma(x2, intel_convert_as_bfloat16_float(wv0.s2), t0); t0 = fma(x3, intel_convert_as_bfloat16_float(wv0.s3), t0);
+                t0 = fma(x4, intel_convert_as_bfloat16_float(wv0.s4), t0); t0 = fma(x5, intel_convert_as_bfloat16_float(wv0.s5), t0);
+                t0 = fma(x6, intel_convert_as_bfloat16_float(wv0.s6), t0); t0 = fma(x7, intel_convert_as_bfloat16_float(wv0.s7), t0);
+                t1 = fma(x0, intel_convert_as_bfloat16_float(wv1.s0), t1); t1 = fma(x1, intel_convert_as_bfloat16_float(wv1.s1), t1);
+                t1 = fma(x2, intel_convert_as_bfloat16_float(wv1.s2), t1); t1 = fma(x3, intel_convert_as_bfloat16_float(wv1.s3), t1);
+                t1 = fma(x4, intel_convert_as_bfloat16_float(wv1.s4), t1); t1 = fma(x5, intel_convert_as_bfloat16_float(wv1.s5), t1);
+                t1 = fma(x6, intel_convert_as_bfloat16_float(wv1.s6), t1); t1 = fma(x7, intel_convert_as_bfloat16_float(wv1.s7), t1);
+                a0[m] = t0; a1[m] = t1;
+            }
+        }
+        for (int m = 0; m < rm; ++m) {
+            const float r0 = sub_group_reduce_add(a0[m]);
+            const float r1 = sub_group_reduce_add(a1[m]);
+            if (lane == 0) {
+                slm[r_loc][0][ksg][m] = r0;
+                slm[r_loc][1][ksg][m] = r1;
+            }
+        }
+        if (wg == 0 && r_loc == 0) {
+            global const ushort* wrs = W + 512L * K;
+            float ash[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int k = ksg * 128; k < K; k += (8 * 128)) {
+                const ushort8 wvs = intel_sub_group_block_read_us8(wrs + k);
+                for (int m = 0; m < rm; ++m) {
+                    const ushort8 xv = intel_sub_group_block_read_us8(X + (long)(m0 + m) * K + k);
+                    float a = ash[m];
+                    a = fma(intel_convert_as_bfloat16_float(xv.s0), intel_convert_as_bfloat16_float(wvs.s0), a);
+                    a = fma(intel_convert_as_bfloat16_float(xv.s1), intel_convert_as_bfloat16_float(wvs.s1), a);
+                    a = fma(intel_convert_as_bfloat16_float(xv.s2), intel_convert_as_bfloat16_float(wvs.s2), a);
+                    a = fma(intel_convert_as_bfloat16_float(xv.s3), intel_convert_as_bfloat16_float(wvs.s3), a);
+                    a = fma(intel_convert_as_bfloat16_float(xv.s4), intel_convert_as_bfloat16_float(wvs.s4), a);
+                    a = fma(intel_convert_as_bfloat16_float(xv.s5), intel_convert_as_bfloat16_float(wvs.s5), a);
+                    a = fma(intel_convert_as_bfloat16_float(xv.s6), intel_convert_as_bfloat16_float(wvs.s6), a);
+                    a = fma(intel_convert_as_bfloat16_float(xv.s7), intel_convert_as_bfloat16_float(wvs.s7), a);
+                    ash[m] = a;
+                }
+            }
+            for (int m = 0; m < rm; ++m) {
+                const float rs = sub_group_reduce_add(ash[m]);
+                if (lane == 0) slm_sh[ksg][m] = rs;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (ksg == 0 && lane < rm) {
+            const float s0 = slm[r_loc][0][0][lane] + slm[r_loc][0][1][lane] + slm[r_loc][0][2][lane] + slm[r_loc][0][3][lane]
+                           + slm[r_loc][0][4][lane] + slm[r_loc][0][5][lane] + slm[r_loc][0][6][lane] + slm[r_loc][0][7][lane];
+            const float s1 = slm[r_loc][1][0][lane] + slm[r_loc][1][1][lane] + slm[r_loc][1][2][lane] + slm[r_loc][1][3][lane]
+                           + slm[r_loc][1][4][lane] + slm[r_loc][1][5][lane] + slm[r_loc][1][6][lane] + slm[r_loc][1][7][lane];
+            router_logits[(long)(m0 + lane) * 513 + col0] = intel_convert_bfloat16_as_ushort(s0);
+            router_logits[(long)(m0 + lane) * 513 + col1] = intel_convert_bfloat16_as_ushort(s1);
+            if (wg == 0 && r_loc == 0) {
+                const float ssh = slm_sh[0][lane] + slm_sh[1][lane] + slm_sh[2][lane] + slm_sh[3][lane]
+                                + slm_sh[4][lane] + slm_sh[5][lane] + slm_sh[6][lane] + slm_sh[7][lane];
+                router_logits[(long)(m0 + lane) * 513 + 512] = intel_convert_bfloat16_as_ushort(ssh);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (lid == 0) {
+        atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_device);
+        const uint old = atomic_fetch_add_explicit((volatile global atomic_uint*)cnt, 1u,
+                                                   memory_order_acq_rel, memory_scope_device);
+        int last = 0;
+        if (old == 31u) {
+            atomic_store_explicit((volatile global atomic_uint*)cnt, 0u,
+                                  memory_order_relaxed, memory_scope_device);
+            last = 1;
+        }
+        is_last_slm = last;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (!is_last_slm || sg >= M) return;
+    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_device);
+    q4o_r512_topk10_fast_1sg(router_logits + (long)sg * 513, topk_ids + (long)sg * 10,
+                             topk_w + (long)sg * 10, sh_gate + sg, lane);
+}
+
 // Fused M=1..4 GDN Core (FP32 & BF16 S_state, 128-GRF, 0-spill, 8736 B SLM vs 17408 B in core_m8).
 // Precomputes normalized q/k + decay/beta in parallel across sg 0..11 while S_state reads are in flight
 // (zero exp/log/rsqrt inside the sequential S recurrence loop) and hoists final S_state writebacks
