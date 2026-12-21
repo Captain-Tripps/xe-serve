@@ -5,6 +5,8 @@
 // slot configuration gate and the --tp 2 KV reservation on both ranks.
 
 #include "../src/nemochonk_slot_rows.hpp"
+#include "../src/nemochonk_slot_policy.hpp"
+#include "../src/lineage_prefix_cache.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -108,7 +110,98 @@ struct FakeRank {
     }
 };
 
+using Slot = NemoChonkSlot<LineagePrefixCache<int>>;
+
+static void test_slot_reclaim() {
+    struct Pages {
+        FakeRank rank{1000, {0, 0}};
+        std::vector<int> freed;
+        bool tp2() const { return false; }
+        bool slot_memory_fits(int slot, int tokens) { return rank.fits(slot, tokens); }
+        void release_slot_memory(int slot) {
+            freed.push_back(slot);
+            rank.mapped[slot] = 0;
+        }
+    } pipe;
+    Slot::List slots;
+    slots.push_back(std::make_unique<Slot>(false, 0));
+    slots.push_back(std::make_unique<Slot>(true, 64));
+    auto& a = *slots[0];
+    auto& b = *slots[1];
+    uint64_t clock = 0;
+    const std::vector<int> key{1, 2, 3};
+
+    // Two consecutive requests each fit in the pool, but not together.
+    // The first has no prefix to evict, yet still owns physical pages.
+    a.reserve();
+    a.finish(clock, false);
+    CHECK(clock == 0 && !Slot::reclaim(slots, pipe));
+    a.reserve();
+    a.awaiting_admission = false;
+    CHECK(a.try_map(pipe, 0, 700));
+    a.finish(clock, true);
+    CHECK(a.cache.held_tokens() == 0 && Slot::pick(slots, key) == 1);
+    b.reserve();
+    b.awaiting_admission = false;
+    CHECK(!b.try_map(pipe, 1, 600));
+    CHECK(Slot::reclaim(slots, pipe) && pipe.freed == std::vector<int>{0});
+    CHECK(b.try_map(pipe, 1, 600) && pipe.rank.used() == 600);
+    b.cache.set_live(key, false);
+    b.finish(clock, true);
+    CHECK(Slot::pick(slots, {1, 2, 3, 4}) == 1);
+
+    // Cancelling before admission must preserve the previous conversation.
+    b.reserve();
+    b.finish(clock, false);
+    CHECK(clock == 2 && b.last_used == 2 && b.cache.live_valid() && b.may_hold_pages);
+    a.reserve();
+    a.awaiting_admission = false;
+    CHECK(a.try_map(pipe, 0, 300));
+    a.finish(clock, true);
+    CHECK(Slot::reclaim(slots, pipe) && pipe.freed.back() == 0 && b.cache.live_valid());
+
+    // A writer can grow while another slot waits for its first engine turn.
+    // The waiter's old KV may be dropped, but its reservation must survive.
+    a.reserve();
+    a.awaiting_admission = false;
+    CHECK(a.try_map(pipe, 0, 300));
+    b.reserve();
+    CHECK(Slot::pick(slots, key) == -1 && !a.try_map(pipe, 0, 800));
+    CHECK(Slot::reclaim(slots, pipe) && pipe.freed.back() == 1);
+    CHECK(!b.cache.live_valid() && a.try_map(pipe, 0, 800));
+    CHECK(!Slot::reclaim(slots, pipe) && Slot::pick(slots, key) == -1);
+    b.finish(clock, false);
+    CHECK(!b.may_hold_pages && !b.awaiting_admission && !b.busy);
+    a.finish(clock, true);
+    CHECK(Slot::reclaim(slots, pipe) && !Slot::reclaim(slots, pipe));
+    CHECK((pipe.freed == std::vector<int>{0, 0, 1, 0}));
+}
+
 static void test_reserve() {
+    // The requester can be cancelled after just one TP rank mapped its KV.
+    {
+        struct Pair {
+            FakeRank a{1000, {0, 300}}, b{1000, {0, 600}};
+            bool tp2() const { return true; }
+            bool slot_memory_fits(int slot, int tokens) {
+                return nc_reserve_all_ranks(2, [&](int r) { return (r ? b : a).fits(slot, tokens); },
+                                            [] { return false; });
+            }
+            void release_slot_memory(int slot) { a.mapped[slot] = b.mapped[slot] = 0; }
+        } pipe;
+        Slot::List slots;
+        slots.push_back(std::make_unique<Slot>(false, 0));
+        auto& slot = *slots.front();
+        uint64_t clock = 0;
+        slot.reserve();
+        slot.awaiting_admission = false;
+        CHECK(!slot.try_map(pipe, 0, 500));
+        CHECK(pipe.a.mapped[0] == 500 && pipe.b.mapped[0] == 0);
+        slot.finish(clock, false);
+        CHECK(clock == 0 && Slot::reclaim(slots, pipe));
+        CHECK(pipe.a.used() == 300 && pipe.b.used() == 600);
+        CHECK(!Slot::reclaim(slots, pipe));
+    }
     // Room on both ranks: no make_room.
     {
         FakeRank a{1000, {0, 0, 0}}, b{1000, {0, 0, 0}};
@@ -272,6 +365,7 @@ int main() {
     test_chunks();
     test_draft_policy();
     test_config_gate();
+    test_slot_reclaim();
     test_reserve();
     test_kv_layout();
     if (g_fail) {

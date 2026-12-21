@@ -61,6 +61,7 @@
 #include "deepseek_v41_model.hpp"
 #include "glm5_next_engine.hpp"
 #include "nemochonk_model.hpp"
+#include "nemochonk_slot_policy.hpp"
 #include "nemochonk_vision.hpp"
 #include "muse_glimmer_model.hpp"
 #include "muse_batch.hpp"
@@ -7411,12 +7412,7 @@ public:
         pipe_.set_make_room([this] { return free_idle_slot(); });
     }
     ~NemoChonkSlotPool() { pipe_.set_make_room({}); }
-    struct Slot {
-        Slot(bool on, uint64_t bytes) : cache(on, bytes) {}
-        NcLineageCache cache;
-        bool busy = false;
-        uint64_t last_used = 0;
-    };
+    using Slot = xe2::NemoChonkSlot<NcLineageCache>;
     // Holds slot and engine for one request.
     class Turn {
     public:
@@ -7428,33 +7424,41 @@ public:
                 p_.cv_.wait_for(lk, std::chrono::milliseconds(20));
                 if (!cancelled_ && aborted()) cancelled_ = true; // still passes the queue in order
             }
-            slot_ = p_.pick_locked(prompt);
-            p_.slots_[(size_t)slot_]->busy = true;
+            slot_ = Slot::pick(p_.slots_, prompt);
+            auto& slot = *p_.slots_[(size_t)slot_];
+            slot.reserve();
             ++p_.wait_serving_;
             p_.cv_.notify_all();
-            hold_locked(lk);
-            // Memory for the prompt and a normal answer up front; longer answers grow while there is room. A request that
-            // does not fit waits until another one ends.
-            const int need = (int)std::min<long long>(p_.pipe_.max_seq_len(), (long long)prompt.size() + std::min(max_tokens, 16384));
-            ++p_.short_of_memory_;
-            while (!cancelled_ && !p_.pipe_.slot_memory_fits(slot_, need)) {
-                if (p_.free_idle_slot_locked()) continue;
-                if (p_.busy_locked() <= p_.short_of_memory_) break; // nobody to wait for
-                let_go_locked();
-                p_.cv_.wait_for(lk, std::chrono::milliseconds(50));
-                cancelled_ = aborted();
+            if (cancelled_) return;
+            try {
                 hold_locked(lk);
+                slot.awaiting_admission = false;
+                // Reserve the prompt and a normal answer. Longer answers grow while there is room.
+                const int need = (int)std::min<long long>(p_.pipe_.max_seq_len(), (long long)prompt.size() + std::clamp(max_tokens, 0, 16384));
+                struct Waiting {
+                    int& count;
+                    ~Waiting() { --count; }
+                } waiting{++p_.short_of_memory_};
+                for (;;) {
+                    if (aborted()) { cancelled_ = true; break; }
+                    if (slot.try_map(p_.pipe_, slot_, need)) break;
+                    if (Slot::reclaim(p_.slots_, p_.pipe_)) continue;
+                    if (p_.busy_locked() <= p_.short_of_memory_) break; // nobody to wait for
+                    slot.awaiting_admission = true;
+                    let_go_locked();
+                    p_.cv_.wait_for(lk, std::chrono::milliseconds(50));
+                    if (aborted()) { cancelled_ = true; break; }
+                    hold_locked(lk);
+                    slot.awaiting_admission = false;
+                }
+            } catch (...) {
+                release_locked(false);
+                throw;
             }
-            --p_.short_of_memory_;
         }
         ~Turn() {
             std::lock_guard<std::mutex> lk(p_.mu_);
-            auto& s = *p_.slots_[(size_t)slot_];
-            s.busy = false;
-            s.last_used = ++p_.clock_;
-            if (writer_) --p_.writers_;
-            if (held_) p_.engine_busy_ = false;
-            p_.cv_.notify_all();
+            release_locked(!cancelled_);
         }
         Turn(const Turn&) = delete;
         Turn& operator=(const Turn&) = delete;
@@ -7551,6 +7555,12 @@ public:
         NcLineageCache* cache() { return &p_.slots_[(size_t)slot_]->cache; }
 
     private:
+        void release_locked(bool admitted) {
+            p_.slots_[(size_t)slot_]->finish(p_.clock_, admitted);
+            if (writer_) --p_.writers_;
+            if (held_) p_.engine_busy_ = false;
+            p_.cv_.notify_all();
+        }
         void let_go_locked() {
             if (!held_) return;
             held_ = p_.engine_busy_ = false;
@@ -7636,44 +7646,14 @@ private:
         for (auto& s : slots_) if (!s->busy) return true;
         return false;
     }
-    // Free slot whose conversation this prompt continues. A short common beginning does not justify losing a long one;
-    // then the slot unused for longest is taken.
-    int pick_locked(const std::vector<int>& prompt) {
-        int best = -1, oldest = -1;
-        long long best_gain = 0;
-        for (int i = 0; i < (int)slots_.size(); ++i) {
-            const Slot& s = *slots_[(size_t)i];
-            if (s.busy) continue;
-            const long long gain = 2LL * s.cache.reusable_len(prompt) - s.cache.held_tokens();
-            if (gain > best_gain) {
-                best = i;
-                best_gain = gain;
-            }
-            if (oldest < 0 || s.last_used < slots_[(size_t)oldest]->last_used) oldest = i;
-        }
-        return best >= 0 ? best : oldest;
-    }
     int busy_locked() const {
         int n = 0;
         for (auto& s : slots_) n += s->busy;
         return n;
     }
-    // Gives up the conversation of the idle slot unused for longest. The caller holds the engine.
-    bool free_idle_slot_locked() {
-        int oldest = -1;
-        for (int i = 0; i < (int)slots_.size(); ++i) {
-            const Slot& s = *slots_[(size_t)i];
-            if (s.busy || s.cache.held_tokens() == 0) continue;
-            if (oldest < 0 || s.last_used < slots_[(size_t)oldest]->last_used) oldest = i;
-        }
-        if (oldest < 0) return false;
-        slots_[(size_t)oldest]->cache.invalidate_all();
-        pipe_.release_slot_memory(oldest);
-        return true;
-    }
     bool free_idle_slot() {
         std::lock_guard<std::mutex> lk(mu_);
-        return free_idle_slot_locked();
+        return Slot::reclaim(slots_, pipe_);
     }
     void lock_engine(std::unique_lock<std::mutex>& lk) {
         const uint64_t t = engine_next_++;
@@ -7684,7 +7664,7 @@ private:
     xe2::NemoChonkPipeline& pipe_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
-    std::vector<std::unique_ptr<Slot>> slots_;
+    Slot::List slots_;
     uint64_t wait_next_ = 0, wait_serving_ = 0, engine_next_ = 0, engine_serving_ = 0, clock_ = 0;
     bool engine_busy_ = false;
     std::vector<StepReq*> pending_;
