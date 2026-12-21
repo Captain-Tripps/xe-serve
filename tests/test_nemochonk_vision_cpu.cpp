@@ -5,17 +5,24 @@
 // layout, Tekken chat rendering of image parts, prompt alignment (fail-closed), prefix-cache keys, RoPE tables,
 // OpenCV-compatible cubic resize and patchify.
 
+#include "http_server.hpp"
+#include "lineage_prefix_cache.hpp"
+#include "nemochonk_slot_policy.hpp"
+#include "nemochonk_vision_request.hpp"
 #include "nemochonk_exl3.hpp"
 #include "nemochonk_vision.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
+#include <barrier>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -207,10 +214,237 @@ void check_exl3_tower(const std::filesystem::path& hf, xe2::NcVisionConfig c) {
     write_tower(file, c, Fault::None);
 }
 
+void check_vision_policy() {
+    using xe2::ncv::enable_vision_for_slots;
+    check(enable_vision_for_slots(1, false, true, 1, 1, 1, 1), "single slot retains auto-discovery");
+    check(!enable_vision_for_slots(2, false, true, 1, 1, 1, 1), "multi-slot vision is opt-in");
+    check(!enable_vision_for_slots(2, false, true, 2, 1, 1, 2), "TP text serving keeps its memory budget");
+    check(enable_vision_for_slots(2, true, true, 1, 1, 0, 1), "one GPU with automatic PP");
+    check(enable_vision_for_slots(4, true, true, 1, 1, 1, 1), "explicit single GPU");
+    check(throws([] { enable_vision_for_slots(5, true, true, 1, 1, 1, 1); }), "reject more than four vision slots");
+    check(!enable_vision_for_slots(5, false, true, 1, 1, 1, 1), "text-only servers can use more than four slots");
+    check(throws([] { enable_vision_for_slots(2, true, true, 2, 1, 1, 2); }), "reject TP vision");
+    check(throws([] { enable_vision_for_slots(2, true, true, 1, 2, 1, 2); }), "reject EP vision");
+    check(throws([] { enable_vision_for_slots(2, true, true, 1, 1, 2, 2); }), "reject PP vision");
+    check(throws([] { enable_vision_for_slots(2, true, true, 1, 1, 0, 2); }), "reject multi-GPU automatic PP");
+    check(throws([] { enable_vision_for_slots(2, true, false, 1, 1, 1, 1); }), "reject missing vision assets");
+}
+
+// Two scheduler turns interleaved at a split image, using a one-image LRU to force eviction.
+void check_vision_turns() {
+    using namespace xe2;
+    using Image = RequestImage;
+    struct Encoder {
+        NcVisionConfig cfg;
+        explicit Encoder(size_t budget = 8) : cache(budget) { cfg.text_dim = 1; }
+        Qwen4ImageCache cache;
+        int calls = 0, cols = 2, rows = 2;
+        const NcVisionConfig& config() const { return cfg; }
+        NcImageEmbeds encode_image(const uint8_t* src, size_t size) {
+            ++calls;
+            auto data = std::make_shared<std::vector<uint16_t>>(cols * rows);
+            for (int i = 0; i < cols * rows; ++i) (*data)[i] = src[0] + i;
+            cache.remember(sha256_bytes({src, size}), data);
+            return {cols, rows, std::move(data)};
+        }
+    } enc;
+    struct Span { int pos, count; const uint16_t* data; };
+    struct Pipeline {
+        std::vector<Span> active;
+        bool fail = false;
+        void set_embed_overrides(const std::vector<Span>& spans) {
+            check(active.empty(), "no overrides carried over from a previous turn");
+            active = spans;
+            if (fail) throw std::runtime_error("injected partial installation failure");
+        }
+        void clear_embed_overrides() { active.clear(); }
+    } pipe;
+    using Request = ncv::VisionRequest<Span>;
+    static_assert(!std::is_constructible_v<Request, const std::vector<int>&, std::vector<Image>&&,
+                                           Encoder*, ncv::ImagePrefixIds&>);
+    ncv::ImagePrefixIds ids;
+    const std::vector<int> prompt{1, 10, 10, 12, 10, 10, 13, 4};
+    const std::vector<Image> red{{{11}, 4, 4, 4}}, blue{{{41}, 4, 4, 4}}, none;
+    Request a(prompt, red, &enc, ids), b(prompt, blue, &enc, ids), text(prompt, none, &enc, ids);
+    check(enc.calls == 0 && a.key(prompt) != b.key(prompt), "image-aware slot choice before encoding");
+    check(text.key(prompt) == prompt, "text-only request keeps raw token IDs");
+    auto ok = [] { return false; };
+    auto plain = [&] { check(pipe.active.empty(), "plain prefill sees no overrides"); return 0; };
+    check(a.prefill(pipe, 2, 2, ok, plain) == 0 && enc.calls == 0, "empty range inside a row skips vision");
+
+    // The CLI and HTTP probe supply patch dimensions, while the prompt uses merged token dimensions.
+    Encoder cli;
+    cli.cols = 4;
+    cli.rows = 3;
+    std::vector<Image> input(1);
+    auto& img = input.front();
+    img.bytes = {51};
+    const int cols = ncv::request_grid(100, 75, cli.cfg, img.grid_h, img.grid_w, img.num_tokens);
+    check(cols == 4 && img.grid_h == 6 && img.grid_w == 8 && img.num_tokens == 12, "CLI image patch grid");
+    const auto layout = ncv::image_tokens(cli.cols, cli.rows, cli.cfg);
+    Request image(layout, input, &cli, ids);
+    image.prefill(pipe, 0, (int)layout.size(), ok, [&] {
+        check(pipe.active.size() == 3 && pipe.active.back().count == 4 && pipe.active.back().data[3] == 62,
+              "CLI grid binds the correct image rows and columns");
+        return 0;
+    });
+    check(cli.calls == 1 && pipe.active.empty(), "CLI image consumed once");
+    const std::vector<Image> merged{{img.bytes, cli.rows, cli.cols, img.num_tokens}};
+    check(throws([&] { Request invalid(layout, merged, &cli, ids); }), "reject merged dimensions as patch grid");
+
+    a.prefill(pipe, 0, 3, ok, [&] {
+        check(pipe.active.size() == 1 && pipe.active[0].pos == 1 && pipe.active[0].data[0] == 11, "first red row");
+        return 0;
+    });
+    check(pipe.active.empty(), "clear before yielding the engine");
+    b.prefill(pipe, 0, 8, ok, [&] {
+        check(pipe.active.size() == 2 && pipe.active[1].data[0] == 43, "other slot sees blue only");
+        return 0;
+    });
+    check(enc.cache.stats().evictions == 1, "other slot evicts red");
+    text.prefill(pipe, 0, 8, ok, plain);
+    a.prefill(pipe, 3, 8, ok, [&] {
+        check(pipe.active.size() == 1 && pipe.active[0].pos == 4 && pipe.active[0].data[0] == 13,
+              "red owner survives eviction and resumes at its second row");
+        return 0;
+    });
+    check(enc.calls == 2 && pipe.active.empty(), "no redundant encoding or decode overrides");
+
+    // A continuation must prefer its slot and can skip the image after live or snapshot reuse.
+    using Cache = LineagePrefixCache<int>;
+    using Slot = NemoChonkSlot<Cache>;
+    Slot::List slots;
+    slots.push_back(std::make_unique<Slot>(true, 64));
+    slots.push_back(std::make_unique<Slot>(true, 64));
+    slots[0]->cache.set_live(a.key(prompt), false);
+    slots[1]->cache.record_checkpoint(b.key(prompt), false, 4, 97);
+    uint64_t clock = 0;
+    slots[0]->finish(clock, true);
+    slots[1]->finish(clock, true);
+    auto extended = prompt;
+    extended.push_back(88);
+    Request next(extended, blue, &enc, ids);
+    const auto& key = next.key(extended);
+    check(Slot::pick(slots, key) == 1, "blue continuation beats the older red slot");
+    int snap = 0;
+    auto match = slots[1]->cache.match_and_prepare(key, false, &snap);
+    check(match.kind == Cache::MatchKind::Snapshot && snap == 97, "restore matching vision checkpoint");
+    next.prefill(pipe, match.matched_len, 9, ok, plain);
+    Request live(extended, red, &enc, ids);
+    const auto hit = slots[0]->cache.match_and_prepare(live.key(extended), false, &snap);
+    check(hit.kind == Cache::MatchKind::Live && hit.matched_len == 8, "live continuation keeps matching image");
+    live.prefill(pipe, hit.matched_len, 9, ok, plain);
+    check(enc.calls == 2, "cached images need no encoding");
+    check(slots[0]->cache.reusable_len(key) == 0, "same prompt with different image cannot reuse live KV");
+
+    Request aborted(prompt, red, &enc, ids);
+    check(aborted.prefill(pipe, 0, 8, [] { return true; }, plain) == -1 && enc.calls == 2,
+          "cancel before encoding");
+    check(aborted.prefill(pipe, 0, 8, ok, [] { return -1; }) == -1 && pipe.active.empty(),
+          "cancel inside prefill clears overrides");
+    pipe.fail = true;
+    check(throws([&] { aborted.prefill(pipe, 0, 8, ok, plain); }) && pipe.active.empty(),
+          "partial pipeline installation clears overrides");
+    pipe.fail = false;
+    check(throws([&] {
+        aborted.prefill(pipe, 0, 8, ok, []() -> int { throw std::runtime_error("prefill error"); });
+    }) && pipe.active.empty(), "prefill exception clears overrides");
+    const std::vector<Image> malformed{{{11}, 4, 4, 3}};
+    check(throws([&] { Request invalid(prompt, malformed, &enc, ids); }), "reject invalid image token reservation");
+
+    // The pipeline clips a whole-row span to the active segment. Test both sides of
+    // a split in each row, then resume a fresh request midway through the last row.
+    auto segment = [&](Request& request, int pos, int row_start, int value) {
+        request.prefill(pipe, pos, pos + 1, ok, [&] {
+            check(pipe.active.size() == 1 && pipe.active[0].pos == row_start &&
+                  pipe.active[0].count == 2 && pipe.active[0].data[pos - row_start] == value,
+                  "split row keeps absolute position and correct embedding offset");
+            return 0;
+        });
+        check(pipe.active.empty(), "mid-row handoff clears overrides");
+    };
+    const int before = enc.calls;
+    Request split(prompt, red, &enc, ids);
+    segment(split, 1, 1, 11);
+    segment(split, 2, 1, 12);
+    segment(split, 4, 4, 13);
+    segment(split, 5, 4, 14);
+    check(enc.calls == before + 1, "retain a split image through the final token");
+    Request restored(prompt, blue, &enc, ids);
+    segment(restored, 5, 4, 44);
+    check(enc.calls == before + 2, "mid-row prefix restore encodes the remaining image");
+
+    Encoder uncached(0);
+    Request no_cache(prompt, red, &uncached, ids);
+    segment(no_cache, 1, 1, 11);
+    segment(no_cache, 5, 4, 14);
+    check(uncached.calls == 1 && uncached.cache.stats().entries == 0,
+          "request owns split image even when embedding cache is disabled");
+
+    auto both = prompt;
+    both.insert(both.end(), prompt.begin(), prompt.end());
+    const std::vector<Image> duplicate(2, red.front());
+    Request twice(both, duplicate, &uncached, ids);
+    check(twice.key(both)[1] == twice.key(both)[9], "repeated image uses the same prefix ID");
+    const int prior = uncached.calls;
+    segment(twice, 1, 1, 11);
+    twice.prefill(pipe, 2, 10, ok, [&] {
+        check(pipe.active.size() == 3 && pipe.active.back().pos == 9, "segment crosses into the second occurrence");
+        return 0;
+    });
+    segment(twice, 10, 9, 12);
+    segment(twice, 13, 12, 14);
+    check(uncached.calls == prior + 2, "repeated uncached images retain independent owners across handoffs");
+
+    // Dropping the request between two images must not install partial overrides.
+    const std::vector<Image> pair{red.front(), blue.front()};
+    Request multi(both, pair, &enc, ids);
+    const int started = enc.calls;
+    int checks = 0;
+    check(multi.prefill(pipe, 0, (int)both.size(), [&] { return ++checks == 2; }, plain) == -1 &&
+          enc.calls == started + 1 && pipe.active.empty(), "abort before second image leaves no overrides");
+
+    Request cancel_after_encode(prompt, blue, &enc, ids);
+    checks = 0;
+    check(cancel_after_encode.prefill(pipe, 0, 8, [&] { return ++checks == 2; }, plain) == -1 &&
+          enc.calls == started + 2 && pipe.active.empty(), "abort after final encode skips prefill");
+
+    // Refresh a common digest between batches of at most 1024 new IDs. No worker
+    // can run a full eviction cycle while another worker is waiting to refresh it.
+    constexpr int workers = 4, rounds = 5, batch = 256;
+    const auto cold = sha256_bytes(red[0].bytes), hot = sha256_bytes(blue[0].bytes);
+    const int old_id = ids.get(cold), hot_id = ids.get(hot);
+    std::barrier sync(workers);
+    std::vector<int> fresh(workers * rounds * batch), shared(workers * rounds);
+    std::vector<std::jthread> threads;
+    for (int w = 0; w < workers; ++w) {
+        threads.emplace_back([&, w] {
+            for (int r = 0; r < rounds; ++r) {
+                sync.arrive_and_wait();
+                const int offset = r * workers + w;
+                for (int i = 0; i < batch; ++i) {
+                    Sha256Digest other{(uint8_t)offset, (uint8_t)i};
+                    fresh[offset * batch + i] = ids.get(other);
+                }
+                shared[offset] = ids.get(hot);
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    check(std::all_of(shared.begin(), shared.end(), [&](int id) { return id == hot_id; }),
+          "concurrent lookups retain the same hot prefix ID");
+    fresh.insert(fresh.end(), {hot_id, old_id, ids.get(cold)});
+    std::sort(fresh.begin(), fresh.end());
+    check(fresh.back() <= -2 && std::adjacent_find(fresh.begin(), fresh.end()) == fresh.end(),
+          "concurrent lookups and reinsertions never alias old or active prefix IDs");
+}
+
 } // namespace
 
 int main() {
     using namespace xe2;
+    check_vision_policy();
+    check_vision_turns();
     const auto dir = write_fixture();
     const NcVisionConfig c = NcVisionConfig::from_dir(dir.string());
     check(c.head_dim() == 128 && c.pad_patch_k() == 608 && c.token_px() == 28, "config geometry");
@@ -321,11 +555,13 @@ int main() {
         check(throws([&] { ncv::align_image_rows(prompt, {{1, 4}, {1, 1}}, c); }), "wrong grid throws");
 
         // Cache keys: same image -> same key; different image -> different key; text positions untouched.
-        const auto k1 = ncv::cache_key_prompt(prompt, rows, {111, 222});
-        const auto k2 = ncv::cache_key_prompt(prompt, rows, {111, 222});
-        const auto k3 = ncv::cache_key_prompt(prompt, rows, {111, 333});
+        const auto k1 = ncv::cache_key_prompt(prompt, rows, {-111, -222});
+        const auto k2 = ncv::cache_key_prompt(prompt, rows, {-111, -222});
+        const auto k3 = ncv::cache_key_prompt(prompt, rows, {-111, -333});
+        check(throws([&] { (void)ncv::cache_key_prompt(prompt, rows, {10, -222}); }),
+              "image prefix ID cannot overlap text vocabulary");
         check(k1 == k2, "cache key deterministic");
-        check(k1 != k3, "cache key depends on image hash");
+        check(k1 != k3, "cache key depends on image identity");
         check(std::equal(k1.begin(), k1.begin() + 10, k3.begin()), "first image prefix shared");
         check(k1[0] == 1 && k1[2] == 77 && k1[5] == 12 && k1[9] == 78, "text and break ids preserved");
         bool neg = true;

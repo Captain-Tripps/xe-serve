@@ -194,6 +194,16 @@ inline std::pair<int, int> image_token_grid(int w, int h, const NcVisionConfig& 
     return {(wi - 1) / tp + 1, (hi - 1) / tp + 1};
 }
 
+// RequestImage stores the patch grid before merging. Tekken renders one row
+// of merged tokens at a time, so return its column count for the CLI template.
+inline int request_grid(int w, int h, const NcVisionConfig& c, int& grid_h, int& grid_w, int& num_tokens) {
+    const auto [cols, rows] = image_token_grid(w, h, c);
+    grid_h = rows * c.spatial_merge_size;
+    grid_w = cols * c.spatial_merge_size;
+    num_tokens = rows * cols;
+    return cols;
+}
+
 // PIL paste of RGBA over an opaque white canvas, then RGB: c' = (c * a + 255 * (255 - a)) / 255 (PIL rounding).
 inline void rgba_over_white(const uint8_t* rgba, size_t n_px, std::vector<float>& rgb) {
     rgb.resize(n_px * 3);
@@ -390,20 +400,15 @@ inline std::vector<NcImageRowSpan> align_image_rows(const std::vector<int>& prom
     return spans;
 }
 
-// Prefix-cache identity for a multimodal prompt: [IMG] positions get negative ids derived from the image
-// content hash and patch index, so two prompts that differ only in image pixels never share cached state.
+// Keep the exact prompt length and all text and separator tokens. Each image gets one
+// negative ID, unique within this engine, including images with just one [IMG] token.
 inline std::vector<int> cache_key_prompt(const std::vector<int>& prompt, const std::vector<NcImageRowSpan>& spans,
-                                         const std::vector<uint64_t>& image_hashes) {
+                                         const std::vector<int>& image_ids) {
     std::vector<int> key = prompt;
     for (const auto& s : spans) {
-        const uint64_t h = image_hashes.at((size_t)s.image);
-        for (int k = 0; k < s.count; ++k) {
-            uint64_t x = h ^ (0x9E3779B97F4A7C15ULL * (uint64_t)((int64_t)s.row * 65536 + k + 1));
-            x ^= x >> 33;
-            x *= 0xff51afd7ed558ccdULL;
-            x ^= x >> 33;
-            key[(size_t)s.pos + (size_t)k] = -1 - (int)(x & 0x3FFFFFFFULL);
-        }
+        const int id = image_ids.at((size_t)s.image);
+        if (id >= 0) throw std::runtime_error("NemoChonk vision: invalid image prefix ID");
+        std::fill_n(key.begin() + s.pos, s.count, id);
     }
     return key;
 }
