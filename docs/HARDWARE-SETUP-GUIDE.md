@@ -189,26 +189,30 @@ python3 tools/xe_check_hf_quant.py Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX
 
 | Model | Command | Evidence |
 |---|---|---|
-| **Gemma-4 12B** (XeBit4 or EXL3), `8.82 GiB` at `32K` | `xe-serve serve --model <dir> --dflash <drafter> --dflash-k 4 --prefix-cache --max-seq 32768 --kv-dtype bf16-shared` | XeBit4: `53.9 → 77.3` DFlash (`v0.8.0`). EXL3: `56.82` decode, `2,423` prefill at `4K`, `88.53` DFlash `K=4` (`v0.15.0`, `6.95 GiB`) |
-| **Qwen3.8-27B** EXL3, Llama-3.1 8B EXL3 | see [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md) (prefix cache ON by default) | Qwen3.8 `2,561` prefill / `28.99` decode at `4K`; Llama `4,734` / `94.66` |
-| **NemotronH 30B-A3B** EXL3 (`1× B70`, CLI) | `xe-serve --model <dir> --chat "..." --dflash <drafter> --dflash-k 7` | `131.41` serial → `160.77` DFlash-7 (`K=0`) |
-| **Qwen3.8-Flash-Next 180B** XeBit3 | `xe-serve serve --model <dir> --pp auto --devices all --prefix-cache --max-seq 262144 --no-vision` | `2× B70`: `70.89` (`0K`) → `44.00` (`256K`) (`v0.7.0`); `1× B70` `--moe-cache-slots auto --moe-host-gb 28`: `30.15` at `2K` |
+| **Gemma-4 12B** (XeBit4 or EXL3), `8.82 GiB` at `32K` | `xe-serve serve --model <dir> --dflash <drafter> --dflash-k 4 --prefix-cache --max-seq 32768 --kv-dtype bf16-shared` | `v0.19.0` `4×` split-K `D=512` SLM: `32K bf16-shared + DFlash K=4` **`56.21 → 63.76 tok/s` (`+13.43%`, `+0.00 GiB` VRAM, `ndiff = 0`)**. EXL3 `4K`: `56.82` decode / `2,423` prefill / `88.53` DFlash (`6.95 GiB`) |
+| **Qwen3.8-27B** EXL3, Llama-3.1 8B EXL3 | see [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md) (prefix cache ON by default) | Qwen3.8 `2,561` prefill / `28.99` decode at `4K` (`XE_GDN_SSTATE=bf16` fused core `0-ULP` verified); Llama `4,734` / `94.66` |
+| **NemotronH / Cascade-3 `30B-A3B`** (`1× B70`) | `xe-serve serve --model <dir> --max-concurrent 8` *(or `--dflash <drafter> --dflash-k 7`, SSM prefix cache ON by default)* | `v0.19.0` (`1× B70`, `T=1.0, P=0.95`): **`C=8` `123.3 → 365.5 tok/s` (`2.97×`)**, median TTFT **`7.31 s → 0.20 s` (`35.9×`)**, `0.00%` `C=1` regression (`124.96`), DFlash `8K` multi-turn TTFT **`1.45–1.52 s → 0.09–0.15 s` (`10×–16.4×`)**, `ndiff = 0` |
+| **Muse Glimmer 1.5 `30B`** (EXL3 / INT4 QAT + `DFlash-2`) | `xe-serve serve --model <dir> --dflash <drafter> --dflash-k 15 --kv-quant int4 --max-seq 262144` | `v0.19.0` (`1× B70`, EXL3 `4.0bpw`): paired verify **`68.9 → 90.6 tok/s` (`+31.4%`, `K=11`)** · **`142.3 → 161.1 tok/s` (`+13.2%`, `K=15`)** · corpus-mapped `XE_MUSE_DFLASH_L2_HEAD=1` adds `+18.7%` stacked (`97.5%` L2 hit, `ndiff = 0`) |
+| **Qwen3.8-Flash-Next 180B** XeBit3 / EXL3 | `xe-serve serve --model <dir> --pp auto --devices all --prefix-cache --max-seq 262144 --no-vision` | `2× B70`: `70.89` (`0K`) → `44.00` (`256K`) (`v0.7.0`); `1× B70` `--moe-cache-slots auto --moe-host-gb 28`: `30.15` at `2K` |
 | **Gemma-4-26B-A4B** | `xe-serve serve --model <dir> --moe-cache-slots auto --prefix-cache --max-seq 32768` | `VRAM-cap sim on B70` (`9.2 GiB`): `80.0 tok/s` (`v0.6.0`) |
 
-## 8. Agent quick flags
+## 8. Agent quick flags & `v0.19.0` flag decision guide
 
-| Goal | Flags / env |
-|---|---|
-| `1M` on one card | `--kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1` |
-| Stable latency during long prefill | `--prefill-layer-slice 2` (`9.25×` lower `p99` TBT, `exact = True`) |
-| `C=16..32` serving | `--max-concurrent 32 --kv-quant int8`, `XE_GDN_SSTATE=bf16` |
-| Faster `--tp 2` prefill | `--tp-collective-dtype int8` (`M > 32` only) |
-| Cap host RAM (16 GB PCs) | `--moe-host-gb 4` |
-| Cap thinking tokens | `--thinking-token-budget <N>` |
-| Pre-overflow context compaction signal | `--compact-threshold 0.85` (adds `X-Xe-Context-*` headers & `/health` KV stats) |
-| EXL3 prefill precision | `--exl3-prefill-dtype auto\|fp16\|int8\|int4` (`int4` is strictly opt-in `734 TOPS` `INT4×INT4` L2-Strip for large-`M` dense GEMMs) |
+| Goal | Flags / env | When to use (and when NOT to) |
+|---|---|---|
+| **Multi-agent shared repo (`C=2..8`, Qwen4)** | `XE_KV_ZEROCOPY_PREFIX=1` | **Use** when 2–8 agents share a long repo/system prompt (`-3.10 GiB` KV VRAM & `4.2×` faster start at `43K`, `ndiff = 0`). **Skip** for single-user (`C=1`). |
+| **`10–16 GB` Arc cards (`B570`/`B580`/`Pro B50`)** | `--moe-hot-profile <file.xeh1>` *(pre-build with `tools/xe_moe_profile_xeh1.py`)* | **Use** whenever MoE experts spill to RAM/NVMe (`+86.9%` decode, `2.19×` prefill, `-83.8%` NVMe reads on `11.2 GiB` B580 sim). **Skip** on 100%-resident 24–32 GB cards. |
+| **NemotronH multi-user (`C=2..8`)** | `--max-concurrent 8` | **Use** for multi-user/agent serving (`2.97×` tok/s, `35.9×` lower TTFT, `+1.84 GiB` VRAM). **Skip** for single-user local chat (`--max-concurrent 1`). |
+| **`1M–4M` context on one card** | `--kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1` + `XE_QSA_INDEX=crht2b` | **Use** `XE_QSA_INDEX=crht2b` at `256K–4M` (`7.53×` smaller QSA index: `2.50 GiB → 340 MiB` @ `4M`, `20/20` NIAH @ `131K`). **Skip** at `<= 64K`. |
+| **L2-resident compact draft head** | `XE_DFLASH_L2_HEAD=1` (Qwen4) / `XE_MUSE_DFLASH_L2_HEAD=1` (Muse) | **Use** only with a corpus-frequency vocab map (`>= 92%` hit: `+44–62%` Qwen4 vs compact, `+14–19%` Muse stacked). **Keep OFF** on cold prose without a vocab map. |
+| **Stable latency during long prefill** | `--prefill-layer-slice 2` | Cuts concurrent decode stutter `p99` TBT by `9.25×` (`exact = True`). |
+| **`C=16..32` serving (`24–32 GB` cards)** | `--max-concurrent 32 --kv-quant int8`, `XE_GDN_SSTATE=bf16` | Halves GDN recurrent state VRAM (`60 → 30 MiB/slot`). **Skip** on native B580 `15K–66K` single-stream (`#151`). |
+| **Faster `--tp 2` prefill** | `--tp-collective-dtype int8` | `M > 32` only; halves collective bandwidth. |
+| **Cap host RAM (`16 GB` PCs)** | `--moe-host-gb 4` | Prevents OOM on `16 GB` RAM hosts (`LM4` PLE + NVMe spillover). |
+| **Cap thinking tokens / compaction** | `--thinking-token-budget <N>`, `--compact-threshold 0.85` | Bounds runaway reasoning and exposes `X-Xe-Context-*` pre-overflow headers. |
+| **EXL3 prefill precision** | `--exl3-prefill-dtype auto\|fp16\|int8\|int4` | `int4` is strictly opt-in `734 TOPS` `INT4×INT4` L2-Strip for large-`M` dense GEMMs. |
 
-Full flag list: [`CLI-REFERENCE.md`](CLI-REFERENCE.md).
+Full flag list: [`CLI-REFERENCE.md`](CLI-REFERENCE.md) · Upgrade summary: [`AGENT-UPGRADE-v0.19.0.md`](AGENT-UPGRADE-v0.19.0.md).
 
 ## 9. Submit native results (B570 / B580 / Pro B50 / Pro B60 / B65)
 
