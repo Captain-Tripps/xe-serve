@@ -1078,7 +1078,7 @@ void NemotronHEngine::step_rows(int M, bool head, const SlotRun* runs, int n_run
                 void* out = static_cast<uint16_t*>(d_attn_) + (size_t)r0 * Hq * D;
                 l0_.launch(k_attn_slots_, (uint32_t)ns, (uint32_t)Hkv, (uint32_t)n, (uint32_t)(Hq / Hkv * 16), 1u, 1u, q,
                            L.k_cache, L.v_cache, static_cast<int*>(d_pos_) + r0, d_vmid_o_, d_vmid_ml_, out, Hq, Hkv, D, ns,
-                           0, 0, 1.0f / std::sqrt((float)D), static_cast<int*>(d_slot_) + r0, kv_stride);
+                           0, 0, 1.0f / std::sqrt((float)D), static_cast<int*>(d_slot_) + r0, (long)kv_stride);
                 if (ns > 1) {
                     l0_.launch(k_attn_s2_, (uint32_t)Hq, (uint32_t)n, 1u, (uint32_t)D, 1u, 1u, d_vmid_o_, d_vmid_ml_, out, Hq,
                                D, ns);

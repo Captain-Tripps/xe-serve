@@ -39,12 +39,13 @@ TARGETS = [
     # nh_mamba_ssm_step_slots_bf16, nh_qkv_rope_store_slots_bf16, attn_gqa_bf16_d128_slots).
     # 86 = 85 + nh_mamba_ssm_rows128_bf16 (direct register scan with optional speculative checkpoints).
     # 87 = 86 + gelu_tanh_mul_split_bf16 (eliminates 2x d2d_2d copies on Gemma-4 EXL3 MoE).
+    # 94 = 87 + 7 Llama M9 multi-slot / m32 kernels.
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     87, True, None),
+     94, True, None),
     ("xe2_ops_decode128", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE2_OPS_DECODE128_ONLY",
-     11, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_")),
+     14, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_")),
     # 61 = 60 (39 pruned live kernels + 21 Inkling-2 XMX prefill & decode kernels, #126) + 1 sorted softcap SwiGLU+asum.
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -239,7 +240,7 @@ TARGETS = [
     # 166 = 165 (main #322) + 1 (exl3_moe_input_had128_pos_f16 row-parallel large-P MoE input rotation).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     166, True, None),
+     179, True, None),
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
