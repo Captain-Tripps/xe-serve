@@ -823,6 +823,7 @@ def check_hot_decode_no_sync():
         ("llama_model.cpp", "LlamaDenseEngine::enqueue_step_body"),
         ("nemochonk_model.cpp", "void run_mtp_forward"),
         ("nemotron_h_model.cpp", "NemotronHEngine::step_body"),
+        ("nemotron_h_model.cpp", "NemotronHEngine::step_rows"),
         ("qwen3_hybrid_model.cpp", "Qwen3HybridEngine::enqueue_step_body"),
         ("qwen4_model.cpp", "Qwen4Engine::enqueue_step_body"),
     )

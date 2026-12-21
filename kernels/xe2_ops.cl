@@ -401,10 +401,16 @@ kernel void gemma4_rope_table_f32(
     rope_tab[(long)pos * rope_angles + i] = (float2)(cos(ang), sin(ang));
 }
 
-// 5. FAST ZERO-BARRIER Compile-Time-Unrolled GQA BF16 Attention Stage 1 (D=256 and D=512)!
+// 5. FAST ZERO-BARRIER Compile-Time-Unrolled GQA BF16 Attention Stage 1 (D=128, D=256 and D=512)!
 //    Compile-time N_VEC keeps qv/ov 100% in GRFs (zero private-memory dynamic indexing!).
 //    Uses native_exp2 (1-cycle Xe2 HW instruction) and skips stage2 when num_splits == 1.
-#define DEFINE_ATTN_GQA_BF16(NAME, N_VEC)                                                           \
+//    DEFINE_ATTN_GQA_BF16(NAME, N_VEC) is the plain kernel. DEFINE_ATTN_GQA_BF16_SLOTS appends two parameters
+//    (row_slot, kv_slot_stride) and, before the first K/V read, points k_cache / v_cache at the cache of slot
+//    row_slot[m] of the per-slot arrays [S, max_seq, Hkv, D]. Both share the body below, so a row of the slots kernel
+//    is the plain kernel on that slot's cache bit for bit (NemotronH serve --max-concurrent, src/nemotron_h_model.cpp).
+#define XE2_EXPAND(...) __VA_ARGS__
+#define XE2_UNPAREN(x) XE2_EXPAND x
+#define DEFINE_ATTN_GQA_BF16_CORE(NAME, N_VEC, EXTRA_PARAMS, KV_BASE)                               \
 __attribute__((intel_reqd_sub_group_size(16)))                                                      \
 kernel void NAME(                                                                                   \
     global const ushort* restrict q_in,                                                             \
@@ -420,7 +426,7 @@ kernel void NAME(                                                               
     const int num_splits,                                                                           \
     const int sliding_window,                                                                       \
     const int ring_cap,                                                                             \
-    const float scale                                                                               \
+    const float scale XE2_UNPAREN(EXTRA_PARAMS)                                                     \
 ) {                                                                                                 \
     int sp   = (int)get_group_id(0);                                                                \
     int hkv  = (int)get_group_id(1);                                                                \
@@ -431,6 +437,7 @@ kernel void NAME(                                                               
     int hq   = hkv * G + sg;                                                                        \
                                                                                                     \
     int pos = positions[m];                                                                         \
+    KV_BASE;                                                                                        \
     int row_splits;                                                                                 \
     if (sliding_window > 0) {                                                                       \
         row_splits = (pos < 128) ? 1 : 16;                                                          \
@@ -539,6 +546,11 @@ kernel void NAME(                                                               
     }                                                                                               \
 }
 
+#define DEFINE_ATTN_GQA_BF16(NAME, N_VEC) DEFINE_ATTN_GQA_BF16_CORE(NAME, N_VEC, (), (void)0)
+#define DEFINE_ATTN_GQA_BF16_SLOTS(NAME, N_VEC)                                                     \
+DEFINE_ATTN_GQA_BF16_CORE(NAME, N_VEC,                                                             \
+    (, global const int* restrict row_slot, const int kv_slot_stride),                             \
+    { const long xe2_kv0 = (long)row_slot[m] * (long)kv_slot_stride; k_cache += xe2_kv0; v_cache += xe2_kv0; })
 DEFINE_ATTN_GQA_BF16(attn_gqa_bf16_d256, 2)
 DEFINE_ATTN_GQA_BF16(attn_gqa_bf16_d512, 4)
 
@@ -6146,6 +6158,141 @@ kernel void nh_mamba_ssm_chunk_bf16(
         for (int j = 0; j < 8; ++j) if (p < P && j < nj) ssm[((long)h * P + p) * N + lane + 16 * j] = sr[i][j];
     }
 }
+
+// ============================================================================
+// NemotronH multi-slot decode (serve --max-concurrent, src/nemotron_h_model.cpp step_rows): one launch covers the
+// M active sequences, row m being one token of slot row_slot[m]. Every slot owns its conv / SSM state and K/V cache
+// (arrays [S, ...], S the slot count), and each row runs the operations of the single-sequence kernel it replaces in
+// the same order, so a slot decodes exactly as it does alone (greedy output unchanged, ndiff = 0).
+// ============================================================================
+
+// nh_mamba_conv_silu_step_bf16 per row, on the state of slot row_slot[m] ([S, K-1, C], oldest first).
+// Grid: (ceil(C / 256), M, 1), Local: (256, 1, 1)
+kernel void nh_mamba_conv_silu_step_slots_bf16(
+    global const ushort* restrict x,      // [M, x_stride] BF16 (the xBC slice of in_proj's output)
+    global ushort*       restrict state,  // [S, K-1, C] BF16
+    global const ushort* restrict w,      // [C, K] BF16
+    global const ushort* restrict bias,   // [C] BF16
+    global ushort*       restrict out,    // [M, C] BF16
+    global const int*    restrict row_slot, // [M]
+    const int C,
+    const int K,
+    const int x_stride
+) {
+    const int c = (int)get_global_id(0);
+    if (c >= C) return;
+    const int m = (int)get_group_id(1);
+    global ushort* st = state + (long)row_slot[m] * (K - 1) * C;
+    const ushort xr = x[(long)m * x_stride + c];
+    const float xv = bf16_to_f32(xr);
+    float acc = bf16_to_f32(bias[c]);
+    for (int j = 0; j < K - 1; ++j) acc = fma(bf16_to_f32(w[(long)c * K + j]), bf16_to_f32(st[(long)j * C + c]), acc);
+    acc = fma(bf16_to_f32(w[(long)c * K + K - 1]), xv, acc);
+    out[(long)m * C + c] = f32_to_bf16(acc / (1.0f + exp(-acc)));
+    for (int j = 0; j < K - 2; ++j) st[(long)j * C + c] = st[(long)(j + 1) * C + c];
+    st[(long)(K - 2) * C + c] = xr;
+}
+
+// nh_mamba_ssm_step_bf16 per row: row m reads its conv output (xbc) and dt slice with a row stride and updates the
+// SSM state of slot row_slot[m] ([S, H, P, N] FP32).
+// Grid: (H, P / 8, M), Local: (128, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_mamba_ssm_step_slots_bf16(
+    global const ushort* restrict xbc,     // [M, xbc_stride] BF16 (conv output: x | B | C)
+    global const ushort* restrict dt_raw,  // [M, dt_stride] BF16 (dt slice of in_proj's output)
+    global const ushort* restrict dt_bias, // [H] BF16
+    global const ushort* restrict A_log,   // [H] BF16
+    global const ushort* restrict Dskip,   // [H] BF16
+    global float*        restrict ssm,     // [S, H, P, N] FP32
+    global ushort*       restrict y,       // [M, H*P] BF16
+    global const int*    restrict row_slot, // [M]
+    const int H, const int P, const int G, const int N,
+    const float dt_min, const float dt_max,
+    const int xbc_stride, const int dt_stride
+) {
+    const int h = (int)get_group_id(0);
+    const int p = (int)get_group_id(1) * 8 + (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int m = (int)get_group_id(2);
+    if (p >= P) return;
+    global const ushort* xbc_m = xbc + (long)m * xbc_stride;
+    global const ushort* dt_m = dt_raw + (long)m * dt_stride;
+    global float* s = ssm + ((long)row_slot[m] * H * P + (long)h * P + p) * N;
+    global ushort* y_m = y + (long)m * H * P;
+    const float v = bf16_to_f32(dt_m[h]) + bf16_to_f32(dt_bias[h]);
+    float dt = (v > 20.0f) ? v : log1p(exp(v));
+    dt = fmin(fmax(dt, dt_min), dt_max);
+    const float dA = exp(dt * -exp(bf16_to_f32(A_log[h])));
+    const int g = h / (H / G);
+    const float xv = bf16_to_f32(xbc_m[(long)h * P + p]);
+    global const ushort* Bg = xbc_m + (long)H * P + (long)g * N;
+    global const ushort* Cg = xbc_m + (long)H * P + (long)G * N + (long)g * N;
+    const float dtx = dt * xv;
+    float acc = 0.0f;
+    for (int n = lane; n < N; n += 16) {
+        const float sn = fma(s[n], dA, dtx * bf16_to_f32(Bg[n]));
+        s[n] = sn;
+        acc = fma(sn, bf16_to_f32(Cg[n]), acc);
+    }
+    acc = sub_group_reduce_add(acc);
+    if (lane == 0) y_m[(long)h * P + p] = f32_to_bf16(fma(bf16_to_f32(Dskip[h]), xv, acc));
+}
+
+// QKV split + RoPE + K/V store per row (llama_qkv_rope_store_bf16 with has_qk_norm = 0 on its own slices): row m
+// writes the K and V of position positions[m] into the cache of slot row_slot[m], which starts kv_slot_stride
+// elements past k_cache / v_cache. NemotronH passes an all-zero inv_freq (no RoPE: an exact copy).
+// Grid: (Hq + Hkv, M, 1), Local: (D/2, 1, 1)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_qkv_rope_store_slots_bf16(
+    global const ushort* restrict qkv_in,    // [M, (Hq + 2*Hkv)*D]
+    global const int*    restrict positions, // [M]
+    global const int*    restrict row_slot,  // [M]
+    global const float*  restrict inv_freq,  // [D/2]
+    global ushort*       restrict q_out,     // [M, Hq, D]
+    global ushort*       restrict k_cache,   // [S, max_seq, Hkv, D]
+    global ushort*       restrict v_cache,   // [S, max_seq, Hkv, D]
+    const int Hq,
+    const int Hkv,
+    const int D,
+    const int kv_slot_stride
+) {
+    const int h = (int)get_group_id(0);
+    const int m = (int)get_group_id(1);
+    const int lid = (int)get_local_id(0);
+    const int half_d = D >> 1;
+    const int pos = positions[m];
+    global const ushort* row = qkv_in + (long)m * ((long)(Hq + 2 * Hkv) * D);
+    const int is_q = (h < Hq);
+    const int hk = h - Hq;
+    global const ushort* src = is_q ? (row + (long)h * D) : (row + (long)(Hq + hk) * D);
+
+    const float x0 = bf16_to_f32(src[lid]);
+    const float x1 = bf16_to_f32(src[lid + half_d]);
+
+    const float angle = (float)pos * inv_freq[lid];
+    const float cs = cos(angle);
+    const float sn = sin(angle);
+    const float y0 = fma(x0, cs, -x1 * sn);
+    const float y1 = fma(x1, cs,  x0 * sn);
+
+    if (is_q) {
+        global ushort* dst = q_out + ((long)m * Hq + h) * D;
+        dst[lid] = f32_to_bf16(y0);
+        dst[lid + half_d] = f32_to_bf16(y1);
+    } else {
+        const long kv_base = (long)row_slot[m] * (long)kv_slot_stride;
+        const long kv_off = ((long)pos * Hkv + hk) * D;
+        k_cache[kv_base + kv_off + lid] = f32_to_bf16(y0);
+        k_cache[kv_base + kv_off + lid + half_d] = f32_to_bf16(y1);
+        global const ushort* vsrc = row + (long)(Hq + Hkv + hk) * D;
+        v_cache[kv_base + kv_off + lid] = vsrc[lid];
+        v_cache[kv_base + kv_off + lid + half_d] = vsrc[lid + half_d];
+    }
+}
+
+// attn_gqa_bf16_d128 over rows that each read the K/V cache of their own slot. Launched per split bucket
+// (num_splits of the rows' positions), so a row's attention is the serial decode's bit for bit.
+DEFINE_ATTN_GQA_BF16_SLOTS(attn_gqa_bf16_d128_slots, 1)
 
 // =========================================================================
 // Softmax mass of the logits the CPU top-p sampler keeps (src/sampler.hpp build_dist with top_k = 0, no min-p):

@@ -2,9 +2,15 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
-// FIFO dense multi-slot scheduler shared by the Llama/Qwen dense and Inkling-2 engines.
+// FIFO dense multi-slot scheduler shared by the Llama/Qwen dense, Inkling-2 and NemotronH engines.
 // A single worker thread owns all engine access. HTTP worker threads only queue requests and
 // drain per-job token queues, so request callbacks never run under scheduler or engine locks.
+//
+// Engine contract: num_slots_, max_seq_, cfg_.vocab_size, use_graph_replay_, prefill_slot(), decode_slots(n, slot_ids,
+// tok_ids, positions, out, logits) and read_topk_logits(n, K, ...) for the rows of the last decode step. Optional:
+// read_top64_and_mass_rows(n, temperatures, out) with read_last_logits_row(row, dst) let a row without top_k draw its
+// top-p nucleus from the GPU top-64 + softmax mass (Sampler::sample_nucleus_from_topk, the serial engines' path),
+// so its logits never cross to the host unless that draw asks for the full row.
 
 #include "http_server.hpp"
 #include "http_worker_pool.hpp"
@@ -188,6 +194,10 @@ class DenseBatchScheduler {
     std::vector<float> full_logits_;
     std::vector<float> topk_vals_;
     std::vector<int> topk_idxs_;
+    std::vector<char> nucleus_rows_;  // per decode row: sample from the GPU top-64 + mass (has_top64_ engines)
+    std::vector<float> top64_temps_;  // per decode row: its temperature for the softmax mass
+    std::vector<GpuTop64Mass> top64_mass_;
+    std::vector<float> nucleus_row_;  // one full logit row, only when a nucleus draw falls back to it
     size_t prefill_cursor_ = 0;
     uint64_t decode_ticks_ = 0;
     struct Prefix { std::vector<int32_t> tokens; uint64_t last_use = 0; };
@@ -195,6 +205,11 @@ class DenseBatchScheduler {
     size_t free_slots_ = 0;
     uint64_t tick_ = 0;
     uint64_t next_id_ = 0;
+
+    // The engine samples top-k-free nucleus rows from the GPU top-64 + softmax mass of the last decode step.
+    static constexpr bool has_top64_ =
+        requires(Engine& e, const float* t, GpuTop64Mass* g) { e.read_top64_and_mass_rows(0, t, g); } &&
+        requires(Engine& e, float* d) { e.read_last_logits_row(0, d); };
 
     static int engine_slots(Engine& e) {
         if constexpr (requires { e.num_slots_; }) return e.num_slots_;
@@ -467,14 +482,21 @@ class DenseBatchScheduler {
         bool need_full = false;
         bool any_sampled = false;
         bool all_gpu_topk = true;
+        bool any_nucleus = false;
         constexpr bool has_topk = requires(Engine& e) { e.read_topk_logits(0, 0, (float*)nullptr, (int*)nullptr); };
         bool topk_rows_ok = true;
         if constexpr (has_topk && requires { engine_.max_logits_rows_; }) topk_rows_ok = n <= engine_.max_logits_rows_;
-        for (auto& j : decode_jobs_) {
+        for (int r = 0; r < n; ++r) {
+            const auto& j = decode_jobs_[(size_t)r];
             const bool cpu = j->req.sampling.needs_cpu_selection() || j->req.structured != nullptr;
             any_sampled = any_sampled || cpu;
             const bool gpu_row = has_topk && topk_rows_ok && !j->req.structured && j->req.sampling.uses_gpu_topk();
-            if (cpu && !gpu_row) need_full = true;
+            // A top-k-free top-p row (the NemotronH model card) draws from the GPU top-64 + mass of its logits.
+            const bool nucleus_row = has_top64_ && cpu && !gpu_row && !j->req.structured &&
+                                     Sampler::nucleus_from_topk_ok(j->req.sampling);
+            if constexpr (has_top64_) nucleus_rows_[(size_t)r] = nucleus_row ? 1 : 0;
+            any_nucleus = any_nucleus || nucleus_row;
+            if (cpu && !gpu_row && !nucleus_row) need_full = true;
             if (j->req.structured) all_gpu_topk = false;
             if (j->req.sampling.temperature > 0.0f && !j->req.sampling.uses_gpu_topk()) all_gpu_topk = false;
         }
@@ -500,6 +522,16 @@ class DenseBatchScheduler {
                     engine_.read_topk_logits(n, 64, topk_vals_.data(), topk_idxs_.data());
                 }
             }
+            if constexpr (has_top64_) {
+                if (any_nucleus) {  // top-64 serves both nucleus and top-k rows; mass is only for nucleus rows
+                    for (int r = 0; r < n; ++r) {
+                        top64_temps_[(size_t)r] = nucleus_rows_[(size_t)r]
+                            ? decode_jobs_[(size_t)r]->req.sampling.temperature
+                            : 0.0f;
+                    }
+                    engine_.read_top64_and_mass_rows(n, top64_temps_.data(), top64_mass_.data());
+                }
+            }
 
             decode_finish_.clear();
             for (int r = 0; r < n; ++r) {
@@ -511,6 +543,11 @@ class DenseBatchScheduler {
                 try {
                     if (prefix_cache_enabled_) prefixes_[(size_t)j->slot].tokens.push_back((int32_t)dec_toks_[(size_t)r]);
                     int pick;
+                    // Greedy token, or the CPU's choice on the row's full logits that decode_slots copied.
+                    auto from_full_row = [&] {
+                        float* row = need_full ? full_logits_.data() + (size_t)r * (size_t)vocab_ : nullptr;
+                        return select_token(j, row, dec_out_[(size_t)r]);
+                    };
                     if constexpr (has_topk) {
                         if (use_gpu_topk && j->req.sampling.uses_gpu_topk() && !j->req.structured) {
                             bool forced = false;
@@ -520,13 +557,35 @@ class DenseBatchScheduler {
                                                                    j->req.sampling);
                             }, forced);
                             if (forced && j->req.structured) j->req.structured->accept(pick);
+                        } else if constexpr (has_top64_) {
+                            if (any_nucleus && !need_full && !j->req.structured && j->req.sampling.uses_gpu_topk()) {
+                                // A top-k row sharing a batch with nucleus rows reuses the top-64 already read back.
+                                bool forced = false;
+                                pick = j->req.thinking_budget.step([&] {
+                                    return j->sampler.sample_from_topk(top64_mass_[(size_t)r].val,
+                                                                       top64_mass_[(size_t)r].idx, 64,
+                                                                       j->req.sampling);
+                                }, forced);
+                                if (forced && j->req.structured) j->req.structured->accept(pick);
+                            } else if (nucleus_rows_[(size_t)r]) {
+                                // The serial engines' top-p path: one draw from the GPU top-64 + mass when that is
+                                // proven equal to the full-row draw, else the full row of these logits.
+                                bool forced = false;
+                                pick = j->req.thinking_budget.step([&] {
+                                    int tok = 0;
+                                    if (j->sampler.sample_nucleus_from_topk(top64_mass_[(size_t)r], vocab_, j->req.sampling, tok)) return tok;
+                                    engine_.read_last_logits_row(r, nucleus_row_.data());
+                                    return j->sampler.sample_one(nucleus_row_.data(), vocab_, j->req.sampling);
+                                }, forced);
+                                if (forced && j->req.structured) j->req.structured->accept(pick);
+                            } else {
+                                pick = from_full_row();
+                            }
                         } else {
-                            float* row = need_full ? full_logits_.data() + (size_t)r * (size_t)vocab_ : nullptr;
-                            pick = select_token(j, row, dec_out_[(size_t)r]);
+                            pick = from_full_row();
                         }
                     } else {
-                        float* row = need_full ? full_logits_.data() + (size_t)r * (size_t)vocab_ : nullptr;
-                        pick = select_token(j, row, dec_out_[(size_t)r]);
+                        pick = from_full_row();
                     }
                     j->token = pick;
                     ++j->pos;
@@ -639,6 +698,12 @@ public:
         dec_out_.reserve(active_.size());
         decode_jobs_.reserve(active_.size());
         decode_finish_.reserve(active_.size());
+        if constexpr (has_top64_) {
+            nucleus_rows_.resize(active_.size());
+            top64_temps_.resize(active_.size());
+            top64_mass_.resize(active_.size());
+            nucleus_row_.resize((size_t)vocab_);
+        }
         worker_ = std::thread([this] { worker_loop(); });
     }
 

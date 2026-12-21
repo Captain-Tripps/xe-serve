@@ -263,6 +263,13 @@ void NemotronHDFlashDrafter::ingest_context(int pos0, int n, int r0) {
     ctx_pos_ = pos0 + n;
 }
 
+void NemotronHDFlashDrafter::rewind_to(int pos) {
+    if (pos < 0 || pos > ctx_pos_) {
+        nhdf_fail("rewind to " + std::to_string(pos) + " lies beyond the context (positions [0, " + std::to_string(ctx_pos_) + "))");
+    }
+    ctx_pos_ = pos;
+}
+
 void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int* draft_out) {
     if (K < 1 || K > kMaxDraft) nhdf_fail("propose K must be in 1.." + std::to_string(kMaxDraft));
     if (anchor_tok < 0 || anchor_tok >= cfg_.vocab_size) nhdf_fail("anchor token outside the vocabulary");

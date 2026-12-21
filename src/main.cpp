@@ -1216,6 +1216,15 @@ static int run_llama_session(SerialEngine& engine,
 // row, made by the call serial decode makes there (argmax, GPU top-k, top-p from the GPU top-64, or the full row),
 // and the draft is accepted only when it equals that choice: greedy output equals serial greedy, and sampled output
 // equals serial sampled output for the same seed (one sampler draw per emitted token in both).
+//
+// Serve prefix cache (nh_cache, serial serve): the lineage protocol of run_llama_session with the drafter on the same
+// lineage. A DFlash run records its checkpoints and its live history with has_spec = true: the drafter's context then
+// covers exactly those tokens. A later DFlash request that continues that lineage restores the target's Mamba state
+// (live, or a host snapshot) and rewinds the drafter to the same position; the drafter K/V rows below it are a
+// function of the tokens below it and were never rewritten on the lineage. A serial request (logprobs, structured
+// output, a thinking budget) leaves the drafter behind and marks its lineage has_spec = false, so DFlash requests
+// never continue it beyond a has_spec checkpoint. The output never depends on the drafter: the target chooses every
+// emitted token, so a restored run is the run from that state with or without the cache.
 static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
                                          xe2::NemotronHDFlashDrafter& drafter,
                                          const std::vector<int>& prompt,
@@ -1225,7 +1234,9 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
                                          bool stop_on_eos,
                                          const std::set<int>& eos_ids,
                                          const xe2::SamplingParams& sp,
-                                         const SessionIO& io_in = {}) {
+                                         const SessionIO& io_in = {},
+                                         xe2::NemotronHCache* nh_cache = nullptr,
+                                         int system_prefix_tokens = 0) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     require_no_thinking_budget(io, "NemotronH DFlash verify");
     if (io.structured || sp.reports_logprobs()) throw std::logic_error("nemotron_h dflash: structured output and logprobs run serial");
@@ -1241,15 +1252,38 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
     };
 
+    // Lineage prefix cache: restore, or invalidate everything if this request does not complete.
+    int cached_tokens = 0;
+    int miss_pos = -1;
+    std::string miss_reason;
+    PrefixCacheResult pc_res = PrefixCacheResult::Miss;
+    struct NhRollback {
+        xe2::NemotronHCache* p = nullptr;
+        ~NhRollback() { if (p) p->invalidate_all(); }
+    } nh_rollback;
+    const bool nh_pc = nh_cache && nh_cache->enabled();
+    nh_rollback.p = nh_pc ? nh_cache : nullptr;
+    if (nh_pc) {  // target and drafter continue together at the matched position (0 on a miss)
+        const auto m = xe2::NemotronHPrefixAccess::restore_for_dflash(engine, drafter, *nh_cache, prompt);
+        cached_tokens = m.cached_tokens;
+        miss_pos = m.miss_pos;
+        miss_reason = m.miss_reason;
+        pc_res = m.kind == xe2::NemotronHCache::MatchKind::Live   ? PrefixCacheResult::Live
+                 : m.kind == xe2::NemotronHCache::MatchKind::Snapshot ? PrefixCacheResult::Snapshot
+                                                                      : PrefixCacheResult::Miss;
+    }
+
     // Prompt: chunks of prefill_chunk <= kMaxChunk rows (the tap buffer holds one chunk), each ingested into the context.
     const auto t_pre0 = now();
     const int n_prompt = (int)prompt.size();
-    int pos = 0;
+    int pos = cached_tokens;
     int first_tok = 0;
     std::vector<int> positions_buf(xe2::NemotronHEngine::kMaxChunk), prefill_out(xe2::NemotronHEngine::kMaxChunk);
     while (pos < n_prompt) {
-        if (prefill_aborted(io, pos, n_prompt, t_pre0)) return 0;
-        const int chunk = std::min(prefill_chunk, n_prompt - pos);
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
+        int chunk = std::min(prefill_chunk, n_prompt - pos);
+        if (nh_pc && system_prefix_tokens > pos && system_prefix_tokens < pos + chunk && system_prefix_tokens < n_prompt)
+            chunk = system_prefix_tokens - pos;
         const bool is_last = (pos + chunk == n_prompt);
         for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
         engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk, is_last ? prefill_out.data() : nullptr, is_last,
@@ -1260,13 +1294,25 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
                                   : prefill_out[(size_t)chunk - 1];
         }
         pos += chunk;
+        if (nh_pc && (pos == system_prefix_tokens || pos == n_prompt) &&
+            xe2::NemotronHPrefixAccess::bytes(engine) <= nh_cache->max_bytes()) {
+            // has_spec = true: the drafter's context ends exactly here.
+            auto snap = xe2::NemotronHPrefixAccess::capture_prefix_snapshot(engine, pos);
+            nh_cache->record_checkpoint(std::vector<int>(prompt.begin(), prompt.begin() + pos), true,
+                                        xe2::NemotronHPrefixAccess::bytes(engine), std::move(snap));
+        }
     }
     const double prefill_ms = ms_since(t_pre0);
     if (!io.quiet) {
         xe2::core::xe_print_sampling_banner({
             sp.temperature, sp.top_p, sp.min_p, false, sp.top_k, sp.seed,
             do_sample ? "sampled: greedy drafts, the target samples each row" : "greedy: exact argmax verify"});
-        xe2::core::xe_print_prefill_summary({n_prompt, 0, 1, prefill_ms, 0.0, false}, first_tok);
+        xe2::core::xe_print_prefill_summary({n_prompt, cached_tokens, 1, prefill_ms, 0.0, false}, first_tok);
+        if (nh_pc) {
+            std::printf("[prefix-cache] %s: %d of %d prompt tokens reused (miss at %d, %s)\n",
+                        pc_res == PrefixCacheResult::Live ? "live" : pc_res == PrefixCacheResult::Snapshot ? "snapshot" : "miss",
+                        cached_tokens, n_prompt, miss_pos, miss_reason.c_str());
+        }
     }
 
     std::vector<int> gen{first_tok};
@@ -1366,9 +1412,23 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
         cur_tok = bonus;
     }
     const double dec_ms = ms_since(t_dec0);
-    const xe2::core::XeSessionTiming timing{n_prompt, 0, (int)gen.size(), prefill_ms, dec_ms, false};
+    const xe2::core::XeSessionTiming timing{n_prompt, cached_tokens, (int)gen.size(), prefill_ms, dec_ms, false};
     const int gen_after_first = timing.gen_after_first();
-    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, 0, rounds);
+    if (nh_pc) {
+        if (engine.next_pos() != pos) throw std::logic_error("NemotronH prefix cache: completed position mismatch");
+        if (drafter.ctx_pos() != pos) throw std::logic_error("NemotronH prefix cache: the drafter context does not end at the target position");
+        std::vector<int> consumed(prompt.begin(), prompt.end());
+        if (!gen.empty()) consumed.insert(consumed.end(), gen.begin(), gen.end() - 1); // final token is not yet an input row
+        if ((int)consumed.size() != pos) throw std::logic_error("NemotronH prefix cache: consumed history mismatch");
+        nh_cache->set_live(std::move(consumed), true);
+        nh_rollback.p = nullptr;
+    }
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, rounds);
+    if (io.stats) {
+        io.stats->prefix_result = pc_res;
+        io.stats->cache_miss_pos = miss_pos;
+        io.stats->cache_miss_reason = miss_reason;
+    }
     if (!io.quiet) {
         xe2::core::xe_print_decode_header(timing, rounds);
         std::printf(" [dflash-nh-K%d: drafted=%d accepted=%d accept_rate=%.1f%% tau=%.2f tok/round | draft=%.2fms "
@@ -10545,8 +10605,8 @@ static int run_main(int argc, char** original_argv) {
     if (nemochonk_type && max_concurrent > 1 && (ep_size > 1 || (pp_set && pp_size > 1))) {
         throw std::runtime_error("nemochonk: --max-concurrent > 1 runs on one GPU or --tp 2 (no --ep / --pp)");
     }
-    if (max_concurrent > 1 && !qwen4_full_type && !dense_batch && !muse_batch_mode && !nemochonk_type) {
-        throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe, serve-mode llama/qwen3, Muse Glimmer, serve-mode inkling2_loop, and serve-mode nemochonk only (got model_type=" +
+    if (max_concurrent > 1 && !qwen4_full_type && !dense_batch && !muse_batch_mode && !nemochonk_type && model_type != "nemotron_h") {
+        throw std::runtime_error("--max-concurrent > 1 is currently supported on qwen4_moe, serve-mode llama/qwen3, Muse Glimmer, serve-mode inkling2_loop, serve-mode nemochonk, and serve-mode nemotron_h only (got model_type=" +
                                  model_type + "); it would be silently ignored");
     }
     if (max_concurrent > 8 && moe_cache.enabled) {
@@ -10559,7 +10619,8 @@ static int run_main(int argc, char** original_argv) {
     const bool qwen3_hybrid_type = (model_type == "qwen3_5" || model_type == "qwen3_5_text");
     const bool llama_dense_type = (model_type == "llama" || model_type == "qwen3");
     const bool gemma4_chunk_type = (model_type == "gemma4" || model_type == "gemma4_text");
-    // NemotronH runs on the serial single-GPU engine (src/nemotron_h_model.hpp); refuse what it does not implement.
+    // NemotronH rules (src/nemotron_h_cli.hpp): serial single-GPU engine with DFlash and the lineage prefix cache, or
+    // multi-slot serve (--max-concurrent); refuse what it does not implement.
     std::string nemotron_chat_family = "nemotron_h";
     if (model_type == "nemotron_h") {
         xe2::NemotronHCliRequest r;
@@ -10573,6 +10634,7 @@ static int run_main(int argc, char** original_argv) {
         r.tp = tp_size;
         r.pp = pp_size;
         r.max_concurrent = max_concurrent;
+        r.max_slots = xe2::NemotronHEngine::kMaxSlots;
         r.mtp_k = mtp_k;
         r.loop = want_loop;
         r.ngram_table = !ngram_table_path.empty();
@@ -12872,21 +12934,39 @@ static int run_main(int argc, char** original_argv) {
     }
 
     if (model_type == "nemotron_h") {
-        xe2::NemotronHEngine engine(l0, kernel_dir, model_dir, max_seq);
+        // serve --max-concurrent N: N slots, each with its own Mamba state and K/V for max_seq (serial: one slot).
+        xe2::NemotronHEngine engine(l0, kernel_dir, model_dir, max_seq, serve_mode ? max_concurrent : 1);
         if (no_graph) engine.use_graph_replay_ = false;
         // --prefill-chunk 1 runs the prompt one decode step per token; serial, serve and DFlash share the chunk size.
         const int chunk = xe2::nemotron_h_prefill_chunk(prefill_chunk, xe2::NemotronHEngine::kMaxChunk);
+        if (serve_mode && max_concurrent > 1) {
+            // Multi-slot: the FIFO dense scheduler (src/dense_batch_scheduler.hpp) prefills one slot at a time and
+            // decodes every active slot in one batched step. Every request starts at position 0 of its slot, which
+            // clears that slot's recurrent state; max_seq is the admission limit of each request (a longer prompt is
+            // refused with HTTP 400). No DFlash and no prefix cache here (nemotron_h_cli_refusal).
+            auto hcfg = make_http_cfg(engine.max_seq_);
+            hcfg.model_family = nemotron_chat_family;
+            hcfg.max_concurrent = max_concurrent;
+            hcfg.max_body_bytes = (size_t)max_body_mb * 1024ULL * 1024ULL;
+            hcfg.thinking_budget_enforced = true;
+            xe2::DenseBatchScheduler scheduler(engine, chunk, eos_ids, decode_steps_per_prefill, false, log_requests);
+            hcfg.queue_wait = scheduler.queue_wait_stats();
+            return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                return scheduler.submit(req, std::move(cb));
+            });
+        }
         if (serve_mode) {
             // One sequence: KV for max_seq and the Mamba state are allocated with the engine, so max_seq is the whole
             // admission limit (prepare_openai_request refuses a longer prompt with HTTP 400). Each request starts at
-            // position 0, which clears the recurrent state; serial requests may reuse the single-slot lineage prefix cache.
+            // position 0, which clears the recurrent state; requests may continue the single-slot lineage prefix cache,
+            // with or without the DFlash drafter (the drafter follows the same lineage).
             std::unique_ptr<xe2::NemotronHDFlashDrafter> drafter;
             if (!dflash_dir.empty()) {
                 drafter = std::make_unique<xe2::NemotronHDFlashDrafter>(engine, kernel_dir, dflash_dir);
             }
             auto hcfg = make_http_cfg(engine.max_seq_);
             hcfg.model_family = nemotron_chat_family;
-            xe2::NemotronHCache cache(prefix_cache_enabled && !drafter && prefix_cache_mb != 0,
+            xe2::NemotronHCache cache(prefix_cache_enabled && prefix_cache_mb != 0,
                                       prefix_cache_mb < 0 ? (512ULL << 20) : uint64_t(prefix_cache_mb) << 20);
             std::atomic<uint64_t> cache_bytes{0};
             hcfg.prefix_cache = cache.enabled();
@@ -12903,7 +12983,8 @@ static int run_main(int argc, char** original_argv) {
                 try {
                     if (drafter && !bypass) {
                         run_nemotron_h_dflash_session(engine, *drafter, req.prompt_ids, chunk, req.max_tokens, dflash_k,
-                                                      req.stop_on_eos, eos_ids, req.sampling, io);
+                                                      req.stop_on_eos, eos_ids, req.sampling, io,
+                                                      cache.enabled() ? &cache : nullptr, req.system_prefix_tokens);
                     } else {
                         run_llama_session(engine, req.prompt_ids, chunk, req.max_tokens, 0, req.stop_on_eos, eos_ids,
                                           req.sampling, "", io, nullptr, cache.enabled() ? &cache : nullptr,
