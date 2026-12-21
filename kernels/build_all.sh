@@ -237,10 +237,10 @@ TARGETS = [
     # Dense: 10 decode + 12 Split-K (10 partial, 2 reduce) + 16 prefill, plus 4 LM-head projections.
     # MoE: 17 decode + 70 prefill + 7 pre32, including DeepSeek expert-slab kernels.
     # The remaining 13 handle input transforms, activations and weighted reduction.
-    # 166 = 165 (main #322) + 1 (exl3_moe_input_had128_pos_f16 row-parallel large-P MoE input rotation).
+    # 191 = 179 + 12 (t384 and t384_silu_row x b4..b10 for I_moe=384 TP=2 rank-0 AR straggler).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     179, True, None),
+     191, True, None),
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
