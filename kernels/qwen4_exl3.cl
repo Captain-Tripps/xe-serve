@@ -165,23 +165,17 @@ inline void exl3_b3_build_v4_from_w2(const uint w0, const uint w1, const int ch,
     }
 }
 
-// --- b4 (K=2.0): 1 row/tile, shifts (14, 12, 10, 8) ---
+// --- b4 (K=2.0): 1 row/tile, shifts (14, 12, 10, 8); branchless select eliminates 50% SIMD divergence ---
 inline void exl3_b4_build_v4(const uint r0, const int ch, uint* v0, uint* v1, uint* v2, uint* v3) {
     const uint r0x = sub_group_shuffle_xor(r0, 8);
     const uint w0  = exl3_sel_lo(r0, r0x, ch);
     const uint w1  = exl3_sel_hi(r0, r0x, ch);
     const uint wp  = intel_sub_group_shuffle_up(w1, w1, 1);
-    if (ch == 0) {
-        *v0 = (wp << 16) | (w0 >> 16);
-        *v1 = w0;
-        *v2 = (w0 << 16) | (w1 >> 16);
-        *v3 = w1;
-    } else {
-        *v0 = (wp << 24) | (w0 >> 8);
-        *v1 = (w0 << 8)  | (w1 >> 24);
-        *v2 = (w0 << 24) | (w1 >> 8);
-        *v3 = (w1 << 8);
-    }
+    const uint m0  = (uint)(-(ch == 0));
+    *v0 = select((wp << 24) | (w0 >>  8), (wp << 16) | (w0 >> 16), m0);
+    *v1 = select((w0 <<  8) | (w1 >> 24), w0,                      m0);
+    *v2 = select((w0 << 24) | (w1 >>  8), (w0 << 16) | (w1 >> 16), m0);
+    *v3 = select((w1 <<  8),              w1,                      m0);
 }
 
 // --- b5 (K=2.5, fractional MASK=0xAAAA): 5 rows per 4 tiles, shifts (14, 11, 9, 6) ---

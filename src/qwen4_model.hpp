@@ -626,6 +626,7 @@ public:
     ze_kernel_handle_t k_idx_score_xmx_nb4_   = nullptr; // prefill variant, 32 groups per subgroup; nullptr with XE_QSA_IDX_SCORE_NB4=0
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_ = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_inj_moered10_ar_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_host_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_inj_ar_host_ = nullptr;
     ze_kernel_handle_t k_gdn_conv_pre_        = nullptr;
@@ -763,6 +764,7 @@ public:
     ze_kernel_handle_t k_router_gemv_grp_m8_ = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m16_ = nullptr;
     ze_kernel_handle_t k_router_e512_m1_ = nullptr;
+    ze_kernel_handle_t k_router_e512_m1_w32_ = nullptr;
     ze_kernel_handle_t k_router_e512_m4_ = nullptr;
     ze_kernel_handle_t k_router_e512_m8_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_gen_ = nullptr; // width-generic combine + grouped RMSNorm (H % 8 == 0, H <= 4096)
@@ -781,6 +783,7 @@ public:
     ze_kernel_handle_t k_gdn_step_m8_  = nullptr;
     ze_kernel_handle_t k_gdn_conv_m8_  = nullptr;
     ze_kernel_handle_t k_gdn_core_m1_  = nullptr;
+    ze_kernel_handle_t k_gdn_core_m1_exl3_ = nullptr;
     ze_kernel_handle_t k_gdn_core_m4_  = nullptr;
     ze_kernel_handle_t k_gdn_core_m8_  = nullptr;
     bool use_gdn_fast_m8_ = true; // XE_GDN_FAST_M8 (default 1; =0 disables): 128-GRF bit-exact SLM GDN recurrence + 2D conv for M=2..16
@@ -1806,7 +1809,8 @@ private:
     bool i8_tier_uses_w8a8_pre(const Q4Linear& lin, int M) const;
     void launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot,
                                void* pre_xi8 = nullptr, void* pre_sx = nullptr);
-    void launch_exl3_linear(const Q4Linear& lin, void* x, void* out, int M, bool exact_m1 = false);
+    void launch_exl3_linear(const Q4Linear& lin, void* x, void* out, int M, bool exact_m1 = false,
+                            bool a_f16_ready = false);
     struct Q4RsFuse {
         void* dst = nullptr;
         void* err_flag = nullptr;
@@ -1816,14 +1820,17 @@ private:
     };
     void launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false,
                          bool grp_ready = false, int grp_mode = 0, int grp_stride = 0,
-                         const void* ids_override = nullptr, const Q4RsFuse* rs = nullptr);
+                         const void* ids_override = nullptr, const Q4RsFuse* rs = nullptr,
+                         bool* skip_moe_red_out = nullptr);
     void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M, int draft_cols = 0);
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
     void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
-                    void* rot_out = nullptr, void* rot_signs = nullptr, bool exact_m1 = false);
+                    void* rot_out = nullptr, void* rot_signs = nullptr, bool exact_m1 = false,
+                    bool moe_red_in = false);
     void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false,
-                    bool exact_m1 = false, int expert_row_base = 0, const Q4RsFuse* rs = nullptr, int offload_phase = 0);
+                    bool exact_m1 = false, int expert_row_base = 0, const Q4RsFuse* rs = nullptr,
+                    int offload_phase = 0, bool* skip_moe_red_out = nullptr);
     // Bucket the P routed pairs by expert into d_moe_tiles_ / d_moe_ntiles_ / d_moe_perm_ (and d_moe_inv_perm_ when
     // inv_perm). E + 1 <= 513 runs the stable multi-work-group sort; larger E falls back to the global-atomic kernels.
     void launch_moe_bucket(int P, int tile_sz, bool inv_perm, const void* ids_override = nullptr, int E_override = -1);

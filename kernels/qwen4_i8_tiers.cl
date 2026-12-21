@@ -4064,7 +4064,7 @@ kernel void qwen4_hc_down_w8g32_dec_sk4(
             for (int kb = kb_sg0; kb < kb_sg1; ++kb) {
                 const ushort2 x0 = intel_sub_group_block_read_us2(X_bf16 + (kb << 5));
                 const float sc   = q4t_bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)kb * 16));
-                const uint8 wn   = intel_sub_group_block_read8(w_nb + (long)min(kb + 1, kb_sg1 - 1) * 128);
+                const uint8 wn   = (kb + 1 < kb_sg1) ? intel_sub_group_block_read8(w_nb + (long)(kb + 1) * 128) : (uint8)(0u);
                 float g = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x0.s0, q4t_i8x16_to_bf16(wv.lo), 0.0f);
                 g       = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x0.s1, q4t_i8x16_to_bf16(wv.hi), g);
                 acc     = fma(g, sc, acc);
@@ -4365,7 +4365,7 @@ kernel void qwen4_hc_down_w8g32_dec_sk8(
             for (int kb = kb_sg0; kb < kb_sg1; ++kb) {
                 const ushort2 x0 = intel_sub_group_block_read_us2(X_bf16 + (kb << 5));
                 const float sc   = q4t_bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)kb * 16));
-                const uint8 wn   = intel_sub_group_block_read8(w_nb + (long)min(kb + 1, kb_sg1 - 1) * 128);
+                const uint8 wn   = (kb + 1 < kb_sg1) ? intel_sub_group_block_read8(w_nb + (long)(kb + 1) * 128) : (uint8)(0u);
                 float g = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x0.s0, q4t_i8x16_to_bf16(wv.lo), 0.0f);
                 g       = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x0.s1, q4t_i8x16_to_bf16(wv.hi), g);
                 acc     = fma(g, sc, acc);
@@ -4416,7 +4416,7 @@ kernel void qwen4_hc_down_w8g32_dec_sk8(
         float sum = 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) sum += p[i];
-        part_buf[((long)s * 8 + sg) * N + col] = sum;
+        part_buf[(M == 1 ? (long)s : ((long)s * 8 + sg)) * N + col] = sum;
     }
 }
 
@@ -4457,9 +4457,10 @@ kernel void qwen4_hc_up_w8g32_dec_fast_sk8_m1(
 
     const ushort hv = hn[col_s];
     uint8 wv = (kb0 < kb1) ? intel_sub_group_block_read8(w_nb + (long)kb0 * 128) : (uint8)(0u);
+    float sc = (kb0 < kb1) ? q4t_bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)kb0 * 16)) : 0.0f;
 
     for (int base = lid * 2; base < K_lr; base += 256) {
-        const long st = 8L * K_lr;
+        const long st = K_lr;
         float2 s0 = vload2(0, dn_part + 0 * st + base) + vload2(0, dn_part + 1 * st + base);
         float2 s1 = vload2(0, dn_part + 2 * st + base) + vload2(0, dn_part + 3 * st + base);
         float2 s2 = vload2(0, dn_part + 4 * st + base) + vload2(0, dn_part + 5 * st + base);
@@ -4473,12 +4474,13 @@ kernel void qwen4_hc_up_w8g32_dec_fast_sk8_m1(
     float a1 = 0.0f;
     for (int kb = kb0; kb < kb1; ++kb) {
         const ushort2 x = intel_sub_group_block_read_us2((const local ushort*)A_slm + (kb << 5));
-        const float sc  = q4t_bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)kb * 16));
-        const uint8 wn  = intel_sub_group_block_read8(w_nb + (long)min(kb + 1, kb1 - 1) * 128);
+        const uint8 wn  = (kb + 1 < kb1) ? intel_sub_group_block_read8(w_nb + (long)(kb + 1) * 128) : (uint8)(0u);
+        const float sn  = (kb + 1 < kb1) ? q4t_bf16_to_f32(intel_sub_group_block_read_us(s_nb + (long)(kb + 1) * 16)) : 0.0f;
         float g = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s0, q4t_i8x16_to_bf16(wv.lo), 0.0f);
         g       = intel_sub_group_bf16_bf16_matrix_mad_k16((short)x.s1, q4t_i8x16_to_bf16(wv.hi), g);
         a1      = fma(g, sc, a1);
         wv      = wn;
+        sc      = sn;
     }
 
     mix_slm[kh][s][lane] = a1;
