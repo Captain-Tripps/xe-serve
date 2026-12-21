@@ -63,6 +63,7 @@ SUITES = [
     cpp("test_batched_spec_draft_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_dense_verify_exact_cpu", flags=["-ffp-contract=off"]),
     cpp("test_dflash_ext_cpu"),
+    cpp("test_dflash_suffix_cascade_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_dspine_b16_cpu"),
     cpp("test_dflash_vocab_map_cpu"),
     cpp("test_dflash_w4_cpu"),
@@ -75,6 +76,7 @@ SUITES = [
     cpp("test_gdn_wy_recur_slm_cpu"),
     cpp("test_gemma4_exl3_cpu", flags=PTHREAD),
     cpp("test_gemma4_moe_cache_cpu", flags=PTHREAD),
+    cpp("test_gemma4_ple_residency_cpu", flags=PTHREAD),
     cpp("test_glm53_cpu", srcs=["src/glm5_next_model.cpp"]),
     cpp("test_glm5_ep2_cpu", srcs=["src/glm5_next_model.cpp"], flags=["-ffp-contract=off"]),
     cpp("test_glm5_cold_read_pool_cpu", flags=PTHREAD),
@@ -107,6 +109,7 @@ SUITES = [
     cpp("test_prefill_glue_cpu", opt=["-O3", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"],
         flags=["-ffp-contract=off"]),
     cpp("test_protocols_and_agent"),
+    cpp("test_anthropic_cache_control_cpu"),
     cpp("test_q4_asymmetric_kv_cpu"),
     cpp("test_qwen3_exl3_cpu", flags=PTHREAD),
     cpp("test_queue_wait_stats", flags=PTHREAD),
@@ -151,7 +154,12 @@ SUITES = [
     cpp("test_sampler_unit"),
     cpp("test_sampled_suffix_verify_cpu"),
     cpp("test_sampling_topk_need_cpu"),
-    cpp("test_repetition_guard_cpu"),
+    cpp("test_repetition_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_repetition_guard_asan_cpu",
+        opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_spiral_monitor_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_spiral_monitor_asan_cpu",
+        opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_spec_sampling_dist_cpu"),
     cpp("test_solospec_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_solospec_asan_cpu",
@@ -233,6 +241,7 @@ SUITES = [
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_lineage_prefix_cache_cpu"),
     cpp("test_xe_core_cpu"),
+    cpp("test_xe_core_concepts_cpu"),
     cpp("test_xecores_bench_cpu", srcs=["src/xecores_bench.cpp"], flags=PTHREAD),
     cpp("test_media_residency_cpu", flags=PTHREAD),
     cpp("test_quickstart_and_mem_summary_cpu"),
@@ -296,12 +305,13 @@ SUITES = [
     cpp("test_gpu_sampler_filter_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
     cpp("test_qwen4_vram_radix_cache_cpu", srcs=["src/l0_runtime.cpp"], flags=GC + PTHREAD + ["-lze_loader"]),
     cpp("test_dense_batch_v2_cpu", srcs=TOK + STRUCT, flags=CPU_ONLY + GC + PTHREAD),
-    cpp("test_tool_loop_guard_cpu"),
+    cpp("test_tool_loop_guard_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
     py("test_xe_census"),
     py("test_xe_exl3_allocate"),
+    py("test_xe_moe_profile_xeh1"),
     py("test_xe_release_bench"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_collapse_qwen4_moe_lora"),
@@ -311,6 +321,7 @@ SUITES = [
     py("test_extract_glm5_mtp_sidecar", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_repack_gptq_sym4_g64", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_mxfp4_census", "py-torch"),  # numpy only; runs in the job that installs numpy
+    py("test_xe_exl3_pqtsr", "py-torch"),  # numpy only; runs in the job that installs numpy
     py("test_gemma4_gptq_cpu", "py-torch"),
     py("test_quantize_nemotron_h_xebit4", "py-torch"),
     py("test_quantize_gemma4_12b_cpu", "py-torch"),

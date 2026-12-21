@@ -10,7 +10,9 @@
 
 #include "batched_spec_draft.hpp"
 #include "host_profile.hpp"
+#include "int8_vnni_upload.hpp"
 #include "kv_pool_admission.hpp"
+#include "xe_core/linear_desc.hpp"
 #include "mem_summary.hpp"
 #include "l0_runtime.hpp"
 #include "qwen4_idx_rows.hpp"
@@ -149,35 +151,7 @@ struct Qwen4Config {
     Q4QsaIndexGeometry qsa_index() const { return {indexer_compress_ratio, indexer_budget}; }
 };
 
-struct Q4Linear {
-    int bits = 16;            // 16 = BF16 [N, K], 4 = XeBit4, 3 = XeBit3, 8 = INT8 (see the two tags below)
-    // bits == 8 storage tags, set by the loader and never inferred at launch (Q4MoE carries the same pair):
-    //   (0, 0)   runtime row-INT8 VNNI of upload_bf16_rows_as_int8_vnni: q_pack = VNNI [N/16, K/32, 8, 16],
-    //            d_row = [N]. Read by the fused VNNI HC kernels and qwen4_i8_gemm_xmx_fast (q4_is_vnni_row_i8).
-    //   (128, 0) int8_g128 checkpoint tensor: q_pack = I8 [N, K] row-major, d_row = F32 [N, K/128].
-    //   (0, 128) int8_had128 checkpoint tensor: q_pack = I8 [N, K] row-major (FWHT-128 folded), d_row = F32 [N].
-    //   Both checkpoint tiers (q4_is_i8_tier) run on the qwen4_i8_tiers kernels; src/qwen4_i8_tiers.hpp owns the contract.
-    int group_size = 0;
-    int had_block = 0;
-    void* bf16_w = nullptr;   // [N, K] BF16 (when bits==16)
-    void* q_pack = nullptr;   // [K/8, N] or [3*(K/32), N] int32
-    void* u_pack = nullptr;   // [K/64, N] uint16
-    void* d_row  = nullptr;   // [N] fp32
-    void* s_g32  = nullptr;   // [N/16, K/32, 16] BF16 group-32 scales for runtime int8_g32 VNNI HC weights
-    void* bias_corr = nullptr;// [N] fp32 or nullptr
-    void* signs = nullptr;    // optional Hadamard signs offset (for TP row-slices!)
-    int K = 0;
-    int N = 0;
-    bool is_exl3 = false;     // Native EXL3 (mul1) super-tiled weights (bits == 0)
-    std::vector<Q4Exl3Part> exl3_parts;
-};
-
-// Row-wise symmetric INT8 of BF16 rows [N, K] (host), packed VNNI [N/16, K/32, 8, 16] for the
-// i8 DPAS kernels: bits = 8, q_pack = VNNI weights, d_row = per-row FP32 scale. N % 16 == 0, K % 32 == 0.
-Q4Linear upload_bf16_rows_as_int8_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K);
-// Group-32 symmetric INT8 of BF16 rows [N, K] (host), packed VNNI [N/16, K/32, 8, 16] with
-// BF16 scales s_g32 [N/16, K/32, 16]: bits = 8, group_size = 32, had_block = 0. N % 16 == 0, K % 32 == 0.
-Q4Linear upload_bf16_rows_as_int8_g32_vnni(L0Runtime& l0, const uint16_t* rows, int N, int K);
+using Q4Linear = core::XeLinear;
 
 struct Q4MoE {
     int bits = 4;             // 4 = XeBit4, 3 = XeBit3, 8 = INT8 (group_size 128 / had_block 0 = int8_g128 only)
@@ -198,14 +172,14 @@ struct Q4MoE {
 };
 
 // Checkpoint W8A16 INT8 tensor (int8_g128 or int8_had128): served by the qwen4_i8_tiers kernels.
-inline bool q4_is_i8_tier(const Q4Linear& l) { return l.bits == 8 && l.s_g32 == nullptr && (l.group_size != 0 || l.had_block != 0); }
+inline bool q4_is_i8_tier(const Q4Linear& l) { return core::xe_linear_is_i8_tier(l); }
 inline bool q4_is_i8_tier(const Q4MoE& m)   { return m.bits == 8 && (m.group_size != 0 || m.had_block != 0); }
 // Runtime row-INT8 VNNI weights: the only bits == 8 layout the fused VNNI HC kernels and
 // qwen4_i8_gemm_xmx_fast read. A checkpoint INT8 tensor must never reach those kernels.
-inline bool q4_is_vnni_row_i8(const Q4Linear& l) { return l.bits == 8 && l.group_size == 0 && l.had_block == 0; }
+inline bool q4_is_vnni_row_i8(const Q4Linear& l) { return core::xe_linear_is_vnni_row_i8(l); }
 // Runtime group-32 INT8 VNNI HC weights: served exclusively by the w8g32 HC kernels.
-inline bool q4_is_vnni_g32_i8(const Q4Linear& l) { return l.bits == 8 && l.group_size == 32 && l.had_block == 0 && l.s_g32 != nullptr; }
-inline bool q4_is_vnni_hc_i8(const Q4Linear& l)  { return q4_is_vnni_row_i8(l) || q4_is_vnni_g32_i8(l); }
+inline bool q4_is_vnni_g32_i8(const Q4Linear& l) { return core::xe_linear_is_vnni_g32_i8(l); }
+inline bool q4_is_vnni_hc_i8(const Q4Linear& l)  { return core::xe_linear_is_vnni_hc_i8(l); }
 
 struct Q4HyperConn {
     void* hc_norm = nullptr;  // [4*H] BF16 (1+w)
@@ -270,7 +244,8 @@ struct Q4LayerWeights {
     void* k_sink = nullptr;         // [4, Hkv, 256] rotated BF16 attention sinks (ManifoldKV only, 4 KiB)
     void* v_sink = nullptr;
     void* idx_raw_k_ring = nullptr; // [64, 128] BF16
-    void* idx_k_pool = nullptr;     // [max_seq/4, 128] BF16
+    void* idx_k_pool = nullptr;     // [max_seq/4, 128] BF16, or [max_seq/4, 32] packed 2-bit codes (XE_QSA_INDEX=crht2b)
+    void* idx_k_rms = nullptr;      // [max_seq/4] FP16 RMS plane (XE_QSA_INDEX=crht2b only; 2 B/group)
 
     // MoE + gated shared expert
     void* router_w = nullptr;       // [256, H] BF16
@@ -300,6 +275,7 @@ struct Q4SlotState {
     std::vector<void*> v_sink;         // [num_layers]
     std::vector<void*> idx_raw_k_ring; // [num_layers]
     std::vector<void*> idx_k_pool;     // [num_layers]
+    std::vector<void*> idx_k_rms;      // [num_layers] (XE_QSA_INDEX=crht2b only)
     // Per-slot native MTP state (allocated on rank 0 when cfg_.has_mtp so C>1 & interleaved prefill keep MTP!)
     void* mtp_k_cache = nullptr;
     void* mtp_v_cache = nullptr;
@@ -309,6 +285,7 @@ struct Q4SlotState {
     void* mtp_v_sink = nullptr;
     void* mtp_idx_raw_k_ring = nullptr;
     void* mtp_idx_k_pool = nullptr;
+    void* mtp_idx_k_rms = nullptr;
     void* mtp_h_save = nullptr;        // [max_decode_batch_, hc_dim] BF16 (128 KiB)
     // Hardware-MMU unified paged KV range IDs (L0Runtime::VmemRange indices; -1 when unpaged/linear)
     std::vector<int> vm_k_cache;
@@ -805,6 +782,20 @@ public:
     ze_kernel_handle_t k_idx_qk_mrope_ = nullptr;
     ze_kernel_handle_t k_idx_pool_mrope_ = nullptr;
     ze_kernel_handle_t k_idx_score_ = nullptr;
+    // Optional C-RHT-2b 34 B/group QSA indexer (XE_QSA_INDEX=crht2b, 7.53x vs BF16 idx_pool).
+    bool use_crht2b_idx_ = false;
+    ze_module_handle_t mod_idx_crht2b_       = nullptr;
+    ze_kernel_handle_t k_idx_crht2b_prep_q_  = nullptr;
+    ze_kernel_handle_t k_idx_crht2b_pool_    = nullptr;
+    ze_kernel_handle_t k_idx_crht2b_score_   = nullptr;
+    void* d_idx_crht_mu_    = nullptr; // [128] FP32
+    void* d_idx_crht_signs_ = nullptr; // [128] FP32 {-1, +1}
+    void* d_idx_q_i8_       = nullptr; // [M, 4, 128] INT8
+    void* d_idx_q_scale_    = nullptr; // [M, 4] FP32
+    void* d_idx_q_bias_     = nullptr; // [M, 4] FP32
+    size_t idx_pool_code_bytes_per_group() const noexcept { return use_crht2b_idx_ ? 32u : ((size_t)cfg_.indexer_head_dim * 2u); }
+    size_t idx_pool_rms_bytes_per_group()  const noexcept { return use_crht2b_idx_ ? 2u : 0u; }
+    size_t idx_pool_bytes_per_group()      const noexcept { return idx_pool_code_bytes_per_group() + idx_pool_rms_bytes_per_group(); }
     ze_kernel_handle_t k_idx_topk512_ = nullptr;
     ze_kernel_handle_t k_idx_topk_hist_ = nullptr;
     ze_kernel_handle_t k_idx_topk_collect_ = nullptr;
@@ -1767,6 +1758,9 @@ public:
     // target_layer_ids[j] (feat_tap=1). Must run before the first forward so every recorded graph copies taps.
     // d_mixed_ is identical on every TP rank, so each drafter GPU taps its own (no cross-GPU copy).
     void enable_dflash_taps(const std::vector<int>& target_layer_ids);
+    int dflash_num_taps() const;
+    // Copy one input row of every enabled tap into tap-major host storage [n_taps][hidden] (BF16), one queue sync.
+    void read_dflash_tap_row(int row, uint16_t* dst);
     void* dflash_taps_ = nullptr;
     std::vector<int> dflash_tap_slot_; // [num_layers]: slot copied after layer l's attention HC, -1 = none
 

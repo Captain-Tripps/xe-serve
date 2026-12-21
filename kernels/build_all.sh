@@ -31,12 +31,13 @@ TARGETS = [
     # 75 = 67 + 8 (Wave 3B 128-GRF cooperative SLM FlashDecoding attn_gqa_slm_* x7 + qwen3_gdn_decode_core_m1).
     # 77 = 74 + 3 (Gemma-4 26B-A4B prefill kernels: gemma4_router_rows8_bf16, gemma4_qkv_norm_rope_store_tab_bf16, gemma4_rope_table_f32, #110).
     # 79 = 77 + 2 (GPU sampler filters: xe2_logit_sparse_penalties_f32, xe2_logit_bitmask_f32).
+    # 81 = 79 + 2 (gemma4_ple_inputs_int8 + qwen3_gdn_decode_core_m1_bf16s).
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     79, True, None),
+     81, True, None),
     ("xe2_ops_decode128", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE2_OPS_DECODE128_ONLY",
-     10, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_")),
+     11, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_")),
     # 60 = 39 pruned live kernels + 21 (Inkling-2 XMX prefill & decode kernels, #126).
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
@@ -89,11 +90,11 @@ TARGETS = [
          "q4df_gconv_post_add_rmsnorm_inj_bf16",
          "q4df_i8_dpas_m8_", "q4df_i8_dpas_m16_", "q4df_i8_lm_head_inplace_",
      )),
-    # Loaded only for the drafter XMX/W4 switches (11 = 9 + q4df_w4a4_actq_g128, q4df_w4a4_dpas_k64);
+    # Loaded only for the drafter XMX/W4 switches (14 = 9 + q4df_w4a4_actq_g128, q4df_w4a4_dpas_k64 + 3 opt-in XeDraft-v2 head kernels);
     # install.sh still requires it in every pack.
     ("dflash_xmx", "dflash_xmx.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     11, False, ("q4df_",)),
+     14, False, ("q4df_", "xedraft_v2_head_")),
     ("inkling2_dspark", "inkling2_dspark.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      14, True, None),
@@ -182,22 +183,23 @@ TARGETS = [
     # hc_fn_split, hc_mix_xmx, hc_sinkhorn). IGC inlines the float math builtins here, so no
     # Intel_Symbol_Table_Void_Program.
     # 28 = 26 + 2 (glm5_topk64_mass_s1, glm5_topk64_mass_s2 certified GPU top-64 + mass reduction).
+    # 30 = 28 + 2 (glm5_mla_qback_vnni_bf16, glm5_mla_vproj_vnni_bf16 VNNI-packed MLA + single-pass M=9..16).
     ("glm5_next_ops", "glm5_next_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     28, True, None),
+     30, True, None),
     # Same source without the prefill-only kernels (GLM5_DECODE128_ONLY): the decode and verify kernels at 128 GRF.
     ("glm5_next_ops_decode128", "glm5_next_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DGLM5_DECODE128_ONLY",
-     23, False, ("glm5_",)),
+     25, False, ("glm5_",)),
     # DeepSeek-V4.1-Flash: one source, two GRF budgets; every kernel must be spill-free in both builds.
-    # 58 executable kernels (incl. dsv41_fp8_xmx_gemm multi-row XMX FP8).
+    # 62 executable kernels (incl. dsv41_fp8_xmx_gemm multi-row XMX FP8 and 4 32-WG radix top-k kernels).
     ("deepseek_v41_ops", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     58, True, None),
+     62, True, None),
     # One 8-head group per subgroup on the narrower register file.
     ("deepseek_v41_ops_decode128", "deepseek_v41_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DDSV41_GRF128",
-     58, False, ("dsv41_",)),
+     62, False, ("dsv41_",)),
     # W8A16 INT8 tiers (XeBit4.9 / 5.5 / 6.2 / 8.3): one source, two GRF budgets. The prefill GEMMs are
     # dispatched from the 256-GRF build, the M-invariant decode kernels from the 128-GRF build.
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
@@ -275,6 +277,10 @@ TARGETS = [
     ("qwen4_tree", "qwen4_tree_kernels.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
      5, True, None),
+    # Optional C-RHT-2b 34 B/group QSA indexer kernels (XE_QSA_INDEX=crht2b, 7.53x vs BF16 idx_pool): pure 128-GRF, 0-spill gated.
+    ("qwen4_qsa_crht2b", "qwen4_qsa_crht2b.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
+     3, True, None),
 ]
 
 def ze_info_text(payload: bytes) -> str:

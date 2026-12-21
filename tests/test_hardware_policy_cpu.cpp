@@ -161,7 +161,7 @@ static void test_detect_cpu_and_memory() {
         Fixture f("avx512");
         make_cpu(f, kAvx512, 32, 2, "32M", 4);
         const CpuInfo c = detect_cpu(f.proc.string(), f.sys.string());
-        check(c.isa == CpuIsa::Avx512, "AVX-512 F/BW/VL classifies as avx512");
+        check(c.isa == CpuIsa::Avx512Vnni, "AVX-512 F/BW/VL+VNNI classifies as avx512+vnni");
         check(c.physical_cores == 32 && c.logical_cores == 64, "32 cores / 64 threads detected");
         check(c.l3_bytes == (4 * (32ULL << 20)), "four distinct L3 instances are summed");
     }
@@ -197,7 +197,8 @@ static void test_bandwidth_model() {
     check(std::abs(pcie_link_raw_gbps(16.0, 16) - 31.5) < 0.1, "Gen4 x16 raw is about 31.5 GB/s");
     check(std::abs(pcie_bcs_gbps(topo(CpuIsa::Avx2Fma, 8, 0, 1, 32, 32.0, 16).gpu) - kMeasuredBcsCeilingGbps) < 1e-9,
           "Gen5 x16 BCS is capped at the measured ceiling");
-    check(pcie_bcs_gbps(topo(CpuIsa::Avx2Fma, 8, 0, 1, 12, 16.0, 8).gpu) < 13.0, "Gen4 x8 BCS is link-limited below the ceiling");
+    check(pcie_bcs_gbps(topo(CpuIsa::Avx2Fma, 8, 0, 1, 12, 16.0, 8).gpu) < 13.0,
+          "Gen4 x8 BCS is link-limited below the ceiling by line coding plus framing efficiency");
     check(std::abs(nvme_read_roof_gbps(3, 4) - 2.4) < 1e-9 && std::abs(nvme_read_roof_gbps(4, 4) - 6.5) < 1e-9, "NVMe Gen3/Gen4 read roofs");
     check(nvme_read_roof_gbps(4, 2) < nvme_read_roof_gbps(4, 4), "narrower NVMe link lowers the roof");
 
@@ -205,20 +206,47 @@ static void test_bandwidth_model() {
     avx2.isa = CpuIsa::Avx2Fma;
     avx2.physical_cores = 8;
     avx2.logical_cores = 16;
-    const double e8 = estimate_cpu_cold_gbps(avx2, 0.0).gbps;
+    const double e8 = estimate_cpu_cold_gbps(avx2, 0.0, ModelFormat::Exl3Mul1).gbps;
     check(e8 > 4.0 && e8 < 6.0, "8-core AVX2 estimate matches the measured ~5 GB/s");
     CpuInfo big;
     big.isa = CpuIsa::Avx512;
     big.physical_cores = 64;
-    check(estimate_cpu_cold_gbps(big, 0.0).gbps > 30.0, "64-core host reaches the 20-60 GB/s class");
-    check(std::abs(estimate_cpu_cold_gbps(big, 0.0).gbps - estimate_cpu_cold_gbps(avx2, 0.0).gbps * 8.0) < 1e-9,
-          "AVX-512 host uses the shipped AVX2 kernel rate per core");
-    const CpuDecodeEstimate capped = estimate_cpu_cold_gbps(big, 20.0);
+    check(estimate_cpu_cold_gbps(big, 0.0, ModelFormat::Exl3Mul1).gbps > 60.0, "64-core AVX-512 host uses the format-aware EXL3 rate");
+    check(std::abs(estimate_cpu_cold_gbps(big, 0.0, ModelFormat::Exl3Mul1).gbps - 64.0 * 0.95) < 1e-9,
+          "AVX-512 EXL3 single-row policy rate is a conservative 0.95 GB/s per core");
+    const CpuDecodeEstimate capped = estimate_cpu_cold_gbps(big, 20.0, ModelFormat::Exl3Mul1);
     check(std::abs(capped.gbps - 16.0) < 1e-9 && capped.source == "cores+mem", "measured memory bandwidth caps the estimate at 80%");
     CpuInfo scalar;
     scalar.isa = CpuIsa::Scalar;
     scalar.physical_cores = 8;
-    check(estimate_cpu_cold_gbps(scalar, 0.0).gbps < 1.5, "scalar CPU estimate is far below PCIe");
+    check(estimate_cpu_cold_gbps(scalar, 0.0, ModelFormat::Exl3Mul1).gbps < 1.5, "scalar CPU estimate is far below PCIe");
+
+    check(std::abs(cpu_cold_rate_per_core(ModelFormat::XeBit, CpuIsa::Avx512Vnni, 1).gbps_per_core - 8.0) < 1e-12,
+          "XeBit + AVX-512 VNNI table rate is 8.0 GB/s/core");
+    check(std::abs(cpu_cold_rate_per_core(ModelFormat::Exl3Mul1, CpuIsa::Avx512, 1).gbps_per_core - 0.95) < 1e-12 &&
+          std::abs(cpu_cold_rate_per_core(ModelFormat::Exl3Mul1, CpuIsa::Avx512, 4).gbps_per_core - 5.5) < 1e-12,
+          "EXL3 AVX-512 table rates are 0.95 single-row and 5.5 multi-row");
+    check(std::abs(cpu_cold_rate_per_core(ModelFormat::Mxfp4, CpuIsa::Avx512, 1).gbps_per_core - 1.2) < 1e-12 &&
+          std::abs(cpu_cold_rate_per_core(ModelFormat::Mxfp4, CpuIsa::Avx512, 4).gbps_per_core - 15.0) < 1e-12,
+          "MXFP4 AVX-512 table rates are 1.2 single-row and 15.0 multi-row");
+    for (int cores : {8, 16}) {
+        const Topology texl3 = topo(CpuIsa::Avx512, cores, 0.0, 1, 12, 16.0, 8, 64);
+        check(!resolve_cpu_cold(CpuColdRequest::Auto, texl3, qwen4(ModelFormat::Exl3Mul1)).enabled,
+              "single-row EXL3 auto stays off on " + std::to_string(cores) + "-core Gen4 x8 host");
+        const Topology txnni = topo(CpuIsa::Avx512Vnni, cores, 0.0, 1, 12, 16.0, 8, 64);
+        check(resolve_cpu_cold(CpuColdRequest::Auto, txnni, qwen4(ModelFormat::XeBit)).enabled,
+              "XeBit auto turns on on " + std::to_string(cores) + "-core AVX-512 VNNI Gen4 x8 host");
+    }
+
+    for (ModelFormat bad : {ModelFormat::Unknown, ModelFormat::Fp8, ModelFormat::Bf16, ModelFormat::Int4, ModelFormat::Nvfp4}) {
+        check(cpu_cold_rate_per_core(bad, CpuIsa::Scalar, 1).gbps_per_core == 0.0,
+              std::string("unsupported format fails closed on scalar CPUs: ") + model_format_name(bad));
+        ColdPolicyInput in;
+        in.format = bad;
+        in.cpu = scalar;
+        in.pcie_reference_gbps = 1.0;
+        check(!evaluate_cpu_cold_auto(in).enabled, std::string("auto rejects unsupported format: ") + model_format_name(bad));
+    }
 }
 
 // ---- --moe-cpu-cold policy --------------------------------------------------------------------------
@@ -249,7 +277,7 @@ static void test_policy_matrix() {
         const Topology t = topo(CpuIsa::Avx512, 64, 250.0, 1, 32, 32.0, 16, 256);
         const Decision d = resolve_cpu_cold(CpuColdRequest::Auto, t, qwen4());
         check(d.enabled && d.policy == "cpu-cold" && d.env_value == "1", "many-core AVX-512 host auto picks CPU-cold");
-        check(d.cpu_gbps >= 20.0 && d.cpu_gbps <= 60.0, "estimate lands in the 20-60 GB/s class");
+        check(d.cpu_gbps >= 20.0 && d.cpu_gbps <= 80.0, "estimate lands in the format-aware 20-80 GB/s class");
         check(!d.rejected.empty() && d.rejected[0].policy == "pcie-bcs", "rejected alternative is pcie-bcs");
     }
     // Many cores but starved memory bandwidth: auto stays on PCIe.
@@ -660,7 +688,7 @@ static void test_battlemage_internal_bridge_link() {
           "walks two parents up to the real switch port (Gen4 x8 of Gen5 x16)");
     const GpuTopology t = xe2::doctor::gpu_topology(gpus);
     check(pcie_gen_from_gt_s(t.pcie_gt_s) == 4 && t.pcie_width == 8, "topology reports the slot link, not gen1 x1");
-    check(std::abs(pcie_bcs_gbps(t) - 12.6) < 0.1, "BCS estimate follows the Gen4 x8 slot (about 12.6 GB/s)");
+    check(std::abs(pcie_bcs_gbps(t) - 12.6) < 0.1, "BCS estimate follows the Gen4 x8 slot with link efficiency (about 12.6 GB/s)");
     check(t.vram_bytes == (32ULL << 30), "xe driver without mem_info_vram_total: PCI ID table gives 32 GiB");
 
     xe2::doctor::Options o = doctor_opts(f);

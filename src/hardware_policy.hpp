@@ -39,29 +39,14 @@
 #include <thread>
 #include <vector>
 
+#include "format_isa_policy.hpp"
+
 namespace xe2::hwpolicy {
 
 namespace fs = std::filesystem;
 
 // ---- CPU -------------------------------------------------------------------------------------------
 
-enum class CpuIsa { Scalar = 0, Avx2Fma = 1, Avx512 = 2, Avx512Bf16 = 3 };
-
-inline const char* cpu_isa_name(CpuIsa isa) noexcept {
-    switch (isa) {
-        case CpuIsa::Avx512Bf16: return "avx512+bf16/fp16";
-        case CpuIsa::Avx512:     return "avx512";
-        case CpuIsa::Avx2Fma:    return "avx2+fma";
-        default:                 return "scalar";
-    }
-}
-
-struct CpuInfo {
-    CpuIsa isa = CpuIsa::Scalar;
-    int logical_cores = 0;
-    int physical_cores = 0;   // 0 = unknown, estimated from logical in cpu_cold_cores()
-    uint64_t l3_bytes = 0;    // sum over distinct L3 instances (0 = unknown)
-};
 
 inline std::string trim_copy(std::string s) {
     auto ws = [](unsigned char c) { return std::isspace(c) != 0; };
@@ -94,15 +79,6 @@ inline uint64_t parse_cache_size(const std::string& raw) {
         else return 0;
     }
     return static_cast<uint64_t>(v) * mult;
-}
-
-inline CpuIsa classify_cpu_flags(const std::set<std::string>& flags) {
-    auto has = [&](const char* f) { return flags.count(f) != 0; };
-    if (has("avx512f") && has("avx512bw") && has("avx512vl")) {
-        return (has("avx512_bf16") || has("avx512_fp16")) ? CpuIsa::Avx512Bf16 : CpuIsa::Avx512;
-    }
-    if (has("avx2") && has("fma")) return CpuIsa::Avx2Fma;
-    return CpuIsa::Scalar;
 }
 
 inline CpuInfo detect_cpu(const std::string& proc_root = "/proc", const std::string& sys_root = "/sys") {
@@ -280,55 +256,17 @@ inline double nvme_read_roof_gbps(int gen, int width) noexcept {
 // ---- bandwidth model -------------------------------------------------------------------------------
 
 // Copy-engine ceiling measured for host->device expert uploads on a Gen5 x16 Pro B70 (~15 GB/s).
-// Narrower or slower links are limited by the link itself, so the estimate is min(link*0.8, ceiling).
+// pcie_link_raw_gbps accounts for line coding only; TLP/DLLP/DMA framing still costs real
+// throughput, so keep the measured 0.8 link-efficiency factor. Narrower or slower links are
+// limited by min(link * efficiency, ceiling).
 inline constexpr double kMeasuredBcsCeilingGbps = 15.0;
 inline constexpr double kBcsLinkEfficiency = 0.8;
-
-// EXL3 `mul1` decode throughput per physical core, GB/s of packed expert bytes. The AVX2+F16C path
-// measured ~5 GB/s on an 8-core AVX2 desktop (0.6 per core). The shipped CPU-cold kernels are AVX2
-// and scalar only, so AVX-512 hosts run the AVX2 path until an AVX-512 kernel lands.
-inline constexpr double kCpuColdGbpsPerCoreAvx2 = 0.6;
-inline constexpr double kCpuColdGbpsPerCoreScalar = 0.12;
-inline constexpr CpuIsa kCpuColdKernelMaxIsa = CpuIsa::Avx2Fma;
-inline constexpr int kCpuColdMaxWorkers = 64;
-inline constexpr double kMemBandwidthUsable = 0.8;     // share of measured read bandwidth the workers can use
-inline constexpr double kCpuAdvantageMargin = 1.25;    // auto needs CPU >= 1.25x BCS, so near-ties stay on PCIe
 inline constexpr uint64_t kHostHeadroomBytes = 4ULL << 30;
-
-inline CpuIsa cpu_cold_kernel_isa(CpuIsa host) noexcept {
-    return static_cast<int>(host) > static_cast<int>(kCpuColdKernelMaxIsa) ? kCpuColdKernelMaxIsa : host;
-}
-
-inline int cpu_cold_workers(const CpuInfo& cpu) noexcept {
-    int n = cpu.physical_cores > 0 ? cpu.physical_cores : std::max(1, cpu.logical_cores / 2);
-    return std::max(1, std::min(n, kCpuColdMaxWorkers));
-}
 
 inline double pcie_bcs_gbps(const GpuTopology& gpu) noexcept {
     // A virtual-bridge reading means the slot link was not found: treat it as unknown, never as 0.2 GB/s.
     const double raw = is_virtual_bridge_link(gpu.pcie_gt_s, gpu.pcie_width) ? 0.0 : pcie_link_raw_gbps(gpu.pcie_gt_s, gpu.pcie_width);
     return raw > 0.0 ? std::min(raw * kBcsLinkEfficiency, kMeasuredBcsCeilingGbps) : kMeasuredBcsCeilingGbps;
-}
-
-// Estimated CPU decode rate in GB/s of packed expert bytes, and where the number came from.
-struct CpuDecodeEstimate {
-    double gbps = 0.0;
-    std::string source;   // "cores" (model) | "cores+mem" (model capped by a measured read bandwidth)
-};
-
-inline CpuDecodeEstimate estimate_cpu_cold_gbps(const CpuInfo& cpu, double measured_host_read_gbps) {
-    const double per_core = cpu_cold_kernel_isa(cpu.isa) == CpuIsa::Scalar ? kCpuColdGbpsPerCoreScalar
-                                                                            : kCpuColdGbpsPerCoreAvx2;
-    CpuDecodeEstimate e;
-    e.gbps = per_core * static_cast<double>(cpu_cold_workers(cpu));
-    e.source = "cores";
-    if (measured_host_read_gbps > 0.0 && measured_host_read_gbps * kMemBandwidthUsable < e.gbps) {
-        e.gbps = measured_host_read_gbps * kMemBandwidthUsable;
-        e.source = "cores+mem";
-    } else if (measured_host_read_gbps > 0.0) {
-        e.source = "cores+mem";
-    }
-    return e;
 }
 
 inline const char* host_memory_tier_name(double measured_read_gbps) noexcept {
@@ -373,21 +311,6 @@ inline double measure_host_read_gbps(int threads, size_t total_bytes = 512ULL <<
 
 // ---- model profile and CPU-cold support ------------------------------------------------------------
 
-enum class ModelFormat { Unknown, XeBit, Exl3Mul1, Fp8, Mxfp4, Bf16, Int4, Nvfp4 };
-
-inline const char* model_format_name(ModelFormat f) noexcept {
-    switch (f) {
-        case ModelFormat::XeBit:    return "xebit";
-        case ModelFormat::Exl3Mul1: return "exl3-mul1";
-        case ModelFormat::Fp8:      return "fp8";
-        case ModelFormat::Mxfp4:    return "mxfp4";
-        case ModelFormat::Bf16:     return "bf16";
-        case ModelFormat::Int4:     return "int4";
-        case ModelFormat::Nvfp4:    return "nvfp4";
-        default:                    return "unknown";
-    }
-}
-
 enum class Engine { Other, Qwen4Moe, DeepSeekV41, GlmFlash, NemoChonk, MuseGlimmer };
 
 inline Engine engine_from_model_type(const std::string& t) noexcept {
@@ -418,6 +341,7 @@ struct ModelProfile {
     uint64_t ngram_sidecar_bytes = 0; // auto-discovered PLE table sidecar bytes, 0 = none/unknown
     bool embedded_mtp = false;       // checkpoint config carries an embedded MTP block
     int exl3_expert_bits2 = 0;       // uniform expert bits2 when known, 0 = unknown / per layer
+    int cpu_cold_rows_per_expert = 1;  // rows sharing one cold expert stream; multi-row rates start at 4
 };
 
 enum class Support { No, PerLayer, Yes };
@@ -519,7 +443,7 @@ inline Decision resolve_cpu_cold(CpuColdRequest req, const Topology& t, const Mo
     Decision d;
     d.requested = req;
     d.format = cpu_cold_format_support(m);
-    const CpuDecodeEstimate est = estimate_cpu_cold_gbps(t.cpu, t.measured_host_read_gbps);
+    const CpuDecodeEstimate est = estimate_cpu_cold_gbps(t.cpu, t.measured_host_read_gbps, m.format, m.cpu_cold_rows_per_expert);
     d.cpu_gbps = est.gbps;
     d.bandwidth_source = est.source;
     d.pcie_bcs_gbps = pcie_bcs_gbps(t.gpu);
