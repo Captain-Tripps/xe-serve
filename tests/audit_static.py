@@ -915,6 +915,7 @@ def check_header_modularity_budget():
         "main.cpp",
         "qwen4_model.cpp",
         "qwen4_dflash2.hpp",
+        "qwen4_pp_group.hpp",
     }
 
     src_root = os.path.join(ROOT, "src")

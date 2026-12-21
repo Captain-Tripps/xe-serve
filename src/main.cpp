@@ -282,7 +282,9 @@ struct SessionIO {
     std::function<void()> on_generated_token;
     std::shared_ptr<std::atomic<int>> cache_read_tokens;
 
-    bool should_abort() const { return abort_probe && abort_probe(); }
+    bool should_abort() const {
+        return xe2::serve_stop_requested() || (abort_probe && abort_probe());
+    }
     // Drafted tokens skip the budget, so serial-only sessions draft only once the budget is settled.
     bool budget_blocks_drafts() const { return thinking_budget && !thinking_budget->settled(); }
 };
@@ -3126,7 +3128,7 @@ public:
         }
 
         bool enqueue_token(int tid) {
-            if (cancelled.load(std::memory_order_relaxed)) return false;
+            if (cancelled.load(std::memory_order_relaxed) || xe2::serve_stop_requested()) return false;
             std::lock_guard<std::mutex> lk(q_mu);
             if (cancelled.load(std::memory_order_relaxed)) return false;
             if (!guard_stop.empty()) return false;
@@ -4406,7 +4408,7 @@ private:
                 if (stop_ && active.empty() && uploads.empty() && pending_.empty() && parked_.empty()) break;
                 // Queued jobs whose client left while waiting must not take a slot.
                 for (auto it = pending_.begin(); it != pending_.end();) {
-                    if ((*it)->cancelled.load(std::memory_order_relaxed)) {
+                    if ((*it)->cancelled.load(std::memory_order_relaxed) || xe2::serve_stop_requested()) {
                         (*it)->finish_reason = "stop";
                         (*it)->wait_reason = held_reason(**it);
                         if (auto l = job_end_line(**it, "cancelled", "none"); !l.empty()) deferred_log.push_back(std::move(l));
@@ -4654,7 +4656,7 @@ private:
             // of running jobs against an impossible reservation set.
             for (size_t pi = 0; pi < parked_.size();) {
                 auto j = parked_[pi];
-                if (!stop_ && !j->cancelled.load(std::memory_order_relaxed)) {
+                if (!stop_ && !xe2::serve_stop_requested() && !j->cancelled.load(std::memory_order_relaxed)) {
                     ++pi;
                     continue;
                 }
@@ -4764,7 +4766,7 @@ private:
                 if (!active_slice_.in_flight() && priority_prefill_idx == active.size()) {
                     prefill_cursor = (i + 1) % active.size();
                 }
-                if (j->cancelled.load(std::memory_order_relaxed)) {
+                if (j->cancelled.load(std::memory_order_relaxed) || xe2::serve_stop_requested()) {
                     j->finish_reason = "stop";
                     finish_job(j, free_slots);
                     active.erase(active.begin() + i);
