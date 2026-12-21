@@ -6272,12 +6272,14 @@ std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr
     ensure_slot_kv_capacity(active_slot_, snap.len);
     token_history_ = entry->tokens;
     auto u = std::make_shared<Q4PrefixUpload>();
-    auto add = [&](void* dst, size_t off, const uint8_t* src, size_t n) { u->copies.push_back({static_cast<uint8_t*>(dst) + off, src, n}); };
+    // The first block of every destination buffer is marked: a copy must not run on from one buffer into the next (qwen4_prefix_upload_runs.hpp).
+    auto add = [&](void* dst, size_t off, const uint8_t* src, size_t n, bool head) { u->copies.push_back({static_cast<uint8_t*>(dst) + off, src, n, head}); };
     visit_restore(snap,
-        [&](void* dst, const std::vector<uint8_t>& src) { if (!src.empty()) add(dst, 0, src.data(), src.size()); },
+        [&](void* dst, const std::vector<uint8_t>& src) { if (!src.empty()) add(dst, 0, src.data(), src.size(), true); },
         [&](void* dst, const Q4CowBuf& src) {
             size_t off = 0;
-            for (const auto& blk : src.blocks) if (blk && !blk->empty()) { add(dst, off, blk->data(), blk->size()); off += blk->size(); }
+            bool head = true;
+            for (const auto& blk : src.blocks) if (blk && !blk->empty()) { add(dst, off, blk->data(), blk->size(), head); head = false; off += blk->size(); }
         });
     u->entry = std::move(entry);
     { std::lock_guard<std::mutex> lk(upload_mu_); upload_q_.push_back(u); }
@@ -6286,38 +6288,19 @@ std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr
 }
 
 // Fills one pinned half from the blocks, hands it to the copy engine and fills the other meanwhile. A half is refilled only after the list
-// that reads it has drained. Blocks that are contiguous on the card go as one copy.
+// that reads it has drained. Blocks of one buffer that are contiguous on the card go as one copy; q4_walk_prefix_upload keeps buffers apart.
 void Qwen4Engine::run_prefix_upload(Q4PrefixUpload& u) {
     auto drain = [&] { ze_check(zeCommandListHostSynchronize(upload_cl_, UINT64_MAX), "prefix upload sync"); };
     int half = 0;
-    size_t fill = 0, run0 = 0;
-    uint8_t* run_dst = nullptr;
     bool in_flight = false;
-    auto close_run = [&] {
-        if (run_dst && fill > run0)
-            ze_check(zeCommandListAppendMemoryCopy(upload_cl_, run_dst, h_upload_stage_ + half * kUploadHalfBytes + run0, fill - run0, nullptr, 0, nullptr), "prefix upload copy");
-        run_dst = nullptr;
-        run0 = fill;
-    };
     try {
-        for (const auto& c : u.copies) {
-            size_t off = 0;
-            while (off < c.bytes) {
-                if (fill == kUploadHalfBytes) {
-                    if (in_flight) drain();
-                    close_run();
-                    in_flight = true;
-                    half ^= 1;
-                    fill = run0 = 0;
-                }
-                const size_t n = std::min(c.bytes - off, kUploadHalfBytes - fill);
-                if (!run_dst || run_dst + (fill - run0) != c.dst + off) { close_run(); run_dst = c.dst + off; }
-                std::memcpy(h_upload_stage_ + half * kUploadHalfBytes + fill, c.src + off, n);
-                fill += n;
-                off += n;
-            }
-        }
-        close_run();
+        q4_walk_prefix_upload(u.copies, kUploadHalfBytes,
+            [&](const Q4UploadCopy& c, size_t off, size_t fill, size_t n) { std::memcpy(h_upload_stage_ + half * kUploadHalfBytes + fill, c.src + off, n); },
+            [&](uint8_t* dst, size_t run0, size_t n) {
+                ze_check(zeCommandListAppendMemoryCopy(upload_cl_, dst, h_upload_stage_ + half * kUploadHalfBytes + run0, n, nullptr, 0, nullptr), "prefix upload copy");
+            },
+            [&] { if (in_flight) drain(); },
+            [&] { in_flight = true; half ^= 1; });
         drain();
     } catch (...) {
         upload_undrained_ = zeCommandListHostSynchronize(upload_cl_, UINT64_MAX) != ZE_RESULT_SUCCESS;
