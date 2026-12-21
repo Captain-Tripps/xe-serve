@@ -2613,6 +2613,7 @@ void Inkling2Engine::capture_slot_prefix(int slot, int n_tokens, Ink2SlotPrefix&
     if (n_tokens < 0 || n_tokens > max_seq_) {
         throw std::runtime_error("Inkling2Engine::capture_slot_prefix n_tokens out of range");
     }
+    const int D = cfg_.hidden_size;
     l0_.sync();   // drain every in-flight write before snapshotting device state
     out.n_tokens = n_tokens;
     const size_t nvis = visits_by_slot_[(size_t)slot].size();
@@ -2660,6 +2661,7 @@ void Inkling2Engine::restore_slot_prefix(int slot, const Ink2SlotPrefix& snap) {
         snap.rings.size() != visits_by_slot_[(size_t)slot].size()) {
         throw std::runtime_error("Fail-closed Inkling-2 prefix snapshot visit count mismatch");
     }
+    const int D = cfg_.hidden_size;
     invalidate_m1_sample_cache();
     reset_slot(slot);   // zero the short-conv rings; caches are written before ever read
     for (size_t vi = 0; vi < snap.visits.size(); ++vi) {
