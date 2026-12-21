@@ -11863,7 +11863,7 @@ static int run_main(int argc, char** original_argv) {
         if (nc_vision_avail && po.model.slots == 1) {
             const auto tv0 = std::chrono::steady_clock::now();
             nc_vision = std::make_unique<xe2::NemoChonkVisionEncoder>(pipe.primary_runtime(), kernel_dir, model_dir,
-                                                                      nc_vision_resident);
+                                                                      nc_vision_resident, vision_image_cache_bytes);
             const auto& vc = nc_vision->config();
             std::printf("[NcVision] Enabled: %dL Pixtral ViT + patch merger + adapter | residency=%s | "
                         "VRAM %.2f GiB, pinned host %.2f GiB | max %dpx | loaded in %.1f s\n",
@@ -11907,7 +11907,7 @@ static int run_main(int argc, char** original_argv) {
             ov.reserve(rows.size());
             for (const auto& r : rows) {
                 const auto& e = vr.encoded[(size_t)r.image];
-                ov.push_back({r.pos, r.count, e.embeds_bf16.data() + (size_t)r.row * (size_t)e.cols * (size_t)vc.text_dim});
+                ov.push_back({r.pos, r.count, e.embeds_bf16->data() + (size_t)r.row * (size_t)e.cols * (size_t)vc.text_dim});
             }
             vr.cache_key = xe2::ncv::cache_key_prompt(prompt_ids, rows, hashes);
             pipe.set_embed_overrides(ov);
@@ -11943,6 +11943,7 @@ static int run_main(int argc, char** original_argv) {
                 hc.vision = true;
                 hc.vision_vram_mib = (int)(nc_vision->device_weight_bytes() >> 20);
                 xe2::NemoChonkVisionEncoder* venc = nc_vision.get();
+                hc.vision_image_cache_stats = [venc] { return venc->image_cache_stats(); };
                 hc.vision_probe = [venc](const uint8_t* bytes, size_t len, int& gh, int& gw, int& nt, std::string& err) {
                     return venc->probe_image(bytes, len, gh, gw, nt, err);
                 };
