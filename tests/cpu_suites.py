@@ -63,6 +63,7 @@ SUITES = [
     cpp("test_batched_spec_draft_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_dense_verify_exact_cpu", flags=["-ffp-contract=off"]),
     cpp("test_dflash_ext_cpu"),
+    cpp("test_dflash_suffix_cascade_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_dspine_b16_cpu"),
     cpp("test_dflash_vocab_map_cpu"),
     cpp("test_dflash_w4_cpu"),

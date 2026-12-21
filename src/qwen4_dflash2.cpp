@@ -2510,11 +2510,8 @@ void Qwen4DFlash2Drafter::ingest_context(int pos0, int n, int r0, bool defer) {
     if (n <= 0) return;
     if (r0 < 0 || pos0 < 0 || r0 + n > target_.max_batch_) df_fail("ingest_context rows out of range");
     target_slot_ = target_.active_slot_; // callers ingest with their own slot selected
-    if (n > ring_cap_) { // only the last ring_cap positions can ever be attended to
-        r0 += n - ring_cap_;
-        pos0 += n - ring_cap_;
-        n = ring_cap_;
-    }
+    // Only the last min(ring_cap_, sliding_window) context positions can ever be attended to.
+    if (!q4_dflash2_trim_ingest_span(pos0, n, r0, ring_cap_, cfg_.sliding_window)) return;
     if (n > 16) { // Prefill ingest: chunked at <=256 rows (uses INT8 W8A8 prefill when use_ingest_i8_).
         const int fc_k = n_taps_ * cfg_.hidden_size;
         const bool has_w8a8_pre = use_ingest_i8_ && target_.k_i8_row_w8a8_pre_ != nullptr &&

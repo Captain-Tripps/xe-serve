@@ -6610,7 +6610,11 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     const int k_df_max = std::clamp(dflash_k, 1, std::min(k_blk, k_max));
     const int k_df_full = std::clamp(dflash_k_req, k_df_max, std::max(k_df_max, std::min(k_blk, k_max)));
     xe2::Qwen4LocalityKCeiling k_ceiling(k_df_max, k_df_full);
-    const bool use_suffix = !env_suffix_off && (suffix_k > 0 || env_suffix_on || k_max > k_blk);
+    const bool no_suffix_first = std::getenv("XE_DFLASH_NO_SUFFIX_FIRST") != nullptr &&
+                                 std::string(std::getenv("XE_DFLASH_NO_SUFFIX_FIRST")) == "1";
+    const bool env_suffix_lookup = xe2::suffix_lookup_enabled();
+    const bool suffix_lookup = !env_suffix_off && !no_suffix_first && env_suffix_lookup;
+    const bool use_suffix = !env_suffix_off && (suffix_k > 0 || env_suffix_on || suffix_lookup || k_max > k_blk);
     const int suffix_ext_cap = use_suffix
         ? (suffix_k > 0 ? std::min(suffix_k, k_max) : k_max)
         : 0;
@@ -6618,11 +6622,10 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     const bool force_chain = (std::getenv("XE_DFLASH_CHAIN_FORCE") != nullptr &&
                               std::string(std::getenv("XE_DFLASH_CHAIN_FORCE")) == "1");
     // Suffix-first steps verify a suffix match instead of a GPU draft: the 6-gram / 8-token fast path when K runs
-    // past the drafter block, or the --suffix-draft cascade (K_skip = XE_DFLASH_SUFFIX_SKIP, with backoff).
-    const bool no_suffix_first = std::getenv("XE_DFLASH_NO_SUFFIX_FIRST") != nullptr &&
-                                 std::string(std::getenv("XE_DFLASH_NO_SUFFIX_FIRST")) == "1";
+    // past the drafter block, the --suffix-draft cascade (K_skip = XE_DFLASH_SUFFIX_SKIP, with backoff), or the
+    // opt-in XE_DFLASH_SUFFIX_LOOKUP=1 cascade (>=2-token match, with backoff).
     xe2::SuffixCascade cascade(xe2::suffix_cascade_config(use_suffix ? suffix_k : 0, use_suffix && (k_max > k_blk),
-                                                          no_suffix_first));
+                                                          no_suffix_first, suffix_lookup));
 
     xe2::host_profile_reset();
     auto t_pre0 = std::chrono::steady_clock::now();
@@ -6803,7 +6806,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         } catch (...) {}
     }
 
-    xe2::SuffixDrafter suffix(3, 8);
+    xe2::SuffixDrafter suffix(suffix_lookup ? xe2::kSuffixLookupMinMatch : 3, 8);
     if (use_suffix) {
         const int idx_start = std::max(0, n_prompt - 32768);
         suffix.ingest(prompt.data() + idx_start, (size_t)(n_prompt - idx_start));
@@ -6826,6 +6829,14 @@ static int run_qwen4_dflash2_session(EngineT& engine,
     bool prefetched_eager = false;
     int  prefetched_k = 0;
     xe2::SuffixMatch prefetched_suffix_first{};
+    if (suffix_lookup && !hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
+        const int init_k_cap = std::min({engine.cfg_.qsa_index().cap_verify_draft(pos, k_max),
+                                         max_tokens - (int)gen.size() - 1, engine.max_seq_ - pos - 2});
+        if (const int sb = cascade.budget(init_k_cap, suffix_ext_cap); sb > 0) {
+            const auto sm = suffix.match_tail(nullptr, 0, sb, cascade.config().min_match_n);
+            if (cascade.take(sm)) prefetched_suffix_first = sm;
+        }
+    }
 
     xe2::host_profile_reset();
     auto t_dec0 = std::chrono::steady_clock::now();
