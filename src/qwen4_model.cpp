@@ -826,6 +826,36 @@ static Q4Linear load_exl3_linear_row_slice_as_i8_had128(L0Runtime& l0, const Saf
                             i8m, k_len, expected_N);
 }
 
+// Order experts by physical shard offset before partitioning them across threads. EXL3 shards store
+// every expert tensor contiguously; numeric expert order is only mostly physical because the checkpoint
+// builder emits the up-projection block before expert 0's down projection. On a cold mmap, numeric order
+// makes every worker chase small distant extents and multiplies page faults; physical order turns the
+// same traversal into monotone shard streams without changing one output word.
+static inline std::vector<int> exl3_physical_expert_order(int E, const std::vector<const TensorView*>& tr_views) {
+    std::vector<int> ord((size_t)E);
+    for (int e = 0; e < E; ++e) ord[(size_t)e] = e;
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+        const TensorView& ta = *tr_views[(size_t)a];
+        const TensorView& tb = *tr_views[(size_t)b];
+        if (ta.file_idx != tb.file_idx) return ta.file_idx < tb.file_idx;
+        return ta.file_off < tb.file_off;
+    });
+    return ord;
+}
+
+template <typename Views>
+static inline std::vector<int> exl3_physical_expert_order_triplet(int E, const std::vector<Views>& views) {
+    std::vector<int> ord((size_t)E);
+    for (int e = 0; e < E; ++e) ord[(size_t)e] = e;
+    std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+        const TensorView& ta = *views[(size_t)a].tr[0];
+        const TensorView& tb = *views[(size_t)b].tr[0];
+        if (ta.file_idx != tb.file_idx) return ta.file_idx < tb.file_idx;
+        return ta.file_off < tb.file_off;
+    });
+    return ord;
+}
+
 static Q4MoE load_exl3_moe_proj_tp(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
                                    const std::string& layer_prefix, const char* proj_name, int E,
                                    int full_K, int full_N, int tp_rank, int tp_size, bool is_col_parallel, int layer = 0) {
@@ -877,27 +907,29 @@ static Q4MoE load_exl3_moe_proj_tp(L0Runtime& l0, const SafetensorsStore& st, co
         svh_views[(size_t)e] = &tv_sv;
     }
 
-    std::vector<uint16_t> suh_all((size_t)E * (size_t)k_len);
-    std::vector<uint16_t> svh_all((size_t)E * (size_t)n_len);
-    std::vector<uint32_t> st_all((size_t)E * st_words_per_e);
+    auto suh_all = std::make_unique_for_overwrite<uint16_t[]>((size_t)E * (size_t)k_len);
+    auto svh_all = std::make_unique_for_overwrite<uint16_t[]>((size_t)E * (size_t)n_len);
+    auto st_all = std::make_unique_for_overwrite<uint32_t[]>((size_t)E * st_words_per_e);
 
     const unsigned hw = std::thread::hardware_concurrency();
     const int max_thr = std::max(1, (int)std::min(hw ? hw : 4u, 16u));
     const int nthr = std::min(E, max_thr);
     std::vector<std::thread> threads;
     threads.reserve((size_t)nthr);
+    const std::vector<int> ord = exl3_physical_expert_order(E, tr_views);
     for (int t = 0; t < nthr; ++t) {
         const int e0 = (int)((int64_t)t * E / nthr);
         const int e1 = (int)((int64_t)(t + 1) * E / nthr);
         threads.emplace_back([&, e0, e1]() {
-            for (int e = e0; e < e1; ++e) {
+            for (int oi = e0; oi < e1; ++oi) {
+                const int e = ord[(size_t)oi];
                 exl3_copy_f16_scale_slice(*suh_views[(size_t)e], (size_t)k_start,
-                                          suh_all.data() + (size_t)e * (size_t)k_len, (size_t)k_len);
+                                          suh_all.get() + (size_t)e * (size_t)k_len, (size_t)k_len);
                 exl3_copy_f16_scale_slice(*svh_views[(size_t)e], (size_t)n_start,
-                                          svh_all.data() + (size_t)e * (size_t)n_len, (size_t)n_len);
+                                          svh_all.get() + (size_t)e * (size_t)n_len, (size_t)n_len);
                 exl3_pack_supertile_slice_into(reinterpret_cast<const uint16_t*>(tr_views[(size_t)e]->data),
                                                full_K, full_N, bits2, k_start, k_len, n_start, n_len,
-                                               st_all.data() + (size_t)e * st_words_per_e, 1);
+                                               st_all.get() + (size_t)e * st_words_per_e, 1);
             }
         });
     }
@@ -910,12 +942,12 @@ static Q4MoE load_exl3_moe_proj_tp(L0Runtime& l0, const SafetensorsStore& st, co
     m.E = E;
     m.K = k_len;
     m.N = n_len;
-    m.q_pack = l0.alloc_device(st_all.size() * sizeof(uint32_t), 64);
-    m.suh    = l0.alloc_device(suh_all.size() * sizeof(uint16_t), 64);
-    m.svh    = l0.alloc_device(svh_all.size() * sizeof(uint16_t), 64);
-    l0.h2d(m.q_pack, st_all.data(), st_all.size() * sizeof(uint32_t));
-    l0.h2d(m.suh, suh_all.data(), suh_all.size() * sizeof(uint16_t));
-    l0.h2d(m.svh, svh_all.data(), svh_all.size() * sizeof(uint16_t));
+    m.q_pack = l0.alloc_device((size_t)E * st_words_per_e * sizeof(uint32_t), 64);
+    m.suh    = l0.alloc_device((size_t)E * (size_t)k_len * sizeof(uint16_t), 64);
+    m.svh    = l0.alloc_device((size_t)E * (size_t)n_len * sizeof(uint16_t), 64);
+    l0.h2d(m.q_pack, st_all.get(), (size_t)E * st_words_per_e * sizeof(uint32_t));
+    l0.h2d(m.suh, suh_all.get(), (size_t)E * (size_t)k_len * sizeof(uint16_t));
+    l0.h2d(m.svh, svh_all.get(), (size_t)E * (size_t)n_len * sizeof(uint16_t));
     l0.sync();
     return m;
 }
@@ -979,6 +1011,36 @@ static Q4MoE peek_exl3_moe_for_cache(const SafetensorsStore& st, const Exl3Confi
     return m;
 }
 
+// Physical-range prefetcher used by both direct resident loading and the pinned full-mirror
+// repack path. One layer is readahead-copied with parallel pread while the previous layer is
+// repacked/uploaded; wait() is exact so a slow or failed shard can never be consumed half-cold.
+struct Exl3LayerPrefetcher {
+    std::thread th;
+    std::exception_ptr err;
+    int layer = -1;
+    void start(const SafetensorsStore& store, int l) {
+        join();
+        err = nullptr;
+        layer = l;
+        th = std::thread([this, &store, l]() {
+            try {
+                store.prefetch_prefix("model.language_model.layers." + std::to_string(l) + ".", 4);
+            } catch (...) {
+                err = std::current_exception();
+            }
+        });
+    }
+    void wait(int expected_layer) {
+        join();
+        if (err) std::rethrow_exception(err);
+        if (layer != expected_layer) throw std::runtime_error("Fail-closed: EXL3 layer prefetch bookkeeping mismatch");
+    }
+    void join() {
+        if (th.joinable()) th.join();
+    }
+    ~Exl3LayerPrefetcher() { join(); }
+};
+
 // Repacks all E experts of one EXL3 layer into 9 separate expert-major pinned host buffers
 // (0..2: gate.{q,suh,svh}, 3..5: up.{q,suh,svh}, 6..8: down.{q,suh,svh}) for full-mirror mode.
 static void exl3_repack_moe_layer_into_arrays(const SafetensorsStore& st, int model_layer,
@@ -1013,11 +1075,13 @@ static void exl3_repack_moe_layer_into_arrays(const SafetensorsStore& st, int mo
     const int nthr = std::min(E, std::max(1, (int)std::min(hw ? hw : 4u, 16u)));
     std::vector<std::thread> threads;
     threads.reserve((size_t)nthr);
+    const std::vector<int> ord = exl3_physical_expert_order_triplet(E, views);
     for (int t = 0; t < nthr; ++t) {
         const int e0 = (int)((int64_t)t * E / nthr);
         const int e1 = (int)((int64_t)(t + 1) * E / nthr);
         threads.emplace_back([&, e0, e1]() {
-            for (int e = e0; e < e1; ++e) {
+            for (int oi = e0; oi < e1; ++oi) {
+                const int e = ord[(size_t)oi];
                 for (int p = 0; p < 3; ++p) {
                     const int ti = p * 3;
                     uint32_t* q_dst = reinterpret_cast<uint32_t*>(dst[ti + 0]) + (size_t)e * st_words[p];
@@ -1063,11 +1127,13 @@ static void exl3_repack_moe_layer_into_records(const SafetensorsStore& st, int m
     const int nthr = std::min(E, std::max(1, (int)std::min(hw ? hw : 4u, 16u)));
     std::vector<std::thread> threads;
     threads.reserve((size_t)nthr);
+    const std::vector<int> ord = exl3_physical_expert_order_triplet(E, views);
     for (int t = 0; t < nthr; ++t) {
         const int e0 = (int)((int64_t)t * E / nthr);
         const int e1 = (int)((int64_t)(t + 1) * E / nthr);
         threads.emplace_back([&, e0, e1]() {
-            for (int e = e0; e < e1; ++e) {
+            for (int oi = e0; oi < e1; ++oi) {
+                const int e = ord[(size_t)oi];
                 uint8_t* rec = dst_records + (size_t)e * lay.rec_bytes;
                 for (int p = 0; p < 3; ++p) {
                     const int ti = p * 3;
@@ -2890,9 +2956,6 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     is_exl3_ = Exl3Config::is_exl3_dir(model_dir);
     Exl3Config exl3_cfg;
     if (is_exl3_) {
-        if (layer_begin_ != 0 || layer_end_ >= 0) {
-            throw std::runtime_error("Fail-closed: native EXL3 checkpoints do not yet support --pp pipeline parallelism");
-        }
         exl3_prefill_dtype_ = parse_exl3_prefill_dtype(std::getenv("XE_EXL3_PREFILL_DTYPE"));
         exl3_dense_i8_ = exl3_parse_dense_i8_env(std::getenv("XE_EXL3_DENSE_I8"));
         if (const char* pt = std::getenv("XE_EXL3_MOE_PRE_TILE"); pt && pt[0] != '\0' && std::strcmp(pt, "auto") != 0) {
@@ -3358,8 +3421,19 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         lin.signs = static_cast<char*>(signs_by_k_.at(full_K)) + k_start;
         return lin;
     };
+    Exl3LayerPrefetcher exl3_prefetch;
+    const bool exl3_stream_experts = is_exl3_ && !moe_opt_.enabled;
+    if (exl3_stream_experts && tp_rank_ == 0 && layer_begin_ < layer_end_) exl3_prefetch.start(st, layer_begin_);
     for (int l = layer_begin_; l < layer_end_; ++l) {
-        if (l > layer_begin_ && tp_size_ == 1) st.drop_pages();
+        if (exl3_stream_experts && tp_rank_ == 0) {
+            exl3_prefetch.wait(l);
+            if (tp_size_ == 1 && l > layer_begin_) {
+                st.drop_pages_prefix("model.language_model.layers." + std::to_string(l - 1) + ".");
+            }
+            if (l + 1 < layer_end_) exl3_prefetch.start(st, l + 1);
+        } else if (!is_exl3_ && l > layer_begin_ && tp_size_ == 1) {
+            st.drop_pages();
+        }
         auto& lw = layers_[l];
         lw.is_linear = cfg_.is_linear[l];
         std::string lp = "model.language_model.layers." + std::to_string(l);
@@ -3492,6 +3566,10 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             lw.exp_down    = load_q4_moe_tp(l0_, st, lp + ".mlp.experts.down_proj",    E, I_moe, H,  tp_rank_, tp_size_, false, i8tab, moe_load_stage.get(), l);
             if (tp_size_ > 1) lw.exp_down.signs = static_cast<char*>(signs_by_k_.at(I_moe)) + q4_mlp_slice(I_moe, tp_rank_, tp_size_, l).begin;
         }
+    }
+    if (exl3_stream_experts && tp_rank_ == 0 && layer_begin_ < layer_end_) {
+        exl3_prefetch.join();
+        if (tp_size_ == 1) st.drop_pages_prefix("model.language_model.layers." + std::to_string(layer_end_ - 1) + ".");
     }
     if (is_exl3_ && moe_opt_.enabled) exl3_cfg_ = std::move(exl3_cfg);
 
@@ -8727,7 +8805,14 @@ void Qwen4Engine::init_moe_cache() {
     moe_init_src_.assign(n_layers, {});
     const bool want_cpu_cold = (moe_cpu_cold_cfg_.mode != CpuColdMoeMode::Off);
     if (exl3_moe) {
+        Exl3LayerPrefetcher mirror_prefetch;
+        if (full_mirror && n_layers > 0) mirror_prefetch.start(st, L0);
         for (int l = 0; l < n_layers; ++l) {
+            if (full_mirror) {
+                mirror_prefetch.wait(L0 + l);
+                if (l > 0) st.drop_pages_prefix("model.language_model.layers." + std::to_string(L0 + l - 1) + ".");
+                if (l + 1 < n_layers) mirror_prefetch.start(st, L0 + l + 1);
+            }
             for (const auto& t : plan[l]) {
                 moe_tensors_[l].push_back({t.dev, t.per_expert});
             }
@@ -8743,8 +8828,11 @@ void Qwen4Engine::init_moe_cache() {
                     moe_pinned_bytes_ += nbytes;
                 }
                 exl3_repack_moe_layer_into_arrays(st, L0 + l, exl3_layouts[(size_t)l], E, dst_ptrs);
-                if (l > 0) st.drop_pages();
             }
+        }
+        if (full_mirror && n_layers > 0) {
+            mirror_prefetch.join();
+            st.drop_pages_prefix("model.language_model.layers." + std::to_string(L0 + n_layers - 1) + ".");
         }
         if (!full_mirror) {
             Exl3PackHeader pack_hdr;
@@ -16920,32 +17008,19 @@ void Qwen4TPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
 }
 
 PPCensus qwen4_pp_census(const std::string& model_dir) {
-    PPCensus c;
     SafetensorsStore store;
     store.open_dir(model_dir);
-    const std::string lp = "model.language_model.layers.";
-    int L = 0;
+    std::vector<PPCensusTensor> infos;
+    infos.reserve(store.num_tensors());
     for (const auto& kv : store.tensors()) {
-        if (kv.first.compare(0, lp.size(), lp) != 0) continue;
-        L = std::max(L, std::atoi(kv.first.c_str() + lp.size()) + 1);
+        std::vector<uint64_t> shape;
+        shape.reserve(kv.second.shape.size());
+        for (int64_t d : kv.second.shape) shape.push_back((uint64_t)d);
+        infos.push_back({kv.first, kv.second.nbytes, std::move(shape)});
     }
-    c.layer_bytes.assign((size_t)L, 0);
-    c.expert_bytes.assign((size_t)L, 0);
-    for (const auto& kv : store.tensors()) {
-        if (kv.first.compare(0, lp.size(), lp) != 0) continue;
-        const int l = std::atoi(kv.first.c_str() + lp.size());
-        c.layer_bytes[(size_t)l] += kv.second.nbytes;
-        if (kv.first.find(".mlp.experts.") != std::string::npos) c.expert_bytes[(size_t)l] += kv.second.nbytes;
-    }
-    // lm_head runs as per-row INT8 by default (half the BF16 file); the final mixer is small.
-    if (store.has("lm_head.weight")) {
-        c.back_extra = store.get("lm_head.weight").nbytes / (env_flag_on("XE_BF16_LMH") ? 1 : 2);
-    } else {
-        for (const auto& kv : store.tensors()) {
-            if (kv.first.compare(0, 8, "lm_head.") == 0) c.back_extra += kv.second.nbytes;
-        }
-    }
-    return c;
+    return pp_census_from_tensor_infos(infos, Exl3Config::is_exl3_dir(model_dir),
+                                       exl3_parse_dense_i8_env(std::getenv("XE_EXL3_DENSE_I8")),
+                                       env_flag_on("XE_BF16_LMH"));
 }
 
 // =========================================================================
