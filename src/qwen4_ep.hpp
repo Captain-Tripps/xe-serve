@@ -67,6 +67,22 @@ inline bool q4_ep_no_parallel_load(const char* val) {
     throw std::runtime_error("Fail-closed: XE_NO_EP_PAR_LOAD must be 0 or 1 (got '" + s + "')");
 }
 
+inline bool q4_ep_no_shared_store(const char* val) {
+    if (!val || !*val) return false;
+    const std::string s(val);
+    if (s == "0") return false;
+    if (s == "1") return true;
+    throw std::runtime_error("Fail-closed: XE_NO_EP_SHARED_STORE must be 0 or 1 (got '" + s + "')");
+}
+
+inline bool q4_ep_use_shared_store(int ep_size, const char* xe_no_ep_shared_store) {
+    if (ep_size == 1) return false;
+    if (ep_size != 2) {
+        throw std::runtime_error("Fail-closed: --ep must be 1 or 2 for Qwen4 (got " + std::to_string(ep_size) + ")");
+    }
+    return !q4_ep_no_shared_store(xe_no_ep_shared_store);
+}
+
 struct Q4EpRankLoadPlan {
     bool parallel = false;
     bool shared_metadata = false;

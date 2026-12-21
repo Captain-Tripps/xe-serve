@@ -207,6 +207,23 @@ static void test_parallel_rank_load_contract() {
     assert(throws_runtime([]() { q4_ep_run_rank_loads(3, true, [](int) {}); }));
 }
 
+static void test_shared_store_contract() {
+    assert(!q4_ep_no_shared_store(nullptr));
+    assert(!q4_ep_no_shared_store(""));
+    assert(!q4_ep_no_shared_store("0"));
+    assert(q4_ep_no_shared_store("1"));
+    assert(throws_runtime([]() { (void)q4_ep_no_shared_store("true"); }));
+    assert(throws_runtime([]() { (void)q4_ep_no_shared_store("2"); }));
+
+    assert(!q4_ep_use_shared_store(1, nullptr));
+    assert(q4_ep_use_shared_store(2, nullptr));
+    assert(q4_ep_use_shared_store(2, ""));
+    assert(q4_ep_use_shared_store(2, "0"));
+    assert(!q4_ep_use_shared_store(2, "1"));
+    assert(throws_runtime([]() { (void)q4_ep_use_shared_store(2, "yes"); }));
+    assert(throws_runtime([]() { (void)q4_ep_use_shared_store(3, nullptr); }));
+}
+
 static void test_speculative_ep_contract() {
     for (int k = 3; k <= 7; ++k) {
         assert(q4_ep_speculative_errors(2, k, false, 1).empty());
@@ -229,6 +246,7 @@ int main() {
     test_pp_mtp_eligibility();
     test_slot_bytes();
     test_parallel_rank_load_contract();
+    test_shared_store_contract();
     test_speculative_ep_contract();
     std::printf("[PASS] test_qwen4_ep_and_pp_mtp_cpu\n");
     return 0;

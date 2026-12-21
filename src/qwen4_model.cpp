@@ -21676,10 +21676,14 @@ Qwen4EPGroup::Qwen4EPGroup(const std::vector<int>& device_indices, bool force_sp
 
         ranks_.resize(2);
         const MoeCacheOptions no_cache{};
+        const bool use_shared_st = q4_ep_use_shared_store(ep_size_, std::getenv("XE_NO_EP_SHARED_STORE"));
+        SafetensorsStore shared_st;
+        if (use_shared_st) shared_st.open_dir(model_dir);
+        const SafetensorsStore* shared_st_ptr = use_shared_st ? &shared_st : nullptr;
         for (int r = 0; r < 2; ++r) {
             ranks_[(size_t)r] = std::make_unique<Qwen4Engine>(
                 *l0s_[(size_t)r], kernel_dir, model_dir, ngram_path, max_seq, max_batch,
-                /*tp_rank=*/0, /*tp_size=*/1, /*tp_shared=*/nullptr, no_cache,
+                /*tp_rank=*/0, /*tp_size=*/1, /*tp_shared=*/shared_st_ptr, no_cache,
                 kv_layout, /*layer_begin=*/0, /*layer_end=*/-1,
                 kv_unified, kv_pool_bytes, max_decode_batch_,
                 /*ep_rank=*/r, /*ep_size=*/2, /*ep_peer=*/&ep_peer_);
