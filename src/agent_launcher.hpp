@@ -18,6 +18,7 @@
 #include "json_mini.hpp"
 #include "proto_common.hpp"
 #include "qwen4_vision_residency.hpp"
+#include "secret_args.hpp"
 #include "version.hpp"
 
 #include <arpa/inet.h>
@@ -1106,6 +1107,8 @@ inline int run_agent_or_env_subcommand(int argc, char** argv, bool env_only_mode
             extra_args.push_back(a);
         }
     }
+    // All flags above are already copied into locals; hide the key from /proc/<pid>/cmdline.
+    xe2::mask_secret_argv(argc, argv);
 
     if (!vision_path.empty() && no_vision) {
         std::fprintf(stderr, "Error: --vision and --no-vision cannot both be specified\n");

@@ -3,9 +3,18 @@
 # Multi-stage build: compiles native C++20 binary + prepares Xe2 AOT & SPIR-V kernels,
 # then ships a minimal Level Zero runtime image (no Python, no PyTorch, no compiler).
 
-FROM ubuntu:26.04 AS base
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS base
 
 ARG DEBIAN_FRONTEND=noninteractive
+ARG APT_SNAPSHOT=20261219T000000Z
+
+# Minimal Ubuntu lacks CA roots. Bootstrap HTTPS without consulting live APT
+# indexes, and use only the dated archive (including the security pocket).
+ADD --checksum=sha256:e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12 \
+    https://curl.se/ca/cacert-2026-12-03.pem /etc/ssl/certs/ca-certificates.crt
+RUN chmod 644 /etc/ssl/certs/ca-certificates.crt \
+    && echo 'Acquire::https::CaInfo "/etc/ssl/certs/ca-certificates.crt";' > /etc/apt/apt.conf.d/50ca \
+    && sed -i "s|^URIs: .*|URIs: https://snapshot.ubuntu.com/ubuntu/${APT_SNAPSHOT}/|" /etc/apt/sources.list.d/ubuntu.sources
 
 # Keep downloaded packages in the BuildKit cache instead of clearing them on install.
 RUN rm -f /etc/apt/apt.conf.d/docker-clean \
@@ -21,7 +30,8 @@ RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=lo
         cmake \
         libze-dev \
         lld \
-        ninja-build
+        ninja-build \
+    && dpkg-query -W > /builder-packages.tsv
 
 ENV CCACHE_DIR=/ccache \
     CCACHE_MAXSIZE=4G \
@@ -47,48 +57,87 @@ RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=lo
         intel-ocloc \
         libigc2 \
         libigdfcl2 \
-        python3
+        python3 \
+    && dpkg-query -W > /kernel-packages.tsv
 
 ARG XE_SERVE_VERSION=""
 ARG KERNEL_PACK_VERSION=""
 ARG KERNELS_SHA256=""
 ARG BUILD_KERNELS="auto"
+# Comma-separated ocloc targets. Add acm_g10 (DG2/Xe1, the A770 family) for the fork.
+ARG KERNEL_DEVS="bmg_g21,bmg_g31"
+ARG KERNEL_GATE_FREE_DEVS=""
+ARG ALLOW_MISSING_KERNELS=""
 
 WORKDIR /src
 COPY kernels/*.cl kernels/*.h kernels/build_all.sh ./kernels/
 
 RUN set -eux; \
-    used_pack=0; \
     pack_ver="${KERNEL_PACK_VERSION:-${XE_SERVE_VERSION}}"; \
-    if [ "${BUILD_KERNELS}" = "auto" ] && [ -n "${pack_ver}" ] && [ -n "${KERNELS_SHA256}" ]; then \
-        url="https://github.com/SergiioB/xe-serve/releases/download/${pack_ver}/xe-serve-kernels-${pack_ver}.tar.gz"; \
-        if curl -fsSL "${url}" -o /tmp/kernels.tar.gz; then \
+    if [ "$BUILD_KERNELS" = auto ]; then \
+        if [ -n "$pack_ver$KERNELS_SHA256" ]; then BUILD_KERNELS=pack; else BUILD_KERNELS=local; fi; \
+    fi; \
+    case "$BUILD_KERNELS" in \
+        pack) \
+            : "${pack_ver:?missing kernel pack version}" "${KERNELS_SHA256:?missing kernel pack SHA-256}"; \
+            curl -fsSL --retry 3 "https://github.com/SergiioB/xe-serve/releases/download/${pack_ver}/xe-serve-kernels-${pack_ver}.tar.gz" -o /tmp/kernels.tar.gz; \
             echo "${KERNELS_SHA256}  /tmp/kernels.tar.gz" | sha256sum -c -; \
             tar -xzf /tmp/kernels.tar.gz -C kernels; \
             rm -f /tmp/kernels.tar.gz; \
-            used_pack=1; \
-        fi; \
-    fi; \
-    if [ "${used_pack}" -eq 0 ]; then \
-        bash kernels/build_all.sh; \
-    fi; \
+            printf '%s %s\n' "$pack_ver" "$KERNELS_SHA256" > /kernel-source.txt ;; \
+        local|1) \
+            KERNEL_DEVS="${KERNEL_DEVS}" KERNEL_GATE_FREE_DEVS="${KERNEL_GATE_FREE_DEVS}" \
+            ALLOW_MISSING_KERNELS="${ALLOW_MISSING_KERNELS}" bash kernels/build_all.sh; \
+            echo local > /kernel-source.txt ;; \
+        *) echo "Use BUILD_KERNELS=auto, pack or local" >&2; exit 1 ;; \
+    esac; \
     count="$(ls -1 kernels/*.bin kernels/*.spv 2>/dev/null | wc -l)"; \
     test "${count}" -ge 114
 
 FROM base AS runtime-deps
+# Ubuntu 26.04 apt ships compute-runtime 26.05.37020.3, which only exposes 30.3 GiB
+# on 32 GB Arc Pro B70 cards. Pin compute-runtime 26.44.40734.8 + Level Zero v1.37.0
+# (and matching IGC core + gmmlib) to recover +0.95 GiB (31.25 GiB usable).
+ARG INTEL_CR_VERSION="26.44.40734.8"
+ARG INTEL_CR_GMMLIB_VERSION="22.10.2"
+ARG INTEL_IGC_VERSION="2.43.9"
+ARG INTEL_IGC_BUILD="23453"
+ARG LEVEL_ZERO_VERSION="1.37.0"
 RUN --mount=type=cache,id=xe-serve-resolute-apt,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=xe-serve-resolute-lists,target=/var/lib/apt/lists,sharing=locked \
     apt-get --error-on=any -o Acquire::Retries=3 update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
-        libigc2 \
-        libze-intel-gpu1 \
-        libze1 \
-        libwebp7
+        libwebp7 \
+        libzstd1 \
+        zlib1g \
+    && mkdir -p /tmp/intel-runtime \
+    && curl -fsSL --retry 3 -o "/tmp/intel-runtime/intel-igc-core-2_${INTEL_IGC_VERSION}+${INTEL_IGC_BUILD}_amd64.deb" \
+        "https://github.com/intel/intel-graphics-compiler/releases/download/v${INTEL_IGC_VERSION}/intel-igc-core-2_${INTEL_IGC_VERSION}%2B${INTEL_IGC_BUILD}_amd64.deb" \
+    && curl -fsSL --retry 3 -o "/tmp/intel-runtime/libigdgmm12_${INTEL_CR_GMMLIB_VERSION}_amd64.deb" \
+        "https://github.com/intel/compute-runtime/releases/download/${INTEL_CR_VERSION}/libigdgmm12_${INTEL_CR_GMMLIB_VERSION}_amd64.deb" \
+    && curl -fsSL --retry 3 -o "/tmp/intel-runtime/libze-intel-gpu1_${INTEL_CR_VERSION}-0_amd64.deb" \
+        "https://github.com/intel/compute-runtime/releases/download/${INTEL_CR_VERSION}/libze-intel-gpu1_${INTEL_CR_VERSION}-0_amd64.deb" \
+    && curl -fsSL --retry 3 -o "/tmp/intel-runtime/libze1_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb" \
+        "https://github.com/oneapi-src/level-zero/releases/download/v${LEVEL_ZERO_VERSION}/libze1_${LEVEL_ZERO_VERSION}%2Bu24.04_amd64.deb" \
+    && printf '%s\n' \
+        "552916f771d8ec69a04e88f7c5a760f29c9cb2302dbf721ebde2144eae94817f  /tmp/intel-runtime/intel-igc-core-2_${INTEL_IGC_VERSION}+${INTEL_IGC_BUILD}_amd64.deb" \
+        "053fceadb84a1d2f9a30a0d1bc9b16424b3f1a90cc49900fcd80aadcf25c8a4d  /tmp/intel-runtime/libigdgmm12_${INTEL_CR_GMMLIB_VERSION}_amd64.deb" \
+        "9e0a335ffeee6d38974b275d074ef2a95c48ddddbd507af810418857278e8142  /tmp/intel-runtime/libze-intel-gpu1_${INTEL_CR_VERSION}-0_amd64.deb" \
+        "e32b60a15a1947dd1aa1bc30fbe2c8892ebe8ef7143effbd27d7b2f6cfe46420  /tmp/intel-runtime/libze1_${LEVEL_ZERO_VERSION}+u24.04_amd64.deb" \
+        | sha256sum -c - \
+    && dpkg -i /tmp/intel-runtime/*.deb \
+    && dpkg --audit \
+    && ldconfig \
+    && rm -rf /tmp/intel-runtime
 
 FROM runtime-deps AS runtime
 WORKDIR /opt/xe-serve
+COPY --from=builder /builder-packages.tsv provenance/
+COPY --from=kernels /kernel-packages.tsv /kernel-source.txt provenance/
+RUN dpkg-query -W > provenance/runtime-packages.tsv \
+    && echo "$APT_SNAPSHOT" > provenance/ubuntu-snapshot.txt
 COPY --link --from=builder /build/xe-serve /opt/xe-serve/build/xe-serve
 COPY --link --from=kernels /src/kernels/*.bin /src/kernels/*.spv /opt/xe-serve/kernels/
 COPY --from=builder /src/LICENSE /src/NOTICE /opt/xe-serve/
