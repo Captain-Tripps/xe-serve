@@ -32,11 +32,12 @@ struct Exl3DpKernels {
     ze_kernel_handle_t gemm_i8_row  = nullptr;
     ze_kernel_handle_t gemm_f16     = nullptr;
     // Input prep kernels (prep_i4/prep_i8_row from exl3_dense_prefill_l2; prep_f16/prep_i8 from qwen4_exl3_decode128).
-    ze_kernel_handle_t prep_i4           = nullptr;  // exl3_dp_actq_i4_g64
-    ze_kernel_handle_t prep_i8_row       = nullptr;  // exl3_dp_actq_i8_row
-    ze_kernel_handle_t prep_silu_i8_row  = nullptr;  // exl3_dp_silu_mul_actq_i8_row
-    ze_kernel_handle_t prep_f16          = nullptr;  // exl3_input_had128_bf16
-    ze_kernel_handle_t prep_i8           = nullptr;  // exl3_input_had128_actq_g128
+    ze_kernel_handle_t prep_i4               = nullptr;  // exl3_dp_actq_i4_g64
+    ze_kernel_handle_t prep_i8_row           = nullptr;  // exl3_input_had128_actq_row (128-GRF) or exl3_dp_actq_i8_row
+    ze_kernel_handle_t prep_silu_i8_row      = nullptr;  // exl3_dp_silu_mul_actq_i8_row (256-GRF fallback)
+    ze_kernel_handle_t prep_silu_i8_row_128  = nullptr;  // exl3_input_had128_silu_mul_actq_row (128-GRF + Scratch_f16)
+    ze_kernel_handle_t prep_f16              = nullptr;  // exl3_input_had128_bf16
+    ze_kernel_handle_t prep_i8               = nullptr;  // exl3_input_had128_actq_g128
     bool int4_enabled   = false;                // opt-in via XE_EXL3_DP_INT4=1 or want_i4
     bool row_i8_enabled = false;                // default-ON when kernels present; rollback via XE_NO_EXL3_ROW_I8=1
     int cores = kExl3DpCores;               // Xe cores of the device = work-groups per GEMM wave (strip planner input)
@@ -142,6 +143,26 @@ inline Exl3DpKernels exl3_dp_load_kernels(L0Runtime& l0, const std::string& kern
         k.gemm_i4 = zero_spill(l0.get_kernel(k.module, "exl3_dp_gemm_i4_k64"), "exl3_dp_gemm_i4_k64");
     }
     return k;
+}
+
+// Optionally upgrade row/SwiGLU prep kernels to 128-GRF twins from qwen4_exl3_decode128 (2x occupancy, 0 B spill).
+inline void exl3_dp_attach_decode128_prep(L0Runtime& l0, Exl3DpKernels& k, ze_module_handle_t mod_exl3_dec128) {
+    if (!k.row_i8_enabled || mod_exl3_dec128 == nullptr) return;
+    auto check0 = [](ze_kernel_handle_t h, const char* name) -> ze_kernel_handle_t {
+        ze_kernel_properties_t zp{};
+        zp.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+        ze_check(zeKernelGetProperties(h, &zp), name);
+        if (zp.spillMemSize != 0) {
+            throw std::runtime_error(std::string("Fail-closed: ") + name + " violated 0-spill gate");
+        }
+        return h;
+    };
+    if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_actq_row")) {
+        k.prep_i8_row = check0(h, "exl3_input_had128_actq_row");
+    }
+    if (ze_kernel_handle_t h = l0.try_get_kernel(mod_exl3_dec128, "exl3_input_had128_silu_mul_actq_row")) {
+        k.prep_silu_i8_row_128 = check0(h, "exl3_input_had128_silu_mul_actq_row");
+    }
 }
 
 // Runs one dense part end to end. path must be StripInt4, StripInt8, or StripFp16.
