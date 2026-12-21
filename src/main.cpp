@@ -7398,6 +7398,237 @@ static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const st
 
 using Glm5LineageCache = xe2::LineagePrefixCache<xe2::Glm5NextPipeline::PrefixSnap>;
 using DsLineageCache = xe2::LineagePrefixCache<xe2::DeepseekV41Pipeline::PrefixSnap>;
+
+// Multi-slot coordinator for DeepSeek-V4.1-Flash (--max-concurrent 2..8): gives each active request its own
+// KV/state slot and lineage prefix cache, runs prefills exclusively (with prompt priority over starting a new
+// decode step so simultaneously arriving requests batch from token 1), and coalesces all active writers into
+// one batched forward_slots() call per decode step so dense weights, shared experts, lm_head, and cold
+// NVMe/RAM routed experts are read once across all C users.
+class Dsv41SlotPool {
+public:
+    Dsv41SlotPool(xe2::DeepseekV41Pipeline& pipe, int slots, bool cache_on, uint64_t cache_bytes_per_slot)
+        : pipe_(pipe), max_slots_(slots) {
+        if (slots < 1 || slots > xe2::DeepseekV41Model::kMaxSlots) {
+            throw std::runtime_error("Fail-closed: Dsv41SlotPool slots out of range");
+        }
+        for (int i = 0; i < slots; ++i) slots_.push_back(std::make_unique<Slot>(cache_on, cache_bytes_per_slot));
+    }
+    struct Slot {
+        Slot(bool on, uint64_t bytes) : cache(on, bytes) {}
+        DsLineageCache cache;
+        bool busy = false;
+        uint64_t last_used = 0;
+    };
+    class Turn {
+    public:
+        Turn(Dsv41SlotPool& p, const std::vector<int>& prompt, const std::function<bool()>& aborted) : p_(p) {
+            std::unique_lock<std::mutex> lk(p_.mu_);
+            const uint64_t ticket = p_.wait_next_++;
+            while (!(ticket == p_.wait_serving_ && p_.free_slot_locked())) {
+                p_.cv_.wait_for(lk, std::chrono::milliseconds(20));
+                if (!cancelled_ && aborted()) cancelled_ = true;
+            }
+            slot_ = p_.pick_locked(prompt);
+            p_.slots_[(size_t)slot_]->busy = true;
+            ++p_.wait_serving_;
+            p_.cv_.notify_all();
+        }
+        ~Turn() {
+            std::lock_guard<std::mutex> lk(p_.mu_);
+            auto& s = *p_.slots_[(size_t)slot_];
+            s.busy = false;
+            s.last_used = ++p_.clock_;
+            if (writer_) {
+                writer_ = false;
+                --p_.writers_;
+            }
+            if (held_) {
+                held_ = false;
+                p_.engine_busy_ = false;
+            }
+            p_.cv_.notify_all();
+        }
+        Turn(const Turn&) = delete;
+        Turn& operator=(const Turn&) = delete;
+        void hold_for_prefill() {
+            std::unique_lock<std::mutex> lk(p_.mu_);
+            if (held_) {
+                p_.pipe_.bind_slot(slot_);
+                return;
+            }
+            ++p_.prefill_waiting_;
+            p_.cv_.notify_all();
+            p_.cv_.wait(lk, [&] { return !p_.engine_busy_ && !p_.stepping_; });
+            --p_.prefill_waiting_;
+            p_.engine_busy_ = true;
+            held_ = true;
+            p_.pipe_.bind_slot(slot_);
+            p_.cv_.notify_all();
+        }
+        void release_prefill() {
+            std::lock_guard<std::mutex> lk(p_.mu_);
+            if (!held_) return;
+            held_ = false;
+            p_.engine_busy_ = false;
+            p_.cv_.notify_all();
+        }
+        void start_writing() {
+            std::lock_guard<std::mutex> lk(p_.mu_);
+            if (writer_) return;
+            writer_ = true;
+            ++p_.writers_;
+            p_.cv_.notify_all();
+        }
+        void stop_writing() {
+            std::lock_guard<std::mutex> lk(p_.mu_);
+            if (!writer_) return;
+            writer_ = false;
+            --p_.writers_;
+            p_.cv_.notify_all();
+        }
+        int32_t step(int32_t tok, int pos, bool want_logits, std::vector<float>* logits_out) {
+            std::unique_lock<std::mutex> lk(p_.mu_);
+            if (held_) {
+                held_ = false;
+                p_.engine_busy_ = false;
+                p_.cv_.notify_all();
+            }
+            StepReq rq;
+            rq.slot = slot_;
+            rq.token = tok;
+            rq.pos = pos;
+            rq.want_logits = want_logits;
+            rq.logits_out = logits_out;
+            p_.pending_.push_back(&rq);
+            p_.cv_.notify_all();
+            const auto latest = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+            while (!rq.done) {
+                const bool can_lead = !p_.stepping_ && !p_.engine_busy_ && p_.prefill_waiting_ == 0 &&
+                                      !p_.pending_.empty() && p_.pending_.front() == &rq;
+                if (!can_lead) {
+                    p_.cv_.wait(lk);
+                } else if ((int)p_.pending_.size() < p_.writers_ && std::chrono::steady_clock::now() < latest) {
+                    p_.cv_.wait_until(lk, latest);
+                } else {
+                    p_.run_step_locked(lk);
+                }
+            }
+            if (rq.error) std::rethrow_exception(rq.error);
+            return rq.out_tok;
+        }
+        int slot() const { return slot_; }
+        bool cancelled() const { return cancelled_; }
+        DsLineageCache* cache() { return &p_.slots_[(size_t)slot_]->cache; }
+
+    private:
+        Dsv41SlotPool& p_;
+        int slot_ = -1;
+        bool cancelled_ = false, held_ = false, writer_ = false;
+    };
+    void save_hot_profile() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return !engine_busy_ && !stepping_; });
+        engine_busy_ = true;
+        lk.unlock();
+        struct Unlock {
+            Dsv41SlotPool* p;
+            ~Unlock() {
+                std::lock_guard<std::mutex> g(p->mu_);
+                p->engine_busy_ = false;
+                p->cv_.notify_all();
+            }
+        } un{this};
+        pipe_.save_hot_profile();
+    }
+    uint64_t cache_bytes() {
+        std::lock_guard<std::mutex> lk(mu_);
+        uint64_t b = 0;
+        for (const auto& s : slots_) if (!s->busy) b += s->cache.cur_bytes();
+        return b;
+    }
+
+private:
+    struct StepReq {
+        int slot = 0;
+        int32_t token = 0;
+        int pos = 0;
+        bool want_logits = false;
+        std::vector<float>* logits_out = nullptr;
+        int32_t out_tok = 0;
+        std::exception_ptr error;
+        bool done = false;
+    };
+    void run_step_locked(std::unique_lock<std::mutex>& lk) {
+        stepping_ = engine_busy_ = true;
+        std::vector<StepReq*> reqs;
+        const size_t take = std::min(pending_.size(), (size_t)max_slots_);
+        reqs.assign(pending_.begin(), pending_.begin() + (long)take);
+        pending_.erase(pending_.begin(), pending_.begin() + (long)take);
+        lk.unlock();
+
+        std::vector<xe2::DsSlotStep> steps;
+        steps.reserve(reqs.size());
+        bool need_logits = false;
+        for (const auto* r : reqs) {
+            steps.push_back({r->slot, r->token, r->pos});
+            need_logits = need_logits || r->want_logits;
+        }
+        std::vector<int32_t> out_toks;
+        std::vector<float> batch_logits;
+        std::exception_ptr error;
+        try {
+            out_toks = pipe_.forward_slots(steps, need_logits ? &batch_logits : nullptr);
+            if (out_toks.size() != reqs.size()) {
+                throw std::logic_error("deepseek_v41: forward_slots returned wrong token count");
+            }
+        } catch (...) {
+            error = std::current_exception();
+        }
+        const int vocab = pipe_.config().vocab;
+        lk.lock();
+        for (size_t i = 0; i < reqs.size(); ++i) {
+            auto* r = reqs[i];
+            if (error) {
+                r->error = error;
+            } else {
+                r->out_tok = out_toks[i];
+                if (r->want_logits && r->logits_out) {
+                    const float* src = batch_logits.data() + i * (size_t)vocab;
+                    r->logits_out->assign(src, src + vocab);
+                }
+            }
+            r->done = true;
+        }
+        stepping_ = engine_busy_ = false;
+        cv_.notify_all();
+    }
+    bool free_slot_locked() const {
+        for (const auto& s : slots_) if (!s->busy) return true;
+        return false;
+    }
+    int pick_locked(const std::vector<int>& prompt) {
+        int best = -1, oldest = -1;
+        int best_match = 0;
+        for (int i = 0; i < (int)slots_.size(); ++i) {
+            const Slot& s = *slots_[(size_t)i];
+            if (s.busy) continue;
+            if (oldest < 0 || s.last_used < slots_[(size_t)oldest]->last_used) oldest = i;
+            if (!s.cache.enabled()) continue;
+            const int m = s.cache.reusable_len(prompt);
+            if (m > best_match) { best_match = m; best = i; }
+        }
+        return (best >= 0 && best_match >= 16) ? best : oldest;
+    }
+    xe2::DeepseekV41Pipeline& pipe_;
+    int max_slots_ = 1;
+    std::vector<std::unique_ptr<Slot>> slots_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    uint64_t wait_next_ = 0, wait_serving_ = 0, clock_ = 0;
+    int writers_ = 0, prefill_waiting_ = 0;
+    bool engine_busy_ = false, stepping_ = false;
+    std::vector<StepReq*> pending_;
+};
 using NcLineageCache = xe2::LineagePrefixCache<xe2::NemoChonkPipeline::PrefixSnap>;
 using MuseLineageCache = xe2::LineagePrefixCache<xe2::MuseGlimmerPipeline::PrefixSnap>;
 
@@ -8729,7 +8960,8 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
                              const SessionIO& io_in = {},
                              DsLineageCache* prefix_cache = nullptr,
                              int system_prefix_tokens = 0,
-                             int think_open_id = -1) {
+                             int think_open_id = -1,
+                             Dsv41SlotPool::Turn* turn = nullptr) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab;
@@ -8738,7 +8970,7 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
     if (n_prompt < 1 || n_prompt >= max_seq) throw std::runtime_error("deepseek_v41: prompt must be 1.." + std::to_string(max_seq - 1) + " tokens");
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool want_logits = do_sample || !dump_logits_path.empty();
-    const bool use_dspark = dspark_k > 0 && pipe.has_dspark() && io.structured == nullptr && !sp.reports_logprobs() && !io.thinking_budget;
+    const bool use_dspark = (turn == nullptr) && dspark_k > 0 && pipe.has_dspark() && io.structured == nullptr && !sp.reports_logprobs() && !io.thinking_budget;
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits;
     if (prefill_aborted(io, 0, n_prompt, std::chrono::steady_clock::now())) return 0;
@@ -8758,57 +8990,73 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         }
     } cache_guard{pc_active ? prefix_cache : nullptr, &cache_committed};
 
-    if (pc_active) {
-        xe2::DeepseekV41Pipeline::PrefixSnap snap;
-        auto m = prefix_cache->match_and_prepare(prompt, use_dspark, &snap);
-        cached_tokens = m.matched_len;
-        miss_pos = m.miss_pos;
-        miss_reason = m.miss_reason;
-        if (m.kind == DsLineageCache::MatchKind::Live) {
-            pc_res = PrefixCacheResult::Live;
-        } else if (m.kind == DsLineageCache::MatchKind::Snapshot) {
-            pipe.restore_prefix_snapshot(snap);
-            pc_res = PrefixCacheResult::Snapshot;
+    struct PrefillHoldGuard {
+        Dsv41SlotPool::Turn* t;
+        explicit PrefillHoldGuard(Dsv41SlotPool::Turn* turn_ptr) : t(turn_ptr) {
+            if (t) t->hold_for_prefill();
         }
-        if (io.cache_read_tokens) io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
-    }
-
-    const std::vector<int32_t> p32(prompt.begin(), prompt.end());
-    auto abort_cb = [&]() { return io.should_abort(); };
-    const xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
-        prompt, cached_tokens, system_prefix_tokens, think_open_id,
-        pc_active && prefix_cache->max_bytes() > 0);
-    int cur_pos = cached_tokens;
-    auto run_checkpoint_seg = [&](int target_pos) -> bool {
-        if (target_pos <= cur_pos) return true;
-        std::vector<int32_t> sub(p32.begin(), p32.begin() + target_pos);
-        const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, use_dspark, abort_cb, /*skip_output=*/true);
-        if (rc < 0 && io.should_abort()) return false;
-        auto snap = pipe.capture_prefix_snapshot();
-        const uint64_t sb = snap.bytes();
-        prefix_cache->record_checkpoint(std::vector<int>(prompt.begin(), prompt.begin() + target_pos),
-                                        use_dspark, sb, std::move(snap));
-        cur_pos = target_pos;
-        return true;
+        void release() {
+            if (t) { t->release_prefill(); t = nullptr; }
+        }
+        ~PrefillHoldGuard() { release(); }
     };
-    if (bp.system_pos > cur_pos && !run_checkpoint_seg(bp.system_pos)) {
-        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
-        return 0;
-    }
-    if (bp.pre_think_pos > cur_pos && !run_checkpoint_seg(bp.pre_think_pos)) {
-        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
-        return 0;
-    }
-    int tok = pipe.prefill_from(p32, cur_pos, prefill_chunk, want_logits ? &logits : nullptr, use_dspark, abort_cb,
+    int tok = -1;
+    std::vector<int> kv_tokens(prompt.begin(), prompt.end());
+    {
+        PrefillHoldGuard ph(turn);
+        if (pc_active) {
+            xe2::DeepseekV41Pipeline::PrefixSnap snap;
+            auto m = prefix_cache->match_and_prepare(prompt, use_dspark, &snap);
+            cached_tokens = m.matched_len;
+            miss_pos = m.miss_pos;
+            miss_reason = m.miss_reason;
+            if (m.kind == DsLineageCache::MatchKind::Live) {
+                pc_res = PrefixCacheResult::Live;
+            } else if (m.kind == DsLineageCache::MatchKind::Snapshot) {
+                pipe.restore_prefix_snapshot(snap);
+                pc_res = PrefixCacheResult::Snapshot;
+            }
+            if (io.cache_read_tokens) io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
+        }
+
+        const std::vector<int32_t> p32(prompt.begin(), prompt.end());
+        auto abort_cb = [&]() { return io.should_abort(); };
+        const xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
+            prompt, cached_tokens, system_prefix_tokens, think_open_id,
+            pc_active && prefix_cache->max_bytes() > 0);
+        int cur_pos = cached_tokens;
+        auto run_checkpoint_seg = [&](int target_pos) -> bool {
+            if (target_pos <= cur_pos) return true;
+            std::vector<int32_t> sub(p32.begin(), p32.begin() + target_pos);
+            const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, use_dspark, abort_cb, /*skip_output=*/true);
+            if (rc < 0 && io.should_abort()) return false;
+            auto snap = pipe.capture_prefix_snapshot();
+            const uint64_t sb = snap.bytes();
+            prefix_cache->record_checkpoint(std::vector<int>(prompt.begin(), prompt.begin() + target_pos),
+                                            use_dspark, sb, std::move(snap));
+            cur_pos = target_pos;
+            return true;
+        };
+        if (bp.system_pos > cur_pos && !run_checkpoint_seg(bp.system_pos)) {
+            prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+            return 0;
+        }
+        if (bp.pre_think_pos > cur_pos && !run_checkpoint_seg(bp.pre_think_pos)) {
+            prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+            return 0;
+        }
+        tok = pipe.prefill_from(p32, cur_pos, prefill_chunk, want_logits ? &logits : nullptr, use_dspark, abort_cb,
                                 /*skip_output=*/false);
-    if (tok < 0 && io.should_abort()) {
-        prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
-        return 0;
-    }
-    if (bp.capture_prompt_end) {
-        auto snap = pipe.capture_prefix_snapshot();
-        const uint64_t sb = snap.bytes();
-        prefix_cache->record_checkpoint(prompt, use_dspark, sb, std::move(snap));
+        if (tok < 0 && io.should_abort()) {
+            prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
+            return 0;
+        }
+        if (bp.capture_prompt_end) {
+            auto snap = pipe.capture_prefix_snapshot();
+            const uint64_t sb = snap.bytes();
+            prefix_cache->record_checkpoint(prompt, use_dspark, sb, std::move(snap));
+        }
+        ph.release();
     }
     tok = budgeted_token(io, [&] {
         return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
@@ -8827,7 +9075,6 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
         xe2::core::xe_print_prefill_summary({n_prompt, cached_tokens, 1, prefill_ms, 0.0, true}, tok);
     }
     std::vector<int> gen{tok};
-    std::vector<int> kv_tokens(prompt.begin(), prompt.end());
     bool hit_eos = false;
     emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
     int pos = n_prompt;
@@ -9072,6 +9319,25 @@ static int run_dsv41_session(xe2::DeepseekV41Pipeline& pipe,
             std::printf("\n[dsv41-hybrid] steps=%d chain=%d suffix=%d echo=%d (accepted %d) ext=%d (+%d tok) recycle=%d",
                         dspark_steps, chain_steps, suffix_steps, echo_steps, suffix_accepted, ext_steps, ext_tokens,
                         recycle_steps);
+        }
+    } else if (turn != nullptr) {
+        turn->start_writing();
+        struct WriteGuard {
+            Dsv41SlotPool::Turn* t;
+            ~WriteGuard() { if (t) t->stop_writing(); }
+        } wg{turn};
+        while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
+            if (io.should_abort()) { hit_eos = true; break; }
+            const int prev = tok;
+            tok = turn->step((int32_t)tok, pos, do_sample, do_sample ? &logits : nullptr);
+            kv_tokens.push_back(prev);
+            tok = budgeted_token(io, [&] {
+                return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
+                                 : tok;
+            });
+            ++pos;
+            gen.push_back(tok);
+            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
         }
     } else {
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
@@ -10581,8 +10847,14 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--prefill-chunk must be in 0..8192 (0 = auto); DeepSeek-V4.1 accepts up to " +
                                  std::to_string(xe2::kDsPrefillMaxChunk) + " and GLM-5.3/NemoChonk up to 32768");
     }
-    if (dsv41_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > 1 || suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
-        throw std::runtime_error("deepseek_v41 supports --pp N|auto (not --tp / --pp-split) and --dspark 0..15, batch 1, no --moe-cache-slots / --dflash / --loop");
+    if (dsv41_type && (tp_size > 1 || moe_cache.enabled || max_concurrent > xe2::DeepseekV41Model::kMaxSlots ||
+                       suffix_k > 0 || want_loop || want_dflash || !pp_split_arg.empty())) {
+        throw std::runtime_error("deepseek_v41 supports --pp N|auto (not --tp / --pp-split), --dspark 0..15, "
+                                 "--max-concurrent 1.." + std::to_string(xe2::DeepseekV41Model::kMaxSlots) +
+                                 " (single GPU), no --moe-cache-slots / --dflash / --loop");
+    }
+    if (dsv41_type && max_concurrent > 1 && (pp_size > 1 || pp_auto || ep_size > 1 || (dspark_set && dspark_k > 0))) {
+        throw std::runtime_error("deepseek_v41 --max-concurrent > 1 requires a single GPU (--pp 1, no --ep) and no --dspark > 0");
     }
     if (dsv41_type && dspark_set) xe2::ds_dspark_check_k(dspark_k);
     // Vision residency. The flag is a request and fails closed when the checkpoint cannot honour it; the environment
@@ -11303,7 +11575,8 @@ static int run_main(int argc, char** original_argv) {
     };
 
     const bool moe_pp_family = dsv41_type || nemochonk_type || glm5_type;
-    const bool implicit_moe_pp = moe_pp_family && !pp_set && !device_set && devices_csv.empty();
+    const bool implicit_moe_pp = moe_pp_family && !pp_set && !device_set && devices_csv.empty() &&
+                                 !(dsv41_type && max_concurrent > 1);
     const bool fixed_parallel = tp_size > 1 || ep_size > 1 || (pp_set && !pp_auto && pp_size > 1);
     const bool parallel_topology = fixed_parallel || pp_auto || implicit_moe_pp;
     std::vector<int> explicit_topology_ids;
@@ -11738,7 +12011,8 @@ static int run_main(int argc, char** original_argv) {
         xe2::DeepseekV41PipelineOptions po;
         po.force_spirv = force_spirv;
         po.ep = ep_size;
-        if (ep_size > 1) {
+        const int ds_slots = serve_mode ? std::max(1, max_concurrent) : 1;
+        if (ep_size > 1 || ds_slots > 1) {
             po.pp = 1;
         } else {
             if (pp_auto || implicit_moe_pp) po.pp = 0;
@@ -11753,31 +12027,34 @@ static int run_main(int argc, char** original_argv) {
         po.model.moe_cache_bias = moe_cache_bias;
         po.model.moe_hot_profile = moe_cache.hot_profile;
         po.model.host_tier_disabled = moe_host_off;
+        po.model.slots = ds_slots;
         if (!vram_reserve_arg.empty() || std::getenv("XE_VRAM_RESERVE_MB") != nullptr) {
             po.model.vram_reserve_bytes = xe2::vram_reserve_bytes();
         }
         po.model.engram_dirs = engram_dirs;
         po.yoco = xe2::ds_yoco_resolve(yoco_keep_arg, std::getenv("XE_DSV41_YOCO_KEEP"), yoco_mode_arg,
                                        std::getenv("XE_DSV41_YOCO_MODE"));
-        po.model.load_dspark = !dspark_set || dspark_k > 0;
+        po.model.load_dspark = (!dspark_set || dspark_k > 0) && ds_slots <= 1;
         if (engram_format_arg == "auto") po.model.engram_format = xe2::DsEngramFormat::Auto;
         else if (engram_format_arg == "fp8") po.model.engram_format = xe2::DsEngramFormat::Fp8;
         else if (engram_format_arg == "lm4") po.model.engram_format = xe2::DsEngramFormat::Lm4;
         else throw std::runtime_error("--engram-format must be auto, fp8 or lm4 (got " + engram_format_arg + ")");
         xe2::DeepseekV41Pipeline pipe(model_dir, po);
         int eff_dspark_k = 0;
-        if (dspark_set) {
-            if (dspark_k > 0) {
-                if (!pipe.has_dspark()) throw std::runtime_error("deepseek_v41: --dspark requested but checkpoint has no mtp.* DSpark weights");
-                // Up to 15 drafts (16 exact verify rows): above dspark_block_size the DSpark blocks chain
-                // (XE_DSPARK_CHAIN, src/dsv41_spec_hybrid.hpp). Fail closed on bad chain variables before serving.
-                xe2::ds_dspark_check_k(dspark_k);
-                (void)xe2::ds_dspark_chain_resolve(std::getenv("XE_DSPARK_CHAIN"), std::getenv("XE_DSPARK_CHAIN_CUM"),
-                                                   dspark_k, pipe.config().dspark_block_size);
-                eff_dspark_k = dspark_k;
+        if (ds_slots <= 1) {
+            if (dspark_set) {
+                if (dspark_k > 0) {
+                    if (!pipe.has_dspark()) throw std::runtime_error("deepseek_v41: --dspark requested but checkpoint has no mtp.* DSpark weights");
+                    // Up to 15 drafts (16 exact verify rows): above dspark_block_size the DSpark blocks chain
+                    // (XE_DSPARK_CHAIN, src/dsv41_spec_hybrid.hpp). Fail closed on bad chain variables before serving.
+                    xe2::ds_dspark_check_k(dspark_k);
+                    (void)xe2::ds_dspark_chain_resolve(std::getenv("XE_DSPARK_CHAIN"), std::getenv("XE_DSPARK_CHAIN_CUM"),
+                                                       dspark_k, pipe.config().dspark_block_size);
+                    eff_dspark_k = dspark_k;
+                }
+            } else if (pipe.has_dspark()) {
+                eff_dspark_k = pipe.config().dspark_block_size;
             }
-        } else if (pipe.has_dspark()) {
-            eff_dspark_k = pipe.config().dspark_block_size;
         }
         std::printf("[deepseek_v41] %s%s\n", pipe.describe().c_str(),
                     eff_dspark_k > 0 ? (" | --dspark " + std::to_string(eff_dspark_k)).c_str() : "");
@@ -11811,10 +12088,33 @@ static int run_main(int argc, char** original_argv) {
             hc.drafter = eff_dspark_k > 0 ? "dspark" : "none";
             const bool ds_pc_on = prefix_cache_enabled && !pipe.yoco_compact();
             const uint64_t ds_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (512ULL << 20);
+            const int ds_think_open = tok.reasoning_block(model_type).open_id;
+            if (ds_slots > 1) {
+                if (pipe.num_stages() != 1 || pipe.ep2()) {
+                    throw std::runtime_error("deepseek_v41 --max-concurrent > 1 requires a single full-stack GPU");
+                }
+                hc.max_concurrent = ds_slots;
+                Dsv41SlotPool slot_pool(pipe, ds_slots, ds_pc_on, ds_pc_budget);
+                hc.prefix_cache = ds_pc_on;
+                hc.prefix_cache_bytes = [&slot_pool] { return slot_pool.cache_bytes(); };
+                std::printf("[slots] %d requests at once, batched forward_slots decode (DSpark disabled); prefix cache %s, %llu MiB checkpoints per slot\n",
+                            ds_slots, ds_pc_on ? "on" : "off", (unsigned long long)(ds_pc_budget >> 20));
+                return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                    GenerateStats st;
+                    SessionIO io = make_server_io(req, std::move(cb), st);
+                    Dsv41SlotPool::Turn turn(slot_pool, req.prompt_ids, [&io] { return io.should_abort(); });
+                    if (turn.cancelled()) return st;
+                    if (req.on_start) req.on_start();
+                    run_dsv41_session(pipe, req.prompt_ids, req.max_tokens, 0, prefill_chunk, req.stop_on_eos,
+                                      eos_ids, req.sampling, "", io, turn.cache(),
+                                      req.system_prefix_tokens, ds_think_open, &turn);
+                    slot_pool.save_hot_profile();
+                    return st;
+                });
+            }
             DsLineageCache ds_pc(ds_pc_on, ds_pc_budget);
             hc.prefix_cache = ds_pc.enabled();
             hc.prefix_cache_bytes = [&ds_pc] { return ds_pc.cur_bytes(); };
-            const int ds_think_open = tok.reasoning_block(model_type).open_id;
             std::printf("[prefix-cache] %s (%s)\n",
                         ds_pc.enabled() ? "enabled" : "disabled",
                         ds_pc.enabled()

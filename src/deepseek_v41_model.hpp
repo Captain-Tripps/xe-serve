@@ -237,7 +237,24 @@ struct DeepseekV41Options {
     int ep_size = 1;
     int ep_rank = 0;
     Dsv41EpPeer* ep_peer = nullptr;
+    // Multi-user batched decode slots (1..DeepseekV41Model::kMaxSlots; 1 = legacy single-sequence path).
+    int slots = 1;
 };
+
+struct DsSlotStep {
+    int slot = 0;
+    int32_t token = 0;
+    int start_pos = -1;   // optional fail-closed check against the slot's pos_
+};
+
+// Pure-CPU multi-slot helpers (shared by engine, CLI, and unit tests).
+inline constexpr int kDsMaxSlots = 8;
+// Validates a batched decode step list (1..num_slots, distinct slots, tokens in [0, vocab)). Throws on violation.
+void dsv41_validate_slot_steps(const std::vector<DsSlotStep>& active, int num_slots, int vocab);
+// Canonical chronological sliding-window ring indices for one single-token decode step at `slot_pos`.
+void dsv41_slot_win_indices(int slot_pos, int win, int32_t* out);
+// Total per-slot KV/compressor device bytes across layers [lb, le) for one slot.
+uint64_t dsv41_slot_kv_bytes(const DeepseekV41Config& c, int max_seq_len, int lb, int le);
 
 // What crosses a pipeline stage boundary (host copies): the residual stream and pre-mix of the last finished layer,
 // plus the shared attention state of the newest compressed-KV / index-key / top-k / candidate sources.
@@ -278,6 +295,8 @@ struct DsStageState {
 class DeepseekV41Model {
 public:
     static constexpr int kMaxVerify = 16;
+    static constexpr int kMaxSlots = kDsMaxSlots;
+    static_assert(kMaxSlots <= kMaxVerify);
     // Decode, verify and DSpark blocks must share one sparse attention arithmetic (speculative ndiff = 0).
     static_assert(kDsv41SaSplitMaxRows == kMaxVerify);
     DeepseekV41Model(const std::string& model_dir, const DeepseekV41Options& opt);    // owns a runtime on opt.device
@@ -327,6 +346,19 @@ public:
     };
     StagePrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
+    int num_slots() const { return num_slots_; }
+    int active_slot() const { return active_slot_; }
+    int slot_pos(int slot) const;
+    void bind_slot(int slot);
+    void reset_slot(int slot);
+    StagePrefixSnap capture_slot_snapshot(int slot);
+    void restore_slot_snapshot(int slot, const StagePrefixSnap& snap);
+    void rollback_slot(int slot, int keep_pos);
+    // Batched 1-token decode across C distinct prefilled slots (1 <= C <= num_slots_). Runs per-slot attention on
+    // each slot's KV ring/compressed cache, then batched Engram, mHC, router, shared expert, unioned routed MoE
+    // (reading each cold NVMe/RAM expert once per step across all C users), and final lm_head.
+    // Returns greedy argmax token per entry; when logits != nullptr, writes [C * vocab] fp32 logits.
+    std::vector<int32_t> forward_slots(const std::vector<DsSlotStep>& active, std::vector<float>* logits = nullptr);
     int pos() const { return pos_; }
     // Lossless rollback after a multi-token verify call at last_verify_start_pos_ to keep_pos.
     void rollback(int keep_pos);
@@ -471,13 +503,18 @@ private:
         DsLin sw1, sw2, sw3;
         // engram
         DsLin e_wkv; void* e_wqk = nullptr;
-        // caches
+        // caches (active slot slice pointers; base + stride back all num_slots_ slices)
         void* win_kv = nullptr;          // [window, 512] bf16 ring
+        void* win_kv_base = nullptr;     size_t win_kv_stride = 0;
         void* win_kv_bak = nullptr;      // [kMaxVerify, 512] bf16 rollback backup
         void* cmp_kv = nullptr;          // kv source: [max_seq / ratio, 512] bf16
+        void* cmp_kv_base = nullptr;     size_t cmp_kv_stride = 0;
         void* idx_k = nullptr;           // index-key owner: [max_seq / ratio, 128] bf16
+        void* idx_k_base = nullptr;      size_t idx_k_stride = 0;
         void* c_state_kv = nullptr;      // ratio > 1: [ratio, 512] fp32
+        void* c_state_kv_base = nullptr; size_t c_state_kv_stride = 0;
         void* c_state_sc = nullptr;
+        void* c_state_sc_base = nullptr; size_t c_state_sc_stride = 0;
         void* c_state_kv_bak = nullptr;  // ratio > 1: [ratio, 512] fp32 rollback backup
         void* c_state_sc_bak = nullptr;
         void* c_verify_kv = nullptr;     // ratio > 1: [kMaxVerify, 512] fp32 rollback tail
@@ -889,6 +926,7 @@ private:
     // engram
     DsEngramHash ehash_;
     std::vector<int64_t> erows_;   // Engram rows of the current call (ehash_.hash output); read by its prefetch
+    std::vector<int64_t> erows_one_;   // single-slot scratch for forward_slots() Engram hashing
     std::unique_ptr<DsEngramStore> estore_;
     // Pinned host staging for the Engram rows of one forward call (per engram layer), filled by the background
     // prefetch started at the top of forward_stage_ex. e_stage_h2d_live_ records that a copy from the staging was
@@ -927,6 +965,17 @@ private:
     void dbg_row(const std::string& key, const void* x, int row, int n);
     bool dbg_attn_ = false;
     int pos_ = 0;   // next position
+    int num_slots_ = 1;
+    int active_slot_ = 0;
+    struct SlotState {
+        int pos = 0;
+        int last_verify_start_pos = -1;
+        int last_verify_len = 0;
+        std::vector<int64_t> ehash_history;
+        std::unordered_map<int, int> exported;
+        SharedAttn sh;
+    };
+    std::vector<SlotState> slots_;
 
     void init(const std::string& model_dir);
     void finish_report();
@@ -1020,7 +1069,15 @@ private:
     // the first row a decoder layer runs). idx_win holds one row of nw window indices per query row. n_a is where
     // compressed-KV ids start in the index space of the call: top-k ids are stored as id + n_a, so every layer of a
     // call uses the same value.
-    struct AttnQuery { int first = 0; bool fresh = false; void* idx_win = nullptr; int nw = 0; int n_a = 0; };
+    struct AttnQuery {
+        int first = 0;
+        bool fresh = false;
+        void* idx_win = nullptr;
+        int nw = 0;
+        int n_a = 0;
+        void* topk_out = nullptr;   // optional per-slot output override (forward_slots)
+        void* keep_out = nullptr;   // optional per-slot candidate-mask override (forward_slots)
+    };
     void attention(int l, const void* x, void* out, int S, int start_pos, const AttnQuery& q, bool for_verify = false);
     // kv_out (optional): a copy of the block's B rows of window KV (chained DSpark blocks patch them into the ring).
     void dspark_attention(Layer& y, const void* x, void* out, int B, int pos_next, void* idx_win, int nw,
@@ -1118,8 +1175,19 @@ public:
     int prefill_from(const std::vector<int32_t>& prompt, int start_pos, int chunk_size, std::vector<float>* logits,
                      bool seed_dspark = false, std::function<bool()> should_abort = nullptr,
                      bool skip_output = false);
+    int num_slots() const { return stages_.empty() ? 1 : stages_.front()->num_slots(); }
+    int slot_pos(int slot) const { return stages_.front()->slot_pos(slot); }
+    void bind_slot(int slot);
+    void reset_slot(int slot);
+    int prefill_slot_from(int slot, const std::vector<int32_t>& prompt, int start_pos, int chunk_size,
+                          std::vector<float>* logits, bool seed_dspark = false,
+                          std::function<bool()> should_abort = nullptr, bool skip_output = false);
+    std::vector<int32_t> forward_slots(const std::vector<DsSlotStep>& active, std::vector<float>* logits = nullptr);
     PrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const PrefixSnap& snap);
+    PrefixSnap capture_slot_snapshot(int slot);
+    void restore_slot_snapshot(int slot, const PrefixSnap& snap);
+    void rollback_slot(int slot, int keep_pos);
     bool yoco_compact() const { return yoco_.keep > 0 && yoco_.mode == DsYocoMode::Compact; }
     void rollback(int keep_pos);
     bool ep2() const { return ep_mode_; }
