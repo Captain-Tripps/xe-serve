@@ -1524,6 +1524,39 @@ def _slm_exclusive_branches(body, blocks, r_pos, w_pos):
         pos = close_of[open_pos] + 1
 
 
+def check_qwen4_slot_tables_sized():
+    """Every per-layer pointer table of Q4SlotState must be sized for every slot.
+
+    Qwen4Engine::select_slot() indexes each std::vector<void*> member of Q4SlotState for the slot it switches to.
+    A table that init_slot_pool() sized for slot 0 only reads out of bounds on the first request that lands on
+    another slot. init_slot_pool() therefore sizes all slots through one list (size_layer_tables); this gate keeps
+    that list in step with the struct.
+    """
+    hdr = open(f"{ROOT}/src/qwen4_model.hpp").read()
+    m = re.search(r"struct Q4SlotState \{(.*?)\n\};", hdr, re.S)
+    if not m:
+        raise AssertionError("src/qwen4_model.hpp: struct Q4SlotState not found")
+    tables = set(re.findall(r"^\s*std::vector<void\*>\s+(\w+)\s*;", m.group(1), re.M))
+    if not tables:
+        raise AssertionError("src/qwen4_model.hpp: no std::vector<void*> member found in Q4SlotState")
+    src = open(f"{ROOT}/src/qwen4_model.cpp").read()
+    m = re.search(r"const auto size_layer_tables = \[L\]\(Q4SlotState& st\) \{(.*?)\n    \};", src, re.S)
+    if not m:
+        raise AssertionError("src/qwen4_model.cpp: size_layer_tables not found in Qwen4Engine::init_slot_pool()")
+    sized = set(re.findall(r"&st\.(\w+)", m.group(1)))
+    calls = len(re.findall(r"\bsize_layer_tables\((?:s0|st)\);", src))
+    bad = []
+    if tables - sized:
+        bad.append("Q4SlotState tables not sized for every slot: " + ", ".join(sorted(tables - sized)))
+    if sized - tables:
+        bad.append("size_layer_tables names no Q4SlotState table: " + ", ".join(sorted(sized - tables)))
+    if calls != 2:
+        bad.append(f"size_layer_tables must size slot 0 and the later slots (found {calls} of 2 calls)")
+    if bad:
+        raise AssertionError("Qwen4 slot table sizing gate failed:\n  " + "\n  ".join(bad))
+    print(f"[PASS] Qwen4 slot table sizing gate ({len(tables)} per-layer tables sized for every slot)")
+
+
 def check_slm_reduction_result_slot():
     """Block shared local memory that one reduction still reads while the next one already writes it.
 
@@ -1623,4 +1656,5 @@ if __name__ == "__main__":
     check_igc_dot_acc_sat_bug()
     check_igc_2d_block_vector_ptr_bug()
     check_slm_reduction_result_slot()
+    check_qwen4_slot_tables_sized()
     print("ALL STATIC STABILITY GATES PASSED!")

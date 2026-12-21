@@ -19063,6 +19063,14 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
     size_t kpool_bytes = kpool_max_groups * idx_pool_code_bytes_per_group();
     size_t gdn_c_qkv   = (size_t)(2 * gdn_hk_local_ * cfg_.gdn_k_head_dim + gdn_hv_local_ * cfg_.gdn_v_head_dim);
 
+    // select_slot() indexes every per-layer table of every slot, so slot 0 and the later slots are sized from one list.
+    const auto size_layer_tables = [L](Q4SlotState& st) {
+        for (auto* tbl : {&st.S_state, &st.conv_ring, &st.raw_qkv_save, &st.ab_save, &st.k_cache, &st.v_cache,
+                          &st.k_scale, &st.v_scale, &st.k_sink, &st.v_sink, &st.idx_raw_k_ring, &st.idx_k_pool,
+                          &st.idx_k_rms})
+            tbl->resize((size_t)L, nullptr);
+    };
+
     int old_n = (int)slots_.size();
     slots_.resize(max_slots);
     if (kv_zc_enabled_ && zc_) {
@@ -19073,19 +19081,7 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
     // Slot 0 wraps the primary already-allocated buffers -> ZERO extra VRAM at C=1!
     if (old_n == 0) {
         auto& s0 = slots_[0];
-        s0.S_state.resize(L, nullptr);
-        s0.conv_ring.resize(L, nullptr);
-        s0.raw_qkv_save.resize(L, nullptr);
-        s0.ab_save.resize(L, nullptr);
-        s0.k_cache.resize(L, nullptr);
-        s0.v_cache.resize(L, nullptr);
-        s0.k_scale.resize(L, nullptr);
-        s0.v_scale.resize(L, nullptr);
-        s0.k_sink.resize(L, nullptr);
-        s0.v_sink.resize(L, nullptr);
-        s0.idx_raw_k_ring.resize(L, nullptr);
-        s0.idx_k_pool.resize(L, nullptr);
-        s0.idx_k_rms.resize(L, nullptr);
+        size_layer_tables(s0);
         if (kv_unified_) {
             s0.vm_k_cache.assign(L, -1);
             s0.vm_v_cache.assign(L, -1);
@@ -19144,18 +19140,7 @@ void Qwen4Engine::init_slot_pool(int max_slots) {
 
     for (int s = old_n; s < max_slots; ++s) {
         auto& st = slots_[s];
-        st.S_state.resize(L, nullptr);
-        st.conv_ring.resize(L, nullptr);
-        st.raw_qkv_save.resize(L, nullptr);
-        st.ab_save.resize(L, nullptr);
-        st.k_cache.resize(L, nullptr);
-        st.v_cache.resize(L, nullptr);
-        st.k_scale.resize(L, nullptr);
-        st.v_scale.resize(L, nullptr);
-        st.k_sink.resize(L, nullptr);
-        st.v_sink.resize(L, nullptr);
-        st.idx_raw_k_ring.resize(L, nullptr);
-        st.idx_k_pool.resize(L, nullptr);
+        size_layer_tables(st);
         if (kv_unified_) {
             st.vm_k_cache.assign(L, -1);
             st.vm_v_cache.assign(L, -1);
