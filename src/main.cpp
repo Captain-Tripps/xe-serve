@@ -12766,7 +12766,9 @@ static int run_main(int argc, char** original_argv) {
                                 err = "PD prompt length out of range";
                                 return false;
                             }
-                            xe2::PdSnapshot pd_snap;
+                            xe2::Q4RankSnapshot rs;
+                            xe2::PdSnapshotView pd_view;
+                            int first_tok = 0;
                             {
                                 std::lock_guard<std::mutex> glk(pd_gpu_mu);
                                 live_state.invalidate();
@@ -12774,7 +12776,6 @@ static int run_main(int argc, char** original_argv) {
                                 engine.clear_vision_context();
                                 std::vector<int> pos_buf((size_t)std::max(chunk, 1));
                                 int p = 0;
-                                int first_tok = 0;
                                 const int n_p = static_cast<int>(preq.prompt_ids.size());
                                 while (p < n_p) {
                                     if (writer.cancelled()) { err = "PD cancelled"; return false; }
@@ -12785,10 +12786,15 @@ static int run_main(int argc, char** original_argv) {
                                                          last ? &first_tok : nullptr, last, nullptr, false, false);
                                     p += c;
                                 }
-                                const auto rs = engine.capture_rank_snapshot(n_p, /*include_mtp=*/false);
-                                pd_snap = xe2::pd::q4_rank_snapshot_to_pd(engine, pd_hash32, rs, static_cast<uint32_t>(first_tok));
+                                rs = engine.capture_rank_snapshot(n_p, /*include_mtp=*/false);
+                                pd_view = xe2::pd::q4_rank_snapshot_to_pd_view(engine, pd_hash32, rs,
+                                                                               static_cast<uint32_t>(first_tok));
                             }
-                            return writer.send_snapshot(pd_snap, preq.request_id, preq.slot_epoch);
+                            if (!writer.send_snapshot_view(pd_view, preq.request_id, preq.slot_epoch)) {
+                                err = "P4DX scatter snapshot send failed";
+                                return false;
+                            }
+                            return true;
                         });
                     std::string pd_err;
                     if (!pd_server->start(pd_err)) {
