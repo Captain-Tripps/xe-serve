@@ -18412,8 +18412,13 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
         throw std::runtime_error("Fail-closed: --pp checkpoint layer count (" + std::to_string(bounds_.back()) +
                                  ") does not match config num_hidden_layers (" + std::to_string(cfg_.num_layers) + ")");
     }
-    cfg_.has_mtp = ranks_.back()->cfg_.has_mtp;
+    pp_engine_graph_capable_.resize(ranks_.size());
+    for (size_t s = 0; s < ranks_.size(); ++s) pp_engine_graph_capable_[s] = ranks_[s]->use_graph_replay_;
+    // High-level engine entry points (verify/commit and final-stage MTP) remain immediate-mode in a pipeline exactly
+    // as they were before PP replay. The PP replay path records enqueue_step_body directly and uses the captured
+    // construction-time capability bits above only as eligibility veto bits.
     for (auto& rk : ranks_) rk->use_graph_replay_ = false;
+    cfg_.has_mtp = ranks_.back()->cfg_.has_mtp;
     if (cfg_.has_mtp) {
         std::fprintf(stderr, "[Qwen4-PP%d] Final-stage MTP enabled on stage %d (device %d)\n",
                      pp_size_, pp_size_ - 1, device_indices.back());
@@ -18428,6 +18433,7 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
     } else {
         h_hop_ = l0s_[0]->alloc_host(hop_max, 64);
     }
+    if (!env_flag_on("XE_NO_PP_REPLAY")) init_pp_replay_events();
     {
         double mean1 = 0, min1 = 0, meanM = 0, minM = 0;
         const int Mbig = std::min(ranks_[0]->max_batch_, 512);
@@ -18451,6 +18457,8 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
 }
 
 Qwen4PPGroup::~Qwen4PPGroup() {
+    clear_pp_replay_graphs();
+    destroy_pp_replay_events();
     ranks_.clear();
     if (h_hop_ && !l0s_.empty() && l0s_[0]) {
         try { l0s_[0]->free_host(h_hop_); } catch (...) {}
@@ -18458,6 +18466,163 @@ Qwen4PPGroup::~Qwen4PPGroup() {
     }
     for (int s = (int)l0s_.size() - 1; s >= 0; --s) l0s_[(size_t)s].reset();
     l0s_.clear();
+}
+
+void Qwen4PPGroup::init_pp_replay_events() noexcept {
+    if (pp_size_ < 2 || pp_replay_events_ready_ || l0s_.empty() || !l0s_[0]) return;
+    ze_event_pool_desc_t pd{};
+    pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+    pd.count = (uint32_t)(pp_size_ - 1);
+    // A zero device count makes the pool visible to every device in the shared context. Each boundary event is
+    // reset on the host only after the previous replay step has drained, then signaled once by the upstream stage.
+    if (zeEventPoolCreate(l0s_[0]->context_, &pd, 0, nullptr, &pp_replay_event_pool_) != ZE_RESULT_SUCCESS) return;
+    pp_replay_events_.assign((size_t)(pp_size_ - 1), nullptr);
+    for (int i = 0; i + 1 < pp_size_; ++i) {
+        ze_event_desc_t ed{};
+        ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+        ed.index = (uint32_t)i;
+        ed.signal = ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE;
+        ed.wait = ZE_EVENT_SCOPE_FLAG_HOST | ZE_EVENT_SCOPE_FLAG_DEVICE;
+        if (zeEventCreate(pp_replay_event_pool_, &ed, &pp_replay_events_[(size_t)i]) != ZE_RESULT_SUCCESS) {
+            for (ze_event_handle_t ev : pp_replay_events_) if (ev) zeEventDestroy(ev);
+            pp_replay_events_.clear();
+            zeEventPoolDestroy(pp_replay_event_pool_);
+            pp_replay_event_pool_ = nullptr;
+            return;
+        }
+    }
+    pp_replay_events_ready_ = true;
+}
+
+void Qwen4PPGroup::reset_pp_replay_events() {
+    if (!pp_replay_events_ready_) return;
+    for (ze_event_handle_t ev : pp_replay_events_) l0s_[0]->event_host_reset(ev);
+}
+
+void Qwen4PPGroup::clear_pp_replay_graphs() noexcept {
+    if (pp_replay_graphs_.empty()) return;
+    bool drained = true;
+    for (auto& rt : l0s_) {
+        if (!rt) continue;
+        try { rt->sync_queue(); } catch (...) { drained = false; }
+    }
+    if (!drained) {
+        std::fprintf(stderr, "[Qwen4-PP%d] warning: replay graph destruction deferred after a queue drain failure\n", pp_size_);
+        return;
+    }
+    for (auto it = pp_replay_graphs_.begin(); it != pp_replay_graphs_.end();) {
+        const int st = it->second.stage;
+        if (st >= 0 && st < (int)ranks_.size() && ranks_[(size_t)st]) {
+            try { ranks_[(size_t)st]->l0_.destroy_recorded(it->second.commands); } catch (...) {}
+        }
+        it = pp_replay_graphs_.erase(it);
+    }
+}
+
+void Qwen4PPGroup::destroy_pp_replay_events() noexcept {
+    if (!pp_replay_event_pool_) return;
+    for (auto& rt : l0s_) {
+        if (!rt) continue;
+        try { rt->sync_queue(); } catch (...) {}
+    }
+    for (ze_event_handle_t ev : pp_replay_events_) if (ev) zeEventDestroy(ev);
+    pp_replay_events_.clear();
+    zeEventPoolDestroy(pp_replay_event_pool_);
+    pp_replay_event_pool_ = nullptr;
+    pp_replay_events_ready_ = false;
+}
+
+bool Qwen4PPGroup::pp_replay_step_eligible(int stage, int M, bool is_verify, bool has_dump_logits) const {
+    if (stage < 0 || stage >= pp_size_ || ranks_.empty()) return false;
+    const bool group_enabled = use_graph_replay_ && !env_flag_on("XE_NO_PP_REPLAY");
+    for (size_t r = 0; r < ranks_.size(); ++r) {
+        const Qwen4Engine& e = *ranks_[r];
+        Q4PPReplayEligibilityInput in;
+        in.group_enabled = group_enabled;
+        in.events_ready = pp_replay_events_ready_;
+        in.engine_graph_enabled = r < pp_engine_graph_capable_.size() && pp_engine_graph_capable_[r];
+        in.moe_slots = e.moe_slots_;
+        in.mrope_step_active = e.mrope_step_active_;
+        in.ts_enabled = e.l0_.ts_enabled_;
+        in.profile_enabled = e.profile_enabled_;
+        in.ue_print = e.ue_print_;
+        in.ue_host_collect = e.ue_collect_ && !e.ue_device_count_;
+        in.loop_enabled = e.loop_.enabled;
+        in.cpu_cold_on = e.moe_cpu_cold_on_ || e.moe_cpu_cold_active_;
+        in.has_dump_logits = has_dump_logits;
+        in.is_verify = is_verify;
+        in.M = M;
+        in.slot = e.active_slot_;
+        in.slot_capacity = Qwen4Engine::kGraphSlots;
+        if (!q4_pp_replay_eligible(in)) return false;
+    }
+    return true;
+}
+
+ze_command_list_handle_t Qwen4PPGroup::get_or_record_pp_m1_graph(int stage, int bucket, bool compute_lm_head, bool compute_topk) {
+    Qwen4Engine& e = *ranks_[(size_t)stage];
+    const Q4PPReplayKey key = q4_pp_replay_key(stage, pp_size_, e.active_slot_, bucket, compute_lm_head, compute_topk,
+                                               (uint8_t)e.gdn_state_dtype_, peer_p2p_);
+    auto it = pp_replay_graphs_.find(key);
+    if (it != pp_replay_graphs_.end()) return it->second.commands;
+    if (pp_replay_graphs_.size() >= kQ4PPReplayCacheCapacity) {
+        auto oldest = std::min_element(pp_replay_graphs_.begin(), pp_replay_graphs_.end(), [](const auto& a, const auto& b) {
+            return a.second.last_submission < b.second.last_submission;
+        });
+        Qwen4Engine& old_e = *ranks_[(size_t)oldest->second.stage];
+        old_e.l0_.wait_submission(oldest->second.last_submission);
+        old_e.l0_.destroy_recorded(oldest->second.commands);
+        pp_replay_graphs_.erase(oldest);
+    }
+
+    const size_t hop_bytes = (size_t)cfg_.hc_dim() * 2; // M=1
+    ze_command_list_handle_t cl = e.l0_.begin_record();
+    try {
+        if (stage > 0) {
+            Qwen4Engine& prev = *ranks_[(size_t)stage - 1];
+            e.l0_.ccs_wait(pp_replay_events_[(size_t)stage - 1]);
+            if (peer_p2p_) {
+                e.l0_.d2d(e.d_hc_state_, prev.d_hc_state_, hop_bytes);
+            } else {
+                e.l0_.h2d(e.d_hc_state_, h_hop_, hop_bytes);
+            }
+        }
+        e.enqueue_step_body(1, bucket, compute_lm_head, /*is_verify=*/false, compute_topk);
+        if (stage + 1 < pp_size_) {
+            if (!peer_p2p_) e.l0_.d2h(h_hop_, e.d_hc_state_, hop_bytes);
+            e.l0_.ccs_barrier_signal(pp_replay_events_[(size_t)stage]);
+        }
+        e.l0_.end_record(cl);
+    } catch (...) {
+        e.l0_.abort_record();
+        try { e.l0_.destroy_recorded(cl); } catch (...) {}
+        throw;
+    }
+    pp_replay_graphs_[key] = CachedPPReplayGraph{cl, 0, stage};
+    return cl;
+}
+
+void Qwen4PPGroup::set_use_graph_replay(bool v) {
+    use_graph_replay_ = v;
+    if (!v) clear_pp_replay_graphs();
+}
+
+void Qwen4PPGroup::warmup_graphs(int /*max_verify_m*/, bool include_topk) {
+    if (!use_graph_replay_ || env_flag_on("XE_NO_WARMUP_GRAPHS") || env_flag_on("XE_NO_PP_REPLAY")) return;
+    if (!pp_replay_step_eligible(0, 1, false, false)) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const int max_b = (max_seq_ > cfg_.qsa_index().first_sparse_pos()) ? 2 : ((max_seq_ > 512) ? 1 : 0);
+    for (int b = 0; b <= max_b; ++b) {
+        for (int s = 0; s < pp_size_; ++s) {
+            const bool lm = (s + 1 == pp_size_);
+            get_or_record_pp_m1_graph(s, b, lm, false);
+            if (include_topk) get_or_record_pp_m1_graph(s, b, lm, true);
+        }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "[Qwen4-PP%d] Pre-recorded %zu resident decode replay graphs (M=1, buckets=0..%d) in %.1f ms\n",
+                 pp_size_, pp_replay_graphs_.size(), max_b, ms);
 }
 
 // Stage `from` has finished its layers (its state is flushed); stage from+1 starts by taking that state. The copy is
@@ -18651,21 +18816,52 @@ void Qwen4PPGroup::forward_batch(const int* tok_ids, const int* positions, int M
     front.gather_host_inputs(tok_ids, positions[0], M, /*commit_hist=*/!is_verify);
     for (size_t s = 1; s < ranks_.size(); ++s) ranks_[s]->copy_host_stage_from(front, M);
     const int bucket = front.depth_bucket(positions[M - 1]);
+    const bool use_pp_replay = pp_replay_step_eligible(0, M, is_verify, dump_last_logits != nullptr);
     size_t s = 0;
+    bool replay_submitting = false;
     try {
-        for (; s < ranks_.size(); ++s) {
-            Qwen4Engine& e = *ranks_[s];
-            if (s > 0) hop((int)s - 1, M);
-            const bool last = (s + 1 == ranks_.size());
-            e.enqueue_step_body(M, bucket, last && compute_lm_head, is_verify, compute_topk);
-            if (last && compute_lm_head && dump_last_logits != nullptr) {
-                void* last_lg = static_cast<float*>(e.d_logits_) + (is_verify ? (size_t)(M - 1) * cfg_.vocab_size : 0);
-                e.l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+        if (use_pp_replay) {
+            for (auto& rk : ranks_) {
+                if (rk->imm_dirty_) { rk->l0_.sync(); rk->imm_dirty_ = false; }
             }
+            std::vector<ze_command_list_handle_t> cls(ranks_.size(), nullptr);
+            std::vector<Q4PPReplayKey> keys(ranks_.size());
+            for (s = 0; s < ranks_.size(); ++s) {
+                const bool last = (s + 1 == ranks_.size());
+                const bool stage_lm_head = last && compute_lm_head;
+                Qwen4Engine& e = *ranks_[s];
+                keys[s] = q4_pp_replay_key((int)s, pp_size_, e.active_slot_, bucket, stage_lm_head, compute_topk,
+                                           (uint8_t)e.gdn_state_dtype_, peer_p2p_);
+                cls[s] = get_or_record_pp_m1_graph((int)s, bucket, stage_lm_head, compute_topk);
+            }
+            // Level-Zero events are sticky. The previous replay step drained before returning, so this host reset is
+            // outside the GPU critical path and gives every boundary exactly one unsignaled -> signaled transition.
+            reset_pp_replay_events();
+            for (s = 0; s < ranks_.size(); ++s) {
+                replay_submitting = true;
+                Qwen4Engine& e = *ranks_[s];
+                e.l0_.submit_recorded(cls[s]);
+                pp_replay_graphs_.at(keys[s]).last_submission = e.l0_.submit_seq_;
+            }
+            back.l0_.sync_queue();
+        } else {
+            for (; s < ranks_.size(); ++s) {
+                Qwen4Engine& e = *ranks_[s];
+                if (s > 0) hop((int)s - 1, M);
+                const bool last = (s + 1 == ranks_.size());
+                e.enqueue_step_body(M, bucket, last && compute_lm_head, is_verify, compute_topk);
+                if (last && compute_lm_head && dump_last_logits != nullptr) {
+                    void* last_lg = static_cast<float*>(e.d_logits_) + (is_verify ? (size_t)(M - 1) * cfg_.vocab_size : 0);
+                    e.l0_.d2h(dump_last_logits, last_lg, (size_t)cfg_.vocab_size * sizeof(float));
+                }
+            }
+            back.l0_.sync();
         }
-        back.l0_.sync();
     } catch (...) {
-        for (auto& rk : ranks_) rk->recover_step_on_error(false);
+        // A downstream replay list can legitimately be waiting on a boundary whose upstream submission failed. The
+        // step is abandoned, so release the waits before draining; no output from this partial step is consumed.
+        if (replay_submitting) for (ze_event_handle_t ev : pp_replay_events_) if (ev) zeEventHostSignal(ev);
+        for (auto& rk : ranks_) rk->recover_step_on_error(true);
         throw;
     }
     for (auto& rk : ranks_) rk->imm_dirty_ = false;
