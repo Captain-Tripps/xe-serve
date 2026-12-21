@@ -164,6 +164,7 @@ public:
     int dflash_max_k() const;
     int dflash_block_size() const;
     void dflash_reset();
+    void dflash_observe_tokens(const int32_t* ids, int n);
     void dflash_ingest_last(int pos0, int n_rows, int row_offset = 0);
     void dflash_ingest_host_taps(int pos0, int n_rows,
                                  const std::vector<std::pair<int, std::vector<uint16_t>>>& taps_host,

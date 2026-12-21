@@ -3,6 +3,7 @@
 
 #include <span>
 #include "muse_glimmer_model.hpp"
+#include "muse_dflash_l2_head.hpp"
 #include "env_flag.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
@@ -255,6 +256,7 @@ struct MuseDFlashRuntime {
     uint64_t calls_total = 0;
     uint64_t proposed_total = 0;
     uint64_t accepted_total = 0;
+    MuseDFlashL2Head l2_head;
 };
 
 // Helper: pick first existing tensor key from candidates.
@@ -838,6 +840,7 @@ struct MuseGlimmerModel::Impl {
     L0Runtime* rt = nullptr;
     MuseGlimmerConfig cfg;
     MuseGlimmerOptions opt;
+    std::string model_dir;
     int lb = 0, le = 0;
     bool use_xmx_bf16 = false; // XE_MG_XMX_BF16=1 rolls back QAT INT8 XMX to BF16 XMX
     bool xmx_verify = false;   // XE_MG_XMX_VERIFY=1 legacy override (L2-Strip INT8 XMX M<=16 is now 0-ULP ndiff=0 ON by default!)
@@ -1507,6 +1510,11 @@ struct MuseGlimmerModel::Impl {
 
     void launch_exl3_linear_bf16(const MuseLinear& lin, void* x, void* y, int M, bool allow_xmx) {
         const bool use_dec = (M <= 16) || !allow_xmx;
+        if (use_dec && lin.exl3_parts.size() == 1 && lin.exl3_parts[0].bits2 == 8 &&
+            exl3_pair_b8_launch(*rt, exl3_sk, lin.exl3_parts[0], nullptr,
+                                x, d_exl3_a_f16, exl3_a_f16_bytes, y, nullptr, M, 1)) {
+            return;
+        }
         for (const auto& part : lin.exl3_parts) {
             const int slot = exl3_bits2_index(part.bits2);
             if (slot < 0) {
@@ -2115,6 +2123,11 @@ struct MuseGlimmerModel::Impl {
 
         df.loaded = true;
         st.drop_pages();
+        if (opt.tp_size == 1 && slots == 1 && !df.use_target_logit_transform && df.cfg.selector_top_k <= MuseDFlashL2Head::kTopKOut) {
+            df.l2_head.init(*rt, opt.kernel_dir, model_dir, draft_dir, cfg, exl3_cfg.get());
+        } else if (MuseDFlashL2Head::env_requested()) {
+            throw std::runtime_error("MuseDFlashL2Head: requires tp_size=1, batch_slots=1, selector_top_k<=16, and no target logit transform");
+        }
     }
 
     // Core transformer forward for layers [lb, le) on M tokens starting at start_pos.
@@ -2246,14 +2259,32 @@ struct MuseGlimmerModel::Impl {
             } else {
                 const bool share_qkvg = (lw.q_proj.fmt == MuseQuantFormat::FRACTIONAL_Q4) && !use_xmx_bf16 &&
                                         !use_bf16_act && (D % 256) == 0;
+                const bool try_qg_pair = (M <= 16) && exl3_sk.pair_b8_enabled &&
+                                         lw.q_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                                         lw.gate_proj.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                                         lw.q_proj.exl3_parts.size() == 1 &&
+                                         lw.gate_proj.exl3_parts.size() == 1 &&
+                                         lw.q_proj.exl3_parts[0].bits2 == 8 &&
+                                         lw.gate_proj.exl3_parts[0].bits2 == 8;
+                bool did_qg_pair = false;
+                if (try_qg_pair) {
+                    rt->ts_project(M, l, "qg_proj", [&] { return lw.q_proj.weight_bytes + lw.gate_proj.weight_bytes; }, [&] {
+                        did_qg_pair = exl3_pair_b8_launch(*rt, exl3_sk, lw.q_proj.exl3_parts[0], &lw.gate_proj.exl3_parts[0],
+                                                          d_h, d_exl3_a_f16, exl3_a_f16_bytes, d_q, d_gate, M, 1);
+                    });
+                }
                 if (share_qkvg && !h_i8_valid) {
                     rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
                                d_h, d_xi8, d_xsc, d_xgsum, M, D);
                 }
-                launch_linear_bf16(lw.q_proj,    d_h, d_q,    M, l, "q_proj",    share_qkvg, target_allow_xmx);
+                if (!did_qg_pair) {
+                    launch_linear_bf16(lw.q_proj,    d_h, d_q,    M, l, "q_proj",    share_qkvg, target_allow_xmx);
+                }
                 launch_linear_bf16(lw.k_proj,    d_h, d_k,    M, l, "k_proj",    share_qkvg, target_allow_xmx);
                 launch_linear_bf16(lw.v_proj,    d_h, d_v,    M, l, "v_proj",    share_qkvg, target_allow_xmx);
-                launch_linear_bf16(lw.gate_proj, d_h, d_gate, M, l, "gate_proj", share_qkvg, target_allow_xmx);
+                if (!did_qg_pair) {
+                    launch_linear_bf16(lw.gate_proj, d_h, d_gate, M, l, "gate_proj", share_qkvg, target_allow_xmx);
+                }
                 h_i8_valid = false;
             }
 
@@ -2434,12 +2465,28 @@ struct MuseGlimmerModel::Impl {
                     launch_linear_bf16(lw.mlp_down, d_mlp_act, d_sub_out, M, l, "mlp_down", false, target_allow_xmx);
                 }
             } else {
-                if (next_mlp_i8 && !h_i8_valid) {
-                    rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
-                               d_h, d_xi8, d_xsc, d_xgsum, M, D);
+                const bool try_gu_pair = (M <= 16) && exl3_sk.pair_b8_enabled &&
+                                         lw.mlp_gate.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                                         lw.mlp_up.fmt == MuseQuantFormat::EXL3_MUL1 &&
+                                         lw.mlp_gate.exl3_parts.size() == 1 &&
+                                         lw.mlp_up.exl3_parts.size() == 1 &&
+                                         lw.mlp_gate.exl3_parts[0].bits2 == 8 &&
+                                         lw.mlp_up.exl3_parts[0].bits2 == 8;
+                bool did_gu_pair = false;
+                if (try_gu_pair) {
+                    rt->ts_project(M, l, "mlp_gu", [&] { return lw.mlp_gate.weight_bytes + lw.mlp_up.weight_bytes; }, [&] {
+                        did_gu_pair = exl3_pair_b8_launch(*rt, exl3_sk, lw.mlp_gate.exl3_parts[0], &lw.mlp_up.exl3_parts[0],
+                                                          d_h, d_exl3_a_f16, exl3_a_f16_bytes, d_mlp_g, d_mlp_u, M, 1);
+                    });
                 }
-                launch_linear_bf16(lw.mlp_gate, d_h, d_mlp_g, M, l, "mlp_gate", next_mlp_i8, target_allow_xmx);
-                launch_linear_bf16(lw.mlp_up,   d_h, d_mlp_u, M, l, "mlp_up",   next_mlp_i8, target_allow_xmx);
+                if (!did_gu_pair) {
+                    if (next_mlp_i8 && !h_i8_valid) {
+                        rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
+                                   d_h, d_xi8, d_xsc, d_xgsum, M, D);
+                    }
+                    launch_linear_bf16(lw.mlp_gate, d_h, d_mlp_g, M, l, "mlp_gate", next_mlp_i8, target_allow_xmx);
+                    launch_linear_bf16(lw.mlp_up,   d_h, d_mlp_u, M, l, "mlp_up",   next_mlp_i8, target_allow_xmx);
+                }
                 h_i8_valid = false;
                 const bool fused_exl3_down =
                     (lw.mlp_down.fmt == MuseQuantFormat::EXL3_MUL1) &&
@@ -2768,6 +2815,20 @@ struct MuseGlimmerModel::Impl {
         const int I = df.cfg.intermediate_size;
         const float attn_scale = 1.0f / std::sqrt((float)HD);
 
+        const bool use_l2_head = df.l2_head.ready && !df.use_target_logit_transform &&
+                                 opt.tp_size == 1 && jobs.size() == 1 &&
+                                 df.cfg.selector_top_k <= MuseDFlashL2Head::kTopKOut &&
+                                 k >= 1 && k <= 16;
+        if (use_l2_head) {
+            df.l2_head.flush_dirty_ring(*rt);
+        }
+        const bool ts_active = env_flag_on("XE_MG_TS_ALL") && rt->ts_enabled_;
+        std::chrono::steady_clock::time_point ts_t0;
+        if (ts_active) {
+            rt->ts_begin();
+            ts_t0 = std::chrono::steady_clock::now();
+        }
+
         // 1. Target embed_tokens WITHOUT weightless RMSNorm (apply_norm = 0)!
         int row = 0;
         for (const auto& job : jobs) {
@@ -2939,10 +3000,14 @@ struct MuseGlimmerModel::Impl {
 
         const float umult = df.use_target_logit_transform ? (float)cfg.output_multiplier : 1.0f;
         const float ucap  = df.use_target_logit_transform ? cfg.final_logit_softcapping : 0.0f;
-        launch_lm_head_f32(h_mask, d_logits, k, umult, ucap);
-        launch_top64_f32(d_logits, k, v_local);
-        rt->d2h(h_top64_ids,  d_top64_ids,  (size_t)k * 64ULL * sizeof(int32_t));
-        rt->d2h(h_top64_vals, d_top64_vals, (size_t)k * 64ULL * sizeof(float));
+        if (use_l2_head) {
+            df.l2_head.enqueue_top16(*rt, h_mask, k);
+        } else {
+            launch_lm_head_f32(h_mask, d_logits, k, umult, ucap);
+            launch_top64_f32(d_logits, k, v_local);
+            rt->d2h(h_top64_ids,  d_top64_ids,  (size_t)k * 64ULL * sizeof(int32_t));
+            rt->d2h(h_top64_vals, d_top64_vals, (size_t)k * 64ULL * sizeof(float));
+        }
 
         const int rank = df.cfg.selector_rank;
         if (opt.tp_rank == 0) {
@@ -2950,17 +3015,34 @@ struct MuseGlimmerModel::Impl {
             rt->d2h(df.h_sel_h, df.d_sel_h, (size_t)k * (size_t)rank * sizeof(uint16_t));
         }
         rt->sync();
+        if (ts_active) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts_t0).count();
+            rt->ts_dump("muse_dflash_propose", ms);
+        }
 
         out_unary_shards.resize((size_t)k);
-        const int cnt = std::min(64, v_local);
-        for (int e = 0; e < k; ++e) {
-            auto& row = out_unary_shards[(size_t)e];
-            row.count = cnt;
-            for (int i = 0; i < cnt; ++i) {
-                row.idx[i] = h_top64_ids[(size_t)e * 64ULL + (size_t)i] + v_off;
-                row.val[i] = h_top64_vals[(size_t)e * 64ULL + (size_t)i];
+        if (use_l2_head) {
+            const int cnt = MuseDFlashL2Head::kTopKOut;
+            for (int e = 0; e < k; ++e) {
+                auto& row = out_unary_shards[(size_t)e];
+                row.count = cnt;
+                for (int i = 0; i < cnt; ++i) {
+                    row.idx[i] = df.l2_head.h_out_vocab[(size_t)e * (size_t)cnt + (size_t)i];
+                    row.val[i] = df.l2_head.h_out_val[(size_t)e * (size_t)cnt + (size_t)i];
+                }
+                row.tail_bound = (cnt > 0) ? row.val[cnt - 1] : -1e38f;
             }
-            row.tail_bound = (cnt > 0) ? row.val[cnt - 1] : -1e38f;
+        } else {
+            const int cnt = std::min(64, v_local);
+            for (int e = 0; e < k; ++e) {
+                auto& row = out_unary_shards[(size_t)e];
+                row.count = cnt;
+                for (int i = 0; i < cnt; ++i) {
+                    row.idx[i] = h_top64_ids[(size_t)e * 64ULL + (size_t)i] + v_off;
+                    row.val[i] = h_top64_vals[(size_t)e * 64ULL + (size_t)i];
+                }
+                row.tail_bound = (cnt > 0) ? row.val[cnt - 1] : -1e38f;
+            }
         }
         if (opt.tp_rank == 0) {
             out_sel_h.assign(df.h_sel_h, df.h_sel_h + (size_t)k * (size_t)rank);
@@ -3089,6 +3171,7 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
     d.rt = rt_;
     d.cfg = cfg_;
     d.opt = opt_;
+    d.model_dir = model_dir;
     d.slots = opt_.batch_slots;
     if (d.slots < 1 || d.slots > Impl::kMaxBatchSlots ||
         (d.slots > 1 && (opt_.tp_size != 1 || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
@@ -3158,6 +3241,7 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
     d.rt = rt_;
     d.cfg = cfg_;
     d.opt = opt_;
+    d.model_dir = model_dir;
     d.slots = opt_.batch_slots;
     if (d.slots < 1 || d.slots > Impl::kMaxBatchSlots ||
         (d.slots > 1 && (opt_.tp_size != 1 || opt_.layer_begin != 0 || le_ != cfg_.num_hidden_layers)))
@@ -3591,6 +3675,7 @@ void MuseGlimmerModel::reset_kv() {
     d.df.ctx_pos = 0;
     d.df.last_tap_rows = 0;
     d.df.last_tap_pos0 = 0;
+    d.df.l2_head.reset();
 }
 
 bool MuseGlimmerModel::has_dflash() const { return impl_->df.loaded; }
@@ -3601,6 +3686,11 @@ void MuseGlimmerModel::dflash_reset() {
     impl_->df.ctx_pos = 0;
     impl_->df.last_tap_rows = 0;
     impl_->df.last_tap_pos0 = 0;
+    impl_->df.l2_head.reset();
+}
+void MuseGlimmerModel::dflash_observe_tokens(const int32_t* ids, int n) {
+    if (impl_->slots > 1) return;
+    impl_->df.l2_head.observe(ids, n);
 }
 namespace {
 // Per-kernel GPU timestamps for the DFlash drafter calls: XE_SERVE_TS_PROFILE=1 XE_MG_TS_DRAFT=1.
@@ -3666,7 +3756,12 @@ std::string MuseGlimmerModel::dflash_stats() const {
     std::snprintf(buf, sizeof(buf), "dflash2(B=%d,fmt=%s) calls=%llu proposed=%llu",
                   df.cfg.block_size, muse_quant_format_name(df.cfg.quant_format),
                   (unsigned long long)df.calls_total, (unsigned long long)df.proposed_total);
-    return buf;
+    std::string out(buf);
+    if (df.l2_head.ready) {
+        out += " ";
+        out += df.l2_head.stats();
+    }
+    return out;
 }
 
 void MuseGlimmerModel::link_producer(MuseGlimmerModel* next, ze_event_handle_t ready, ze_event_handle_t free_ev) {
@@ -4276,6 +4371,7 @@ int MuseGlimmerPipeline::prefill_from(const std::vector<int32_t>& prompt, int st
             return -1;
         }
         if (capture_dflash && has_dflash()) {
+            stages_.back()->dflash_observe_tokens(slice.data(), n);
             // Only the trailing sliding_window tokens of a long prompt need to be ingested into DFlash-2's SWA-2048 context!
             const int df_win = stages_.back()->has_dflash() ? config().sliding_window : 0;
             const int keep_from = std::max(start_pos, total - df_win);
@@ -4506,6 +4602,15 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
     rollback_kv(anchor_pos + n_commit);
     if (n_commit > 0) {
         dflash_ingest_committed(anchor_pos, n_commit, 0);
+        if (!tp_mode_) {
+            const int32_t a32 = (int32_t)anchor_tok;
+            stages_.back()->dflash_observe_tokens(&a32, 1);
+            if (n_acc > 0) stages_.back()->dflash_observe_tokens(drafts.data(), std::min(n_acc, n_commit));
+            if (n_commit > n_acc) {
+                const int32_t b32 = (int32_t)bonus;
+                stages_.back()->dflash_observe_tokens(&b32, 1);
+            }
+        }
     }
 
     res.drafted = k;

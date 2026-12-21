@@ -2355,11 +2355,16 @@ static inline float exl3_f16_bits_to_f32(ushort hb) {
     const uint s = ((uint)hb & 0x8000u) << 16;
     const uint e = ((uint)hb >> 10) & 0x1fu;
     const uint m = (uint)hb & 0x3ffu;
-    if (e == 0u) {
-        const float sub = (float)m * 5.9604644775390625e-8f;
-        return (s != 0u) ? -sub : sub;
-    }
-    return as_float(s | (((e == 31u) ? 255u : (e + 112u)) << 23) | (m << 13));
+    const uint mag_bits = ((uint)hb & 0x7fffu) << 13;
+    const float fast = as_float(mag_bits) * 0x1p112f;
+    const uint fast_bits = as_uint(fast) | s;
+    const float sub = (float)m * 5.9604644775390625e-8f;
+    const uint sub_bits = as_uint(sub) | s;
+    const uint special_bits = s | (255u << 23) | (m << 13);
+    const uint is_sub = (e == 0u) ? 0xffffffffu : 0u;
+    const uint is_special = (e == 31u) ? 0xffffffffu : 0u;
+    const uint is_normal = ~(is_sub | is_special);
+    return as_float((fast_bits & is_normal) | (sub_bits & is_sub) | (special_bits & is_special));
 }
 
 // Rotate X_bf16[M, K] -> A_f16[z, M, K] (z=0 uses Suh0; z=1 uses Suh1) and compute exact per-row
