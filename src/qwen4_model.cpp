@@ -14422,6 +14422,26 @@ void Qwen4Engine::enable_dflash_taps(const std::vector<int>& target_layer_ids) {
     dflash_tap_slot_ = std::move(slot);
 }
 
+int Qwen4Engine::dflash_num_taps() const {
+    int n = 0;
+    for (int slot : dflash_tap_slot_) n = std::max(n, slot + 1);
+    return n;
+}
+
+void Qwen4Engine::read_dflash_tap_row(int row, uint16_t* dst) {
+    if (dflash_taps_ == nullptr || dst == nullptr) throw std::runtime_error("read_dflash_tap_row: taps are not enabled");
+    if (row < 0 || row >= max_batch_) throw std::runtime_error("read_dflash_tap_row: row out of range");
+    const int n_taps = dflash_num_taps();
+    const size_t row_elems = (size_t)cfg_.hidden_size;
+    const size_t tap_stride = (size_t)max_batch_ * row_elems;
+    auto* base = static_cast<const uint16_t*>(dflash_taps_);
+    for (int j = 0; j < n_taps; ++j) {
+        const uint16_t* src = base + (size_t)j * tap_stride + (size_t)row * row_elems;
+        l0_.d2h(dst + (size_t)j * row_elems, src, row_elems * sizeof(uint16_t));
+    }
+    l0_.sync();
+}
+
 ze_command_list_handle_t Qwen4Engine::get_or_record_m1_graph(int bucket, bool compute_topk) {
     int s = active_slot_;
     auto& g = graph_m1_[s][bucket][compute_topk ? 1 : 0];
