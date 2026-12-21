@@ -81,6 +81,12 @@ check("DISPATCHED KERNEL FILTER EMPTY" in SCRIPT,
       "a prefix filter that matches nothing raises instead of gating zero kernels")
 check('if spills:' in SCRIPT and "HARD 0-SPILL GATE FAILED" in SCRIPT,
       "a non-zero spill raises HARD 0-SPILL GATE FAILED")
+check("spv_declares_fp64" in SCRIPT and "HARD ZERO-FP64 SPIR-V GATE FAILED" in SCRIPT,
+      "build_all.sh enforces the zero-FP64 SPIR-V gate at build time")
+check("source_sha256" in SCRIPT and "ocloc_version" in SCRIPT and "source_deps" in SCRIPT,
+      "kernel cache keys cover .cl sources, recursive local headers, ocloc provenance, and build flags")
+check('FORCE = "--force" in sys.argv[1:]' in SCRIPT,
+      "kernel cache supports an explicit --force bypass")
 
 # 4. Every module is gated on both device profiles, and the decode modules are gated on 128 GRF too.
 check('DEVS = [d.strip() for d in os.environ.get("KERNEL_DEVS", "bmg_g21,bmg_g31")' in SCRIPT

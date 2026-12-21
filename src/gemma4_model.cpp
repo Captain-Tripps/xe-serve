@@ -3218,13 +3218,6 @@ ze_command_list_handle_t Gemma4Engine::get_or_record_slots_graph(int n, int buck
     return cl;
 }
 
-void Gemma4Engine::reset_slot(int slot) {
-    if (slot < 0 || slot >= num_slots_) {
-        throw std::runtime_error("Fail-closed: Gemma4Engine::reset_slot out of range");
-    }
-    // Attention only reads positions <= pos written by prefill_slot/decode_slots; nothing to zero.
-}
-
 void Gemma4Engine::prefill_slot(int slot, const int* tok_ids, const int* positions, int M,
                                 int* out_next_tokens, bool compute_lm_head,
                                 float* dump_last_logits) {

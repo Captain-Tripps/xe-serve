@@ -14,7 +14,10 @@
 // restart it at position 0. With one slot (the default) `serve` runs one request at a time: every request restarts at
 // position 0, and the single-slot lineage prefix cache (src/nemotron_h_prefix_cache.hpp) may continue a shared prefix.
 // Speculative verify (src/nemotron_h_verify.cpp) checks 1 + K rows with the decode kernels and leaves the Mamba state
-// alone until commit_verify replays the accepted rows.
+// alone until commit_verify advances the accepted rows. With nh_mamba_ssm_rows128_bf16 the default verify scan is
+// read-only and commit rescans the accepted prefix in place. XE_NH_SSM_CHECKPOINTS=1 is the single-pass alternative:
+// verify stores one exact state per row and commit promotes one checkpoint. Every rows128 path keeps the step
+// kernel's FP32 update, FMA and reduction order.
 // Multi-slot (num_slots = 2..kMaxSlots, serve --max-concurrent): every slot owns its conv / SSM state and K/V cache
 // (the Layer state pointers address [num_slots, ...] arrays, slot 0 first) and its position. prefill_slot runs the
 // prompt of one slot; decode_slots runs one token of every active slot in one pass (step_rows: the decode kernels
@@ -163,7 +166,8 @@ private:
                        k_router_ = nullptr, k_up_ = nullptr, k_down_ = nullptr, k_qkv_store_ = nullptr, k_attn_ = nullptr,
                        k_attn_s2_ = nullptr, k_gemv_f32_ = nullptr, k_argmax_s1_ = nullptr, k_argmax_s2_ = nullptr,
                        k_topk_s1_ = nullptr, k_topk_s2_ = nullptr, k_conv_chunk_ = nullptr, k_conv_state_ = nullptr,
-                       k_ssm_chunk_ = nullptr, k_attn_pre_ = nullptr, k_i8_pre_ = nullptr, k_bucket_hist_ = nullptr,
+                       k_ssm_chunk_ = nullptr, k_ssm_rows128_ = nullptr, k_attn_pre_ = nullptr, k_i8_pre_ = nullptr,
+                       k_bucket_hist_ = nullptr,
                        k_bucket_scatter_ = nullptr, k_up_tile_ = nullptr, k_down_tile_ = nullptr, k_moe_reduce_ = nullptr,
                        k_mass_s1_ = nullptr, k_mass_s2_ = nullptr;
     // multi-slot decode (kernels/xe2_ops.cl *_slots_*): conv step, SSM step, QKV store, split-KV attention stage 1
@@ -266,12 +270,15 @@ private:
     int* h_slot_tki_ = nullptr;
 
     // speculative verify state
+    ze_command_list_handle_t verify_graphs_[6][kMaxVerifyRows]{};  // [split bucket][M - 1]; one bucket per recorded call
+    ze_command_list_handle_t commit_graphs_[kMaxVerifyRows]{};     // [n - 1]
     std::vector<int> tap_slot_;     // per layer: tap slot or -1
     std::vector<int> tap_layers_;
     void* d_taps_ = nullptr;        // [n_taps][kMaxChunk][H] BF16
     std::vector<void*> v_zx_;       // per Mamba layer: verify rows of in_proj's output [kMaxVerifyRows, NP] BF16
     std::vector<void*> v_conv_;     // per Mamba layer: verify rows of the conv output [kMaxVerifyRows, CD] BF16
-    void* d_ssm_tmp_ = nullptr;     // one layer's SSM state, scanned by verify instead of the live state
+    std::vector<void*> v_ssm_;      // XE_NH_SSM_CHECKPOINTS: per Mamba layer, one FP32 state per verify row
+    void* d_ssm_tmp_ = nullptr;     // legacy verify path only: one layer's SSM state copy
     void* d_vmid_o_ = nullptr;      // verify split-attention partials [kMaxVerifyRows, Hq, 128, D] FP32
     void* d_vmid_ml_ = nullptr;
     void* d_vlogits_ = nullptr;     // [kMaxVerifyRows, V] FP32
@@ -288,6 +295,7 @@ private:
 
     void alloc_verify();
     void verify_body(int M);
+    void commit_body(int n);
     void capture_tap(int layer, int rows);
     void i8_dec_rows(const I8Linear& lin, void* x, void* y, int M);
 
@@ -334,6 +342,9 @@ private:
     void mamba_conv_rows(const Layer& L, void* conv_state, void* xbc, void* conv_out, int M);  // conv + SiLU; reads conv_state only
     void mamba_conv_state_rows(void* conv_state, void* xbc, int M);                          // shift M rows into conv_state
     void mamba_ssm_rows(const Layer& L, void* conv, void* dt, void* ssm_state, int M);  // scan; updates ssm_state
+    // Direct register scan at state size 128. dst == nullptr is read-only; dst == src commits in place; a nonzero
+    // stride instead writes the exact state after every row for speculative checkpointing.
+    void ssm_rows128(const Layer& L, void* conv, void* dt, void* src, void* dst, void* y, int M, int stride);
 };
 
 // Layout of one batched top-k pass over n_rows verify logits rows (topk_f32_stage1/2 already carry an M dimension).

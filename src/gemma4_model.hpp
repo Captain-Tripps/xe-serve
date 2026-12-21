@@ -496,8 +496,7 @@ public:
     ~Gemma4Engine();
     std::string moe_cache_summary() const;
 
-    // Multi-slot continuous batching contract (DenseBatchScheduler).
-    void reset_slot(int slot);
+    // Multi-slot continuous batching contract (DenseBatchScheduler; non-ring so prefill_slot computes lm_head).
     void prefill_slot(int slot, const int* tok_ids, const int* positions, int M,
                       int* out_next_tokens, bool compute_lm_head = true,
                       float* dump_last_logits = nullptr);

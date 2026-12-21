@@ -639,6 +639,9 @@ void test_finished_job_released() {
 } // namespace
 
 int main() {
+    assert(xe2::dense_batch_model("qwen3_5"));
+    assert(xe2::dense_batch_model("qwen3_5_text"));
+    assert(!xe2::dense_batch_model("qwen4_exp"));
     test_batching_slots_and_reuse();
     test_callback_cancellation_isolated();
     test_eos_length_exceptions_and_abort();
