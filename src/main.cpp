@@ -29,6 +29,7 @@
 #include "vram_reserve.hpp"
 #include "inkling2_dspark.hpp"
 #include "inkling2_model.hpp"
+#include "inkling2_prefix_cache.hpp"
 #include "json_mini.hpp"
 #include "llama_model.hpp"
 #include "mem_summary.hpp"
@@ -10732,8 +10733,8 @@ static int run_main(int argc, char** original_argv) {
         if (!serve_mode) {
             throw std::runtime_error("--max-concurrent > 1 on " + model_type + " is serve-mode only; it would be silently ignored");
         }
-        if (model_type == "inkling2_loop" && max_concurrent > 16) {
-            throw std::runtime_error("--max-concurrent must be <= 16 on inkling2_loop (got " + std::to_string(max_concurrent) + ")");
+        if (model_type == "inkling2_loop" && max_concurrent > 32) {
+            throw std::runtime_error("--max-concurrent must be <= 32 on inkling2_loop (got " + std::to_string(max_concurrent) + ")");
         }
         if (suffix_k > 0 || dspark_k > 0) {
             throw std::runtime_error("--max-concurrent > 1 dense batching does not support --suffix-draft or --dspark");
@@ -10741,8 +10742,11 @@ static int run_main(int argc, char** original_argv) {
         if (tp_size != 1 || pp_size != 1 || pp_auto) {
             throw std::runtime_error("--max-concurrent > 1 dense batching does not support --tp or --pp");
         }
-        if (prefix_cache_mb > 0 || (model_type == "inkling2_loop" && prefix_cache_asked)) {
-            throw std::runtime_error("Dense batching supports live Llama/Qwen3 prefixes only; no host budget");
+        if (prefix_cache_mb > 0 && model_type != "inkling2_loop") {
+            throw std::runtime_error("--prefix-cache-mb is Qwen4 / Inkling-2 dense batching only (llama/qwen3 dense batching uses Live prefixes only; no host budget)");
+        }
+        if (model_type == "inkling2_loop" && prefix_cache_asked && prefix_cache_nvme_dir_set) {
+            throw std::runtime_error("Inkling-2 dense batching supports Live + Tier-2 host prefixes only; --prefix-cache-nvme-dir is Qwen4 Tier-3");
         }
     }
     if (nemochonk_type && max_concurrent > 1 && (!serve_mode || max_concurrent > xe2::kNemoChonkSlotRowsMax)) {
@@ -12583,12 +12587,13 @@ static int run_main(int argc, char** original_argv) {
         }
     };
 
-    auto serve_dense_batch = [&](xe2::L0Runtime& l0_rt, auto& engine, int chunk) {
+    auto serve_dense_batch = [&](xe2::L0Runtime& l0_rt, auto& engine, int chunk, xe2::DensePrefixTier2* tier2 = nullptr) {
         auto hcfg = device_http_cfg(l0_rt, engine.max_seq_);
         hcfg.max_concurrent = max_concurrent;
         hcfg.thinking_budget_enforced = true;
-        hcfg.prefix_cache = prefix_cache_enabled && model_type != "inkling2_loop";
-        xe2::DenseBatchScheduler scheduler(engine, chunk, eos_ids, decode_steps_per_prefill, hcfg.prefix_cache, log_requests);
+        hcfg.prefix_cache = prefix_cache_enabled;
+        xe2::DenseBatchScheduler scheduler(engine, chunk, eos_ids, decode_steps_per_prefill, hcfg.prefix_cache,
+                                           log_requests, {}, tier2);
         hcfg.queue_wait = scheduler.queue_wait_stats();
         return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
             return scheduler.submit(req, std::move(cb));
@@ -12640,7 +12645,14 @@ static int run_main(int argc, char** original_argv) {
                     throw std::runtime_error("Fail-closed: Inkling-2 dense batching --prefill-chunk must be <= " +
                                              std::to_string(engine.max_m_) + " (got " + std::to_string(chunk) + ")");
                 }
-                return serve_dense_batch(l0, engine, chunk);
+                // Live prefix cache (scheduler slot reuse) + Tier-2 host snapshots when --prefix-cache* is on.
+                std::unique_ptr<xe2::Inkling2PrefixCache> tier2;
+                if (prefix_cache_enabled) {
+                    tier2 = std::make_unique<xe2::Inkling2PrefixCache>(engine, true, prefix_cache_mb);
+                    std::fprintf(stderr, "[inkling2] prefix cache: Live slots + Tier-2 host snapshots (budget %.1f GiB)\n",
+                                 (double)tier2->budget_bytes() / (1024.0 * 1024.0 * 1024.0));
+                }
+                return serve_dense_batch(l0, engine, chunk, tier2.get());
             }
             auto hcfg = device_http_cfg(l0, engine.max_seq_);
             hcfg.thinking_budget_enforced = true;
