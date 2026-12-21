@@ -3324,7 +3324,7 @@ MuseGlimmerModel::MuseGlimmerModel(const std::string& model_dir, const MuseGlimm
         const int v = std::atoi(ec);
         if (v >= 64 && v <= kMaxPrefill) d.prefill_chunk_cap = v;
     }
-    d.swa_ring_cap = cfg_.sliding_window + std::max(32, d.prefill_chunk_cap);
+    d.swa_ring_cap = (cfg_.sliding_window + std::max(32, d.prefill_chunk_cap) + 15) & ~15;
 
     d.load_kernels();
     d.load_target_weights(model_dir);
@@ -3393,7 +3393,7 @@ MuseGlimmerModel::MuseGlimmerModel(L0Runtime& rt, const std::string& model_dir, 
         const int v = std::atoi(ec);
         if (v >= 64 && v <= kMaxPrefill) d.prefill_chunk_cap = v;
     }
-    d.swa_ring_cap = cfg_.sliding_window + std::max(32, d.prefill_chunk_cap);
+    d.swa_ring_cap = (cfg_.sliding_window + std::max(32, d.prefill_chunk_cap) + 15) & ~15;
 
     d.load_kernels();
     d.load_target_weights(model_dir);

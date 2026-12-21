@@ -4892,15 +4892,13 @@ kernel void gemma4_attn_prefill_xmx_su_int8_d512(
 // Grid: (ceil(M / 8), Hkv, 1), Local: (256, 1, 1) = 16 SGs = 16 GQA heads (Hq / Hkv <= 16; SGs past the
 // group run on zeros and store nothing). Each SG holds 8 query rows x all 128 dims of Q as 8 DPAS A
 // operands (unscaled BF16, exact) and 8 rows x 128 dims of O, so no partial-score exchange is needed.
-// Per 16-key tile: 8 QK DPAS, scores x (scale * log2 e) in FP32, online softmax in the exp2 domain,
-// P split into BF16 hi + lo, 16 PV DPAS. K and V are double-buffered in SLM (16 KiB), one barrier per tile:
-// after barrier i a SG stages K of tile i+2 and V of tile i+1. Work-groups run last rows first
-// (causal load balance).
+// Per 16-key tile: zero-SLM hardware 2D block reads (4-wide batched transpose K + VNNI-transform V),
+// cooperative 16-SG L1 2D prefetch, lockstep global-fence barrier every 16 tiles, 8 QK DPAS,
+// scores x (scale * log2 e) in FP32, online softmax in the exp2 domain, P split into BF16 hi + lo,
+// and 16 PV DPAS. Work-groups run last rows first (causal load balance).
 // =========================================================================
-#define NHX_KT 1024  // k_slm dwords per tile: 64 dim pairs x 16 keys
-#define NHX_VT 1024  // v_slm dwords per tile: 8 dim blocks x 8 key pairs x 16 dims
-
 __attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(256, 1, 1)))
 kernel void attn_prefill_gqa_xmx_d128(
     global const ushort* restrict q_in,       // [M, Hq, 128] BF16
     global const ushort* restrict k_cache,    // [max_seq, Hkv, 128] BF16
@@ -4912,9 +4910,6 @@ kernel void attn_prefill_gqa_xmx_d128(
     const int Hkv,
     const float scale
 ) {
-    local uint k_slm[2 * NHX_KT] __attribute__((aligned(64)));   // 8 KiB
-    local uint v_slm[2 * NHX_VT] __attribute__((aligned(64)));   // 8 KiB
-
     const int wg_q  = (int)get_num_groups(0) - 1 - (int)get_group_id(0);
     const int hk    = (int)get_group_id(1);
     const int sg    = (int)get_sub_group_id();         // 0..15 = GQA head
@@ -4924,9 +4919,7 @@ kernel void attn_prefill_gqa_xmx_d128(
     const int hq    = hk * gqa_n + sg;
     const int m0    = wg_q * 8;
     const int q_cnt = min(8, M - m0);
-    const ulong kv_tok = (ulong)Hkv * 128;    // ushorts per token
-    const int vp    = sg & 7;                 // V staging: key pair (keys 2vp, 2vp+1)
-    const int vh    = sg >> 3;                // V staging: D-half (4 dim blocks)
+    const int kv_pitch = Hkv * 256;           // bytes per token row
     const float qk_scale = scale * 1.4426950408889634f;
 
     const int pos_l = (lane < q_cnt) ? positions[m0 + lane] : -1;
@@ -4953,73 +4946,56 @@ kernel void attn_prefill_gqa_xmx_d128(
         #undef NHX_LOAD_Q_ROW
     }
 
-    const int k_end   = pos_last + 1;
-    const int n_tiles = (k_end + 15) >> 4;
-
-    // SG sg stages dim pairs 4*sg..4*sg+3 of all 16 keys of K (lane = key), and key pair vp of
-    // D-half vh of V. An empty slot keeps the previous contents: its row mask is 0.
-    uint4   kr = (uint4)(0u);
-    ushort4 va = (ushort4)(0), vb = (ushort4)(0);
-    global const ushort* kc = k_cache + hk * 128 + sg * 8;
-    global const ushort* vc = v_cache + hk * 128 + vh * 64;
-    #define NHX_LOAD_K(TL) { \
-        if ((TL) >= 0) kr = vload4(0, (global const uint*)(kc + (ulong)(uint)(TL) * kv_tok)); \
-    }
-    #define NHX_LOAD_V(TL) { \
-        const int _nta = sub_group_broadcast((TL), 2 * vp); \
-        const int _ntb = sub_group_broadcast((TL), 2 * vp + 1); \
-        va = (_nta >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_nta * kv_tok) : (ushort4)(0); \
-        vb = (_ntb >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_ntb * kv_tok) : (ushort4)(0); \
-    }
-    #define NHX_STORE_K(B) intel_sub_group_block_write4(k_slm + (B) * NHX_KT + sg * 64, kr);
-    #define NHX_STORE_V(B) { \
-        local uint* _nvs = v_slm + (B) * NHX_VT + vh * 512 + vp * 16; \
-        intel_sub_group_block_write(_nvs +   0, as_uint((ushort2)(va.s0, vb.s0))); \
-        intel_sub_group_block_write(_nvs + 128, as_uint((ushort2)(va.s1, vb.s1))); \
-        intel_sub_group_block_write(_nvs + 256, as_uint((ushort2)(va.s2, vb.s2))); \
-        intel_sub_group_block_write(_nvs + 384, as_uint((ushort2)(va.s3, vb.s3))); \
-    }
-    #define NHX_TILE(J, TOK, AM) { \
-        TOK = g4x_tile_token_dense((J), lane, k_end); \
-        AM  = g4x_tile_mask_dense((J), TOK, pr, pos_min); \
-    }
-
-    int t0, t1, t2, t3;
-    uint am0, am1, am2, am3;
-    NHX_TILE(0, t0, am0);
-    NHX_TILE(1, t1, am1);
-    NHX_TILE(2, t2, am2);
-    NHX_TILE(3, t3, am3);
-    NHX_LOAD_K(t0); NHX_STORE_K(0);
-    NHX_LOAD_K(t1); NHX_STORE_K(1);
-    NHX_LOAD_V(t0); NHX_STORE_V(0);
-    NHX_LOAD_K(t2);
-    NHX_LOAD_V(t1);
-    barrier(CLK_LOCAL_MEM_FENCE);
+    const int k_end    = pos_last + 1;
+    const int n_tiles  = (k_end + 15) >> 4;
+    const int kcol     = hk * 64;             // 32-bit columns
+    const int vcol     = hk * 128;            // 16-bit columns
+    // All 16 SGs cooperatively prefetch K and V for tiles j+1 and j+2 (1 KiB/SG = 16 KiB/WG).
+    const int pf_is_v  = (sg >> 2) & 1;
+    const int pf_c     = (sg & 3) * 32;
+    const int pf_t_off = (sg >> 3) ? 32 : 16;
 
     float8 o0 = (float8)(0.0f), o1 = (float8)(0.0f), o2 = (float8)(0.0f), o3 = (float8)(0.0f);
     float8 o4 = (float8)(0.0f), o5 = (float8)(0.0f), o6 = (float8)(0.0f), o7 = (float8)(0.0f);
     float8 lp    = (float8)(0.0f);
     float8 m_max = (float8)(-1e29f);
 
-    for (int i = 0; i < n_tiles; ++i) {
-        const int cur = i & 1;
-        float8 sc = (float8)(0.0f);
-        if (hvalid) {
-            local const uint* kb = k_slm + cur * NHX_KT;
-            #define NHX_QK(N) sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q##N, as_int8(intel_sub_group_block_read8(kb + 128 * N)), sc);
-            NHX_QK(0) NHX_QK(1) NHX_QK(2) NHX_QK(3) NHX_QK(4) NHX_QK(5) NHX_QK(6) NHX_QK(7)
-            #undef NHX_QK
+    for (int j = 0; j < n_tiles; ++j) {
+        const int r0 = j * 16;
+        if (r0 + pf_t_off < k_end) {
+            global void* pf_ptr = pf_is_v ? (global void*)v_cache : (global void*)k_cache;
+            intel_sub_group_2d_block_prefetch_16b_16r16x2c(
+                pf_ptr, kv_pitch, k_end, kv_pitch, (int2)(vcol + pf_c, r0 + pf_t_off));
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        NHX_STORE_K(cur);            // tile i+2
-        NHX_LOAD_K(t3);              // tile i+3
-        NHX_STORE_V(cur ^ 1);        // tile i+1
-        NHX_LOAD_V(t2);              // tile i+2
         if (hvalid) {
+            float8 sc = (float8)(0.0f);
+            uint _b0[8], _b1[8], _b2[8], _b3[8];
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)k_cache, kv_pitch, k_end, kv_pitch, (int2)(kcol +  0, r0), _b0);
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)k_cache, kv_pitch, k_end, kv_pitch, (int2)(kcol +  8, r0), _b1);
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)k_cache, kv_pitch, k_end, kv_pitch, (int2)(kcol + 16, r0), _b2);
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)k_cache, kv_pitch, k_end, kv_pitch, (int2)(kcol + 24, r0), _b3);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q0, as_int8(vload8(0, _b0)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q1, as_int8(vload8(0, _b1)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q2, as_int8(vload8(0, _b2)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q3, as_int8(vload8(0, _b3)), sc);
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)k_cache, kv_pitch, k_end, kv_pitch, (int2)(kcol + 32, r0), _b0);
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)k_cache, kv_pitch, k_end, kv_pitch, (int2)(kcol + 40, r0), _b1);
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)k_cache, kv_pitch, k_end, kv_pitch, (int2)(kcol + 48, r0), _b2);
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)k_cache, kv_pitch, k_end, kv_pitch, (int2)(kcol + 56, r0), _b3);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q4, as_int8(vload8(0, _b0)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q5, as_int8(vload8(0, _b1)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q6, as_int8(vload8(0, _b2)), sc);
+            sc = intel_sub_group_bf16_bf16_matrix_mad_k16(q7, as_int8(vload8(0, _b3)), sc);
             sc *= qk_scale;
-            if (sub_group_ballot((am0 | inv_rows) != 0xFFu).x != 0u) {
-                #define NHX_MASK_ROW(R) sc.s##R = ((am0 >> (R)) & 1u) ? sc.s##R : -1e30f;
+            if (r0 + 15 > pos_min || inv_rows != 0u) {
+                const int tok = r0 + lane;
+                const uint am = (tok < k_end)
+                    ? (((uint)(tok <= pr.s0) << 0) | ((uint)(tok <= pr.s1) << 1) |
+                       ((uint)(tok <= pr.s2) << 2) | ((uint)(tok <= pr.s3) << 3) |
+                       ((uint)(tok <= pr.s4) << 4) | ((uint)(tok <= pr.s5) << 5) |
+                       ((uint)(tok <= pr.s6) << 6) | ((uint)(tok <= pr.s7) << 7))
+                    : 0u;
+                #define NHX_MASK_ROW(R) sc.s##R = ((am >> (R)) & 1u) ? sc.s##R : -1e30f;
                 NHX_MASK_ROW(0) NHX_MASK_ROW(1) NHX_MASK_ROW(2) NHX_MASK_ROW(3)
                 NHX_MASK_ROW(4) NHX_MASK_ROW(5) NHX_MASK_ROW(6) NHX_MASK_ROW(7)
                 #undef NHX_MASK_ROW
@@ -5044,22 +5020,30 @@ kernel void attn_prefill_gqa_xmx_d128(
             const ushort8 ph = intel_convert_bfloat168_as_ushort8(p);
             const short8 pb = as_short8(ph);
             const short8 pl = as_short8(intel_convert_bfloat168_as_ushort8(p - as_float8(convert_uint8(ph) << 16)));
-            local const uint* vb_ = v_slm + cur * NHX_VT;
-            #define NHX_PV(N) { const int8 _nvb = as_int8(intel_sub_group_block_read8(vb_ + 128 * N)); \
-                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, _nvb, o##N); \
-                o##N = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, _nvb, o##N); }
-            NHX_PV(0) NHX_PV(1) NHX_PV(2) NHX_PV(3) NHX_PV(4) NHX_PV(5) NHX_PV(6) NHX_PV(7)
-            #undef NHX_PV
+            intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)v_cache, kv_pitch, k_end, kv_pitch, (int2)(vcol +   0, r0), _b0);
+            intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)v_cache, kv_pitch, k_end, kv_pitch, (int2)(vcol +  16, r0), _b1);
+            intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)v_cache, kv_pitch, k_end, kv_pitch, (int2)(vcol +  32, r0), _b2);
+            intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)v_cache, kv_pitch, k_end, kv_pitch, (int2)(vcol +  48, r0), _b3);
+            int8 v0 = as_int8(vload8(0, _b0)), v1 = as_int8(vload8(0, _b1));
+            int8 v2 = as_int8(vload8(0, _b2)), v3 = as_int8(vload8(0, _b3));
+            o0 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, v0, o0); o0 = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, v0, o0);
+            o1 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, v1, o1); o1 = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, v1, o1);
+            o2 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, v2, o2); o2 = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, v2, o2);
+            o3 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, v3, o3); o3 = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, v3, o3);
+            intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)v_cache, kv_pitch, k_end, kv_pitch, (int2)(vcol +  64, r0), _b0);
+            intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)v_cache, kv_pitch, k_end, kv_pitch, (int2)(vcol +  80, r0), _b1);
+            intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)v_cache, kv_pitch, k_end, kv_pitch, (int2)(vcol +  96, r0), _b2);
+            intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)v_cache, kv_pitch, k_end, kv_pitch, (int2)(vcol + 112, r0), _b3);
+            v0 = as_int8(vload8(0, _b0)); v1 = as_int8(vload8(0, _b1));
+            v2 = as_int8(vload8(0, _b2)); v3 = as_int8(vload8(0, _b3));
+            o4 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, v0, o4); o4 = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, v0, o4);
+            o5 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, v1, o5); o5 = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, v1, o5);
+            o6 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, v2, o6); o6 = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, v2, o6);
+            o7 = intel_sub_group_bf16_bf16_matrix_mad_k16(pb, v3, o7); o7 = intel_sub_group_bf16_bf16_matrix_mad_k16(pl, v3, o7);
         }
-        am0 = am1; am1 = am2; am2 = am3;
-        t2 = t3;
-        NHX_TILE(i + 4, t3, am3);
+        // Keep all 16 SGs in the same L1 cache window while amortizing barrier cost over 16 tiles.
+        if ((j & 15) == 0) barrier(CLK_GLOBAL_MEM_FENCE);
     }
-    #undef NHX_TILE
-    #undef NHX_STORE_V
-    #undef NHX_STORE_K
-    #undef NHX_LOAD_V
-    #undef NHX_LOAD_K
 
     if (hvalid) {
         #define NHX_STORE_ROW(R) if ((R) < q_cnt) { \
@@ -5080,6 +5064,9 @@ kernel void attn_prefill_gqa_xmx_d128(
 // Grid: (ceil(M / 8), Hkv, 1), Local: (256, 1, 1) = 16 SGs = 16 GQA heads (Hq / Hkv <= 16).
 // Stages dequantized BF16 K and V tiles into double-buffered SLM and runs full Xe2 XMX DPAS!
 // =========================================================================
+#define NHX_KT 1024  // k_slm dwords per tile: 64 dim pairs x 16 keys
+#define NHX_VT 1024  // v_slm dwords per tile: 8 dim blocks x 8 key pairs x 16 dims
+
 __attribute__((intel_reqd_sub_group_size(16)))
 kernel void attn_prefill_gqa_i8_d128(
     global const ushort* restrict q_in,
