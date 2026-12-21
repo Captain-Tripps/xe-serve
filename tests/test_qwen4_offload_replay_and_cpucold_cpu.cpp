@@ -265,6 +265,58 @@ static void test_exl3_b5_b7_and_multirow_parity() {
         CHECK(cos_ref > 0.9999, "b%d vs exact FP32 raw-trellis ref cos=%.6f", b, cos_ref);
     }
 
+
+    // Distinct grouped experts may first appear after repeated tasks. The group worker must use
+    // first_task, not its group index, as the representative weight tuple.
+    {
+        constexpr int b = 4;
+        auto ag = make_exl3_proj(H, I, b, 5100u);
+        auto au = make_exl3_proj(H, I, b, 5200u);
+        auto ad = make_exl3_proj(I, H, b, 5300u);
+        auto bg = make_exl3_proj(H, I, b, 6100u);
+        auto bu = make_exl3_proj(H, I, b, 6200u);
+        auto bd = make_exl3_proj(I, H, b, 6300u);
+        constexpr int M = 2;
+        std::vector<CpuColdExpertTask> tasks(4);
+        const struct { int row; const SyntheticExl3Proj *g, *u, *d; float w; } layout[] = {
+            {0, &ag, &au, &ad, 0.31f},
+            {1, &ag, &au, &ad, 0.29f},
+            {0, &bg, &bu, &bd, 0.19f},
+            {1, &bg, &bu, &bd, 0.17f},
+        };
+        for (int i = 0; i < 4; ++i) {
+            auto& tk = tasks[static_cast<size_t>(i)];
+            tk.row = layout[i].row;
+            tk.topk_w = layout[i].w;
+            tk.is_exl3 = true;
+            tk.exl3_bg = tk.exl3_bu = tk.exl3_bd = b;
+            tk.W_g = layout[i].g->w_pack.data(); tk.Suh_g = layout[i].g->suh.data(); tk.Svh_g = layout[i].g->svh.data();
+            tk.W_u = layout[i].u->w_pack.data(); tk.Suh_u = layout[i].u->suh.data(); tk.Svh_u = layout[i].u->svh.data();
+            tk.W_d = layout[i].d->w_pack.data(); tk.Suh_d = layout[i].d->suh.data(); tk.Svh_d = layout[i].d->svh.data();
+        }
+        std::vector<uint16_t> out_pool(static_cast<size_t>(M * H), 0);
+        CpuColdMoePool pool(4, H, I, CpuColdMoeMode::ExactW4A15, CpuColdIsa::Auto, 10);
+        pool.submit_async(x_bf16.data(), tasks.data(), 4, nullptr, M, I, H, out_pool.data());
+        pool.wait();
+        std::vector<float> ref(static_cast<size_t>(M * H), 0.0f);
+        for (const auto& tk : tasks) {
+            cpu_cold_eval_exl3_expert_sync(CpuColdIsa::Scalar,
+                                           x_bf16.data() + static_cast<size_t>(tk.row * H),
+                                           tk, I, H, ref.data() + static_cast<size_t>(tk.row * H));
+        }
+        for (int m = 0; m < M; ++m) {
+            double num = 0.0, den = 0.0;
+            for (int c = 0; c < H; ++c) {
+                const double a = cpu_cold_bf16_to_f32(out_pool[static_cast<size_t>(m * H + c)]);
+                const double bref = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(ref[static_cast<size_t>(m * H + c)]));
+                num += (a - bref) * (a - bref);
+                den += bref * bref;
+            }
+            const double rel_l2 = std::sqrt(num / std::max(den, 1e-30));
+            CHECK(rel_l2 < 5e-3, "CpuColdMoePool scattered grouped representative row=%d rel_l2=%.3e", m, rel_l2);
+        }
+    }
+
     // Reject-proof CpuColdMissTracker peek_offload_to_cpu invariant.
     CpuColdMissTracker tracker(2, 16, 2);
     CHECK(tracker.peek_offload_to_cpu(0, 5) == true, "peek 1st miss stays on CPU");

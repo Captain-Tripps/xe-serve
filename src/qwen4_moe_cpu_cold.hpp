@@ -14,6 +14,7 @@
 // SIMD/scalar parity, promotion policy, and thread-pool concurrency directly.
 
 #include "qwen4_moe_cpu_cold_exl3.hpp"
+#include "exl3_cpu_cold_avx2_fast.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1228,135 +1229,8 @@ inline void exl3_vec_scalar_alu(const float* __restrict__ xp_all,
 }
 
 #if defined(XE2_CPU_COLD_X86_SIMD)
-template <int Kbits>
-__attribute__((target("avx2,fma")))
-inline void exl3_vec_avx2_alu(const float* __restrict__ xp_all,
-                              const uint32_t* __restrict__ tiles_nk,
-                              float* __restrict__ y_rot,
-                              int tn_begin, int tn_end, int nt_k) noexcept {
-    static_assert(Kbits == 2 || Kbits == 3 || Kbits == 4, "exl3_vec_avx2_alu supports Kbits in {2, 3, 4}");
-    const __m256i vmul    = _mm256_set1_epi32(static_cast<int>(kCpuColdExl3Mul1Const));
-    const __m256i vffff   = _mm256_set1_epi32(0xFFFF);
-    const __m256i vones8  = _mm256_set1_epi8(1);
-    const __m256i vones16 = _mm256_set1_epi16(1);
-    const __m256i v510    = _mm256_set1_epi32(510);
-    const __m256  vkinv   = _mm256_set1_ps(kCpuColdExl3KInvF32);
-    constexpr int wpt = 8 * Kbits;
+#include "qwen4_moe_cpu_cold_exl3_avx2.hpp"
 
-    const __m256i k4_shl  = _mm256_setr_epi32(4, 8, 12, 16, 32, 32, 32, 32);
-    const __m256i k4_shr  = _mm256_setr_epi32(28, 24, 20, 16, 12, 8, 4, 0);
-    const __m256i k2_shl0 = _mm256_setr_epi32(2, 4, 6, 8, 10, 12, 14, 16);
-    const __m256i k2_shr0 = _mm256_setr_epi32(30, 28, 26, 24, 22, 20, 18, 16);
-    const __m256i k2_shr1 = _mm256_setr_epi32(14, 12, 10, 8, 6, 4, 2, 0);
-    const __m256i k3_c0_l = _mm256_setr_epi32(3, 6, 9, 12, 15, 32, 32, 32);
-    const __m256i k3_c0_r = _mm256_setr_epi32(29, 26, 23, 20, 17, 14, 11, 8);
-    const __m256i k3_c1_a = _mm256_setr_epi32(5, 2, 32, 32, 32, 32, 32, 32);
-    const __m256i k3_c1_l = _mm256_setr_epi32(32, 32, 1, 4, 7, 10, 13, 16);
-    const __m256i k3_c1_r = _mm256_setr_epi32(32, 32, 31, 28, 25, 22, 19, 16);
-    const __m256i k3_c2_a = _mm256_setr_epi32(13, 10, 7, 4, 1, 32, 32, 32);
-    const __m256i k3_c2_l = _mm256_setr_epi32(32, 32, 32, 32, 32, 2, 5, 8);
-    const __m256i k3_c2_r = _mm256_setr_epi32(32, 32, 32, 32, 32, 30, 27, 24);
-    const __m256i k3_c3_l = _mm256_setr_epi32(11, 14, 32, 32, 32, 32, 32, 32);
-    const __m256i k3_c3_r = _mm256_setr_epi32(21, 18, 15, 12, 9, 6, 3, 0);
-    (void)k4_shl; (void)k4_shr; (void)k2_shl0; (void)k2_shr0; (void)k2_shr1;
-    (void)k3_c0_l; (void)k3_c0_r; (void)k3_c1_a; (void)k3_c1_l; (void)k3_c1_r;
-    (void)k3_c2_a; (void)k3_c2_l; (void)k3_c2_r; (void)k3_c3_l; (void)k3_c3_r;
-
-#define XE2_EXL3_AVX2_MUL1_8(ST8) \
-    _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_mullo_epi32((ST8), vmul), vones8), vones16), v510))
-
-    for (int tn = tn_begin; tn < tn_end; ++tn) {
-        __m256 acc[8];
-        for (int g = 0; g < 8; ++g) acc[g] = _mm256_setzero_ps();
-        const uint32_t* row_tiles = tiles_nk + static_cast<size_t>(tn) * static_cast<size_t>(nt_k) * static_cast<size_t>(wpt);
-
-        for (int tk = 0; tk < nt_k; ++tk) {
-            const uint32_t* tile = row_tiles + static_cast<size_t>(tk) * static_cast<size_t>(wpt);
-            const __m256 x0 = _mm256_broadcast_ps(reinterpret_cast<const __m128*>(xp_all + tk * 16 + 0));
-            const __m256 x1 = _mm256_broadcast_ps(reinterpret_cast<const __m128*>(xp_all + tk * 16 + 4));
-            const __m256 x2 = _mm256_broadcast_ps(reinterpret_cast<const __m128*>(xp_all + tk * 16 + 8));
-            const __m256 x3 = _mm256_broadcast_ps(reinterpret_cast<const __m128*>(xp_all + tk * 16 + 12));
-
-            if constexpr (Kbits == 4) {
-                __m256i vprev = _mm256_set1_epi32(static_cast<int>(tile[31]));
-                for (int g = 0; g < 8; ++g) {
-                    const uint32_t* tp = tile + g * 4;
-                    const __m256i vw0 = _mm256_set1_epi32(static_cast<int>(tp[0]));
-                    const __m256i vw1 = _mm256_set1_epi32(static_cast<int>(tp[1]));
-                    const __m256i vw2 = _mm256_set1_epi32(static_cast<int>(tp[2]));
-                    const __m256i vw3 = _mm256_set1_epi32(static_cast<int>(tp[3]));
-
-                    const __m256i s0 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vprev, k4_shl), _mm256_srlv_epi32(vw0, k4_shr)), vffff);
-                    const __m256i s1 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vw0,   k4_shl), _mm256_srlv_epi32(vw1, k4_shr)), vffff);
-                    const __m256i s2 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vw1,   k4_shl), _mm256_srlv_epi32(vw2, k4_shr)), vffff);
-                    const __m256i s3 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vw2,   k4_shl), _mm256_srlv_epi32(vw3, k4_shr)), vffff);
-                    vprev = vw3;
-
-                    __m256 a = acc[g];
-                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s0), x0, a);
-                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s1), x1, a);
-                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s2), x2, a);
-                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s3), x3, a);
-                    acc[g] = a;
-                }
-            } else if constexpr (Kbits == 2) {
-                __m256i vprev = _mm256_set1_epi32(static_cast<int>(tile[15]));
-                for (int g = 0; g < 8; ++g) {
-                    const uint32_t* tp = tile + g * 2;
-                    const __m256i vw0 = _mm256_set1_epi32(static_cast<int>(tp[0]));
-                    const __m256i vw1 = _mm256_set1_epi32(static_cast<int>(tp[1]));
-
-                    const __m256i s0 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vprev, k2_shl0), _mm256_srlv_epi32(vw0, k2_shr0)), vffff);
-                    const __m256i s1 = _mm256_and_si256(_mm256_srlv_epi32(vw0, k2_shr1), vffff);
-                    const __m256i s2 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vw0,   k2_shl0), _mm256_srlv_epi32(vw1, k2_shr0)), vffff);
-                    const __m256i s3 = _mm256_and_si256(_mm256_srlv_epi32(vw1, k2_shr1), vffff);
-                    vprev = vw1;
-
-                    __m256 a = acc[g];
-                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s0), x0, a);
-                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s1), x1, a);
-                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s2), x2, a);
-                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s3), x3, a);
-                    acc[g] = a;
-                }
-            } else if constexpr (Kbits == 3) {
-                __m256i vprev = _mm256_set1_epi32(static_cast<int>(tile[23]));
-                for (int g = 0; g < 8; ++g) {
-                    const uint32_t* tp = tile + g * 3;
-                    const __m256i vw0 = _mm256_set1_epi32(static_cast<int>(tp[0]));
-                    const __m256i vw1 = _mm256_set1_epi32(static_cast<int>(tp[1]));
-                    const __m256i vw2 = _mm256_set1_epi32(static_cast<int>(tp[2]));
-
-                    const __m256i s0 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vprev, k3_c0_l), _mm256_srlv_epi32(vw0, k3_c0_r)), vffff);
-                    const __m256i s1 = _mm256_and_si256(_mm256_or_si256(
-                        _mm256_or_si256(_mm256_srlv_epi32(vw0, k3_c1_a), _mm256_sllv_epi32(vw0, k3_c1_l)),
-                        _mm256_srlv_epi32(vw1, k3_c1_r)), vffff);
-                    const __m256i s2 = _mm256_and_si256(_mm256_or_si256(
-                        _mm256_or_si256(_mm256_srlv_epi32(vw1, k3_c2_a), _mm256_sllv_epi32(vw1, k3_c2_l)),
-                        _mm256_srlv_epi32(vw2, k3_c2_r)), vffff);
-                    const __m256i s3 = _mm256_and_si256(_mm256_or_si256(_mm256_sllv_epi32(vw1, k3_c3_l), _mm256_srlv_epi32(vw2, k3_c3_r)), vffff);
-                    vprev = vw2;
-
-                    __m256 a = acc[g];
-                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s0), x0, a);
-                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s1), x1, a);
-                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s2), x2, a);
-                    a = _mm256_fmadd_ps(XE2_EXL3_AVX2_MUL1_8(s3), x3, a);
-                    acc[g] = a;
-                }
-            }
-        }
-#undef XE2_EXL3_AVX2_MUL1_8
-        const __m256 h01 = _mm256_hadd_ps(acc[0], acc[1]);
-        const __m256 h23 = _mm256_hadd_ps(acc[2], acc[3]);
-        const __m256 s03 = _mm256_mul_ps(_mm256_hadd_ps(h01, h23), vkinv);
-        const __m256 h45 = _mm256_hadd_ps(acc[4], acc[5]);
-        const __m256 h67 = _mm256_hadd_ps(acc[6], acc[7]);
-        const __m256 s47 = _mm256_mul_ps(_mm256_hadd_ps(h45, h67), vkinv);
-        _mm256_storeu_ps(y_rot + tn * 16,     _mm256_permute2f128_ps(s03, s47, 0x20));
-        _mm256_storeu_ps(y_rot + tn * 16 + 8, _mm256_permute2f128_ps(s03, s47, 0x31));
-    }
-}
 #endif // XE2_CPU_COLD_X86_SIMD
 
 inline void exl3_vec_gemv_alu(CpuColdIsa isa, int kbits,
@@ -1525,6 +1399,93 @@ inline Q4Exl3ColdIsa cpu_cold_to_q4_exl3_isa(CpuColdIsa isa) noexcept {
     return Q4Exl3ColdIsa::Scalar;
 }
 
+
+inline constexpr bool cpu_cold_exl3_fast_bits2(int bits2) noexcept {
+    return bits2 == 4 || bits2 == 5 || bits2 == 6 || bits2 == 7 || bits2 == 8;
+}
+
+// Direct packed-supertile GEMV without the legacy scalar strip repack.  The AVX2 fast kernel
+// reads [K/128, 2*bits2, N] in place, applies the affine mul1 codebook, performs FWHT128 and
+// svh scaling for one 128-column block.  x_rot is natural-order rotated input; xp_all is the
+// pre-permuted layout consumed by the direct tile kernels.
+inline void cpu_cold_exl3_direct_gemv_nblks(CpuColdIsa isa, int bits2,
+                                            const float* __restrict__ x_rot,
+                                            const float* __restrict__ xp_all,
+                                            const uint32_t* __restrict__ W_pack,
+                                            const uint16_t* __restrict__ svh_f16,
+                                            float* __restrict__ y_out,
+                                            int K, int N, int nb_begin, int nb_end) noexcept {
+    const CpuColdIsa eff = resolve_cpu_cold_isa(isa);
+    (void)xp_all;
+#if defined(XE2_CPU_COLD_X86_SIMD)
+    if ((eff == CpuColdIsa::Avx2 || eff == CpuColdIsa::Avx512Vnni) && cpu_cold_exl3_fast_bits2(bits2)) {
+        constexpr float kDcCorr = -0.0018157958984375f;
+        float x_sum = 0.0f;
+        for (int k = 0; k < K; ++k) x_sum += x_rot[k];
+        const float dc_add = x_sum * kDcCorr;
+        const int nt_k = K / 16;
+        for (int nb = nb_begin; nb < nb_end; ++nb) {
+            float* yb = y_out + static_cast<size_t>(nb) * 128u;
+            for (int tt = 0; tt < 8; ++tt) {
+                const int tn = nb * 8 + tt;
+                switch (bits2) {
+                    case 4: exl3_vec_avx2_direct<2>(xp_all, W_pack, y_out, tn, tn + 1, nt_k, N); break;
+                    case 5: exl3_vec_avx2_direct_frac<5>(xp_all, W_pack, y_out, tn, tn + 1, nt_k, N); break;
+                    case 6: exl3_vec_avx2_direct<3>(xp_all, W_pack, y_out, tn, tn + 1, nt_k, N); break;
+                    case 7: exl3_vec_avx2_direct_frac<7>(xp_all, W_pack, y_out, tn, tn + 1, nt_k, N); break;
+                    default: exl3_vec_avx2_direct<4>(xp_all, W_pack, y_out, tn, tn + 1, nt_k, N); break;
+                }
+            }
+            if (dc_add != 0.0f) {
+                for (int i = 0; i < 128; ++i) yb[i] += dc_add;
+            }
+            cpu_cold_fwht128_inplace_f32(yb, 128);
+            const uint16_t* sv = svh_f16 + nb * 128;
+            for (int i = 0; i < 128; ++i) yb[i] *= cpu_cold_f16_to_f32(sv[i]);
+        }
+        return;
+    }
+#endif
+    for (int nb = nb_begin; nb < nb_end; ++nb) {
+        float* yb = y_out + static_cast<size_t>(nb) * 128u;
+        bool done = false;
+#if defined(XE_EXL3_CPU_COLD_HAS_AVX2_TARGET)
+        if (eff == CpuColdIsa::Avx2 || eff == CpuColdIsa::Avx512Vnni) {
+            done = exl3_cpu_cold_projection_nblock_fast_avx2_multi(
+                x_rot, 1, W_pack, svh_f16, K, N, bits2, nb, yb);
+        }
+#endif
+        if (!done) {
+            exl3_cpu_cold_projection_nblock_affine_scalar(x_rot, W_pack, svh_f16, K, N, bits2, nb, yb);
+        }
+    }
+}
+
+
+// Projection selector used by the pool: single-row b4..b8 work takes the direct packed-supertile
+// fast path from PR #293, while grouped rows and b10/b12 retain the exact multi-row unpack-sharing
+// path from PR #288.
+inline void cpu_cold_exl3_projection_auto(CpuColdIsa isa, int bits2,
+                                          const float* __restrict__ x_rot,
+                                          const float* __restrict__ xp_all,
+                                          int n_rows,
+                                          const uint32_t* __restrict__ W_pack,
+                                          const uint16_t* __restrict__ svh_f16,
+                                          float* __restrict__ y_out,
+                                          int K, int N, int nb_begin, int nb_end) noexcept {
+    const CpuColdIsa eff = resolve_cpu_cold_isa(isa);
+#if defined(XE2_CPU_COLD_X86_SIMD)
+    if (n_rows == 1 && cpu_cold_exl3_fast_bits2(bits2) &&
+        (eff == CpuColdIsa::Avx2 || eff == CpuColdIsa::Avx512Vnni)) {
+        cpu_cold_exl3_direct_gemv_nblks(isa, bits2, x_rot, xp_all, W_pack, svh_f16,
+                                        y_out, K, N, nb_begin, nb_end);
+        return;
+    }
+#endif
+    q4_cpu_cold_exl3_gemv_nblks_multi(cpu_cold_to_q4_exl3_isa(eff), bits2,
+                                      x_rot, n_rows, W_pack, svh_f16, y_out, K, N, nb_begin, nb_end);
+}
+
 inline void cpu_cold_eval_exl3_expert_sync(CpuColdIsa isa,
                                            const uint16_t* x_row_bf16,
                                            const CpuColdExpertTask& task,
@@ -1536,19 +1497,33 @@ inline void cpu_cold_eval_exl3_expert_sync(CpuColdIsa isa,
         !cpu_cold_exl3_bits2_supported(task.exl3_bd)) {
         throw std::invalid_argument("cpu_cold_eval_exl3_expert_sync: unsupported EXL3 bits2");
     }
-    const Q4Exl3ColdIsa eisa = cpu_cold_to_q4_exl3_isa(resolve_cpu_cold_isa(isa));
-    std::vector<float> xg(static_cast<size_t>(H)), xu(static_cast<size_t>(H)), xd(static_cast<size_t>(I));
-    std::vector<float> g_out(static_cast<size_t>(I)), u_out(static_cast<size_t>(I)), d_out(static_cast<size_t>(H));
+    const CpuColdIsa eff_isa = resolve_cpu_cold_isa(isa);
+    const int max_k = std::max(H, I);
+    std::vector<float> x_rot(static_cast<size_t>(max_k));
+    std::vector<float> xp(static_cast<size_t>(max_k));
+    std::vector<float> g_out(static_cast<size_t>(I));
+    std::vector<float> u_out(static_cast<size_t>(I));
     std::vector<uint16_t> act_bf16(static_cast<size_t>(I));
-    const int row0 = 0;
-    q4_cpu_cold_exl3_group_eval_full(eisa, x_row_bf16, H, I,
-                                     task.W_g, task.Suh_g, task.Svh_g, task.exl3_bg,
-                                     task.W_u, task.Suh_u, task.Svh_u, task.exl3_bu,
-                                     task.W_d, task.Suh_d, task.Svh_d, task.exl3_bd,
-                                     &row0, &task.topk_w, 1,
-                                     xg.data(), xu.data(), g_out.data(), u_out.data(),
-                                     act_bf16.data(), xd.data(), d_out.data(),
-                                     out_f32_accum, /*is_pair_out=*/false, H);
+    std::vector<float> d_out(static_cast<size_t>(H));
+
+    (void)cpu_cold_exl3_prep_input(x_row_bf16, task.Suh_g, x_rot.data(), xp.data(), H);
+    cpu_cold_exl3_projection_auto(eff_isa, task.exl3_bg, x_rot.data(), xp.data(), 1,
+                                  task.W_g, task.Svh_g, g_out.data(), H, I, 0, I / 128);
+    (void)cpu_cold_exl3_prep_input(x_row_bf16, task.Suh_u, x_rot.data(), xp.data(), H);
+    cpu_cold_exl3_projection_auto(eff_isa, task.exl3_bu, x_rot.data(), xp.data(), 1,
+                                  task.W_u, task.Svh_u, u_out.data(), H, I, 0, I / 128);
+    for (int i = 0; i < I; ++i) {
+        const float g = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(g_out[static_cast<size_t>(i)]));
+        const float u = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(u_out[static_cast<size_t>(i)]));
+        act_bf16[static_cast<size_t>(i)] = cpu_cold_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
+    }
+    (void)cpu_cold_exl3_prep_input(act_bf16.data(), task.Suh_d, x_rot.data(), xp.data(), I);
+    cpu_cold_exl3_projection_auto(eff_isa, task.exl3_bd, x_rot.data(), xp.data(), 1,
+                                  task.W_d, task.Svh_d, d_out.data(), I, H, 0, H / 128);
+    for (int c = 0; c < H; ++c) {
+        const float out_e = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(d_out[static_cast<size_t>(c)]));
+        out_f32_accum[c] += out_e * task.topk_w;
+    }
 }
 
 // Reset inherited single-CPU affinity mask on Linux worker threads (fixes OMP_PROC_BIND=close livelock
@@ -1606,6 +1581,9 @@ public:
             sc.exl3_xg.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
             sc.exl3_xu.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
             sc.exl3_xd.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
+            sc.exl3_xpg.resize(static_cast<size_t>(max_H_));
+            sc.exl3_xpu.resize(static_cast<size_t>(max_H_));
+            sc.exl3_xpd.resize(static_cast<size_t>(max_I_));
             sc.exl3_g.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
             sc.exl3_u.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
             sc.exl3_d.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
@@ -1618,6 +1596,9 @@ public:
         exl3_ks_xg_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
         exl3_ks_xu_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
         exl3_ks_xd_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
+        exl3_ks_xpg_.resize(static_cast<size_t>(max_H_));
+        exl3_ks_xpu_.resize(static_cast<size_t>(max_H_));
+        exl3_ks_xpd_.resize(static_cast<size_t>(max_I_));
         exl3_ks_g_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
         exl3_ks_u_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
         exl3_ks_d_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
@@ -1755,10 +1736,16 @@ public:
             if (job_n_groups_ == 1 && n_workers_ > 0) {
                 const auto& grp = exl3_groups_[0];
                 const auto& tk = job_tasks_[static_cast<size_t>(grp.first_task)];
-                for (int r = 0; r < grp.n_rows; ++r) {
-                    const uint16_t* xr = job_x_bf16_ + static_cast<size_t>(grp.rows[static_cast<size_t>(r)]) * static_cast<size_t>(H);
-                    q4_cpu_cold_exl3_prep_xrot(xr, tk.Suh_g, exl3_ks_xg_.data() + static_cast<size_t>(r) * static_cast<size_t>(H), H);
-                    q4_cpu_cold_exl3_prep_xrot(xr, tk.Suh_u, exl3_ks_xu_.data() + static_cast<size_t>(r) * static_cast<size_t>(H), H);
+                if (grp.n_rows == 1) {
+                    const uint16_t* xr = job_x_bf16_ + static_cast<size_t>(grp.rows[0]) * static_cast<size_t>(H);
+                    (void)cpu_cold_exl3_prep_input(xr, tk.Suh_g, exl3_ks_xg_.data(), exl3_ks_xpg_.data(), H);
+                    (void)cpu_cold_exl3_prep_input(xr, tk.Suh_u, exl3_ks_xu_.data(), exl3_ks_xpu_.data(), H);
+                } else {
+                    for (int r = 0; r < grp.n_rows; ++r) {
+                        const uint16_t* xr = job_x_bf16_ + static_cast<size_t>(grp.rows[static_cast<size_t>(r)]) * static_cast<size_t>(H);
+                        q4_cpu_cold_exl3_prep_xrot(xr, tk.Suh_g, exl3_ks_xg_.data() + static_cast<size_t>(r) * static_cast<size_t>(H), H);
+                        q4_cpu_cold_exl3_prep_xrot(xr, tk.Suh_u, exl3_ks_xu_.data() + static_cast<size_t>(r) * static_cast<size_t>(H), H);
+                    }
                 }
             }
         }
@@ -1831,7 +1818,7 @@ private:
         std::vector<CpuColdQuantXGroup> qi;
         std::vector<float> dn;
         std::vector<float> ks_part;
-        std::vector<float> exl3_xg, exl3_xu, exl3_xd, exl3_g, exl3_u, exl3_d;
+        std::vector<float> exl3_xg, exl3_xu, exl3_xd, exl3_xpg, exl3_xpu, exl3_xpd, exl3_g, exl3_u, exl3_d;
         std::vector<uint16_t> exl3_act;
     };
 
@@ -1856,20 +1843,27 @@ private:
 
     void run_single_pair(int slot_id, int task_idx) noexcept {
         auto& sc = scratch_[static_cast<size_t>(slot_id)];
-        const CpuColdExpertTask& tk = job_tasks_[static_cast<size_t>(task_idx)];
         const int H = job_H_;
         const int I = job_I_;
-        if (tk.is_exl3) {
+        if (job_tasks_[static_cast<size_t>(task_idx)].is_exl3) {
             const auto& grp = exl3_groups_[static_cast<size_t>(task_idx)];
+            const CpuColdExpertTask& tk = job_tasks_[static_cast<size_t>(grp.first_task)];
             const int nr = grp.n_rows;
-            const Q4Exl3ColdIsa eisa = cpu_cold_to_q4_exl3_isa(isa_);
-            for (int r = 0; r < nr; ++r) {
-                const uint16_t* xr = job_x_bf16_ + static_cast<size_t>(grp.rows[static_cast<size_t>(r)]) * static_cast<size_t>(H);
-                q4_cpu_cold_exl3_prep_xrot(xr, tk.Suh_g, sc.exl3_xg.data() + static_cast<size_t>(r) * static_cast<size_t>(H), H);
-                q4_cpu_cold_exl3_prep_xrot(xr, tk.Suh_u, sc.exl3_xu.data() + static_cast<size_t>(r) * static_cast<size_t>(H), H);
+            if (nr == 1) {
+                const uint16_t* xr = job_x_bf16_ + static_cast<size_t>(grp.rows[0]) * static_cast<size_t>(H);
+                (void)cpu_cold_exl3_prep_input(xr, tk.Suh_g, sc.exl3_xg.data(), sc.exl3_xpg.data(), H);
+                (void)cpu_cold_exl3_prep_input(xr, tk.Suh_u, sc.exl3_xu.data(), sc.exl3_xpu.data(), H);
+            } else {
+                for (int r = 0; r < nr; ++r) {
+                    const uint16_t* xr = job_x_bf16_ + static_cast<size_t>(grp.rows[static_cast<size_t>(r)]) * static_cast<size_t>(H);
+                    q4_cpu_cold_exl3_prep_xrot(xr, tk.Suh_g, sc.exl3_xg.data() + static_cast<size_t>(r) * static_cast<size_t>(H), H);
+                    q4_cpu_cold_exl3_prep_xrot(xr, tk.Suh_u, sc.exl3_xu.data() + static_cast<size_t>(r) * static_cast<size_t>(H), H);
+                }
             }
-            q4_cpu_cold_exl3_gemv_nblks_multi(eisa, tk.exl3_bg, sc.exl3_xg.data(), nr, tk.W_g, tk.Svh_g, sc.exl3_g.data(), H, I, 0, I / 128);
-            q4_cpu_cold_exl3_gemv_nblks_multi(eisa, tk.exl3_bu, sc.exl3_xu.data(), nr, tk.W_u, tk.Svh_u, sc.exl3_u.data(), H, I, 0, I / 128);
+            cpu_cold_exl3_projection_auto(isa_, tk.exl3_bg, sc.exl3_xg.data(), sc.exl3_xpg.data(), nr,
+                                          tk.W_g, tk.Svh_g, sc.exl3_g.data(), H, I, 0, I / 128);
+            cpu_cold_exl3_projection_auto(isa_, tk.exl3_bu, sc.exl3_xu.data(), sc.exl3_xpu.data(), nr,
+                                          tk.W_u, tk.Svh_u, sc.exl3_u.data(), H, I, 0, I / 128);
             for (int r = 0; r < nr; ++r) {
                 const float* gr = sc.exl3_g.data() + static_cast<size_t>(r) * static_cast<size_t>(I);
                 const float* ur = sc.exl3_u.data() + static_cast<size_t>(r) * static_cast<size_t>(I);
@@ -1879,9 +1873,14 @@ private:
                     const float u = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(ur[i]));
                     ar[i] = cpu_cold_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
                 }
-                q4_cpu_cold_exl3_prep_xrot(ar, tk.Suh_d, sc.exl3_xd.data() + static_cast<size_t>(r) * static_cast<size_t>(I), I);
+                if (nr == 1) {
+                    (void)cpu_cold_exl3_prep_input(ar, tk.Suh_d, sc.exl3_xd.data(), sc.exl3_xpd.data(), I);
+                } else {
+                    q4_cpu_cold_exl3_prep_xrot(ar, tk.Suh_d, sc.exl3_xd.data() + static_cast<size_t>(r) * static_cast<size_t>(I), I);
+                }
             }
-            q4_cpu_cold_exl3_gemv_nblks_multi(eisa, tk.exl3_bd, sc.exl3_xd.data(), nr, tk.W_d, tk.Svh_d, sc.exl3_d.data(), I, H, 0, H / 128);
+            cpu_cold_exl3_projection_auto(isa_, tk.exl3_bd, sc.exl3_xd.data(), sc.exl3_xpd.data(), nr,
+                                          tk.W_d, tk.Svh_d, sc.exl3_d.data(), I, H, 0, H / 128);
             for (int r = 0; r < nr; ++r) {
                 float* dst = pair_out_.data() + static_cast<size_t>(grp.task_idx[static_cast<size_t>(r)]) * static_cast<size_t>(H);
                 const float* dr = sc.exl3_d.data() + static_cast<size_t>(r) * static_cast<size_t>(H);
@@ -1890,6 +1889,7 @@ private:
             }
             return;
         }
+        const CpuColdExpertTask& tk = job_tasks_[static_cast<size_t>(task_idx)];
         const int n2 = 2 * I;
         const CpuColdQuantXGroup* qh = row_qh_.data() + static_cast<size_t>(tk.row) * static_cast<size_t>(H / 16);
 
@@ -1952,15 +1952,16 @@ private:
         if (tk.is_exl3) {
             const auto& grp = exl3_groups_[0];
             const int nr = grp.n_rows;
-            const Q4Exl3ColdIsa eisa = cpu_cold_to_q4_exl3_isa(isa_);
             const int n_nb_i = I / 128, tot_gu_nb = 2 * n_nb_i;
             const int ns_gu = std::min(n_workers_, tot_gu_nb);
             if (wid < ns_gu) {
                 const int b0 = (wid * tot_gu_nb) / ns_gu, b1 = ((wid + 1) * tot_gu_nb) / ns_gu;
                 if (b0 < n_nb_i)
-                    q4_cpu_cold_exl3_gemv_nblks_multi(eisa, tk.exl3_bg, exl3_ks_xg_.data(), nr, tk.W_g, tk.Svh_g, exl3_ks_g_.data(), H, I, b0, std::min(b1, n_nb_i));
+                    cpu_cold_exl3_projection_auto(isa_, tk.exl3_bg, exl3_ks_xg_.data(), exl3_ks_xpg_.data(), nr,
+                                                  tk.W_g, tk.Svh_g, exl3_ks_g_.data(), H, I, b0, std::min(b1, n_nb_i));
                 if (b1 > n_nb_i)
-                    q4_cpu_cold_exl3_gemv_nblks_multi(eisa, tk.exl3_bu, exl3_ks_xu_.data(), nr, tk.W_u, tk.Svh_u, exl3_ks_u_.data(), H, I, std::max(b0, n_nb_i) - n_nb_i, b1 - n_nb_i);
+                    cpu_cold_exl3_projection_auto(isa_, tk.exl3_bu, exl3_ks_xu_.data(), exl3_ks_xpu_.data(), nr,
+                                                  tk.W_u, tk.Svh_u, exl3_ks_u_.data(), H, I, std::max(b0, n_nb_i) - n_nb_i, b1 - n_nb_i);
             }
             if (ks_phase1_rem_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 for (int r = 0; r < nr; ++r) {
@@ -1972,7 +1973,11 @@ private:
                         const float u = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(ur[i]));
                         ar[i] = cpu_cold_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
                     }
-                    q4_cpu_cold_exl3_prep_xrot(ar, tk.Suh_d, exl3_ks_xd_.data() + static_cast<size_t>(r) * static_cast<size_t>(I), I);
+                    if (nr == 1) {
+                        (void)cpu_cold_exl3_prep_input(ar, tk.Suh_d, exl3_ks_xd_.data(), exl3_ks_xpd_.data(), I);
+                    } else {
+                        q4_cpu_cold_exl3_prep_xrot(ar, tk.Suh_d, exl3_ks_xd_.data() + static_cast<size_t>(r) * static_cast<size_t>(I), I);
+                    }
                 }
                 ks_phase2_ready_.store(ep, std::memory_order_release);
             } else {
@@ -1981,7 +1986,8 @@ private:
             const int n_nb_h = H / 128, ns_dn = std::min(n_workers_, n_nb_h);
             if (wid < ns_dn) {
                 const int b0 = (wid * n_nb_h) / ns_dn, b1 = ((wid + 1) * n_nb_h) / ns_dn;
-                q4_cpu_cold_exl3_gemv_nblks_multi(eisa, tk.exl3_bd, exl3_ks_xd_.data(), nr, tk.W_d, tk.Svh_d, exl3_ks_d_.data(), I, H, b0, b1);
+                cpu_cold_exl3_projection_auto(isa_, tk.exl3_bd, exl3_ks_xd_.data(), exl3_ks_xpd_.data(), nr,
+                                              tk.W_d, tk.Svh_d, exl3_ks_d_.data(), I, H, b0, b1);
             }
             if (ks_phase2_rem_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 for (int r = 0; r < nr; ++r) {
@@ -2137,6 +2143,9 @@ private:
     std::vector<float> exl3_ks_xg_;
     std::vector<float> exl3_ks_xu_;
     std::vector<float> exl3_ks_xd_;
+    std::vector<float> exl3_ks_xpg_;
+    std::vector<float> exl3_ks_xpu_;
+    std::vector<float> exl3_ks_xpd_;
     std::vector<float> exl3_ks_g_;
     std::vector<float> exl3_ks_u_;
     std::vector<float> exl3_ks_d_;
