@@ -19,6 +19,7 @@
 #include "qwen4_kv_layout.hpp"
 #include "qwen4_mlp_geometry.hpp"
 #include "qwen4_moe_cpu_cold.hpp"
+#include "qwen4_offload_replay.hpp"
 #include "qwen4_moe_hot_profile.hpp"
 #include "qwen4_moe_kv_lend.hpp"
 #include "sampler.hpp"
@@ -1266,6 +1267,16 @@ public:
     ze_command_list_handle_t graph_commit_batch_[kMsRows + 1]{}; // batched commit_verify_batch graph per n_slots (1..32)
     ze_command_list_handle_t graph_mtp1_[kGraphSlots][6][2]{};
     ze_command_list_handle_t graph_mtp0_[kGraphSlots][9][6][2]{};
+    struct OffloadReplayGraph {
+        std::vector<ze_command_list_handle_t> spine_cls, routed_cls;
+        ze_command_list_handle_t tail_cl = nullptr;
+        uint64_t last_submission = 0;
+    };
+    bool moe_offload_replay_ = false;
+    ze_event_pool_handle_t offload_ev_pool_ = nullptr;
+    ze_event_handle_t offload_ev_sh_[2] = {};
+    ze_event_handle_t offload_ev_done_[2] = {};
+    std::unordered_map<Q4OffloadReplayKey, OffloadReplayGraph, Q4OffloadReplayKeyHash> graph_offload_replay_;
     bool imm_dirty_ = false;
     int eval_prefill_rows_ = 0;         // rows in d_hc_state_ from the latest successful non-verify forward
 
@@ -1780,7 +1791,7 @@ private:
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
                     void* rot_out = nullptr, void* rot_signs = nullptr, bool exact_m1 = false);
     void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false,
-                    bool exact_m1 = false, int expert_row_base = 0, const Q4RsFuse* rs = nullptr);
+                    bool exact_m1 = false, int expert_row_base = 0, const Q4RsFuse* rs = nullptr, int offload_phase = 0);
     // Bucket the P routed pairs by expert into d_moe_tiles_ / d_moe_ntiles_ / d_moe_perm_ (and d_moe_inv_perm_ when
     // inv_perm). E + 1 <= 513 runs the stable multi-work-group sort; larger E falls back to the global-atomic kernels.
     void launch_moe_bucket(int P, int tile_sz, bool inv_perm);
@@ -1801,7 +1812,9 @@ private:
     void moe_cache_route_finish(const Q4LayerWeights& lw, int M, bool cpu_cold = false);
     void moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool defer_loads, bool cpu_cold,
                                std::chrono::steady_clock::time_point t0,
-                               std::chrono::steady_clock::time_point t1);
+                               std::chrono::steady_clock::time_point t1, bool upload_slots_bcs = false);
+    bool execute_offload_replay_step(int M, int bucket, bool is_verify, bool compute_topk);
+    void destroy_offload_replay_graphs() noexcept;
     void moe_cpu_cold_finish(void* out, int M, int H);
     void moe_cpu_cold_release_holds_noexcept() noexcept;
     void moe_cache_flush_deferred_loads();
@@ -1815,7 +1828,7 @@ private:
                                   ze_event_handle_t signal, const uint8_t* const* src_tbl);
     void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill, ze_event_handle_t signal,
                                const uint8_t* const* src_tbl = nullptr);
-    void moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<MoeLoad>& loads);
+    void moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool signal_last = true);
     void moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const std::vector<MoeLoad>& loads, int wave_idx, int fence,
                                      bool via_bcs, const std::vector<uint8_t>& warm_admit, int last_ring_wave[2]);
     void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip);
@@ -2015,7 +2028,8 @@ private:
     void launch_loop_mixer(int pass_idx, int mixer_idx, void* X_inout, void* S_prev, int rows);
     void ensure_prefill_slice_stash();
     void enqueue_step_body(int M, int bucket, bool compute_lm_head, bool is_verify, bool compute_topk,
-                           bool replayable = false, int slice_layer_begin = -1, int slice_layer_end = -1);
+                           bool replayable = false, int slice_layer_begin = -1, int slice_layer_end = -1,
+                           void* offload_hooks = nullptr);
     void enqueue_commit_body(int n_commit, int verify_row = 0);
     void enqueue_mtp_body(int M, int bucket, bool from_target_h, bool compute_lm_head, bool compute_topk);
     ze_command_list_handle_t get_or_record_m1_graph(int bucket, bool compute_topk);

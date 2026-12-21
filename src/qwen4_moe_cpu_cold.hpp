@@ -13,6 +13,8 @@
 // Pure host C++20 (no Level Zero dependency), so CPU unit tests cover parsers, exact math,
 // SIMD/scalar parity, promotion policy, and thread-pool concurrency directly.
 
+#include "qwen4_moe_cpu_cold_exl3.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -198,7 +200,7 @@ inline constexpr bool cpu_cold_moe_layer_eligible(int gu_bits, int dn_bits, bool
 }
 
 inline constexpr bool cpu_cold_exl3_bits2_supported(int bits2) noexcept {
-    return bits2 == 4 || bits2 == 6 || bits2 == 8;
+    return q4_cpu_cold_exl3_bits2_ok(bits2);
 }
 
 inline constexpr bool cpu_cold_exl3_layer_eligible(int bg, int bu, int bd, int top_k, int H, int I) noexcept {
@@ -1057,6 +1059,14 @@ public:
         return false;
     }
 
+    bool peek_offload_to_cpu(int layer, int expert) const {
+        if (layer < 0 || layer >= L_ || expert < 0 || expert >= E_) {
+            throw std::out_of_range("CpuColdMissTracker: (layer, expert) out of range");
+        }
+        if (promote_thresh_ == 0) return true;
+        return static_cast<int>(counts_[static_cast<size_t>(layer) * static_cast<size_t>(E_) + static_cast<size_t>(expert)] + 1u) < promote_thresh_;
+    }
+
     void clear_expert(int layer, int expert) noexcept {
         if (layer >= 0 && layer < L_ && expert >= 0 && expert < E_) {
             counts_[static_cast<size_t>(layer) * static_cast<size_t>(E_) + static_cast<size_t>(expert)] = 0u;
@@ -1509,6 +1519,12 @@ inline void cpu_cold_exl3_supertile_gemv_nblks(CpuColdIsa isa, int bits2,
     }
 }
 
+inline Q4Exl3ColdIsa cpu_cold_to_q4_exl3_isa(CpuColdIsa isa) noexcept {
+    if (isa == CpuColdIsa::Avx512Vnni) return Q4Exl3ColdIsa::Avx512Vnni;
+    if (isa == CpuColdIsa::Avx2) return Q4Exl3ColdIsa::Avx2;
+    return Q4Exl3ColdIsa::Scalar;
+}
+
 inline void cpu_cold_eval_exl3_expert_sync(CpuColdIsa isa,
                                            const uint16_t* x_row_bf16,
                                            const CpuColdExpertTask& task,
@@ -1520,34 +1536,19 @@ inline void cpu_cold_eval_exl3_expert_sync(CpuColdIsa isa,
         !cpu_cold_exl3_bits2_supported(task.exl3_bd)) {
         throw std::invalid_argument("cpu_cold_eval_exl3_expert_sync: unsupported EXL3 bits2");
     }
-    const CpuColdIsa eff_isa = resolve_cpu_cold_isa(isa);
-    const int max_k = std::max(H, I);
-    std::vector<float> x_rot(static_cast<size_t>(max_k));
-    std::vector<float> xp(static_cast<size_t>(max_k));
-    std::vector<uint32_t> strip(static_cast<size_t>(max_k / 16) * 32u);
-    std::vector<float> g_out(static_cast<size_t>(I));
-    std::vector<float> u_out(static_cast<size_t>(I));
+    const Q4Exl3ColdIsa eisa = cpu_cold_to_q4_exl3_isa(resolve_cpu_cold_isa(isa));
+    std::vector<float> xg(static_cast<size_t>(H)), xu(static_cast<size_t>(H)), xd(static_cast<size_t>(I));
+    std::vector<float> g_out(static_cast<size_t>(I)), u_out(static_cast<size_t>(I)), d_out(static_cast<size_t>(H));
     std::vector<uint16_t> act_bf16(static_cast<size_t>(I));
-    std::vector<float> d_out(static_cast<size_t>(H));
-
-    const float xg_sum = cpu_cold_exl3_prep_input(x_row_bf16, task.Suh_g, x_rot.data(), xp.data(), H);
-    cpu_cold_exl3_supertile_gemv_nblks(eff_isa, task.exl3_bg, xp.data(), xg_sum,
-                                       task.W_g, task.Svh_g, strip.data(), g_out.data(), H, I, 0, I / 128);
-    const float xu_sum = cpu_cold_exl3_prep_input(x_row_bf16, task.Suh_u, x_rot.data(), xp.data(), H);
-    cpu_cold_exl3_supertile_gemv_nblks(eff_isa, task.exl3_bu, xp.data(), xu_sum,
-                                       task.W_u, task.Svh_u, strip.data(), u_out.data(), H, I, 0, I / 128);
-    for (int i = 0; i < I; ++i) {
-        const float g = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(g_out[static_cast<size_t>(i)]));
-        const float u = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(u_out[static_cast<size_t>(i)]));
-        act_bf16[static_cast<size_t>(i)] = cpu_cold_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
-    }
-    const float xd_sum = cpu_cold_exl3_prep_input(act_bf16.data(), task.Suh_d, x_rot.data(), xp.data(), I);
-    cpu_cold_exl3_supertile_gemv_nblks(eff_isa, task.exl3_bd, xp.data(), xd_sum,
-                                       task.W_d, task.Svh_d, strip.data(), d_out.data(), I, H, 0, H / 128);
-    for (int c = 0; c < H; ++c) {
-        const float out_e = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(d_out[static_cast<size_t>(c)]));
-        out_f32_accum[c] += out_e * task.topk_w;
-    }
+    const int row0 = 0;
+    q4_cpu_cold_exl3_group_eval_full(eisa, x_row_bf16, H, I,
+                                     task.W_g, task.Suh_g, task.Svh_g, task.exl3_bg,
+                                     task.W_u, task.Suh_u, task.Svh_u, task.exl3_bu,
+                                     task.W_d, task.Suh_d, task.Svh_d, task.exl3_bd,
+                                     &row0, &task.topk_w, 1,
+                                     xg.data(), xu.data(), g_out.data(), u_out.data(),
+                                     act_bf16.data(), xd.data(), d_out.data(),
+                                     out_f32_accum, /*is_pair_out=*/false, H);
 }
 
 // Reset inherited single-CPU affinity mask on Linux worker threads (fixes OMP_PROC_BIND=close livelock
@@ -1593,7 +1594,6 @@ public:
             throw std::invalid_argument("CpuColdMoePool: max_H and max_I must be positive multiples of 128");
         }
         const int max_n = std::max(2 * max_I_, max_H_);
-        const int max_k = std::max(max_H_, max_I_);
         // Allocate nt_ scratch slots: [0 .. n_workers_-1] for workers, [n_workers_] for calling thread.
         scratch_.resize(static_cast<size_t>(nt_));
         for (auto& sc : scratch_) {
@@ -1603,20 +1603,24 @@ public:
             sc.qi.resize(static_cast<size_t>(max_I_ / 16));
             sc.dn.resize(static_cast<size_t>(max_H_));
             sc.ks_part.resize(static_cast<size_t>(max_n));
-            sc.exl3_xrot.resize(static_cast<size_t>(max_k));
-            sc.exl3_xp.resize(static_cast<size_t>(max_k));
-            sc.exl3_strip.resize(static_cast<size_t>(max_k / 16) * 32u);
+            sc.exl3_xg.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
+            sc.exl3_xu.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
+            sc.exl3_xd.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
+            sc.exl3_g.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
+            sc.exl3_u.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
+            sc.exl3_d.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
+            sc.exl3_act.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
         }
         row_qh_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_ / 16));
         ks_qi_.resize(static_cast<size_t>(max_I_ / 16));
-        ks_act_bf16_.resize(static_cast<size_t>(max_I_));
+        ks_act_bf16_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
         ks_act_rot_.resize(static_cast<size_t>(max_I_));
-        exl3_ks_xg_.resize(static_cast<size_t>(max_H_));
-        exl3_ks_xu_.resize(static_cast<size_t>(max_H_));
-        exl3_ks_xd_.resize(static_cast<size_t>(max_I_));
-        exl3_ks_g_.resize(static_cast<size_t>(max_I_));
-        exl3_ks_u_.resize(static_cast<size_t>(max_I_));
-        exl3_ks_d_.resize(static_cast<size_t>(max_H_));
+        exl3_ks_xg_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
+        exl3_ks_xu_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
+        exl3_ks_xd_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
+        exl3_ks_g_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
+        exl3_ks_u_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_I_));
+        exl3_ks_d_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
         pair_out_.resize(static_cast<size_t>(kMaxPairs) * static_cast<size_t>(max_H_));
         final_f32_.resize(static_cast<size_t>(kMaxRows) * static_cast<size_t>(max_H_));
 
@@ -1704,7 +1708,7 @@ public:
                 if (!cpu_cold_exl3_bits2_supported(tasks[i].exl3_bg) ||
                     !cpu_cold_exl3_bits2_supported(tasks[i].exl3_bu) ||
                     !cpu_cold_exl3_bits2_supported(tasks[i].exl3_bd)) {
-                    throw std::invalid_argument("CpuColdMoePool: EXL3 task bits2 must be 4, 6, or 8");
+                    throw std::invalid_argument("CpuColdMoePool: EXL3 task bits2 must be in {4,5,6,7,8,10,12}");
                 }
             } else {
                 if ((tasks[i].gu_bits != 3 && tasks[i].gu_bits != 4) ||
@@ -1715,8 +1719,8 @@ public:
             job_tasks_[static_cast<size_t>(i)] = tasks[i];
             row_used_[static_cast<size_t>(tasks[i].row)] = 1u;
         }
+        job_n_groups_ = n_tasks;
         if (!job_is_exl3_) {
-            // Pre-quantize each active input row ONCE (shared across all cold experts for that row).
             const int ng_h = H / 16;
             for (int m = 0; m < M; ++m) {
                 if (row_used_[static_cast<size_t>(m)]) {
@@ -1726,28 +1730,49 @@ public:
                         H);
                 }
             }
-        } else if (n_tasks == 1 && n_workers_ > 0) {
-            const auto& tk = job_tasks_[0];
-            const uint16_t* xr = job_x_bf16_ + static_cast<size_t>(tk.row) * static_cast<size_t>(H);
-            auto& sc = scratch_[static_cast<size_t>(n_workers_)];
-            exl3_ks_xg_sum_ = cpu_cold_exl3_prep_input(xr, tk.Suh_g, sc.exl3_xrot.data(), exl3_ks_xg_.data(), H);
-            exl3_ks_xu_sum_ = cpu_cold_exl3_prep_input(xr, tk.Suh_u, sc.exl3_xrot.data(), exl3_ks_xu_.data(), H);
+        } else {
+            // Group identical cold EXL3 experts across M=1..8 verify rows (1 weight unpack per expert!).
+            job_n_groups_ = 0;
+            for (int i = 0; i < n_tasks; ++i) {
+                const auto& tk = job_tasks_[static_cast<size_t>(i)];
+                int g = -1;
+                for (int k = 0; k < job_n_groups_; ++k) {
+                    const auto& rep = job_tasks_[static_cast<size_t>(exl3_groups_[static_cast<size_t>(k)].first_task)];
+                    if (rep.W_g == tk.W_g && rep.W_u == tk.W_u && rep.W_d == tk.W_d &&
+                        exl3_groups_[static_cast<size_t>(k)].n_rows < 8) { g = k; break; }
+                }
+                if (g < 0) {
+                    g = job_n_groups_++;
+                    exl3_groups_[static_cast<size_t>(g)] = Q4Exl3ColdGroup{};
+                    exl3_groups_[static_cast<size_t>(g)].first_task = i;
+                }
+                auto& grp = exl3_groups_[static_cast<size_t>(g)];
+                grp.task_idx[static_cast<size_t>(grp.n_rows)] = i;
+                grp.rows[static_cast<size_t>(grp.n_rows)] = tk.row;
+                grp.weights[static_cast<size_t>(grp.n_rows)] = tk.topk_w;
+                ++grp.n_rows;
+            }
+            if (job_n_groups_ == 1 && n_workers_ > 0) {
+                const auto& grp = exl3_groups_[0];
+                const auto& tk = job_tasks_[static_cast<size_t>(grp.first_task)];
+                for (int r = 0; r < grp.n_rows; ++r) {
+                    const uint16_t* xr = job_x_bf16_ + static_cast<size_t>(grp.rows[static_cast<size_t>(r)]) * static_cast<size_t>(H);
+                    q4_cpu_cold_exl3_prep_xrot(xr, tk.Suh_g, exl3_ks_xg_.data() + static_cast<size_t>(r) * static_cast<size_t>(H), H);
+                    q4_cpu_cold_exl3_prep_xrot(xr, tk.Suh_u, exl3_ks_xu_.data() + static_cast<size_t>(r) * static_cast<size_t>(H), H);
+                }
+            }
         }
 
         active_ = true;
         job_done_.store(false, std::memory_order_relaxed);
+        if (n_workers_ == 0) return;
 
-        if (n_workers_ == 0) {
-            // Single-thread mode (XE_MOE_CPU_COLD_THREADS=1): zero background threads; execute in wait().
-            return;
-        }
-
-        if (n_tasks == 1) {
+        if (job_n_groups_ == 1) {
             ks_phase1_rem_.store(n_workers_, std::memory_order_relaxed);
             ks_phase2_rem_.store(n_workers_, std::memory_order_relaxed);
         } else {
             pair_next_.store(0, std::memory_order_relaxed);
-            pair_rem_.store(n_tasks, std::memory_order_relaxed);
+            pair_rem_.store(job_n_groups_, std::memory_order_relaxed);
         }
         epoch_workers_rem_.store(n_workers_, std::memory_order_relaxed);
 
@@ -1768,7 +1793,7 @@ public:
         } else {
             // For k_cold >= 2, the calling thread also pitches in on any remaining unclaimed pairs
             // once it has finished enqueueing GPU work.
-            if (job_n_tasks_ >= 2) {
+            if (job_n_groups_ >= 2) {
                 run_pairs_worker(n_workers_);
             }
             while (!job_done_.load(std::memory_order_acquire)) {
@@ -1806,9 +1831,8 @@ private:
         std::vector<CpuColdQuantXGroup> qi;
         std::vector<float> dn;
         std::vector<float> ks_part;
-        std::vector<float> exl3_xrot;
-        std::vector<float> exl3_xp;
-        std::vector<uint32_t> exl3_strip;
+        std::vector<float> exl3_xg, exl3_xu, exl3_xd, exl3_g, exl3_u, exl3_d;
+        std::vector<uint16_t> exl3_act;
     };
 
     static inline void cpu_pause() noexcept {
@@ -1836,26 +1860,33 @@ private:
         const int H = job_H_;
         const int I = job_I_;
         if (tk.is_exl3) {
-            const uint16_t* xr = job_x_bf16_ + static_cast<size_t>(tk.row) * static_cast<size_t>(H);
-            const float xg_sum = cpu_cold_exl3_prep_input(xr, tk.Suh_g, sc.exl3_xrot.data(), sc.exl3_xp.data(), H);
-            cpu_cold_exl3_supertile_gemv_nblks(isa_, tk.exl3_bg, sc.exl3_xp.data(), xg_sum,
-                                               tk.W_g, tk.Svh_g, sc.exl3_strip.data(), sc.gu.data(), H, I, 0, I / 128);
-            const float xu_sum = cpu_cold_exl3_prep_input(xr, tk.Suh_u, sc.exl3_xrot.data(), sc.exl3_xp.data(), H);
-            cpu_cold_exl3_supertile_gemv_nblks(isa_, tk.exl3_bu, sc.exl3_xp.data(), xu_sum,
-                                               tk.W_u, tk.Svh_u, sc.exl3_strip.data(), sc.gu.data() + I, H, I, 0, I / 128);
-            for (int i = 0; i < I; ++i) {
-                const float g = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(sc.gu[static_cast<size_t>(i)]));
-                const float u = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(sc.gu[static_cast<size_t>(I + i)]));
-                sc.act_bf16[static_cast<size_t>(i)] = cpu_cold_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
+            const auto& grp = exl3_groups_[static_cast<size_t>(task_idx)];
+            const int nr = grp.n_rows;
+            const Q4Exl3ColdIsa eisa = cpu_cold_to_q4_exl3_isa(isa_);
+            for (int r = 0; r < nr; ++r) {
+                const uint16_t* xr = job_x_bf16_ + static_cast<size_t>(grp.rows[static_cast<size_t>(r)]) * static_cast<size_t>(H);
+                q4_cpu_cold_exl3_prep_xrot(xr, tk.Suh_g, sc.exl3_xg.data() + static_cast<size_t>(r) * static_cast<size_t>(H), H);
+                q4_cpu_cold_exl3_prep_xrot(xr, tk.Suh_u, sc.exl3_xu.data() + static_cast<size_t>(r) * static_cast<size_t>(H), H);
             }
-            const float xd_sum = cpu_cold_exl3_prep_input(sc.act_bf16.data(), tk.Suh_d, sc.exl3_xrot.data(), sc.exl3_xp.data(), I);
-            cpu_cold_exl3_supertile_gemv_nblks(isa_, tk.exl3_bd, sc.exl3_xp.data(), xd_sum,
-                                               tk.W_d, tk.Svh_d, sc.exl3_strip.data(), sc.dn.data(), I, H, 0, H / 128);
-            float* dst = pair_out_.data() + static_cast<size_t>(task_idx) * static_cast<size_t>(H);
-            const float w = tk.topk_w;
-            for (int c = 0; c < H; ++c) {
-                const float out_e = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(sc.dn[static_cast<size_t>(c)]));
-                dst[c] = out_e * w;
+            q4_cpu_cold_exl3_gemv_nblks_multi(eisa, tk.exl3_bg, sc.exl3_xg.data(), nr, tk.W_g, tk.Svh_g, sc.exl3_g.data(), H, I, 0, I / 128);
+            q4_cpu_cold_exl3_gemv_nblks_multi(eisa, tk.exl3_bu, sc.exl3_xu.data(), nr, tk.W_u, tk.Svh_u, sc.exl3_u.data(), H, I, 0, I / 128);
+            for (int r = 0; r < nr; ++r) {
+                const float* gr = sc.exl3_g.data() + static_cast<size_t>(r) * static_cast<size_t>(I);
+                const float* ur = sc.exl3_u.data() + static_cast<size_t>(r) * static_cast<size_t>(I);
+                uint16_t* ar = sc.exl3_act.data() + static_cast<size_t>(r) * static_cast<size_t>(I);
+                for (int i = 0; i < I; ++i) {
+                    const float g = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(gr[i]));
+                    const float u = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(ur[i]));
+                    ar[i] = cpu_cold_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
+                }
+                q4_cpu_cold_exl3_prep_xrot(ar, tk.Suh_d, sc.exl3_xd.data() + static_cast<size_t>(r) * static_cast<size_t>(I), I);
+            }
+            q4_cpu_cold_exl3_gemv_nblks_multi(eisa, tk.exl3_bd, sc.exl3_xd.data(), nr, tk.W_d, tk.Svh_d, sc.exl3_d.data(), I, H, 0, H / 128);
+            for (int r = 0; r < nr; ++r) {
+                float* dst = pair_out_.data() + static_cast<size_t>(grp.task_idx[static_cast<size_t>(r)]) * static_cast<size_t>(H);
+                const float* dr = sc.exl3_d.data() + static_cast<size_t>(r) * static_cast<size_t>(H);
+                const float w = grp.weights[static_cast<size_t>(r)];
+                for (int c = 0; c < H; ++c) dst[c] = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(dr[c])) * w;
             }
             return;
         }
@@ -1902,10 +1933,10 @@ private:
     }
 
     void run_pairs_worker(int slot_id) noexcept {
-        const int n_tasks = job_n_tasks_;
+        const int n_work = job_is_exl3_ ? job_n_groups_ : job_n_tasks_;
         for (;;) {
             const int idx = pair_next_.fetch_add(1, std::memory_order_relaxed);
-            if (idx >= n_tasks) break;
+            if (idx >= n_work) break;
             run_single_pair(slot_id, idx);
             if (pair_rem_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 finalize_pairs();
@@ -1919,56 +1950,47 @@ private:
         const int H = job_H_;
         const int I = job_I_;
         if (tk.is_exl3) {
-            auto& sc = scratch_[static_cast<size_t>(wid)];
-            const int n_nb_i = I / 128;
-            const int tot_gu_nb = 2 * n_nb_i; // [0..n_nb_i): gate, [n_nb_i..2*n_nb_i): up
+            const auto& grp = exl3_groups_[0];
+            const int nr = grp.n_rows;
+            const Q4Exl3ColdIsa eisa = cpu_cold_to_q4_exl3_isa(isa_);
+            const int n_nb_i = I / 128, tot_gu_nb = 2 * n_nb_i;
             const int ns_gu = std::min(n_workers_, tot_gu_nb);
             if (wid < ns_gu) {
-                const int b0 = (wid * tot_gu_nb) / ns_gu;
-                const int b1 = ((wid + 1) * tot_gu_nb) / ns_gu;
-                if (b0 < n_nb_i) {
-                    cpu_cold_exl3_supertile_gemv_nblks(isa_, tk.exl3_bg, exl3_ks_xg_.data(), exl3_ks_xg_sum_,
-                                                       tk.W_g, tk.Svh_g, sc.exl3_strip.data(), exl3_ks_g_.data(),
-                                                       H, I, b0, std::min(b1, n_nb_i));
-                }
-                if (b1 > n_nb_i) {
-                    cpu_cold_exl3_supertile_gemv_nblks(isa_, tk.exl3_bu, exl3_ks_xu_.data(), exl3_ks_xu_sum_,
-                                                       tk.W_u, tk.Svh_u, sc.exl3_strip.data(), exl3_ks_u_.data(),
-                                                       H, I, std::max(b0, n_nb_i) - n_nb_i, b1 - n_nb_i);
-                }
+                const int b0 = (wid * tot_gu_nb) / ns_gu, b1 = ((wid + 1) * tot_gu_nb) / ns_gu;
+                if (b0 < n_nb_i)
+                    q4_cpu_cold_exl3_gemv_nblks_multi(eisa, tk.exl3_bg, exl3_ks_xg_.data(), nr, tk.W_g, tk.Svh_g, exl3_ks_g_.data(), H, I, b0, std::min(b1, n_nb_i));
+                if (b1 > n_nb_i)
+                    q4_cpu_cold_exl3_gemv_nblks_multi(eisa, tk.exl3_bu, exl3_ks_xu_.data(), nr, tk.W_u, tk.Svh_u, exl3_ks_u_.data(), H, I, std::max(b0, n_nb_i) - n_nb_i, b1 - n_nb_i);
             }
             if (ks_phase1_rem_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                for (int i = 0; i < I; ++i) {
-                    const float g = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(exl3_ks_g_[static_cast<size_t>(i)]));
-                    const float u = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(exl3_ks_u_[static_cast<size_t>(i)]));
-                    ks_act_bf16_[static_cast<size_t>(i)] = cpu_cold_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
+                for (int r = 0; r < nr; ++r) {
+                    const float* gr = exl3_ks_g_.data() + static_cast<size_t>(r) * static_cast<size_t>(I);
+                    const float* ur = exl3_ks_u_.data() + static_cast<size_t>(r) * static_cast<size_t>(I);
+                    uint16_t* ar = ks_act_bf16_.data() + static_cast<size_t>(r) * static_cast<size_t>(I);
+                    for (int i = 0; i < I; ++i) {
+                        const float g = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(gr[i]));
+                        const float u = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(ur[i]));
+                        ar[i] = cpu_cold_f32_to_bf16_rtne((g / (1.0f + std::exp(-g))) * u);
+                    }
+                    q4_cpu_cold_exl3_prep_xrot(ar, tk.Suh_d, exl3_ks_xd_.data() + static_cast<size_t>(r) * static_cast<size_t>(I), I);
                 }
-                exl3_ks_xd_sum_ = cpu_cold_exl3_prep_input(ks_act_bf16_.data(), tk.Suh_d,
-                                                           sc.exl3_xrot.data(), exl3_ks_xd_.data(), I);
                 ks_phase2_ready_.store(ep, std::memory_order_release);
             } else {
                 while (ks_phase2_ready_.load(std::memory_order_acquire) != ep) cpu_pause();
             }
-            const int n_nb_h = H / 128;
-            const int ns_dn = std::min(n_workers_, n_nb_h);
+            const int n_nb_h = H / 128, ns_dn = std::min(n_workers_, n_nb_h);
             if (wid < ns_dn) {
-                const int b0 = (wid * n_nb_h) / ns_dn;
-                const int b1 = ((wid + 1) * n_nb_h) / ns_dn;
-                cpu_cold_exl3_supertile_gemv_nblks(isa_, tk.exl3_bd, exl3_ks_xd_.data(), exl3_ks_xd_sum_,
-                                                   tk.W_d, tk.Svh_d, sc.exl3_strip.data(), exl3_ks_d_.data(),
-                                                   I, H, b0, b1);
+                const int b0 = (wid * n_nb_h) / ns_dn, b1 = ((wid + 1) * n_nb_h) / ns_dn;
+                q4_cpu_cold_exl3_gemv_nblks_multi(eisa, tk.exl3_bd, exl3_ks_xd_.data(), nr, tk.W_d, tk.Svh_d, exl3_ks_d_.data(), I, H, b0, b1);
             }
             if (ks_phase2_rem_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                const int M = job_M_;
-                if (M > 1) {
-                    std::memset(job_out_bf16_, 0, static_cast<size_t>(M) * static_cast<size_t>(H) * sizeof(uint16_t));
+                for (int r = 0; r < nr; ++r) {
+                    float* dst = pair_out_.data() + static_cast<size_t>(grp.task_idx[static_cast<size_t>(r)]) * static_cast<size_t>(H);
+                    const float* dr = exl3_ks_d_.data() + static_cast<size_t>(r) * static_cast<size_t>(H);
+                    const float wt = grp.weights[static_cast<size_t>(r)];
+                    for (int c = 0; c < H; ++c) dst[c] = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(dr[c])) * wt;
                 }
-                uint16_t* dst = job_out_bf16_ + static_cast<size_t>(tk.row) * static_cast<size_t>(H);
-                const float wt = tk.topk_w;
-                for (int c = 0; c < H; ++c) {
-                    const float out_e = cpu_cold_bf16_to_f32(cpu_cold_f32_to_bf16_rtne(exl3_ks_d_[static_cast<size_t>(c)]));
-                    dst[c] = cpu_cold_f32_to_bf16_rtne(out_e * wt);
-                }
+                finalize_pairs();
                 job_done_.store(true, std::memory_order_release);
             }
             return;
@@ -2034,7 +2056,8 @@ private:
     }
 
     void run_sync_on_caller() noexcept {
-        for (int idx = 0; idx < job_n_tasks_; ++idx) {
+        const int n_work = job_is_exl3_ ? job_n_groups_ : job_n_tasks_;
+        for (int idx = 0; idx < n_work; ++idx) {
             run_single_pair(0, idx);
         }
         finalize_pairs();
@@ -2071,7 +2094,7 @@ private:
             }
             if (stop_.load(std::memory_order_acquire)) return;
             seen_epoch = cur;
-            if (job_n_tasks_ == 1) {
+            if (job_n_groups_ == 1) {
                 run_ksplit_worker(wid, seen_epoch);
             } else {
                 run_pairs_worker(wid);
@@ -2096,14 +2119,13 @@ private:
     int job_I_ = 0;
     int job_H_ = 0;
     int job_n_tasks_ = 0;
+    int job_n_groups_ = 0;
     const int8_t* job_ed_signs_ = nullptr;
     const uint16_t* job_x_bf16_ = nullptr;
     uint16_t* job_out_bf16_ = nullptr;
     bool job_is_exl3_ = false;
-    float exl3_ks_xg_sum_ = 0.0f;
-    float exl3_ks_xu_sum_ = 0.0f;
-    float exl3_ks_xd_sum_ = 0.0f;
     std::array<CpuColdExpertTask, kMaxPairs> job_tasks_{};
+    std::array<Q4Exl3ColdGroup, kMaxPairs> exl3_groups_{};
     std::array<uint8_t, kMaxRows> row_used_{};
 
     // Scratch buffers (allocated once at construction; zero heap allocs per layer)

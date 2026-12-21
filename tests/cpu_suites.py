@@ -127,6 +127,7 @@ SUITES = [
     cpp("test_qwen4_layer_slice_cpu"),
     cpp("test_qwen4_live_slot_mtp_cpu"),
     cpp("test_qwen4_moe_stream_cpu"),
+    cpp("test_qwen4_offload_replay_and_cpucold_cpu", flags=PTHREAD),
     cpp("test_qwen4_multislot_exactness_cpu", flags=["-ffp-contract=off"]),
     cpp("test_qwen4_ngram_geometry", flags=PTHREAD),
     cpp("test_qwen4_pd_protocol_cpu"),
