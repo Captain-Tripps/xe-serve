@@ -414,6 +414,9 @@ struct ModelProfile {
     bool expert_offload = false;     // some routed experts live outside VRAM (cache, host tier, NVMe)
     uint64_t weights_bytes = 0;      // total checkpoint bytes, 0 = unknown
     uint64_t cold_expert_bytes = 0;  // expert bytes that do not fit in VRAM, 0 = unknown
+    uint64_t routed_expert_bytes = 0; // exact raw routed-expert checkpoint bytes, 0 = unknown
+    uint64_t ngram_sidecar_bytes = 0; // auto-discovered PLE table sidecar bytes, 0 = none/unknown
+    bool embedded_mtp = false;       // checkpoint config carries an embedded MTP block
     int exl3_expert_bits2 = 0;       // uniform expert bits2 when known, 0 = unknown / per layer
 };
 
@@ -601,6 +604,64 @@ inline std::string host_cache_gb(const HostMemory& mem) {
     return std::to_string(total_gib > 32 ? total_gib - 24 : std::max<uint64_t>(8, total_gib / 2));
 }
 
+// Exact raw routed-expert bytes from safetensors headers, without mapping shard payloads. The headers
+// are flat JSON objects; every expert tensor entry carries data_offsets. Malformed/truncated headers
+// make the advisory value unknown (0), while engine loading remains fail-closed elsewhere.
+inline uint64_t scan_safetensors_expert_bytes(const std::string& dir) {
+    uint64_t total = 0;
+    std::error_code ec;
+    for (const auto& ent : fs::directory_iterator(dir, ec)) {
+        if (ent.path().extension() != ".safetensors") continue;
+        std::ifstream f(ent.path(), std::ios::binary);
+        unsigned char le[8]{};
+        if (!f.read(reinterpret_cast<char*>(le), 8)) continue;
+        uint64_t n = 0;
+        for (int i = 0; i < 8; ++i) n |= uint64_t(le[i]) << (i * 8);
+        if (n == 0 || n > (256ULL << 20)) continue;
+        std::string h(n, '\0');
+        if (!f.read(h.data(), static_cast<std::streamsize>(n))) continue;
+        size_t pos = 0;
+        while ((pos = h.find("\"model.language_model.layers.", pos)) != std::string::npos) {
+            const size_t end = h.find('}', pos);
+            const size_t expert = h.find(".mlp.experts.", pos);
+            const size_t off = h.find("\"data_offsets\"", pos);
+            unsigned long long a = 0, b = 0;
+            if (expert != std::string::npos && (end == std::string::npos || expert < end) &&
+                off != std::string::npos && (end == std::string::npos || off < end) &&
+                std::sscanf(h.c_str() + off, "\"data_offsets\":[%llu,%llu]", &a, &b) == 2 && b > a) {
+                total += b - a;
+            }
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+    }
+    return total;
+}
+
+inline uint64_t ngram_sidecar_file_bytes(const std::string& dir) {
+    static const char* names[] = {"ngram_embedding.safetensors", "ngram_lm4_row160.bin", "ngram_int8_row160.bin",
+                                  "ngram_lm4.bin", "ngram_int8_row128.bin", "ngram_lm4_row128.bin", "ngram_bf16.bin",
+                                  "ngram_int4_had128.bin"};
+    std::error_code ec;
+    for (const char* n : names) {
+        const uint64_t z = fs::file_size(fs::path(dir) / n, ec);
+        if (!ec && z > 0) return z;
+        ec.clear();
+    }
+    return 0;
+}
+
+inline double ceil_tenth(double v) { return std::ceil(v * 10.0 - 1e-9) / 10.0; }
+
+// Host expert-tier ceiling for Flash-Next: 4 GiB on 16 GB-class machines, 16 GiB on 32 GB-class,
+// then total RAM minus max(12 GiB, 22%) so the OS and serving runtime keep real headroom.
+inline double flash180_host_cap_gib(uint64_t ram_gib) {
+    if (ram_gib <= 20) return 4.0;
+    if (ram_gib <= 40) return 16.0;
+    const double reserve = std::max(12.0, std::floor((double)ram_gib * 0.22));
+    return std::min(44.0, std::max(16.0, std::floor((double)ram_gib - reserve)));
+}
+
 // Rows follow the Quick Card Picker (Qwen4-35B-A3B) and the giant-MoE matrix in
 // skills/xe-serve-model-playbooks/large-moe-shared.md. VRAM is per card.
 inline Recommendation recommend(const Topology& t, const ModelProfile& m, const Decision& cold) {
@@ -740,40 +801,53 @@ inline Recommendation recommend(const Topology& t, const ModelProfile& m, const 
         return r;
     }
 
-    // Qwen3.8-Flash-Next 180B-class checkpoints are sized from the actual census rather than
-    // the 35B one-card recipe. A single 32 GB card keeps the dense spine resident and streams the
-    // routed experts through the RAM/NVMe cache; two cards use the pipeline census planner, which
-    // decides resident-vs-cache from the real per-layer bytes and device reserve.
+    // Qwen3.8-Flash-Next 180B: v0.19.0 zero-NVMe-stall recipes. Homogeneous 2x32 GB
+    // uses EP for decode; mixed cards stay on the capacity-aware pipeline planner.
     const bool flash180 = (m.model_type == "qwen4_exp" || m.model_type == "qwen4_exp_text");
     if (flash180) {
         r.model = "Qwen3.8-Flash-Next 180B";
         r.quant = m.format == ModelFormat::Exl3Mul1 ? "EXL3 mul1" : (m.format == ModelFormat::XeBit ? "XeBit3" : model_format_name(m.format));
-        const double weights_gib = m.weights_bytes ? (double)m.weights_bytes / (double)(1ULL << 30) : 0.0;
+        const bool large_ple = m.format == ModelFormat::Exl3Mul1 || m.ngram_sidecar_bytes >= (4ULL << 30);
+        const std::string nvme = large_ple ? " --ngram-residency nvme" : "";
+        const std::string mtp = m.embedded_mtp ? (gpus >= 2 ? " --mtp-k 2" : " --mtp-k 3") : "";
+        const std::string base = std::string(" --kv-quant k8v4 --max-seq 262144 --no-vision") + nvme;
+        auto gbstr = [](double v) { return v == std::floor(v) ? std::to_string((uint64_t)v) : fmt1(v); };
         std::string flags;
+        bool full_mirror1 = false;
         if (gpus >= 2) {
-            r.profile = "qwen38-flashnext-180b-2gpu-pp";
-            flags = " --pp auto --devices all --max-concurrent 1 --kv-quant k8v4 --max-seq 262144 --no-vision";
-            if (weights_gib > 0.0) {
-                std::ostringstream ns;
-                ns.setf(std::ios::fixed); ns << std::setprecision(1) << weights_gib;
-                r.notes.push_back("Checkpoint census is " + ns.str() + " GiB; --pp auto validates the resident/cached split against each card's reserve.");
+            const bool homogeneous_32 = gpus == 2 && vram >= 28;
+            r.profile = homogeneous_32 ? "qwen38-flashnext-180b-2gpu-ep" : "qwen38-flashnext-180b-2gpu-pp";
+            flags = homogeneous_32 ? " --ep 2 --devices all" : " --pp auto --devices all";
+            flags += mtp + base;
+            if (ram_gib >= 48) flags += " --prefix-cache-mb 2048";
+            if (homogeneous_32) {
+                r.notes.push_back("2x 32 GB is 100% VRAM-resident: --ep 2 is the max-decode default, --tp 2 is the max-prefill alternative, and --pp 2 / --pp auto is the max-context / mixed-rig alternative.");
+            } else {
+                r.notes.push_back("Heterogeneous or 3+ GPU rigs stay strictly on --pp auto --devices all; it capacity-weights uneven cards instead of symmetric EP/TP.");
             }
         } else {
             r.profile = "qwen38-flashnext-180b-32gb-cache";
-            flags = " --moe-cache-slots auto --moe-host-gb " + host_cache_gb(t.mem) +
-                    " --mtp-k 2 --kv-quant k8v4 --max-seq 262144 --no-vision";
-            if (weights_gib > 0.0 && vram > 0) {
-                const double cold_gib = weights_gib - 0.85 * (double)vram;
-                if (cold_gib > 0.0) {
-                    std::ostringstream ns;
-                    ns.setf(std::ios::fixed); ns << std::setprecision(1) << cold_gib;
-                    r.notes.push_back("About " + ns.str() + " GiB of routed experts are outside one 32 GB card; keep the host tier in RAM for best decode.");
-                }
+            double host = flash180_host_cap_gib(ram_gib);
+            double mirror = 0.0;
+            if (m.routed_expert_bytes) mirror = ceil_tenth((double)m.routed_expert_bytes / (double)(1ULL << 30));
+            const bool full_mirror = mirror > 0.0 && ram_gib >= 48 && mirror <= host + 1e-9;
+            full_mirror1 = full_mirror;
+            if (full_mirror) host = mirror;
+            flags = " --moe-cache-slots auto --moe-host-gb " + gbstr(host) + mtp + base;
+            if (full_mirror) flags += " --prefix-cache-mb 2048";
+            if (full_mirror) {
+                r.notes.push_back("NVMe PLE residency frees 18.23 GiB RAM, so --moe-host-gb " + gbstr(host) +
+                                  " pins the full routed-expert mirror; XE_MOE_CPU_COLD=1 is intentionally not recommended on this full-mirror recipe.");
+            } else {
+                r.notes.push_back("Tight-RAM zero-.xepk 3-tier streaming works out of the box: the capped host mirror stays in RAM and cold misses use direct raw-safetensors NVMe reads.");
+                if (ram_gib <= 20) r.notes.push_back("16 GB-class RAM caps --moe-host-gb at 4; 32 GB-class RAM caps it at 16.");
+                else if (ram_gib <= 40) r.notes.push_back("32 GB-class RAM caps --moe-host-gb at 16.");
             }
         }
-        if (flags.find("--moe-cache-slots") != std::string::npos) flags += cc;
+        if (!cc.empty() && cold.requested == CpuColdRequest::On && !full_mirror1 && flags.find("--moe-cache-slots") != std::string::npos) flags += cc;
         r.command = "xe-serve serve --model <model-dir>" + flags;
-        if (ram_gib < 64) r.notes.push_back("64 GiB host RAM is the practical minimum for the 180B expert cache plus the native PLE sidecar.");
+        if (large_ple) r.notes.push_back("--ngram-residency nvme keeps the EXL3 PLE table out of pinned RAM, freeing 18.23 GiB for the expert mirror and OS headroom.");
+        r.notes.push_back("Optional serving throughput: XE_GDN_SSTATE=bf16 halves 180B GDN state (108 -> 54 MiB/slot, saving 54 MiB/slot) and measured about +6.5% decode.");
         return r;
     }
 

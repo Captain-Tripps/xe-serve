@@ -9184,11 +9184,13 @@ static void print_usage() {
         "                                --moe-cache-slots (per stage), --kv-quant int8|int4, the prefix cache and --max-concurrent. Qwen4 rejects\n"
         "                                --tp > 1, --loop, --dflash and --mtp-k > 0. Default split balances resident bytes (non-expert bytes with the cache on).\n"
         "  --pp-split a[,b..]            First layer of stages 1..N-1 (N-1 increasing indices) instead of the balanced split.\n"
-        "  --ep N                        DeepSeek-V4.1 / GLM-5.3 / NemoChonk only: pure expert parallelism, N = 1|2 (default 1; env XE_DSV41_EP,\n"
+        "  --ep N                        DeepSeek-V4.1 / GLM-5.3 / NemoChonk / Qwen4 MoE: pure expert parallelism, N = 1|2 (default 1; env XE_DSV41_EP,\n"
         "                                or XE_GLM5_EP for GLM-5.3). --ep 2 runs the full layer stack on 2 GPUs (--devices csv of 2, or\n"
         "                                strongest 2 visible by default), each owning routed experts e%%2==rank with no expert duplication in\n"
         "                                VRAM/RAM, and all-reduces the routed MoE partial over P2P each layer. MTP (DSpark /\n"
-        "                                GLM-5.3 layer-N NextN) runs on rank 0. Rejects --pp > 1, --pp-split, --tp > 1 and --device.\n"
+        "                                GLM-5.3 layer-N NextN) runs on rank 0. Rejects --pp > 1, --pp-split, --tp > 1 and --device;\n"
+        "                                Qwen4 MoE also rejects --moe-cache-slots, --loop, --lora, --dflash, --solospec,\n"
+        "                                external --mtp-weights and --max-concurrent > 1.\n"
         "  --pp auto                     Zero-config topology for the pipeline families, picked from each GPU's real VRAM and bandwidth\n"
         "                                (the candidates are --devices, default all visible supported GPUs). Qwen4 MoE chooses pp 1 when the model fits\n"
         "                                one GPU; else the fewest GPUs that hold it resident, split in proportion to usable VRAM (a 30.3 GiB and a\n"
@@ -9644,7 +9646,7 @@ static int run_main(int argc, char** original_argv) {
     bool pp_set = false;        // --pp was given
     bool pp_auto = false;       // --pp auto (or --devices all without --pp/--tp): the planner picks pp, the split and the expert cache
     std::string pp_split_arg;   // --pp-split a[,b..]: first layer of stages 1..pp-1; empty = balance resident bytes
-    std::string ep_arg;         // --ep N (DeepSeek-V4.1 pure expert parallelism, 1|2); env XE_DSV41_EP
+    std::string ep_arg;         // --ep N (pure expert parallelism, 1|2); env XE_DSV41_EP
     int ep_size = 1;
     std::vector<std::string> engram_dirs;        // deepseek_v41: --engram-dir (repeatable)
     std::string engram_format_arg = "auto";      // deepseek_v41: --engram-format auto|fp8|lm4

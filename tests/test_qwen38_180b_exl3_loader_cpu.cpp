@@ -187,17 +187,20 @@ int main() {
         ModelProfile m;
         m.model_type = "qwen4_exp"; m.format = f; m.moe = true; m.expert_offload = true;
         m.weights_bytes = (uint64_t)(gib * (double)(1ULL << 30));
+        m.routed_expert_bytes = 37906317312ULL;
+        m.ngram_sidecar_bytes = 19840121896ULL;
+        m.embedded_mtp = true;
         return m;
     };
     const Decision cold{};
     const Recommendation ex1 = recommend(topo180(1), prof180(ModelFormat::Exl3Mul1, 41.55), cold);
     CHECK(ex1.profile == "qwen38-flashnext-180b-32gb-cache");
-    CHECK(ex1.command.find("--moe-cache-slots auto") != std::string::npos && ex1.command.find("--moe-host-gb 40") != std::string::npos);
+    CHECK(ex1.command.find("--moe-cache-slots auto") != std::string::npos && ex1.command.find("--moe-host-gb 35.4") != std::string::npos);
     const Recommendation xb1 = recommend(topo180(1), prof180(ModelFormat::XeBit, 52.33), cold);
     CHECK(xb1.profile == ex1.profile && xb1.quant == "XeBit3");
     const Recommendation ex2 = recommend(topo180(2), prof180(ModelFormat::Exl3Mul1, 41.55), cold);
-    CHECK(ex2.profile == "qwen38-flashnext-180b-2gpu-pp" && ex2.command.find("--pp auto --devices all") != std::string::npos);
-    CHECK(ex2.command.find("--moe-cache-slots") == std::string::npos);
+    CHECK(ex2.profile == "qwen38-flashnext-180b-2gpu-ep" && ex2.command.find("--ep 2 --devices all") != std::string::npos);
+    CHECK(ex2.command.find("--pp auto") == std::string::npos && ex2.command.find("--moe-cache-slots") == std::string::npos);
 
     std::printf("qwen38-180b-exl3-loader-cpu: PASS %d checks, FAIL %d\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

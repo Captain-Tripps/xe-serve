@@ -835,6 +835,11 @@ inline hwpolicy::ModelProfile load_model_profile(const std::string& dir, const h
     for (const auto& ent : fs::directory_iterator(dir, ec)) {
         if (ent.path().extension() == ".safetensors") m.weights_bytes += fs::file_size(ent.path(), ec);
     }
+    m.routed_expert_bytes = hwpolicy::scan_safetensors_expert_bytes(dir); m.ngram_sidecar_bytes = hwpolicy::ngram_sidecar_file_bytes(dir);
+    const auto has_mtp = [](const JsonVal& v) {
+        return v.type == JsonVal::Object && (v.has("mtp") || (v.has("mtp_num_hidden_layers") && v.at("mtp_num_hidden_layers").as_int() > 0));
+    };
+    m.embedded_mtp = has_mtp(cfg) || (cfg.has("text_config") && has_mtp(cfg.at("text_config")));
     const uint64_t vram_total = gpu.vram_bytes * static_cast<uint64_t>(std::max(0, gpu.count));
     const uint64_t usable = vram_total / 100ULL * 85ULL;   // keep ~15% of VRAM for KV, scratch and activations
     if (m.moe && vram_total > 0 && m.weights_bytes > usable) {
