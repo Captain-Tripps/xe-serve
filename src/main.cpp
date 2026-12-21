@@ -7754,7 +7754,9 @@ public:
         using DraftFn = std::function<bool(const xe2::NemoChonkTopKRow&, int32_t&)>;
         // Next token of this request, computed together with the other writers' next tokens. With `draft` and room in the
         // step, out[1] is the row after the drafted token; returns the number of drafts (0 or 1).
-        int step(const std::vector<int32_t>& hist, int pos, const DraftFn* draft, std::array<xe2::NemoChonkTopKRow, 2>& out) {
+        int step(const std::vector<int32_t>& hist, int pos, const DraftFn* draft, std::array<xe2::NemoChonkTopKRow, 2>& out,
+                 const xe2::SamplingParams* sp = nullptr, xe2::Sampler* sampler = nullptr, bool want_nucleus = false,
+                 int* picked_tok = nullptr) {
             std::unique_lock<std::mutex> lk(p_.mu_);
             let_go_locked();
             StepReq rq;
@@ -7762,6 +7764,9 @@ public:
             rq.pos = pos;
             rq.hist = &hist;
             rq.draft = draft;
+            rq.sp = sp;
+            rq.sampler = sampler;
+            rq.want_nucleus = want_nucleus;
             rq.keep = keep_;
             keep_ = -1;
             p_.pending_.push_back(&rq);
@@ -7781,6 +7786,7 @@ public:
             }
             if (rq.error) std::rethrow_exception(rq.error);
             out = rq.out;
+            if (picked_tok && rq.has_picked) *picked_tok = rq.picked_tok;
             return rq.drafts;
         }
         bool cancelled() const { return cancelled_; }
@@ -7823,6 +7829,11 @@ private:
         int32_t drafted = 0;
         const std::vector<int32_t>* hist = nullptr;
         const Turn::DraftFn* draft = nullptr;
+        const xe2::SamplingParams* sp = nullptr;
+        xe2::Sampler* sampler = nullptr;
+        bool want_nucleus = false;
+        bool has_picked = false;
+        int picked_tok = 0;
         std::array<xe2::NemoChonkTopKRow, 2> out;
         std::exception_ptr error;
         bool done = false;
@@ -7860,6 +7871,39 @@ private:
             }
             pipe_.forward_slots_topk(rows, out);
             if (out.size() != rows.size()) throw std::logic_error("nemochonk: shared step returned the wrong number of rows");
+            bool any_nucleus = false;
+            std::vector<float> nuc_temps(rows.size(), 0.0f);
+            std::vector<size_t> req_row0(reqs.size(), 0);
+            size_t rpos = 0;
+            for (size_t i = 0; i < reqs.size(); ++i) {
+                req_row0[i] = rpos;
+                if (reqs[i]->want_nucleus && reqs[i]->drafts == 0 && reqs[i]->sp && reqs[i]->sampler) {
+                    nuc_temps[rpos] = reqs[i]->sp->temperature;
+                    any_nucleus = true;
+                }
+                rpos += (size_t)(1 + reqs[i]->drafts);
+            }
+            if (any_nucleus) {
+                std::vector<xe2::NemoChonkTop64MassRow> mass_rows(rows.size());
+                pipe_.read_top64_and_mass_rows((int)rows.size(), nuc_temps.data(), mass_rows.data());
+                const int vocab = pipe_.config().vocab_size;
+                std::vector<float> full_row;
+                for (size_t i = 0; i < reqs.size(); ++i) {
+                    StepReq* rq = reqs[i];
+                    if (!(rq->want_nucleus && rq->drafts == 0 && rq->sp && rq->sampler)) continue;
+                    const auto& mr = mass_rows[req_row0[i]];
+                    int tok = -1;
+                    const bool ok = mr.is_tp2
+                        ? rq->sampler->sample_nucleus_from_tp2_topk(mr.s0, mr.v0, mr.s1, mr.v1, *rq->sp, tok)
+                        : rq->sampler->sample_nucleus_from_topk(mr.s0, mr.v0, *rq->sp, tok);
+                    if (!ok) {
+                        pipe_.read_last_logits_row((int)req_row0[i], full_row);
+                        tok = rq->sampler->sample_one(full_row.data(), vocab, *rq->sp);
+                    }
+                    rq->picked_tok = tok;
+                    rq->has_picked = true;
+                }
+            }
         } catch (...) {
             error = std::current_exception();
         }
@@ -8081,8 +8125,10 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         const float thresh = std::max(cutoff, mx + sp.temperature * std::log(sp.min_p));
         return row.tail_bound < thresh;
     };
+    const bool gpu_nucleus = do_sample && !io.structured && !io.thinking_budget &&
+                             xe2::Sampler::nucleus_from_topk_ok(sp) && sp.min_p == 0.0f;
     const bool shares_steps = turn && (gpu_topk_eligible ? (sp.top_k > 0 && sp.top_k <= xe2::NemoChonkTopKRow::kShardK)
-                                                         : (!do_sample && !io.thinking_budget));
+                                                         : (gpu_nucleus || (!do_sample && !io.thinking_budget)));
     if (shares_steps) turn->start_writing();
     bool shared_round = false;  // this round computes its token together with other requests
     auto start_round = [&] {
@@ -8091,13 +8137,23 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     };
     std::array<xe2::NemoChonkTopKRow, 2> shared_rows;
     int shared_pos = -1;  // position whose shared step already ran, together with its draft
+    int shared_picked = -1;
+    bool shared_has_picked = false;
     auto pick_shared = [&](const xe2::NemoChonkTopKRow& row) {
         return do_sample ? sampler.sample_from_topk(row.val, row.idx, row.count, sp) : row.idx[0];
     };
     // Step for the last token of `hist`, which stands at position `at`.
     auto shared_token = [&](const std::vector<int32_t>& hist, int at) {
-        if (shared_pos != at) turn->step(hist, at, nullptr, shared_rows);
+        if (shared_pos != at) {
+            int p = -1;
+            turn->step(hist, at, nullptr, shared_rows, &sp, &sampler, gpu_nucleus, &p);
+            if (gpu_nucleus) return p;
+        }
         shared_pos = -1;
+        if (gpu_nucleus && shared_has_picked) {
+            shared_has_picked = false;
+            return shared_picked;
+        }
         return pick_shared(shared_rows[0]);
     };
     const float draft_conf = [] {
@@ -8107,6 +8163,12 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     // Draft and shared step in one go: the rows wait in shared_rows for the verify that follows.
     auto shared_propose = [&](const std::vector<int32_t>& hist, int at, std::vector<int32_t>& out_d,
                               std::vector<std::vector<int>>* q_ids, std::vector<std::vector<float>>* q_probs) {
+        if (gpu_nucleus) {
+            turn->step(hist, at, nullptr, shared_rows, &sp, &sampler, true, &shared_picked);
+            shared_pos = at;
+            shared_has_picked = true;
+            return 0;
+        }
         std::vector<int> ids;
         std::vector<float> probs;
         const NemoChonkSlotPool::Turn::DraftFn draft = [&](const xe2::NemoChonkTopKRow& row, int32_t& t) {
@@ -8129,11 +8191,25 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         };
         const int n = turn->step(hist, at, draft_conf <= 1.0f ? &keep : nullptr, shared_rows);  // above 1: no drafts
         shared_pos = at;
+        shared_has_picked = false;
         if (n == 0) return 0;
         out_d.push_back(drafted);
         if (q_ids) q_ids->push_back(std::move(ids));
         if (q_probs) q_probs->push_back(std::move(probs));
         return 1;
+    };
+    auto sample_gpu_nucleus_row = [&](std::vector<float>& full_row) -> int {
+        xe2::NemoChonkTop64MassRow mr;
+        pipe.read_top64_and_mass_rows(1, &sp.temperature, &mr);
+        int picked = -1;
+        const bool ok = mr.is_tp2
+            ? sampler.sample_nucleus_from_tp2_topk(mr.s0, mr.v0, mr.s1, mr.v1, sp, picked)
+            : sampler.sample_nucleus_from_topk(mr.s0, mr.v0, sp, picked);
+        if (!ok) {
+            pipe.read_last_logits_row(0, full_row);
+            picked = sampler.sample_one(full_row.data(), vocab, sp);
+        }
+        return picked;
     };
     if (spec_on) {
         struct Target {
@@ -8276,6 +8352,30 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                         }
                     }
                 };
+            } else if (gpu_nucleus) {
+                cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int p, int k_req,
+                                           std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
+                                           std::vector<std::vector<float>>& q_probs) {
+                    if (shared_round) return shared_propose(hist, p, out_d, &q_ids, &q_probs);
+                    auto sample_fn = [&](const float* row, int v, std::vector<int>& ids, std::vector<float>& probs) {
+                        return sampler.sample_with_probs(row, v, sp, ids, probs);
+                    };
+                    return pipe.mtp_propose_sampled(hist, p, k_req, sample_fn, out_d, q_ids, q_probs);
+                };
+                cfg.serial_sample_fast = [&](const std::vector<int32_t>& t, int at) -> int {
+                    if (shared_round) {
+                        const int next = shared_token(t, at);
+                        kv_tokens.resize((size_t)at);
+                        kv_tokens.push_back((int)t[0]);
+                        return next;
+                    }
+                    std::vector<xe2::NemoChonkTopKRow> rows;
+                    pipe.forward_topk(t, at, false, rows);
+                    kv_tokens.resize((size_t)at);
+                    for (int32_t id : t) kv_tokens.push_back((int)id);
+                    std::vector<float> full_row;
+                    return sample_gpu_nucleus_row(full_row);
+                };
             } else {
                 cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int p, int k_req,
                                            std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
@@ -8311,6 +8411,10 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                     pipe.read_last_logits_row(0, logits);
                     tok = sampler.sample_one(logits.data(), vocab, sp);
                 }
+            } else if (gpu_nucleus) {
+                pipe.forward_topk({(int32_t)tok}, pos, false, tk_rows);
+                kv_tokens.push_back(prev);
+                tok = sample_gpu_nucleus_row(logits);
             } else {
                 tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
                 kv_tokens.push_back(prev);
@@ -8343,7 +8447,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         xe2::core::xe_print_decode_header(timing, steps);
         xe2::core::xe_print_guard_note(io.guard_stop());
         std::printf("\n");
-        if (spec_on) {
+    if (spec_on) {
             const std::string summary = xe2::glm5_spec_summary(plan, spec_stats, pipe.mtp_stats());
             std::fputs(summary.c_str(), stdout);
         }
@@ -8919,7 +9023,7 @@ static int run_glm5_session(xe2::Glm5NextPipeline& pipe,
         xe2::core::xe_print_decode_header(timing, steps);
         xe2::core::xe_print_guard_note(io.guard_stop());
         std::printf("\n");
-        if (spec_on) {
+    if (spec_on) {
             const std::string summary = xe2::glm5_spec_summary(plan, spec_stats, plan.mtp_k > 0 ? pipe.mtp_stats() : std::string());
             std::fputs(summary.c_str(), stdout);
         }
