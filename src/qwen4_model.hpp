@@ -16,6 +16,7 @@
 #include "qwen4_idx_rows.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "qwen4_exl3.hpp"
+#include "qwen4_exl3_lm_plan.hpp"
 #include "qwen4_kv_layout.hpp"
 #include "qwen4_mlp_geometry.hpp"
 #include "qwen4_moe_cpu_cold.hpp"
@@ -611,6 +612,15 @@ public:
     int exl3_pack_init_fd_ = -1;      // temporary read fd into XEPK v1 backing file during init_moe_cache() only
     std::vector<Exl3PackLayerDesc> exl3_pack_init_layers_;
     std::vector<std::array<size_t, kExl3MoeTensorsPerLayer>> exl3_pack_init_sub_off_;
+    // Direct raw-safetensors + GPU-side cold EXL3 repack (default ON when !full_mirror; rollback: XE_EXL3_USE_XEPK=1).
+    bool exl3_raw_repack_ = false;
+    ze_module_handle_t mod_dsv41_repack_ = nullptr; ze_kernel_handle_t k_dsv41_repack_ = nullptr;
+    std::vector<Exl3MoeExpertLayout> exl3_raw_layouts_; std::vector<std::vector<Q4Exl3RawExpertDesc>> exl3_raw_descs_;
+    std::vector<std::vector<const uint8_t*>> exl3_raw_init_ptrs_; // valid only inside init_moe_cache()
+    void *d_exl3_raw_stage_ = nullptr, *d_exl3_repack_stage_ = nullptr;
+    size_t exl3_raw_slot_bytes_ = 0, exl3_raw_stage_bytes_ = 0, exl3_repack_stage_bytes_ = 0;
+    int exl3_raw_stage_slots_ = 0, exl3_raw_lanes_ = 0, moe_raw_pending_layer_ = -1, moe_raw_pending_lane_ = 0;
+    std::vector<MoeLoad> moe_raw_pending_loads_;
 
     // Kernels from qwen4_ops.cl
     ze_kernel_handle_t k_embed_rep4_ = nullptr;
@@ -1821,6 +1831,7 @@ private:
     void moe_cpu_cold_finish(void* out, int M, int H);
     void moe_cpu_cold_release_holds_noexcept() noexcept;
     void moe_cache_flush_deferred_loads();
+    void moe_repack_raw_loads(MoeClass& mc, int layer, const std::vector<MoeLoad>& loads, int lane, size_t offset = 0, size_t count = SIZE_MAX);
     void moe_cache_wait_loads();
     void check_not_poisoned() const;
     void moe_cache_rollback_on_error() noexcept;
@@ -1828,12 +1839,13 @@ private:
     void recover_multi_slot_on_error() noexcept;
     void moe_cache_begin_forward(const Q4LayerWeights& lw, int M);
     void moe_cache_issue_one_load(MoeClass& mc, const MoeLoad& ld, size_t load_idx, bool via_bcs, bool prefill,
-                                  ze_event_handle_t signal, const uint8_t* const* src_tbl);
+                                  ze_event_handle_t signal, const uint8_t* const* src_tbl, int raw_lane = 0);
     void moe_cache_issue_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool via_bcs, bool prefill, ze_event_handle_t signal,
-                               const uint8_t* const* src_tbl = nullptr);
+                               const uint8_t* const* src_tbl = nullptr, int raw_lane = 0);
     void moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<MoeLoad>& loads, bool signal_last = true);
     void moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const std::vector<MoeLoad>& loads, int wave_idx, int fence,
-                                     bool via_bcs, const std::vector<uint8_t>& warm_admit, int last_ring_wave[2]);
+                                     bool via_bcs, const std::vector<uint8_t>& warm_admit, int last_ring_wave[2],
+                                     int last_raw_wave[2] = nullptr);
     void moe_build_classes(const std::vector<std::vector<int>>& groups, const std::vector<int>& slots, bool global, bool rrip);
     void moe_kv_lend_init();
     void moe_kv_lend_grow();
@@ -2385,15 +2397,9 @@ public:
     void forward_batch(const int* tok_ids, const int* positions, int M, int* out_next_tokens,
                        bool compute_lm_head = true, float* dump_last_logits = nullptr, bool is_verify = false,
                        bool compute_topk = true);
-    void prefill_chunk_layer_slice(const int* tok_ids, const int* positions, int M,
-                                   int layer_start, int layer_stop,
-                                   int* out_next_tokens, bool compute_lm_head = true,
-                                   float* dump_last_logits = nullptr,
-                                   bool compute_topk = true) {
-        if (layer_start == 0 && layer_stop == cfg_.num_layers) {
-            forward_batch(tok_ids, positions, M, out_next_tokens, compute_lm_head, dump_last_logits, false, compute_topk);
-            return;
-        }
+    void prefill_chunk_layer_slice(const int* tok_ids, const int* positions, int M, int layer_start, int layer_stop,
+                                   int* out_next_tokens, bool compute_lm_head = true, float* dump_last_logits = nullptr, bool compute_topk = true) {
+        if (layer_start == 0 && layer_stop == cfg_.num_layers) { forward_batch(tok_ids, positions, M, out_next_tokens, compute_lm_head, dump_last_logits, false, compute_topk); return; }
         throw std::runtime_error("Fail-closed: prefill_chunk_layer_slice is not supported with --pp");
     }
     void abort_prefill_layer_slice() noexcept {}
@@ -2401,24 +2407,15 @@ public:
     void set_next_prefill_hint(const int*, int, int, int) {}
     int forward_prefill_layer_major(const int*, int, int, int, int*, bool, float*, bool = false,
                                     const std::function<bool()>& = nullptr, bool = false) { return 0; }
-    // Speculative decoding (MTP / DFlash) needs the embedding on the first stage and the pre-mixer residual on the last:
-    // not available across a pipeline. The stage engines load without the MTP layer, so cfg_.has_mtp is false.
-    void commit_verify(const int*, int, int, bool = false, int = 0) {
-        throw std::runtime_error("Fail-closed: speculative verify/commit is not supported with --pp");
-    }
-    void commit_verify_batch(const Qwen4Engine::CommitSlot*, int, bool = false) {
-        throw std::runtime_error("Fail-closed: speculative verify/commit is not supported with --pp");
-    }
+    // Speculative decoding (MTP / DFlash) is unavailable across a pipeline; stage engines load without MTP.
+    void commit_verify(const int*, int, int, bool = false, int = 0) { throw std::runtime_error("Fail-closed: speculative verify/commit is not supported with --pp"); }
+    void commit_verify_batch(const Qwen4Engine::CommitSlot*, int, bool = false) { throw std::runtime_error("Fail-closed: speculative verify/commit is not supported with --pp"); }
     void drain_deferred() {}
     bool kv_asym() const { return ranks_.front()->kv_asym(); }
     bool mtp_batch_draft_enabled() const { return false; }
     int mtp_draft_vocab() const { return cfg_.vocab_size; }
-    void mtp_forward(const int*, const int*, int, bool, int*, bool = true, bool = true) {
-        throw std::runtime_error("Fail-closed: MTP is not supported with --pp");
-    }
-    void mtp_forward_slots(const Qwen4Engine::MtpSlotRequest*, int, bool, int*, bool = true) {
-        throw std::runtime_error("Fail-closed: MTP is not supported with --pp");
-    }
+    void mtp_forward(const int*, const int*, int, bool, int*, bool = true, bool = true) { throw std::runtime_error("Fail-closed: MTP is not supported with --pp"); }
+    void mtp_forward_slots(const Qwen4Engine::MtpSlotRequest*, int, bool, int*, bool = true) { throw std::runtime_error("Fail-closed: MTP is not supported with --pp"); }
     void read_topk_logits(int M, int K, float* out_vals, int* out_idxs) { ranks_.back()->read_topk_logits(M, K, out_vals, out_idxs); }
     int read_mtp_logits(float*, int = 1) { throw std::runtime_error("MTP is not supported with --pp"); }
     void read_all_logits(float* dst, int rows) { ranks_.back()->read_all_logits(dst, rows); }
