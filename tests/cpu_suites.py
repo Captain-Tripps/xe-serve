@@ -119,6 +119,8 @@ SUITES = [
     cpp("test_qwen4_dflash2_tp_cpu"),
     cpp("test_qwen4_exl3_cpu", flags=PTHREAD),
     cpp("test_qwen4_exl3_pp_census_cpu"),
+    cpp("test_qwen4_exl3_ple_iouring_cpu", srcs=["src/safetensors.cpp"],
+        opt=["-O3", "-Wall", "-Wextra", "-Werror"], flags=CPU_ONLY + ["-ffp-contract=off", "-pthread"]),
     cpp("test_qwen38_180b_exl3_loader_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_qwen4_idx_rows_cpu"),
     cpp("test_qwen4_launch_fusion_cpu"),

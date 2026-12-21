@@ -3128,23 +3128,23 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     }
     const bool ng_exl3 = Qwen4PleTable::is_exl3_sidecar(ng_p);
     if (tp_rank_ == 0 && pp_front()) {
-        if (ng_exl3) {
-            ngram_table_.load_exl3_sidecar(ng_p, cfg_.eos_token_id);
-        } else {
-            // The routed-expert mirror competes with the n-gram table for host RAM. The experts move MBs per miss, the table moves
-            // 130 B rows (and runs from NVMe on 8-16 GB hosts), so with the cache on `auto` keeps the table in RAM only when both fit.
-            size_t ngram_ram_reserve = 0;
-            if (moe_opt_.enabled) {
-                uint64_t routed = 0;
-                for (const auto& kv : st.tensors()) {
-                    if (kv.first.find(".mlp.experts.") != std::string::npos) routed += kv.second.nbytes;
-                }
-                ngram_ram_reserve = (size_t)(routed + (4ULL << 30));
+        // The routed-expert mirror competes with the n-gram table for host RAM. The experts move MBs per miss, the table moves
+        // 62-130 B rows (and runs from NVMe with coalesced io_uring + LRU on tight hosts), so with the cache on `auto` keeps the table in RAM only when both fit.
+        size_t ngram_ram_reserve = 0;
+        if (moe_opt_.enabled) {
+            uint64_t routed = 0;
+            for (const auto& kv : st.tensors()) {
+                if (kv.first.find(".mlp.experts.") != std::string::npos) routed += kv.second.nbytes;
             }
+            ngram_ram_reserve = (size_t)(routed + (4ULL << 30));
+        }
+        if (ng_exl3) {
+            ngram_table_.load_exl3_sidecar(ng_p, cfg_.eos_token_id, "", ngram_ram_reserve);
+        } else {
             ngram_table_.load_flat(ng_p, /*require_mlock=*/true, "", 256, ngram_ram_reserve);
         }
     } else if (ng_exl3) {
-        ngram_table_.load_exl3_sidecar(ng_p, cfg_.eos_token_id);
+        ngram_table_.load_exl3_sidecar(ng_p, cfg_.eos_token_id, "nvme", 0, 0);
     } else {
         const auto geo = Qwen4NgramTable::peek_geometry(ng_p);
         ngram_table_.close();
