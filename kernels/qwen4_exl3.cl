@@ -2421,11 +2421,68 @@ kernel void exl3_pair_rot_asum(
     }
 }
 
-// Single-pass wave-filling EXL3 b8 (4.0 bpw) dense decode/verify for 1 projection (N1=0) or 2 paired
-// projections (N1>0), M=1..16. Hoists Asum[2, M] out of the K-loop, sequentializes B0/B1 DPAS tiles to
-// cut live register pressure inside 128 GRFs, and drops half-block 8r16x1c prefetches.
-// When cat_out != 0, Out0 and Out1 share row pitch N0 + N1 (concatenated output, zero d2d_2d copies).
-// Strictly M-invariant (ndiff = 0). Grid: ((N0 + N1) / 128, 1, 1), Local: (512, 1, 1).
+#define EXL3_ASUM_PART_STRIDE 64
+
+static inline float exl3_sum_asum_parts(global const float* p, int n_part, int lane) {
+    float s = 0.0f;
+    for (int i = lane; i < n_part; i += 16) s += p[i];
+    return sub_group_reduce_add(s);
+}
+
+// Multi-WG input rotation + per-WG partial row sum Asum_part[(z * M + m) * 64 + p] for n_proj in {1, 2, 3}.
+// 1 subgroup per WG (zero SLM, zero barrier): spreads K=6144 (48 blocks) across the GPU instead of 1 Xe-core.
+// Fixed (n_part, blk, j, lane) reduction order independent of M -> 0-ULP M-invariant (ndiff = 0).
+// Grid: (n_part, M, n_proj) with 1 <= n_part <= 64; Local: (16, 1, 1).
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16, 1, 1)))
+kernel void exl3_pair_rot_asum_mwg(
+    global const ushort* restrict X_bf16,
+    global const half*   restrict Suh0,
+    global const half*   restrict Suh1,
+    global const half*   restrict Suh2,
+    global half*         restrict A_f16,
+    global float*        restrict Asum_part,
+    const int M, const int K
+) {
+    const int p      = (int)get_group_id(0);
+    const int n_part = (int)get_num_groups(0);
+    const int m      = (int)get_group_id(1);
+    const int z      = (int)get_group_id(2);
+    const int lane   = (int)get_sub_group_local_id();
+    if (m >= M) return;
+    const int n_blk = K >> 7;
+    global const ushort* xp = X_bf16 + (long)m * K;
+    global const half*   sp = (z == 0) ? Suh0 : ((z == 1) ? Suh1 : Suh2);
+    global half*         op = A_f16 + ((long)z * M + m) * K;
+    float sg_sum = 0.0f;
+    for (int blk = p; blk < n_blk; blk += n_part) {
+        const int k0 = blk * 128;
+        const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(sp + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+        }
+        exl3_fwht128_sg16(v, lane);
+        ushort8 out_h;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const ushort hb = as_ushort((half)v[j]);
+            out_h[j] = hb;
+            sg_sum += exl3_f16_bits_to_f32(hb);
+        }
+        intel_sub_group_block_write_us8((global ushort*)(op + k0), out_h);
+    }
+    sg_sum = sub_group_reduce_add(sg_sum);
+    if (lane == 0) Asum_part[((long)z * M + m) * EXL3_ASUM_PART_STRIDE + p] = sg_sum;
+}
+
+// Single-pass wave-filling EXL3 b8 (4.0 bpw) dense decode/verify for 1, 2, or 3 projections
+// (N1=0/N2=0 for 1-part, N2=0 for 2-part, N2>0 for 3-part), M=1..16. Hoists Asum_part[3, M, 64] out of
+// the K-loop, sequentializes B0/B1 DPAS tiles inside 128 GRFs, and drops half-block 8r16x1c prefetches.
+// When cat_out != 0, Out0..Out2 share row pitch N0 + N1 + N2 (concatenated output, zero d2d_2d copies).
+// Strictly M-invariant (ndiff = 0). Grid: ((N0 + N1 + N2) / 128, 1, 1), Local: (512, 1, 1).
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(512, 1, 1)))
 kernel void exl3_pair_dec_b8(
@@ -2433,23 +2490,27 @@ kernel void exl3_pair_dec_b8(
     global const float*  restrict Asum,
     global const uint*   restrict W0,
     global const uint*   restrict W1,
+    global const uint*   restrict W2,
     global const half*   restrict Svh0,
     global const half*   restrict Svh1,
+    global const half*   restrict Svh2,
     global ushort*       restrict Out0,
     global ushort*       restrict Out1,
-    const int M, const int N0, const int N1, const int K, const int apply_out_h128, const int cat_out
+    global ushort*       restrict Out2,
+    const int M, const int N0, const int N1, const int N2, const int K,
+    const int apply_out_h128, const int cat_out, const int n_asum_parts
 ) {
     local float slm_part[4][8][8][16];
     const int tile   = (int)get_group_id(0) * 128;
-    const int second = (tile >= N0);
-    const int N      = second ? N1 : N0;
-    const int pitch  = (cat_out != 0) ? (N0 + N1) : N;
-    const int wg_n0  = second ? (tile - N0) : tile;
-    global const half*  restrict A      = A_f16 + (second ? (long)M * K : 0L);
-    global const float* restrict asum_r = Asum  + (second ? M : 0);
-    global const uint*  restrict W_pack = second ? W1 : W0;
-    global const half*  restrict Svh    = second ? Svh1 : Svh0;
-    global ushort*      restrict Out    = second ? Out1 : Out0;
+    const int p_idx  = (tile < N0) ? 0 : ((tile < N0 + N1) ? 1 : 2);
+    const int N      = (p_idx == 0) ? N0 : ((p_idx == 1) ? N1 : N2);
+    const int pitch  = (cat_out != 0) ? (N0 + N1 + N2) : N;
+    const int wg_n0  = (p_idx == 0) ? tile : ((p_idx == 1) ? (tile - N0) : (tile - N0 - N1));
+    global const half*  restrict A      = A_f16 + (long)p_idx * M * K;
+    global const float* restrict asum_r = Asum  + (long)(p_idx * M) * EXL3_ASUM_PART_STRIDE;
+    global const uint*  restrict W_pack = (p_idx == 0) ? W0   : ((p_idx == 1) ? W1   : W2);
+    global const half*  restrict Svh    = (p_idx == 0) ? Svh0 : ((p_idx == 1) ? Svh1 : Svh2);
+    global ushort*      restrict Out    = (p_idx == 0) ? Out0 : ((p_idx == 1) ? Out1 : Out2);
     const int sg    = (int)get_sub_group_id();
     const int lane  = (int)get_sub_group_local_id();
     const int ks    = sg >> 3;
@@ -2482,7 +2543,7 @@ kernel void exl3_pair_dec_b8(
                 }
             }
         }
-        const float asum = (ks == 0) ? asum_r[0] : 0.0f;
+        const float asum = (ks == 0) ? exl3_sum_asum_parts(asum_r, n_asum_parts, lane) : 0.0f;
         EXL3_DEC_EPI_M1_TYPED(acc, asum, Out, Svh, EXL3_DEC_STORE_BF16);
         return;
     }
@@ -2517,14 +2578,18 @@ kernel void exl3_pair_dec_b8(
     const int n0_rows = min(M, 8);
     float8 asum0 = (float8)(0.0f);
     if (ks == 0) {
-        for (int _r = 0; _r < n0_rows; ++_r) asum0[_r] = asum_r[_r];
+        for (int _r = 0; _r < n0_rows; ++_r) {
+            asum0[_r] = exl3_sum_asum_parts(asum_r + (long)_r * EXL3_ASUM_PART_STRIDE, n_asum_parts, lane);
+        }
     }
     EXL3_DEC_EPI_SLICE_TYPED_PITCH(acc0, asum0, 0, n0_rows, Out, pitch, Svh, EXL3_DEC_STORE_BF16);
     if (M > 8) {
         barrier(CLK_LOCAL_MEM_FENCE);
         float8 asum1 = (float8)(0.0f);
         if (ks == 0) {
-            for (int _r = 0; _r < M - 8; ++_r) asum1[_r] = asum_r[8 + _r];
+            for (int _r = 0; _r < M - 8; ++_r) {
+                asum1[_r] = exl3_sum_asum_parts(asum_r + (long)(8 + _r) * EXL3_ASUM_PART_STRIDE, n_asum_parts, lane);
+            }
         }
         EXL3_DEC_EPI_SLICE_TYPED_PITCH(acc1, asum1, 8, M - 8, Out, pitch, Svh, EXL3_DEC_STORE_BF16);
     }
@@ -2538,7 +2603,7 @@ kernel void exl3_mul1_dense_dec_sk_b8_ha(
     global const float* restrict Asum,
     global const uint*  restrict W_pack,
     global float*       restrict Part,
-    const int M, const int N, const int K, const int apply_out_h128
+    const int M, const int N, const int K, const int apply_out_h128, const int n_asum_parts
 ) {
     local float slm_part[4][8][8][16];
     const int wg_n0   = (int)get_group_id(0) * 128;
@@ -2578,7 +2643,7 @@ kernel void exl3_mul1_dense_dec_sk_b8_ha(
                 }
             }
         }
-        const float asum = (ks_glob == 0) ? Asum[0] : 0.0f;
+        const float asum = (ks_glob == 0) ? exl3_sum_asum_parts(Asum, n_asum_parts, lane) : 0.0f;
         EXL3_DEC_SK_EPI_M1(acc, asum, Part);
         return;
     }
@@ -2613,14 +2678,18 @@ kernel void exl3_mul1_dense_dec_sk_b8_ha(
     const int n0_rows = min(M, 8);
     float8 asum0 = (float8)(0.0f);
     if (ks_glob == 0) {
-        for (int _r = 0; _r < n0_rows; ++_r) asum0[_r] = Asum[_r];
+        for (int _r = 0; _r < n0_rows; ++_r) {
+            asum0[_r] = exl3_sum_asum_parts(Asum + (long)_r * EXL3_ASUM_PART_STRIDE, n_asum_parts, lane);
+        }
     }
     EXL3_DEC_SK_EPI_SLICE(acc0, asum0, 0, n0_rows, Part);
     if (M > 8) {
         barrier(CLK_LOCAL_MEM_FENCE);
         float8 asum1 = (float8)(0.0f);
         if (ks_glob == 0) {
-            for (int _r = 0; _r < M - 8; ++_r) asum1[_r] = Asum[8 + _r];
+            for (int _r = 0; _r < M - 8; ++_r) {
+                asum1[_r] = exl3_sum_asum_parts(Asum + (long)(8 + _r) * EXL3_ASUM_PART_STRIDE, n_asum_parts, lane);
+            }
         }
         EXL3_DEC_SK_EPI_SLICE(acc1, asum1, 8, M - 8, Part);
     }

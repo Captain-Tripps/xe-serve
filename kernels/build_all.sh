@@ -229,10 +229,10 @@ TARGETS = [
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
      156, True, None),
-    # 77 = 73 (#278) + 4 (exl3_pair_rot_asum, exl3_pair_dec_b8, exl3_mul1_dense_dec_sk_b8_ha, exl3_mul1_lmhead_dec_b12_ha).
+    # 78 = 77 + 1 (exl3_pair_rot_asum_mwg multi-WG rotation + partial row sum for 1/2/3-part b8 & sk_b8_ha).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     77, False, (
+     78, False, (
          "exl3_pair_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",

@@ -66,6 +66,12 @@ int main() {
         CHECK(bad_bytes == 0, "target=%d: %d shapes overflow the partial scratch", target, bad_bytes);
         CHECK(bad_full == 0, "target=%d: %d full grids were split", target, bad_full);
     }
+    // Multi-WG rot_asum partition counts (independent of M, bounded by [1, min(K/128, 64)]).
+    CHECK(exl3_rot_asum_n_part(2560) == 20, "K=2560 n_part=%d expected 20", exl3_rot_asum_n_part(2560));
+    CHECK(exl3_rot_asum_n_part(3072) == 24, "K=3072 n_part=%d expected 24", exl3_rot_asum_n_part(3072));
+    CHECK(exl3_rot_asum_n_part(6144) == 48, "K=6144 n_part=%d expected 48", exl3_rot_asum_n_part(6144));
+    CHECK(exl3_rot_asum_n_part(8192) == 48, "K=8192 n_part=%d expected 48", exl3_rot_asum_n_part(8192));
+    CHECK(exl3_rot_asum_n_part(128)  == 1,  "K=128 n_part=%d expected 1", exl3_rot_asum_n_part(128));
     std::printf("test_exl3_dec_sk_cpu: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

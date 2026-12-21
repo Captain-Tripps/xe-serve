@@ -6183,6 +6183,18 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
     const int apply_h128 = 1;
     if (M == 1 && lin.exl3_parts.size() == 2 &&
         exl3_dec_pair_m1(l0_, exl3_sk_, lin.exl3_parts[0], lin.exl3_parts[1], x, out, lin.N)) return;
+    if (use_dec && lin.exl3_parts.size() == 3 &&
+        lin.exl3_parts[0].bits2 == 8 && lin.exl3_parts[1].bits2 == 8 && lin.exl3_parts[2].bits2 == 8 &&
+        lin.exl3_parts[0].col_offset == 0 &&
+        lin.exl3_parts[1].col_offset == lin.exl3_parts[0].N &&
+        lin.exl3_parts[2].col_offset == lin.exl3_parts[0].N + lin.exl3_parts[1].N &&
+        lin.N == lin.exl3_parts[0].N + lin.exl3_parts[1].N + lin.exl3_parts[2].N &&
+        exl3_pair_b8_launch(l0_, exl3_sk_, lin.exl3_parts[0], &lin.exl3_parts[1],
+                            x, d_exl3_a_f16_, exl3_a_f16_elems_ * sizeof(uint16_t),
+                            out, static_cast<uint16_t*>(out) + lin.exl3_parts[0].N,
+                            M, apply_h128, /*cat_out=*/true,
+                            &lin.exl3_parts[2],
+                            static_cast<uint16_t*>(out) + lin.exl3_parts[0].N + lin.exl3_parts[1].N)) return;
     if (use_dec && lin.exl3_parts.size() == 2 &&
         lin.exl3_parts[0].bits2 == 8 && lin.exl3_parts[1].bits2 == 8 &&
         lin.exl3_parts[0].col_offset == 0 &&
@@ -6226,7 +6238,7 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
             // For narrow b8 projections with balanced 3-way K splits (e.g. out_proj/o_proj K=6144/3072, N=2560),
             // hoisted-Asum sk=3 avoids the 2:1 SG imbalance of sk=8/sk=4 and keeps M=1..16 bit-exact (ndiff = 0).
             const bool use_sk3_b8 = (part.bits2 == 8 && !multi_part && exl3_sk_.pair_b8_enabled &&
-                                     exl3_sk_.pair_rot_asum != nullptr && exl3_sk_.sk_b8_ha != nullptr &&
+                                     exl3_sk_.pair_rot_asum_mwg != nullptr && exl3_sk_.sk_b8_ha != nullptr &&
                                      exl3_sk_.reduce != nullptr && exl3_sk_.pair_asum != nullptr &&
                                      (part.N / 128) < exl3_sk_.target_wgs &&
                                      (part.K % 1536) == 0 && (part.K / 128) >= 24 &&
@@ -6234,10 +6246,11 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
                                      exl3_dec_sk_part_bytes(3, M, part.N) <= exl3_dec_sk_max_part_bytes(exl3_sk_.target_wgs));
             if (use_sk3_b8) {
                 const uint32_t n_wg = (uint32_t)((part.N + 127) / 128);
-                l0_.launch(exl3_sk_.pair_rot_asum, (uint32_t)M, 1u, 1u, 512u, 1u, 1u,
-                           x, part.suh, part.suh, d_exl3_a_f16_, exl3_sk_.pair_asum, M, part.K);
+                const int n_part = exl3_rot_asum_n_part(part.K);
+                l0_.launch(exl3_sk_.pair_rot_asum_mwg, (uint32_t)n_part, (uint32_t)M, 1u, 16u, 1u, 1u,
+                           x, part.suh, part.suh, part.suh, d_exl3_a_f16_, exl3_sk_.pair_asum, M, part.K);
                 l0_.launch(exl3_sk_.sk_b8_ha, n_wg, 3u, 1u, 512u, 1u, 1u,
-                           d_exl3_a_f16_, exl3_sk_.pair_asum, part.w_pack, exl3_sk_.part, M, part.N, part.K, apply_h128);
+                           d_exl3_a_f16_, exl3_sk_.pair_asum, part.w_pack, exl3_sk_.part, M, part.N, part.K, apply_h128, n_part);
                 l0_.launch(exl3_sk_.reduce, n_wg, (uint32_t)M, 1u, 128u, 1u, 1u,
                            exl3_sk_.part, part.svh, dst, M, part.N, 3, apply_h128);
             } else {

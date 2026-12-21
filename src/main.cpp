@@ -5984,25 +5984,31 @@ static int run_qwen4_session(EngineT& engine,
                 suffix = mtp_suffix->mtp_tail(draft_toks[0], k_want, suffix_k);
             }
 
-            // Chain draft_toks[1..k_want-1] using MTP's own d_mtp_h_
-            for (int d = 1; d < k_want; ++d) {
-                int dp = pos + d - 1;
-                int dt = draft_toks[d - 1];
-                int dg = 0;
-                engine.mtp_forward(&dt, &dp, 1, /*from_target_h=*/false,
-                                   &dg, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk);
-                if (!sample_draft) {
-                    draft_toks[d] = dg;
-                } else if (use_gpu_topk) {
-                    engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
-                    draft_toks[d] = sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64, sp,
-                                                                   q_ids[d], q_probs[d]);
-                } else {
-                    const int draft_vocab = engine.read_mtp_logits(logits_host.data());
-                    draft_toks[d] = sampler.sample_with_probs(logits_host.data(), draft_vocab, sp,
-                                                              q_ids[d], q_probs[d]);
+            // Chain draft_toks[1..k_want-1] using MTP's own d_mtp_h_.
+            // When greedy suffix matching covers the whole remaining chain, skip the redundant GPU MTP steps:
+            // next round's from_target_h=true pass refills mtp_k_cache for all committed tokens from target state.
+            if (mtp_suffix && suffix.num_draft >= k_want - 1) {
+                for (int d = 1; d < k_want; ++d) draft_toks[d] = suffix.tokens[(size_t)d - 1];
+            } else {
+                for (int d = 1; d < k_want; ++d) {
+                    int dp = pos + d - 1;
+                    int dt = draft_toks[d - 1];
+                    int dg = 0;
+                    engine.mtp_forward(&dt, &dp, 1, /*from_target_h=*/false,
+                                       &dg, /*compute_lm_head=*/true, /*compute_topk=*/use_gpu_topk);
+                    if (!sample_draft) {
+                        draft_toks[d] = dg;
+                    } else if (use_gpu_topk) {
+                        engine.read_topk_logits(1, 64, topk_vals.data(), topk_idxs.data());
+                        draft_toks[d] = sampler.sample_topk_with_probs(topk_vals.data(), topk_idxs.data(), 64, sp,
+                                                                       q_ids[d], q_probs[d]);
+                    } else {
+                        const int draft_vocab = engine.read_mtp_logits(logits_host.data());
+                        draft_toks[d] = sampler.sample_with_probs(logits_host.data(), draft_vocab, sp,
+                                                                  q_ids[d], q_probs[d]);
+                    }
+                    if (d <= suffix.num_draft) draft_toks[d] = suffix.tokens[(size_t)d - 1];
                 }
-                if (d <= suffix.num_draft) draft_toks[d] = suffix.tokens[(size_t)d - 1];
             }
             auto td1 = std::chrono::steady_clock::now();
             draft_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
