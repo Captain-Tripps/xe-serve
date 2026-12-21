@@ -1576,6 +1576,38 @@ kernel void gelu_tanh_mul_bf16(
     out[(long)row * I + tid] = f32_to_bf16(gelu_tanh_f32(g) * u);
 }
 
+// 7b. Split-input GeLU-tanh gated multiply (eliminates 2x d2d_2d gather copies before gelu_tanh_mul_bf16)
+kernel void gelu_tanh_mul_split_bf16(
+    global const ushort* restrict in_g,
+    global const ushort* restrict in_u,
+    global ushort* restrict out,
+    const int I
+) {
+    int row = (int)get_group_id(1);
+    int tid = (int)get_global_id(0);
+    long base = (long)row * I;
+    if ((I & 7) == 0) {
+        int chunks = I >> 3;
+        if (tid >= chunks) return;
+        global const uint4* gp = (global const uint4*)(in_g + base);
+        global const uint4* up = (global const uint4*)(in_u + base);
+        global uint4* op = (global uint4*)(out + base);
+        float8 g = unpack_bf16_8(gp[tid]);
+        float8 u = unpack_bf16_8(up[tid]);
+        uint4 pk;
+        pk.x = (uint)f32_to_bf16(gelu_tanh_f32(g.s0) * u.s0) | ((uint)f32_to_bf16(gelu_tanh_f32(g.s1) * u.s1) << 16);
+        pk.y = (uint)f32_to_bf16(gelu_tanh_f32(g.s2) * u.s2) | ((uint)f32_to_bf16(gelu_tanh_f32(g.s3) * u.s3) << 16);
+        pk.z = (uint)f32_to_bf16(gelu_tanh_f32(g.s4) * u.s4) | ((uint)f32_to_bf16(gelu_tanh_f32(g.s5) * u.s5) << 16);
+        pk.w = (uint)f32_to_bf16(gelu_tanh_f32(g.s6) * u.s6) | ((uint)f32_to_bf16(gelu_tanh_f32(g.s7) * u.s7) << 16);
+        op[tid] = pk;
+        return;
+    }
+    if (tid >= I) return;
+    float g = bf16_to_f32(in_g[base + tid]);
+    float u = bf16_to_f32(in_u[base + tid]);
+    out[base + tid] = f32_to_bf16(gelu_tanh_f32(g) * u);
+}
+
 inline float gemma4_bf16_dot(global const ushort* x, global const ushort* w, int H, int lane) {
     global const uint4* wp = (global const uint4*)w;
     global const uint4* xp = (global const uint4*)x;

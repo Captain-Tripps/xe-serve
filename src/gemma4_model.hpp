@@ -147,9 +147,12 @@ struct Gemma4LayerWeights {
     // KV Cache (BF16):
     //   sliding: [ring_cap, Hkv, 256] (~8.5 MiB/layer -> 212 MiB for all 25 sliding layers!)
     //   full:    [max_seq,  Hkv, 512]
-    void* k_cache = nullptr;  // BF16 K, BF16 shared-u, or INT8 shared-u
-    void* v_cache = nullptr;  // BF16 V (nullptr in shared-u modes)
-    void* u_scales = nullptr; // fp32 [max_seq, Hkv] in INT8_SHARED mode
+    void* k_cache = nullptr;  // BF16 K, BF16 shared-u, or INT8 shared-u (slot 0)
+    void* v_cache = nullptr;  // BF16 V (nullptr in shared-u modes) (slot 0)
+    void* u_scales = nullptr; // fp32 [max_seq, Hkv] in INT8_SHARED mode (slot 0)
+    std::vector<void*> slot_k;        // per-slot K pointers ([num_slots_])
+    std::vector<void*> slot_v;        // per-slot V pointers ([num_slots_], nullptr in shared-u modes)
+    std::vector<void*> slot_u_scales; // per-slot scale pointers ([num_slots_], nullptr unless INT8_SHARED)
     int kv_cap = 0;
     int ring_cap = 0; // >0 for sliding ring buffer, 0 for linear full cache
 };
@@ -160,9 +163,13 @@ public:
     Gemma4Config cfg_;
     int max_seq_ = 32768;
     KvDtype kv_dtype_ = KvDtype::BF16;
-    int max_batch_ = 128; // M=1..8 decode/verify + M=9..128 XMX prefill!
-    int requested_prefill_chunk_ = 0; // E4B only: prefill rows per forward (0 = default)
+    int max_batch_ = 128; // M=1..8 decode/verify + M=9..max_batch_ XMX prefill
+    int requested_prefill_chunk_ = 0; // prefill rows per forward (0 = default)
     int max_decode_batch_ = 8;
+    int max_decode_slots_ = 16;
+    int max_logits_rows_ = 16;
+    int num_slots_ = 1;
+    int decode_rows_ = 8; // allocated decode-output rows: max(max_decode_batch_, min(num_slots_, max_decode_slots_))
 
     // Loaded zebin modules & cached kernels
     std::string kernel_dir_;
@@ -172,6 +179,7 @@ public:
     ze_module_handle_t mod_dpas_ = nullptr;
     ze_module_handle_t mod_exl3_ = nullptr;
     ze_module_handle_t mod_exl3_128_ = nullptr;
+    ze_module_handle_t mod_q4m128_ = nullptr;
 
     bool is_exl3_ = false;
     bool exl3_loaded_ = false;
@@ -217,6 +225,8 @@ public:
     ze_kernel_handle_t k_attn_pre_xmx_su_bf16_ = nullptr;
     ze_kernel_handle_t k_attn_pre_xmx_su_int8_ = nullptr;
     ze_kernel_handle_t k_gelu_mul_ = nullptr;
+    ze_kernel_handle_t k_gelu_mul_split_ = nullptr;
+    ze_kernel_handle_t k_moe_group_m8_ = nullptr;
     ze_kernel_handle_t k_pre_ffn_triple_ = nullptr;
     ze_kernel_handle_t k_router_gemv_ = nullptr;
     // 26B-A4B prefill (M > max_decode_batch_): 8-row router and table RoPE, bit-identical to the M = 1 kernels.
@@ -369,6 +379,8 @@ public:
     void* d_exl3_moe_xhat_ = nullptr;  // fp32[P_max]
     void* d_exl3_moe_g_ = nullptr;     // bf16[P_max, moe_inter_stride_]
     void* d_exl3_moe_u_ = nullptr;     // bf16[P_max, moe_inter_stride_]
+    void* d_exl3_moe_grp_ = nullptr;   // int32[3 * exl3_moe_grp_stride_] grouped verify table (qwen4_moe_group_m8)
+    int exl3_moe_grp_stride_ = 0;
 
     // Pinned host staging for zero-overhead step I/O
     int* h_tok_ids_ = nullptr;
@@ -394,6 +406,7 @@ public:
     bool  m1_topk_consumed_ = false;
     ze_command_list_handle_t graph_verify_[9][6] = {};
     ze_command_list_handle_t graph_verify_inv_[9][6] = {}; // m_invariant verify graphs
+    std::unordered_map<int, ze_command_list_handle_t> slot_graphs_; // canonical multi-slot decode graphs (key = (n << 4) | bucket)
     int* h_graph_tok_ = nullptr;
     int* h_graph_pos_ = nullptr;
     int* h_graph_out_ = nullptr;
@@ -457,11 +470,19 @@ public:
     // Allocates the tap buffer and re-records the step graphs so they carry the tap copies.
     void enable_dflash_taps(const std::vector<int>& layer_ids);
 
-    // Tier-2 host prefix cache (format gemma4_t2_v1, src/gemma4_prefix_cache.hpp). Default ON when
-    // XE_GEMMA4_PREFIX_CACHE is unset and no drafter (--dflash / --mtp-k) is active; set
-    // XE_GEMMA4_PREFIX_CACHE=0 (or --no-prefix-cache) to disable. Host budget XE_GEMMA4_PREFIX_CACHE_MB
+    // Tier-2 host prefix cache (format gemma4_t2_v2, src/gemma4_prefix_cache.hpp). Default ON when
+    // XE_GEMMA4_PREFIX_CACHE is unset and --no-prefix-cache is not set (supports both plain serve and
+    // --dflash / --mtp-k drafters; DFlash attaches its own K/V planes via attach_t2_drafter_owners).
+    // Set XE_GEMMA4_PREFIX_CACHE=0 (or --no-prefix-cache) to disable. Host budget XE_GEMMA4_PREFIX_CACHE_MB
     // (default min(4096 MiB, 25% of MemAvailable)). nullptr when off, and then nothing below runs.
     std::unique_ptr<Gemma4PrefixCache> t2_cache_;
+    std::string t2_model_dir_;
+    size_t t2_budget_bytes_ = 0;
+    uint64_t t2_model_fp_ = 0;
+    bool t2_enabled_ = false;
+    void attach_t2_drafter_owners(const std::vector<Gemma4T2OwnerLayout>& owners,
+                                  const std::vector<std::array<void*, kGemma4T2Planes>>& planes,
+                                  uint64_t drafter_fp);
     // Restores the longest cached prefix of `prompt` into the KV cache when it is longer than `min_len`
     // (the prefix Tier-1 already holds). Returns {0, 0} when nothing was restored.
     Gemma4T2Hit t2_restore(const std::vector<int>& prompt, int min_len);
@@ -471,9 +492,18 @@ public:
     Gemma4Engine(L0Runtime& l0, const std::string& kernel_dir, const std::string& model_dir,
                  int max_seq = 32768, KvDtype kv_dtype = KvDtype::BF16,
                  const MoeCacheOptions& moe_cache = MoeCacheOptions{}, int prefill_chunk = 0,
-                 bool allow_t2_default = true, bool has_drafter = false);
+                 bool allow_t2_default = true, bool has_drafter = false, int num_slots = 1);
     ~Gemma4Engine();
     std::string moe_cache_summary() const;
+
+    // Multi-slot continuous batching contract (DenseBatchScheduler).
+    void reset_slot(int slot);
+    void prefill_slot(int slot, const int* tok_ids, const int* positions, int M,
+                      int* out_next_tokens, bool compute_lm_head = true,
+                      float* dump_last_logits = nullptr);
+    void decode_slots(int num_active, const int* slot_ids, const int* tok_ids,
+                      const int* positions, int* out_next_tokens,
+                      float* dump_all_logits = nullptr);
 
     // Run M tokens (1 <= M <= 8) at given positions through all 30 layers + tied lm_head.
     // Returns argmax next-token IDs for all M positions in out_next_tokens[0..M-1].
@@ -532,8 +562,13 @@ private:
     ze_command_list_handle_t get_or_record_m1_topk_graph(int bucket);
     ze_command_list_handle_t get_or_record_m1_mass_graph(int bucket, float temperature);
     ze_command_list_handle_t get_or_record_verify_graph(int M, int bucket, bool m_inv);
+    ze_command_list_handle_t get_or_record_slots_graph(int n, int bucket);
+    void launch_layer_attn(const Gemma4LayerWeights& lw, int l, void* qkv_p, void* q_p, void* pos_p,
+                           void* out_p, void* k_c, void* v_c, void* u_sc, int M,
+                           int ns_sliding, int ns_full, bool m_inv);
     void enqueue_step_body(int M, int ns_sliding, int ns_full, bool compute_lm_head, void* logits_ptr, bool force_w4a8 = false,
-                           bool m_inv = false, int out_mode = 0, float mass_temp = 0.0f);
+                           bool m_inv = false, int out_mode = 0, float mass_temp = 0.0f, int slot = 0);
+    void enqueue_slots_body(int n, const int* slot_ids, int ns_sliding, int ns_full, bool full_logits);
     void invalidate_m1_sample_cache() noexcept {
         if (m1_topk_ready_ && !m1_topk_consumed_) m1_sample_hint_ = 0;
         m1_topk_ready_ = false;

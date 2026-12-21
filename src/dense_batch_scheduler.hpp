@@ -41,7 +41,7 @@
 namespace xe2 {
 
 inline bool dense_batch_model(std::string_view type) noexcept {
-    return type == "llama" || type == "qwen3" || type == "inkling2_loop";
+    return type == "llama" || type == "qwen3" || type == "inkling2_loop" || type == "gemma4";
 }
 
 // Canonical multi-slot decode through the engine-owned recorded command lists. The cache is a
