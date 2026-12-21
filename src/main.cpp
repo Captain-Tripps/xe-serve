@@ -2779,6 +2779,13 @@ static void print_vision_enabled(const xe2::Qwen4VisionEncoder& enc, double weig
     std::printf("[vision] enabled (%.1f MiB weights + ~0.15 GiB scratch = ~1.0 GiB VRAM)\n", weights_vram_mib);
 }
 
+template <typename EngineT>
+constexpr int q4_agentic_turbo_row_cap(const EngineT& engine) {
+    const int rows = xe2::agentic_turbo_row_cap(engine.max_decode_batch_);
+    if constexpr (std::is_same_v<EngineT, xe2::Qwen4PPGroup>) return std::min(rows, 8);
+    return rows;
+}
+
 // Continuous Batching Scheduler for Qwen4-35B-A3B (--max-concurrent C)
 // Single GPU thread owns EngineT (Qwen4Engine or Qwen4TPGroup); HTTP threads
 // enqueue requests and stream SSE tokens concurrently with zero cross-slot bleed!
@@ -4774,7 +4781,7 @@ private:
 
             int M = (int)dec_indices.size();
             // Agentic Turbo jump-forward (opt-in via XE_STRUCTURED_SPEC=1): batch-feed grammar-forced runs
-            // (p = 1.0, not EOS, outside reasoning, no logprobs) in exact M <= 8 chunks.
+            // (p = 1.0, not EOS, outside reasoning, no logprobs) in exact M <= 16 chunks.
             {
                 bool any_forced = false;
                 std::vector<std::pair<size_t, std::exception_ptr>> forced_done;
@@ -4819,7 +4826,7 @@ private:
                                     }
                                 }
                             },
-                            engine_.cfg_.qsa_index().cap_verify_rows(j->cur_pos, std::min(xe2::kAgenticTurboMaxBatch, engine_.max_decode_batch_)));
+                            engine_.cfg_.qsa_index().cap_verify_rows(j->cur_pos, q4_agentic_turbo_row_cap(engine_)));
                     } catch (...) {
                         any_forced = true;
                         forced_done.emplace_back(idx, std::current_exception());
@@ -5648,7 +5655,7 @@ static int run_qwen4_session(EngineT& engine,
                         engine.commit_verify(f_toks, f_pos[0], fm, /*defer=*/use_mtp);
                     }
                 },
-                engine.cfg_.qsa_index().cap_verify_rows(pos, std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_)));
+                engine.cfg_.qsa_index().cap_verify_rows(pos, q4_agentic_turbo_row_cap(engine)));
             if (step.active()) {
                 if (live_state && live_state->valid) {
                     live_state->tokens.insert(live_state->tokens.end(), step.input_tokens.begin(), step.input_tokens.end());
@@ -6587,7 +6594,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
                         df.commit_xedraft_history(f_pos[0], f_toks, fm);
                     }
                 },
-                engine.cfg_.qsa_index().cap_verify_rows(pos, std::min(xe2::kAgenticTurboMaxBatch, engine.max_decode_batch_)));
+                engine.cfg_.qsa_index().cap_verify_rows(pos, q4_agentic_turbo_row_cap(engine)));
             if (step.active()) {
                 if (use_suffix) suffix.ingest(step.emitted_tokens.data(), step.emitted_tokens.size());
                 if (live_state && live_state->valid) {
