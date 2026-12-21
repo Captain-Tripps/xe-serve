@@ -3942,6 +3942,7 @@ void Qwen4Engine::load_exl3_kernels() {
     k_exl3_in_f16_           = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_input_had128_bf16"), "exl3_input_had128_bf16");
     k_exl3_in_i8_            = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_input_had128_actq_g128"), "exl3_input_had128_actq_g128");
     k_exl3_moe_in_f16_       = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_input_had128_bf16"), "exl3_moe_input_had128_bf16");
+    k_exl3_moe_in_pos_f16_   = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_input_had128_pos_f16"), "exl3_moe_input_had128_pos_f16");
     k_exl3_moe_in_gu_f16_    = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_input_had128_gu_bf16"), "exl3_moe_input_had128_gu_bf16");
     k_exl3_moe_in_gu_pos_f16_= assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_input_had128_gu_pos_f16"), "exl3_moe_input_had128_gu_pos_f16");
     k_exl3_moe_in_gu_pos_i8_  = assert_zero_spill(l0_.get_kernel(mod_exl3_128_, "exl3_moe_input_had128_gu_pos_i8"), "exl3_moe_input_had128_gu_pos_i8");
@@ -5419,6 +5420,7 @@ void Qwen4Engine::alloc_scratch_and_kv() {
             }
         }
         exl3_a_f16_elems_ = a_f16_elems;
+        exl3_sx_elems_   = sx_elems;
         d_exl3_a_f16_    = l0_.alloc_device(a_f16_elems * sizeof(uint16_t), 64);
         d_exl3_sx_       = l0_.alloc_device(sx_elems * sizeof(float), 64);
         d_exl3_xhat_     = l0_.alloc_device(xhat_elems * sizeof(float), 64);
@@ -7498,6 +7500,38 @@ void Qwen4Engine::launch_exl3_linear(const Q4Linear& lin, void* x, void* out, in
     }
 }
 
+void Qwen4Engine::launch_exl3_moe_input_f16(void* x, void* suh, const void* ids, void* perm, void* out,
+                                             int rows, int K, int E, int in_div) {
+    // Large-P row-parallel rotation keeps the exact same arithmetic and output bytes as the
+    // block-per-work-group fallback. Rollback: XE_NO_HAD128_FAST=1.
+    const bool fast = !env_flag_on("XE_NO_HAD128_FAST") && rows >= 256;
+    if (fast) {
+        l0_.launch(k_exl3_moe_in_pos_f16_, (uint32_t)rows, 1u, 1u, 256u, 1u, 1u,
+                   x, suh, ids, perm, out, rows, K, E, in_div);
+    } else {
+        l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(K / 128), (uint32_t)rows, 1u, 16u, 1u, 1u,
+                   x, suh, ids, perm, out, rows, K, E, in_div);
+    }
+}
+
+void Qwen4Engine::launch_exl3_moe_input_gu_f16(void* x, void* suh_g, void* suh_u, const void* ids, void* perm,
+                                                void* out_g, void* out_u, int rows, int K, int E, int in_div) {
+    // The fused Gate+Up row-parallel kernel is the same large-P rotation with both sign vectors
+    // in one pass. It requires a sorted permutation and two row-indexed FP32 arrays for its
+    // unused hoisted sums; generic prefill only consumes Out_g/Out_u. Rollback: XE_NO_HAD128_FAST=1.
+    const bool fast = !env_flag_on("XE_NO_HAD128_FAST") && rows >= 256 && perm != nullptr &&
+                      (size_t)2 * (size_t)rows <= exl3_sx_elems_;
+    if (fast) {
+        float* asum_g = static_cast<float*>(d_exl3_sx_);
+        float* asum_u = static_cast<float*>(d_exl3_sx_) + (size_t)rows;
+        l0_.launch(k_exl3_moe_in_gu_pos_f16_, (uint32_t)rows, 1u, 1u, 256u, 1u, 1u,
+                   x, suh_g, suh_u, ids, perm, out_g, out_u, asum_g, asum_u, rows, K, E, in_div);
+    } else {
+        l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(K / 128), (uint32_t)rows, 1u, 16u, 1u, 1u,
+                   x, suh_g, suh_u, ids, perm, out_g, out_u, rows, K, E, in_div);
+    }
+}
+
 void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1,
                                   bool grp_ready, int grp_mode, int grp_stride,
                                   const void* ids_override, const Q4RsFuse* rs,
@@ -7553,15 +7587,15 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                        ids_p, grp_ptr, P, eg.N, eg.K, E, cfg_.top_k, gs_arg, is_m16, apply_h128);
         } else {
             // Gate
-            l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(eg.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
-                       x, eg.suh, ids_p, null_perm, d_exl3_a_f16_, P, eg.K, E, cfg_.top_k);
+            launch_exl3_moe_input_f16(x, eg.suh, ids_p, null_perm, d_exl3_a_f16_,
+                                      P, eg.K, E, cfg_.top_k);
             l0_.launch(k_exl3_moe_dec_[(size_t)sg_slot], (uint32_t)((eg.N + 127) / 128), 1u, gz, 512u, 1u, 1u,
                        d_exl3_a_f16_, eg.q_pack, eg.svh, gate_buf,
                        d_exl3_a_f16_, eg.q_pack, eg.svh, gate_buf,
                        ids_p, grp_ptr, P, eg.N, eg.K, E, cfg_.top_k, gs_arg, is_m16, apply_h128);
             // Up
-            l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(eu.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
-                       x, eu.suh, ids_p, null_perm, d_exl3_a_f16_, P, eu.K, E, cfg_.top_k);
+            launch_exl3_moe_input_f16(x, eu.suh, ids_p, null_perm, d_exl3_a_f16_,
+                                      P, eu.K, E, cfg_.top_k);
             l0_.launch(k_exl3_moe_dec_[(size_t)su_slot], (uint32_t)((eu.N + 127) / 128), 1u, gz, 512u, 1u, 1u,
                        d_exl3_a_f16_, eu.q_pack, eu.svh, up_buf,
                        d_exl3_a_f16_, eu.q_pack, eu.svh, up_buf,
@@ -7909,8 +7943,8 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
         if (fuse_pre_gu_in) {
             void* a_gate = d_exl3_a_f16_;
             void* a_up   = static_cast<uint16_t*>(d_exl3_a_f16_) + (size_t)P * (size_t)eg.K;
-            l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(eg.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
-                       x, eg.suh, eu.suh, ids_p, d_moe_perm_, a_gate, a_up, P, eg.K, E, cfg_.top_k);
+            launch_exl3_moe_input_gu_f16(x, eg.suh, eu.suh, ids_p, d_moe_perm_, a_gate, a_up,
+                                         P, eg.K, E, cfg_.top_k);
             l0_.launch(pre_f16_tbl[(size_t)sg_slot],
                        (uint32_t)(max_tiles * ((eg.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
                        a_gate, eg.q_pack, eg.svh, null_perm,
@@ -7930,8 +7964,8 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                            d_moe_xi8_, d_exl3_sx_, d_exl3_xhat_, eg.q_pack, eg.svh, null_perm,
                            d_moe_tiles_, d_moe_ntiles_, gate_buf, P, eg.N, eg.K, E, apply_h128);
             } else {
-                l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(eg.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
-                           x, eg.suh, ids_p, d_moe_perm_, d_exl3_a_f16_, P, eg.K, E, cfg_.top_k);
+                launch_exl3_moe_input_f16(x, eg.suh, ids_p, d_moe_perm_, d_exl3_a_f16_,
+                                          P, eg.K, E, cfg_.top_k);
                 l0_.launch(pre_f16_tbl[(size_t)sg_slot],
                            (uint32_t)(max_tiles * ((eg.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
                            d_exl3_a_f16_, eg.q_pack, eg.svh, null_perm,
@@ -7948,8 +7982,8 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                            d_moe_xi8_, d_exl3_sx_, d_exl3_xhat_, eu.q_pack, eu.svh, null_perm,
                            d_moe_tiles_, d_moe_ntiles_, up_buf, P, eu.N, eu.K, E, apply_h128);
             } else {
-                l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(eu.K / 128), (uint32_t)P, 1u, 16u, 1u, 1u,
-                           x, eu.suh, ids_p, d_moe_perm_, d_exl3_a_f16_, P, eu.K, E, cfg_.top_k);
+                launch_exl3_moe_input_f16(x, eu.suh, ids_p, d_moe_perm_, d_exl3_a_f16_,
+                                          P, eu.K, E, cfg_.top_k);
                 l0_.launch(pre_f16_tbl[(size_t)su_slot],
                            (uint32_t)(max_tiles * ((eu.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
                            d_exl3_a_f16_, eu.q_pack, eu.svh, null_perm,
@@ -13244,8 +13278,8 @@ void Qwen4Engine::moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int 
         if (fuse_pre_gu_in) {
             void* a_gate = d_exl3_a_f16_;
             void* a_up   = static_cast<uint16_t*>(d_exl3_a_f16_) + (size_t)rows * (size_t)eg.K;
-            l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(eg.K / 128), (uint32_t)rows, 1u, 16u, 1u, 1u,
-                       x, eg.suh, eu.suh, d_slot_ids_, perm_w, a_gate, a_up, rows, eg.K, E_slots, top_k);
+            launch_exl3_moe_input_gu_f16(x, eg.suh, eu.suh, d_slot_ids_, perm_w, a_gate, a_up,
+                                         rows, eg.K, E_slots, top_k);
             l0_.launch(pre_f16_tbl[(size_t)sg_slot],
                        (uint32_t)(nt * ((eg.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
                        a_gate, eg.q_pack, eg.svh, null_perm,
@@ -13264,8 +13298,8 @@ void Qwen4Engine::moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int 
                            d_moe_xi8_, d_exl3_sx_, d_exl3_xhat_, eg.q_pack, eg.svh, null_perm,
                            tiles_w, nt_w, gate_buf, rows, eg.N, eg.K, E_slots, apply_h128);
             } else {
-                l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(eg.K / 128), (uint32_t)rows, 1u, 16u, 1u, 1u,
-                           x, eg.suh, d_slot_ids_, perm_w, d_exl3_a_f16_, rows, eg.K, E_slots, top_k);
+                launch_exl3_moe_input_f16(x, eg.suh, d_slot_ids_, perm_w, d_exl3_a_f16_,
+                                          rows, eg.K, E_slots, top_k);
                 l0_.launch(pre_f16_tbl[(size_t)sg_slot],
                            (uint32_t)(nt * ((eg.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
                            d_exl3_a_f16_, eg.q_pack, eg.svh, null_perm,
@@ -13280,8 +13314,8 @@ void Qwen4Engine::moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int 
                            d_moe_xi8_, d_exl3_sx_, d_exl3_xhat_, eu.q_pack, eu.svh, null_perm,
                            tiles_w, nt_w, up_buf, rows, eu.N, eu.K, E_slots, apply_h128);
             } else {
-                l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(eu.K / 128), (uint32_t)rows, 1u, 16u, 1u, 1u,
-                           x, eu.suh, d_slot_ids_, perm_w, d_exl3_a_f16_, rows, eu.K, E_slots, top_k);
+                launch_exl3_moe_input_f16(x, eu.suh, d_slot_ids_, perm_w, d_exl3_a_f16_,
+                                          rows, eu.K, E_slots, top_k);
                 l0_.launch(pre_f16_tbl[(size_t)su_slot],
                            (uint32_t)(nt * ((eu.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
                            d_exl3_a_f16_, eu.q_pack, eu.svh, null_perm,
@@ -14212,8 +14246,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                             if (fuse_pre_gu_in) {
                                 void* a_gate = d_exl3_a_f16_;
                                 void* a_up   = static_cast<uint16_t*>(d_exl3_a_f16_) + (size_t)sw.rows * (size_t)eg.K;
-                                l0_.launch(k_exl3_moe_in_gu_f16_, (uint32_t)(eg.K / 128), (uint32_t)sw.rows, 1u, 16u, 1u, 1u,
-                                           d_lm_x, eg.suh, eu.suh, d_lm_slot_ids_, perm_w, a_gate, a_up, sw.rows, eg.K, E_slots, top_k);
+                                launch_exl3_moe_input_gu_f16(d_lm_x, eg.suh, eu.suh, d_lm_slot_ids_, perm_w, a_gate, a_up,
+                                                             sw.rows, eg.K, E_slots, top_k);
                                 l0_.launch(pre_f16_tbl[(size_t)sg_slot],
                                            (uint32_t)(sw.ntiles * ((eg.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
                                            a_gate, eg.q_pack, eg.svh, null_perm,
@@ -14232,8 +14266,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                                                d_moe_xi8_, d_exl3_sx_, d_exl3_xhat_, eg.q_pack, eg.svh, null_perm,
                                                tiles_w, nt_w, gate_buf, sw.rows, eg.N, eg.K, E_slots, apply_h128);
                                 } else {
-                                    l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(eg.K / 128), (uint32_t)sw.rows, 1u, 16u, 1u, 1u,
-                                               d_lm_x, eg.suh, d_lm_slot_ids_, perm_w, d_exl3_a_f16_, sw.rows, eg.K, E_slots, top_k);
+                                    launch_exl3_moe_input_f16(d_lm_x, eg.suh, d_lm_slot_ids_, perm_w, d_exl3_a_f16_,
+                                                              sw.rows, eg.K, E_slots, top_k);
                                     l0_.launch(pre_f16_tbl[(size_t)sg_slot],
                                                (uint32_t)(sw.ntiles * ((eg.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
                                                d_exl3_a_f16_, eg.q_pack, eg.svh, null_perm,
@@ -14248,8 +14282,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                                                d_moe_xi8_, d_exl3_sx_, d_exl3_xhat_, eu.q_pack, eu.svh, null_perm,
                                                tiles_w, nt_w, up_buf, sw.rows, eu.N, eu.K, E_slots, apply_h128);
                                 } else {
-                                    l0_.launch(k_exl3_moe_in_f16_, (uint32_t)(eu.K / 128), (uint32_t)sw.rows, 1u, 16u, 1u, 1u,
-                                               d_lm_x, eu.suh, d_lm_slot_ids_, perm_w, d_exl3_a_f16_, sw.rows, eu.K, E_slots, top_k);
+                                    launch_exl3_moe_input_f16(d_lm_x, eu.suh, d_lm_slot_ids_, perm_w, d_exl3_a_f16_,
+                                                              sw.rows, eu.K, E_slots, top_k);
                                     l0_.launch(pre_f16_tbl[(size_t)su_slot],
                                                (uint32_t)(sw.ntiles * ((eu.N + 127) / 128)), 1u, 1u, 128u, 1u, 1u,
                                                d_exl3_a_f16_, eu.q_pack, eu.svh, null_perm,

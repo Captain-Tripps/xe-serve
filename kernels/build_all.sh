@@ -234,14 +234,14 @@ TARGETS = [
     # Dense: 10 decode + 12 Split-K (10 partial, 2 reduce) + 16 prefill, plus 4 LM-head projections.
     # MoE: 17 decode + 70 prefill + 7 pre32, including DeepSeek expert-slab kernels.
     # The remaining 13 handle input transforms, activations and weighted reduction.
-    # 165 = 164 + 1 (exl3_moe_input_had128_gu_tok_i8_k2560 single-pass token-order K=2560 top_k<=10).
+    # 166 = 165 (main #322) + 1 (exl3_moe_input_had128_pos_f16 row-parallel large-P MoE input rotation).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     165, True, None),
-    # 82 = 81 (#310 + #314) + 1 (exl3_moe_input_had128_gu_tok_i8_k2560 from #322).
+     166, True, None),
+    # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     82, False, (
+     83, False, (
          "exl3_pair_", "exl3_sh_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",

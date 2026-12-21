@@ -565,6 +565,7 @@ public:
     ze_kernel_handle_t k_exl3_in_f16_        = nullptr;
     ze_kernel_handle_t k_exl3_in_i8_         = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_f16_        = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_pos_f16_    = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_f16_     = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_pos_f16_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_pos_i8_  = nullptr;
@@ -601,6 +602,7 @@ public:
     void* d_exl3_a_f16_    = nullptr; // [max(M*max_lin_k, P_max*max(H,I_moe), 2*P_dec*H)] FP16
     size_t exl3_a_f16_elems_ = 0;
     void* d_exl3_sx_       = nullptr; // [max((max_lin_k/128)*M, (max(H,I_moe)/128)*P_max)] FP32
+    size_t exl3_sx_elems_  = 0;
     void* d_exl3_xhat_     = nullptr; // [max(M, P_max)] FP32
     void* d_exl3_part_out_ = nullptr; // [M, max_part_n] BF16 for multi-part EXL3 dense M>1 (if any)
     Exl3Config exl3_cfg_;             // held across load -> init_moe_cache when --moe-cache-slots is enabled, then cleared
@@ -1826,6 +1828,10 @@ private:
         int rows = 0;
         bool* fused = nullptr;
     };
+    void launch_exl3_moe_input_f16(void* x, void* suh, const void* ids, void* perm, void* out,
+                                   int rows, int K, int E, int in_div);
+    void launch_exl3_moe_input_gu_f16(void* x, void* suh_g, void* suh_u, const void* ids, void* perm,
+                                      void* out_g, void* out_u, int rows, int K, int E, int in_div);
     void launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false,
                          bool grp_ready = false, int grp_mode = 0, int grp_stride = 0,
                          const void* ids_override = nullptr, const Q4RsFuse* rs = nullptr,

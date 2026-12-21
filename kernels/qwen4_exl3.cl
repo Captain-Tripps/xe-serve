@@ -962,6 +962,58 @@ inline void exl3_fwht128_sg16_fast(float v[8], const uint m1, const uint m2, con
     }
 }
 
+// 1.3a Row-parallel Routed MoE input rotation -> FP16 (large-P prefill fast path).
+//      Same per-128-block arithmetic, subgroup order, invalid-expert zero fill, and output bytes as
+//      exl3_moe_input_had128_bf16, but one 256-thread WG owns one row and walks all K/128 blocks.
+//      This removes the tiny one-subgroup-per-block wavefronts and writes sequential 256B blocks.
+//      Grid: (P, 1, 1), Local: (256, 1, 1) (16 SGs, 0 B spill)
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void exl3_moe_input_had128_pos_f16(
+    global const ushort* restrict X_bf16,
+    global const half*   restrict Suh,
+    global const int*    restrict Ids,
+    global const int*    restrict Perm,
+    global half*         restrict Out_f16,
+    const int P, const int K, const int E, const int in_div
+) {
+    const int pos  = (int)get_group_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    if (pos >= P) return;
+    const int orig = (Perm != 0) ? Perm[pos] : pos;
+    const int e    = Ids[orig];
+    const int n_blk = K >> 7;
+    if (e < 0 || e >= E) {
+        for (int blk = sg; blk < n_blk; blk += 16) {
+            const ushort8 z = (ushort8)(0);
+            intel_sub_group_block_write_us8((global ushort*)(Out_f16 + (long)pos * K + blk * 128), z);
+        }
+        return;
+    }
+    const int in_row = orig / in_div;
+    global const ushort* xp = X_bf16 + (long)in_row * K;
+    global const half*   sp = Suh + (long)e * K;
+    const uint m1 = (lane & 1) ? 0x80000000u : 0u;
+    const uint m2 = (lane & 2) ? 0x80000000u : 0u;
+    const uint m4 = (lane & 4) ? 0x80000000u : 0u;
+    const uint m8 = (lane & 8) ? 0x80000000u : 0u;
+    for (int blk = sg; blk < n_blk; blk += 16) {
+        const int k0 = blk * 128;
+        const ushort8 xraw = intel_sub_group_block_read_us8(xp + k0);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(sp + k0));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+        }
+        exl3_fwht128_sg16_fast(v, m1, m2, m4, m8);
+        ushort8 out_h;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) out_h[j] = as_ushort((half)v[j]);
+        intel_sub_group_block_write_us8((global ushort*)(Out_f16 + (long)pos * K + k0), out_h);
+    }
+}
+
 // 1.3b Sorted-row sequential dual Gate+Up MoE input rotation -> FP16 + exact FP16 row sums Asum_g/Asum_u.
 //      Reads L2-resident X_bf16[Perm[pos]/top_k] and L1-hot expert Suh_g/Suh_u; writes 100% sequential 256B rows.
 //      Grid: (P, 1, 1), Local: (256, 1, 1) (16 SGs = 128-GRF, 0 B spill)
