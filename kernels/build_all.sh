@@ -89,11 +89,11 @@ TARGETS = [
          "q4df_gconv_post_add_rmsnorm_inj_bf16",
          "q4df_i8_dpas_m8_", "q4df_i8_dpas_m16_", "q4df_i8_lm_head_inplace_",
      )),
-    # Loaded only for the drafter XMX/W4 switches (11 = 9 + q4df_w4a4_actq_g128, q4df_w4a4_dpas_k64);
+    # Loaded only for the drafter XMX/W4 switches (14 = 9 + q4df_w4a4_actq_g128, q4df_w4a4_dpas_k64 + 3 opt-in XeDraft-v2 head kernels);
     # install.sh still requires it in every pack.
     ("dflash_xmx", "dflash_xmx.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
-     11, False, ("q4df_",)),
+     14, False, ("q4df_", "xedraft_v2_head_")),
     ("inkling2_dspark", "inkling2_dspark.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      14, True, None),
