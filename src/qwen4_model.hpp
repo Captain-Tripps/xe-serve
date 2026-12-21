@@ -460,9 +460,14 @@ public:
     ze_kernel_handle_t k_attn_dec_s1_asym_    = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_asym_  = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_asym_g12_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_asym_g12_lut256_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_asym_g12_h2_ = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_ = nullptr;
     // gqa = 12 single-pass variant (24 subgroups); nullptr with XE_QSA_G12_SINGLE_PASS=0.
     ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_g12_ = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_g4_m16_ = nullptr;
+    ze_kernel_handle_t k_qsa_tile16_union_ = nullptr;
+    void* d_qsa_union_mask16_ = nullptr;
     bool k8v4_xmx_prefill_ = true;
     ze_kernel_handle_t k_ms_qkv_rope_mf_    = nullptr;
     ze_kernel_handle_t k_ms_attn_s1_mf_     = nullptr;
@@ -527,6 +532,8 @@ public:
     ze_kernel_handle_t k_hc_down_w8g32_pre_m64_n64_  = nullptr; // qwen4_hc_down_w8g32_pre_m64_n64 (256-GRF, 0-spill, bit-exact 64M)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n256_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n256 (256-GRF, 0-spill, SK=2 32Mx256N)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n320_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n320 (256-GRF, 0-spill, 0-SLM 32Mx320N)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_m16_n160_sk2_ = nullptr; // qwen4_hc_down_w8g32_pre_m16_n160_sk2 (256-GRF, 0-spill, SK=2 16Mx160N)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n160_sk2_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n160_sk2 (256-GRF, 0-spill, SK=2 32Mx160N)
     ze_kernel_handle_t k_hc_up_w8g32_pre_m64_        = nullptr; // qwen4_hc_up_w8g32_pre_m64 (256-GRF, 0-spill, bit-exact 64M x 64H)
     bool has_hc_g32_kernels() const {
         return k_hc_down_w8g32_dec_sk4_ != nullptr && k_hc_down_w8g32_dec_sk4_m16_ != nullptr &&

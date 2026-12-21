@@ -3684,6 +3684,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         k_attn_dec_s1_asym_   = l0_.get_kernel(mod_kv_mf_128_, "qwen4_attn_gqa_ki8_vmf4_d256");
         k_qsa_sparse_s1_asym_ = l0_.get_kernel(mod_kv_mf_128_, "qwen4_qsa_sparse_s1_ki8_vmf4");
         k_qsa_sparse_s1_asym_g12_ = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_qsa_sparse_s1_ki8_vmf4_g12");
+        k_qsa_sparse_s1_asym_g12_lut256_ = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_qsa_sparse_s1_ki8_vmf4_g12_lut256");
+        k_qsa_sparse_s1_asym_g12_h2_ = l0_.try_get_kernel(mod_kv_mf_128_, "qwen4_qsa_sparse_s1_ki8_vmf4_g12_h2");
         if (k8v4_xmx_prefill_) {
             mod_kv_mf_ = l0_.load_module(kdir, "qwen4_kv_manifold", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
             k_qsa_xmx_pre_v2_asym_ = l0_.try_get_kernel(mod_kv_mf_, "qwen4_qsa_xmx_prefill_v2_ki8_vmf4");
@@ -3697,6 +3699,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
             // the two 8-head passes. The g12 kernel needs 72 KiB SLM, so the DG2/Xe1 (64 KiB) pack omits it.
             if (env_switch("XE_QSA_G12_SINGLE_PASS", true)) {
                 k_qsa_xmx_pre_v2_asym_g12_ = l0_.try_get_kernel(mod_kv_mf_, "qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g12");
+                k_qsa_xmx_pre_v2_asym_g4_m16_ = l0_.try_get_kernel(mod_kv_mf_, "qwen4_qsa_xmx_prefill_v2_ki8_vmf4_g4_m16");
+                k_qsa_tile16_union_ = l0_.try_get_kernel(mod_kv_mf_, "qwen4_qsa_tile16_union");
             }
         }
     }
@@ -3902,6 +3906,8 @@ void Qwen4Engine::load_i8_tier_kernels() {
     k_hc_down_w8g32_pre_m64_n64_  = l0_.try_get_kernel(mod_i8_tiers_,    "qwen4_hc_down_w8g32_pre_m64_n64");
     k_hc_down_w8g32_pre_m32_n256_ = l0_.try_get_kernel(mod_i8_tiers_,    "qwen4_hc_down_w8g32_pre_m32_n256");
     k_hc_down_w8g32_pre_m32_n320_ = l0_.try_get_kernel(mod_i8_tiers_,    "qwen4_hc_down_w8g32_pre_m32_n320");
+    k_hc_down_w8g32_pre_m16_n160_sk2_ = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_down_w8g32_pre_m16_n160_sk2");
+    k_hc_down_w8g32_pre_m32_n160_sk2_ = l0_.try_get_kernel(mod_i8_tiers_, "qwen4_hc_down_w8g32_pre_m32_n160_sk2");
     k_hc_up_w8g32_pre_m64_        = l0_.try_get_kernel(mod_i8_tiers_,    "qwen4_hc_up_w8g32_pre_m64");
     k_i8_g128_pre_ = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_g128_prefill");
     k_i8_row_pre_      = l0_.get_kernel(mod_i8_tiers_,    "qwen4_i8_row_prefill");
@@ -5297,9 +5303,13 @@ void Qwen4Engine::alloc_scratch_and_kv() {
     size_t max_groups = (size_t)((max_seq_ + cfg_.indexer_compress_ratio - 1) / cfg_.indexer_compress_ratio);
     ph_qsa.add(&d_idx_scores_, qwen4_idx_scores_floats(M, max_groups) * sizeof(float));
     ph_qsa.add(&d_idx_sel_,  (size_t)M * idx_sel_groups * sizeof(int));
-    size_t n_qsa_tiles = (size_t)((M + 7) / 8);
+    // Pad tile count to even so n_qsa_tiles * 4096 == n_tiles16 * 8192 (reuses d_qsa_union_g_ for tile16 union).
+    size_t n_qsa_tiles = (size_t)((M + 15) / 16) * 2;
     ph_qsa.add(&d_qsa_union_g_,    n_qsa_tiles * 8 * idx_sel_groups * sizeof(int));
     ph_qsa.add(&d_qsa_union_mask_, n_qsa_tiles * 8 * idx_sel_groups * sizeof(uint8_t));
+    if (kv_asym() && (cfg_.num_heads / std::max(1, cfg_.num_kv_heads)) == 12) {
+        ph_qsa.add(&d_qsa_union_mask16_, (n_qsa_tiles / 2) * 8192 * sizeof(uint16_t));
+    }
     d_qsa_union_cnt_  = l0_.alloc_device(n_qsa_tiles * sizeof(int), 64);
     // Top-512 level-0 histograms: a dedicated allocation (the phase arena would overwrite it) that is zero between
     // launches, because qwen4_qsa_topk512_select re-zeroes each row qwen4_qsa_topk512_hist filled.
@@ -8372,11 +8382,26 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
                     static const bool no_hc_g32_fast = env_flag_on("XE_HC_G32_NO_FAST");
                     static const bool no_hc_m32_n256 = env_flag_on("XE_HC_NO_M32_N256");
                     static const bool no_hc_m32_n320 = env_flag_on("XE_HC_NO_M32_N320");
+                    static const bool no_hc_pre_opt  = env_flag_on("XE_NO_HC_PREFILL_OPT");
                     l0_.launch(k_hc_comb_norm_inj_, 4u, (uint32_t)((ms + comb_tpw - 1) / comb_tpw), 1, hc_thr, 1, 1,
                                hs_s, pb_s, pi_s, hc.hc_norm, hi ? hc.inject_w : d_dummy_,
                                d_hc_norm_, d_hc_partial_inj_, H, hp, hi, cfg_.rms_norm_eps, ms);
                     if (ms <= hc_s16_max_m_g32) {
                         l0_.launch(k_hc_down_w8g32_pre_s16_, (uint32_t)((hc.down_proj.N + 15) / 16), (uint32_t)((ms + 7) / 8), 1, 64, 1, 1,
+                                   d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32,
+                                   d_hc_partial_inj_, d_hc_lr_, io_s,
+                                   ms, hc.down_proj.N, hc.down_proj.K, hi);
+                    } else if (!no_hc_g32_fast && !no_hc_pre_opt && ms >= 512 &&
+                               (hc.down_proj.N % 160) == 0 && (hc.down_proj.K & 63) == 0 &&
+                               k_hc_down_w8g32_pre_m32_n160_sk2_ != nullptr) {
+                        l0_.launch(k_hc_down_w8g32_pre_m32_n160_sk2_, (uint32_t)(hc.down_proj.N / 160), (uint32_t)((ms + 31) / 32), 1, 320, 1, 1,
+                                   d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32,
+                                   d_hc_partial_inj_, d_hc_lr_, io_s,
+                                   ms, hc.down_proj.N, hc.down_proj.K, hi);
+                    } else if (!no_hc_g32_fast && !no_hc_pre_opt &&
+                               (hc.down_proj.N % 160) == 0 && (hc.down_proj.K & 63) == 0 &&
+                               k_hc_down_w8g32_pre_m16_n160_sk2_ != nullptr) {
+                        l0_.launch(k_hc_down_w8g32_pre_m16_n160_sk2_, (uint32_t)(hc.down_proj.N / 160), (uint32_t)((ms + 15) / 16), 1, 320, 1, 1,
                                    d_hc_norm_, hc.down_proj.q_pack, hc.down_proj.s_g32,
                                    d_hc_partial_inj_, d_hc_lr_, io_s,
                                    ms, hc.down_proj.N, hc.down_proj.K, hi);
@@ -8819,7 +8844,28 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             void* q_c   = static_cast<uint16_t*>(d_q_) + (size_t)c0 * Hq * D;
             void* sel_c = static_cast<int*>(d_idx_sel_) + (size_t)c0 * cfg_.idx_sel_groups();
             void* out_c = static_cast<uint16_t*>(d_attn_out_) + (size_t)c0 * Hq * D;
+            static const bool no_g12_sparse_m8_opt = env_flag_on("XE_NO_QSA_G12_SPARSE_M8_OPT");
+            int eff_splits = splits;
+            if (gqa == 12 && use_g12_sparse_dec_ && !no_g12_sparse_m8_opt &&
+                n >= 4 && n <= 7 && splits == 32 && k_qsa_sparse_s1_asym_g12_lut256_ != nullptr &&
+                mid_slots_ >= (size_t)n * (size_t)Hq * 64u) {
+                eff_splits = 64;
+            }
             for (int hb = 0; hb < gqa; hb += 8) {
+                if (gqa == 12 && use_g12_sparse_dec_ && !no_g12_sparse_m8_opt &&
+                    n > 8 && k_qsa_sparse_s1_asym_g12_h2_ != nullptr) {
+                    l0_.launch(k_qsa_sparse_s1_asym_g12_h2_, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)n, 96, 1, 1,
+                               q_c, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink, sel_c, positions + c0,
+                               d_mid_o_, d_mid_ml_, Hq, Hkv, splits, scale);
+                    break;
+                }
+                if (gqa == 12 && use_g12_sparse_dec_ && !no_g12_sparse_m8_opt &&
+                    k_qsa_sparse_s1_asym_g12_lut256_ != nullptr) {
+                    l0_.launch(k_qsa_sparse_s1_asym_g12_lut256_, (uint32_t)Hkv, (uint32_t)eff_splits, (uint32_t)n, 192, 1, 1,
+                               q_c, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink, sel_c, positions + c0,
+                               d_mid_o_, d_mid_ml_, Hq, Hkv, eff_splits, scale);
+                    break;
+                }
                 if (gqa == 12 && use_g12_sparse_dec_ && k_qsa_sparse_s1_asym_g12_ != nullptr) {
                     l0_.launch(k_qsa_sparse_s1_asym_g12_, (uint32_t)Hkv, (uint32_t)splits, (uint32_t)n, 192, 1, 1,
                                q_c, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink, sel_c, positions + c0,
@@ -8831,18 +8877,42 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
                            d_mid_o_, d_mid_ml_, Hq, Hkv, splits, scale, hb);
             }
             l0_.launch(k_attn_dec_s2_, (uint32_t)Hq, (uint32_t)n, 1, 256, 1, 1,
-                       d_mid_o_, d_mid_ml_, out_c, Hq, D, splits);
+                       d_mid_o_, d_mid_ml_, out_c, Hq, D, eff_splits);
         }
     };
     // gqa = 12 XMX prefill in one launch (k8v4, BF16, and INT8 KV): 24 subgroups stage each K/V tile once for all
     // 12 heads instead of once per 8-head pass. Every (head, D-half) subgroup runs identical arithmetic (bit-exact).
+    static const bool no_g12_pre_opt = env_flag_on("XE_NO_QSA_G12_PREFILL_OPT");
+    static const int g12_pre_mode = []() {
+        const char* v = std::getenv("XE_QSA_G12_PREFILL_MODE");
+        if (!v) return 2; // 2 = 3x g4_m16 (100% 32/32 SGs/core), 1 = 2pass (hb=0,8), 0 = orig g12
+        if (std::string(v) == "orig") return 0;
+        if (std::string(v) == "2pass") return 1;
+        return 2;
+    }();
     const bool asym_g12 = kv_asym() && gqa == 12 && k_qsa_xmx_pre_v2_asym_g12_ != nullptr;
+    const bool asym_g12_m16 = asym_g12 && !no_g12_pre_opt && g12_pre_mode == 2 &&
+                              k_qsa_xmx_pre_v2_asym_g4_m16_ != nullptr &&
+                              k_qsa_tile16_union_ != nullptr && d_qsa_union_mask16_ != nullptr;
     const bool i8_g12   = kv_sym(Q4KvQuant::Int8) && gqa == 12 && k_qsa_xmx_pre_v2_i8_g12_ != nullptr;
     const bool bf16_g12 = !kv_asym() && !kv_is_manifold() && !kv_sym(Q4KvQuant::Int4) && !kv_sym(Q4KvQuant::Int8) &&
                           gqa == 12 && k_qsa_xmx_pre_v2_g12_ != nullptr;
     const bool any_g12  = asym_g12 || i8_g12 || bf16_g12;
     auto launch_xmx_g12 = [&](uint32_t tiles, void* q, int* pos, void* o, int rows, int sparse) {
-        if (asym_g12) {
+        if (asym_g12_m16) {
+            const uint32_t t16 = (uint32_t)((rows + 15) / 16);
+            for (int hb = 0; hb < gqa; hb += 4) {
+                l0_.launch(k_qsa_xmx_pre_v2_asym_g4_m16_, t16, (uint32_t)Hkv, 1, 256, 1, 1,
+                           q, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
+                           d_qsa_union_g_, d_qsa_union_mask16_, d_qsa_union_cnt_, pos, o, rows, Hq, Hkv, scale, sparse, hb);
+            }
+        } else if (asym_g12 && !no_g12_pre_opt && g12_pre_mode == 1 && k_qsa_xmx_pre_v2_asym_ != nullptr) {
+            for (int hb = 0; hb < gqa; hb += 8) {
+                l0_.launch(k_qsa_xmx_pre_v2_asym_, tiles, (uint32_t)Hkv, 1, 256, 1, 1,
+                           q, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
+                           d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, pos, o, rows, Hq, Hkv, scale, sparse, hb);
+            }
+        } else if (asym_g12) {
             l0_.launch(k_qsa_xmx_pre_v2_asym_g12_, tiles, (uint32_t)Hkv, 1, 384, 1, 1,
                        q, lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale, lw.v_sink,
                        d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, pos, o, rows, Hq, Hkv, scale, sparse);
@@ -9239,8 +9309,14 @@ void Qwen4Engine::launch_qsa(const Q4LayerWeights& lw, void* x, void* out, int M
             auto* positions_sparse = positions + sparse_q_off;
             auto* q_sparse = static_cast<uint16_t*>(d_q_) + (size_t)sparse_q_off * Hq * D;
             auto* attn_sparse = static_cast<uint16_t*>(d_attn_out_) + (size_t)sparse_q_off * Hq * D;
-            l0_.launch(k_qsa_tile8_union_, n_tiles, 1, 1, 256, 1, 1,
-                       idx_sel_sparse, positions_sparse, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, sparse_m);
+            if (asym_g12_m16) {
+                const uint32_t t16 = (uint32_t)((sparse_m + 15) / 16);
+                l0_.launch(k_qsa_tile16_union_, t16, 1, 1, 256, 1, 1,
+                           idx_sel_sparse, positions_sparse, d_qsa_union_g_, d_qsa_union_mask16_, d_qsa_union_cnt_, sparse_m);
+            } else {
+                l0_.launch(k_qsa_tile8_union_, n_tiles, 1, 1, 256, 1, 1,
+                           idx_sel_sparse, positions_sparse, d_qsa_union_g_, d_qsa_union_mask_, d_qsa_union_cnt_, sparse_m);
+            }
             int sp1 = 1;
             if (any_g12) launch_xmx_g12(n_tiles, q_sparse, positions_sparse, attn_sparse, sparse_m, sp1);
             for (int hb = 0; hb < gqa && !any_g12; hb += 8) {
