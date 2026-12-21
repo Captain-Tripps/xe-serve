@@ -134,7 +134,7 @@ hf download joaosump/DeepSeek-V4.1-Flash-1214-EXL3-2.25bpw --local-dir ~/models/
 
 # Matching 1214 external FP8 Engram shards + inference/engram.py (~189 GiB, required for every 1214 upload above):
 hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
-  --include "model-00047-of-00048.safetensors" "model-00048-of-00048.safetensors" "config.json" "inference/*" \
+  --include "model-00047-of-00048.safetensors" --include "model-00048-of-00048.safetensors" --include "config.json" --include "inference/*" \
   --local-dir ~/models/dsv41-1214-engram
 
 # One-time metadata helper (required if the EXL3 folder has no inline engram_meta.safetensors).
