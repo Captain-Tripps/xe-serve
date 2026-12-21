@@ -75,7 +75,7 @@ xe-serve agent pi       --model ~/models/Qwen4-35B-A3B-exl3-4.17
 
 ## Verified Performance (Real Sampling, `T > 0`)
 
-All figures below use real model-card sampling (`T > 0`, thinking on) and lossless speculative parity (`ndiff = 0`) per [`docs/RELEASE-CONDITIONS.md`](docs/RELEASE-CONDITIONS.md). We never publish greedy (`temp=0`) decode speeds as headlines. Full tables and context curves (`4K` to `256K+`) live in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`CHANGELOG.md`](CHANGELOG.md).
+All figures below use real model-card sampling (`T > 0`, thinking on) and lossless speculative parity (`ndiff = 0`) per [`docs/RELEASE-CONDITIONS.md`](docs/RELEASE-CONDITIONS.md). We never publish greedy (`temp=0`) decode speeds as headlines. Browse live community results across Arc rigs on **[xecores.com/results](https://xecores.com/results)**, or check full tables and `4K` to `256K+` context curves in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and [`CHANGELOG.md`](CHANGELOG.md).
 
 | Hardware | Provenance | Model & Quant | Real-Sampling Result |
 |---|---|---|---|
