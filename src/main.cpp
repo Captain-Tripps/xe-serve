@@ -22,6 +22,7 @@
 #include "structured_speculative.hpp"
 #include "thinking_budget.hpp"
 #include "proto_common.hpp"
+#include "secret_args.hpp"
 #include "update_check.hpp"
 #include "updater.hpp"
 #include "version.hpp"
@@ -9196,6 +9197,8 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
         std::fprintf(stderr, "Error: %s\n\n%s", err.c_str(), launcher_usage().c_str());
         return 2;
     }
+    // parse_launcher_args already copied every value into lcfg; hide --api-key from /proc/<pid>/cmdline.
+    xe2::mask_secret_argv(argc, original_argv);
     if (lcfg.models_dir.empty()) {
         const char* home = std::getenv("HOME");
         lcfg.models_dir = (home && *home) ? (std::string(home) + "/models") : "/tmp/xe-serve-models";
@@ -9490,6 +9493,9 @@ static int run_main(int argc, char** original_argv) {
         if (cmd == "addon" || cmd == "addons") return xe2::addons::run_addon_subcommand(argc, original_argv);
     }
     auto argv = xe2::merge_cli_config(argc, original_argv);
+    // Parsing below reads the merged copies; the original argv buffers are only ever seen
+    // through /proc/<pid>/cmdline, so mask --api-key values there right away.
+    xe2::mask_secret_argv(argc, original_argv);
     {
         bool want_auto_profile = false;
         std::string auto_model_dir;
