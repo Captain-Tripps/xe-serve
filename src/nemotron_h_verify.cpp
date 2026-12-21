@@ -11,12 +11,16 @@
 // Attention rows run in groups that share the split bucket of serial decode at their own position. The Mamba conv
 // and SSM scan use the chunk kernels, which repeat the step kernels' per-token arithmetic (nh_mamba_*_chunk_bf16).
 //
-// Mamba state: verify scans a copy of each layer's SSM state and reads (never writes) the conv history, so the live
-// state stays at position pos. Each layer keeps its verify rows of in_proj's output (xBC before the conv, dt) and of
-// the conv output; commit_verify(n) replays the conv-history update and the SSM scan over the first n rows only.
+// Mamba state: verify reads (never writes) the conv history, so the live state stays at position pos. The legacy path
+// scans a copy of each layer's SSM state. nh_mamba_ssm_rows128_bf16 makes that scan read-only by default and commit
+// rescans the accepted prefix in place; XE_NH_SSM_CHECKPOINTS=1 instead saves every row's exact state in that same
+// single pass and commit promotes one checkpoint. Each layer keeps its verify rows of in_proj's output (xBC before
+// the conv, dt) and of the conv output; commit_verify(n) replays the conv-history update over the first n rows only.
 // The K/V rows of rejected drafts stay in the cache past the committed position and are overwritten by later rows
 // before any query reads them (attention reads positions 0..pos of its own row).
 #include "nemotron_h_model.hpp"
+
+#include "env_flag.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -28,6 +32,17 @@
 namespace xe2 {
 namespace {
 [[noreturn]] void nv_fail(const std::string& why) { throw std::runtime_error("NemotronH verify: " + why + " (fail-closed)"); }
+
+template<class F>
+void replay(L0Runtime& rt, ze_command_list_handle_t& graph, F body) {
+    if (!graph) {
+        auto cl = rt.begin_record();
+        try { body(); rt.end_record(cl); }
+        catch (...) { rt.abort_record(); rt.destroy_recorded(cl); throw; }
+        graph = cl;
+    }
+    rt.execute_recorded(graph);
+}
 } // namespace
 
 void NemotronHEngine::enable_taps(const std::vector<int>& layer_ids) {
@@ -37,6 +52,14 @@ void NemotronHEngine::enable_taps(const std::vector<int>& layer_ids) {
         for (auto g : per_bucket) {
             if (g != nullptr) nv_fail("enable_taps must run before the first forward (decode graphs are recorded)");
         }
+    }
+    for (auto& per_bucket : verify_graphs_) {
+        for (auto g : per_bucket) {
+            if (g != nullptr) nv_fail("enable_taps must run before the first verify (verify graphs are recorded)");
+        }
+    }
+    for (auto g : commit_graphs_) {
+        if (g != nullptr) nv_fail("enable_taps must run before the first verify (commit graphs are recorded)");
     }
     if (slot_pos_[0] != 0 || verify_m_ != 0) nv_fail("enable_taps must run before the first forward");
     std::set<int> seen;
@@ -77,7 +100,11 @@ void NemotronHEngine::alloc_verify() {
     const NemotronHConfig& c = cfg_;
     const size_t R = kMaxVerifyRows;
     const int NP = zx_n_, CD = c.mamba_conv_dim(), V = c.vocab_size;
-    size_t bytes = (size_t)c.count(NemotronHLayer::Mamba) * R * (NP + CD) * 2 + (size_t)c.mamba_inner() * c.ssm_state_size * 4 +
+    const bool save = num_slots_ == 1 && k_ssm_rows128_ && env_flag_on("XE_NH_SSM_CHECKPOINTS");
+    const size_t state_bytes = (size_t)c.mamba_inner() * c.ssm_state_size * sizeof(float);
+    const size_t scan_bytes = save ? (size_t)c.count(NemotronHLayer::Mamba) * R * state_bytes
+                                   : (k_ssm_rows128_ ? 0 : state_bytes);
+    size_t bytes = (size_t)c.count(NemotronHLayer::Mamba) * R * (NP + CD) * 2 + scan_bytes +
                    R * c.num_heads * 128 * ((size_t)c.head_dim + 2) * 4 + R * V * 4;
     l0_.check_vram_budget(bytes, "NemotronH verify buffers");
     auto dev = [&](size_t b) {
@@ -87,12 +114,14 @@ void NemotronHEngine::alloc_verify() {
     };
     v_zx_.assign((size_t)c.num_layers, nullptr);
     v_conv_.assign((size_t)c.num_layers, nullptr);
+    if (save) v_ssm_.resize((size_t)c.num_layers);
     for (int l = 0; l < c.num_layers; ++l) {
         if (layers_[(size_t)l].type != NemotronHLayer::Mamba) continue;
         v_zx_[(size_t)l] = dev(R * NP * 2);
         v_conv_[(size_t)l] = dev(R * CD * 2);
+        if (save) v_ssm_[(size_t)l] = dev(R * state_bytes);
     }
-    d_ssm_tmp_ = dev((size_t)c.mamba_inner() * c.ssm_state_size * 4);
+    if (!k_ssm_rows128_) d_ssm_tmp_ = dev(state_bytes);
     verify_vmid_bytes_ = R * (size_t)c.num_heads * 128 * (size_t)c.head_dim * 4;
     d_vmid_o_ = dev(verify_vmid_bytes_);
     d_vmid_ml_ = dev(R * c.num_heads * 128 * 2 * 4);
@@ -139,10 +168,16 @@ void NemotronHEngine::verify_body(int M) {
             i8_dec_rows(L.in_proj, d_xr_, zx, M);  // [M, z | xBC | dt], kept for commit_verify
             void* xbc = static_cast<uint16_t*>(zx) + I;
             void* dt = static_cast<uint16_t*>(zx) + I + CD;
-            // Conv over the rows with the live history (read only), then the scan on a copy of the live SSM state.
+            // Conv over the rows with the live history (read only). The direct scan is read-only by default; with
+            // XE_NH_SSM_CHECKPOINTS it writes the exact state after every row for commit_verify to promote.
             mamba_conv_rows(L, L.conv_state, xbc, cv, M);
-            l0_.d2d(d_ssm_tmp_, L.ssm_state, ssm_bytes);
-            mamba_ssm_rows(L, cv, dt, d_ssm_tmp_, M);
+            if (k_ssm_rows128_) {
+                void* checkpoints = v_ssm_.empty() ? nullptr : v_ssm_[(size_t)l];
+                ssm_rows128(L, cv, dt, L.ssm_state, checkpoints, d_y_, M, checkpoints ? I * 128 : 0);
+            } else {
+                l0_.d2d(d_ssm_tmp_, L.ssm_state, ssm_bytes);
+                mamba_ssm_rows(L, cv, dt, d_ssm_tmp_, M);
+            }
             l0_.launch(k_gnorm_, (uint32_t)c.mamba_n_groups, m, 1u, 256u, 1u, 1u, d_y_, zx, L.gnorm, d_g_, I, NP,
                        I / c.mamba_n_groups, eps);
             fwht(d_g_, signs_.at(I), d_gr_, I, M);
@@ -222,24 +257,31 @@ void NemotronHEngine::verify_rows(const int* tok_ids, int pos, int M, int* out_n
         h_vpos_[i] = pos + i;
     }
     verify_pos_ = pos;
-    l0_.h2d(d_tok_, h_vtok_, (size_t)M * sizeof(int));
-    l0_.h2d(d_pos_, h_vpos_, (size_t)M * sizeof(int));
+    auto body = [&] {
+        l0_.h2d(d_tok_, h_vtok_, (size_t)M * sizeof(int));
+        l0_.h2d(d_pos_, h_vpos_, (size_t)M * sizeof(int));
+        verify_body(M);
+        l0_.d2h(h_vout_, d_vout_, (size_t)M * sizeof(int));
+    };
     const auto t0 = std::chrono::steady_clock::now();
-    if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times
-    verify_body(M);
-    l0_.d2h(h_vout_, d_vout_, (size_t)M * sizeof(int));
-    l0_.sync();
-    if (l0_.ts_enabled_) {
-        const std::string tag = "nemotron_h verify M=" + std::to_string(M) + " pos=" + std::to_string(pos);
-        l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    const int b = nh_split_bucket(pos);
+    if (use_graph_replay_ && !l0_.ts_enabled_ && b == nh_split_bucket(pos + M - 1)) {
+        l0_.sync();  // drain any immediate drafter context ingest before the replay queue uses the taps
+        replay(l0_, verify_graphs_[b][M - 1], body);
+    } else {
+        if (l0_.ts_enabled_) { l0_.sync(); l0_.ts_begin(); }  // XE_SERVE_TS_PROFILE=1: per-kernel GPU times
+        body();
+        l0_.sync();
+        if (l0_.ts_enabled_) {
+            const std::string tag = "nemotron_h verify M=" + std::to_string(M) + " pos=" + std::to_string(pos);
+            l0_.ts_dump(tag.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
     }
     for (int i = 0; i < M; ++i) out_next[i] = h_vout_[i];
     verify_m_ = M;
 }
 
-void NemotronHEngine::commit_verify(int n) {
-    if (verify_m_ == 0) nv_fail("commit_verify without a pending verify");
-    if (n < 1 || n > verify_m_) nv_fail("commit_verify needs 1 <= n <= " + std::to_string(verify_m_));
+void NemotronHEngine::commit_body(int n) {
     const NemotronHConfig& c = cfg_;
     const int I = c.mamba_inner(), CD = c.mamba_conv_dim();
     for (int l = 0; l < c.num_layers; ++l) {
@@ -249,7 +291,24 @@ void NemotronHEngine::commit_verify(int n) {
         void* xbc = static_cast<uint16_t*>(zx) + I;
         void* dt = static_cast<uint16_t*>(zx) + I + CD;
         mamba_conv_state_rows(L.conv_state, xbc, n);
-        mamba_ssm_rows(L, v_conv_[(size_t)l], dt, L.ssm_state, n);
+        if (!v_ssm_.empty()) {
+            const size_t bytes = (size_t)I * 128 * sizeof(float);
+            l0_.d2d(L.ssm_state, static_cast<uint8_t*>(v_ssm_[(size_t)l]) + (n - 1) * bytes, bytes);
+        } else if (k_ssm_rows128_) {
+            ssm_rows128(L, v_conv_[(size_t)l], dt, L.ssm_state, L.ssm_state, nullptr, n, 0);
+        } else {
+            mamba_ssm_rows(L, v_conv_[(size_t)l], dt, L.ssm_state, n);
+        }
+    }
+}
+
+void NemotronHEngine::commit_verify(int n) {
+    if (verify_m_ == 0) nv_fail("commit_verify without a pending verify");
+    if (n < 1 || n > verify_m_) nv_fail("commit_verify needs 1 <= n <= " + std::to_string(verify_m_));
+    if (use_graph_replay_ && !l0_.ts_enabled_) {
+        replay(l0_, commit_graphs_[n - 1], [&] { commit_body(n); });
+    } else {
+        commit_body(n);
     }
     set_pos(0, verify_pos_ + n);
     verify_m_ = 0;

@@ -6572,6 +6572,58 @@ kernel void nh_mamba_ssm_chunk_bf16(
     }
 }
 
+// Two channels per subgroup. A null destination is a read-only speculative scan;
+// a nonzero output stride saves every row instead of just the final state.
+__attribute__((intel_reqd_sub_group_size(16)))
+kernel void nh_mamba_ssm_rows128_bf16(
+    global const ushort* restrict xbc, global const ushort* restrict dt_raw,
+    global const ushort* restrict dt_bias, global const ushort* restrict A_log,
+    global const ushort* restrict Dskip, global const float* src, global float* dst,
+    global ushort* restrict y, const int H, const int P, const int G,
+    const float dt_min, const float dt_max, const int xbc_stride, const int dt_stride,
+    const int M, const int checkpoint_stride
+) {
+    const int h = (int)get_group_id(0), lane = (int)get_sub_group_local_id();
+    const int p = 16 * (int)get_group_id(1) + 2 * (int)get_sub_group_id();
+    const int ch = h * P + p, g = h / (H / G);
+    const float dtb = bf16_to_f32(dt_bias[h]), negA = -exp(bf16_to_f32(A_log[h]));
+    const float skip = bf16_to_f32(Dskip[h]);
+    float s[2][8];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) s[i][j] = src[(ch+i)*128 + lane + 16*j];
+    }
+    __attribute__((opencl_unroll_hint(1)))
+    for (int t = 0; t < M; ++t) {
+        global const ushort* row = xbc + (long)t * xbc_stride;
+        const float v = bf16_to_f32(dt_raw[(long)t * dt_stride + h]) + dtb;
+        const float dt = fmin(fmax((v > 20.0f) ? v : log1p(exp(v)), dt_min), dt_max);
+        const float da = exp(dt * negA);
+        global const ushort* b = row + H*P + g*128;
+        const ushort8 bv = intel_sub_group_block_read_us8(b);
+        const ushort8 cv = intel_sub_group_block_read_us8(b + G*128);
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float x = bf16_to_f32(row[ch+i]);
+            const float dtx = dt*x;
+            float acc = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float sn = fma(s[i][j], da, dtx * bf16_to_f32(bv[j]));
+                s[i][j] = sn;
+                acc = fma(sn, bf16_to_f32(cv[j]), acc);
+            }
+            acc = sub_group_reduce_add(acc);
+            if (lane == 0 && y) y[(long)t*H*P + ch+i] = f32_to_bf16(fma(skip, x, acc));
+            if (dst && (checkpoint_stride || t == M-1)) {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) dst[(long)t*checkpoint_stride + (ch+i)*128 + lane + 16*j] = s[i][j];
+            }
+        }
+    }
+}
+
 // ============================================================================
 // NemotronH multi-slot decode (serve --max-concurrent, src/nemotron_h_model.cpp step_rows): one launch covers the
 // M active sequences, row m being one token of slot row_slot[m]. Every slot owns its conv / SSM state and K/V cache

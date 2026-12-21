@@ -124,6 +124,7 @@ ENGINES = {
         "files": (
             "src/inkling2_model.cpp",
             "src/inkling2_model.hpp",
+            "src/inkling2_prefix_cache.hpp",
             "src/inkling2_dspark.cpp",
         ),
         "sessions": ("run_inkling2_session", "run_inkling2_dspark_session"),
@@ -144,9 +145,6 @@ CONTRACTS = (
 # Explicit, documented waivers for capabilities not yet implemented on specific engines.
 # Stale waivers (where the capability now passes) fail the gate so this map only shrinks.
 WAIVERS = {
-    ("inkling2", "prefix_cache"): (
-        "Inkling-2 looped recurrent stack-state prefix caching is not yet wired."
-    ),
     ("inkling2", "tool_calling"): (
         "Tokenizer::supports_tool_calling() explicitly refuses inkling2/inkling2_loop "
         "fail-closed (no official tool-calling chat template)."
@@ -270,7 +268,7 @@ def main() -> int:
             "prefix_cache": bool(
                 re.search(
                     r"\b(?:Q4PrefixCache|DsLineageCache|Glm5LineageCache|NcLineageCache|NemotronHCache|LineagePrefixCache|"
-                    r"SimpleLivePrefixState|prefix_cache|t2_cache_|Gemma4PrefixCache|capture_kv_snapshot)\b",
+                    r"SimpleLivePrefixState|prefix_cache|t2_cache_|Gemma4PrefixCache|capture_kv_snapshot|capture_slot_prefix)\b",
                     eng_blob + "\n" + sess_blob,
                 )
             ),
