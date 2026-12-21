@@ -190,6 +190,8 @@ SUITES = [
     cpp("test_structured_output_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
     cpp("test_hot_path_zero_alloc_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
+    cpp("test_live_repo_bitmask", srcs=TOK + STRUCT, flags=PTHREAD),
+    cpp("test_live_repo_structured", srcs=TOK + STRUCT, flags=PTHREAD),
     # Include src/http_server.cpp or link the HTTP stack.
     cpp("test_cli_serving", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_boundary_cpu", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD),
