@@ -229,7 +229,7 @@ inline bool exl3_sh_fused_b8_launch(L0Runtime& l0, const Exl3DecSk& s,
     if (gate.bits2 != 8 || up.bits2 != 8 || down.bits2 != 8) return false;
     const int K = gate.K, I = gate.N, N = down.N;
     if (up.K != K || up.N != I || down.K != I) return false;
-    if (K <= 0 || (K % 128) != 0 || I <= 0 || (I % 128) != 0 || I > 512 || N <= 0 || (N % 128) != 0) return false;
+    if (K <= 0 || (K % 128) != 0 || I <= 0 || (I % 128) != 0 || I > 640 || N <= 0 || (N % 128) != 0) return false;
     if (gate.col_offset != 0 || up.col_offset != I || down.col_offset != 0) return false;
     const int sk = exl3_sh_b8_sk(I, K, s.target_wgs);
     if (sk < 2) return false;

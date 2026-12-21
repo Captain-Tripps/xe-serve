@@ -990,7 +990,7 @@ public:
     void* h_tp_flags_      = nullptr; // non-owning shared Host USM WC [tp_size * 64 * 32] uint32 (128B/flag)
     void* h_tp_ag_         = nullptr; // non-owning shared Host USM WC [2 * tp_ag_stride_] BF16
     int   tp_slot_stride_  = 0;       // max_batch * H ushorts
-    int ep_rank_ = 0, ep_size_ = 1; Dsv41EpPeer* ep_peer_ = nullptr; // pure --ep 2 (replicated spine/shared, e % 2 == ep_rank experts)
+    int ep_rank_ = 0, ep_size_ = 1; Dsv41EpPeer* ep_peer_ = nullptr; bool defer_tp_moe_ = false; // pure --ep 2 (replicated spine/shared, e % 2 == ep_rank experts)
     void *d_ep_ids_ = nullptr, *d_ep_acc_f32_ = nullptr, *d_ep_recv_ = nullptr, *d_ep_flags_ = nullptr, *d_ep_sync_ = nullptr, *d_ep_err_ = nullptr, *d_ep_peer_bufs_ = nullptr, *d_ep_peer_flags_ = nullptr, *ep_peer_recv_ = nullptr, *h_ep_host_ = nullptr;
     size_t ep_slot_bytes_ = 0, ep_slot_elems_f32_ = 0, ep_recv_bytes_ = 0, ep_host_bytes_ = 0; uint32_t ep_epoch_ = 0; int ep_p2p_posted_flag_ = 1; bool ep_recording_ = false; bool ep_active() const { return ep_size_ > 1; } int ep_local_experts() const { return ep_active() ? q4_ep_local_count(cfg_.num_experts, ep_rank_, ep_size_) : cfg_.num_experts; }
     bool  tp_prefill_int8_ = false;   // q4_tp_use_int8(tp_prefill_int8_, M) picks INT8 AR / SP RS+AG
@@ -1514,7 +1514,8 @@ public:
                 int layer_begin = 0, int layer_end = -1,
                 bool kv_unified = false, size_t kv_pool_bytes = 0,
                 int max_decode_batch = 8,
-                int ep_rank = 0, int ep_size = 1, Dsv41EpPeer* ep_peer = nullptr);
+                int ep_rank = 0, int ep_size = 1, Dsv41EpPeer* ep_peer = nullptr,
+                bool defer_tp_moe = false);
     ~Qwen4Engine();
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;

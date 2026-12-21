@@ -524,6 +524,8 @@ std::string describe_module_failure(const char* what, const std::string& path,
 }  // namespace
 
 ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
+    const bool prof = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
+    const auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) throw std::runtime_error("Cannot open zebin: " + path);
     size_t sz = (size_t)ifs.tellg();
@@ -537,7 +539,17 @@ ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
     mdesc.pInputModule = bin.data();
     ze_module_handle_t mod = nullptr;
     ze_module_build_log_handle_t log = nullptr;
+    const auto t1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ze_result_t r = zeModuleCreate(context_, device_, &mdesc, &mod, &log);
+    const auto t2 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (prof) {
+        const auto sl = path.rfind('/');
+        const char* base = (sl == std::string::npos) ? path.c_str() : path.c_str() + sl + 1;
+        std::fprintf(stderr, "[load-prof] zeModuleCreate %s sz=%.2fMiB read=%.1fms create=%.1fms\n",
+                     base, sz / 1048576.0,
+                     std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                     std::chrono::duration<double, std::milli>(t2 - t1).count());
+    }
     if (r != ZE_RESULT_SUCCESS) {
         std::string msg = describe_module_failure("zeModuleCreate(native)", path, r, log);
         if (log) zeModuleBuildLogDestroy(log);

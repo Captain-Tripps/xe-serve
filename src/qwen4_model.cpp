@@ -605,16 +605,229 @@ static Q4Linear load_bf16_as_int8_linear(L0Runtime& l0, const SafetensorsStore& 
     return upload_bf16_rows_as_int8_vnni(l0, reinterpret_cast<const uint16_t*>(tv.data), N, K);
 }
 
-static Q4Linear load_bf16_as_int8_g32_linear(L0Runtime& l0, const SafetensorsStore& st, const std::string& key, int K, int N) {
+struct Exl3LoadWorkerPool;
+static void exl3_pool_run(Exl3LoadWorkerPool* pool, const std::function<void(int, int)>& job);
+
+// Fused BF16 -> INT8-g32 + VNNI [nb, kb, 8, 16] packer.
+// Bit-identical to quantize_bf16_to_int8_g32() followed by i8_pack_vnni(), with zero intermediate
+// int8 buffer and zero single-threaded VNNI repack.
+static inline void quant_g32_tile_scalar(const uint16_t* src, int K, int k32, int nb, int kb,
+                                         uint32_t* out_vnni, uint16_t* out_s_g32) {
+    uint32_t* dst = out_vnni + ((size_t)nb * k32 + kb) * 128;
+    uint16_t* sd  = out_s_g32 + ((size_t)nb * k32 + kb) * 16;
+    const int k_off = kb * 32;
+    for (int lane = 0; lane < 16; ++lane) {
+        const uint16_t* grp = src + (size_t)(nb * 16 + lane) * K + k_off;
+        float vals[32];
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            uint32_t u = (uint32_t)grp[i] << 16;
+            float v; std::memcpy(&v, &u, 4);
+            vals[i] = v;
+            float a = std::fabs(v);
+            if (a > amax) amax = a;
+        }
+        float sc_f = std::max(amax, 1e-12f) / 127.0f;
+        uint16_t sc_bf16 = f32_to_bf16_rn(sc_f);
+        float sc_exact = bf16_to_f32_host(sc_bf16);
+        if (sc_exact < 1e-12f) {
+            sc_exact = 1e-12f;
+            sc_bf16 = f32_to_bf16_rn(sc_exact);
+        }
+        sd[lane] = sc_bf16;
+        const float inv = 1.0f / sc_exact;
+        int8_t qbuf[32];
+        for (int i = 0; i < 32; ++i) {
+            int q = (int)std::lrintf(vals[i] * inv);
+            if (q > 127) q = 127;
+            else if (q < -127) q = -127;
+            qbuf[i] = (int8_t)q;
+        }
+        for (int r = 0; r < 8; ++r) {
+            std::memcpy(&dst[r * 16 + lane], qbuf + 4 * r, 4);
+        }
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2")))
+static inline void quant_g32_tile_avx2(const uint16_t* src, int K, int k32, int nb, int kb,
+                                       uint32_t* out_vnni, uint16_t* out_s_g32) {
+    uint32_t* dst = out_vnni + ((size_t)nb * k32 + kb) * 128;
+    uint16_t* sd  = out_s_g32 + ((size_t)nb * k32 + kb) * 16;
+    const int k_off = kb * 32;
+    const __m256i abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
+    const __m256 q_min = _mm256_set1_ps(-127.0f);
+    const __m256 q_max = _mm256_set1_ps(127.0f);
+    for (int lane = 0; lane < 16; ++lane) {
+        const uint16_t* grp = src + (size_t)(nb * 16 + lane) * K + k_off;
+        const __m256i u0 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(grp + 0))), 16);
+        const __m256i u1 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(grp + 8))), 16);
+        const __m256i u2 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(grp + 16))), 16);
+        const __m256i u3 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(grp + 24))), 16);
+        const __m256 v0 = _mm256_castsi256_ps(u0);
+        const __m256 v1 = _mm256_castsi256_ps(u1);
+        const __m256 v2 = _mm256_castsi256_ps(u2);
+        const __m256 v3 = _mm256_castsi256_ps(u3);
+        __m256 am = _mm256_max_ps(
+            _mm256_max_ps(_mm256_and_ps(v0, _mm256_castsi256_ps(abs_mask)),
+                          _mm256_and_ps(v1, _mm256_castsi256_ps(abs_mask))),
+            _mm256_max_ps(_mm256_and_ps(v2, _mm256_castsi256_ps(abs_mask)),
+                          _mm256_and_ps(v3, _mm256_castsi256_ps(abs_mask))));
+        const __m128 hi = _mm256_extractf128_ps(am, 1);
+        __m128 m = _mm_max_ps(_mm256_castps256_ps128(am), hi);
+        m = _mm_max_ps(m, _mm_shuffle_ps(m, m, _MM_SHUFFLE(1, 0, 3, 2)));
+        m = _mm_max_ps(m, _mm_shuffle_ps(m, m, _MM_SHUFFLE(2, 3, 0, 1)));
+        const float amax = _mm_cvtss_f32(m);
+        float sc_f = std::max(amax, 1e-12f) / 127.0f;
+        uint16_t sc_bf16 = f32_to_bf16_rn(sc_f);
+        float sc_exact = bf16_to_f32_host(sc_bf16);
+        if (sc_exact < 1e-12f) {
+            sc_exact = 1e-12f;
+            sc_bf16 = f32_to_bf16_rn(sc_exact);
+        }
+        sd[lane] = sc_bf16;
+        const __m256 inv = _mm256_set1_ps(1.0f / sc_exact);
+        // cvtps_epi32 uses round-to-nearest-even (matches std::lrintf under default FE_TONEAREST).
+        const __m256i i0 = _mm256_cvtps_epi32(_mm256_min_ps(q_max, _mm256_max_ps(q_min, _mm256_mul_ps(v0, inv))));
+        const __m256i i1 = _mm256_cvtps_epi32(_mm256_min_ps(q_max, _mm256_max_ps(q_min, _mm256_mul_ps(v1, inv))));
+        const __m256i i2 = _mm256_cvtps_epi32(_mm256_min_ps(q_max, _mm256_max_ps(q_min, _mm256_mul_ps(v2, inv))));
+        const __m256i i3 = _mm256_cvtps_epi32(_mm256_min_ps(q_max, _mm256_max_ps(q_min, _mm256_mul_ps(v3, inv))));
+        const __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+        const __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
+        const __m256i p8  = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+        alignas(32) uint32_t w8[8];
+        _mm256_store_si256((__m256i*)w8, p8);
+        dst[0 * 16 + lane] = w8[0];
+        dst[1 * 16 + lane] = w8[1];
+        dst[2 * 16 + lane] = w8[2];
+        dst[3 * 16 + lane] = w8[3];
+        dst[4 * 16 + lane] = w8[4];
+        dst[5 * 16 + lane] = w8[5];
+        dst[6 * 16 + lane] = w8[6];
+        dst[7 * 16 + lane] = w8[7];
+    }
+}
+#endif
+
+static void quantize_bf16_to_int8_g32_vnni_into(const uint16_t* src, int N, int K,
+                                                uint32_t* out_vnni, uint16_t* out_s_g32,
+                                                Exl3LoadWorkerPool* pool = nullptr) {
+    if ((N & 15) != 0 || (K & 31) != 0) {
+        throw std::runtime_error("Fail-closed BF16->INT8-g32 requires N % 16 == 0 and K % 32 == 0");
+    }
+    const int nb_tot = N >> 4;
+    const int k32 = K >> 5;
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+#else
+    static const bool has_avx2 = false;
+#endif
+    const int total_tiles = nb_tot * k32;
+    auto do_range = [&](int t, int nthr) {
+        const int t0 = (int)((int64_t)t * total_tiles / nthr);
+        const int t1 = (int)((int64_t)(t + 1) * total_tiles / nthr);
+        for (int ti = t0; ti < t1; ++ti) {
+            const int nb = ti / k32;
+            const int kb = ti - nb * k32;
+#if defined(__x86_64__) || defined(_M_X64)
+            if (has_avx2) {
+                quant_g32_tile_avx2(src, K, k32, nb, kb, out_vnni, out_s_g32);
+                continue;
+            }
+#endif
+            quant_g32_tile_scalar(src, K, k32, nb, kb, out_vnni, out_s_g32);
+        }
+    };
+    if (pool && total_tiles >= 64) {
+        exl3_pool_run(pool, do_range);
+    } else if (total_tiles >= 256) {
+        const int nthr = std::min(8, total_tiles / 64);
+        std::vector<std::thread> ths;
+        ths.reserve((size_t)nthr);
+        for (int t = 0; t < nthr; ++t) ths.emplace_back(do_range, t, nthr);
+        for (auto& th : ths) th.join();
+    } else {
+        do_range(0, 1);
+    }
+}
+
+struct HcPinnedStage {
+    L0Runtime& l0;
+    struct Buf {
+        uint8_t* ptr = nullptr;
+        size_t cap = 0;
+        bool pinned = false;
+        void ensure(L0Runtime& rt, size_t need) {
+            if (need <= cap) return;
+            release(rt);
+            const size_t sz = (need + 4095u) & ~size_t(4095u);
+            try { ptr = static_cast<uint8_t*>(rt.alloc_host(sz, 4096)); pinned = true; }
+            catch (...) { ptr = new uint8_t[sz]; pinned = false; }
+            cap = sz;
+        }
+        void release(L0Runtime& rt) noexcept {
+            if (!ptr) return;
+            try { if (pinned) rt.free_host(ptr); else delete[] ptr; } catch (...) {}
+            ptr = nullptr; cap = 0; pinned = false;
+        }
+    };
+    Buf q[2], s[2];
+    explicit HcPinnedStage(L0Runtime& rt) : l0(rt) {}
+    ~HcPinnedStage() noexcept {
+        bool ok = true;
+        try { l0.sync(); } catch (...) { ok = false; }
+        if (ok) {
+            for (int i = 0; i < 2; ++i) { q[i].release(l0); s[i].release(l0); }
+        }
+    }
+};
+
+static Q4Linear load_bf16_as_int8_g32_linear(L0Runtime& l0, const SafetensorsStore& st, const std::string& key, int K, int N,
+                                             Exl3LoadWorkerPool* pool = nullptr,
+                                             HcPinnedStage* stage = nullptr, int slot = 0, bool defer_sync = false) {
     const auto& tv = st.get(key);
+    const uint16_t* rows = nullptr;
+    std::vector<uint16_t> f16_tmp;
     if (tv.dtype == "F16") {
-        auto buf = tensor_to_bf16_vec(tv, key, (size_t)N * K);
-        return upload_bf16_rows_as_int8_g32_vnni(l0, buf.data(), N, K);
-    }
-    if (tv.dtype != "BF16" || tv.nbytes != (size_t)N * K * 2) {
+        f16_tmp = tensor_to_bf16_vec(tv, key, (size_t)N * K);
+        rows = f16_tmp.data();
+    } else if (tv.dtype != "BF16" || tv.nbytes != (size_t)N * K * 2) {
         throw std::runtime_error("Fail-closed BF16->INT8-g32 shape/dtype mismatch for " + key);
+    } else {
+        rows = reinterpret_cast<const uint16_t*>(tv.data);
     }
-    return upload_bf16_rows_as_int8_g32_vnni(l0, reinterpret_cast<const uint16_t*>(tv.data), N, K);
+    const size_t q_words = (size_t)(N >> 4) * (size_t)(K >> 5) * 128u;
+    const size_t s_elems = (size_t)(N >> 4) * (size_t)(K >> 5) * 16u;
+    std::vector<uint32_t> qv_tmp;
+    std::vector<uint16_t> sv_tmp;
+    uint32_t* q_ptr = nullptr;
+    uint16_t* s_ptr = nullptr;
+    if (stage && (slot == 0 || slot == 1)) {
+        stage->q[slot].ensure(l0, q_words * sizeof(uint32_t));
+        stage->s[slot].ensure(l0, s_elems * sizeof(uint16_t));
+        q_ptr = reinterpret_cast<uint32_t*>(stage->q[slot].ptr);
+        s_ptr = reinterpret_cast<uint16_t*>(stage->s[slot].ptr);
+    } else {
+        qv_tmp.resize(q_words);
+        sv_tmp.resize(s_elems);
+        q_ptr = qv_tmp.data();
+        s_ptr = sv_tmp.data();
+        defer_sync = false;
+    }
+    quantize_bf16_to_int8_g32_vnni_into(rows, N, K, q_ptr, s_ptr, pool);
+    Q4Linear lin;
+    lin.bits = 8;
+    lin.group_size = 32;
+    lin.had_block = 0;
+    lin.K = K;
+    lin.N = N;
+    lin.q_pack = l0.alloc_device(q_words * sizeof(uint32_t), 64);
+    lin.s_g32  = l0.alloc_device(s_elems * sizeof(uint16_t), 64);
+    l0.h2d(lin.q_pack, q_ptr, q_words * sizeof(uint32_t));
+    l0.h2d(lin.s_g32,  s_ptr, s_elems * sizeof(uint16_t));
+    if (!defer_sync) l0.sync();
+    return lin;
 }
 
 // ===========================================================================
@@ -1025,9 +1238,402 @@ static inline std::vector<int> exl3_physical_expert_order_triplet(int E, const s
     return ord;
 }
 
+// Reusable worker pool for EXL3 MoE load-time repacking (avoids 144..288 fork-join thread waves).
+struct Exl3LoadWorkerPool {
+    int nthr = 1;
+    std::vector<std::thread> workers;
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
+    std::function<void(int, int)> fn;
+    uint64_t gen = 0;
+    int pending = 0;
+    bool quit = false;
+    std::exception_ptr err;
+
+    explicit Exl3LoadWorkerPool(int n) : nthr(std::max(1, n)) {
+        if (nthr <= 1) return;
+        workers.reserve((size_t)(nthr - 1));
+        for (int t = 1; t < nthr; ++t) {
+            workers.emplace_back([this, t]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    std::function<void(int, int)> cur;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return quit || gen != seen; });
+                        if (quit) return;
+                        seen = gen;
+                        cur = fn;
+                    }
+                    std::exception_ptr local_err;
+                    try { cur(t, nthr); } catch (...) { local_err = std::current_exception(); }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (local_err && !err) err = local_err;
+                        if (--pending == 0) cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+    void run(const std::function<void(int, int)>& job) {
+        if (nthr <= 1) { job(0, 1); return; }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = job;
+            err = nullptr;
+            pending = nthr - 1;
+            ++gen;
+        }
+        cv_work.notify_all();
+        std::exception_ptr main_err;
+        try { job(0, nthr); } catch (...) { main_err = std::current_exception(); }
+        std::exception_ptr saved_err;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return pending == 0; });
+            saved_err = main_err ? main_err : err;
+            fn = nullptr;
+        }
+        if (saved_err) std::rethrow_exception(saved_err);
+    }
+    ~Exl3LoadWorkerPool() noexcept {
+        if (workers.empty()) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            quit = true;
+        }
+        cv_work.notify_all();
+        for (auto& th : workers) {
+            if (th.joinable()) th.join();
+        }
+    }
+};
+
+static void exl3_pool_run(Exl3LoadWorkerPool* pool, const std::function<void(int, int)>& job) {
+    pool->run(job);
+}
+
+// Double-buffered pinned host staging for EXL3 MoE loading (TP / EP / PP / single-GPU resident).
+// Uses zeMemAllocHost pinned banks so l0.h2d() runs true async PCIe BCS/CCS DMA instead of a
+// synchronous pageable CPU staging copy, overlapping CPU repack of projection i+1 with H2D of i.
+struct Exl3MoeLoadPipe {
+    struct Bank {
+        uint8_t* ptr = nullptr;
+        size_t cap = 0;
+        bool pinned = false;
+        size_t suh_off = 0, svh_off = 0, st_off = 0;
+        ze_event_handle_t ev = nullptr;
+        bool in_flight = false;
+        uint16_t* suh_ptr() const { return reinterpret_cast<uint16_t*>(ptr + suh_off); }
+        uint16_t* svh_ptr() const { return reinterpret_cast<uint16_t*>(ptr + svh_off); }
+        uint32_t* st_ptr()  const { return reinterpret_cast<uint32_t*>(ptr + st_off); }
+    };
+    L0Runtime& l0;
+    ze_event_pool_handle_t pool = nullptr;
+    Bank banks[2];
+    int cur = 0;
+    Exl3LoadWorkerPool workers;
+    double repack_ms = 0.0;
+    double h2d_ms = 0.0;
+    double wait_ms = 0.0;
+    double meta_ms = 0.0;
+
+    static int default_threads() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (hw >= 24u) return std::min<int>((int)hw, 16);
+        return std::max(1, (int)std::min(hw ? hw : 4u, 8u));
+    }
+    explicit Exl3MoeLoadPipe(L0Runtime& rt) : l0(rt), workers(default_threads()) {
+        ze_event_pool_desc_t pd{};
+        pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+        pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+        pd.count = 2;
+        if (zeEventPoolCreate(l0.context_, &pd, 1, &l0.device_, &pool) == ZE_RESULT_SUCCESS) {
+            for (int i = 0; i < 2; ++i) {
+                ze_event_desc_t ed{};
+                ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+                ed.index = (uint32_t)i;
+                ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+                ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+                zeEventCreate(pool, &ed, &banks[i].ev);
+            }
+        }
+    }
+    void wait_bank(int idx) {
+        Bank& b = banks[idx];
+        if (!b.in_flight) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (b.ev) {
+            ze_check(zeEventHostSynchronize(b.ev, UINT64_MAX), "Exl3MoeLoadPipe wait");
+            ze_check(zeEventHostReset(b.ev), "Exl3MoeLoadPipe reset");
+        } else {
+            l0.sync();
+        }
+        wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        b.in_flight = false;
+    }
+    void drain() {
+        wait_bank(0);
+        wait_bank(1);
+    }
+    void free_bank(Bank& b) noexcept {
+        if (!b.ptr) return;
+        try {
+            if (b.pinned) l0.free_host(b.ptr);
+            else delete[] b.ptr;
+        } catch (...) {}
+        b.ptr = nullptr; b.cap = 0; b.pinned = false;
+    }
+    Bank& next_bank(size_t suh_elems, size_t svh_elems, size_t st_words) {
+        Bank& b = banks[cur];
+        wait_bank(cur);
+        auto a64 = [](size_t n) { return (n + 63u) & ~size_t(63u); };
+        const size_t suh_b = a64(suh_elems * sizeof(uint16_t));
+        const size_t svh_b = a64(svh_elems * sizeof(uint16_t));
+        const size_t st_b  = a64(st_words * sizeof(uint32_t));
+        const size_t need  = suh_b + svh_b + st_b;
+        if (need > b.cap) {
+            free_bank(b);
+            const size_t alloc_sz = (need + 4095u) & ~size_t(4095u);
+            try {
+                b.ptr = static_cast<uint8_t*>(l0.alloc_host(alloc_sz, 4096));
+                b.pinned = true;
+            } catch (...) {
+                b.ptr = new uint8_t[alloc_sz];
+                b.pinned = false;
+            }
+            b.cap = alloc_sz;
+        }
+        b.suh_off = 0;
+        b.svh_off = suh_b;
+        b.st_off  = suh_b + svh_b;
+        return b;
+    }
+    void mark_submitted() {
+        Bank& b = banks[cur];
+        if (b.ev) {
+            l0.ccs_barrier_signal(b.ev);
+            b.in_flight = true;
+        } else {
+            l0.sync();
+            b.in_flight = false;
+        }
+        cur ^= 1;
+    }
+    ~Exl3MoeLoadPipe() noexcept {
+        bool drained = true;
+        try { drain(); } catch (...) { drained = false; }
+        if (drained) { free_bank(banks[0]); free_bank(banks[1]); }
+        for (int i = 0; i < 2; ++i) {
+            if (banks[i].ev) zeEventDestroy(banks[i].ev);
+        }
+        if (pool) zeEventPoolDestroy(pool);
+    }
+};
+
+// Fast even-bits2 (4,6,8,10,12,14,16) supertile slice packer.
+// For even bits2, bits2*c0 is always even, so two MSB-first halfwords at tile[(h_off+j)^1]
+// form exactly one little-endian uint32_t at tile + h_off + j (loaded alignment-safely via memcpy).
+// Bit-identical to exl3_pack_supertile_slice_block.
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2")))
+static inline void exl3_stream64_avx2(uint32_t* dst, const uint32_t* src) {
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + 0),
+                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 0)));
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(dst + 8),
+                         _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 8)));
+}
+#endif
+
+static inline bool exl3_nt_available() {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool ok = __builtin_cpu_supports("avx2");
+    return ok;
+#else
+    return false;
+#endif
+}
+
+static inline void exl3_pack_even_b4_block(const uint16_t* raw_u16, int full_N,
+                                           int k_start, int n_start, int n_len,
+                                           int blk_begin, int blk_end, uint32_t* w_pack) {
+    const int full_tn = full_N / 16;
+    const int tn_start = n_start / 16;
+    const int tn_len = n_len / 16;
+    const int tk_start = k_start / 16;
+    constexpr int nw16 = 32;
+    constexpr int rpb = 8;
+    const bool use_nt = exl3_nt_available() && ((reinterpret_cast<uintptr_t>(w_pack) & 31u) == 0u) && ((n_len & 15) == 0);
+    alignas(32) uint32_t out_blk[8][16];
+    for (int blk = blk_begin; blk < blk_end; ++blk) {
+        const size_t blk_row0 = static_cast<size_t>(blk) * rpb;
+        for (int c = 0; c < tn_len; ++c) {
+            for (int kt = 0; kt < 8; ++kt) {
+                const uint32_t* tp = reinterpret_cast<const uint32_t*>(
+                    raw_u16 + (static_cast<size_t>(tk_start + blk * 8 + kt) * static_cast<size_t>(full_tn) +
+                               static_cast<size_t>(tn_start + c)) * nw16);
+                for (int c0 = 0; c0 < 8; ++c0) {
+                    uint32_t v0, v1;
+                    std::memcpy(&v0, tp + 2 * c0, 4);
+                    std::memcpy(&v1, tp + 2 * c0 + 1, 4);
+                    out_blk[kt][c0] = v0;
+                    out_blk[kt][c0 + 8] = v1;
+                }
+            }
+            const size_t col_base = static_cast<size_t>(c) * 16u;
+            for (int r = 0; r < rpb; ++r) {
+                uint32_t* d = w_pack + (blk_row0 + static_cast<size_t>(r)) * static_cast<size_t>(n_len) + col_base;
+#if defined(__x86_64__) || defined(_M_X64)
+                if (use_nt) exl3_stream64_avx2(d, out_blk[r]);
+                else std::memcpy(d, out_blk[r], 64u);
+#else
+                std::memcpy(d, out_blk[r], 64u);
+#endif
+            }
+        }
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (use_nt) _mm_sfence();
+#endif
+    (void)use_nt;
+}
+
+static inline void exl3_pack_even_b6_block(const uint16_t* raw_u16, int full_N,
+                                           int k_start, int n_start, int n_len,
+                                           int blk_begin, int blk_end, uint32_t* w_pack) {
+    const int full_tn = full_N / 16;
+    const int tn_start = n_start / 16;
+    const int tn_len = n_len / 16;
+    const int tk_start = k_start / 16;
+    constexpr int nw16 = 48;
+    constexpr int rpb = 12;
+    const bool use_nt = exl3_nt_available() && ((reinterpret_cast<uintptr_t>(w_pack) & 31u) == 0u) && ((n_len & 15) == 0);
+    alignas(32) uint32_t out_blk[12][16];
+    for (int blk = blk_begin; blk < blk_end; ++blk) {
+        const size_t blk_row0 = static_cast<size_t>(blk) * rpb;
+        for (int c = 0; c < tn_len; ++c) {
+            for (int kt = 0; kt < 8; ++kt) {
+                const uint32_t* tp = reinterpret_cast<const uint32_t*>(
+                    raw_u16 + (static_cast<size_t>(tk_start + blk * 8 + kt) * static_cast<size_t>(full_tn) +
+                               static_cast<size_t>(tn_start + c)) * nw16);
+                const int w0 = 3 * kt;
+                const int r0 = w0 >> 1, s0 = (w0 & 1) << 3;
+                const int r1 = (w0 + 1) >> 1, s1 = ((w0 + 1) & 1) << 3;
+                const int r2 = (w0 + 2) >> 1, s2 = ((w0 + 2) & 1) << 3;
+                for (int c0 = 0; c0 < 8; ++c0) {
+                    uint32_t v0, v1, v2;
+                    std::memcpy(&v0, tp + 3 * c0 + 0, 4);
+                    std::memcpy(&v1, tp + 3 * c0 + 1, 4);
+                    std::memcpy(&v2, tp + 3 * c0 + 2, 4);
+                    out_blk[r0][c0 + s0] = v0;
+                    out_blk[r1][c0 + s1] = v1;
+                    out_blk[r2][c0 + s2] = v2;
+                }
+            }
+            const size_t col_base = static_cast<size_t>(c) * 16u;
+            for (int r = 0; r < rpb; ++r) {
+                uint32_t* d = w_pack + (blk_row0 + static_cast<size_t>(r)) * static_cast<size_t>(n_len) + col_base;
+#if defined(__x86_64__) || defined(_M_X64)
+                if (use_nt) exl3_stream64_avx2(d, out_blk[r]);
+                else std::memcpy(d, out_blk[r], 64u);
+#else
+                std::memcpy(d, out_blk[r], 64u);
+#endif
+            }
+        }
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (use_nt) _mm_sfence();
+#endif
+    (void)use_nt;
+}
+
+static inline void exl3_pack_even_gen_block(const uint16_t* raw_u16, int full_N, int bits2,
+                                            int k_start, int n_start, int n_len,
+                                            int blk_begin, int blk_end, uint32_t* w_pack) {
+    const int full_tn = full_N / 16;
+    const int tn_start = n_start / 16;
+    const int tn_len = n_len / 16;
+    const int tk_start = k_start / 16;
+    const int nw16 = 8 * bits2;
+    const int rpb = 2 * bits2;
+    const int h2 = bits2 >> 1;
+    const bool use_nt = exl3_nt_available() && ((reinterpret_cast<uintptr_t>(w_pack) & 31u) == 0u) && ((n_len & 15) == 0);
+    alignas(32) uint32_t out_blk[32][16];
+    for (int blk = blk_begin; blk < blk_end; ++blk) {
+        const size_t blk_row0 = static_cast<size_t>(blk) * static_cast<size_t>(rpb);
+        for (int c = 0; c < tn_len; ++c) {
+            const uint32_t* tile_ptrs[8];
+            for (int kt = 0; kt < 8; ++kt) {
+                tile_ptrs[kt] = reinterpret_cast<const uint32_t*>(
+                    raw_u16 + (static_cast<size_t>(tk_start + blk * 8 + kt) * static_cast<size_t>(full_tn) +
+                               static_cast<size_t>(tn_start + c)) * static_cast<size_t>(nw16));
+            }
+            for (int c0 = 0; c0 < 8; ++c0) {
+                const int w_off = h2 * c0;
+                int widx = 0;
+                for (int kt = 0; kt < 8; ++kt) {
+                    const uint32_t* tp = tile_ptrs[kt] + w_off;
+                    for (int j = 0; j < h2; ++j) {
+                        uint32_t v;
+                        std::memcpy(&v, tp + j, 4);
+                        out_blk[widx >> 1][c0 + ((widx & 1) << 3)] = v;
+                        ++widx;
+                    }
+                }
+            }
+            const size_t col_base = static_cast<size_t>(c) * 16u;
+            for (int r = 0; r < rpb; ++r) {
+                uint32_t* d = w_pack + (blk_row0 + static_cast<size_t>(r)) * static_cast<size_t>(n_len) + col_base;
+#if defined(__x86_64__) || defined(_M_X64)
+                if (use_nt) exl3_stream64_avx2(d, out_blk[r]);
+                else std::memcpy(d, out_blk[r], 64u);
+#else
+                std::memcpy(d, out_blk[r], 64u);
+#endif
+            }
+        }
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    if (use_nt) _mm_sfence();
+#endif
+    (void)use_nt;
+}
+
+static inline void exl3_pack_supertile_slice_fast_1t(const uint16_t* raw_u16, int full_K, int full_N, int bits2,
+                                                     int k_start, int k_len, int n_start, int n_len,
+                                                     uint32_t* w_pack) {
+    if ((bits2 & 1) == 0 && bits2 >= 4 && bits2 <= 16 &&
+        full_K > 0 && (full_K & 127) == 0 && full_N > 0 && (full_N & 15) == 0 &&
+        k_start >= 0 && k_len > 0 && (k_start & 127) == 0 && (k_len & 127) == 0 && k_start + k_len <= full_K &&
+        n_start >= 0 && n_len > 0 && (n_start & 15) == 0 && (n_len & 15) == 0 && n_start + n_len <= full_N &&
+        raw_u16 && w_pack) {
+        const int n_blk = k_len / 128;
+        if (bits2 == 4) exl3_pack_even_b4_block(raw_u16, full_N, k_start, n_start, n_len, 0, n_blk, w_pack);
+        else if (bits2 == 6) exl3_pack_even_b6_block(raw_u16, full_N, k_start, n_start, n_len, 0, n_blk, w_pack);
+        else exl3_pack_even_gen_block(raw_u16, full_N, bits2, k_start, n_start, n_len, 0, n_blk, w_pack);
+        return;
+    }
+    exl3_pack_supertile_slice_into(raw_u16, full_K, full_N, bits2, k_start, k_len, n_start, n_len, w_pack, 1);
+}
+
+static inline uint64_t host_mem_total_gib() {
+    std::ifstream f("/proc/meminfo");
+    std::string k, unit;
+    uint64_t kb = 0;
+    while (f >> k >> kb >> unit) {
+        if (k == "MemTotal:") return kb >> 20;
+    }
+    return 0;
+}
+
 static Q4MoE load_exl3_moe_proj_tp(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
                                    const std::string& layer_prefix, const char* proj_name, int E,
-                                   int full_K, int full_N, int tp_rank, int tp_size, bool is_col_parallel, int layer = 0) {
+                                   int full_K, int full_N, int tp_rank, int tp_size, bool is_col_parallel, int layer = 0,
+                                   Exl3MoeLoadPipe* pipe = nullptr) {
+    const bool prof = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
+    const auto tp0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (tp_size < 1 || tp_rank < 0 || tp_rank >= tp_size) {
         throw std::runtime_error("Fail-closed: EXL3 MoE TP invalid rank/size");
     }
@@ -1075,34 +1681,56 @@ static Q4MoE load_exl3_moe_proj_tp(L0Runtime& l0, const SafetensorsStore& st, co
         suh_views[(size_t)e] = &tv_su;
         svh_views[(size_t)e] = &tv_sv;
     }
+    const auto tp1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const size_t suh_elems = (size_t)E * (size_t)k_len;
+    const size_t svh_elems = (size_t)E * (size_t)n_len;
+    const size_t st_words  = (size_t)E * st_words_per_e;
 
-    auto suh_all = std::make_unique_for_overwrite<uint16_t[]>((size_t)E * (size_t)k_len);
-    auto svh_all = std::make_unique_for_overwrite<uint16_t[]>((size_t)E * (size_t)n_len);
-    auto st_all = std::make_unique_for_overwrite<uint32_t[]>((size_t)E * st_words_per_e);
+    std::unique_ptr<uint16_t[]> local_suh, local_svh;
+    std::unique_ptr<uint32_t[]> local_st;
+    uint16_t* suh_ptr = nullptr;
+    uint16_t* svh_ptr = nullptr;
+    uint32_t* st_ptr  = nullptr;
+    if (pipe) {
+        auto& bk = pipe->next_bank(suh_elems, svh_elems, st_words);
+        suh_ptr = bk.suh_ptr();
+        svh_ptr = bk.svh_ptr();
+        st_ptr  = bk.st_ptr();
+    } else {
+        local_suh = std::make_unique_for_overwrite<uint16_t[]>(suh_elems);
+        local_svh = std::make_unique_for_overwrite<uint16_t[]>(svh_elems);
+        local_st  = std::make_unique_for_overwrite<uint32_t[]>(st_words);
+        suh_ptr = local_suh.get();
+        svh_ptr = local_svh.get();
+        st_ptr  = local_st.get();
+    }
 
-    const unsigned hw = std::thread::hardware_concurrency();
-    const int max_thr = std::max(1, (int)std::min(hw ? hw : 4u, 16u));
-    const int nthr = std::min(E, max_thr);
-    std::vector<std::thread> threads;
-    threads.reserve((size_t)nthr);
     const std::vector<int> ord = exl3_physical_expert_order(E, tr_views);
-    for (int t = 0; t < nthr; ++t) {
+    auto do_range = [&](int t, int nthr) {
         const int e0 = (int)((int64_t)t * E / nthr);
         const int e1 = (int)((int64_t)(t + 1) * E / nthr);
-        threads.emplace_back([&, e0, e1]() {
-            for (int oi = e0; oi < e1; ++oi) {
-                const int e = ord[(size_t)oi];
-                exl3_copy_f16_scale_slice(*suh_views[(size_t)e], (size_t)k_start,
-                                          suh_all.get() + (size_t)e * (size_t)k_len, (size_t)k_len);
-                exl3_copy_f16_scale_slice(*svh_views[(size_t)e], (size_t)n_start,
-                                          svh_all.get() + (size_t)e * (size_t)n_len, (size_t)n_len);
-                exl3_pack_supertile_slice_into(reinterpret_cast<const uint16_t*>(tr_views[(size_t)e]->data),
-                                               full_K, full_N, bits2, k_start, k_len, n_start, n_len,
-                                               st_all.get() + (size_t)e * st_words_per_e, 1);
-            }
-        });
+        for (int oi = e0; oi < e1; ++oi) {
+            const int e = ord[(size_t)oi];
+            exl3_copy_f16_scale_slice(*suh_views[(size_t)e], (size_t)k_start,
+                                      suh_ptr + (size_t)e * (size_t)k_len, (size_t)k_len);
+            exl3_copy_f16_scale_slice(*svh_views[(size_t)e], (size_t)n_start,
+                                      svh_ptr + (size_t)e * (size_t)n_len, (size_t)n_len);
+            exl3_pack_supertile_slice_fast_1t(reinterpret_cast<const uint16_t*>(tr_views[(size_t)e]->data),
+                                              full_K, full_N, bits2, k_start, k_len, n_start, n_len,
+                                              st_ptr + (size_t)e * st_words_per_e);
+        }
+    };
+    if (pipe) {
+        pipe->workers.run(do_range);
+    } else {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const int nthr = std::min(E, std::max(1, (int)std::min(hw ? hw : 4u, 16u)));
+        std::vector<std::thread> threads;
+        threads.reserve((size_t)nthr);
+        for (int t = 0; t < nthr; ++t) threads.emplace_back(do_range, t, nthr);
+        for (auto& th : threads) th.join();
     }
-    for (auto& th : threads) th.join();
+    const auto tp2 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     Q4MoE m;
     m.bits = 0;
@@ -1111,13 +1739,22 @@ static Q4MoE load_exl3_moe_proj_tp(L0Runtime& l0, const SafetensorsStore& st, co
     m.E = E;
     m.K = k_len;
     m.N = n_len;
-    m.q_pack = l0.alloc_device((size_t)E * st_words_per_e * sizeof(uint32_t), 64);
-    m.suh    = l0.alloc_device((size_t)E * (size_t)k_len * sizeof(uint16_t), 64);
-    m.svh    = l0.alloc_device((size_t)E * (size_t)n_len * sizeof(uint16_t), 64);
-    l0.h2d(m.q_pack, st_all.get(), (size_t)E * st_words_per_e * sizeof(uint32_t));
-    l0.h2d(m.suh, suh_all.get(), (size_t)E * (size_t)k_len * sizeof(uint16_t));
-    l0.h2d(m.svh, svh_all.get(), (size_t)E * (size_t)n_len * sizeof(uint16_t));
-    l0.sync();
+    m.q_pack = l0.alloc_device(st_words * sizeof(uint32_t), 64);
+    m.suh    = l0.alloc_device(suh_elems * sizeof(uint16_t), 64);
+    m.svh    = l0.alloc_device(svh_elems * sizeof(uint16_t), 64);
+    l0.h2d(m.q_pack, st_ptr, st_words * sizeof(uint32_t));
+    l0.h2d(m.suh, suh_ptr, suh_elems * sizeof(uint16_t));
+    l0.h2d(m.svh, svh_ptr, svh_elems * sizeof(uint16_t));
+    if (pipe) {
+        pipe->mark_submitted();
+        if (prof) {
+            pipe->meta_ms += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+            pipe->repack_ms += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+            pipe->h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp2).count();
+        }
+    } else {
+        l0.sync();
+    }
     return m;
 }
 
@@ -1189,9 +1826,9 @@ static Q4MoE load_exl3_moe_proj_ep(L0Runtime& l0, const SafetensorsStore& st, co
                                           suh_all.get() + (size_t)le * (size_t)full_K, (size_t)full_K);
                 exl3_copy_f16_scale_slice(*svh_views[(size_t)le], 0,
                                           svh_all.get() + (size_t)le * (size_t)full_N, (size_t)full_N);
-                exl3_pack_supertile_slice_into(reinterpret_cast<const uint16_t*>(tr_views[(size_t)le]->data),
-                                               full_K, full_N, bits2, 0, full_K, 0, full_N,
-                                               st_all.get() + (size_t)le * st_words_per_e, 1);
+                exl3_pack_supertile_slice_fast_1t(reinterpret_cast<const uint16_t*>(tr_views[(size_t)le]->data),
+                                                  full_K, full_N, bits2, 0, full_K, 0, full_N,
+                                                  st_all.get() + (size_t)le * st_words_per_e);
             }
         });
     }
@@ -2400,13 +3037,15 @@ static Q4Linear load_q4_linear_sliced(L0Runtime& l0, const SafetensorsStore& st,
 
 Q4HyperConn load_hc(L0Runtime& l0, const SafetensorsStore& st, const std::string& pfx,
                     int hc_dim, int hc_lr, bool has_inject, bool use_int8_hc, bool use_hc_g32,
-                    const i8tiers::I8TierTable& i8, SafetensorsStore::H2DStream* stream = nullptr) {
+                    const i8tiers::I8TierTable& i8, SafetensorsStore::H2DStream* stream = nullptr,
+                    Exl3LoadWorkerPool* pool = nullptr, HcPinnedStage* hc_stage = nullptr) {
     Q4HyperConn hc;
     hc.hc_norm   = upload_bf16(l0, st, pfx + ".hc_norm.weight", (size_t)hc_dim, stream);
     if (use_int8_hc && st.has(pfx + ".input_mix_weight_down.weight") && st.has(pfx + ".input_mix_weight_up.weight")) {
         if (use_hc_g32) {
-            hc.down_proj = load_bf16_as_int8_g32_linear(l0, st, pfx + ".input_mix_weight_down.weight", hc_dim, hc_lr);
-            hc.up_proj   = load_bf16_as_int8_g32_linear(l0, st, pfx + ".input_mix_weight_up.weight",   hc_lr,  hc_dim);
+            hc.down_proj = load_bf16_as_int8_g32_linear(l0, st, pfx + ".input_mix_weight_down.weight", hc_dim, hc_lr, pool, hc_stage, 0, hc_stage != nullptr);
+            hc.up_proj   = load_bf16_as_int8_g32_linear(l0, st, pfx + ".input_mix_weight_up.weight",   hc_lr,  hc_dim, pool, hc_stage, 1, hc_stage != nullptr);
+            if (hc_stage) l0.sync();
         } else {
             hc.down_proj = load_bf16_as_int8_linear(l0, st, pfx + ".input_mix_weight_down.weight", hc_dim, hc_lr);
             hc.up_proj   = load_bf16_as_int8_linear(l0, st, pfx + ".input_mix_weight_up.weight",   hc_lr,  hc_dim);
@@ -2467,7 +3106,7 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
                          int tp_rank, int tp_size, const SafetensorsStore* shared_st,
                          const MoeCacheOptions& moe_cache, Q4KvLayout kv_layout, int layer_begin, int layer_end,
                          bool kv_unified, size_t kv_pool_bytes, int max_decode_batch,
-                         int ep_rank, int ep_size, Dsv41EpPeer* ep_peer)
+                         int ep_rank, int ep_size, Dsv41EpPeer* ep_peer, bool defer_tp_moe)
     : l0_(l0), max_seq_(max_seq), max_batch_(max_batch), max_decode_batch_(std::clamp(max_decode_batch, 8, 32)),
       tp_rank_(tp_rank), tp_size_(tp_size), kv_layout_(kv_layout),
       kv_unified_(kv_unified), kv_pool_bytes_(kv_pool_bytes), kernel_dir_(kernel_dir),
@@ -2477,6 +3116,7 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
     ep_rank_ = ep_rank;
     ep_size_ = ep_size;
     ep_peer_ = ep_peer;
+    defer_tp_moe_ = defer_tp_moe;
     if (ep_size_ != 1 && ep_size_ != 2) {
         throw std::runtime_error("Fail-closed: --ep must be 1 or 2 (got " + std::to_string(ep_size_) + ")");
     }
@@ -2523,6 +3163,8 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
             throw std::runtime_error("Fail-closed: unknown XE_QSA_INDEX='" + mode + "' (expected bf16|crht2b)");
         }
     }
+    const bool prof_ctor = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
+    const auto tc0 = prof_ctor ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     load_kernels(kernel_dir);
     if (ue_device_count_ && (k_ue_mark_bitmap_ == nullptr || k_ue_popcount_clear_ == nullptr)) {
         ue_device_count_ = false;
@@ -2532,9 +3174,11 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
         }
     }
     load_multislot_kernels();
+    const auto tc1 = prof_ctor ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const uint64_t alloc_before_weights = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
     model_dir_ = model_dir;
     load_config_and_weights(model_dir, ngram_path, shared_st);
+    const auto tc2 = prof_ctor ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const uint64_t alloc_after_weights = l0_.alloc_device_bytes_.load(std::memory_order_relaxed);
     vram_weights_bytes_ = (alloc_after_weights >= alloc_before_weights) ? (alloc_after_weights - alloc_before_weights) : 0ULL;
     if ((kv_sym(Q4KvQuant::Int4) || kv_is_manifold() || kv_asym()) && cfg_.head_dim != 256) {
@@ -2556,10 +3200,23 @@ Qwen4Engine::Qwen4Engine(L0Runtime& l0, const std::string& kernel_dir, const std
                          exl3_moe_pre_tile_ == 32 ? "32" : (exl3_moe_pre_tile_ == 128 ? "128" : "auto"));
         }
     }
+    const auto tc3 = prof_ctor ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     alloc_scratch_and_kv();
+    const auto tc4 = prof_ctor ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     init_moe_cache();
     if (env_flag_on("XE_KV_ZEROCOPY_PREFIX") && tp_rank_ == 0 && layer_begin_ == 0 && zc_) {
         std::fprintf(stderr, "[KV-ZC] Zero-copy shared-prefix paged KV block table ENABLED (block=1024 tok, INT8, 2-way env toggle)\n");
+    }
+    const auto tc5 = prof_ctor ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (prof_ctor) {
+        std::fprintf(stderr, "[load-prof] rank=%d ctor: kernels=%.1fms weights=%.1fms post_kernels=%.1fms scratch_kv=%.1fms moe_cache=%.1fms total=%.1fms\n",
+                     tp_rank_,
+                     std::chrono::duration<double, std::milli>(tc1 - tc0).count(),
+                     std::chrono::duration<double, std::milli>(tc2 - tc1).count(),
+                     std::chrono::duration<double, std::milli>(tc3 - tc2).count(),
+                     std::chrono::duration<double, std::milli>(tc4 - tc3).count(),
+                     std::chrono::duration<double, std::milli>(tc5 - tc4).count(),
+                     std::chrono::duration<double, std::milli>(tc5 - tc0).count());
     }
     profile_enabled_ = env_flag_on("XE_SERVE_PROFILE");
     if (profile_enabled_) use_graph_replay_ = false;
@@ -3640,6 +4297,16 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
     d_dummy_ = l0_.alloc_device(64, 64);
 
     // Host-resident embed_tokens [vocab_size, 2048] BF16 (Rank 0 only in TP mode, first stage only in PP mode!)
+    // BF16 reads touch only host RAM (zero GPU ops), so run them asynchronously while lm_head and layers load.
+    struct AsyncEmbedReader {
+        std::thread th;
+        std::exception_ptr err;
+        void join() {
+            if (th.joinable()) th.join();
+            if (err) std::rethrow_exception(err);
+        }
+        ~AsyncEmbedReader() { if (th.joinable()) th.join(); }
+    } async_emb;
     if (tp_rank_ == 0 && pp_front()) {
         if (is_exl3_ && st.has("model.language_model.embed_tokens.trellis")) {
             const auto& tr = st.get("model.language_model.embed_tokens.trellis");
@@ -3676,7 +4343,14 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                                                      (size_t)cfg_.vocab_size * cfg_.hidden_size);
             } else if (emb_tv.dtype == "BF16" && emb_tv.nbytes == (size_t)cfg_.vocab_size * cfg_.hidden_size * 2) {
                 h_embed_tokens_.resize((size_t)cfg_.vocab_size * cfg_.hidden_size);
-                st.read_tensor(emb_tv, h_embed_tokens_.data());
+                const TensorView* tv_ptr = &emb_tv;
+                async_emb.th = std::thread([this, &st, tv_ptr, &async_emb]() {
+                    try {
+                        st.read_tensor(*tv_ptr, h_embed_tokens_.data());
+                    } catch (...) {
+                        async_emb.err = std::current_exception();
+                    }
+                });
             } else {
                 throw std::runtime_error("Fail-closed embed_tokens shape/dtype mismatch");
             }
@@ -3874,24 +4548,34 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         return lin;
     };
     Exl3LayerPrefetcher exl3_prefetch;
-    const bool exl3_stream_experts = is_exl3_ && !moe_opt_.enabled;
+    Exl3MoeLoadPipe exl3_moe_pipe(l0_);
+    HcPinnedStage hc_stage(l0_);
+    const bool prof_load = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
+    const auto tl_layers0 = prof_load ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    double prof_hc_ms = 0.0, prof_attn_ms = 0.0, prof_router_ms = 0.0, prof_sh_ms = 0.0, prof_pref_ms = 0.0;
+    const bool exl3_drop_pages = env_flag_on("XE_EVICT_WEIGHTS") ||
+                                 (!env_flag_on("XE_NO_EXL3_DROP_PAGES") && host_mem_total_gib() > 0 && host_mem_total_gib() < 56);
+    const bool exl3_stream_experts = is_exl3_ && !moe_opt_.enabled && !defer_tp_moe_;
     if (exl3_stream_experts && tp_rank_ == 0 && layer_begin_ < layer_end_) exl3_prefetch.start(st, layer_begin_);
     for (int l = layer_begin_; l < layer_end_; ++l) {
+        const auto t_p0 = prof_load ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (exl3_stream_experts && tp_rank_ == 0) {
             exl3_prefetch.wait(l);
-            if (tp_size_ == 1 && l > layer_begin_) {
-                st.drop_pages_prefix("model.language_model.layers." + std::to_string(l - 1) + ".");
+            if (exl3_drop_pages && tp_size_ == 1 && l > layer_begin_) {
+                st.drop_pages_prefix("model.language_model.layers." + std::to_string(l - 1) + ".mlp.experts.");
             }
             if (l + 1 < layer_end_) exl3_prefetch.start(st, l + 1);
         } else if (!is_exl3_ && l > layer_begin_ && tp_size_ == 1) {
             st.drop_pages();
         }
+        const auto t_p1 = prof_load ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         auto& lw = layers_[l];
         lw.is_linear = cfg_.is_linear[l];
         std::string lp = "model.language_model.layers." + std::to_string(l);
 
-        lw.attn_hc = load_hc(l0_, st, lp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
-        lw.mlp_hc  = load_hc(l0_, st, lp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream);
+        lw.attn_hc = load_hc(l0_, st, lp + ".attn_hyper_connection", hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream, &exl3_moe_pipe.workers, &hc_stage);
+        lw.mlp_hc  = load_hc(l0_, st, lp + ".mlp_hyper_connection",  hc_dim, hc_lr, true, use_int8_hc_, use_hc_g32_, i8tab, &weight_stream, &exl3_moe_pipe.workers, &hc_stage);
+        const auto t_p2 = prof_load ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         if (l == cfg_.ple_layer_idx) {
             lw.has_ple = true;
@@ -3980,12 +4664,14 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             lw.idx_k_ln      = upload_bf16(l0_, st, lp + ".self_attn.indexer.k_layernorm.weight", cfg_.indexer_head_dim);
         }
 
+        const auto t_p3 = prof_load ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // Dense (E == 0): the whole MLP loads into the shared-expert projections; no router, gate or experts.
         const std::string sh = q4_mlp_proj_prefix(cfg_.mlp(), lp);
         if (E > 0) {
             lw.router_w  = upload_fused_bf16_rows(l0_, st, {lp + ".mlp.gate.weight", lp + ".mlp.shared_expert_gate.weight"}, H, E + 1, &weight_stream);
             lw.sh_gate_w = lw.router_w; // shared-expert gate is fused as row E
         }
+        const auto t_p4 = prof_load ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (tp_size_ == 1) {
             lw.sh_gate_up  = load_linear_auto({sh + ".gate_proj", sh + ".up_proj"}, H, 2 * I_sh);
             lw.sh_down     = load_linear_auto({sh + ".down_proj"}, I_sh, H);
@@ -3998,6 +4684,14 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             lw.sh_down     = load_linear_row_slice_auto(sh + ".down_proj",
                                                         I_sh, sh_slice.begin, sh_slice.width, H);
         }
+        const auto t_p5 = prof_load ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (prof_load) {
+            prof_pref_ms   += std::chrono::duration<double, std::milli>(t_p1 - t_p0).count();
+            prof_hc_ms     += std::chrono::duration<double, std::milli>(t_p2 - t_p1).count();
+            prof_attn_ms   += std::chrono::duration<double, std::milli>(t_p3 - t_p2).count();
+            prof_router_ms += std::chrono::duration<double, std::milli>(t_p4 - t_p3).count();
+            prof_sh_ms     += std::chrono::duration<double, std::milli>(t_p5 - t_p4).count();
+        }
         if (E == 0) {
             // nothing routed
         } else if (is_exl3_ && st.has(lp + ".mlp.experts.0.gate_proj.trellis")) {
@@ -4009,10 +4703,14 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
                 lw.exp_gate_up = load_exl3_moe_proj_ep(l0_, st, exl3_cfg, lp, "gate_proj", E, H, I_moe, ep_rank_, ep_size_);
                 lw.exp_exl3_up = load_exl3_moe_proj_ep(l0_, st, exl3_cfg, lp, "up_proj",   E, H, I_moe, ep_rank_, ep_size_);
                 lw.exp_down    = load_exl3_moe_proj_ep(l0_, st, exl3_cfg, lp, "down_proj", E, I_moe, H, ep_rank_, ep_size_);
+            } else if (defer_tp_moe_ && tp_size_ == 2) {
+                lw.exp_gate_up.is_exl3 = true; lw.exp_gate_up.E = E; lw.exp_gate_up.K = H;
+                lw.exp_exl3_up.is_exl3 = true; lw.exp_exl3_up.E = E; lw.exp_exl3_up.K = H;
+                lw.exp_down.is_exl3    = true; lw.exp_down.E    = E; lw.exp_down.N    = H;
             } else {
-                lw.exp_gate_up = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "gate_proj", E, H, I_moe, tp_rank_, tp_size_, true, l);
-                lw.exp_exl3_up = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "up_proj",   E, H, I_moe, tp_rank_, tp_size_, true, l);
-                lw.exp_down    = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "down_proj", E, I_moe, H, tp_rank_, tp_size_, false, l);
+                lw.exp_gate_up = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "gate_proj", E, H, I_moe, tp_rank_, tp_size_, true, l, &exl3_moe_pipe);
+                lw.exp_exl3_up = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "up_proj",   E, H, I_moe, tp_rank_, tp_size_, true, l, &exl3_moe_pipe);
+                lw.exp_down    = load_exl3_moe_proj_tp(l0_, st, exl3_cfg, lp, "down_proj", E, I_moe, H, tp_rank_, tp_size_, false, l, &exl3_moe_pipe);
             }
         } else if (moe_opt_.enabled) {
             lw.exp_gate_up = peek_q4_moe_for_cache(st, lp + ".mlp.experts.gate_up_proj", E, H, 2 * I_moe);
@@ -4026,9 +4724,17 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
             if (tp_size_ > 1) lw.exp_down.signs = static_cast<char*>(signs_by_k_.at(I_moe)) + q4_mlp_slice(I_moe, tp_rank_, tp_size_, l).begin;
         }
     }
+    exl3_moe_pipe.drain();
+    if (prof_load) {
+        std::fprintf(stderr, "[load-prof] rank=%d layers=[%d,%d) total=%.1fms | pref=%.1fms hc=%.1fms attn+ple=%.1fms router=%.1fms sh=%.1fms | moe_meta=%.1fms moe_repack=%.1fms moe_wait=%.1fms moe_h2d_submit=%.1fms\n",
+                     tp_rank_, layer_begin_, layer_end_,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl_layers0).count(),
+                     prof_pref_ms, prof_hc_ms, prof_attn_ms, prof_router_ms, prof_sh_ms,
+                     exl3_moe_pipe.meta_ms, exl3_moe_pipe.repack_ms, exl3_moe_pipe.wait_ms, exl3_moe_pipe.h2d_ms);
+    }
     if (exl3_stream_experts && tp_rank_ == 0 && layer_begin_ < layer_end_) {
         exl3_prefetch.join();
-        if (tp_size_ == 1) st.drop_pages_prefix("model.language_model.layers." + std::to_string(layer_end_ - 1) + ".");
+        if (exl3_drop_pages && tp_size_ == 1) st.drop_pages_prefix("model.language_model.layers." + std::to_string(layer_end_ - 1) + ".mlp.experts.");
     }
     if (is_exl3_ && moe_opt_.enabled) exl3_cfg_ = std::move(exl3_cfg);
 
@@ -4282,6 +4988,8 @@ void Qwen4Engine::load_config_and_weights(const std::string& model_dir, const st
         }
     }
 
+    async_emb.join();
+    if (is_exl3_ && defer_tp_moe_ && tp_rank_ == 0) exl3_cfg_ = std::move(exl3_cfg);
     // W8A16 INT8 tier kernels load after this function (constructor) and only if a tensor above needed them.
     {
         const auto note_lin = [this](const Q4Linear& l) {
@@ -8883,6 +9591,10 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
         if (offload_phase == 1) {
             l0_.d2h(h_topk_ids_, d_topk_ids_, (size_t)P * sizeof(int));
             l0_.ccs_barrier_signal(moe_ev_route(l0_));
+            if (moe_route_usm_flag_ && h_route_ts_) {
+                ze_check(zeCommandListAppendWriteGlobalTimestamp(l0_.active_cl_, h_route_ts_, nullptr, 0, nullptr),
+                         "zeCommandListAppendWriteGlobalTimestamp(route_offload)");
+            }
         } else if (offload_phase == 2) {
             ids_p = d_slot_ids_;
         } else if (route_overlap) {
@@ -15036,10 +15748,31 @@ bool Qwen4Engine::execute_offload_replay_step(int M, int bucket, bool is_verify,
         const int p = lw.moe_layer & 1;
         l0_.event_host_reset(ev_route);
         l0_.event_host_reset(offload_ev_sh_[p]);
+        if (moe_route_usm_flag_ && h_route_ts_) {
+            std::atomic_ref<uint64_t>(*h_route_ts_).store(0u, std::memory_order_release);
+        }
         l0_.submit_recorded(entry.spine_cls[(size_t)l]);
         const auto t0 = std::chrono::steady_clock::now();
         moe_cache_begin_forward(lw, M);
-        l0_.event_host_sync_spin(ev_route, moe_route_spin_us_);
+        if (moe_route_usm_flag_ && h_route_ts_ && moe_route_spin_us_ > 0) {
+            const auto spin_lim = std::chrono::microseconds(moe_route_spin_us_);
+            bool done = false;
+            for (;;) {
+                for (int i = 0; i < 64; ++i) {
+                    if (std::atomic_ref<uint64_t>(*h_route_ts_).load(std::memory_order_acquire) != 0u) {
+                        done = true;
+                        break;
+                    }
+#if defined(__x86_64__) || defined(_M_X64)
+                    _mm_pause();
+#endif
+                }
+                if (done || (std::chrono::steady_clock::now() - t0) >= spin_lim) break;
+            }
+            if (!done) l0_.event_host_sync_spin(ev_route, 0);
+        } else {
+            l0_.event_host_sync_spin(ev_route, moe_route_spin_us_);
+        }
         ++moe_stats_.route_overlapped;
         l0_.event_host_reset(offload_ev_done_[p]);
         moe_cache_plan_decode(lw, M, /*defer_loads=*/false, /*cpu_cold=*/false, t0, std::chrono::steady_clock::now(),
@@ -16810,6 +17543,15 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
         SafetensorsStore shared_st;
         shared_st.open_dir(model_dir);
 
+        // One-pass dual-rank EXL3 MoE load for TP=2 (XE_NO_TP2_DUAL_LOAD=1 rollback):
+        // Constructs both ranks sequentially (zero concurrent zeModuleCreate/zeMemAllocDevice),
+        // then reads every layer's 512 raw experts ONCE, repacks rank 0 & rank 1 slices together
+        // in one persistent worker pool into 4 pinned double-buffered host banks, launches BOTH
+        // PCIe Gen4 x8 H2Ds simultaneously (~2x aggregate H2D), and drops consumed layer pages.
+        const bool want_tp2_dual = (tp_size_ == 2) && !env_flag_on("XE_NO_TP2_DUAL_LOAD") &&
+                                   Exl3Config::is_exl3_dir(model_dir) &&
+                                   shared_st.has("model.language_model.layers.0.mlp.experts.0.gate_proj.trellis");
+
         // Construct TP ranks sequentially on the shared L0 context: concurrent zeModuleCreate /
         // zeMemAllocDevice / H2D uploads across two threads sharing one ze_context_handle_t
         // corrupt rank-1 state under cold-cache lockstep timing on Intel Level-Zero (bmg_g31).
@@ -16817,7 +17559,240 @@ Qwen4TPGroup::Qwen4TPGroup(const std::vector<int>& device_indices,
         for (int r = 0; r < tp_size_; ++r) {
             ranks_[r] = std::make_unique<Qwen4Engine>(
                 *l0s_[r], kernel_dir, model_dir, ngram_path, max_seq, max_batch, r, tp_size_, &shared_st,
-                xe2::MoeCacheOptions{}, kv_layout, 0, -1, kv_unified, kv_pool_bytes, max_decode_batch_);
+                xe2::MoeCacheOptions{}, kv_layout, 0, -1, kv_unified, kv_pool_bytes, max_decode_batch_,
+                0, 1, nullptr, want_tp2_dual);
+        }
+
+        if (want_tp2_dual && ranks_[0]->is_exl3_ && ranks_[0]->cfg_.num_experts > 0) {
+            const bool prof = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
+            const auto td0 = std::chrono::steady_clock::now();
+            Qwen4Engine& r0 = *ranks_[0];
+            Qwen4Engine& r1 = *ranks_[1];
+            const Exl3Config& ecfg = r0.exl3_cfg_;
+            const int L = r0.cfg_.num_layers;
+            const int E = r0.cfg_.num_experts;
+            const int H = r0.cfg_.hidden_size;
+            const int I_moe = r0.cfg_.moe_intermediate_size;
+            const bool use_prefetch = env_flag_on("XE_EXL3_PREFETCH");
+            const bool drop_pages = env_flag_on("XE_EVICT_WEIGHTS") || env_flag_on("XE_TP2_DROP_PAGES") ||
+                                    (!env_flag_on("XE_NO_TP2_DROP_PAGES") && host_mem_total_gib() > 0 && host_mem_total_gib() < 56);
+
+            Exl3MoeLoadPipe pipe0(*l0s_[0]);
+            // Rank 1 gets its own pinned double-buffered banks & events; share pipe0's persistent worker pool!
+            struct BankPair {
+                L0Runtime& l0;
+                ze_event_pool_handle_t pool = nullptr;
+                Exl3MoeLoadPipe::Bank banks[2];
+                int cur = 0;
+                double wait_ms = 0.0;
+                explicit BankPair(L0Runtime& rt) : l0(rt) {
+                    ze_event_pool_desc_t pd{};
+                    pd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+                    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+                    pd.count = 2;
+                    if (zeEventPoolCreate(l0.context_, &pd, 1, &l0.device_, &pool) == ZE_RESULT_SUCCESS) {
+                        for (int i = 0; i < 2; ++i) {
+                            ze_event_desc_t ed{};
+                            ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+                            ed.index = (uint32_t)i;
+                            ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+                            ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+                            zeEventCreate(pool, &ed, &banks[i].ev);
+                        }
+                    }
+                }
+                void wait_bank(int idx) {
+                    auto& b = banks[idx];
+                    if (!b.in_flight) return;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    if (b.ev) {
+                        ze_check(zeEventHostSynchronize(b.ev, UINT64_MAX), "tp2_dual wait");
+                        ze_check(zeEventHostReset(b.ev), "tp2_dual reset");
+                    } else {
+                        l0.sync();
+                    }
+                    wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    b.in_flight = false;
+                }
+                void drain() { wait_bank(0); wait_bank(1); }
+                void free_bank(Exl3MoeLoadPipe::Bank& b) noexcept {
+                    if (!b.ptr) return;
+                    try { if (b.pinned) l0.free_host(b.ptr); else delete[] b.ptr; } catch (...) {}
+                    b.ptr = nullptr; b.cap = 0; b.pinned = false;
+                }
+                Exl3MoeLoadPipe::Bank& next(size_t suh_e, size_t svh_e, size_t st_w) {
+                    auto& b = banks[cur];
+                    wait_bank(cur);
+                    auto a64 = [](size_t n) { return (n + 63u) & ~size_t(63u); };
+                    const size_t suh_b = a64(suh_e * 2u), svh_b = a64(svh_e * 2u), st_b = a64(st_w * 4u);
+                    const size_t need = suh_b + svh_b + st_b;
+                    if (need > b.cap) {
+                        free_bank(b);
+                        const size_t alloc_sz = (need + 4095u) & ~size_t(4095u);
+                        try { b.ptr = static_cast<uint8_t*>(l0.alloc_host(alloc_sz, 4096)); b.pinned = true; }
+                        catch (...) { b.ptr = new uint8_t[alloc_sz]; b.pinned = false; }
+                        b.cap = alloc_sz;
+                    }
+                    b.suh_off = 0; b.svh_off = suh_b; b.st_off = suh_b + svh_b;
+                    return b;
+                }
+                void submit() {
+                    auto& b = banks[cur];
+                    if (b.ev) { l0.ccs_barrier_signal(b.ev); b.in_flight = true; }
+                    else { l0.sync(); b.in_flight = false; }
+                    cur ^= 1;
+                }
+                ~BankPair() noexcept {
+                    bool ok = true; try { drain(); } catch (...) { ok = false; }
+                    if (ok) { free_bank(banks[0]); free_bank(banks[1]); }
+                    for (int i = 0; i < 2; ++i) if (banks[i].ev) zeEventDestroy(banks[i].ev);
+                    if (pool) zeEventPoolDestroy(pool);
+                }
+            } bp1(*l0s_[1]);
+
+            double meta_ms = 0.0, pref_ms = 0.0, repack_ms = 0.0, h2d_ms = 0.0;
+            const uint64_t b0_before = l0s_[0]->alloc_device_bytes_.load(std::memory_order_relaxed);
+            const uint64_t b1_before = l0s_[1]->alloc_device_bytes_.load(std::memory_order_relaxed);
+            Exl3LayerPrefetcher pf;
+            if (use_prefetch && L > 0) pf.start(shared_st, 0);
+            else if (!use_prefetch) {
+                for (int pre = 0; pre < std::min(L, 4); ++pre) {
+                    shared_st.advise_prefix_willneed("model.language_model.layers." + std::to_string(pre) + ".mlp.experts.");
+                }
+            }
+
+            const char* pnames[3] = {"gate_proj", "up_proj", "down_proj"};
+            const bool is_col[3]  = {true, true, false};
+            std::vector<const TensorView*> tr_v((size_t)E, nullptr), su_v((size_t)E, nullptr), sv_v((size_t)E, nullptr);
+
+            for (int l = 0; l < L; ++l) {
+                if (use_prefetch) {
+                    const auto tw0 = std::chrono::steady_clock::now();
+                    pf.wait(l);
+                    pref_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+                    if (drop_pages && l > 0) {
+                        shared_st.drop_pages_prefix("model.language_model.layers." + std::to_string(l - 1) + ".mlp.experts.");
+                    }
+                    if (l + 1 < L) pf.start(shared_st, l + 1);
+                } else {
+                    if (drop_pages && l > 0) {
+                        shared_st.drop_pages_prefix("model.language_model.layers." + std::to_string(l - 1) + ".mlp.experts.");
+                    }
+                    if (l + 4 < L) {
+                        shared_st.advise_prefix_willneed("model.language_model.layers." + std::to_string(l + 4) + ".mlp.experts.");
+                    }
+                }
+                const std::string lp = "model.language_model.layers." + std::to_string(l);
+                for (int pi = 0; pi < 3; ++pi) {
+                    const auto tm0 = std::chrono::steady_clock::now();
+                    const char* pname = pnames[pi];
+                    const bool col = is_col[pi];
+                    const int full_K = (pi == 2) ? I_moe : H;
+                    const int full_N = (pi == 2) ? H : I_moe;
+                    const int bits2 = ecfg.validate_uniform_moe_layer(lp, pname, E);
+                    if (!exl3_moe_valid_bits2(bits2)) {
+                        throw std::runtime_error("Fail-closed: EXL3 MoE '" + lp + ".mlp.experts.*." + pname +
+                                                 "' unsupported bits2=" + std::to_string(bits2));
+                    }
+                    if ((full_K & 127) != 0 || (full_N & 127) != 0) {
+                        throw std::runtime_error("Fail-closed: EXL3 MoE requires K%128==0 and N%128==0");
+                    }
+                    const auto s0 = q4_mlp_slice(col ? full_N : full_K, 0, 2, l);
+                    const auto s1 = q4_mlp_slice(col ? full_N : full_K, 1, 2, l);
+                    const int k0s = col ? 0 : s0.begin, k0l = col ? full_K : s0.width;
+                    const int n0s = col ? s0.begin : 0, n0l = col ? s0.width : full_N;
+                    const int k1s = col ? 0 : s1.begin, k1l = col ? full_K : s1.width;
+                    const int n1s = col ? s1.begin : 0, n1l = col ? s1.width : full_N;
+                    const int k_tiles = full_K / 16, n_tiles = full_N / 16, wpt = 8 * bits2;
+                    for (int e = 0; e < E; ++e) {
+                        const std::string p = lp + ".mlp.experts." + std::to_string(e) + "." + pname;
+                        const auto& tr = shared_st.get(p + ".trellis");
+                        if (tr.dtype != "I16" || tr.shape.size() != 3 ||
+                            tr.shape[0] != k_tiles || tr.shape[1] != n_tiles || tr.shape[2] != wpt) {
+                            throw std::runtime_error("Fail-closed EXL3 MoE trellis shape/dtype mismatch for " + p);
+                        }
+                        const auto& su = shared_st.get(p + ".suh");
+                        const auto& sv = shared_st.get(p + ".svh");
+                        if (su.shape.size() != 1 || su.shape[0] != full_K || sv.shape.size() != 1 || sv.shape[0] != full_N) {
+                            throw std::runtime_error("Fail-closed EXL3 MoE suh/svh shape mismatch for " + p);
+                        }
+                        tr_v[(size_t)e] = &tr; su_v[(size_t)e] = &su; sv_v[(size_t)e] = &sv;
+                    }
+                    const std::vector<int> ord = exl3_physical_expert_order(E, tr_v);
+                    const auto tm1 = std::chrono::steady_clock::now();
+                    meta_ms += std::chrono::duration<double, std::milli>(tm1 - tm0).count();
+
+                    const size_t wpe0 = exl3_supertile_words(k0l, n0l, bits2);
+                    const size_t wpe1 = exl3_supertile_words(k1l, n1l, bits2);
+                    const size_t suh0_e = (size_t)E * (size_t)k0l, svh0_e = (size_t)E * (size_t)n0l, st0_w = (size_t)E * wpe0;
+                    const size_t suh1_e = (size_t)E * (size_t)k1l, svh1_e = (size_t)E * (size_t)n1l, st1_w = (size_t)E * wpe1;
+
+                    auto& b0 = pipe0.next_bank(suh0_e, svh0_e, st0_w);
+                    auto& b1 = bp1.next(suh1_e, svh1_e, st1_w);
+
+                    const auto tr0 = std::chrono::steady_clock::now();
+                    pipe0.workers.run([&](int t, int nthr) {
+                        const int e0 = (int)((int64_t)t * E / nthr);
+                        const int e1 = (int)((int64_t)(t + 1) * E / nthr);
+                        uint16_t *su0 = b0.suh_ptr(), *sv0 = b0.svh_ptr(); uint32_t* st0 = b0.st_ptr();
+                        uint16_t *su1 = b1.suh_ptr(), *sv1 = b1.svh_ptr(); uint32_t* st1 = b1.st_ptr();
+                        for (int oi = e0; oi < e1; ++oi) {
+                            const int e = ord[(size_t)oi];
+                            const uint16_t* raw = reinterpret_cast<const uint16_t*>(tr_v[(size_t)e]->data);
+                            exl3_copy_f16_scale_slice(*su_v[(size_t)e], (size_t)k0s, su0 + (size_t)e * (size_t)k0l, (size_t)k0l);
+                            exl3_copy_f16_scale_slice(*sv_v[(size_t)e], (size_t)n0s, sv0 + (size_t)e * (size_t)n0l, (size_t)n0l);
+                            exl3_pack_supertile_slice_fast_1t(raw, full_K, full_N, bits2, k0s, k0l, n0s, n0l, st0 + (size_t)e * wpe0);
+                            exl3_copy_f16_scale_slice(*su_v[(size_t)e], (size_t)k1s, su1 + (size_t)e * (size_t)k1l, (size_t)k1l);
+                            exl3_copy_f16_scale_slice(*sv_v[(size_t)e], (size_t)n1s, sv1 + (size_t)e * (size_t)n1l, (size_t)n1l);
+                            exl3_pack_supertile_slice_fast_1t(raw, full_K, full_N, bits2, k1s, k1l, n1s, n1l, st1 + (size_t)e * wpe1);
+                        }
+                    });
+                    const auto tr1 = std::chrono::steady_clock::now();
+                    repack_ms += std::chrono::duration<double, std::milli>(tr1 - tr0).count();
+
+                    auto make_moe = [&](L0Runtime& rt, Exl3MoeLoadPipe::Bank& bk, int kl, int nl,
+                                        size_t suh_e, size_t svh_e, size_t st_w) -> Q4MoE {
+                        Q4MoE m; m.bits = 0; m.is_exl3 = true; m.exl3_bits2 = bits2; m.E = E; m.K = kl; m.N = nl;
+                        m.q_pack = rt.alloc_device(st_w * sizeof(uint32_t), 64);
+                        m.suh    = rt.alloc_device(suh_e * sizeof(uint16_t), 64);
+                        m.svh    = rt.alloc_device(svh_e * sizeof(uint16_t), 64);
+                        rt.h2d(m.q_pack, bk.st_ptr(), st_w * sizeof(uint32_t));
+                        rt.h2d(m.suh, bk.suh_ptr(), suh_e * sizeof(uint16_t));
+                        rt.h2d(m.svh, bk.svh_ptr(), svh_e * sizeof(uint16_t));
+                        return m;
+                    };
+                    Q4MoE m0 = make_moe(*l0s_[0], b0, k0l, n0l, suh0_e, svh0_e, st0_w);
+                    Q4MoE m1 = make_moe(*l0s_[1], b1, k1l, n1l, suh1_e, svh1_e, st1_w);
+                    pipe0.mark_submitted();
+                    bp1.submit();
+                    h2d_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr1).count();
+
+                    auto& lw0 = r0.layers_[(size_t)l];
+                    auto& lw1 = r1.layers_[(size_t)l];
+                    if (pi == 0) { lw0.exp_gate_up = m0; lw1.exp_gate_up = m1; }
+                    else if (pi == 1) { lw0.exp_exl3_up = m0; lw1.exp_exl3_up = m1; }
+                    else { lw0.exp_down = m0; lw1.exp_down = m1; }
+                }
+            }
+            pipe0.drain();
+            bp1.drain();
+            if (use_prefetch) pf.join();
+            if (drop_pages && L > 0) {
+                shared_st.drop_pages_prefix("model.language_model.layers." + std::to_string(L - 1) + ".mlp.experts.");
+            }
+            const uint64_t b0_after = l0s_[0]->alloc_device_bytes_.load(std::memory_order_relaxed);
+            const uint64_t b1_after = l0s_[1]->alloc_device_bytes_.load(std::memory_order_relaxed);
+            r0.vram_weights_bytes_ += (b0_after >= b0_before) ? (b0_after - b0_before) : 0ULL;
+            r1.vram_weights_bytes_ += (b1_after >= b1_before) ? (b1_after - b1_before) : 0ULL;
+            r0.exl3_cfg_.tensors.clear();
+            const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+            std::fprintf(stderr, "[Qwen4-TP2] Dual-rank 1-pass EXL3 MoE load (%dL, pinned=%d/%d, prefetch=%d) in %.2fs%s\n",
+                         L, pipe0.banks[0].pinned ? 1 : 0, bp1.banks[0].pinned ? 1 : 0, use_prefetch ? 1 : 0,
+                         tot_ms / 1000.0, prof ? "" : "");
+            if (prof) {
+                std::fprintf(stderr, "[load-prof] tp2_dual: total=%.1fms pref_wait=%.1fms meta=%.1fms repack=%.1fms h2d_submit=%.1fms wait0=%.1fms wait1=%.1fms\n",
+                             tot_ms, pref_ms, meta_ms, repack_ms, h2d_ms, pipe0.wait_ms, bp1.wait_ms);
+            }
         }
 
         if (tp_size_ > 1) {
@@ -19414,9 +20389,12 @@ Qwen4PPGroup::Qwen4PPGroup(const std::vector<int>& device_indices, bool force_sp
     // Construct PP stages sequentially on the shared L0 context: prevents concurrent zeModuleCreate /
     // zeMemAllocDevice races across threads sharing l0s_[0]->context_, and lets cached-MoE stages
     // observe the RAM pinned by earlier stages.
+    // Share one opened SafetensorsStore across all PP stages (avoids re-parsing index.json + shard headers S times).
+    SafetensorsStore shared_st;
+    shared_st.open_dir(model_dir);
     for (int s = 0; s < pp_size_; ++s) {
         ranks_[(size_t)s] = std::make_unique<Qwen4Engine>(*l0s_[(size_t)s], kernel_dir, model_dir, ngram_path, max_seq, max_batch,
-                                                          0, 1, nullptr, mo[(size_t)s], kv_layout, bounds_[(size_t)s], bounds_[(size_t)s + 1],
+                                                          0, 1, &shared_st, mo[(size_t)s], kv_layout, bounds_[(size_t)s], bounds_[(size_t)s + 1],
                                                           kv_unified, kv_pool_bytes, max_decode_batch_);
     }
     cfg_ = ranks_[0]->cfg_;

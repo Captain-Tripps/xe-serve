@@ -2863,7 +2863,7 @@ kernel void exl3_pair_sk_rot_b8(
     }
 }
 
-// Fused shared-expert epilogue + down_proj b8 (K = 128 * n_ks, n_ks in 1..4):
+// Fused shared-expert epilogue + down_proj b8 (K = 128 * n_ks, n_ks in 1..5):
 // Split-K reduce [SK, 2, M, I] -> H8 + Svh_g/u -> BF16 round -> silu(g)*u -> BF16 round ->
 // Suh_d + FWHT128 -> down_proj b8 (1 K-block per ks, zero idle subgroups) -> H8 + Svh_d -> BF16 Out.
 // Bit-exact vs separate exl3_pair_dec_b8 -> silu_mul_bf16 -> exl3_input_had128_bf16 -> exl3_mul1_dense_dec_b8
@@ -2879,10 +2879,10 @@ kernel void exl3_sh_sk_silu_down_b8(
     global ushort*      restrict Out,
     const int M, const int I, const int N, const int SK, const int apply_out_h128
 ) {
-    local float  slm_part[4][8][8][16];
-    local float  slm_part_u[4][8][8][16];
-    local ushort slm_a[4][8][128];
-    local float  slm_asum[4][8];
+    local float  slm_part[5][8][8][16];
+    local float  slm_part_u[5][8][8][16];
+    local ushort slm_a[5][8][128];
+    local float  slm_asum[5][8];
     const int wg_n0 = (int)get_group_id(0) * 128;
     const int sg    = (int)get_sub_group_id();
     const int lane  = (int)get_sub_group_local_id();
@@ -2972,18 +2972,19 @@ kernel void exl3_sh_sk_silu_down_b8(
         if (ks == 0 && col < N) {
             float _res;
             if (apply_out_h128 != 0) {
-                const float _s0 = (slm_part[0][0][0][lane] + (n_ks > 1 ? slm_part[1][0][0][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][0][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][0][lane] : 0.0f));
-                const float _s1 = (slm_part[0][0][1][lane] + (n_ks > 1 ? slm_part[1][0][1][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][1][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][1][lane] : 0.0f));
-                const float _s2 = (slm_part[0][0][2][lane] + (n_ks > 1 ? slm_part[1][0][2][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][2][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][2][lane] : 0.0f));
-                const float _s3 = (slm_part[0][0][3][lane] + (n_ks > 1 ? slm_part[1][0][3][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][3][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][3][lane] : 0.0f));
-                const float _s4 = (slm_part[0][0][4][lane] + (n_ks > 1 ? slm_part[1][0][4][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][4][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][4][lane] : 0.0f));
-                const float _s5 = (slm_part[0][0][5][lane] + (n_ks > 1 ? slm_part[1][0][5][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][5][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][5][lane] : 0.0f));
-                const float _s6 = (slm_part[0][0][6][lane] + (n_ks > 1 ? slm_part[1][0][6][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][6][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][6][lane] : 0.0f));
-                const float _s7 = (slm_part[0][0][7][lane] + (n_ks > 1 ? slm_part[1][0][7][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][7][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][7][lane] : 0.0f));
+                const float _s0 = ((slm_part[0][0][0][lane] + (n_ks > 1 ? slm_part[1][0][0][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][0][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][0][lane] : 0.0f))) + (n_ks > 4 ? slm_part[4][0][0][lane] : 0.0f);
+                const float _s1 = ((slm_part[0][0][1][lane] + (n_ks > 1 ? slm_part[1][0][1][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][1][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][1][lane] : 0.0f))) + (n_ks > 4 ? slm_part[4][0][1][lane] : 0.0f);
+                const float _s2 = ((slm_part[0][0][2][lane] + (n_ks > 1 ? slm_part[1][0][2][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][2][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][2][lane] : 0.0f))) + (n_ks > 4 ? slm_part[4][0][2][lane] : 0.0f);
+                const float _s3 = ((slm_part[0][0][3][lane] + (n_ks > 1 ? slm_part[1][0][3][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][3][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][3][lane] : 0.0f))) + (n_ks > 4 ? slm_part[4][0][3][lane] : 0.0f);
+                const float _s4 = ((slm_part[0][0][4][lane] + (n_ks > 1 ? slm_part[1][0][4][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][4][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][4][lane] : 0.0f))) + (n_ks > 4 ? slm_part[4][0][4][lane] : 0.0f);
+                const float _s5 = ((slm_part[0][0][5][lane] + (n_ks > 1 ? slm_part[1][0][5][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][5][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][5][lane] : 0.0f))) + (n_ks > 4 ? slm_part[4][0][5][lane] : 0.0f);
+                const float _s6 = ((slm_part[0][0][6][lane] + (n_ks > 1 ? slm_part[1][0][6][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][6][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][6][lane] : 0.0f))) + (n_ks > 4 ? slm_part[4][0][6][lane] : 0.0f);
+                const float _s7 = ((slm_part[0][0][7][lane] + (n_ks > 1 ? slm_part[1][0][7][lane] : 0.0f)) + ((n_ks > 2 ? slm_part[2][0][7][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][7][lane] : 0.0f))) + (n_ks > 4 ? slm_part[4][0][7][lane] : 0.0f);
                 _res = exl3_h8_row(_s0, _s1, _s2, _s3, _s4, _s5, _s6, _s7, n_sg);
             } else {
-                _res = (slm_part[0][0][n_sg][lane] + (n_ks > 1 ? slm_part[1][0][n_sg][lane] : 0.0f)) +
-                       ((n_ks > 2 ? slm_part[2][0][n_sg][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][n_sg][lane] : 0.0f));
+                _res = ((slm_part[0][0][n_sg][lane] + (n_ks > 1 ? slm_part[1][0][n_sg][lane] : 0.0f)) +
+                        ((n_ks > 2 ? slm_part[2][0][n_sg][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][0][n_sg][lane] : 0.0f))) +
+                       (n_ks > 4 ? slm_part[4][0][n_sg][lane] : 0.0f);
             }
             Out[col] = intel_convert_bfloat16_as_ushort(_res * (float)Svh_d[col]);
         }
@@ -3093,13 +3094,13 @@ kernel void exl3_sh_sk_silu_down_b8(
                     for (int t = 0; t < 8; ++t) {
                         const float _a01 = slm_part[0][_r][t][lane] + (n_ks > 1 ? slm_part[1][_r][t][lane] : 0.0f);
                         const float _a23 = (n_ks > 2 ? slm_part[2][_r][t][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][_r][t][lane] : 0.0f);
-                        _s[t] = _a01 + _a23;
+                        _s[t] = (_a01 + _a23) + (n_ks > 4 ? slm_part[4][_r][t][lane] : 0.0f);
                     }
                     _res = exl3_h8_row(_s[0], _s[1], _s[2], _s[3], _s[4], _s[5], _s[6], _s[7], n_sg);
                 } else {
                     const float _a01 = slm_part[0][_r][n_sg][lane] + (n_ks > 1 ? slm_part[1][_r][n_sg][lane] : 0.0f);
                     const float _a23 = (n_ks > 2 ? slm_part[2][_r][n_sg][lane] : 0.0f) + (n_ks > 3 ? slm_part[3][_r][n_sg][lane] : 0.0f);
-                    _res = _a01 + _a23;
+                    _res = (_a01 + _a23) + (n_ks > 4 ? slm_part[4][_r][n_sg][lane] : 0.0f);
                 }
                 Out[(long)(m_base + _r) * N + col] = intel_convert_bfloat16_as_ushort(_res * (float)Svh_d[col]);
             }
