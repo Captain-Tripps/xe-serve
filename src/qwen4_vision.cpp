@@ -2,6 +2,11 @@
 // Copyright 2026 xe-serve contributors
 
 #include "qwen4_vision.hpp"
+#include <atomic>
+#include <thread>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include "env_num.hpp"
 #include "json_mini.hpp"
 #include "qwen4_exl3.hpp"
@@ -965,20 +970,22 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
     vision::load_vision_config_from_dir(model_dir, cfg_);
     vision::check_supported_geometry(cfg_);
 
-    mod_vis_   = l0_.load_module(kernel_dir, "qwen4_vision");
-    k_pos_add_ = l0_.get_kernel(mod_vis_, "vis_pos_embed_add_bf16");
-    k_ln_      = l0_.get_kernel(mod_vis_, "vis_layernorm_bf16");
-    k_gemm_    = l0_.get_kernel(mod_vis_, "vis_gemm_bf16_bias");
-    k_rope_2d_ = l0_.get_kernel(mod_vis_, "vis_rope_2d_bf16");
-    k_qk_      = l0_.get_kernel(mod_vis_, "vis_qk_xmx");
-    // A previous experimental pack used a second probability plane.
-    // Version the matching pair so it cannot load against one-plane scratch.
-    k_softmax_ = l0_.get_kernel(mod_vis_, "vis_softmax_bf16_single");
-    k_pv_      = l0_.get_kernel(mod_vis_, "vis_pv_xmx_bf16_single");
-    const char* leg_env = std::getenv("XE_VISION_LEGACY_ATTN");
-    const bool force_legacy = (leg_env != nullptr && std::strcmp(leg_env, "1") == 0);
-    if (!force_legacy) {
-        k_sdpa_ = l0_.try_get_kernel(mod_vis_, "vis_sdpa_xmx_bf16");
+    if (residency_ != VisionWeightResidency::Cpu) {
+        mod_vis_   = l0_.load_module(kernel_dir, "qwen4_vision");
+        k_pos_add_ = l0_.get_kernel(mod_vis_, "vis_pos_embed_add_bf16");
+        k_ln_      = l0_.get_kernel(mod_vis_, "vis_layernorm_bf16");
+        k_gemm_    = l0_.get_kernel(mod_vis_, "vis_gemm_bf16_bias");
+        k_rope_2d_ = l0_.get_kernel(mod_vis_, "vis_rope_2d_bf16");
+        k_qk_      = l0_.get_kernel(mod_vis_, "vis_qk_xmx");
+        // A previous experimental pack used a second probability plane.
+        // Version the matching pair so it cannot load against one-plane scratch.
+        k_softmax_ = l0_.get_kernel(mod_vis_, "vis_softmax_bf16_single");
+        k_pv_      = l0_.get_kernel(mod_vis_, "vis_pv_xmx_bf16_single");
+        const char* leg_env = std::getenv("XE_VISION_LEGACY_ATTN");
+        const bool force_legacy = (leg_env != nullptr && std::strcmp(leg_env, "1") == 0);
+        if (!force_legacy) {
+            k_sdpa_ = l0_.try_get_kernel(mod_vis_, "vis_sdpa_xmx_bf16");
+        }
     }
 
     SafetensorsStore st;
@@ -989,7 +996,7 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
     }
 
     blocks_.resize((size_t)cfg_.depth);
-    if (residency_ == VisionWeightResidency::HostRam) {
+    if (residency_ == VisionWeightResidency::HostRam || residency_ == VisionWeightResidency::Cpu) {
         load_host_weights(st);
     } else {
         upload_device_weights(st);
@@ -1007,7 +1014,12 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
                  cfg_.depth, cfg_.hidden_size, cfg_.out_hidden_size, cfg_.max_pixels,
                  converted_weights_ ? ", converted F16/EXL3->BF16" : "",
                  vision_path.c_str());
-    if (residency_ == VisionWeightResidency::HostRam) {
+    if (residency_ == VisionWeightResidency::Cpu) {
+        const double weights_mib = (double)host_layout_.total_bytes / 1048576.0;
+        const unsigned nthr = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        std::fprintf(stderr, "[vision] residency=cpu: %.1f MiB of weights in host RAM, 0.0 MiB VRAM (CPU encoder, %u threads)\n",
+                     weights_mib, nthr);
+    } else if (residency_ == VisionWeightResidency::HostRam) {
         const double weights_mib = (double)host_layout_.total_bytes / 1048576.0;
         const double arena_mib = (double)host_layout_.arena_bytes / 1048576.0;
         const char* pages = host_weights_imported_ ? "imported pages" : "Level Zero host allocation";
@@ -1071,19 +1083,29 @@ void Qwen4VisionEncoder::load_host_weights(const SafetensorsStore& st) {
     host_layout_ = vision::plan_host_weights(cfg_);
     vision::check_host_ram_available(host_layout_, host_mem_available_bytes());
     const size_t bytes = host_layout_.total_bytes;
-    // Ordinary imported pages DMA without the first-touch and bounce cost of a zeMemAllocHost mapping. The import
-    // entry point is private to the Intel driver, so fall back to a Level Zero host allocation where it is missing.
-    host_weights_ = static_cast<uint8_t*>(l0_.alloc_imported_host(bytes));
-    host_weights_imported_ = host_weights_ != nullptr;
-    if (!host_weights_) {
-        try {
-            host_weights_ = static_cast<uint8_t*>(l0_.alloc_host(bytes, 4096));
-        } catch (const std::exception& e) {
-            throw std::runtime_error("Fail-closed: --vision-residency ram could not reserve " +
-                                     std::to_string(bytes >> 20) + " MiB of host RAM for the vision weights: " +
-                                     std::string(e.what()));
+    if (residency_ == VisionWeightResidency::Cpu) {
+        const size_t aligned_bytes = (bytes + 63u) & ~size_t(63u);
+        host_weights_ = static_cast<uint8_t*>(std::aligned_alloc(64u, aligned_bytes));
+        if (!host_weights_) {
+            throw std::runtime_error("Fail-closed: --vision-residency cpu could not allocate " +
+                                     std::to_string(bytes >> 20) + " MiB of host RAM for vision weights");
         }
-        std::fprintf(stderr, "[vision] residency=ram: imported host pages are unavailable, using a Level Zero host allocation\n");
+        host_weights_malloc_ = true;
+    } else {
+        // Ordinary imported pages DMA without the first-touch and bounce cost of a zeMemAllocHost mapping. The import
+        // entry point is private to the Intel driver, so fall back to a Level Zero host allocation where it is missing.
+        host_weights_ = static_cast<uint8_t*>(l0_.alloc_imported_host(bytes));
+        host_weights_imported_ = host_weights_ != nullptr;
+        if (!host_weights_) {
+            try {
+                host_weights_ = static_cast<uint8_t*>(l0_.alloc_host(bytes, 4096));
+            } catch (const std::exception& e) {
+                throw std::runtime_error("Fail-closed: --vision-residency ram could not reserve " +
+                                         std::to_string(bytes >> 20) + " MiB of host RAM for the vision weights: " +
+                                         std::string(e.what()));
+            }
+            std::fprintf(stderr, "[vision] residency=ram: imported host pages are unavailable, using a Level Zero host allocation\n");
+        }
     }
     std::memset(host_weights_, 0, bytes); // define the alignment padding once
     // The planner measures every tensor against its slot before this copies/converts the planned number of bytes into it.
@@ -1101,9 +1123,11 @@ void Qwen4VisionEncoder::free_host_weights() noexcept {
     if (!host_weights_) return;
     // Same drain rule as SafetensorsStore::H2DStream: after a failed sync the buffer stays with L0Runtime's teardown.
     try {
-        if (host_weights_imported_) l0_.free_imported_host(host_weights_);
+        if (host_weights_malloc_) std::free(host_weights_);
+        else if (host_weights_imported_) l0_.free_imported_host(host_weights_);
         else l0_.free_host(host_weights_);
         host_weights_ = nullptr;
+        host_weights_malloc_ = false;
     } catch (...) {
     }
 }
@@ -1245,6 +1269,10 @@ void Qwen4VisionEncoder::encode_patches(const uint16_t* patches_bf16, int grid_h
                                         std::vector<uint16_t>& out_embeds_bf16,
                                         std::vector<float>* dbg_after_pe,
                                         std::vector<float>* dbg_after_b0) {
+    if (residency_ == VisionWeightResidency::Cpu) {
+        encode_patches_cpu(patches_bf16, grid_h, grid_w, out_embeds_bf16, dbg_after_pe, dbg_after_b0);
+        return;
+    }
     if (residency_ == VisionWeightResidency::Device) {
         encode_patches_impl(patches_bf16, grid_h, grid_w, out_embeds_bf16, dbg_after_pe, dbg_after_b0);
         return;
@@ -1447,6 +1475,438 @@ void Qwen4VisionEncoder::encode_patches_impl(const uint16_t* patches_bf16, int g
     out_embeds_bf16.resize((size_t)N_merged * (size_t)O);
     l0_.d2h(out_embeds_bf16.data(), d_norm_, out_embeds_bf16.size() * 2u);
     l0_.sync();
+}
+
+
+namespace {
+
+inline float cpu_bf16_to_f32(uint16_t b) noexcept {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+inline uint16_t cpu_f32_to_bf16(float f) noexcept {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+inline float cpu_vis_gelu_tanh(float x) noexcept {
+    const float inner = 0.7978845608028654f * x * std::fma(0.044715f * x, x, 1.0f);
+    return 0.5f * x * (1.0f + std::tanh(inner));
+}
+
+inline float cpu_vis_gelu_exact(float x) noexcept {
+    return 0.5f * x * (1.0f + std::erff(x * 0.7071067811865475f));
+}
+
+template <class Fn>
+void cpu_parallel_for(int count, int n_threads, Fn&& fn) {
+    if (count <= 0) return;
+    const int nt = std::max(1, std::min(n_threads, count));
+    if (nt == 1) {
+        fn(0, count);
+        return;
+    }
+    std::atomic<int> next{0};
+    const int chunk = std::max(1, count / (nt * 4));
+    std::vector<std::thread> pool;
+    pool.reserve((size_t)(nt - 1));
+    auto worker = [&]() {
+        while (true) {
+            int start = next.fetch_add(chunk, std::memory_order_relaxed);
+            if (start >= count) break;
+            int end = std::min(count, start + chunk);
+            fn(start, end);
+        }
+    };
+    for (int t = 1; t < nt; ++t) pool.emplace_back(worker);
+    worker();
+    for (auto& th : pool) th.join();
+}
+
+inline void cpu_store_epilogue(uint16_t* dst, float val, int epilogue) noexcept {
+    const uint16_t rounded = cpu_f32_to_bf16(val);
+    const float x = cpu_bf16_to_f32(rounded);
+    switch (epilogue) {
+    case 1: *dst = cpu_f32_to_bf16(cpu_vis_gelu_tanh(x)); break;
+    case 2: *dst = cpu_f32_to_bf16(cpu_vis_gelu_exact(x)); break;
+    case 3: *dst = cpu_f32_to_bf16(cpu_bf16_to_f32(*dst) + x); break;
+    default: *dst = rounded; break;
+    }
+}
+
+#if defined(__x86_64__) && defined(__GNUC__)
+__attribute__((target("avx512bf16,avx512f,avx512vl")))
+void cpu_gemm_bf16_rows_avx512bf16(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
+                                    uint16_t* Y, int m0, int m1, int N, int K, int epilogue) {
+    const int k32 = K & ~31;
+    int m = m0;
+    for (; m + 3 < m1; m += 4) {
+        const uint16_t* a0 = A + (size_t)(m + 0) * K;
+        const uint16_t* a1 = A + (size_t)(m + 1) * K;
+        const uint16_t* a2 = A + (size_t)(m + 2) * K;
+        const uint16_t* a3 = A + (size_t)(m + 3) * K;
+        uint16_t* y0 = Y + (size_t)(m + 0) * N;
+        uint16_t* y1 = Y + (size_t)(m + 1) * N;
+        uint16_t* y2 = Y + (size_t)(m + 2) * N;
+        uint16_t* y3 = Y + (size_t)(m + 3) * N;
+        int n = 0;
+        for (; n + 3 < N; n += 4) {
+            const uint16_t* w0 = W + (size_t)(n + 0) * K;
+            const uint16_t* w1 = W + (size_t)(n + 1) * K;
+            const uint16_t* w2 = W + (size_t)(n + 2) * K;
+            const uint16_t* w3 = W + (size_t)(n + 3) * K;
+            __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps(), c02 = _mm512_setzero_ps(), c03 = _mm512_setzero_ps();
+            __m512 c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps(), c12 = _mm512_setzero_ps(), c13 = _mm512_setzero_ps();
+            __m512 c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps(), c22 = _mm512_setzero_ps(), c23 = _mm512_setzero_ps();
+            __m512 c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps(), c32 = _mm512_setzero_ps(), c33 = _mm512_setzero_ps();
+            for (int k = 0; k < k32; k += 32) {
+                __m512bh va0 = (__m512bh)_mm512_loadu_si512(a0 + k);
+                __m512bh va1 = (__m512bh)_mm512_loadu_si512(a1 + k);
+                __m512bh va2 = (__m512bh)_mm512_loadu_si512(a2 + k);
+                __m512bh va3 = (__m512bh)_mm512_loadu_si512(a3 + k);
+                __m512bh vw0 = (__m512bh)_mm512_loadu_si512(w0 + k);
+                __m512bh vw1 = (__m512bh)_mm512_loadu_si512(w1 + k);
+                __m512bh vw2 = (__m512bh)_mm512_loadu_si512(w2 + k);
+                __m512bh vw3 = (__m512bh)_mm512_loadu_si512(w3 + k);
+                c00 = _mm512_dpbf16_ps(c00, va0, vw0); c01 = _mm512_dpbf16_ps(c01, va0, vw1);
+                c02 = _mm512_dpbf16_ps(c02, va0, vw2); c03 = _mm512_dpbf16_ps(c03, va0, vw3);
+                c10 = _mm512_dpbf16_ps(c10, va1, vw0); c11 = _mm512_dpbf16_ps(c11, va1, vw1);
+                c12 = _mm512_dpbf16_ps(c12, va1, vw2); c13 = _mm512_dpbf16_ps(c13, va1, vw3);
+                c20 = _mm512_dpbf16_ps(c20, va2, vw0); c21 = _mm512_dpbf16_ps(c21, va2, vw1);
+                c22 = _mm512_dpbf16_ps(c22, va2, vw2); c23 = _mm512_dpbf16_ps(c23, va2, vw3);
+                c30 = _mm512_dpbf16_ps(c30, va3, vw0); c31 = _mm512_dpbf16_ps(c31, va3, vw1);
+                c32 = _mm512_dpbf16_ps(c32, va3, vw2); c33 = _mm512_dpbf16_ps(c33, va3, vw3);
+            }
+            float s[4][4] = {
+                {_mm512_reduce_add_ps(c00), _mm512_reduce_add_ps(c01), _mm512_reduce_add_ps(c02), _mm512_reduce_add_ps(c03)},
+                {_mm512_reduce_add_ps(c10), _mm512_reduce_add_ps(c11), _mm512_reduce_add_ps(c12), _mm512_reduce_add_ps(c13)},
+                {_mm512_reduce_add_ps(c20), _mm512_reduce_add_ps(c21), _mm512_reduce_add_ps(c22), _mm512_reduce_add_ps(c23)},
+                {_mm512_reduce_add_ps(c30), _mm512_reduce_add_ps(c31), _mm512_reduce_add_ps(c32), _mm512_reduce_add_ps(c33)},
+            };
+            const uint16_t* ap[4] = {a0, a1, a2, a3};
+            const uint16_t* wp[4] = {w0, w1, w2, w3};
+            for (int k = k32; k < K; ++k) {
+                float fa[4] = {cpu_bf16_to_f32(ap[0][k]), cpu_bf16_to_f32(ap[1][k]), cpu_bf16_to_f32(ap[2][k]), cpu_bf16_to_f32(ap[3][k])};
+                float fw[4] = {cpu_bf16_to_f32(wp[0][k]), cpu_bf16_to_f32(wp[1][k]), cpu_bf16_to_f32(wp[2][k]), cpu_bf16_to_f32(wp[3][k])};
+                for (int r = 0; r < 4; ++r)
+                    for (int c = 0; c < 4; ++c) s[r][c] += fa[r] * fw[c];
+            }
+            float b[4] = {cpu_bf16_to_f32(bias[n+0]), cpu_bf16_to_f32(bias[n+1]), cpu_bf16_to_f32(bias[n+2]), cpu_bf16_to_f32(bias[n+3])};
+            uint16_t* yp[4] = {y0, y1, y2, y3};
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c) cpu_store_epilogue(&yp[r][n + c], s[r][c] + b[c], epilogue);
+        }
+        for (; n < N; ++n) {
+            const uint16_t* wn = W + (size_t)n * K;
+            float bv = cpu_bf16_to_f32(bias[n]);
+            const uint16_t* ap[4] = {a0, a1, a2, a3};
+            uint16_t* yp[4] = {y0, y1, y2, y3};
+            for (int r = 0; r < 4; ++r) {
+                __m512 acc = _mm512_setzero_ps();
+                for (int k = 0; k < k32; k += 32) {
+                    acc = _mm512_dpbf16_ps(acc, (__m512bh)_mm512_loadu_si512(ap[r] + k), (__m512bh)_mm512_loadu_si512(wn + k));
+                }
+                float sum = _mm512_reduce_add_ps(acc);
+                for (int k = k32; k < K; ++k) sum += cpu_bf16_to_f32(ap[r][k]) * cpu_bf16_to_f32(wn[k]);
+                cpu_store_epilogue(&yp[r][n], sum + bv, epilogue);
+            }
+        }
+    }
+    for (; m < m1; ++m) {
+        const uint16_t* am = A + (size_t)m * K;
+        uint16_t* ym = Y + (size_t)m * N;
+        for (int n = 0; n < N; ++n) {
+            const uint16_t* wn = W + (size_t)n * K;
+            __m512 acc = _mm512_setzero_ps();
+            for (int k = 0; k < k32; k += 32) {
+                acc = _mm512_dpbf16_ps(acc, (__m512bh)_mm512_loadu_si512(am + k), (__m512bh)_mm512_loadu_si512(wn + k));
+            }
+            float sum = _mm512_reduce_add_ps(acc);
+            for (int k = k32; k < K; ++k) sum += cpu_bf16_to_f32(am[k]) * cpu_bf16_to_f32(wn[k]);
+            cpu_store_epilogue(&ym[n], sum + cpu_bf16_to_f32(bias[n]), epilogue);
+        }
+    }
+}
+#endif
+
+void cpu_gemm_bf16_rows_scalar(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
+                               uint16_t* Y, int m0, int m1, int N, int K, int epilogue) {
+    for (int m = m0; m < m1; ++m) {
+        const uint16_t* am = A + (size_t)m * K;
+        uint16_t* ym = Y + (size_t)m * N;
+        for (int n = 0; n < N; ++n) {
+            const uint16_t* wn = W + (size_t)n * K;
+            float sum = 0.0f;
+            for (int k = 0; k < K; ++k) sum += cpu_bf16_to_f32(am[k]) * cpu_bf16_to_f32(wn[k]);
+            cpu_store_epilogue(&ym[n], sum + cpu_bf16_to_f32(bias[n]), epilogue);
+        }
+    }
+}
+
+void cpu_gemm_bf16(const uint16_t* A, const uint16_t* W, const uint16_t* bias,
+                   uint16_t* Y, int M, int N, int K, int epilogue, int n_threads) {
+#if defined(__x86_64__) && defined(__GNUC__)
+    static const bool has_avx512bf16 = __builtin_cpu_supports("avx512bf16") && __builtin_cpu_supports("avx512f");
+#else
+    static const bool has_avx512bf16 = false;
+#endif
+    cpu_parallel_for(M, n_threads, [&](int m0, int m1) {
+#if defined(__x86_64__) && defined(__GNUC__)
+        if (has_avx512bf16) {
+            cpu_gemm_bf16_rows_avx512bf16(A, W, bias, Y, m0, m1, N, K, epilogue);
+            return;
+        }
+#endif
+        cpu_gemm_bf16_rows_scalar(A, W, bias, Y, m0, m1, N, K, epilogue);
+    });
+}
+
+void cpu_layernorm_bf16(const uint16_t* X, const uint16_t* W, const uint16_t* B,
+                        uint16_t* Y, int N, int D, float eps, int n_threads) {
+    cpu_parallel_for(N, n_threads, [&](int r0, int r1) {
+        for (int r = r0; r < r1; ++r) {
+            const uint16_t* xr = X + (size_t)r * D;
+            uint16_t* yr = Y + (size_t)r * D;
+            float sum = 0.0f;
+            for (int i = 0; i < D; ++i) sum += cpu_bf16_to_f32(xr[i]);
+            const float mean = sum / (float)D;
+            float var_sum = 0.0f;
+            for (int i = 0; i < D; ++i) {
+                float d = cpu_bf16_to_f32(xr[i]) - mean;
+                var_sum = std::fma(d, d, var_sum);
+            }
+            const float inv_std = 1.0f / std::sqrt(var_sum / (float)D + eps);
+            for (int i = 0; i < D; ++i) {
+                float norm = (cpu_bf16_to_f32(xr[i]) - mean) * inv_std;
+                yr[i] = cpu_f32_to_bf16(std::fma(norm, cpu_bf16_to_f32(W[i]), cpu_bf16_to_f32(B[i])));
+            }
+        }
+    });
+}
+
+} // namespace
+
+void Qwen4VisionEncoder::encode_patches_cpu(const uint16_t* patches_bf16, int grid_h, int grid_w,
+                                            std::vector<uint16_t>& out_embeds_bf16,
+                                            std::vector<float>* dbg_after_pe,
+                                            std::vector<float>* dbg_after_b0) {
+    if (grid_h <= 0 || grid_w <= 0 || (grid_h % 2) != 0 || (grid_w % 2) != 0) {
+        throw std::runtime_error("encode_patches_cpu: grid_h and grid_w must be positive even integers");
+    }
+    const int N = grid_h * grid_w;
+    const int N_merged = N / 4;
+    const int D = cfg_.hidden_size;       // 1152
+    const int I = cfg_.intermediate_size; // 4304
+    const int P = cfg_.in_channels * cfg_.temporal_patch_size * cfg_.patch_size * cfg_.patch_size; // 1536
+    const int M_in = D * 4;               // 4608
+    const int O = cfg_.out_hidden_size;   // 2048
+    const float eps = cfg_.layernorm_eps;
+    const int heads = cfg_.num_heads;     // 16
+    const int hd = cfg_.head_dim;         // 72
+    const int half_hd = hd / 2;           // 36
+    const int n_threads = (int)std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+
+    auto ptr_at = [&](size_t off) -> const uint16_t* {
+        return reinterpret_cast<const uint16_t*>(host_weights_ + off);
+    };
+
+    std::vector<uint16_t> hidden((size_t)N * D);
+    std::vector<uint16_t> norm((size_t)N * D);
+    std::vector<uint16_t> qkv((size_t)N * 3 * D);
+    std::vector<uint16_t> mlp_mid((size_t)std::max((size_t)N * I, (size_t)N_merged * M_in));
+    std::vector<float> q_hm((size_t)heads * N * hd);
+    std::vector<float> k_hm((size_t)heads * N * hd);
+    std::vector<float> v_hm((size_t)heads * N * hd);
+
+    // 1. Stem: PatchEmbed GEMM + bilinear pos_embed add
+    const size_t sbase = host_layout_.stem_offset;
+    const uint16_t* patch_w = ptr_at(sbase + host_layout_.stem.offset[0]);
+    const uint16_t* patch_b = ptr_at(sbase + host_layout_.stem.offset[1]);
+    const uint16_t* pos_emb = ptr_at(sbase + host_layout_.stem.offset[2]);
+    cpu_gemm_bf16(patches_bf16, patch_w, patch_b, hidden.data(), N, D, P, 0, n_threads);
+
+    const int side = cfg_.pos_grid_side;
+    const int blocks_w = grid_w >> 1;
+    cpu_parallel_for(N, n_threads, [&](int p0, int p1) {
+        for (int p = p0; p < p1; ++p) {
+            const int mw = p & 1;
+            const int mh = (p >> 1) & 1;
+            const int blk = p >> 2;
+            const int bw = blk % blocks_w;
+            const int bh = blk / blocks_w;
+            const int row = (bh << 1) + mh;
+            const int col = (bw << 1) + mw;
+
+            const float src_h = (grid_h > 1) ? ((float)row * (float)(side - 1) / (float)(grid_h - 1)) : 0.0f;
+            const float src_w = (grid_w > 1) ? ((float)col * (float)(side - 1) / (float)(grid_w - 1)) : 0.0f;
+            const float fh = std::floor(src_h), fw = std::floor(src_w);
+            const float dh = src_h - fh, dw = src_w - fw;
+            const int h0 = std::clamp((int)fh, 0, side - 1);
+            const int h1 = std::clamp(h0 + 1, 0, side - 1);
+            const int w0 = std::clamp((int)fw, 0, side - 1);
+            const int w1 = std::clamp(w0 + 1, 0, side - 1);
+            const float w00 = (1.0f - dh) * (1.0f - dw);
+            const float w01 = (1.0f - dh) * dw;
+            const float w10 = dh * (1.0f - dw);
+            const float w11 = dh * dw;
+
+            const uint16_t* r00 = pos_emb + (size_t)(h0 * side + w0) * D;
+            const uint16_t* r01 = pos_emb + (size_t)(h0 * side + w1) * D;
+            const uint16_t* r10 = pos_emb + (size_t)(h1 * side + w0) * D;
+            const uint16_t* r11 = pos_emb + (size_t)(h1 * side + w1) * D;
+            uint16_t* dst = hidden.data() + (size_t)p * D;
+            for (int d = 0; d < D; ++d) {
+                float pe = std::fma(w00, cpu_bf16_to_f32(r00[d]),
+                           std::fma(w01, cpu_bf16_to_f32(r01[d]),
+                           std::fma(w10, cpu_bf16_to_f32(r10[d]), w11 * cpu_bf16_to_f32(r11[d]))));
+                float pe_bf = cpu_bf16_to_f32(cpu_f32_to_bf16(pe));
+                dst[d] = cpu_f32_to_bf16(cpu_bf16_to_f32(dst[d]) + pe_bf);
+            }
+        }
+    });
+
+    if (dbg_after_pe) {
+        dbg_after_pe->resize(hidden.size());
+        for (size_t i = 0; i < hidden.size(); ++i) (*dbg_after_pe)[i] = cpu_bf16_to_f32(hidden[i]);
+    }
+
+    std::vector<float> rope_cos((size_t)N * half_hd);
+    std::vector<float> rope_sin((size_t)N * half_hd);
+    for (int p = 0; p < N; ++p) {
+        const int mw = p & 1;
+        const int mh = (p >> 1) & 1;
+        const int blk = p >> 2;
+        const int bw = blk % blocks_w;
+        const int bh = blk / blocks_w;
+        const int row = (bh << 1) + mh;
+        const int col = (bw << 1) + mw;
+        float* cp = rope_cos.data() + (size_t)p * half_hd;
+        float* sp = rope_sin.data() + (size_t)p * half_hd;
+        for (int j = 0; j < half_hd; ++j) {
+            const int pos = (j < 18) ? row : col;
+            const int fi  = (j < 18) ? j : (j - 18);
+            const float angle = (float)pos * inv_freq_[(size_t)fi];
+            cp[j] = std::cos(angle);
+            sp[j] = std::sin(angle);
+        }
+    }
+
+    const float attn_scale = 1.0f / std::sqrt((float)hd);
+
+    // 2. 27 Vision Transformer blocks
+    for (int b = 0; b < cfg_.depth; ++b) {
+        const size_t bbase = host_layout_.blocks_offset + host_layout_.block.bytes * (size_t)b;
+        const auto& o = host_layout_.block.offset;
+        const uint16_t* norm1_w = ptr_at(bbase + o[0]);
+        const uint16_t* norm1_b = ptr_at(bbase + o[1]);
+        const uint16_t* qkv_w   = ptr_at(bbase + o[2]);
+        const uint16_t* qkv_b   = ptr_at(bbase + o[3]);
+        const uint16_t* proj_w  = ptr_at(bbase + o[4]);
+        const uint16_t* proj_b  = ptr_at(bbase + o[5]);
+        const uint16_t* norm2_w = ptr_at(bbase + o[6]);
+        const uint16_t* norm2_b = ptr_at(bbase + o[7]);
+        const uint16_t* fc1_w   = ptr_at(bbase + o[8]);
+        const uint16_t* fc1_b   = ptr_at(bbase + o[9]);
+        const uint16_t* fc2_w   = ptr_at(bbase + o[10]);
+        const uint16_t* fc2_b   = ptr_at(bbase + o[11]);
+
+        cpu_layernorm_bf16(hidden.data(), norm1_w, norm1_b, norm.data(), N, D, eps, n_threads);
+        cpu_gemm_bf16(norm.data(), qkv_w, qkv_b, qkv.data(), N, 3 * D, D, 0, n_threads);
+
+        cpu_parallel_for(heads, n_threads, [&](int h0, int h1) {
+            for (int h = h0; h < h1; ++h) {
+                float* qh = q_hm.data() + (size_t)h * N * hd;
+                float* kh = k_hm.data() + (size_t)h * N * hd;
+                float* vh = v_hm.data() + (size_t)h * N * hd;
+                for (int p = 0; p < N; ++p) {
+                    const uint16_t* qkv_p = qkv.data() + (size_t)p * 3 * D;
+                    const uint16_t* qs = qkv_p + (size_t)(0 * heads + h) * hd;
+                    const uint16_t* ks = qkv_p + (size_t)(1 * heads + h) * hd;
+                    const uint16_t* vs = qkv_p + (size_t)(2 * heads + h) * hd;
+                    const float* cp = rope_cos.data() + (size_t)p * half_hd;
+                    const float* sp = rope_sin.data() + (size_t)p * half_hd;
+                    float* qd = qh + (size_t)p * hd;
+                    float* kd = kh + (size_t)p * hd;
+                    float* vd = vh + (size_t)p * hd;
+                    for (int j = 0; j < half_hd; ++j) {
+                        const float cs = cp[j], sn = sp[j];
+                        const float q0 = cpu_bf16_to_f32(qs[j]);
+                        const float q1 = cpu_bf16_to_f32(qs[j + half_hd]);
+                        const float k0 = cpu_bf16_to_f32(ks[j]);
+                        const float k1 = cpu_bf16_to_f32(ks[j + half_hd]);
+                        qd[j]           = cpu_bf16_to_f32(cpu_f32_to_bf16(std::fma(q0, cs, -q1 * sn)));
+                        qd[j + half_hd] = cpu_bf16_to_f32(cpu_f32_to_bf16(std::fma(q1, cs,  q0 * sn)));
+                        kd[j]           = cpu_bf16_to_f32(cpu_f32_to_bf16(std::fma(k0, cs, -k1 * sn)));
+                        kd[j + half_hd] = cpu_bf16_to_f32(cpu_f32_to_bf16(std::fma(k1, cs,  k0 * sn)));
+                        vd[j]           = cpu_bf16_to_f32(vs[j]);
+                        vd[j + half_hd] = cpu_bf16_to_f32(vs[j + half_hd]);
+                    }
+                }
+            }
+        });
+
+        cpu_parallel_for(heads, n_threads, [&](int h0, int h1) {
+            std::vector<float> scores((size_t)N);
+            std::vector<float> acc((size_t)hd);
+            for (int h = h0; h < h1; ++h) {
+                const float* qh = q_hm.data() + (size_t)h * N * hd;
+                const float* kh = k_hm.data() + (size_t)h * N * hd;
+                const float* vh = v_hm.data() + (size_t)h * N * hd;
+                for (int i = 0; i < N; ++i) {
+                    const float* qi = qh + (size_t)i * hd;
+                    float max_s = -1e30f;
+                    for (int j = 0; j < N; ++j) {
+                        const float* kj = kh + (size_t)j * hd;
+                        float dot = 0.0f;
+                        for (int d = 0; d < hd; ++d) dot += qi[d] * kj[d];
+                        float s = dot * attn_scale;
+                        scores[(size_t)j] = s;
+                        if (s > max_s) max_s = s;
+                    }
+                    float sum_e = 0.0f;
+                    for (int j = 0; j < N; ++j) {
+                        float e = std::exp(scores[(size_t)j] - max_s);
+                        scores[(size_t)j] = e;
+                        sum_e += e;
+                    }
+                    const float inv_sum = 1.0f / sum_e;
+                    std::fill(acc.begin(), acc.end(), 0.0f);
+                    for (int j = 0; j < N; ++j) {
+                        const float w = scores[(size_t)j] * inv_sum;
+                        const float* vj = vh + (size_t)j * hd;
+                        for (int d = 0; d < hd; ++d) acc[(size_t)d] += w * vj[d];
+                    }
+                    uint16_t* dst = norm.data() + (size_t)i * D + (size_t)h * hd;
+                    for (int d = 0; d < hd; ++d) dst[d] = cpu_f32_to_bf16(acc[(size_t)d]);
+                }
+            }
+        });
+
+        cpu_gemm_bf16(norm.data(), proj_w, proj_b, hidden.data(), N, D, D, 3, n_threads);
+        cpu_layernorm_bf16(hidden.data(), norm2_w, norm2_b, norm.data(), N, D, eps, n_threads);
+        cpu_gemm_bf16(norm.data(), fc1_w, fc1_b, mlp_mid.data(), N, I, D, 1, n_threads);
+        cpu_gemm_bf16(mlp_mid.data(), fc2_w, fc2_b, hidden.data(), N, D, I, 3, n_threads);
+
+        if (b == 0 && dbg_after_b0) {
+            dbg_after_b0->resize(hidden.size());
+            for (size_t i = 0; i < hidden.size(); ++i) (*dbg_after_b0)[i] = cpu_bf16_to_f32(hidden[i]);
+        }
+    }
+
+    // 3. PatchMerger: LayerNorm(1152) -> reinterpret [N/4, 4608] -> fc1+GeluErf -> fc2 -> [N/4, 2048]
+    const size_t mbase = host_layout_.merger_offset;
+    const auto& mo = host_layout_.merger.offset;
+    cpu_layernorm_bf16(hidden.data(), ptr_at(mbase + mo[0]), ptr_at(mbase + mo[1]), norm.data(), N, D, eps, n_threads);
+    cpu_gemm_bf16(norm.data(), ptr_at(mbase + mo[2]), ptr_at(mbase + mo[3]), mlp_mid.data(), N_merged, M_in, M_in, 2, n_threads);
+    out_embeds_bf16.resize((size_t)N_merged * (size_t)O);
+    cpu_gemm_bf16(mlp_mid.data(), ptr_at(mbase + mo[4]), ptr_at(mbase + mo[5]), out_embeds_bf16.data(), N_merged, O, M_in, 0, n_threads);
 }
 
 bool Qwen4VisionEncoder::probe_image_tokens(const uint8_t* bytes, size_t len,

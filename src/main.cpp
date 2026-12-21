@@ -3266,6 +3266,11 @@ static int run_verify_vision_ref(int device_idx, bool force_spirv,
 // Startup line for a loaded vision encoder. Under vram it is the historical report of the resident weight VRAM;
 // under ram the weights sit in host RAM and the auto-sizers reserved room for one encode's transient instead.
 static void print_vision_enabled(const xe2::Qwen4VisionEncoder& enc, double weights_vram_mib, uint64_t reserve_bytes) {
+    if (enc.residency() == xe2::VisionWeightResidency::Cpu) {
+        std::printf("[vision] enabled (residency=cpu: %.1f MiB of weights in host RAM, 0.0 MiB weight VRAM, 0.0 MiB reserved)\n",
+                    (double)enc.host_weight_bytes() / 1048576.0);
+        return;
+    }
     if (enc.residency() == xe2::VisionWeightResidency::HostRam) {
         std::printf("[vision] enabled (residency=ram: %.1f MiB of weights in host RAM, %.1f MiB of weight VRAM, %.1f MiB reserved for one encode)\n",
                     (double)enc.host_weight_bytes() / 1048576.0, weights_vram_mib, (double)reserve_bytes / 1048576.0);
@@ -10685,6 +10690,11 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--no-vision") no_vision = true;
         else if (a == "--vision-residency") { vision_residency_flag = true; vision_residency_arg = next_val(a, i); }
+        else if (a == "--vision-device") {
+            vision_residency_flag = true;
+            std::string dev = next_val(a, i);
+            vision_residency_arg = (dev == "gpu") ? "vram" : dev;
+        }
         else if (a == "--image") cli_image_paths.push_back(next_val(a, i));
         else if (a == "--verify-vision") {
             verify_vision_png = next_val(a, i);
