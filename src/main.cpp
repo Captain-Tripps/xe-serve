@@ -470,6 +470,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
     int n_prompt = (int)prompt.size();
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     std::vector<int> prefill_out_toks(std::max(prefill_chunk, 16));
+    xe2::L0PrefillAbortGate abort_gate(engine.l0_, static_cast<bool>(io.abort_probe));
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
             if (live) live->clear();
@@ -484,6 +485,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                              is_last,
                               need_logits ? logits_host.data() : nullptr,
                               false);
+        if (!is_last) abort_gate.chunk_queued(); // the chunk is queued, not run: keep the next poll honest (#266)
         if (live) {
             live->note_kv_write(pos + chunk);
             live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
@@ -730,6 +732,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
     const int n_prompt = (int)prompt.size();
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     std::vector<int> prefill_out_toks(std::max(prefill_chunk, 16));
+    xe2::L0PrefillAbortGate abort_gate(engine.l0_, static_cast<bool>(io.abort_probe));
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
             if (live) live->clear();
@@ -743,6 +746,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
                              (is_last && do_sample) ? logits_host.data() : nullptr, false);
         if constexpr (dflash) drafter.ingest_context(pos, chunk, 0);
         else if (is_last) drafter.set_target_hidden_row(chunk > engine.max_decode_batch_ ? 0 : chunk - 1);
+        if (!is_last) abort_gate.chunk_queued(); // the chunk is queued, not run: keep the next poll honest (#266)
         if (live) {
             live->note_kv_write(pos + chunk);
             live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
@@ -8161,7 +8165,9 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     }
 
     const std::vector<int32_t> p32(prompt.begin(), prompt.end());
-    auto abort_cb = [&]() { return io.should_abort(); };
+    // Empty without a probe (CLI): prefill_from then neither polls nor paces the queue between chunks.
+    const std::function<bool()> abort_cb =
+        io.abort_probe ? std::function<bool()>([&]() { return io.should_abort(); }) : std::function<bool()>();
     const xe2::LineageBreakpoints bp = xe2::plan_lineage_breakpoints(
         prompt, cached_tokens, system_prefix_tokens, think_open_id,
         prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0);
