@@ -143,6 +143,9 @@ struct HttpServerConfig {
     // Empty = no authentication. Otherwise every route except GET /health, GET /v1/health and CORS
     // preflight requires "Authorization: Bearer <api_key>" or "x-api-key: <api_key>" (--api-key / XE_API_KEY / XE_SERVE_API_KEY).
     std::string api_key;
+    // Empty disables live-repository grounding. When set, response_format schemas may use
+    // x-xe-live-path / x-xe-live-substring; without it those schemas fail closed at request time.
+    std::string repo_grounding_root;
     // Exit the serve loop after this many seconds with no requests in flight (0 = never).
     double idle_exit_seconds = 0.0;
     // True when the backend restores prompt prefixes (reported via GenerateStats::cached_tokens).

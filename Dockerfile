@@ -64,6 +64,10 @@ ARG XE_SERVE_VERSION=""
 ARG KERNEL_PACK_VERSION=""
 ARG KERNELS_SHA256=""
 ARG BUILD_KERNELS="auto"
+# Comma-separated ocloc targets. Add acm_g10 (DG2/Xe1, the A770 family) for the fork.
+ARG KERNEL_DEVS="bmg_g21,bmg_g31"
+ARG KERNEL_GATE_FREE_DEVS=""
+ARG ALLOW_MISSING_KERNELS=""
 
 WORKDIR /src
 COPY kernels/*.cl kernels/*.h kernels/build_all.sh ./kernels/
@@ -79,9 +83,11 @@ RUN set -eux; \
             curl -fsSL --retry 3 "https://github.com/SergiioB/xe-serve/releases/download/${pack_ver}/xe-serve-kernels-${pack_ver}.tar.gz" -o /tmp/kernels.tar.gz; \
             echo "${KERNELS_SHA256}  /tmp/kernels.tar.gz" | sha256sum -c -; \
             tar -xzf /tmp/kernels.tar.gz -C kernels; \
+            rm -f /tmp/kernels.tar.gz; \
             printf '%s %s\n' "$pack_ver" "$KERNELS_SHA256" > /kernel-source.txt ;; \
         local|1) \
-            bash kernels/build_all.sh; \
+            KERNEL_DEVS="${KERNEL_DEVS}" KERNEL_GATE_FREE_DEVS="${KERNEL_GATE_FREE_DEVS}" \
+            ALLOW_MISSING_KERNELS="${ALLOW_MISSING_KERNELS}" bash kernels/build_all.sh; \
             echo local > /kernel-source.txt ;; \
         *) echo "Use BUILD_KERNELS=auto, pack or local" >&2; exit 1 ;; \
     esac; \

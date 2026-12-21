@@ -191,6 +191,8 @@ SUITES = [
     cpp("test_structured_output_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
     cpp("test_hot_path_zero_alloc_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
+    cpp("test_live_repo_bitmask", srcs=TOK + STRUCT, flags=PTHREAD),
+    cpp("test_live_repo_structured", srcs=TOK + STRUCT, flags=PTHREAD),
     # Include src/http_server.cpp or link the HTTP stack.
     cpp("test_cli_serving", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_http_boundary_cpu", srcs=["src/http_server.cpp"] + HTTP_SRC, flags=GC + PTHREAD),
@@ -314,6 +316,7 @@ SUITES = [
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
+    py("test_secret_argv_mask"),  # compiles a driver that proves --api-key/--hf-token are masked in /proc cmdline
     py("test_xe_census"),
     py("test_xe_exl3_allocate"),
     py("test_xe_moe_profile_xeh1"),

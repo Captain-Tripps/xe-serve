@@ -460,9 +460,14 @@ public:
     ze_kernel_handle_t k_attn_dec_s1_asym_    = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_asym_  = nullptr;
     ze_kernel_handle_t k_qsa_sparse_s1_asym_g12_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_asym_g12_lut256_ = nullptr;
+    ze_kernel_handle_t k_qsa_sparse_s1_asym_g12_h2_ = nullptr;
     ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_ = nullptr;
     // gqa = 12 single-pass variant (24 subgroups); nullptr with XE_QSA_G12_SINGLE_PASS=0.
     ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_g12_ = nullptr;
+    ze_kernel_handle_t k_qsa_xmx_pre_v2_asym_g4_m16_ = nullptr;
+    ze_kernel_handle_t k_qsa_tile16_union_ = nullptr;
+    void* d_qsa_union_mask16_ = nullptr;
     bool k8v4_xmx_prefill_ = true;
     ze_kernel_handle_t k_ms_qkv_rope_mf_    = nullptr;
     ze_kernel_handle_t k_ms_attn_s1_mf_     = nullptr;
@@ -526,6 +531,9 @@ public:
     ze_kernel_handle_t k_hc_up_w8g32_pre_v3_         = nullptr; // qwen4_hc_up_w8g32_pre_v3 (128-GRF, 0-spill)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m64_n64_  = nullptr; // qwen4_hc_down_w8g32_pre_m64_n64 (256-GRF, 0-spill, bit-exact 64M)
     ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n256_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n256 (256-GRF, 0-spill, SK=2 32Mx256N)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n320_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n320 (256-GRF, 0-spill, 0-SLM 32Mx320N)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_m16_n160_sk2_ = nullptr; // qwen4_hc_down_w8g32_pre_m16_n160_sk2 (256-GRF, 0-spill, SK=2 16Mx160N)
+    ze_kernel_handle_t k_hc_down_w8g32_pre_m32_n160_sk2_ = nullptr; // qwen4_hc_down_w8g32_pre_m32_n160_sk2 (256-GRF, 0-spill, SK=2 32Mx160N)
     ze_kernel_handle_t k_hc_up_w8g32_pre_m64_        = nullptr; // qwen4_hc_up_w8g32_pre_m64 (256-GRF, 0-spill, bit-exact 64M x 64H)
     bool has_hc_g32_kernels() const {
         return k_hc_down_w8g32_dec_sk4_ != nullptr && k_hc_down_w8g32_dec_sk4_m16_ != nullptr &&
@@ -561,6 +569,7 @@ public:
     ze_kernel_handle_t k_exl3_moe_in_gu_pos_f16_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_pos_i8_  = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_gu_tok_i8_  = nullptr;
+    ze_kernel_handle_t k_exl3_moe_in_gu_tok_i8_k2560_ = nullptr;
     ze_kernel_handle_t k_exl3_moe_in_i8_         = nullptr;
     ze_kernel_handle_t k_exl3_moe_silu_f16_  = nullptr;
     ze_kernel_handle_t k_exl3_moe_silu_i8_   = nullptr;
@@ -581,11 +590,13 @@ public:
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_raw_t128_{};      // b4..b12 (256-GRF, 128Mx128N pure)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_raw_t256_{};      // b4..b12 (256-GRF, 128Mx256N pure gate/down)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_raw_t256_silu_{}; // b4..b12 (256-GRF, 128Mx256N fused up+SiLU)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t128_{};             // b4..b10 (256-GRF, 128Mx128N i8xu8 gate/up/down, any N%128==0)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t256_{};             // b4..b10 (256-GRF, 128Mx256N i8xu8 gate/down)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t256_silu_{};        // b4..b10 (256-GRF, 128Mx256N i8xu8 fused up+SiLU -> FP16)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t256_silu_row_{};    // b4..b10 (256-GRF, 128Mx256N i8xu8 fused up+SiLU -> per-row INT8, I=256)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t512_{};             // b4..b10 (256-GRF, 128Mx512N i8xu8 gate, reads A_gate 1x)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t512_silu_row_{};    // b4..b10 (256-GRF, 128Mx512N i8xu8 fused up+SiLU -> per-row INT8, I=512)
+    ze_kernel_handle_t k_exl3_moe_silu_row_ = nullptr;                         // fused SwiGLU+suh+FWHT128 -> per-row INT8 for i8u8 down
     Q4Linear lm_head_exl3_;
     void* d_exl3_a_f16_    = nullptr; // [max(M*max_lin_k, P_max*max(H,I_moe), 2*P_dec*H)] FP16
     size_t exl3_a_f16_elems_ = 0;
@@ -622,6 +633,7 @@ public:
     ze_kernel_handle_t k_idx_score_xmx_nb4_   = nullptr; // prefill variant, 32 groups per subgroup; nullptr with XE_QSA_IDX_SCORE_NB4=0
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_ = nullptr;
+    ze_kernel_handle_t k_hc_comb_norm_inj_moered10_ar_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_q8_inj_ar_host_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_inj_ar_host_ = nullptr;
     ze_kernel_handle_t k_gdn_conv_pre_        = nullptr;
@@ -759,9 +771,12 @@ public:
     ze_kernel_handle_t k_router_gemv_grp_m8_ = nullptr;
     ze_kernel_handle_t k_router_gemv_grp_m16_ = nullptr;
     ze_kernel_handle_t k_router_e512_m1_ = nullptr;
+    ze_kernel_handle_t k_router_e512_m1_w32_ = nullptr;
     ze_kernel_handle_t k_router_e512_m4_ = nullptr;
+    ze_kernel_handle_t k_router_e512_m8_ = nullptr;
     ze_kernel_handle_t k_hc_comb_norm_gen_ = nullptr; // width-generic combine + grouped RMSNorm (H % 8 == 0, H <= 4096)
     ze_kernel_handle_t k_router_gen_      = nullptr; // E<=512, top_k<=16 router from logits
+    ze_kernel_handle_t k_router_e512_k10_sg16_ = nullptr; // E=512, top_k=10 zero-barrier SG16 router
     ze_kernel_handle_t k_lm_head_gemv_   = nullptr;
     ze_kernel_handle_t k_ple_gate_norm_ = nullptr;
     ze_kernel_handle_t k_ple_conv_add_ = nullptr;
@@ -776,6 +791,7 @@ public:
     ze_kernel_handle_t k_gdn_step_m8_  = nullptr;
     ze_kernel_handle_t k_gdn_conv_m8_  = nullptr;
     ze_kernel_handle_t k_gdn_core_m1_  = nullptr;
+    ze_kernel_handle_t k_gdn_core_m1_exl3_ = nullptr;
     ze_kernel_handle_t k_gdn_core_m4_  = nullptr;
     ze_kernel_handle_t k_gdn_core_m8_  = nullptr;
     bool use_gdn_fast_m8_ = true; // XE_GDN_FAST_M8 (default 1; =0 disables): 128-GRF bit-exact SLM GDN recurrence + 2D conv for M=2..16
@@ -989,7 +1005,7 @@ public:
     void* h_tp_flags_      = nullptr; // non-owning shared Host USM WC [tp_size * 64 * 32] uint32 (128B/flag)
     void* h_tp_ag_         = nullptr; // non-owning shared Host USM WC [2 * tp_ag_stride_] BF16
     int   tp_slot_stride_  = 0;       // max_batch * H ushorts
-    int ep_rank_ = 0, ep_size_ = 1; Dsv41EpPeer* ep_peer_ = nullptr; // pure --ep 2 (replicated spine/shared, e % 2 == ep_rank experts)
+    int ep_rank_ = 0, ep_size_ = 1; Dsv41EpPeer* ep_peer_ = nullptr; bool defer_tp_moe_ = false; // pure --ep 2 (replicated spine/shared, e % 2 == ep_rank experts)
     void *d_ep_ids_ = nullptr, *d_ep_acc_f32_ = nullptr, *d_ep_recv_ = nullptr, *d_ep_flags_ = nullptr, *d_ep_sync_ = nullptr, *d_ep_err_ = nullptr, *d_ep_peer_bufs_ = nullptr, *d_ep_peer_flags_ = nullptr, *ep_peer_recv_ = nullptr, *h_ep_host_ = nullptr;
     size_t ep_slot_bytes_ = 0, ep_slot_elems_f32_ = 0, ep_recv_bytes_ = 0, ep_host_bytes_ = 0; uint32_t ep_epoch_ = 0; int ep_p2p_posted_flag_ = 1; bool ep_recording_ = false; bool ep_active() const { return ep_size_ > 1; } int ep_local_experts() const { return ep_active() ? q4_ep_local_count(cfg_.num_experts, ep_rank_, ep_size_) : cfg_.num_experts; }
     bool  tp_prefill_int8_ = false;   // q4_tp_use_int8(tp_prefill_int8_, M) picks INT8 AR / SP RS+AG
@@ -1513,7 +1529,8 @@ public:
                 int layer_begin = 0, int layer_end = -1,
                 bool kv_unified = false, size_t kv_pool_bytes = 0,
                 int max_decode_batch = 8,
-                int ep_rank = 0, int ep_size = 1, Dsv41EpPeer* ep_peer = nullptr);
+                int ep_rank = 0, int ep_size = 1, Dsv41EpPeer* ep_peer = nullptr,
+                bool defer_tp_moe = false);
     ~Qwen4Engine();
     Qwen4Engine(const Qwen4Engine&) = delete;
     Qwen4Engine& operator=(const Qwen4Engine&) = delete;
@@ -1800,7 +1817,8 @@ private:
     bool i8_tier_uses_w8a8_pre(const Q4Linear& lin, int M) const;
     void launch_i8_tier_linear(const Q4Linear& lin, void* x, void* out, int M, void* x_prerot,
                                void* pre_xi8 = nullptr, void* pre_sx = nullptr);
-    void launch_exl3_linear(const Q4Linear& lin, void* x, void* out, int M, bool exact_m1 = false);
+    void launch_exl3_linear(const Q4Linear& lin, void* x, void* out, int M, bool exact_m1 = false,
+                            bool a_f16_ready = false);
     struct Q4RsFuse {
         void* dst = nullptr;
         void* err_flag = nullptr;
@@ -1810,14 +1828,17 @@ private:
     };
     void launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool exact_m1 = false,
                          bool grp_ready = false, int grp_mode = 0, int grp_stride = 0,
-                         const void* ids_override = nullptr, const Q4RsFuse* rs = nullptr);
+                         const void* ids_override = nullptr, const Q4RsFuse* rs = nullptr,
+                         bool* skip_moe_red_out = nullptr);
     void launch_exl3_lm_head_logits(void* h_rows, void* out_f32, int M, int draft_cols = 0);
     // Returns rot_out when the INT8 decode HC also wrote FWHT-128(rot_signs * mixed_out) there, else nullptr.
     void* launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_blk, void* prev_inj,
                     bool has_prev, void* mixed_out, void* inj_out, int M, bool ar_in = false,
-                    void* rot_out = nullptr, void* rot_signs = nullptr, bool exact_m1 = false);
+                    void* rot_out = nullptr, void* rot_signs = nullptr, bool exact_m1 = false,
+                    bool moe_red_in = false);
     void launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M, bool x_rot_ready = false,
-                    bool exact_m1 = false, int expert_row_base = 0, const Q4RsFuse* rs = nullptr, int offload_phase = 0);
+                    bool exact_m1 = false, int expert_row_base = 0, const Q4RsFuse* rs = nullptr,
+                    int offload_phase = 0, bool* skip_moe_red_out = nullptr);
     // Bucket the P routed pairs by expert into d_moe_tiles_ / d_moe_ntiles_ / d_moe_perm_ (and d_moe_inv_perm_ when
     // inv_perm). E + 1 <= 513 runs the stable multi-work-group sort; larger E falls back to the global-atomic kernels.
     void launch_moe_bucket(int P, int tile_sz, bool inv_perm, const void* ids_override = nullptr, int E_override = -1);

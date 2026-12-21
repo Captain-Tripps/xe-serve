@@ -22,6 +22,7 @@
 #include "structured_speculative.hpp"
 #include "thinking_budget.hpp"
 #include "proto_common.hpp"
+#include "secret_args.hpp"
 #include "update_check.hpp"
 #include "updater.hpp"
 #include "version.hpp"
@@ -4059,10 +4060,10 @@ private:
                 engine_.drain_deferred();
                 engine_.flush_async_prefix_entry();
                 engine_.select_slot(j->slot_id);
-                const auto& hist = [&]() -> const std::vector<int32_t>& {
-                    if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) return engine_.token_history_;
-                    else return engine_.ranks_[0]->token_history_;
-                }();
+                const std::vector<int32_t>* hist_ptr = nullptr;
+                if constexpr (std::is_same_v<EngineT, xe2::Qwen4Engine>) hist_ptr = &engine_.token_history_;
+                else hist_ptr = &engine_.ranks_[0]->token_history_;
+                const auto& hist = *hist_ptr;
                 if (hist.size() < (size_t)j->cur_pos) throw std::logic_error("KV parking: incomplete committed history");
                 const uint64_t snapshot_bytes = (uint64_t)engine_.prefix_snapshot_bytes(j->cur_pos, false);
                 const uint64_t avail = xe2::mem_available_bytes();
@@ -9057,6 +9058,7 @@ static void print_usage() {
         "  --keep-alive-timeout D        Max idle wait for the next request on a kept-alive connection (default: 60s)\n"
         "  --request-timeout D           Max time to receive a whole request, body included (default: 300s; streams are not bound)\n"
         "  --max-body-mb N               Max HTTP request body size in MiB (default: 64)\n"
+        "  --repo-grounding-root DIR     Enable descriptor-confined live-repository schema grounding (default: disabled)\n"
         "  --max-concurrent N           Qwen4 serve: continuous-batching slots (1..32). Llama/Qwen3 dense serve: batching up to 32\n"
         "                                (with live idle-slot prefix reuse); Inkling-2 serve: dense batching up to 16 (no prefix cache).\n"
         "                                NemoChonk serve: shared decode steps up to 16 (one GPU, or --tp 2 with resident experts).\n"
@@ -9202,6 +9204,8 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
         std::fprintf(stderr, "Error: %s\n\n%s", err.c_str(), launcher_usage().c_str());
         return 2;
     }
+    // parse_launcher_args already copied every value into lcfg; hide --api-key from /proc/<pid>/cmdline.
+    xe2::mask_secret_argv(argc, original_argv);
     if (lcfg.models_dir.empty()) {
         const char* home = std::getenv("HOME");
         lcfg.models_dir = (home && *home) ? (std::string(home) + "/models") : "/tmp/xe-serve-models";
@@ -9496,6 +9500,9 @@ static int run_main(int argc, char** original_argv) {
         if (cmd == "addon" || cmd == "addons") return xe2::addons::run_addon_subcommand(argc, original_argv);
     }
     auto argv = xe2::merge_cli_config(argc, original_argv);
+    // Parsing below reads the merged copies; the original argv buffers are only ever seen
+    // through /proc/<pid>/cmdline, so mask --api-key values there right away.
+    xe2::mask_secret_argv(argc, original_argv);
     {
         bool want_auto_profile = false;
         std::string auto_model_dir;
@@ -9658,6 +9665,7 @@ static int run_main(int argc, char** original_argv) {
     int max_tokens = 128;
     int default_max_tokens = 0;
     double compact_threshold = HttpServerConfig{}.compact_threshold;
+    std::string repo_grounding_root;
     bool compact_threshold_set = false;
     bool log_requests = false;
     int suffix_k = 0;
@@ -9818,6 +9826,7 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--decode-steps-per-prefill") decode_steps_per_prefill = parse_int(a, next_val(a, i));
         else if (a == "--prefill-layer-slice") prefill_layer_slice_arg = parse_int(a, next_val(a, i));
+        else if (a == "--repo-grounding-root") repo_grounding_root = next_val(a, i);
         else if (a == "--max-body-mb") {
             const int mb = parse_int(a, next_val(a, i));
             if (mb < 1) throw std::runtime_error("--max-body-mb must be >= 1 (got " + std::to_string(mb) + ")");
@@ -10095,6 +10104,15 @@ static int run_main(int argc, char** original_argv) {
     // trailing commas, negative ordinals and duplicates before the checkpoint is opened.
     const auto device_ids = devices_csv.empty() || devices_csv == "all" ? std::vector<int>{} : xe2::parse_device_ids(devices_csv);
     if (!pp_split_arg.empty()) (void)parse_csv_ints_named(pp_split_arg, "--pp-split");
+    if (!repo_grounding_root.empty()) {
+        std::error_code repo_ec;
+        if (!std::filesystem::is_directory(std::filesystem::path(repo_grounding_root), repo_ec) || repo_ec) {
+            std::fprintf(stderr, "Error: --repo-grounding-root must be an existing directory (got %s)\n",
+                         repo_grounding_root.c_str());
+            return 1;
+        }
+    }
+
     // API key (--api-key wins over XE_API_KEY). Fail closed: a key that is set but empty or malformed
     // must never start an unauthenticated server (e.g. XE_API_KEY=${UNSET_VAR} in a compose file).
     if (api_key_flag && !serve_mode) {
@@ -11465,6 +11483,7 @@ static int run_main(int argc, char** original_argv) {
             hcfg.host = host; hcfg.port = port; hcfg.cors_origin = cors_origin;
             hcfg.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hcfg.model_family = model_type;
+            hcfg.repo_grounding_root = repo_grounding_root;
             hcfg.device_name = tp_engine.l0s_[0]->device_name_ + " x" + std::to_string(par_size) + " (" + par_label + "=" + std::to_string(par_size) + ")";
             double vram_tot = 0.0;
             for (const auto& l : tp_engine.l0s_) vram_tot += (double)l->alloc_device_bytes_ / 1073741824.0;
@@ -11646,6 +11665,7 @@ static int run_main(int argc, char** original_argv) {
             hc.cors_origin = cors_origin;
             hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hc.model_family = model_type;
+            hc.repo_grounding_root = repo_grounding_root;
             hc.device_name = "pipeline x" + std::to_string(pipe.num_stages());
             hc.max_seq = pipe.max_seq_len();
             hc.default_max_tokens = default_max_tokens;
@@ -11796,6 +11816,7 @@ static int run_main(int argc, char** original_argv) {
             hc.cors_origin = cors_origin;
             hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hc.model_family = model_type;
+            hc.repo_grounding_root = repo_grounding_root;
             hc.device_name = (pipe.tp2() ? "tp2 x" : (pipe.ep2() ? "ep2 x" : "pipeline x")) + std::to_string(pipe.num_stages());
             hc.max_seq = pipe.max_seq_len();
             hc.default_max_tokens = default_max_tokens;
@@ -11940,6 +11961,7 @@ static int run_main(int argc, char** original_argv) {
             hc.cors_origin = cors_origin;
             hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hc.model_family = model_type;
+            hc.repo_grounding_root = repo_grounding_root;
             hc.device_name = (pipe.tp2() ? "tp2 x" : "pipeline x") + std::to_string(pipe.num_stages());
             hc.vram_gib = (double)pipe.allocated_vram_bytes() / (1024.0 * 1024.0 * 1024.0);
             hc.vram_bytes = [&pipe] { return pipe.allocated_vram_bytes(); };
@@ -12119,6 +12141,7 @@ static int run_main(int argc, char** original_argv) {
             hc.cors_origin = cors_origin;
             hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
             hc.model_family = model_type;
+            hc.repo_grounding_root = repo_grounding_root;
             hc.device_name = "pipeline x" + std::to_string(pipe.num_stages());
             hc.max_seq = pipe.max_seq_len();
             hc.default_max_tokens = default_max_tokens;
@@ -12188,6 +12211,7 @@ static int run_main(int argc, char** original_argv) {
         hc.cors_origin = cors_origin;
         hc.model_id = served_model_name.empty() ? default_model_name(model_dir) : served_model_name;
         hc.model_family = model_type;
+        hc.repo_grounding_root = repo_grounding_root;
         hc.device_name = device_name;
         hc.vram_gib = (double)alloc_bytes / (1024.0 * 1024.0 * 1024.0);
         hc.max_seq = engine_max_seq;
@@ -12426,6 +12450,16 @@ static int run_main(int argc, char** original_argv) {
         return cfg;
     };
 
+    // Only discrete Arc parts are supported: an empty arch tag means the device
+    // is either an integrated GPU or an unknown stepping, and both must not run
+    // kernels here (the fork's kernels are AOT per arch). --force-spirv is the
+    // explicit opt-in for portable testing.
+    auto check_supported_device = [&](const xe2::L0Runtime& l0) {
+        if (l0.arch_tag_.empty() && !force_spirv) {
+            throw std::runtime_error("device " + std::to_string(device_idx) + " is not a supported discrete Intel Arc target (no AOT arch); integrated GPUs are refused - pick the Arc card with --device, or pass --force-spirv");
+        }
+    };
+
     auto serve_dense_batch = [&](xe2::L0Runtime& l0_rt, auto& engine, int chunk) {
         auto hcfg = device_http_cfg(l0_rt, engine.max_seq_);
         hcfg.max_concurrent = max_concurrent;
@@ -12441,6 +12475,7 @@ static int run_main(int argc, char** original_argv) {
     if (model_type == "inkling2_loop") {
         xe2::L0Runtime l0(device_idx);
         l0.force_spirv_ = force_spirv;
+        check_supported_device(l0);
         if (kv_dtype_str != "bf16") {
             std::fprintf(stderr, "Inkling-2-Mini supports --kv-dtype bf16 only (got %s)\n", kv_dtype_str.c_str());
             return 1;
@@ -12507,6 +12542,7 @@ static int run_main(int argc, char** original_argv) {
         xe2::L0Runtime l0(device_idx);
         l0.teardown_confirmed_ = release;
         l0.force_spirv_ = force_spirv;
+        check_supported_device(l0);
         apply_vision_auto_decision(l0.total_vram_bytes_);
         recalc_vision_reserve();
         if (kv_dtype_str != "bf16") {
@@ -12925,6 +12961,7 @@ static int run_main(int argc, char** original_argv) {
 
     xe2::L0Runtime l0(device_idx);
     l0.force_spirv_ = force_spirv;
+    check_supported_device(l0);
     auto make_http_cfg = [&](int engine_max_seq) { return device_http_cfg(l0, engine_max_seq); };
 
     if (qwen3_hybrid_type) {

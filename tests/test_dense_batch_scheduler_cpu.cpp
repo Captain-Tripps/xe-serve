@@ -443,7 +443,7 @@ void test_graph_cache_inkling() {
 
 struct FakeTop64 {
     struct Cfg { int vocab_size = 128; } cfg_;
-    int max_seq_ = 64;
+    int max_seq_ = 256;
     int num_slots_ = 3;
     bool use_graph_replay_ = false;
     bool force_fallback = false;
@@ -452,6 +452,8 @@ struct FakeTop64 {
     int prefill_entered = 0;
     bool hold_first_prefill = false;
     bool release_first_prefill = false;
+    bool hold_third_prefill = false;
+    bool release_third_prefill = false;
     int full_logits_decodes = 0;
     int top64_calls = 0;
     int topk_calls = 0;
@@ -459,6 +461,7 @@ struct FakeTop64 {
     int max_batch = 0;
     int seen_mixed_3 = 0;
     int zero_temp_seen = 0;
+    int generated_tokens[3] = {};
     std::vector<int> last_slots;
 
     void fill_row(float* row, int preferred) const {
@@ -466,19 +469,25 @@ struct FakeTop64 {
         row[preferred] = 100.0f;
     }
 
-    void prefill_slot(int, const int* ids, const int*, int m, int* out, bool, float* logits) {
-        bool hold = false;
+    void prefill_slot(int slot, const int* ids, const int*, int m, int* out, bool, float* logits) {
+        int entered = 0;
         {
             std::lock_guard<std::mutex> lk(mu);
-            ++prefill_entered;
-            hold = hold_first_prefill && prefill_entered == 1;
+            entered = ++prefill_entered;
         }
+        const bool hold = (entered == 1 && hold_first_prefill) || (entered == 3 && hold_third_prefill);
         if (hold) {
             std::unique_lock<std::mutex> lk(mu);
-            cv.wait(lk, [&] { return release_first_prefill; });
+            cv.wait(lk, [&] {
+                return (entered == 1 && release_first_prefill) || (entered == 3 && release_third_prefill);
+            });
         }
         if (out) for (int i = 0; i < m; ++i) out[i] = (ids[i] + 1) % cfg_.vocab_size;
         if (logits) fill_row(logits, 11);
+        if (out) {
+            std::lock_guard<std::mutex> lk(mu);
+            ++generated_tokens[slot];
+        }
     }
 
     void decode_slots(int n, const int* slot_ids, const int*, const int*, int* out, float* logits) {
@@ -487,7 +496,10 @@ struct FakeTop64 {
         max_batch = std::max(max_batch, n);
         if (n == 3) ++seen_mixed_3;
         last_slots.assign(slot_ids, slot_ids + n);
-        for (int i = 0; i < n; ++i) out[i] = 5 + slot_ids[i];
+        for (int i = 0; i < n; ++i) {
+            out[i] = 5 + slot_ids[i];
+            ++generated_tokens[slot_ids[i]];
+        }
     }
 
     void read_topk_logits(int n, int K, float* val, int* idx) {
@@ -526,40 +538,56 @@ struct FakeTop64 {
         release_first_prefill = true;
         cv.notify_all();
     }
+
+    void open_third_prefill() {
+        std::lock_guard<std::mutex> lk(mu);
+        release_third_prefill = true;
+        cv.notify_all();
+    }
 };
 
 void test_nucleus_and_mixed_top64() {
     // Mixed batch: nucleus (top_k=0, top_p=0.95) + top-k (top_k=20) + greedy (T=0.0) without full-logits D2H.
     {
+        constexpr int mix_tokens = 96;
+        std::atomic<int> nuc_callbacks{0}, tk_callbacks{0};
         FakeTop64 eng;
         eng.hold_first_prefill = true;
+        eng.hold_third_prefill = true;
         xe2::DenseBatchScheduler sched(eng, 4, {127}, 1);
         auto nuc = std::async(std::launch::async, [&] {
-            GenerateRequest r = req({1, 2}, 12);
+            GenerateRequest r = req({1, 2}, mix_tokens);
             r.sampling.temperature = 1.0f;
             r.sampling.top_p = 0.95f;
             r.sampling.top_k = 0;
-            return sched.submit(r, [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+            return sched.submit(r, [&](int32_t, const xe2::TokenLogprobInfo*) { ++nuc_callbacks; return true; });
         });
         assert(wait_until([&] { std::lock_guard<std::mutex> lk(eng.mu); return eng.prefill_entered == 1; }));
         auto tk = std::async(std::launch::async, [&] {
-            GenerateRequest r = req({3, 4}, 12);
+            GenerateRequest r = req({3, 4}, mix_tokens);
             r.sampling.temperature = 1.0f;
             r.sampling.top_p = 0.95f;
             r.sampling.top_k = 20;
-            return sched.submit(r, [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
+            return sched.submit(r, [&](int32_t, const xe2::TokenLogprobInfo*) { ++tk_callbacks; return true; });
         });
         auto gr = std::async(std::launch::async, [&] {
-            GenerateRequest r = req({5, 6}, 12);
+            GenerateRequest r = req({5, 6}, mix_tokens);
             r.sampling.temperature = 0.0f;
             return sched.submit(r, [](int32_t, const xe2::TokenLogprobInfo*) { return true; });
         });
         assert(wait_until([&] { return sched.pending_count() == 2; }));
         eng.open_first_prefill();
+        assert(wait_until([&] { std::lock_guard<std::mutex> lk(eng.mu); return eng.prefill_entered == 3; }));
+        assert(wait_until([&] {
+            std::lock_guard<std::mutex> lk(eng.mu);
+            return eng.generated_tokens[0] - nuc_callbacks.load() < 2 &&
+                   eng.generated_tokens[1] - tk_callbacks.load() < 2;
+        }));
+        eng.open_third_prefill();
         const auto s1 = nuc.get();
         const auto s2 = tk.get();
         const auto s3 = gr.get();
-        assert(s1.completion_tokens == 12 && s2.completion_tokens == 12 && s3.completion_tokens == 12);
+        assert(s1.completion_tokens == mix_tokens && s2.completion_tokens == mix_tokens && s3.completion_tokens == mix_tokens);
         std::lock_guard<std::mutex> lk(eng.mu);
         if (!(eng.full_logits_decodes == 0 && eng.top64_calls > 0 && eng.fallback_calls == 0 &&
               eng.seen_mixed_3 > 0 && eng.zero_temp_seen > 0)) {
