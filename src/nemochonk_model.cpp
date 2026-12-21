@@ -1857,8 +1857,10 @@ struct NemoChonkModel::Impl {
     void kv_release(int slot) {
         if (kv_slots.empty()) return;
         rt->sync();
-        (void)rt->vmem_trim(kv_slots[(size_t)slot].id, 0);
+        // A failed trim can already have unmapped a suffix. Force the next
+        // admission to check the real mapping even when the driver throws.
         kv_mapped[(size_t)slot] = 0;
+        (void)rt->vmem_trim(kv_slots[(size_t)slot].id, 0);
     }
     bool kv_fits(int slot, int tokens) {
         if (kv_slots.empty() || tokens <= kv_mapped[(size_t)slot]) return true;
