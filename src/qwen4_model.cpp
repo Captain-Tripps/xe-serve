@@ -2447,6 +2447,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     }
     k_router_gemv_grp_m8_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_group_m8");
     k_router_gemv_grp_m16_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk8_group_m16");
+    k_router_e512_m1_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk10_e512_m1");
+    k_router_e512_m4_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_gemv_topk10_e512_m4");
     no_m16_single_pass_ = env_switch("XE_NO_M16_SINGLE_PASS", false);
     k_router_gen_     = l0_.try_get_kernel(mod_q4_128_, "qwen4_router_topk_from_logits_gen");
     k_lm_head_gemv_ = l0_.get_kernel(mod_ops_, "lm_head_bf16_gemv_softcap");
@@ -2463,6 +2465,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_gdn_step_m8_  = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_step_m8_f32");
     k_gdn_conv_m8_  = l0_.get_kernel(mod_q4_128_, "qwen4_gdn_conv_silu_m8_bf16");
     k_gdn_core_m1_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_decode_core_m1");
+    k_gdn_core_m4_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_core_m4");
     k_gdn_core_m8_  = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_core_m8");
     use_gdn_fast_m8_ = env_switch("XE_GDN_FAST_M8", true);
     k_idx_qk_prep_  = l0_.get_kernel(mod_q4_, "qwen4_qsa_indexer_qk_prep_bf16");
@@ -2515,6 +2518,7 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
         k_gdn_step_pipe_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_step_pipelined_bf16s");
         k_gdn_step_m8_   = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_step_m8_bf16s");
         k_gdn_core_m1_   = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_decode_core_m1_bf16s");
+        k_gdn_core_m4_   = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_core_m4_bf16s");
         k_gdn_core_m8_   = l0_.try_get_kernel(mod_q4_128_, "qwen4_gdn_core_m8_bf16s");
         k_gdn_step_      = l0_.try_get_kernel(mod_gdn_,    "qwen3_gdn_step_bf16s");
         std::vector<std::string> missing_bf16s;
@@ -7784,6 +7788,31 @@ void Qwen4Engine::launch_moe(const Q4LayerWeights& lw, void* x, void* out, int M
             if (cnt_val != 0u) throw std::runtime_error("Fail-closed: fused grouped router (M=1..8) left router counter non-zero (" + std::to_string(cnt_val) + ")");
         }
         if (fuse_x_rot) x_rot_ready = true;
+    } else if (!top8 && cfg_.num_experts == 512 && cfg_.top_k == 10 &&
+               !disable_router_fuse && !disable_bf16_fast_r &&
+               !env_flag_on("XE_NO_ROUTER_E512_FUSE") &&
+               d_router_cnt_ != nullptr && (H & 127) == 0 && H >= 1024 && H <= 8192 &&
+               ((M == 1 && k_router_e512_m1_ != nullptr) ||
+                (M >= 2 && M <= 4 && k_router_e512_m4_ != nullptr))) {
+        if (M == 1) {
+            l0_.launch(k_router_e512_m1_, 64u, 1u, 1u, 512u, 1u, 1u,
+                       x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                       d_router_cnt_, H);
+        } else {
+            l0_.launch(k_router_e512_m4_, 32u, 1u, 1u, 1024u, 1u, 1u,
+                       x, lw.router_w, d_router_logits_, d_topk_ids_, d_topk_w_, d_sh_gate_,
+                       d_router_cnt_, M, H);
+        }
+        if (moe_debug_env && l0_.active_cl_ == l0_.cmdlist_) {
+            uint32_t cnt_val = 0xdeadbeefu;
+            l0_.d2h(&cnt_val, d_router_cnt_, sizeof(uint32_t));
+            l0_.sync();
+            if (cnt_val != 0u) throw std::runtime_error("Fail-closed: fused E512 top-10 router left router counter non-zero (" + std::to_string(cnt_val) + ")");
+        }
+        if (will_group) {
+            l0_.launch(exl3_grp_m32 ? k_moe_group_m32_ : (m16_grp ? k_moe_group_m16_ : k_moe_group_m8_),
+                       1, 1, 1, (uint32_t)gs, 1, 1, d_topk_ids_, d_moe_grp_, P, cfg_.num_experts, cfg_.top_k);
+        }
     } else {
         launch_bf16_linear(x, lw.router_w, d_router_logits_, M, cfg_.num_experts + 1, H);
         if (will_group && top8 && !exl3_grp_m32) {
@@ -12607,6 +12636,24 @@ void Qwen4Engine::enqueue_step_body(int M, int bucket, bool compute_lm_head, boo
                            positions, H, Hk, Hv, commit_flag, cfg_.rms_norm_eps);
                 if (g_use_had) launch_linear(lw.gdn_out_proj, d_gdn_y_, out, 1, d_dense_x_rot_);
                 else           launch_linear(lw.gdn_out_proj, d_gdn_y_, out, 1);
+            } else if (use_gdn_fast_m8_ && M >= 1 && M <= 4 && !has_gdn_out_lora && !has_gdn_ab_lora &&
+                       !disable_gdn_fused_m1 && !disable_bf16_fast_gdn && !env_flag_on("XE_NO_GDN_CORE_M4") &&
+                       k_gdn_core_m4_ != nullptr && (H & 127) == 0 && H >= 2048 && ab_stride <= 128 &&
+                       !(tree_verify_active_ && is_verify && M == 4)) {
+                const bool g_is_i8_had = q4_is_i8_tier(lw.gdn_out_proj) && lw.gdn_out_proj.had_block == 128;
+                const bool g_use_had = !lw.gdn_out_proj.is_exl3 &&
+                                       (g_is_i8_had || ((!use_dpas_m1_ || use_xmx_dense_) && lw.gdn_out_proj.bits == 4)) &&
+                                       (Hv * 128) == lw.gdn_out_proj.K && !env_flag_on("XE_NO_D1B");
+                void* gsigns = g_use_had ? (lw.gdn_out_proj.signs ? lw.gdn_out_proj.signs : signs_by_k_.at(lw.gdn_out_proj.K)) : nullptr;
+                void* gy_dst = g_use_had ? d_dense_x_rot_ : d_gdn_y_;
+                l0_.launch(k_gdn_core_m4_, (uint32_t)Hv, 1u, 1u, 512u, 1u, 1u,
+                           mixed, lw.in_proj_ab_w, d_qkvz_, lw.conv1d_w, lw.conv_ring,
+                           lw.A_log, lw.dt_bias, lw.S_state, lw.gdn_norm_w, gsigns, gy_dst,
+                           save_flag ? lw.raw_qkv_save : d_dummy_,
+                           save_flag ? lw.ab_save : d_dummy_,
+                           positions, M, H, Hk, Hv, in_stride, ab_stride, commit_flag, save_flag, cfg_.rms_norm_eps);
+                if (g_use_had) launch_linear(lw.gdn_out_proj, d_gdn_y_, out, M, d_dense_x_rot_);
+                else           launch_linear(lw.gdn_out_proj, d_gdn_y_, out, M);
             } else if (use_gdn_fast_m8_ && M >= 1 && M <= 8 && !has_gdn_out_lora && !has_gdn_ab_lora && !disable_gdn_fused_m1 && !disable_bf16_fast_gdn &&
                        k_gdn_core_m8_ != nullptr && (H & 127) == 0 && H >= 2048 && ab_stride <= 128 &&
                        env_switch("XE_GDN_FUSED_M8", false)) {
