@@ -351,6 +351,9 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_NC_HEAD_I8=1` | NemoChonk EXL3 on one GPU: convert the output head to INT8 at load instead of running it as stored (EXL3) |
 | `XE_NCV_SCALAR_ATTN=1` | NemoChonk Pixtral vision diagnostic rollback: use the legacy scalar `head_dim=128` attention kernel instead of the default single-launch Xe2 XMX FlashAttention for AB/BA measurement or rollback |
 | `XE_NC_MOE_I8_XMX` | NemoChonk MXFP4 prefill opt-in: `1` selects the exact `2*E2M1` signed-int8 XMX MoE path (per-32 activation quantization; `0` keeps BF16 XMX) |
+| `XE_NC_GRAPH_REPLAY` | NemoChonk single-slot resident decode/verify and MTP step Level-Zero command-list replay (default `1`; `0` disables replay) |
+| `XE_NC_NO_M16_KERNELS` | NemoChonk diagnostic rollback: `1` disables the `M=5..16` single-pass weight-sharing GEMV and MoE grouper kernels (keeps 4-row chunks) |
+| `XE_NC_NO_ASYNC_STRIPE` | NemoChonk 3-tier diagnostic rollback: `1` disables event-chained async BCS/CCS stripe ping-pong (keeps per-stripe host sync) |
 | `XE_NC_KV_POOL_TOKENS` | NemoChonk with `--max-concurrent >= 2`: size in tokens of the KV memory the slots share (default: `--max-seq` plus 32K for every further slot); pages are mapped as they fill |
 | `XE_NC_SLOTS_PER_ROW` | NemoChonk with `--max-concurrent >= 2`, diagnostic: `1` runs GDP/DSA of a shared step slot by slot with the serial kernels instead of the `*_slots` kernels (also lets several slots load with a kernel pack that lacks them) |
 | `XE_NC_TP_NO_SLOT_MTP` | NemoChonk `--tp 2` with `--max-concurrent >= 2`: `1` turns off the batched MTP draft of shared steps |

@@ -52,6 +52,12 @@ inline uint16_t nc_f2bf_cpu(float f) {
     return (uint16_t)(u >> 16);
 }
 
+inline bool nc_env_default_on(const char* name) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return true;
+    return env_bool(name);
+}
+
 // Process-wide weak-cached tok_embeddings sharing across TP2/PP2 stages (saves 2.75 GiB RAM on Flash 422B!).
 std::shared_ptr<std::vector<uint16_t>> load_shared_tok_emb_host(
     const std::string& model_dir, const SafetensorsStore& st,
@@ -618,7 +624,8 @@ struct ExpertTierPool {
         for_small_parts(1, slot, [&](uint8_t* d, size_t o, size_t n) { rt.h2d(d, src_ptr + w1_bytes + w1s_bytes + w2_bytes + o, n); });
     }
 
-    void h2d_expert_padded(L0Runtime& rt, int slot, const uint8_t* src_base, const PieceHeads& hd, bool prefer_bcs = false) const {
+    void h2d_expert_padded(L0Runtime& rt, int slot, const uint8_t* src_base, const PieceHeads& hd,
+                           bool prefer_bcs = false, ze_event_handle_t signal_last = nullptr) const {
         const uint8_t* p0 = src_base + piece_off[0] + hd.h[0];
         const uint8_t* p1 = src_base + piece_off[1] + hd.h[1];
         const uint8_t* p2 = src_base + piece_off[2] + hd.h[2];
@@ -627,7 +634,11 @@ struct ExpertTierPool {
             rt.h2d_bcs(static_cast<uint8_t*>(w1_slab) + (size_t)slot * w1_bytes, p0, w1_bytes, nullptr);
             for_small_parts(0, slot, [&](uint8_t* d, size_t o, size_t n) { rt.h2d_bcs(d, p1 + o, n, nullptr); });
             rt.h2d_bcs(static_cast<uint8_t*>(w2_slab) + (size_t)slot * w2_bytes, p2, w2_bytes, nullptr);
-            for_small_parts(1, slot, [&](uint8_t* d, size_t o, size_t n) { rt.h2d_bcs(d, p3 + o, n, nullptr); });
+            const size_t last_parts = (small_head[1] == 0) ? 1 : 2;
+            size_t part_i = 0;
+            for_small_parts(1, slot, [&](uint8_t* d, size_t o, size_t n) {
+                rt.h2d_bcs(d, p3 + o, n, (++part_i == last_parts) ? signal_last : nullptr);
+            });
             return;
         }
         rt.h2d(static_cast<uint8_t*>(w1_slab) + (size_t)slot * w1_bytes, p0, w1_bytes);
@@ -1221,6 +1232,18 @@ struct NemoChonkModel::Impl {
     ze_kernel_handle_t k_fp8_gemv = nullptr;
     ze_kernel_handle_t k_fp8_narrow_gemv = nullptr;
     ze_kernel_handle_t k_fp8_smallk_gemv = nullptr;
+    // M = 5..16 single-pass weight-sharing row-invariant twins (ndiff = 0 vs M = 1)
+    ze_kernel_handle_t k_bf16_gemv_m16 = nullptr;
+    ze_kernel_handle_t k_bf16_narrow_gemv_f32_m16 = nullptr;
+    ze_kernel_handle_t k_i8_row_gemv_m16 = nullptr;
+    ze_kernel_handle_t k_fp8_gemv_m16 = nullptr;
+    ze_kernel_handle_t k_fp8_narrow_gemv_m16 = nullptr;
+    ze_kernel_handle_t k_fp8_smallk_gemv_m16 = nullptr;
+    ze_kernel_handle_t k_moe_group_m16 = nullptr;
+    bool have_m16_kernels() const {
+        return k_bf16_gemv_m16 && k_bf16_narrow_gemv_f32_m16 && k_i8_row_gemv_m16 &&
+               k_fp8_gemv_m16 && k_fp8_narrow_gemv_m16 && k_fp8_smallk_gemv_m16 && k_moe_group_m16;
+    }
     ze_kernel_handle_t k_clamped_relu2 = nullptr;
     ze_kernel_handle_t k_gdp_conv_silu = nullptr;
     ze_kernel_handle_t k_gdp_conv_silu_prefill = nullptr;
@@ -1485,6 +1508,9 @@ struct NemoChonkModel::Impl {
     int32_t* moe_tiles_pinned = nullptr;
     int32_t* moe_ptok_pinned = nullptr;
     int32_t* moe_pmk_pinned = nullptr;
+    int32_t* moe_tiles_pinned_b1 = nullptr;
+    int32_t* moe_ptok_pinned_b1 = nullptr;
+    int32_t* moe_pmk_pinned_b1 = nullptr;
     int32_t* moe_smap_pinned[2] = {nullptr, nullptr};
     void* s_moe_smap_w1 = nullptr;
     std::unique_ptr<NcCpuColdPool> cpu_cold_pool;
@@ -1961,6 +1987,9 @@ struct NemoChonkModel::Impl {
         if (moe_tiles_pinned && rt) rt->free_host(moe_tiles_pinned);
         if (moe_ptok_pinned && rt) rt->free_host(moe_ptok_pinned);
         if (moe_pmk_pinned && rt) rt->free_host(moe_pmk_pinned);
+        if (moe_tiles_pinned_b1 && rt) rt->free_host(moe_tiles_pinned_b1);
+        if (moe_ptok_pinned_b1 && rt) rt->free_host(moe_ptok_pinned_b1);
+        if (moe_pmk_pinned_b1 && rt) rt->free_host(moe_pmk_pinned_b1);
         if (moe_smap_pinned[0] && rt) rt->free_host(moe_smap_pinned[0]);
         if (moe_smap_pinned[1] && rt) rt->free_host(moe_smap_pinned[1]);
         if (s_moe_smap_w1 && rt) rt->free_device(s_moe_smap_w1, 1024 * sizeof(int32_t));
@@ -2128,11 +2157,17 @@ struct NemoChonkModel::Impl {
             if (moe_tiles_pinned) rt->free_host(moe_tiles_pinned);
             if (moe_ptok_pinned) rt->free_host(moe_ptok_pinned);
             if (moe_pmk_pinned) rt->free_host(moe_pmk_pinned);
+            if (moe_tiles_pinned_b1) rt->free_host(moe_tiles_pinned_b1);
+            if (moe_ptok_pinned_b1) rt->free_host(moe_ptok_pinned_b1);
+            if (moe_pmk_pinned_b1) rt->free_host(moe_pmk_pinned_b1);
             moe_pinned_cap = (int)(M * TK);
             moe_ids_pinned = static_cast<int32_t*>(rt->alloc_host_cached((size_t)moe_pinned_cap * sizeof(int32_t), 4096));
             moe_tiles_pinned = static_cast<int32_t*>(rt->alloc_host_cached((size_t)moe_pinned_cap * 3 * sizeof(int32_t), 4096));
             moe_ptok_pinned = static_cast<int32_t*>(rt->alloc_host_cached((size_t)moe_pinned_cap * sizeof(int32_t), 4096));
             moe_pmk_pinned = static_cast<int32_t*>(rt->alloc_host_cached((size_t)moe_pinned_cap * sizeof(int32_t), 4096));
+            moe_tiles_pinned_b1 = static_cast<int32_t*>(rt->alloc_host_cached((size_t)moe_pinned_cap * 3 * sizeof(int32_t), 4096));
+            moe_ptok_pinned_b1 = static_cast<int32_t*>(rt->alloc_host_cached((size_t)moe_pinned_cap * sizeof(int32_t), 4096));
+            moe_pmk_pinned_b1 = static_cast<int32_t*>(rt->alloc_host_cached((size_t)moe_pinned_cap * sizeof(int32_t), 4096));
         }
         const size_t max_tiles_cap = std::max<size_t>(M * TK, (M * TK + 31) / 32 + E);
         s_moe_tiles = alloc_scratch(max_tiles_cap * 3 * 4);
@@ -2609,7 +2644,16 @@ struct NemoChonkModel::Impl {
     void run_linear(const DevLinear& W, void* A, void* C, int M, int a_stride,
                     int c_stride, int c_col_off = 0, bool out_f32 = false,
                     int ts_layer = -2, const char* ts_name = nullptr) {
-        if (slot_step && M > kNemoChonkRowChunk) {
+        const bool m16_allowed = (M > kNemoChonkRowChunk && M <= 16) && !env_flag_on("XE_NC_NO_M16_KERNELS") &&
+                                 (W.exl3_bits2 == 0) && !W.is_i4_g32 && (W.K % 128 == 0);
+        const bool can_m16 = m16_allowed && (
+            W.is_i8_row ? (k_i8_row_gemv_m16 != nullptr)
+            : (out_f32 && !W.is_fp8 && W.N <= 1024 && (W.K % 512 == 0)) ? (k_bf16_narrow_gemv_f32_m16 != nullptr)
+            : W.is_fp8 ? (!out_f32 && ((W.N <= 1024 && (W.K % 512 == 0)) ? (k_fp8_narrow_gemv_m16 != nullptr)
+                                       : (W.K <= 1024) ? (k_fp8_smallk_gemv_m16 != nullptr)
+                                       : (k_fp8_gemv_m16 != nullptr)))
+            : (k_bf16_gemv_m16 != nullptr));
+        if (slot_step && M > kNemoChonkRowChunk && !can_m16) {
             const size_t c_elem = out_f32 ? 4 : 2;
             for (const NcRowChunk& ch : nc_row_chunks(M)) {
                 run_linear(W, static_cast<uint8_t*>(A) + (size_t)ch.r0 * (size_t)a_stride * 2,
@@ -2643,6 +2687,12 @@ struct NemoChonkModel::Impl {
                 return;
             }
             if (W.is_i8_row) {
+                if (can_m16) {
+                    const uint32_t n_wg = (uint32_t)((W.N + 7) / 8);
+                    rt->launch(k_i8_row_gemv_m16, n_wg, 1, 1, 128, 1, 1,
+                               A, W.w_dev, W.w_sc_dev, C, M, W.N, W.K, a_stride, c_stride, c_col_off, out_f32 ? 1 : 0);
+                    return;
+                }
                 const uint32_t n_wg = (uint32_t)((W.N + 15) / 16);
                 for (int r0 = 0; r0 < M; r0 += 4) {
                     const int nr = std::min(4, M - r0);
@@ -2653,10 +2703,17 @@ struct NemoChonkModel::Impl {
                 }
                 return;
             }
-            if (out_f32 && !W.is_fp8 && M <= 4 && W.N <= 1024 && (W.K % 512 == 0)) {
-                rt->launch(k_bf16_narrow_gemv_f32, (uint32_t)W.N, 1, 1, 64, 1, 1,
-                           A, W.w_dev, C, M, W.N, W.K, a_stride, c_stride, c_col_off);
-                return;
+            if (out_f32 && !W.is_fp8 && W.N <= 1024 && (W.K % 512 == 0)) {
+                if (M <= 4) {
+                    rt->launch(k_bf16_narrow_gemv_f32, (uint32_t)W.N, 1, 1, 64, 1, 1,
+                               A, W.w_dev, C, M, W.N, W.K, a_stride, c_stride, c_col_off);
+                    return;
+                }
+                if (can_m16) {
+                    rt->launch(k_bf16_narrow_gemv_f32_m16, (uint32_t)W.N, 1, 1, 64, 1, 1,
+                               A, W.w_dev, C, M, W.N, W.K, a_stride, c_stride, c_col_off);
+                    return;
+                }
             }
             if (M <= 4 && (W.K % 128 == 0)) {
                 if (W.is_fp8) {
@@ -2680,7 +2737,30 @@ struct NemoChonkModel::Impl {
                 }
                 return;
             }
-            // Small prefill tail chunks (M=5..8) on FP8 weights run faster as 2 batched 4-row 2r/SG GEMVs
+            // Single-pass weight-sharing M=5..16 (slot steps and non-slot FP8 M=5..8 tails; exact K-order, ndiff=0!)
+            if (can_m16 && (slot_step || (W.is_fp8 && M <= 8))) {
+                if (W.is_fp8) {
+                    if (out_f32) throw std::runtime_error("NemoChonk: FP8 linear does not support FP32 output");
+                    if (W.N <= 1024 && (W.K % 512 == 0)) {
+                        rt->launch(k_fp8_narrow_gemv_m16, (uint32_t)W.N, 1, 1, 64, 1, 1,
+                                   A, W.w_dev, W.w_sc_dev, C, M, W.N, W.K, a_stride, c_stride, c_col_off);
+                    } else if (W.K <= 1024) {
+                        const uint32_t n_wg = (uint32_t)((W.N + 7) / 8);
+                        rt->launch(k_fp8_smallk_gemv_m16, n_wg, 1, 1, 128, 1, 1,
+                                   A, W.w_dev, W.w_sc_dev, C, M, W.N, W.K, a_stride, c_stride, c_col_off);
+                    } else {
+                        const uint32_t n_wg = (uint32_t)((W.N + 7) / 8);
+                        rt->launch(k_fp8_gemv_m16, n_wg, 1, 1, 128, 1, 1,
+                                   A, W.w_dev, W.w_sc_dev, C, M, W.N, W.K, a_stride, c_stride, c_col_off);
+                    }
+                } else {
+                    const uint32_t n_wg = (uint32_t)((W.N + 7) / 8);
+                    rt->launch(k_bf16_gemv_m16, n_wg, 1, 1, 128, 1, 1,
+                               A, W.w_dev, C, M, W.N, W.K, a_stride, c_stride, c_col_off, out_f32 ? 1 : 0);
+                }
+                return;
+            }
+            // Fallback for older kernel packs without _m16: small prefill tail chunks (M=5..8) on FP8 weights
             if (W.is_fp8 && M <= 8 && (W.K % 128 == 0)) {
                 if (out_f32) throw std::runtime_error("NemoChonk: FP8 linear does not support FP32 output");
                 const uint32_t n_wg = (uint32_t)((W.N + 15) / 16);
@@ -3130,7 +3210,10 @@ struct NemoChonkModel::Impl {
                  bool pre_down_done = false, bool pre_cpu_launched = false,
                  uint16_t* pre_y_cpu_buf = nullptr,
                  std::chrono::steady_clock::time_point pre_t_cpu0 = {}) {
-        if (slot_step && M > kNemoChonkRowChunk) {
+        const bool can_moe_m16 = (M <= 16) && (M * cfg.num_experts_per_tok <= 256) &&
+                                 moe.resident && (k_moe_group_m16 != nullptr) &&
+                                 !env_flag_on("XE_NC_NO_M16_KERNELS");
+        if (slot_step && M > kNemoChonkRowChunk && !can_moe_m16) {
             // Grouped XMX experts (M > 4) reduce in another order than the per-row decode kernels: chunk instead.
             if (pre_routed || pre_wstate != nullptr || pre_down_done || pre_cpu_launched) {
                 throw std::logic_error("NemoChonk: a shared step cannot pre-route more than 4 rows");
@@ -3154,7 +3237,7 @@ struct NemoChonkModel::Impl {
         const int ep_sz = eff_ep_size();
         const int ep_rk = eff_ep_rank();
 
-        const bool use_grouped = (M > 4) && (s_moe_u_sorted != nullptr);
+        const bool use_grouped = (M > 4) && !slot_step && (s_moe_u_sorted != nullptr);
         if (slot_step && use_grouped) throw std::logic_error("NemoChonk: a shared step reached the grouped expert path");
         const int total_mk_est = M * TK;
         const bool hoist_router = pre_routed || (!moe.resident && !use_grouped && tier.use_bcs &&
@@ -3343,12 +3426,14 @@ struct NemoChonkModel::Impl {
 
                 // Helper to run grouped XMX w1+w2 for an arbitrary subset of (expert_id, vram_slot) pairs,
                 // automatically chunking into <= moe_subset_pairs_cap mini-batches so M=4096 uses fixed 224 MiB s_moe_h!
-                auto dispatch_chunk = [&](const std::pair<int, int>* sub_ptr, size_t sub_n, int sub_pairs) {
+                const bool use_i8_fa = (M >= 64) && (k_moe_w1_grouped_i8 != nullptr) && (L % 32 == 0) && (I % 32 == 0) &&
+                                       env_flag_on("XE_NC_MOE_I8_XMX") && !x3;
+                auto dispatch_chunk = [&](const std::pair<int, int>* sub_ptr, size_t sub_n, int sub_pairs, int tiles_bank = 0) {
                     if (sub_n == 0 || sub_pairs == 0) return;
                     std::vector<int32_t> tiles_v, ptok_v, pmk_v;
-                    int32_t* tiles_p = moe_tiles_pinned;
-                    int32_t* ptok_p = moe_ptok_pinned;
-                    int32_t* pmk_p = moe_pmk_pinned;
+                    int32_t* tiles_p = (tiles_bank && moe_tiles_pinned_b1) ? moe_tiles_pinned_b1 : moe_tiles_pinned;
+                    int32_t* ptok_p = (tiles_bank && moe_ptok_pinned_b1) ? moe_ptok_pinned_b1 : moe_ptok_pinned;
+                    int32_t* pmk_p = (tiles_bank && moe_pmk_pinned_b1) ? moe_pmk_pinned_b1 : moe_pmk_pinned;
                     const bool use_pinned = (tiles_p != nullptr && sub_pairs <= moe_pinned_cap);
                     if (!use_pinned) {
                         tiles_v.resize((size_t)sub_pairs * 3);
@@ -3388,19 +3473,35 @@ struct NemoChonkModel::Impl {
                         rt->h2d(s_moe_pmk, pmk_p, (size_t)sub_pairs * sizeof(int32_t));
                         rt->sync();
                     }
-                    rt->launch(k_moe_gather_bf16, (uint32_t)sub_pairs, 1, 1, 256, 1, 1,
-                               s_moe_u, s_moe_ptok, s_moe_u_sorted, L);
                     if (x3) {
+                        rt->launch(k_moe_gather_bf16, (uint32_t)sub_pairs, 1, 1, 256, 1, 1,
+                                   s_moe_u, s_moe_ptok, s_moe_u_sorted, L);
                         x3_run_tiles(tiles_p, n_tiles, sub_pairs, s_moe_pmk);
                         return;
                     }
+                    if (use_i8_fa) {
+                        const int sc_stride = (int)moe_subset_pairs_cap;
+                        void* s_u_sc = static_cast<uint8_t*>(s_moe_u_sorted) + (((size_t)moe_subset_pairs_cap * (size_t)L + 255ULL) & ~255ULL);
+                        void* s_h_sc = static_cast<uint8_t*>(s_moe_h) + (((size_t)moe_subset_pairs_cap * (size_t)I + 255ULL) & ~255ULL);
+                        rt->launch(k_moe_gather_i8_g32, (uint32_t)sub_pairs, 1, 1, 128, 1, 1,
+                                   s_moe_u, s_moe_ptok, s_moe_tile_cnt, s_moe_u_sorted, s_u_sc, L, sc_stride, 0);
+                        rt->launch(k_moe_w1_grouped_i8, (uint32_t)((I + 127) / 128), (uint32_t)n_tiles, 1, 128, 1, 1,
+                                   s_moe_u_sorted, s_u_sc, s_moe_tiles, s_moe_tile_cnt, w1_ptr, w1s_ptr, s_moe_h, s_h_sc,
+                                   I, L, sc_stride, cfg.squared_relu_tanh_clamp_scale, 1.0f / cfg.squared_relu_tanh_clamp_scale, 0);
+                        rt->launch(k_moe_w2_grouped_i8, (uint32_t)((L + 127) / 128), (uint32_t)n_tiles, 1, 128, 1, 1,
+                                   s_moe_h, s_h_sc, s_moe_tiles, s_moe_pmk, s_moe_tile_cnt, w2_ptr, w2s_ptr, s_moe_y,
+                                   L, I, sc_stride, 0);
+                        return;
+                    }
+                    rt->launch(k_moe_gather_bf16, (uint32_t)sub_pairs, 1, 1, 256, 1, 1,
+                               s_moe_u, s_moe_ptok, s_moe_u_sorted, L);
                     rt->launch(k_moe_w1_grouped, (uint32_t)((I + 127) / 128), (uint32_t)n_tiles, 1, 256, 1, 1,
                                s_moe_u_sorted, s_moe_tiles, w1_ptr, w1s_ptr, s_moe_h,
                                I, L, cfg.squared_relu_tanh_clamp_scale, 1.0f / cfg.squared_relu_tanh_clamp_scale);
                     rt->launch(k_moe_w2_grouped, (uint32_t)((L + 127) / 128), (uint32_t)n_tiles, 1, 256, 1, 1,
                                s_moe_h, s_moe_tiles, s_moe_pmk, w2_ptr, w2s_ptr, s_moe_y, L, I);
                 };
-                auto dispatch_subset = [&](const std::vector<std::pair<int, int>>& sub) {
+                auto dispatch_subset = [&](const std::vector<std::pair<int, int>>& sub, int tiles_bank = 0) {
                     if (sub.empty()) return;
                     const int pair_cap = (int)moe_subset_pairs_cap;
                     size_t start = 0;
@@ -3413,7 +3514,7 @@ struct NemoChonkModel::Impl {
                             acc += c;
                             ++end;
                         }
-                        dispatch_chunk(sub.data() + start, end - start, acc);
+                        dispatch_chunk(sub.data() + start, end - start, acc, tiles_bank);
                         if (end < sub.size() && moe_tiles_pinned != nullptr) {
                             // Sync before overwriting pinned tile/ptok/pmk buffers for the next mini-batch.
                             rt->sync();
@@ -3437,6 +3538,19 @@ struct NemoChonkModel::Impl {
 
                 struct StripeTarget { int e; uint64_t key; int hslot; uint8_t* ptr; ExpertTierPool::PieceHeads heads; };
                 std::vector<StripeTarget> stripe_targets[2];
+                bool used_prefill_stage[2] = {false, false};
+                const bool async_stripe = tier.use_bcs && !env_flag_on("XE_NC_NO_ASYNC_STRIPE") &&
+                                          moe_tiles_pinned_b1 != nullptr;
+                ze_event_handle_t ev_bcs[2] = {async_stripe ? rt->copy_event(8) : nullptr, async_stripe ? rt->copy_event(9) : nullptr};
+                ze_event_handle_t ev_ccs[2] = {async_stripe ? rt->copy_event(10) : nullptr, async_stripe ? rt->copy_event(11) : nullptr};
+                bool bank_ccs_inflight[2] = {false, false};
+                auto drain_bank = [&](int b) {
+                    if (bank_ccs_inflight[b]) {
+                        rt->event_host_sync(ev_ccs[b]);
+                        rt->event_host_reset(ev_ccs[b]);
+                        bank_ccs_inflight[b] = false;
+                    }
+                };
 
                 // Kick off stripe si of cold NVMe reads DIRECTLY into zero-copy padded host_slab slots (0 memcpy!) when available!
                 auto submit_disk_stripe = [&](int si) {
@@ -3445,6 +3559,7 @@ struct NemoChonkModel::Impl {
                     const int bank = si & 1;
                     stripe_targets[bank].clear();
                     stripe_targets[bank].reserve((size_t)(i1 - i0));
+                    used_prefill_stage[bank] = false;
                     std::vector<ExpertTierPool::ReadJob> jobs;
                     std::vector<NemoChonkExpertReadJob> ujobs;
                     if (do_uring) ujobs.reserve((size_t)(i1 - i0));
@@ -3462,6 +3577,7 @@ struct NemoChonkModel::Impl {
                             dst = tier.host_slot_ptr(hs);
                         } else {
                             dst = tier.prefill_stage[bank] + (size_t)(i - i0) * tier.host_slot_bytes;
+                            used_prefill_stage[bank] = true;
                         }
                         const auto hd = do_uring ? ExpertTierPool::loc_heads(moe.disk[(size_t)e])
                                                  : ExpertTierPool::PieceHeads{{0, 0, 0, 0}};
@@ -3476,38 +3592,64 @@ struct NemoChonkModel::Impl {
                 if (n_stripes > 0) submit_disk_stripe(0);
 
                 // Overlap 1: Run all Main-VRAM-resident experts while NVMe reads stripe 0!
-                dispatch_subset(vram_pairs);
-                if (!ram_list.empty() || n_stripes > 0) rt->sync();
+                dispatch_subset(vram_pairs, 0);
+                // Main VRAM hits never touch probation banks, so async BCS can copy stripe 0 immediately!
+                // Wait only on bank 0's pinned tiles (when async_stripe) or full sync (fallback).
+                if (!ram_list.empty() || n_stripes > 0) {
+                    if (async_stripe && !vram_pairs.empty()) {
+                        rt->ccs_barrier_signal(ev_ccs[0]);
+                        bank_ccs_inflight[0] = true;
+                    } else if (!async_stripe) {
+                        rt->sync();
+                    }
+                }
 
-                // Overlap 2: Stream Host-RAM-resident experts in stripes through probation VRAM banks (via BCS when available)!
-                for (size_t ri = 0; ri < ram_list.size(); ri += (size_t)S) {
+                // Overlap 2: Stream Host-RAM-resident experts in stripes through probation VRAM banks (event-chained BCS/CCS ping-pong)!
+                int pipe_idx = 0;
+                for (size_t ri = 0; ri < ram_list.size(); ri += (size_t)S, ++pipe_idx) {
                     const size_t r1 = std::min(ram_list.size(), ri + (size_t)S);
-                    const int bank = ((int)(ri / (size_t)S)) & 1;
+                    const int bank = pipe_idx & 1;
+                    if (async_stripe) drain_bank(bank);
                     std::vector<std::pair<int, int>> sub;
                     sub.reserve(r1 - ri);
                     for (size_t j = ri; j < r1; ++j) {
                         const int slot = tier.main_slots + bank * S + (int)(j - ri);
                         const int hs = ram_list[j].second;
-                        tier.h2d_expert_padded(*rt, slot, tier.host_slot_ptr(hs), tier.host_slot_heads[(size_t)hs], tier.use_bcs);
+                        const bool is_last = (j + 1 == r1);
+                        tier.h2d_expert_padded(*rt, slot, tier.host_slot_ptr(hs), tier.host_slot_heads[(size_t)hs],
+                                               tier.use_bcs, (async_stripe && is_last) ? ev_bcs[bank] : nullptr);
                         sub.push_back({ram_list[j].first, slot});
                     }
-                    if (tier.use_bcs) { rt->sync_bcs(); rt->barrier(); }
-                    dispatch_subset(sub);
-                    rt->sync();
+                    if (async_stripe) {
+                        rt->ccs_wait(ev_bcs[bank]);
+                        ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev_bcs[bank]), "EventReset(ccs,ev_bcs)");
+                        rt->barrier();
+                        dispatch_subset(sub, bank);
+                        rt->ccs_barrier_signal(ev_ccs[bank]);
+                        bank_ccs_inflight[bank] = true;
+                    } else {
+                        if (tier.use_bcs) { rt->sync_bcs(); rt->barrier(); }
+                        dispatch_subset(sub, 0);
+                        rt->sync();
+                    }
                 }
 
-                // Overlap 3: Double-buffered cold O_DIRECT NVMe stripes (read stripe si+1 while BCS+GPU run stripe si!)
+                // Overlap 3: Double-buffered cold O_DIRECT NVMe stripes (event-chained BCS/CCS ping-pong, zero per-stripe sync()!)
                 for (int si = 0; si < n_stripes; ++si) {
                     const int bank = si & 1;
                     const auto cur_targets = stripe_targets[bank];
                     std::vector<std::pair<int, int>> sub;
                     sub.reserve(cur_targets.size());
+                    if (async_stripe) drain_bank(bank);
                     const auto ti0 = std::chrono::steady_clock::now();
                     if (do_uring) {
+                        size_t done_cnt = 0;
                         // Arrival-order BCS overlap: DMA each expert to VRAM the moment its NVMe read completes!
                         tier.uring_reader->wait_async([&](size_t idx) {
                             const int slot = tier.main_slots + bank * S + (int)idx;
-                            tier.h2d_expert_padded(*rt, slot, cur_targets[idx].ptr, cur_targets[idx].heads, tier.use_bcs);
+                            const bool is_last = (++done_cnt == cur_targets.size());
+                            tier.h2d_expert_padded(*rt, slot, cur_targets[idx].ptr, cur_targets[idx].heads,
+                                                   tier.use_bcs, (async_stripe && is_last) ? ev_bcs[bank] : nullptr);
                         });
                         tier.io_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
                         for (size_t idx = 0; idx < cur_targets.size(); ++idx) {
@@ -3519,8 +3661,18 @@ struct NemoChonkModel::Impl {
                             sub.push_back({t.e, tier.main_slots + bank * S + (int)idx});
                             ++tier.hits_disk;
                         }
-                        if (si + 1 < n_stripes) submit_disk_stripe(si + 1);
-                        if (tier.use_bcs) { rt->sync_bcs(); rt->barrier(); }
+                        if (si + 1 < n_stripes) {
+                            if (async_stripe && used_prefill_stage[(si + 1) & 1]) drain_bank((si + 1) & 1);
+                            submit_disk_stripe(si + 1);
+                        }
+                        if (async_stripe && !sub.empty()) {
+                            rt->ccs_wait(ev_bcs[bank]);
+                            ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev_bcs[bank]), "EventReset(ccs,ev_bcs)");
+                            rt->barrier();
+                        } else if (tier.use_bcs) {
+                            rt->sync_bcs();
+                            rt->barrier();
+                        }
                     } else {
                         if (tier.io_pool) tier.io_pool->wait();
                         tier.io_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
@@ -3530,18 +3682,41 @@ struct NemoChonkModel::Impl {
                                 tier.host_map[t.key] = {t.hslot, tier.host_lru.begin()};
                             }
                         }
-                        if (si + 1 < n_stripes) submit_disk_stripe(si + 1);
+                        if (si + 1 < n_stripes) {
+                            if (async_stripe && used_prefill_stage[(si + 1) & 1]) drain_bank((si + 1) & 1);
+                            submit_disk_stripe(si + 1);
+                        }
                         for (size_t idx = 0; idx < cur_targets.size(); ++idx) {
                             const int slot = tier.main_slots + bank * S + (int)idx;
-                            tier.h2d_expert_padded(*rt, slot, cur_targets[idx].ptr, cur_targets[idx].heads, tier.use_bcs);
+                            const bool is_last = (idx + 1 == cur_targets.size());
+                            tier.h2d_expert_padded(*rt, slot, cur_targets[idx].ptr, cur_targets[idx].heads,
+                                                   tier.use_bcs, (async_stripe && is_last) ? ev_bcs[bank] : nullptr);
                             sub.push_back({cur_targets[idx].e, slot});
                             ++tier.hits_disk;
                         }
-                        if (tier.use_bcs) { rt->sync_bcs(); rt->barrier(); }
+                        if (async_stripe && !sub.empty()) {
+                            rt->ccs_wait(ev_bcs[bank]);
+                            ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev_bcs[bank]), "EventReset(ccs,ev_bcs)");
+                            rt->barrier();
+                        } else if (tier.use_bcs) {
+                            rt->sync_bcs();
+                            rt->barrier();
+                        }
                     }
-                    dispatch_subset(sub);
-                    // Sync so bank `bank` and pinned staging buffers are free before next stripe!
-                    rt->sync();
+                    if (async_stripe) {
+                        if (!sub.empty()) {
+                            dispatch_subset(sub, bank);
+                            rt->ccs_barrier_signal(ev_ccs[bank]);
+                            bank_ccs_inflight[bank] = true;
+                        }
+                    } else {
+                        dispatch_subset(sub, 0);
+                        rt->sync();
+                    }
+                }
+                if (async_stripe) {
+                    drain_bank(0);
+                    drain_bank(1);
                 }
                 tier.prob_map.clear();
             } else if (!moe.resident && !use_grouped) {
@@ -3865,13 +4040,19 @@ struct NemoChonkModel::Impl {
                     });
             }
             }
-        } else if (M >= 2 && M <= 4 && (M * TK <= 64) && small_group_on) {
+        } else if (((M >= 2 && M <= 4 && (M * TK <= 64)) ||
+                    (slot_step && M >= 5 && M <= 16 && (M * TK <= 256) && k_moe_group_m16 != nullptr &&
+                     !env_flag_on("XE_NC_NO_M16_KERNELS"))) && small_group_on) {
             const uint32_t mk = (uint32_t)(M * TK);
-            const uint32_t smg_gy = (ep_sz > 1) ? std::min<uint32_t>(mk, 24u) : std::min<uint32_t>(mk, 36u);
+            const uint32_t smg_gy = (M > 4)
+                                  ? ((ep_sz > 1) ? std::min<uint32_t>(mk, 64u) : std::min<uint32_t>(mk, 96u))
+                                  : ((ep_sz > 1) ? std::min<uint32_t>(mk, 24u) : std::min<uint32_t>(mk, 36u));
+            ze_kernel_handle_t k_grp = (M > 4) ? k_moe_group_m16 : k_moe_group_small_m;
+            const uint32_t grp_lsz = (M > 4) ? 256u : 64u;
             rt->ts_project(M, layer_tag, "moe_routed_mxfp4",
                 [&] { return (size_t)TK * one_exp_b / (size_t)ep_sz; },
                 [&] {
-                    rt->launch(k_moe_group_small_m, 1, 1, 1, 64, 1, 1,
+                    rt->launch(k_grp, 1, 1, 1, grp_lsz, 1, 1,
                                s_moe_ids, moe.slot_map_dev, s_moe_tiles, s_moe_ptok, s_moe_pmk, s_moe_tile_cnt, M, TK);
                     rt->launch(k_moe_w1_small_grouped, (uint32_t)((I + 15) / 16), smg_gy, 1, 128, 1, 1,
                                s_moe_u, s_moe_tiles, s_moe_ptok, s_moe_pmk, s_moe_tile_cnt, w1_ptr, w1s_ptr, s_moe_h,
@@ -4588,7 +4769,7 @@ struct NemoChonkModel::Impl {
         // Collapses ~600 eager Level-Zero launches/step into ONE zeCommandQueueExecuteCommandLists call (-2.0..2.5 ms/step)!
         const bool is_prefill_chunk = !slot_rows && mtp.loaded && (M > 1) && (start_pos == 0 || mtp.synced_pos == start_pos - 1);
         // Replay keys hold neither the slot nor M > 7: recorded pointers belong to one slot (fail-closed with several).
-        const bool can_replay = !env_flag_on("XE_NC_GRAPH_REPLAY") ? false : true && !do_ts &&
+        const bool can_replay = nc_env_default_on("XE_NC_GRAPH_REPLAY") && !do_ts &&
                                 !slot_rows && opt.slots <= 1 &&
                                 bb == 0 && be == cfg.num_blocks() &&
                                 M >= 1 && M <= kMaxVerify && start_pos > 0 &&
@@ -5806,12 +5987,12 @@ struct NemoChonkModel::Impl {
             void* w2s_ptr = tier.w2s_slab;
 
             struct WideSlice { int sl; int src_base; int count; };
-            auto dispatch_wide_slices = [&](const WideSlice* sl_ptr, size_t sl_n, int sub_pairs) {
+            auto dispatch_wide_slices = [&](const WideSlice* sl_ptr, size_t sl_n, int sub_pairs, int tiles_bank = 0) {
                 if (sl_n == 0 || sub_pairs == 0) return;
                 std::vector<int32_t> tiles_v, ptok_v, pmk_v;
-                int32_t* tiles_p = moe_tiles_pinned;
-                int32_t* ptok_p = moe_ptok_pinned;
-                int32_t* pmk_p = moe_pmk_pinned;
+                int32_t* tiles_p = (tiles_bank && moe_tiles_pinned_b1) ? moe_tiles_pinned_b1 : moe_tiles_pinned;
+                int32_t* ptok_p = (tiles_bank && moe_ptok_pinned_b1) ? moe_ptok_pinned_b1 : moe_ptok_pinned;
+                int32_t* pmk_p = (tiles_bank && moe_pmk_pinned_b1) ? moe_pmk_pinned_b1 : moe_pmk_pinned;
                 const bool use_pinned = (tiles_p != nullptr && sub_pairs <= moe_pinned_cap);
                 if (!use_pinned) {
                     tiles_v.resize((size_t)sub_pairs * 3);
@@ -5879,7 +6060,7 @@ struct NemoChonkModel::Impl {
                                s_moe_h, s_moe_tiles, s_moe_ptok, s_moe_pmk, s_wide_w, w2_ptr, w2s_ptr, s_wide_lat_f32, L, I);
                 }
             };
-            auto dispatch_wide_subset = [&](const std::vector<std::pair<int, int>>& sub) {
+            auto dispatch_wide_subset = [&](const std::vector<std::pair<int, int>>& sub, int tiles_bank = 0) {
                 if (sub.empty()) return;
                 const int pair_cap = (int)moe_subset_pairs_cap;
                 // Flatten & slice any expert with c > pair_cap into <= pair_cap chunks -> 100% overflow-proof at 16K/32K+!
@@ -5904,7 +6085,7 @@ struct NemoChonkModel::Impl {
                         acc += c;
                         ++end;
                     }
-                    dispatch_wide_slices(slices.data() + start, end - start, acc);
+                    dispatch_wide_slices(slices.data() + start, end - start, acc, tiles_bank);
                     if (end < slices.size() && moe_tiles_pinned != nullptr) rt->sync();
                     start = end;
                 }
@@ -5915,6 +6096,19 @@ struct NemoChonkModel::Impl {
             const int n_stripes = (S > 0) ? ((n_disk + S - 1) / S) : 0;
             struct StripeTarget { int e; uint64_t key; int hslot; uint8_t* ptr; ExpertTierPool::PieceHeads heads; };
             std::vector<StripeTarget> stripe_targets[2];
+            bool used_prefill_stage[2] = {false, false};
+            const bool async_stripe = tier.use_bcs && !wide_prof && !env_flag_on("XE_NC_NO_ASYNC_STRIPE") &&
+                                      moe_tiles_pinned_b1 != nullptr;
+            ze_event_handle_t ev_bcs[2] = {async_stripe ? rt->copy_event(8) : nullptr, async_stripe ? rt->copy_event(9) : nullptr};
+            ze_event_handle_t ev_ccs[2] = {async_stripe ? rt->copy_event(10) : nullptr, async_stripe ? rt->copy_event(11) : nullptr};
+            bool bank_ccs_inflight[2] = {false, false};
+            auto drain_bank = [&](int b) {
+                if (bank_ccs_inflight[b]) {
+                    rt->event_host_sync(ev_ccs[b]);
+                    rt->event_host_reset(ev_ccs[b]);
+                    bank_ccs_inflight[b] = false;
+                }
+            };
 
             auto submit_disk_stripe = [&](int si) {
                 const int i0 = si * S;
@@ -5922,6 +6116,7 @@ struct NemoChonkModel::Impl {
                 const int bank = si & 1;
                 stripe_targets[bank].clear();
                 stripe_targets[bank].reserve((size_t)(i1 - i0));
+                used_prefill_stage[bank] = false;
                 std::vector<ExpertTierPool::ReadJob> jobs;
                 std::vector<NemoChonkExpertReadJob> ujobs;
                 if (do_uring) ujobs.reserve((size_t)(i1 - i0));
@@ -5939,6 +6134,7 @@ struct NemoChonkModel::Impl {
                         dst = tier.host_slot_ptr(hs);
                     } else {
                         dst = tier.prefill_stage[bank] + (size_t)(i - i0) * tier.host_slot_bytes;
+                        used_prefill_stage[bank] = true;
                     }
                     const auto hd = do_uring ? ExpertTierPool::loc_heads(moe.disk[(size_t)e])
                                              : ExpertTierPool::PieceHeads{{0, 0, 0, 0}};
@@ -5953,31 +6149,48 @@ struct NemoChonkModel::Impl {
             if (n_stripes > 0) submit_disk_stripe(0);
 
             const auto wp_t0 = wp_now();
-            dispatch_wide_subset(vram_pairs);
+            dispatch_wide_subset(vram_pairs, 0);
             bool ccs_busy = !vram_pairs.empty();
+            if (async_stripe && ccs_busy) {
+                rt->ccs_barrier_signal(ev_ccs[0]);
+                bank_ccs_inflight[0] = true;
+                ccs_busy = false;
+            }
             if (wide_prof && ccs_busy) { rt->sync(); ccs_busy = false; wp_vram_ms += wp_ms(wp_t0, wp_now()); }
 
-            // True 3-way pipeline: Bank 0 CCS XMX compute overlaps 100% with Bank 1 BCS h2d + NVMe io_uring!
+            // True 3-way pipeline: Bank 0 CCS XMX compute overlaps 100% with Bank 1 BCS h2d + NVMe io_uring (event-chained when async_stripe)!
             const auto wp_t1 = wp_now();
-            for (size_t ri = 0; ri < ram_list.size(); ri += (size_t)S) {
+            int pipe_idx = 0;
+            for (size_t ri = 0; ri < ram_list.size(); ri += (size_t)S, ++pipe_idx) {
                 const size_t r1 = std::min(ram_list.size(), ri + (size_t)S);
-                const int bank = ((int)(ri / (size_t)S)) & 1;
+                const int bank = pipe_idx & 1;
+                if (async_stripe) drain_bank(bank);
                 std::vector<std::pair<int, int>> sub;
                 sub.reserve(r1 - ri);
                 for (size_t j = ri; j < r1; ++j) {
                     const int slot = tier.main_slots + bank * S + (int)(j - ri);
                     const int hs = ram_list[j].second;
-                    tier.h2d_expert_padded(*rt, slot, tier.host_slot_ptr(hs), tier.host_slot_heads[(size_t)hs], tier.use_bcs);
+                    const bool is_last = (j + 1 == r1);
+                    tier.h2d_expert_padded(*rt, slot, tier.host_slot_ptr(hs), tier.host_slot_heads[(size_t)hs],
+                                           tier.use_bcs, (async_stripe && is_last) ? ev_bcs[bank] : nullptr);
                     sub.push_back({ram_list[j].first, slot});
                 }
-                if (tier.use_bcs) { rt->sync_bcs(); }
-                if (ccs_busy) { rt->sync(); ccs_busy = false; }
-                if (tier.use_bcs) { rt->barrier(); }
-                dispatch_wide_subset(sub);
-                ccs_busy = true;
+                if (async_stripe) {
+                    rt->ccs_wait(ev_bcs[bank]);
+                    ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev_bcs[bank]), "EventReset(ccs,ev_bcs)");
+                    rt->barrier();
+                    dispatch_wide_subset(sub, bank);
+                    rt->ccs_barrier_signal(ev_ccs[bank]);
+                    bank_ccs_inflight[bank] = true;
+                } else {
+                    if (tier.use_bcs) { rt->sync_bcs(); }
+                    if (ccs_busy) { rt->sync(); ccs_busy = false; }
+                    if (tier.use_bcs) { rt->barrier(); }
+                    dispatch_wide_subset(sub, 0);
+                    ccs_busy = true;
+                }
             }
-            // Must finish any RAM CCS bank-0 compute BEFORE disk si=0 BCS H2D overwrites bank 0!
-            if (ccs_busy) { rt->sync(); ccs_busy = false; }
+            if (!async_stripe && ccs_busy) { rt->sync(); ccs_busy = false; }
             if (wide_prof) wp_ram_ms += wp_ms(wp_t1, wp_now());
 
             const auto wp_t2 = wp_now();
@@ -5986,11 +6199,15 @@ struct NemoChonkModel::Impl {
                 const auto cur_targets = stripe_targets[bank];
                 std::vector<std::pair<int, int>> sub;
                 sub.reserve(cur_targets.size());
+                if (async_stripe) drain_bank(bank);
                 const auto ti0 = std::chrono::steady_clock::now();
                 if (do_uring) {
+                    size_t done_cnt = 0;
                     tier.uring_reader->wait_async([&](size_t idx) {
                         const int slot = tier.main_slots + bank * S + (int)idx;
-                        tier.h2d_expert_padded(*rt, slot, cur_targets[idx].ptr, cur_targets[idx].heads, tier.use_bcs);
+                        const bool is_last = (++done_cnt == cur_targets.size());
+                        tier.h2d_expert_padded(*rt, slot, cur_targets[idx].ptr, cur_targets[idx].heads,
+                                               tier.use_bcs, (async_stripe && is_last) ? ev_bcs[bank] : nullptr);
                     });
                     tier.io_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
                     for (size_t idx = 0; idx < cur_targets.size(); ++idx) {
@@ -6002,16 +6219,23 @@ struct NemoChonkModel::Impl {
                         sub.push_back({t.e, tier.main_slots + bank * S + (int)idx});
                         ++tier.hits_disk;
                     }
-                    // True 3-way pipeline: kick off NVMe stripe si+1 BEFORE sync_bcs() & CCS sync!
-                    // When !use_bcs, sync CCS first so async CCS h2d finishes reading prefill_stage[next_bank] before NVMe writes it.
                     if (!tier.use_bcs && ccs_busy) { rt->sync(); ccs_busy = false; }
-                    if (si + 1 < n_stripes) submit_disk_stripe(si + 1);
-                    const auto tb0 = wp_now();
-                    if (tier.use_bcs) { rt->sync_bcs(); }
-                    const auto tb1 = wp_now();
-                    if (ccs_busy) { rt->sync(); ccs_busy = false; }
-                    if (wide_prof) { wp_disk_bcs_ms += wp_ms(tb0, tb1); wp_disk_ccs_ms += wp_ms(tb1, wp_now()); }
-                    if (tier.use_bcs) { rt->barrier(); }
+                    if (si + 1 < n_stripes) {
+                        if (async_stripe && used_prefill_stage[(si + 1) & 1]) drain_bank((si + 1) & 1);
+                        submit_disk_stripe(si + 1);
+                    }
+                    if (async_stripe && !sub.empty()) {
+                        rt->ccs_wait(ev_bcs[bank]);
+                        ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev_bcs[bank]), "EventReset(ccs,ev_bcs)");
+                        rt->barrier();
+                    } else {
+                        const auto tb0 = wp_now();
+                        if (tier.use_bcs) { rt->sync_bcs(); }
+                        const auto tb1 = wp_now();
+                        if (ccs_busy) { rt->sync(); ccs_busy = false; }
+                        if (wide_prof) { wp_disk_bcs_ms += wp_ms(tb0, tb1); wp_disk_ccs_ms += wp_ms(tb1, wp_now()); }
+                        if (tier.use_bcs) { rt->barrier(); }
+                    }
                 } else {
                     if (tier.io_pool) tier.io_pool->wait();
                     tier.io_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
@@ -6022,21 +6246,46 @@ struct NemoChonkModel::Impl {
                         }
                     }
                     if (!tier.use_bcs && ccs_busy) { rt->sync(); ccs_busy = false; }
-                    if (si + 1 < n_stripes) submit_disk_stripe(si + 1);
+                    if (si + 1 < n_stripes) {
+                        if (async_stripe && used_prefill_stage[(si + 1) & 1]) drain_bank((si + 1) & 1);
+                        submit_disk_stripe(si + 1);
+                    }
                     for (size_t idx = 0; idx < cur_targets.size(); ++idx) {
                         const int slot = tier.main_slots + bank * S + (int)idx;
-                        tier.h2d_expert_padded(*rt, slot, cur_targets[idx].ptr, cur_targets[idx].heads, tier.use_bcs);
+                        const bool is_last = (idx + 1 == cur_targets.size());
+                        tier.h2d_expert_padded(*rt, slot, cur_targets[idx].ptr, cur_targets[idx].heads,
+                                               tier.use_bcs, (async_stripe && is_last) ? ev_bcs[bank] : nullptr);
                         sub.push_back({cur_targets[idx].e, slot});
                         ++tier.hits_disk;
                     }
-                    if (tier.use_bcs) { rt->sync_bcs(); }
-                    if (ccs_busy) { rt->sync(); ccs_busy = false; }
-                    if (tier.use_bcs) { rt->barrier(); }
+                    if (async_stripe && !sub.empty()) {
+                        rt->ccs_wait(ev_bcs[bank]);
+                        ze_check(zeCommandListAppendEventReset(rt->active_cl_, ev_bcs[bank]), "EventReset(ccs,ev_bcs)");
+                        rt->barrier();
+                    } else {
+                        if (tier.use_bcs) { rt->sync_bcs(); }
+                        if (ccs_busy) { rt->sync(); ccs_busy = false; }
+                        if (tier.use_bcs) { rt->barrier(); }
+                    }
                 }
-                dispatch_wide_subset(sub);
-                ccs_busy = true;
+                if (async_stripe) {
+                    if (!sub.empty()) {
+                        dispatch_wide_subset(sub, bank);
+                        rt->ccs_barrier_signal(ev_ccs[bank]);
+                        bank_ccs_inflight[bank] = true;
+                    }
+                } else {
+                    dispatch_wide_subset(sub, 0);
+                    ccs_busy = true;
+                }
             }
-            if (ccs_busy) { rt->sync(); ccs_busy = false; }
+            if (async_stripe) {
+                drain_bank(0);
+                drain_bank(1);
+            } else if (ccs_busy) {
+                rt->sync();
+                ccs_busy = false;
+            }
             if (wide_prof) wp_disk_ms += wp_ms(wp_t2, wp_now());
             tier.prob_map.clear();
             const auto wp_t3 = wp_now();
@@ -6471,6 +6720,13 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     d.k_fp8_gemv = rt.get_kernel(d.mod128, "nc_fp8_u8_gemv_bf16");
     d.k_fp8_narrow_gemv = rt.get_kernel(d.mod128, "nc_fp8_narrow_gemv_bf16");
     d.k_fp8_smallk_gemv = rt.get_kernel(d.mod128, "nc_fp8_smallk_gemv_bf16");
+    d.k_bf16_gemv_m16 = rt.try_get_kernel(d.mod128, "nc_bf16_gemv_bf16_m16");
+    d.k_bf16_narrow_gemv_f32_m16 = rt.try_get_kernel(d.mod128, "nc_bf16_narrow_gemv_f32_m16");
+    d.k_i8_row_gemv_m16 = rt.try_get_kernel(d.mod128, "nc_i8_row_gemv_m16");
+    d.k_fp8_gemv_m16 = rt.try_get_kernel(d.mod128, "nc_fp8_u8_gemv_bf16_m16");
+    d.k_fp8_narrow_gemv_m16 = rt.try_get_kernel(d.mod128, "nc_fp8_narrow_gemv_bf16_m16");
+    d.k_fp8_smallk_gemv_m16 = rt.try_get_kernel(d.mod128, "nc_fp8_smallk_gemv_bf16_m16");
+    d.k_moe_group_m16 = rt.try_get_kernel(d.mod128, "nc_moe_group_m16");
     d.k_clamped_relu2 = rt.get_kernel(d.mod128, "nc_clamped_relu2_bf16");
     d.k_gdp_conv_silu = rt.get_kernel(d.mod128, "nc_gdp_conv_silu_bf16");
     d.k_gdp_conv_silu_prefill = rt.get_kernel(d.mod128, "nc_gdp_conv_silu_prefill_bf16");
@@ -6960,7 +7216,7 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         d.tier.w2_slab = rt.alloc_device((size_t)slots * w2_b);
         d.tier.w2s_slab = rt.alloc_device((size_t)slots * w2s_b);
         d.tier.d_demote_stage = nullptr;
-        d.tier.use_bcs = rt.init_copy_engine(8);
+        d.tier.use_bcs = rt.init_copy_engine(12);
         d.tier.slot_owner.assign((size_t)slots, UINT64_MAX);
         d.weight_vram_bytes += (uint64_t)slots * one_exp_b;
 
@@ -7119,7 +7375,7 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
 
     // 9. EP-2 / TP-2 double-buffered zero-CPU-sync peer buffers
     if (ep_sz > 1 && opt.ep_peer != nullptr) {
-        if (!rt.has_copy_engine()) rt.init_copy_engine(8);
+        if (!rt.has_copy_engine()) rt.init_copy_engine(12);
         const size_t row_b = std::max((size_t)cfg.dim * sizeof(uint16_t),
                                       (size_t)cfg.expert_latent_dim * sizeof(float));
         d.tp_slot_bytes = (size_t)NemoChonkModel::Impl::kTpArMaxRows * row_b;
@@ -7460,7 +7716,7 @@ int NemoChonkModel::mtp_step(int32_t tok, bool from_target_h, int target_h_pos, 
         h_ptr = static_cast<uint8_t*>(d.mtp.recent_h_dev) + (size_t)idx * (size_t)cfg_.dim * 2;
         h_slot = idx;
     }
-    const bool can_replay = !env_flag_on("XE_NC_GRAPH_REPLAY") ? false : true && !d.tier.active && opt_.slots <= 1 &&
+    const bool can_replay = nc_env_default_on("XE_NC_GRAPH_REPLAY") && !d.tier.active && opt_.slots <= 1 &&
                             logits == nullptr && kv_pos >= 0 &&
                             (opt_.tp_size > 1 || opt_.ep_size == 1 || opt_.ep_rank == 0) &&
                             (opt_.tp_size == 1 || (opt_.ep_peer != nullptr && opt_.ep_peer->p2p)) &&
@@ -7534,7 +7790,7 @@ bool NemoChonkModel::mtp_step_topk(int32_t tok, bool from_target_h, int target_h
         h_ptr = static_cast<uint8_t*>(d.mtp.recent_h_dev) + (size_t)idx * (size_t)cfg_.dim * 2;
         h_slot = idx;
     }
-    const bool can_replay = !env_flag_on("XE_NC_GRAPH_REPLAY") ? false : true && !d.tier.active && opt_.slots <= 1 &&
+    const bool can_replay = nc_env_default_on("XE_NC_GRAPH_REPLAY") && !d.tier.active && opt_.slots <= 1 &&
                             kv_pos >= 0 &&
                             (opt_.tp_size > 1 || opt_.ep_size == 1 || opt_.ep_rank == 0) &&
                             (opt_.tp_size == 1 || (opt_.ep_peer != nullptr && opt_.ep_peer->p2p)) &&
