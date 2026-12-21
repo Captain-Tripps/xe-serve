@@ -7,6 +7,7 @@
 #include "nemochonk_cpu_cold.hpp"
 #include "nemochonk_exl3.hpp"
 #include "nemochonk_tier_io.hpp"
+#include "nemochonk_memory.hpp"
 #include "safetensors.hpp"
 #include "vram_reserve.hpp"
 
@@ -2899,7 +2900,8 @@ struct NemoChonkModel::Impl {
                        s_idx_q, kw_sp, s_idx_q_fp8, s_idx_w_sc, n_idx_heads, kw_stride, 128, w_scale);
             const uint32_t score_gx = active_pos_dev ? (uint32_t)(((seq_len + 1023) / 1024) * 8)
                                                      : (uint32_t)((seq_len + 127) / 128);
-            const int step_m = std::max(1, idx_score_rows_cap);
+            const int step_m = nc_indexer_batch_rows(idx_score_rows_cap, opt.max_seq_len, seq_len,
+                                                     sparse_m, active_pos_dev != nullptr);
             for (int m0 = 0; m0 < sparse_m; m0 += step_m) {
                 const int nm = std::min(step_m, sparse_m - m0);
                 void* q_ptr = static_cast<uint8_t*>(s_idx_q_fp8) + (size_t)m0 * (size_t)n_idx_heads * 128;
