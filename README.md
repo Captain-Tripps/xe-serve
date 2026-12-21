@@ -18,7 +18,7 @@
 `xe-serve` is a standalone C++20 LLM inference engine built directly on Intel Level-Zero with prebuilt, 0-spill Xe2 kernels for discrete Intel Arc Battlemage GPUs (`B570`, `B580`, `Pro B50`, `Pro B60`, `Pro B65`, `Pro B65 Super`, `Pro B70`) on Linux.
 
 - **No oneAPI, SYCL, Python, or PyTorch:** builds with `g++` + `libze1` and a SHA-256-verified AOT kernel pack (`bmg_g21`, `bmg_g31`, SPIR-V), or installs via prebuilt tarball or Docker.
-- **Standard Hugging Face weights:** runs public EXL3 (`mul1`) checkpoints natively across 9 model families with zero offline conversion, alongside native INT4 QAT, FP8, MXFP4, and XeBit tiers.
+- **Standard Hugging Face weights:** runs public EXL3 (`mul1`) checkpoints natively across 9 model families with zero offline conversion, alongside native INT4 QAT, FP8, MXFP4, and XeBit tiers. To pick and verify compatible Hugging Face checkpoints before downloading, use [`skills/xe-serve-quant-finder/SKILL.md`](skills/xe-serve-quant-finder/SKILL.md) (`tools/xe_check_hf_quant.py`).
 - **Every Battlemage card (`10–32 GB` VRAM) and `16 GB` RAM PCs:** streams cold MoE experts (`VRAM -> RAM -> O_DIRECT NVMe`), supports `9.54 GiB` `LM4` PLE tables, fits `1M` single-card context (`k8v4` / `int4`), and scales across GPUs (`--tp 2`, `--pp auto`, `--ep 2`).
 - **Quality-first serving:** exposes OpenAI Chat, Anthropic Messages (`/v1/messages`), and OpenAI Responses (`/v1/responses`) APIs with lossless speculative decoding (`ndiff = 0`) and real model-card sampling benchmarks (`T > 0`).
 
