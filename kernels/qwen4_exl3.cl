@@ -2880,6 +2880,7 @@ kernel void exl3_sh_sk_silu_down_b8(
     const int M, const int I, const int N, const int SK, const int apply_out_h128
 ) {
     local float  slm_part[4][8][8][16];
+    local float  slm_part_u[4][8][8][16];
     local ushort slm_a[4][8][128];
     local float  slm_asum[4][8];
     const int wg_n0 = (int)get_group_id(0) * 128;
@@ -2992,17 +2993,23 @@ kernel void exl3_sh_sk_silu_down_b8(
     for (int m_base = 0; m_base < M; m_base += 8) {
         if (m_base > 0) barrier(CLK_LOCAL_MEM_FENCE);
         const int n_rows = min(8, M - m_base);
-        // Gate: reduce SK partials -> H8 -> Svh_g -> BF16 (staged into slm_a to keep GRFs lean)
+        // Fused Gate+Up SK reduce -> 1 barrier -> H8 + Svh + silu(g)*u directly into slm_a (cuts 2 barriers + SLM round-trip).
         __attribute__((opencl_unroll_hint(1)))
         for (int r = 0; r < n_rows; ++r) {
-            float ag = 0.0f;
+            float ag = 0.0f, au = 0.0f;
             const long off_m = (long)(m_base + r) * I + i_col;
-            for (int s = 0; s < SK; ++s) ag += Part[(long)s * sk_stride + off_m];
-            slm_part[ks][r][n_sg][lane] = ag;
+            for (int s = 0; s < SK; ++s) {
+                const long base_s = (long)s * sk_stride + off_m;
+                ag += Part[base_s];
+                au += Part[base_s + p1_off];
+            }
+            slm_part[ks][r][n_sg][lane]   = ag;
+            slm_part_u[ks][r][n_sg][lane] = au;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
         {
             const float svh_g = (float)Svh_g[i_col];
+            const float svh_u = (float)Svh_u[i_col];
             __attribute__((opencl_unroll_hint(1)))
             for (int r = 0; r < n_rows; ++r) {
                 float gv = (apply_out_h128 != 0)
@@ -3011,30 +3018,13 @@ kernel void exl3_sh_sk_silu_down_b8(
                                   slm_part[ks][r][4][lane], slm_part[ks][r][5][lane],
                                   slm_part[ks][r][6][lane], slm_part[ks][r][7][lane], n_sg)
                     : slm_part[ks][r][n_sg][lane];
-                slm_a[ks][r][n_sg * 16 + lane] = intel_convert_bfloat16_as_ushort(gv * svh_g);
-            }
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        // Up: reduce SK partials -> H8 -> Svh_u -> BF16, then silu(g)*u -> BF16 back into slm_a
-        __attribute__((opencl_unroll_hint(1)))
-        for (int r = 0; r < n_rows; ++r) {
-            float au = 0.0f;
-            const long off_m = (long)(m_base + r) * I + i_col;
-            for (int s = 0; s < SK; ++s) au += Part[(long)s * sk_stride + p1_off + off_m];
-            slm_part[ks][r][n_sg][lane] = au;
-        }
-        barrier(CLK_LOCAL_MEM_FENCE);
-        {
-            const float svh_u = (float)Svh_u[i_col];
-            __attribute__((opencl_unroll_hint(1)))
-            for (int r = 0; r < n_rows; ++r) {
                 float uv = (apply_out_h128 != 0)
-                    ? exl3_h8_row(slm_part[ks][r][0][lane], slm_part[ks][r][1][lane],
-                                  slm_part[ks][r][2][lane], slm_part[ks][r][3][lane],
-                                  slm_part[ks][r][4][lane], slm_part[ks][r][5][lane],
-                                  slm_part[ks][r][6][lane], slm_part[ks][r][7][lane], n_sg)
-                    : slm_part[ks][r][n_sg][lane];
-                const ushort g_bf = slm_a[ks][r][n_sg * 16 + lane];
+                    ? exl3_h8_row(slm_part_u[ks][r][0][lane], slm_part_u[ks][r][1][lane],
+                                  slm_part_u[ks][r][2][lane], slm_part_u[ks][r][3][lane],
+                                  slm_part_u[ks][r][4][lane], slm_part_u[ks][r][5][lane],
+                                  slm_part_u[ks][r][6][lane], slm_part_u[ks][r][7][lane], n_sg)
+                    : slm_part_u[ks][r][n_sg][lane];
+                const ushort g_bf = intel_convert_bfloat16_as_ushort(gv * svh_g);
                 const ushort u_bf = intel_convert_bfloat16_as_ushort(uv * svh_u);
                 const float gf = intel_convert_as_bfloat16_float(g_bf);
                 const float uf = intel_convert_as_bfloat16_float(u_bf);

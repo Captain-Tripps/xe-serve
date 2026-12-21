@@ -6803,7 +6803,8 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
                        x, eg.suh, eu.suh, ids_p, null_perm, a_gate, a_up, P, eg.K, E, cfg_.top_k);
             // 2-K-slice b6 kernel (Local=256) cuts tail-wave & barrier overhead on n_blk=20 gate_up (e.g. 180B H=2560, I=640).
             // Strictly M-invariant across M=1..16 (ndiff=0). Rollback: XE_NO_EXL3_MOE_NK2=1.
-            const bool use_nk2_gu = use_exl3_moe_nk2_ && eg.exl3_bits2 == 6 && eg.K == 2560 && eg.N == 640 &&
+            const bool use_nk2_gu = use_exl3_moe_nk2_ && eg.exl3_bits2 == 6 && eg.K == 2560 &&
+                                    (eg.N == 640 || eg.N == 384 || eg.N == 256) &&
                                     k_exl3_moe_dec_nk2_b6_ != nullptr;
             l0_.launch(use_nk2_gu ? k_exl3_moe_dec_nk2_b6_ : k_exl3_moe_dec_[(size_t)sg_slot],
                        (uint32_t)((eg.N + 127) / 128), 2u, gz, use_nk2_gu ? 256u : 512u, 1u, 1u,
@@ -6838,7 +6839,7 @@ void Qwen4Engine::launch_exl3_moe(const Q4LayerWeights& lw, void* x, void* out, 
         // Use 1-K-slice kernel (Local=128) for n_blk in {5,6,7} (e.g. Flash-Next I_moe=640, n_blk=5)
         // to eliminate Split-K=4 straggler barrier imbalance (~1.39x faster down_proj on B70).
         const int dn_nblk = ed.K >> 7;
-        const bool use_nk1_dn = use_exl3_moe_nk1_ && (dn_nblk == 5 || dn_nblk == 6 || dn_nblk == 7) &&
+        const bool use_nk1_dn = use_exl3_moe_nk1_ && (dn_nblk >= 2 && dn_nblk <= 7) &&
                                 sd_slot >= 0 && sd_slot < 5 && k_exl3_moe_dec_nk1_[(size_t)sd_slot] != nullptr;
         if (use_nk1_dn) {
             l0_.launch(k_exl3_moe_dec_nk1_[(size_t)sd_slot], (uint32_t)((ed.N + 127) / 128), 1u, gz, 128u, 1u, 1u,
@@ -7283,7 +7284,7 @@ void* Qwen4Engine::launch_hc(const Q4HyperConn& hc, void* hc_state, void* prev_b
     const bool dec_i8 = ((M <= 8 && q4_is_vnni_hc_i8(hc.down_proj) && q4_is_vnni_hc_i8(hc.up_proj) &&
                           (w8a16_dec ? hc_fused : (!g32_hc && hc_std))) ||
                          m16_sp);
-    if (ar_in && !(dec_i8 && has_prev && prev_blk && tp_size_ > 1 && (M <= 8 || (m16_sp && hc_std)))) {
+    if (ar_in && !(dec_i8 && has_prev && prev_blk && tp_size_ > 1 && (M <= 8 || m16_sp))) {
         throw std::runtime_error("Fail-closed: fused TP all-reduce needs INT8 decode HC with previous block");
     }
     if (dec_i8) {
@@ -18485,12 +18486,13 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
     // Batched pointer-table path (kernels/qwen4_multislot.cl): supports BOTH serial multi-slot decode
     // (ms_rows: 1 row/slot) AND multi-slot speculative verify spans (ms_verify: C concurrent spans).
     static const bool ms_batch_disabled = env_flag_on("XE_NO_MS_BATCH");
+    static const bool no_tp_ms_batch = env_flag_on("XE_NO_TP_MS_BATCH");
     const bool ms_mf_ok = kv_is_manifold() && k_ms_qkv_rope_mf_ != nullptr &&
                           k_ms_attn_s1_mf_ != nullptr && k_ms_sparse_s1_mf_ != nullptr &&
                           k_attn_dec_s2_mf_ != nullptr;
     bool ms_rows = !ms_batch_disabled && mod_q4_ms_ != nullptr && !verify && !mrope_step_active_ &&
                    (kv_sym(Q4KvQuant::Bf16) || kv_sym(Q4KvQuant::Int8) || ms_mf_ok) && M >= 2 && M <= std::min(kMsRows, max_decode_batch_) &&
-                   tp_size_ == 1 && !pp_stage() && ms_registry_ready();
+                   (tp_size_ == 1 || !no_tp_ms_batch) && !pp_stage() && ms_registry_ready();
     for (int m = 0; ms_rows && m < M; ++m)
         if (span_size(m) != 1 || slot_ids[m] < 0 || slot_ids[m] >= (int)slots_.size()) ms_rows = false;
     bool ms_verify = !ms_batch_disabled && mod_q4_ms_ != nullptr && verify && !mrope_step_active_ &&
@@ -18527,14 +18529,21 @@ void Qwen4Engine::enqueue_multi_slot_step_body(const int* slot_ids, const int* p
         }
     }
 
-    static const bool no_fused_ar_ms      = env_flag_on("XE_NO_TP_FUSED_AR");
-    static const bool force_host_fused_ms = (std::getenv("XE_TP_HOST_FUSED_AR") != nullptr &&
-                                             std::atoi(std::getenv("XE_TP_HOST_FUSED_AR")) != 0);
+    static const bool no_fused_ar_ms       = env_flag_on("XE_NO_TP_FUSED_AR");
+    static const bool force_fused_ar_m8_ms = env_switch("XE_TP_FUSED_AR_M8", true);
+    static const bool force_host_fused_ms  = (std::getenv("XE_TP_HOST_FUSED_AR") != nullptr &&
+                                              std::atoi(std::getenv("XE_TP_HOST_FUSED_AR")) != 0);
     const bool i8_hc_ok_ms = (!layers_.empty() && q4_is_vnni_hc_i8(layers_[layer_begin_].attn_hc.down_proj) &&
                               q4_is_vnni_hc_i8(layers_[layer_begin_].attn_hc.up_proj) &&
-                              cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256);
+                              ((cfg_.hidden_size == 2048 && cfg_.hc_lowrank == 256) ||
+                               (cfg_.hidden_size == 2560 && cfg_.hc_lowrank == 320 && use_w8a16_hc_)));
+    const bool hc_m16_ar_ms_ok = exact_m1 && !layers_.empty() &&
+                                 hc_m16_single_pass_ok(layers_[layer_begin_].attn_hc) &&
+                                 hc_m16_single_pass_ok(layers_[layer_begin_].mlp_hc);
+    const int  ar_max_m_ms = hc_m16_ar_ms_ok ? kMaxSingleVerifyM : 8;
     const bool fuse_ar_ms = !no_fused_ar_ms && i8_hc_ok_ms && tp_size_ > 1 &&
-                            (tp_peer_p2p_ ? (M == 1) : (force_host_fused_ms && M <= 8));
+                            (tp_peer_p2p_ ? (M == 1 || (force_fused_ar_m8_ms && M <= ar_max_m_ms))
+                                          : (force_host_fused_ms && M <= ar_max_m_ms));
     bool pending_ar_ms = false;
 
     auto run_ms_layer = [&](const Q4LayerWeights& lw, int l, int state_l, bool has_prev, bool next_will_flush) {
@@ -19099,9 +19108,10 @@ void Qwen4Engine::prepare_multi_slot_cl(const int* slot_ids, const int* position
     const bool ms_mf_ok = kv_is_manifold() && !verify &&
                           k_ms_qkv_rope_mf_ != nullptr && k_ms_attn_s1_mf_ != nullptr &&
                           k_ms_sparse_s1_mf_ != nullptr && k_attn_dec_s2_mf_ != nullptr;
+    static const bool no_tp_ms_batch = env_flag_on("XE_NO_TP_MS_BATCH");
     if (mod_q4_ms_ != nullptr && !mrope_step_active_ &&
         (kv_sym(Q4KvQuant::Bf16) || kv_sym(Q4KvQuant::Int8) || ms_mf_ok) && M >= 2 && M <= std::min(kMsRows, max_decode_batch_) &&
-        tp_size_ == 1 && !pp_stage()) {
+        (tp_size_ == 1 || !no_tp_ms_batch) && !pp_stage()) {
         (void)ms_registry_current();
     }
     if (verify && h_ms_spans_ != nullptr && h_ms_row_spans_ != nullptr && M >= 1 && M <= kMsRows) {
@@ -19289,6 +19299,8 @@ void Qwen4TPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
     for (int r = 0; r < tp_size_; ++r) {
         for (int m = 0; m < M; ++m) ranks_[r]->ensure_slot_kv_capacity(slot_ids[m], positions[m] + 1);
     }
+    auto t_ts0 = std::chrono::steady_clock::now();
+    if (ranks_[0]->l0_.ts_enabled_) ranks_[0]->l0_.ts_begin();
     try {
         ranks_[0]->gather_multi_slot_host_inputs(slot_ids, tok_ids, positions, M, verify);
         for (int r = 1; r < tp_size_; ++r) {
@@ -19304,6 +19316,12 @@ void Qwen4TPGroup::forward_slots_batch(const int* slot_ids, const int* tok_ids, 
     } catch (...) {
         for (int r = 0; r < tp_size_; ++r) ranks_[r]->recover_multi_slot_on_error();
         throw;
+    }
+    if (ranks_[0]->l0_.ts_enabled_) {
+        double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ts0).count();
+        char tag[96];
+        std::snprintf(tag, sizeof(tag), "TP%d_MULTI M=%d pos0=%d ver=%d", tp_size_, M, positions[0], verify ? 1 : 0);
+        ranks_[0]->l0_.ts_dump(tag, wms);
     }
 
     merge_rank_topk(M, out_next_tokens);

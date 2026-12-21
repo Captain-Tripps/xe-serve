@@ -4539,19 +4539,19 @@ kernel void qwen4_hc_up_w8g32_dec_fast_sk8_m8(
     global uint*                  cnt,
     const int K_lr
 ) {
-    const int nb_h  = (int)get_group_id(0);
-    const int lid   = (int)get_local_id(0);
-    const int sg    = lid >> 4;
-    const int lane  = lid & 15;
-    const int kh    = sg >> 2;
-    const int s     = sg & 3;
-    const int d     = nb_h * 16 + lane;
-    const int h16   = H >> 4;
-    const int nb    = s * h16 + nb_h;
-    const int nkb   = K_lr >> 5;
-    const int kb0   = (kh * nkb) >> 1;
-    const int kb1   = ((kh + 1) * nkb) >> 1;
-    const int hnb   = 4 * H * 2;
+    const int nb_h    = (int)get_group_id(0);
+    const int lid     = (int)get_local_id(0);
+    const int sg      = lid >> 4;
+    const int lane    = lid & 15;
+    const int kh      = sg >> 2;
+    const int s       = sg & 3;
+    const int d       = nb_h * 16 + lane;
+    const int h16     = H >> 4;
+    const int nb      = s * h16 + nb_h;
+    const int nkb     = K_lr >> 5;
+    const int kb0     = (kh * nkb) >> 1;
+    const int kb1     = ((kh + 1) * nkb) >> 1;
+    const int hnb     = 4 * H * 2;
     global const uint*   w_nb = W_up_vnni + (long)nb * nkb * 128;
     global const ushort* s_nb = S_up_g32  + (long)nb * nkb * 16;
 
@@ -4561,15 +4561,17 @@ kernel void qwen4_hc_up_w8g32_dec_fast_sk8_m8(
     uint8 wv = (kb0 < kb1) ? intel_sub_group_block_read8(w_nb + (long)kb0 * 128) : (uint8)(0u);
     const long st = 8L * K_lr;
     for (int r = 0; r < M; ++r) {
-        for (int k = lid * 2; k < K_lr; k += 256) {
-            float2 s0 = vload2(0, dn_part + 0 * st + (long)r * K_lr + k) + vload2(0, dn_part + 1 * st + (long)r * K_lr + k);
-            float2 s1 = vload2(0, dn_part + 2 * st + (long)r * K_lr + k) + vload2(0, dn_part + 3 * st + (long)r * K_lr + k);
-            float2 s2 = vload2(0, dn_part + 4 * st + (long)r * K_lr + k) + vload2(0, dn_part + 5 * st + (long)r * K_lr + k);
-            float2 s3 = vload2(0, dn_part + 6 * st + (long)r * K_lr + k) + vload2(0, dn_part + 7 * st + (long)r * K_lr + k);
-            const float2 x = ((s0 + s1) + (s2 + s3)) * 0.25f;
+        for (int k = lid * 4; k < K_lr; k += 512) {
+            float4 s0 = vload4(0, dn_part + 0 * st + (long)r * K_lr + k) + vload4(0, dn_part + 1 * st + (long)r * K_lr + k);
+            float4 s1 = vload4(0, dn_part + 2 * st + (long)r * K_lr + k) + vload4(0, dn_part + 3 * st + (long)r * K_lr + k);
+            float4 s2 = vload4(0, dn_part + 4 * st + (long)r * K_lr + k) + vload4(0, dn_part + 5 * st + (long)r * K_lr + k);
+            float4 s3 = vload4(0, dn_part + 6 * st + (long)r * K_lr + k) + vload4(0, dn_part + 7 * st + (long)r * K_lr + k);
+            const float4 x = ((s0 + s1) + (s2 + s3)) * 0.25f;
             const ushort y0 = q4t_f32_to_bf16(x.s0 / (1.0f + exp(-x.s0)));
             const ushort y1 = q4t_f32_to_bf16(x.s1 / (1.0f + exp(-x.s1)));
-            vstore2((ushort2)(y0, y1), 0, A_blk + (k >> 4) * 128 + r * 16 + (k & 15));
+            const ushort y2 = q4t_f32_to_bf16(x.s2 / (1.0f + exp(-x.s2)));
+            const ushort y3 = q4t_f32_to_bf16(x.s3 / (1.0f + exp(-x.s3)));
+            vstore4((ushort4)(y0, y1, y2, y3), 0, A_blk + (k >> 4) * 128 + r * 16 + (k & 15));
         }
     }
     barrier(CLK_LOCAL_MEM_FENCE);

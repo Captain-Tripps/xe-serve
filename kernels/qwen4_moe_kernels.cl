@@ -1923,19 +1923,64 @@ kernel void qwen4_moe_x4_down_red_prerot_sh(
 //   Grp[2*gs + u]   top-k slot of each token, 4 bits per token
 // Ids outside [0, E) join no group. A token never routes to the same expert twice.
 // Grid: (1, 1, 1), Local: (gs, 1, 1) with P <= gs <= Q4_GRP_PAIRS_MAX.
+__attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_group_m8(
     global const int* Ids,  // [P]
     global int*       Grp,  // [3 * gs]
     const int P, const int E, const int top_k
 ) {
-    local int s_e[Q4_GRP_PAIRS_MAX];
-    local int s_lead[Q4_GRP_PAIRS_MAX];
-    const int gs = (int)get_local_size(0);
-    const int q = (int)get_local_id(0);
+    local int  s_first[512];
+    local uint s_mask[512];
+    local uint s_slot[512];
+    local int  s_sg_tot[8];
+    local int  s_e[Q4_GRP_PAIRS_MAX];
+    local int  s_lead[Q4_GRP_PAIRS_MAX];
+    const int gs   = (int)get_local_size(0);
+    const int q    = (int)get_local_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int nsg  = gs >> 4;
     int e = -1;
     if (q < P) {
         const int id = Ids[q];
         e = (id >= 0 && id < E) ? id : -1;
+    }
+    if (E <= 512 && (gs & 15) == 0 && nsg <= 8) {
+        // O(1) per-thread compaction via SLM expert tables + subgroup prefix sum (bit-identical first-occurrence order).
+        if (e >= 0) {
+            s_first[e] = 9999;
+            s_mask[e]  = 0u;
+            s_slot[e]  = 0u;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (e >= 0) {
+            const int t = q / top_k;
+            atomic_fetch_min_explicit((volatile local atomic_int*)&s_first[e], q, memory_order_relaxed, memory_scope_work_group);
+            atomic_fetch_or_explicit((volatile local atomic_uint*)&s_mask[e], 1u << t, memory_order_relaxed, memory_scope_work_group);
+            atomic_fetch_or_explicit((volatile local atomic_uint*)&s_slot[e], (uint)(q - t * top_k) << (4 * t), memory_order_relaxed, memory_scope_work_group);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const int lead = (e >= 0 && s_first[e] == q) ? 1 : 0;
+        const int sg_inc = sub_group_scan_inclusive_add(lead);
+        if (lane == 15) s_sg_tot[sg] = sg_inc;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        int sg_off = 0, n_groups = 0;
+        for (int s = 0; s < nsg; ++s) {
+            if (s < sg) sg_off += s_sg_tot[s];
+            n_groups += s_sg_tot[s];
+        }
+        if (lead) {
+            const int u = sg_off + sg_inc - lead;
+            Grp[u] = e;
+            Grp[gs + u] = (int)s_mask[e];
+            Grp[2 * gs + u] = (int)s_slot[e];
+        }
+        if (q >= n_groups) {
+            Grp[q] = -1;
+            Grp[gs + q] = 0;
+            Grp[2 * gs + q] = 0;
+        }
+        return;
     }
     s_e[q] = e;
     barrier(CLK_LOCAL_MEM_FENCE);
@@ -1977,19 +2022,72 @@ kernel void qwen4_moe_group_m8(
 //   Grp[3*gs + u]   top-k slot of tokens 8..15 (4 bits per token)
 // Grid: (1, 1, 1), Local: (gs, 1, 1) with P <= gs <= 256.
 #define Q4_GRP16_PAIRS_MAX 256
+__attribute__((intel_reqd_sub_group_size(16)))
 kernel void qwen4_moe_group_m16(
     global const int* Ids,  // [P]
     global int*       Grp,  // [4 * gs]
     const int P, const int E, const int top_k
 ) {
-    local int s_e[Q4_GRP16_PAIRS_MAX];
-    local int s_lead[Q4_GRP16_PAIRS_MAX];
-    const int gs = (int)get_local_size(0);
-    const int q = (int)get_local_id(0);
+    local int  s_first[512];
+    local uint s_mask[512];
+    local uint s_slot_lo[512];
+    local uint s_slot_hi[512];
+    local int  s_sg_tot[16];
+    local int  s_e[Q4_GRP16_PAIRS_MAX];
+    local int  s_lead[Q4_GRP16_PAIRS_MAX];
+    const int gs   = (int)get_local_size(0);
+    const int q    = (int)get_local_id(0);
+    const int sg   = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int nsg  = gs >> 4;
     int e = -1;
     if (q < P) {
         const int id = Ids[q];
         e = (id >= 0 && id < E) ? id : -1;
+    }
+    if (E <= 512 && (gs & 15) == 0 && nsg <= 16) {
+        if (e >= 0) {
+            s_first[e]   = 9999;
+            s_mask[e]    = 0u;
+            s_slot_lo[e] = 0u;
+            s_slot_hi[e] = 0u;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (e >= 0) {
+            const int t = q / top_k;
+            const uint sl = (uint)(q - t * top_k);
+            atomic_fetch_min_explicit((volatile local atomic_int*)&s_first[e], q, memory_order_relaxed, memory_scope_work_group);
+            atomic_fetch_or_explicit((volatile local atomic_uint*)&s_mask[e], 1u << t, memory_order_relaxed, memory_scope_work_group);
+            if (t < 8) {
+                atomic_fetch_or_explicit((volatile local atomic_uint*)&s_slot_lo[e], sl << (4 * t), memory_order_relaxed, memory_scope_work_group);
+            } else {
+                atomic_fetch_or_explicit((volatile local atomic_uint*)&s_slot_hi[e], sl << (4 * (t - 8)), memory_order_relaxed, memory_scope_work_group);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        const int lead = (e >= 0 && s_first[e] == q) ? 1 : 0;
+        const int sg_inc = sub_group_scan_inclusive_add(lead);
+        if (lane == 15) s_sg_tot[sg] = sg_inc;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        int sg_off = 0, n_groups = 0;
+        for (int s = 0; s < nsg; ++s) {
+            if (s < sg) sg_off += s_sg_tot[s];
+            n_groups += s_sg_tot[s];
+        }
+        if (lead) {
+            const int u = sg_off + sg_inc - lead;
+            Grp[u]          = e;
+            Grp[gs + u]     = (int)s_mask[e];
+            Grp[2 * gs + u] = (int)s_slot_lo[e];
+            Grp[3 * gs + u] = (int)s_slot_hi[e];
+        }
+        if (q >= n_groups) {
+            Grp[q]          = -1;
+            Grp[gs + q]     = 0;
+            Grp[2 * gs + q] = 0;
+            Grp[3 * gs + q] = 0;
+        }
+        return;
     }
     s_e[q] = e;
     barrier(CLK_LOCAL_MEM_FENCE);
