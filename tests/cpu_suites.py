@@ -70,6 +70,7 @@ SUITES = [
     cpp("test_dflash_vocab_map_cpu"),
     cpp("test_dflash_w4_cpu"),
     cpp("test_eos_ids_cpu"),
+    cpp("test_engine_slot_dispatch_cpu", flags=PTHREAD),
     cpp("test_exl3_dense_prefill_cpu"),
     cpp("test_exl3_dec_sk_cpu"),
     cpp("test_ts_mbu_cpu"),
@@ -92,6 +93,7 @@ SUITES = [
     cpp("test_i8_tiers_and_prefix", flags=PTHREAD),
     cpp("test_interleave_policy_cpu"),
     cpp("test_kv_int4_cpu"),
+    cpp("test_lfm3_cpu"),
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_m16_single_pass_cpu"),
     cpp("test_manifold_kv_cpu"),
@@ -211,6 +213,7 @@ SUITES = [
     cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_dsv41_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_glm53_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_lfm_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_vision_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_inspect_and_templates", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
         flags=CPU_ONLY + GC + PTHREAD),
@@ -298,6 +301,7 @@ SUITES = [
     cpp("test_dsv41_spec_hybrid_cpu"),
     cpp("test_dsv41_residency_ext_cpu", flags=PTHREAD),
     cpp("test_dsv41_cache_cpu"),
+    cpp("test_dsv41_slot_pool_cpu", flags=PTHREAD),
     cpp("test_dsv41_decode_residency_cpu"),
     cpp("test_exl3_cpu_cold_moe_cpu", flags=["-pthread"]),
     cpp("test_dsv41_ep2_cpu", flags=PTHREAD),
@@ -423,6 +427,7 @@ EXCLUDED = {
     "test_glm53_gpu": "needs a GPU and synthetic GLM-5.3 fixtures (hybrid KDA/DSA, EXL3/FP8, 3-tier and --pp 2 parity)",
     "test_glm53_prefill_gpu": "needs a GPU and a synthetic GLM-5.3 fixture (chunkwise KDA, XMX mHC, strip-tiled wide chunks and the P2P stage hand-off against their fallbacks)",
     "test_glm53_tokenizer": "needs a GLM-5.3 tokenizer.json and Python transformers (run standalone against the zai-org tokenizer)",
+    "test_lfm_tokenizer": "needs an LFM3 tokenizer.json/chat_template.jinja and Python transformers (run standalone against the official checkpoint)",
 }
 
 GROUPS = ("cpp", "py", "py-torch")

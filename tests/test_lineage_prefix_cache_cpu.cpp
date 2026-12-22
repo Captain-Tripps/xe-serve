@@ -4,6 +4,7 @@
 #include "../src/lineage_prefix_cache.hpp"
 
 #include <atomic>
+#include <barrier>
 #include <cassert>
 #include <cstdio>
 #include <memory>
@@ -214,6 +215,31 @@ int main() {
         FakeSnap out{};
         auto m = c.match_and_prepare(seq(80), true, &out);
         assert(m.kind == Cache::MatchKind::Miss && m.matched_len == 0 && c.cur_bytes() == 0);
+    }
+
+    // 6. Byte gauge concurrency: one owner thread mutates checkpoints while a reader samples cur_bytes()
+    // through a const reference. Only the gauge is thread-safe; the owner remains the sole writer.
+    {
+        Cache c(true, /*max_bytes=*/512, /*max_checkpoints=*/4);
+        std::barrier sync(2);
+        std::atomic<bool> stop{false};
+        std::thread writer([&] {
+            sync.arrive_and_wait();
+            for (int i = 0; i < 700; ++i) {
+                auto toks = seq(32 + (i % 41), 1000 + i * 97);
+                (void)c.record_checkpoint(toks, false, 64 + (uint64_t)(i % 5) * 16, FakeSnap{i, (int)toks.size()});
+                if ((i % 23) == 0) c.clear();
+            }
+            c.clear();
+            stop.store(true, std::memory_order_release);
+        });
+        sync.arrive_and_wait();
+        const Cache& const_view = c;
+        do {
+            assert(const_view.cur_bytes() <= 512);
+        } while (!stop.load(std::memory_order_acquire));
+        writer.join();
+        assert(const_view.cur_bytes() == 0);
     }
 
     std::printf("test_lineage_prefix_cache_cpu: ALL PASSED\n");
