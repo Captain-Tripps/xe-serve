@@ -14575,6 +14575,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     stage_in(c);
                     l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
                                hc_buf[(size_t)c], blk_buf[(size_t)c], inj_buf[(size_t)c], H);
+                    // mtp_forward(..., from_target_h=true) reads d_h_pre_mixer_, NOT d_hc_state_.
+                    l0_.d2d(d_h_pre_mixer_, hc_buf[(size_t)c], (size_t)Mc * (size_t)hc_dim * 2);
                     if (c > 0) {
                         l0_.d2d(d_hc_state_, hc_buf[(size_t)c], (size_t)Mc * (size_t)hc_dim * 2);
                     }
