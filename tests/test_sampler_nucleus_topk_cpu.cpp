@@ -316,12 +316,112 @@ int main() {
     q.top_p = 0.95f;
     q.temperature = 1.0f; q.repetition_penalty = 1.1f; check(!Sampler::nucleus_from_topk_ok(q), "penalties edit logits", 11);
 
+    // Dual-shard (--tp 2) certified top-p: merge two shard top-64 lists + per-shard float masses (different local maxes).
+    Counts tp2;
+    {
+        auto check_tp2_row = [&](const std::vector<float>& row, int V0, SamplingParams p, int seeds, int draws,
+                                 const char* what) {
+            const int V = (int)row.size(), V1 = V - V0;
+            std::vector<float> r0(row.begin(), row.begin() + V0), r1(row.begin() + V0, row.end());
+            auto mk_shard = [&](const std::vector<float>& sub, int off, bool ties_high_first) {
+                GpuTop64Mass sh{};
+                std::vector<int> ord(sub.size());
+                std::iota(ord.begin(), ord.end(), 0);
+                auto key = [&](int i) { return std::isnan(sub[(size_t)i]) ? -INFINITY : sub[(size_t)i]; };
+                const int lim = std::min<int>(K, (int)sub.size());
+                std::partial_sort(ord.begin(), ord.begin() + lim, ord.end(), [&](int a, int b) {
+                    return key(a) != key(b) ? key(a) > key(b) : (ties_high_first ? a > b : a < b);
+                });
+                for (int i = 0; i < K; ++i) {
+                    if (i < lim) { sh.val[i] = sub[(size_t)ord[(size_t)i]]; sh.idx[i] = ord[(size_t)i] + off; }
+                    else { sh.val[i] = -INFINITY; sh.idx[i] = 0; }
+                }
+                for (float v : sub) sh.row_has_nan |= std::isnan(v);
+                sh.mass = emulated_gpu_mass(sub, p, gen);
+                return sh;
+            };
+            const RefCut ref = reference_cut(row, p);
+            ++tp2.rows;
+            for (int variant = 0; variant < 2; ++variant) {
+                const GpuTop64Mass s0 = mk_shard(r0, 0, variant == 1);
+                const GpuTop64Mass s1 = mk_shard(r1, V0, variant == 1);
+                for (int seed = 1; seed <= seeds; ++seed) {
+                    p.seed = (uint64_t)seed * 31337ULL + (uint64_t)variant;
+                    ReferenceSampler full(p, {});
+                    Sampler top(p.seed);
+                    for (int d = 0; d < draws; ++d) {
+                        int got = -1;
+                        const bool ok = top.sample_nucleus_from_tp2_topk(s0, V0, s1, V1, p, got);
+                        const int want = full.sample_one(row.data(), V, p);
+                        ++tp2.draws;
+                        if (ok) { ++tp2.accepted; check(got == want, what, (long)got * 1000000L + want); }
+                        else {
+                            ++tp2.fallbacks;
+                            if (ref.nucleus <= K) ++tp2.fit_fallbacks;
+                            check(top.sample_one(row.data(), V, p) == want, "tp2 fallback draw matches reference", d);
+                        }
+                    }
+                }
+            }
+        };
+        // Normal Gaussian rows split evenly, unequal shard maxes (mx0 < mx1 and mx0 > mx1), large mx + small T,
+        // one entire shard -inf, NaN in shard 1, and cross-shard weight tie at boundary 64.
+        std::normal_distribution<float> nd(0.0f, 3.0f);
+        for (float sigma : {1.2f, 2.5f, 4.0f}) {
+            std::normal_distribution<float> g(0.0f, sigma);
+            std::vector<float> row(4096);
+            for (auto& v : row) v = g(gen);
+            row[3000] += 8.0f;  // shard 1 dominates (mx0 < mx1, within 30*T)
+            check_tp2_row(row, 2048, card, 4, 3, "tp2 shard1-max gaussian");
+            row[3000] += 40.0f; // shard 0 < mx - 30*T
+            check_tp2_row(row, 2048, card, 4, 3, "tp2 shard0-below-cutoff");
+            row[3000] -= 48.0f;
+            row[10] += 10.0f;   // shard 0 dominates (mx0 == mx)
+            check_tp2_row(row, 2048, card, 4, 3, "tp2 shard0-max gaussian");
+        }
+        {
+            std::vector<float> row(4096);
+            for (auto& v : row) v = nd(gen) + 25.0f;
+            row[100] = 35.0f;
+            row[2500] = 34.5f;
+            SamplingParams pt = card;
+            pt.temperature = 0.6f;
+            check_tp2_row(row, 2048, pt, 4, 3, "tp2 shifted-mx T=0.6");
+            pt.temperature = 0.05f;
+            row[100] = 200.0f;
+            row[2500] = 199.9f;
+            check_tp2_row(row, 2048, pt, 4, 2, "tp2 huge-mx tiny-T");
+        }
+        {
+            std::vector<float> row(2048, -INFINITY);
+            for (int i = 1024; i < 1120; ++i) row[(size_t)i] = nd(gen);
+            check_tp2_row(row, 1024, card, 4, 3, "tp2 shard0 all -inf");
+            row[1050] = NAN;
+            const long before = tp2.accepted;
+            check_tp2_row(row, 1024, card, 2, 2, "tp2 NaN in shard1");
+            check(tp2.accepted == before, "tp2 NaN in shard1 forces fallback", tp2.accepted - before);
+        }
+        {
+            std::vector<float> row(130, 0.0f);
+            row[0] = -1e-8f;
+            for (int i = 65; i < 130; ++i) row[(size_t)i] = -50.0f;
+            check_tp2_row(row, 65, card, 20, 3, "tp2 cross-boundary weight tie");
+        }
+        {
+            // Complete support (< 64 finite logits across both shards)
+            std::vector<float> row(256, -INFINITY);
+            for (int i = 0; i < 12; ++i) row[(size_t)(i * 17)] = nd(gen);
+            check_tp2_row(row, 128, card, 10, 3, "tp2 complete support < 64 finite");
+        }
+    }
+
     report("gaussian rows", grid);
     report("plateau rows", wide);
     report("weight-tie row", tie);
     report("mass-edge row", edge);
     report("inner mass-edge row", inner);
     report("non-finite rows", odd);
+    report("tp2 dual-shard rows", tp2);
     std::printf("mass error bound: %.3g (V = 131072), %.3g (V = 248320)\n", logit_mass_rel_bound(131072),
                 logit_mass_rel_bound(248320));
     std::printf("%s\n", failures ? "FAIL" : "PASS");

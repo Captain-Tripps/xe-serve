@@ -139,6 +139,39 @@ Gemma4DFlashDrafter::Gemma4DFlashDrafter(Gemma4Engine& target, const std::string
     alloc_scratch();
     if (compact_v_ != 0) build_compact_head();
     target_.enable_dflash_taps(cfg_.target_layer_ids);
+    {
+        // Attach DFlash context K/V (and INT8 scale) planes to the target's Tier-2 COW prefix cache so
+        // multi-turn hits restore both target and drafter state atomically with checksum verification.
+        std::vector<Gemma4T2OwnerLayout> d_owners;
+        std::vector<std::array<void*, kGemma4T2Planes>> d_planes;
+        d_owners.reserve(layers_.size());
+        d_planes.reserve(layers_.size());
+        for (int dl = 0; dl < cfg_.num_layers; ++dl) {
+            const auto& lw = layers_[(size_t)dl];
+            Gemma4T2OwnerLayout o;
+            o.layer = (uint32_t)(target_.cfg_.num_layers + dl);
+            if (cfg_.is_sliding[(size_t)dl] && lw.ring_cap > lw.window) {
+                o.ring_cap = (uint32_t)lw.ring_cap;
+                o.window = (uint32_t)lw.window;
+                o.cap = (uint32_t)lw.ring_cap;
+            } else {
+                o.ring_cap = 0;
+                o.window = 0;
+                o.cap = (uint32_t)lw.ring_cap;
+            }
+            const uint32_t elem_bytes = kv_i8_ ? 1u : 2u;
+            const uint32_t kv_row = (uint32_t)cfg_.num_kv_heads * (uint32_t)cfg_.head_dim * elem_bytes;
+            const uint32_t sc_row = kv_i8_ ? (uint32_t)cfg_.num_kv_heads * 4u : 0u;
+            o.row_bytes = {kv_row, kv_row, sc_row, sc_row};
+            d_owners.push_back(o);
+            d_planes.push_back({lw.k_cache, lw.v_cache, lw.k_scale, lw.v_scale});
+        }
+        std::ifstream dfs(draft_dir + "/config.json");
+        std::string dcfg_txt((std::istreambuf_iterator<char>(dfs)), std::istreambuf_iterator<char>());
+        dcfg_txt += kv_i8_ ? "|kv=i8" : "|kv=bf16";
+        const uint64_t dfp = gemma4_t2_checksum(reinterpret_cast<const uint8_t*>(dcfg_txt.data()), dcfg_txt.size());
+        target_.attach_t2_drafter_owners(d_owners, d_planes, dfp);
+    }
 
     std::string taps, kinds;
     for (int L : cfg_.target_layer_ids) taps += (taps.empty() ? "" : ",") + std::to_string(L);
