@@ -821,6 +821,7 @@ def check_hot_decode_no_sync():
     recorded_step_bodies = (
         ("gemma4_model.cpp", "Gemma4Engine::enqueue_step_body"),
         ("inkling2_model.cpp", "Inkling2Engine::encode_forward"),
+        ("lfm3_model.cpp", "Lfm3Engine::enqueue_step_body"),
         ("llama_model.cpp", "LlamaDenseEngine::enqueue_step_body"),
         ("nemochonk_model.cpp", "void run_mtp_forward"),
         ("nemotron_h_model.cpp", "NemotronHEngine::step_body"),
@@ -1163,7 +1164,7 @@ def check_spdx_headers():
 
 XE_CORE_COLD_HEADERS = {"manifest_v2.hpp"}  # load-time only: may use std::string
 XE_CORE_HOT_BANNED = re.compile(r"#include\s*<(?:string|iostream|mutex|unordered_map|functional)>")
-XE_CORE_MODEL_IDENT = re.compile(r"\b(?:Q4\w*|Q3\w*|Qwen\w*|Gemma\w*|Inkling\w*|Llama\w*)\b")
+XE_CORE_MODEL_IDENT = re.compile(r"\b(?:Q4\w*|Q3\w*|Qwen\w*|Gemma\w*|Inkling\w*|Llama\w*|Lfm\w*)\b")
 
 
 def check_xe_core_contract():
