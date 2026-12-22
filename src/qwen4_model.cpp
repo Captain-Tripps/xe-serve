@@ -10597,6 +10597,11 @@ std::string Qwen4Engine::moe_cache_summary() const {
                 (unsigned long long)moe_ext_->pre_cold_pred.hits(), moe_ext_->pre_cold_pred.useful_pct(),
                 (unsigned long long)moe_ext_->pre_cold_pred.paused_events());
             out += eb;
+            if (const auto* bf = moe_tier_->backfill()) {
+                std::snprintf(eb, sizeof(eb), "\n[moe-union] backfill reads: queued %llu landed %llu (demand waited for %llu)",
+                              (unsigned long long)bf->submitted(), (unsigned long long)bf->landed(), (unsigned long long)bf->waits());
+                out += eb;
+            }
         }
     }
     if (moe_cpu_cold_on_) {
@@ -11455,7 +11460,12 @@ void Qwen4Engine::init_moe_cache() {
     }
 
     if (moe_opt_.kv_lend) moe_kv_lend_init();
+    // Union residency needs the frequency-gated global planner; CPU-cold keeps its own tier-2 holds. Single-GPU engines only.
+    moe_ext_->union_on = moe_union_parse_switch(std::getenv("XE_MOE_UNION")) && global && !rrip && !moe_opt_.kv_lend &&
+                         !want_cpu_cold && moe_prefill_stream_ && tp_size_ == 1 && !ep_active() &&
+                         n_layers == cfg_.num_layers;
     if (!moe_opt_.hot_profile.empty()) moe_hot_init(sig);   // reads moe_init_src_: before the mapping is released
+    else if (moe_ext_->union_on) moe_union_init({});
 
     // The checkpoint mapping is no longer needed: the pinned mirror holds every routed expert, or tier 3 reads the shards by fd.
     moe_init_src_.clear();
@@ -11553,7 +11563,7 @@ void Qwen4Engine::init_moe_cache() {
             (moe_ext_ && moe_ext_->d_demote_stage != nullptr) ? moe_ext_->demote_stage_cap : 0,
             pinned_store_bytes / (double)GiB);
         const std::string hint = moe_mirror_hint(pinned_store_bytes, moe_opt_.host_share, host_gb, mem_avail);
-        if (!hint.empty()) std::fprintf(stderr, "%s\n", hint.c_str());
+        if (!hint.empty() && !moe_ext_->union_covers) std::fprintf(stderr, "%s\n", hint.c_str());
     } else {
         std::fprintf(stderr, "[moe-cache] tiers: full pinned mirror (%.2f GiB), no tier-3 reads\n", pinned_store_bytes / (double)GiB);
     }
@@ -11772,9 +11782,16 @@ void Qwen4Engine::moe_hot_init(const std::vector<std::string>& layer_sigs) {
     if (!warm) {
         std::fprintf(stderr, "[moe-hot] %s: no recorded routing yet; the cache starts cold and the profile is saved on shutdown and every %d s\n",
                      moe_hot_path_.c_str(), kMoeHotSaveSeconds);
+        if (moe_ext_->union_on) moe_union_init({});
         return;
     }
     const std::vector<int32_t> ranked = moe_hot_->ranked_keys();   // stage-local layer * E + expert
+    if (moe_ext_->union_on) {
+        moe_union_init(ranked);
+        std::fprintf(stderr, "[moe-hot] %s: %llu routed pairs on record, %zu experts ranked\n", moe_hot_path_.c_str(),
+                     (unsigned long long)moe_hot_->pairs(), ranked.size());
+        return;
+    }
     std::vector<std::vector<int32_t>> by_class(moe_classes_.size());
     for (const int32_t k : ranked) {
         const auto& lw = layers_[(size_t)(L0 + k / E)];
@@ -11807,6 +11824,144 @@ void Qwen4Engine::moe_hot_init(const std::vector<std::string>& layer_sigs) {
     }
     std::fprintf(stderr, "[moe-hot] %s: %llu routed pairs on record; %zu experts warm in VRAM, %zu pre-staging into tier-2 host RAM\n",
                  moe_hot_path_.c_str(), (unsigned long long)moe_hot_->pairs(), n_warm, n_staged);
+}
+
+// Union residency startup: VRAM slots take the head of the fill order, tier 2 the rest. The VRAM fill runs here; the tier-2
+// reads run on background threads while the server starts.
+void Qwen4Engine::moe_union_init(const std::vector<int32_t>& ranked) {
+    const int E = cfg_.num_experts, n_layers = local_layers();
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::vector<int32_t> order = moe_union_order(ranked, n_layers, E);
+    std::vector<uint8_t> in_vram(order.size(), 0), is_ranked(order.size(), 0);
+    for (const int32_t k : ranked) is_ranked[(size_t)k] = 1;
+    std::vector<int32_t> expendable;   // stage keys of speculative residents, coldest first
+    uint64_t min_clock = 0;
+    size_t n_vram = 0;
+    std::vector<uint8_t> init_stage;
+    for (size_t c = 0; c < moe_classes_.size(); ++c) {
+        auto& mc = moe_classes_[c];
+        std::vector<int32_t> keys;
+        for (const int32_t k : order) {
+            const auto& lw = layers_[(size_t)(layer_begin_ + k / E)];
+            if ((size_t)lw.moe_cache_idx == c) keys.push_back(lw.moe_local * E + k % E);
+        }
+        uint64_t mc_clock = 0;
+        std::vector<MoeLoad> loads = mc.res->warm_start(keys, mc_clock);   // coldest first
+        min_clock = std::max(min_clock, mc_clock);
+        std::vector<int32_t> spec;
+        for (const MoeLoad& ld : loads) {
+            const int32_t k = mc.layers[(size_t)(ld.key / E)] * E + ld.key % E;
+            in_vram[(size_t)k] = 1;
+            if (!is_ranked[(size_t)k]) { spec.push_back(ld.key); expendable.push_back(k); }
+        }
+        mc.res->mark_speculative(spec);
+        n_vram += loads.size();
+        std::sort(loads.begin(), loads.end(), [](const MoeLoad& a, const MoeLoad& b) { return a.key < b.key; });
+        if (!moe_tier_) {
+            for (size_t i = 0; i < loads.size(); ++i) {
+                moe_h2d_init_expert(mc, mc.layers[(size_t)(loads[i].key / E)], loads[i].key % E, loads[i].slot, init_stage);
+                if (i % 256 == 255) l0_.sync();   // bound the queued copies
+            }
+            l0_.sync();
+            continue;
+        }
+        const size_t T = exl3_raw_repack_ ? 1u : mc.tensors.size();
+        std::vector<MoeLoad> part;
+        std::vector<int> experts;
+        int chunk = 0;
+        for (size_t i = 0; i < loads.size(); ++chunk) {
+            const int local = loads[i].key / E;
+            part.clear();
+            experts.clear();
+            for (; i < loads.size() && loads[i].key / E == local && (int)part.size() < moe_wave_; ++i) {
+                part.push_back(loads[i]);
+                experts.push_back(loads[i].key % E);
+            }
+            const int layer = mc.layers[(size_t)local], lane = exl3_raw_repack_ ? chunk % exl3_raw_lanes_ : 0;
+            moe_src_buf_.resize(part.size() * T);
+            moe_tier_->prepare_prefill(layer, experts.data(), (int)experts.size(), chunk & 1, moe_src_buf_.data(), moe_io_plan_);
+            moe_tier_->run_prefill_io(moe_io_plan_, 0, (int)experts.size());
+            l0_.sync();   // the previous chunk's copies are done: the next read may reuse its ring half, this one its lane
+            moe_cache_issue_loads(mc, part, false, true, nullptr, moe_src_buf_.data(), lane, /*allow_pack_stage=*/false);
+            if (exl3_raw_repack_) moe_repack_raw_loads(mc, layer, part, lane);
+        }
+        l0_.sync();
+    }
+    moe_clock_ = moe_clock_cur_ = min_clock;   // every real use stamps newer than the warm entries
+    size_t n_ram = 0;
+    if (moe_tier_) {
+        moe_tier_->reset_stats();
+        moe_tier_->enable_backfill(MoeBackfill::kThreads);
+        const auto queue = [&](int32_t k) {
+            const int s = moe_tier_->host().take_free_unpinned(UINT64_MAX);
+            if (s < 0) return false;
+            moe_tier_->backfill_queue(k, s);
+            ++n_ram;
+            return true;
+        };
+        bool room = true;
+        for (size_t i = 0; room && i < order.size(); ++i) if (!in_vram[(size_t)order[i]]) room = queue(order[i]);
+        // Spare slots: the residents VRAM gives up first, so their eviction leaves no hole.
+        for (size_t i = 0; room && i < expendable.size(); ++i) room = queue(expendable[i]);
+    }
+    moe_stats_.reset();
+    const size_t held = moe_tier_ ? std::min(order.size(), n_vram + n_ram) : order.size();
+    moe_ext_->union_covers = held == order.size();
+    std::fprintf(stderr, "[moe-union] %zu experts in VRAM after %.1f s (%zu speculative), %zu queued into tier-2 RAM: %zu of %zu experts off NVMe (rollback: XE_MOE_UNION=0)\n",
+                 n_vram, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), expendable.size(), n_ram, held, order.size());
+}
+
+// Gives tier-2 duplicates to holes. Runs once per decode step and once per prefill layer, after the router wait (every
+// earlier copy has retired) and before that layer is planned. Prefill leaves NVMe idle and evicts far more than decode.
+void Qwen4Engine::moe_union_tick(bool prefill) {
+    if (!moe_ext_->union_on || !moe_tier_ || moe_canary_base_ >= 0) return;
+    moe_tier_->backfill_commit();
+    // With full coverage demand reads are rare, so holes close at full speed. Otherwise decode keeps NVMe for its misses.
+    const bool fast = prefill || moe_ext_->union_covers;
+    const int kMaxMoves = fast ? 128 : 16;
+    moe_tier_->backfill()->set_max_running(fast ? MoeBackfill::kThreads : 1);
+    uint64_t ev = 0;
+    for (const auto& mc : moe_classes_) ev += mc.res->evictions();
+    if (ev == moe_ext_->union_evictions_seen || moe_tier_->backfill()->in_flight() >= (size_t)kMaxMoves) return;
+    const auto res = [&](int l) -> std::pair<const MoeResidency&, int> {
+        const auto& lw = layers_[(size_t)(layer_begin_ + l)];
+        return {*moe_classes_[(size_t)lw.moe_cache_idx].res, lw.moe_local};
+    };
+    const int E = cfg_.num_experts;
+    const auto moves = moe_union_plan(local_layers(), E, moe_tier_->host().unheld_free(), kMaxMoves,
+        [&](int l, int e) { const auto [r, ml] = res(l); return r.resident(ml, e); },
+        [&](int l, int e) { return moe_tier_->host().lookup(l * E + e) >= 0; },
+        [&](int k) { return moe_tier_->backfill()->pending(k); },
+        [&](int l, int e) { const auto [r, ml] = res(l); return (int)r.hit_freq(ml, e); });
+    if ((int)moves.size() < kMaxMoves) moe_ext_->union_evictions_seen = ev;   // nothing left to do until VRAM evicts again
+    for (const auto& m : moves) {
+        const int s = m.drop >= 0 ? moe_tier_->backfill_release_slot(m.drop) : moe_tier_->host().take_free_unpinned(moe_tier_->epoch());
+        if (s >= 0) moe_tier_->backfill_queue(m.fill, s);
+    }
+}
+
+// Prefill admission only takes free tier-2 slots, and union residency leaves none. Free this layer's tier-2 entries that
+// the chunk does not route (VRAM duplicates, then the coldest) for the routed experts VRAM will not keep.
+void Qwen4Engine::moe_union_make_room(int layer, const MoePrefillPlan& plan) {
+    if (!moe_ext_->union_on || !moe_tier_ || moe_canary_base_ >= 0) return;
+    moe_tier_->backfill_commit();
+    const int E = cfg_.num_experts;
+    const auto& lw = layers_[(size_t)(layer_begin_ + layer)];
+    const auto& r = *moe_classes_[(size_t)lw.moe_cache_idx].res;
+    std::vector<uint8_t> routed((size_t)E, 0);
+    int want = 0;
+    for (const auto& w : plan.waves)
+        for (const int e : w.experts) {
+            routed[(size_t)e] = 1;
+            want += !r.resident(lw.moe_local, e) && moe_tier_->host().lookup(layer * E + e) < 0;
+        }
+    if (want == 0) return;
+    std::vector<std::pair<int, int>> cand;   // (frequency, -1 for a duplicate; expert)
+    for (int e = 0; e < E; ++e)
+        if (!routed[(size_t)e] && moe_tier_->host().lookup(layer * E + e) >= 0)
+            cand.push_back({r.resident(lw.moe_local, e) ? -1 : (int)r.hit_freq(lw.moe_local, e), e});
+    std::sort(cand.begin(), cand.end());
+    for (size_t i = 0; i < cand.size() && want > 0; ++i) want -= moe_tier_->backfill_release_slot(layer * E + cand[i].second) >= 0;
 }
 
 void Qwen4Engine::moe_hot_save(const char* when) noexcept {
@@ -12106,8 +12261,9 @@ void Qwen4Engine::moe_cache_issue_decode_loads(MoeClass& mc, const std::vector<M
 
     const size_t t_stride = exl3_raw_repack_ ? 1u : mc.tensors.size();
     moe_src_buf_.resize(loads.size() * t_stride);
+    moe_tier_->backfill_settle(layer, experts.data(), (int)experts.size());
     moe_tier_->prepare_decode_ex(layer, experts.data(), (int)experts.size(), moe_src_buf_.data(), moe_io_plan_,
-                                 /*count_hits=*/!moe_step_is_verify_, excl, in_l1);
+                                 /*count_hits=*/!moe_step_is_verify_, excl || moe_ext_->union_on, in_l1);
     TierDrainGuard drain_guard{*moe_tier_};
 
     if ((exl3_raw_repack_ || exl3_pack_coalesce_) && loads.size() > (size_t)exl3_raw_stage_slots_) {
@@ -12356,6 +12512,7 @@ void Qwen4Engine::moe_cache_stage_prefill_wave(MoeClass& mc, int layer, const st
     }
     const size_t t_stride = exl3_raw_repack_ ? 1u : mc.tensors.size();
     moe_src_buf_.resize(loads.size() * t_stride);
+    moe_tier_->backfill_settle(layer, experts.data(), (int)experts.size());
     moe_tier_->prepare_prefill(layer, experts.data(), (int)loads.size(), wave_idx & 1, moe_src_buf_.data(), moe_io_plan_,
                                admit_w.empty() ? nullptr : admit_w.data());
     TierDrainGuard drain_guard{*moe_tier_};
@@ -12698,6 +12855,15 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
         moe_ext_->pre_cold_pred.record_route(lw.moe_layer, h_topk_ids_, P);
     }
 
+    if (lw.moe_layer == 0) {
+        try {
+            moe_union_tick(/*prefill=*/false);
+        } catch (...) {
+            moe_cache_rollback_on_error();
+            throw;
+        }
+    }
+
     MoeDecodePlan plan;
     std::array<uint8_t, MoeDecodePlan::kMaxPairs> skip_pair{};
     bool used_cpu_cold = false;
@@ -12970,6 +13136,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
         }
         plan.n_hits = (int)plan.waves[0].experts.size();
     } else {
+        moe_union_tick(/*prefill=*/true);
         plan = mc.res->plan_prefill(lw.moe_local, h_topk_ids_, P, top_k, moe_clock_cur_);
     }
     moe_stats_.pre_hits.fetch_add((uint64_t)plan.n_hits, std::memory_order_relaxed);
@@ -12979,6 +13146,7 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     static const bool no_t2_prefill_warm = (env_switch("XE_NO_TIER2_PREFILL_WARM", false));
     std::vector<uint8_t> warm_admit;
     if (moe_tier_ != nullptr && !no_t2_prefill_warm) {
+        moe_union_make_room(lw.moe_layer, plan);
         const int fair_cap = std::max(1, moe_tier_->host_slots() / local_layers());
         const int budget = std::min(moe_tier_->free_slots(), std::max(0, fair_cap - moe_tier_->layer_resident(lw.moe_layer)));
         if (budget > 0) {
@@ -13330,6 +13498,7 @@ void Qwen4Engine::moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int 
         }
         plan.n_hits = (int)plan.waves[0].experts.size();
     } else {
+        moe_union_tick(/*prefill=*/true);
         plan = mc.res->plan_prefill(lw.moe_local, h_topk_ids_, P, top_k, moe_clock_cur_);
     }
     moe_stats_.pre_hits.fetch_add((uint64_t)plan.n_hits, std::memory_order_relaxed);
@@ -13339,6 +13508,7 @@ void Qwen4Engine::moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int 
     static const bool no_t2_prefill_warm = (env_switch("XE_NO_TIER2_PREFILL_WARM", false));
     std::vector<uint8_t> warm_admit;
     if (moe_tier_ != nullptr && !no_t2_prefill_warm) {
+        moe_union_make_room(lw.moe_layer, plan);
         const int fair_cap = std::max(1, moe_tier_->host_slots() / local_layers());
         const int budget = std::min(moe_tier_->free_slots(), std::max(0, fair_cap - moe_tier_->layer_resident(lw.moe_layer)));
         if (budget > 0) {
@@ -14228,6 +14398,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         }
                         plan.n_hits = (int)plan.waves[0].experts.size();
                     } else {
+                        moe_union_tick(/*prefill=*/true);
                         plan = mc.res->plan_prefill(lw.moe_local, h_lm_topk, P_pairs, top_k, moe_clock_cur_);
                     }
                     moe_stats_.pre_hits.fetch_add((uint64_t)plan.n_hits, std::memory_order_relaxed);
@@ -14238,6 +14409,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     static const bool no_t2_prefill_warm = (env_switch("XE_NO_TIER2_PREFILL_WARM", false));
                     std::vector<uint8_t> warm_admit;
                     if (moe_tier_ != nullptr && !no_t2_prefill_warm) {
+                        moe_union_make_room(lw.moe_layer, plan);
                         const int fair_cap = std::max(1, moe_tier_->host_slots() / local_layers());
                         const int budget = std::min(moe_tier_->free_slots(), std::max(0, fair_cap - moe_tier_->layer_resident(lw.moe_layer)));
                         if (budget > 0) {
