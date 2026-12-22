@@ -22,6 +22,16 @@
 - **Every Battlemage card (`10–32 GB` VRAM) and `16 GB` RAM PCs:** streams cold MoE experts (`VRAM -> RAM -> O_DIRECT NVMe`), supports `9.54 GiB` `LM4` PLE tables, fits `1M` single-card context (`k8v4` / `int4`), and scales across GPUs (`--tp 2`, `--pp auto`, `--ep 2`).
 - **Quality-first serving:** exposes OpenAI Chat, Anthropic Messages (`/v1/messages`), and OpenAI Responses (`/v1/responses`) APIs with lossless speculative decoding (`ndiff = 0`) and real model-card sampling benchmarks (`T > 0`).
 
+## What Sets `xe-serve` Apart
+
+| Dimension | Typical GPU / Local Serving Stacks | `xe-serve` |
+|---|---|---|
+| **Weights & Quants** | Proprietary offline bakes, engine-locked repacks, or multi-100 GB prep pipelines | **Standard public Hugging Face weights** — native zero-conversion **EXL3 (`mul1`)**, MXFP4, FP8, INT4 QAT, and BF16 |
+| **Toolchain & Kernels** | Multi-GB oneAPI / SYCL / PyTorch runtimes, JIT stalls, or unverified register spills | **Pure C++20 + Level-Zero** with a SHA-256-verified **`0 B`-spill AOT pack** (`bmg_g21`, `bmg_g31`, zero-FP64 SPIR-V) |
+| **Speculative Decoding** | Approximate drafting or greedy-only speedups that can drift from the base model | **Bit-exact lossless drafting (`ndiff = 0`, `drafts > 0` verified)** across MTP, DFlash-2, Glimpse, and SoloSpec |
+| **Benchmarks & Quality** | Deterministic `T=0` speed headlines, short-prompt cherries, or unmeasured quant drift | **Real model-card sampling (`T > 0`, `n=3` medians)** across `4K -> 256K+` (never greedy speed headlines), multi-domain **KL vs BF16**, **NIAH recall**, and 200+ CI/sanitizer suites |
+| **Hardware & Context** | VRAM-only limits (`32 GB`-only assumptions or `128K` context caps) | **Full `10–32 GB` Arc + `16 GB` RAM coverage** via 3-tier `VRAM -> RAM -> NVMe` MoE, zero-copy paged KV, `1M` single-card context, and `--tp 2` / `--pp auto` |
+
 > **When to use Cascadia instead:** if you run Windows, multi-PC LAN clusters, or Intel AI PCs (Panther Lake, Lunar Lake, or Arrow Lake iGPU/NPU), use **[Cascadia](https://github.com/labscommunity/cascadia)** (Apache-2.0) or **[Cascadia Enterprise](https://cascadia.to)**. See [`docs/CASCADIA.md`](docs/CASCADIA.md).
 
 ---
