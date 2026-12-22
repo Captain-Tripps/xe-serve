@@ -605,13 +605,14 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
             total_drafted += k;
             if (k > 0) spec_rounds += 1;
             total_accepted += n_acc;
+            bool mid_span_stop = false;
             for (int i = 0; i < n_acc && (int)gen.size() < max_tokens; ++i) {
                 int t = tree.tokens[1 + i];
                 gen.push_back(t);
                 gpu_filter_plan.push_generated(t);
                 if (drafter) drafter->ingest(&t, 1);
                 emit_token_if_cb(io, t, hit_eos, is_eos(t), stop_on_eos);
-                if (hit_eos) break;
+                if (hit_eos) { mid_span_stop = true; break; }
             }
             if (!hit_eos && (int)gen.size() < max_tokens) {
                 gen.push_back(bonus);
@@ -620,9 +621,13 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
                 emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
             }
             if (live) {
-                live->note_kv_write(pos + 1 + k);
-                live->tokens.push_back(cur_tok);
-                for (int i = 0; i < n_acc; ++i) live->tokens.push_back(tree.tokens[1 + i]);
+                if (mid_span_stop) {
+                    live->clear();
+                } else {
+                    live->note_kv_write(pos + 1 + k);
+                    live->tokens.push_back(cur_tok);
+                    for (int i = 0; i < n_acc; ++i) live->tokens.push_back(tree.tokens[1 + i]);
+                }
             }
             pos += 1 + n_acc;
             cur_tok = bonus;
@@ -906,14 +911,17 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
             live->tokens.push_back(cur_tok);
             for (int i = 0; i < n_acc; ++i) live->tokens.push_back(drafts[i]);
         }
+        bool mid_span_stop = false;
         for (int i = 0; i < n_acc && !hit_eos && (int)gen.size() < max_tokens; ++i) {
             gen.push_back(drafts[i]);
             emit_token_if_cb(io, drafts[i], hit_eos, is_eos(drafts[i]), stop_on_eos);
+            if (hit_eos) { mid_span_stop = true; break; }
         }
         if (!hit_eos && (int)gen.size() < max_tokens) {
             gen.push_back(bonus);
             emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
         }
+        if (live && mid_span_stop) live->clear();
         pos += 1 + n_acc;
         cur_tok = bonus;
     }
@@ -1110,6 +1118,7 @@ static int run_llama_session(SerialEngine& engine,
     int total_accepted = 0;
     int nucleus_fallbacks = 0;  // GPU top-64 steps whose top-p nucleus needed the full logits
     bool hit_eos = false;
+    bool mid_span_stop = false;
     emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos, sampler.logprobs(sp));
 
     auto t_dec0 = std::chrono::steady_clock::now();
@@ -1156,7 +1165,7 @@ static int run_llama_session(SerialEngine& engine,
                 gpu_filter_plan.push_generated(t);
                 if (drafter) drafter->ingest(&t, 1);
                 emit_token_if_cb(io, t, hit_eos, is_eos(t), stop_on_eos);
-                if (hit_eos) break;
+                if (hit_eos) { mid_span_stop = true; break; }
             }
             if (!hit_eos && (int)gen.size() < max_tokens) {
                 gen.push_back(bonus);
@@ -1166,9 +1175,13 @@ static int run_llama_session(SerialEngine& engine,
             }
             pos += 1 + n_acc;
             if (live) {
-                live->tokens.push_back(cur_tok);
-                for (int i = 0; i < n_acc; ++i) live->tokens.push_back(tree.tokens[1 + i]);
-                live->note_kv_write(pos + k - n_acc);
+                if (mid_span_stop) {
+                    live->clear();
+                } else {
+                    live->tokens.push_back(cur_tok);
+                    for (int i = 0; i < n_acc; ++i) live->tokens.push_back(tree.tokens[1 + i]);
+                    live->note_kv_write(pos + k - n_acc);
+                }
             }
             cur_tok = bonus;
         } else {
@@ -1238,7 +1251,7 @@ static int run_llama_session(SerialEngine& engine,
     const xe2::core::XeSessionTiming timing{n_prompt, cached_tokens, (int)gen.size(), prefill_ms, dec_ms, false};
 
     if constexpr (is_nemotron_h) {
-        if (nh_pc) {
+        if (nh_pc && !mid_span_stop && !io.should_abort()) {
             if (engine.next_pos() != pos) throw std::logic_error("NemotronH prefix cache: completed position mismatch");
             std::vector<int> consumed(prompt.begin(), prompt.end());
             if (!gen.empty()) consumed.insert(consumed.end(), gen.begin(), gen.end() - 1); // final token is not yet an input row
@@ -1416,6 +1429,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     std::vector<int> accept_hist((size_t)k_max + 1, 0);
     const auto t_dec0 = now();
     xe2::SpecAdaptiveBackoff spec_backoff;
+    bool mid_span_stop = false;
     while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
         const int k_cap = xe2::nemotron_h_dflash_round_k(k_max, max_tokens, (int)gen.size(), engine.max_seq_, pos);
         const bool bo_blocked = (k_cap > 0 && spec_backoff.blocked());
@@ -1462,6 +1476,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
         for (int i = 0; i < n_acc && !hit_eos && (int)gen.size() < max_tokens; ++i) {
             gen.push_back(drafts[(size_t)i]);
             emit_token_if_cb(io, drafts[(size_t)i], hit_eos, is_eos(drafts[(size_t)i]), stop_on_eos);
+            if (hit_eos) { mid_span_stop = true; break; }
         }
         if (!hit_eos && (int)gen.size() < max_tokens) {
             gen.push_back(bonus);
@@ -1473,7 +1488,7 @@ static int run_nemotron_h_dflash_session(xe2::NemotronHEngine& engine,
     const double dec_ms = ms_since(t_dec0);
     const xe2::core::XeSessionTiming timing{n_prompt, cached_tokens, (int)gen.size(), prefill_ms, dec_ms, false};
     const int gen_after_first = timing.gen_after_first();
-    if (nh_pc) {
+    if (nh_pc && !mid_span_stop && !io.should_abort()) {
         if (engine.next_pos() != pos) throw std::logic_error("NemotronH prefix cache: completed position mismatch");
         if (drafter.ctx_pos() != pos) throw std::logic_error("NemotronH prefix cache: the drafter context does not end at the target position");
         std::vector<int> consumed(prompt.begin(), prompt.end());
