@@ -305,7 +305,7 @@ private:
         std::unordered_map<int, std::shared_ptr<const ForcedSummary>> forced_summaries;
     };
 
-    int any_, string_, number_, integer_, generic_object_, generic_array_, ws_;
+    int any_, string_, number_, integer_, generic_object_, generic_array_, ws_, sp_;
     int initial_state_ = 0;
     std::array<int, 256> chars_{};
     std::map<const JsonVal*, int> compiled_;
@@ -340,7 +340,7 @@ private:
     int with_space(int value) { return node({{ws_, value}}); }
     int list(int item, int close) {
         const int tail = node();
-        rules[tail] = {{ws_, close}, {ws_, ch(','), ws_, item, tail}};
+        rules[tail] = {{ws_, close}, {sp_, ch(','), ws_, item, tail}};
         return node({{ws_, close}, {ws_, item, tail}});
     }
     int compile(const JsonVal& spec);
@@ -361,13 +361,17 @@ JsonGrammar::JsonGrammar(JsonVal s, bool object) : schema(std::move(s)), object_
     // Bounded JSON whitespace (#297): allows compact JSON (""), a single inline space (" "),
     // or a newline (\n / \r\n) followed by up to 16 spaces/tabs for pretty-printed output.
     // Prevents unbounded ws* self-loops under response_format: json_schema.
+    // That full class (ws_) is used after '{' '[' ',' and before '}' ']', where pretty-printers break
+    // lines. Around ':' and before ',' only "" or " " is allowed (sp_): each bounded whitespace position
+    // adds DFA states, and with the full class at all five positions of a member a pretty-printed
+    // document under a ~130-property schema ran into the state cap in intern_locked().
     const int sp = ch(' ');
-    const int opt_sp = node({{}, {sp}});
+    sp_ = node({{}, {sp}});
     const int indent_ch = term({{9, 9}, {32, 32}});
     int indent = node({{}});
     for (int i = 0; i < 16; ++i) indent = node({{}, {indent_ch, indent}});
     const int nl = node({{ch('\n')}, {ch('\r'), ch('\n')}});
-    ws_ = node({{}, {sp}, {opt_sp, nl, indent}});
+    ws_ = node({{}, {sp}, {sp_, nl, indent}});
     const int hex = term({{'0', '9'}, {'a', 'f'}, {'A', 'F'}});
     const int cont = term({{0x80, 0xbf}});
     string_plain = term({{32, 33}, {35, 91}, {93, 127}});
@@ -396,7 +400,7 @@ JsonGrammar::JsonGrammar(JsonVal s, bool object) : schema(std::move(s)), object_
     number_ = node({{integer_, frac, exp}});
 
     any_ = node();
-    int member = node({{string_, ws_, ch(':'), ws_, any_}});
+    int member = node({{string_, sp_, ch(':'), sp_, any_}});
     generic_object_ = node({{ch('{'), list(member, ch('}'))}});
     generic_array_ = node({{ch('['), list(any_, ch(']'))}});
     rules[any_] = {{generic_object_}, {generic_array_}, {string_}, {number_},
@@ -446,10 +450,10 @@ int JsonGrammar::compile_type(std::string_view type, const JsonVal& spec) {
     int nonempty = empty;
     if (!additional || additional->type != JsonVal::Bool || additional->b) {
         const int val = additional ? compile(*additional) : any_;
-        const int member = node({{string_, ws_, ch(':'), ws_, val}});
+        const int member = node({{string_, sp_, ch(':'), sp_, val}});
         empty = list(member, ch('}'));
         nonempty = node();
-        rules[nonempty] = {{ws_, ch('}')}, {ws_, ch(','), ws_, member, nonempty}};
+        rules[nonempty] = {{ws_, ch('}')}, {sp_, ch(','), ws_, member, nonempty}};
     }
     std::map<std::string, const JsonVal*> keys;
     if (spec.has("properties"))
@@ -464,9 +468,9 @@ int JsonGrammar::compile_type(std::string_view type, const JsonVal& spec) {
     for (auto it = keys.rbegin(); it != keys.rend(); ++it) {
         const auto& [key, sub] = *it;
         const int value = sub ? compile(*sub) : any_;
-        int member = node({{literal(json_escape(key)), ws_, ch(':'), ws_, value, nonempty}});
+        int member = node({{literal(json_escape(key)), sp_, ch(':'), sp_, value, nonempty}});
         Rules first_rules{{ws_, member}};
-        Rules next_rules{{ws_, ch(','), ws_, member}};
+        Rules next_rules{{sp_, ch(','), ws_, member}};
         if (!required.contains(key)) {
             first_rules.push_back({empty});
             next_rules.push_back({nonempty});
@@ -603,7 +607,9 @@ int JsonGrammar::intern_locked(Stacks pending_stacks) const {
     Stacks normalized(ready.begin(), ready.end());
     const auto existing = state_ids_.find(normalized);
     if (existing != state_ids_.end()) return existing->second;
-    if (dfa_.size() >= 8192) bad_schema("too many grammar states");
+    // 20480 (8192 before whitespace was bounded): pretty-printed output takes about 2x the states it
+    // did with unbounded ws*, and this keeps a ~400-property schema within the cap.
+    if (dfa_.size() >= 20480) bad_schema("too many grammar states");
     const int id = (int)dfa_.size();
     state_ids_.emplace(normalized, id);
     dfa_.emplace_back(std::move(normalized));
