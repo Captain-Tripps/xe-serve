@@ -348,7 +348,7 @@ public:
     void* alloc_host_cached(size_t bytes, size_t align = 64);
     void* alloc_host_wc(size_t bytes, size_t align = 64);
     void free_host(void* ptr);
-    void free_device(void* ptr, size_t bytes);   // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
+    void free_device(void* ptr, size_t bytes = 0); // returns a device allocation (and its bytes in alloc_device_bytes_) made by alloc_device*
     void* alloc_imported_host(size_t bytes);
     void  free_imported_host(void* ptr, size_t bytes = 0);
 
@@ -431,6 +431,8 @@ public:
     bool arg_cache_enabled_ = !env_flag_on("XE_L0_NO_ARG_CACHE");
     uint64_t arg_cache_hits_ = 0;
     uint64_t arg_cache_misses_ = 0;
+    void clear_dispatch_cache() noexcept { kernel_dispatch_cache_.clear(); }
+    size_t dispatch_cache_size() const noexcept { return kernel_dispatch_cache_.size(); }
     std::optional<HostScope> record_phase_; // XE_SERVE_HOST_PROFILE "record", open from begin_record* to the end
     // Drops a recording that failed: later appends go to the immediate list again.
     void abort_record() noexcept { active_cl_ = cmdlist_; record_phase_.reset(); }

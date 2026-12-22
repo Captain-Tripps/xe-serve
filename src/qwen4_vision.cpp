@@ -1016,7 +1016,10 @@ Qwen4VisionEncoder::Qwen4VisionEncoder(L0Runtime& l0,
 }
 
 Qwen4VisionEncoder::~Qwen4VisionEncoder() {
-    free_scratch();
+    try {
+        free_scratch();
+    } catch (...) {
+    }
     destroy_bcs_events();
     free_host_weights();
 }
@@ -1115,16 +1118,17 @@ void Qwen4VisionEncoder::account_transient() {
 }
 
 void Qwen4VisionEncoder::free_scratch() {
-    for (void* p : scratch_allocs_) {
-        if (p) zeMemFree(l0_.context_, p);
-    }
-    scratch_allocs_.clear();
+    std::vector<void*> allocs;
+    allocs.swap(scratch_allocs_);
     scratch_cap_patches_ = 0;
     scratch_bytes_ = 0;
     d_hidden_ = d_norm_ = d_qkv_ = nullptr;
     d_q_ = d_k_ = d_v_ = d_mlp_mid_ = nullptr;
     d_scores_ = d_probs_ = d_reciprocals_ = nullptr;
     account_transient();
+    for (void* p : allocs) {
+        if (p) l0_.free_device(p);
+    }
 }
 
 // One tracked allocation plus its copy. The sync returns when the copy has landed, so the table outlives the DMA
@@ -1198,31 +1202,35 @@ void Qwen4VisionEncoder::release_transient() {
 
 void Qwen4VisionEncoder::ensure_scratch(int n_patches) {
     if (n_patches <= scratch_cap_patches_) return;
-    l0_.sync();
-    free_scratch();
+    if (!scratch_allocs_.empty()) free_scratch();
     const vision::ScratchPlan plan = vision::plan_scratch(cfg_, n_patches);
     const int cap = plan.cap;
 
     auto alloc_s = [&](size_t bytes) -> void* {
-        ze_device_mem_alloc_desc_t desc{ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC, nullptr, 0, 0};
-        void* ptr = nullptr;
-        ze_check(zeMemAllocDevice(l0_.context_, &desc, bytes, 64, l0_.device_, &ptr),
-                 "zeMemAllocDevice(vision_scratch)");
+        void* ptr = l0_.alloc_device(bytes, 64);
         scratch_allocs_.push_back(ptr);
         scratch_bytes_ += bytes;
         return ptr;
     };
 
-    d_hidden_     = alloc_s(plan.hidden);
-    d_norm_       = alloc_s(plan.norm);
-    d_qkv_        = alloc_s(plan.qkv);
-    d_q_          = alloc_s(plan.q);
-    d_k_          = alloc_s(plan.k);
-    d_v_          = alloc_s(plan.v);
-    d_mlp_mid_    = alloc_s(plan.mlp_mid);
-    d_scores_     = alloc_s(plan.scores);
-    d_probs_      = alloc_s(plan.probs);
-    d_reciprocals_ = alloc_s(plan.reciprocals);
+    try {
+        d_hidden_      = alloc_s(plan.hidden);
+        d_norm_        = alloc_s(plan.norm);
+        d_qkv_         = alloc_s(plan.qkv);
+        d_q_           = alloc_s(plan.q);
+        d_k_           = alloc_s(plan.k);
+        d_v_           = alloc_s(plan.v);
+        d_mlp_mid_     = alloc_s(plan.mlp_mid);
+        d_scores_      = alloc_s(plan.scores);
+        d_probs_       = alloc_s(plan.probs);
+        d_reciprocals_ = alloc_s(plan.reciprocals);
+    } catch (...) {
+        try {
+            free_scratch();
+        } catch (...) {
+        }
+        throw;
+    }
     scratch_cap_patches_ = cap;
     account_transient();
 }

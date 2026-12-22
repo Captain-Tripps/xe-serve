@@ -322,6 +322,7 @@ SUITES = [
         opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"], flags=CPU_ONLY + PTHREAD),
     cpp("test_cpu_cache_info_cpu"),
     cpp("test_l0_arg_cache_cpu"),
+    cpp("test_l0_dispatch_cache_invalidation_cpu"),
     cpp("test_pd_http_bridge_cpu", flags=PTHREAD),
     cpp("test_dsv41_m_invariance_cpu"),
     cpp("test_dsv41_multislot_cpu",
