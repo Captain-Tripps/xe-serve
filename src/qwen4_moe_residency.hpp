@@ -29,6 +29,8 @@
 // engine makes the copy engine wait for that wave's completion event before it copies.
 #pragma once
 
+#include "qwen4_moe_residency_policy.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -38,81 +40,6 @@
 #include <vector>
 
 namespace xe2 {
-
-struct MoeLoad {
-    int32_t key = -1;   // layer * E + expert
-    int32_t slot = -1;
-    int32_t evicted_key = -1;   // previous resident displaced from `slot`, or -1 if slot was free/probation
-};
-
-struct MoeWave {
-    std::vector<int32_t> experts;  // experts the wave's tiles read (expert id within the layer), in tile order
-    std::vector<int32_t> slots;    // slots[i] holds experts[i] when the wave runs
-    std::vector<MoeLoad> loads;    // empty for wave 0 (hits)
-    int fence = -1;                // the copy engine waits for wave `fence` to finish before these loads; always < wave index
-};
-
-struct MoeDecodePlan {
-    static constexpr int kMaxPairs = 128; // matches Q4_GRP_PAIRS_MAX (M=8 * top_k=16)
-    int32_t slot_ids[kMaxPairs];   // slot per routed pair, in router order
-    int n_pairs = 0;
-    int n_distinct = 0;            // distinct experts of this step
-    std::vector<MoeLoad> loads;    // misses, in the order they were assigned (ascending last-use token)
-};
-
-struct MoePrefillPlan {
-    std::vector<MoeWave> waves;    // waves[0] = hits (may be empty), waves[1..] = loads
-    int n_hits = 0, n_misses = 0;  // distinct experts of the chunk: resident vs loaded
-};
-
-struct MoeResidencyStats {
-    uint64_t dec_hits = 0, dec_misses = 0;       // distinct (layer, step, expert) lookups
-    uint64_t pre_hits = 0, pre_misses = 0;       // distinct (layer, chunk, expert) lookups
-    uint64_t pre_calls = 0, pre_waves = 0;
-    uint64_t cross_layer_evictions_prefill = 0;  // slots taken from another layer to refill the float / grow a layer to quota
-    uint64_t float_refills = 0;                  // prefill plans that had to refill the float
-    int min_float_at_plan = INT32_MAX;           // smallest free-slot count right after the float refill of any prefill plan
-    // Zero-Belady prefill tail-streaming (XE_QWEN4_PREFILL_STREAM=1, dedicated probation window):
-    uint64_t pre_streamed = 0;                   // prefill misses streamed through a probation slot (zero persistent evictions)
-    uint64_t pre_same_slot = 0;                  // prefill misses that recycled a same-plan persistent stream slot (fenced)
-    uint64_t pre_warm_evicted = 0;               // prefill misses that had to replace a warm resident (fallback when the window is exhausted)
-    uint64_t pre_tail_kept = 0;                  // persistent stream slots left resident at the end of a chunk (tail of the prompt)
-    // Decode / verify LFU victim gate + probation streaming:
-    uint64_t dec_free_promotions = 0;            // decode misses promoted into a genuinely free persistent slot
-    uint64_t dec_lfu_evictions = 0;              // decode misses promoted through the LFU victim gate
-    uint64_t dec_streamed = 0;                   // decode/verify misses streamed into a probation slot (no persistent resident evicted)
-};
-
-// XE_QWEN4_PREFILL_STREAM: whole number in [0, 1]; unset/empty is 1. Fails closed on anything else.
-inline bool qwen4_parse_prefill_stream(const char* value) {
-    if (value == nullptr || *value == '\0') return true;
-    if (value[0] == '0' && value[1] == '\0') return false;
-    if (value[0] == '1' && value[1] == '\0') return true;
-    throw std::runtime_error(std::string("Fail-closed: XE_QWEN4_PREFILL_STREAM must be 0 or 1 (got '") + value + "')");
-}
-
-// XE_NO_PREFILL_FREQ_RESIDENCY: unset/empty/0 enables frequency-guided prefill residency; 1 rolls back.
-inline bool qwen4_parse_prefill_freq_residency(const char* v) {
-    if (!v || !*v || (v[0] == '0' && !v[1])) return true;
-    if (v[0] == '1' && !v[1]) return false;
-    throw std::runtime_error(std::string("Fail-closed: XE_NO_PREFILL_FREQ_RESIDENCY must be 0 or 1 (got '") + v + "')");
-}
-
-// Probation (tail-streaming) slots carved from a class slab sized S. Two banks of at most W slots let every prefill
-// miss wave run in its parity bank and reuse the same slots two waves later with a fence; decode/verify streams
-// low-frequency misses through the same window without evicting a persistent resident. Never takes the pool below
-// the policy minimum, and wedges at most 1/16 of the slab (slack/8 when tighter).
-inline constexpr int kQwen4ProbSlotsMax = 128;
-inline int qwen4_prob_slots(int L, int S, int W, bool global, bool enable) {
-    if (!enable || S <= 0) return 0;
-    const int F = 2 * W;
-    const int min_S = global ? (64 + F + 64) : (64 * L + F);
-    if (S <= min_S) return 0;
-    const int slack = S - min_S;
-    const int want = std::min(kQwen4ProbSlotsMax, 2 * W);
-    const int p = std::min(want, std::min(slack / 8, S / 16));
-    return std::max(0, p);
-}
 
 class MoeResidency {
 public:
@@ -300,6 +227,22 @@ public:
         return loads;
     }
 
+    // Speculative residents (union residency): valid but never routed. They count as hits, and a miss may take their slot
+    // as if it were free: nothing on the device has read one. `keys` come most-expendable first; each must be resident.
+    void mark_speculative(std::span<const int32_t> keys) {
+        spec_.assign((size_t)S_, 0);
+        spec_stack_.assign((size_t)L_, {});
+        for (size_t i = keys.size(); i-- > 0;) {
+            const int s = slot_of_.at((size_t)keys[i]);
+            if (s < 0) throw std::invalid_argument("MoeResidency::mark_speculative: key " + std::to_string(keys[i]) + " is not resident");
+            spec_[s] = 1;
+            spec_stack_[(size_t)(keys[i] / E_)].push_back(s);
+        }
+        n_spec_ = (int)keys.size();
+    }
+    int speculative() const { return n_spec_; }
+    uint64_t evictions() const { return evictions_; }
+
     // Restore the pristine post-construction state after a device or host-I/O error. Statistics are cumulative and intentionally retained.
     void reset() {
         std::fill(slot_of_.begin(), slot_of_.end(), -1);
@@ -339,6 +282,10 @@ public:
         std::fill(call_slot_epoch_.begin(), call_slot_epoch_.end(), 0);
         std::fill(prob_last_wave_.begin(), prob_last_wave_.end(), -1);
         stream_slots_.clear();
+        spec_.clear();
+        spec_stack_.clear();
+        n_spec_ = 0;
+        ++evictions_;
     }
     int owned(int layer) const { return owned_[layer]; }
     int slot_of(int layer, int expert) const { return slot_of_[(size_t)layer * E_ + expert]; }
@@ -395,6 +342,7 @@ public:
             const int s = slot_of_[key];
             if (s >= 0) {
                 pin_[s] = epoch_;
+                clear_spec(s);
                 unlink(s);
                 ++stats_.dec_hits;
                 if (rrip_) r_hit(s);
@@ -503,6 +451,7 @@ public:
         touched_.clear();
         for (int e : hits_) {
             const int s = slot_of_[(size_t)layer * E_ + e];
+            clear_spec(s);
             unlink(s);
             ref_wave_[s] = 0;
             ref_epoch_[s] = epoch_;
@@ -563,7 +512,11 @@ public:
                 } else {
                     // (a) a genuinely free persistent slot (never a warm resident): the tail of the chunk ends up
                     //     resident when the layer's quota has room.
-                    if (!free_.empty()) {
+                    //     A speculative resident of this layer is free too, and keeps the layer's share unchanged.
+                    s = take_spec(layer);
+                    if (s >= 0) {
+                        plan_order_.erase(std::find(plan_order_.begin(), plan_order_.end(), s));
+                    } else if (!free_.empty()) {
                         s = free_.back();
                         free_.pop_back();
                     }
@@ -830,10 +783,28 @@ private:
     // A slot leaves its key: it must already be unlinked. Ownership of the layer drops by one.
     void disown(int s) {
         if (rrip_) r_unlink(s);
+        clear_spec(s);
+        ++evictions_;
         const int k = key_of_[s];
         slot_of_[k] = -1;
         key_of_[s] = -1;
         --owned_[k / E_];
+    }
+    void clear_spec(int s) { if (n_spec_ > 0 && spec_[s]) { spec_[s] = 0; --n_spec_; } }
+    // Detaches the most expendable speculative resident of `layer` and returns its slot, or -1.
+    int take_spec(int layer, int32_t* out_evicted = nullptr) {
+        if (n_spec_ == 0) return -1;
+        auto& st = spec_stack_[(size_t)layer];
+        while (!st.empty()) {
+            const int s = st.back();
+            st.pop_back();
+            if (!spec_[s]) continue;   // routed or evicted since it was marked
+            if (out_evicted) *out_evicted = key_of_[s];
+            unlink(s);
+            disown(s);
+            return s;
+        }
+        return -1;
     }
     void assign(int layer, int32_t key, int s) {
         key_of_[s] = key;
@@ -942,9 +913,15 @@ private:
     int decode_miss_slot_lfu(int layer, int32_t key, bool count_hits, bool& streamed, int32_t* out_evicted = nullptr) {
         streamed = false;
         if (out_evicted) *out_evicted = -1;
-        if (!free_.empty()) {
-            const int s = free_.back();
-            free_.pop_back();
+        int sp = take_spec(layer, out_evicted);
+        if (sp < 0 && n_spec_ > 0) {   // this layer has none left: take one from the layer that has the most
+            size_t m = 0;
+            for (size_t i = 1; i < spec_stack_.size(); ++i) if (spec_stack_[i].size() > spec_stack_[m].size()) m = i;
+            sp = take_spec((int)m, out_evicted);
+        }
+        if (sp >= 0 || !free_.empty()) {
+            const int s = sp >= 0 ? sp : free_.back();
+            if (sp < 0) free_.pop_back();
             assign(layer, key, s);
             ++stats_.dec_free_promotions;
             return s;
@@ -1039,6 +1016,10 @@ private:
     int L_, E_, S_, W_, F_ = 0, quota_ = 0;
     std::atomic<int> active_{0};           // slots [0, active_) take persistent keys (active_ == S_ - prob_slots_ without --moe-kv-lend)
     bool global_;
+    std::vector<uint8_t> spec_;                     // 1 = speculative resident (union residency); empty until marked
+    std::vector<std::vector<int32_t>> spec_stack_;  // per layer, most expendable last; entries go stale when spec_ clears
+    int n_spec_ = 0;
+    uint64_t evictions_ = 0;                        // keys that left a slot
     int prob_slots_ = 0;               // probation (tail-streaming) slots [active_, S_) shared across layers
     bool prefill_stream_ = false;      // zero-Belady prefill ordering + end trim + LFU fallback
     bool prefill_freq_residency_ = false; // frequency-first prefill admission + tail trimming (XE_NO_PREFILL_FREQ_RESIDENCY=1 rollback)
