@@ -35,6 +35,7 @@
 #include "llama_model.hpp"
 #include "lfm3_model.hpp"
 #include "lfm3_dflash2.hpp"
+#include "nc_dflash_layout.hpp"
 #include "mem_summary.hpp"
 #include "quickstart_advisor.hpp"
 #include "launcher_catalog.hpp"
@@ -8313,13 +8314,14 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     }
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool want_logits = do_sample || !dump_logits_path.empty();
-    const bool spec_on = (mtp_k > 0) && pipe.has_mtp() &&
+    const bool df = pipe.has_dflash();
+    const bool spec_on = (mtp_k > 0) && (df || pipe.has_mtp()) &&
                          xe2::glm5_spec_request_ok(io.structured != nullptr, (bool)io.thinking_budget, sp.reports_logprobs());
-    const bool want_mtp = spec_on;
+    const bool want_mtp = spec_on && !df;
     xe2::Glm5SpecPlan plan;
     plan.mode = xe2::Glm5SoloMode::Off;
     plan.solo_k = 0;
-    plan.mtp_k = want_mtp ? mtp_k : 0;
+    plan.mtp_k = spec_on ? mtp_k : 0;
 
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits;
@@ -8550,7 +8552,74 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         }
         return picked;
     };
-    if (spec_on) {
+    if (df) pipe.dflash_sampling(sp.temperature, sp.min_p);
+    if (spec_on && df && xe2::env_flag_on("XE_NC_DFLASH_TREE")) {
+        // Draw once from the target at every visited row. A child match
+        // only decides whether the next target logits are already available.
+        // Draft confidence never filters the target's sampling distribution.
+        std::vector<xe2::NemoChonkTopKRow> rows;
+        const bool trace = xe2::env_flag_on("XE_NC_DFLASH_STATS");
+        long long branch_rounds = 0, jumps = 0, peak_root = 0, peak_deep = 0;
+        double draft_ms = 0., verify_ms = 0.;
+        while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
+            if (io.should_abort()) break;
+            const int cap = std::min({mtp_k, max_tokens - (int)gen.size() - 1, max_seq - pos - 1});
+            xe2::NcDFlashTree tree;
+            if (cap > 0) {
+                const auto begin = std::chrono::steady_clock::now();
+                tree = pipe.dflash_plan(tok, pos, cap, true, sp.temperature);
+                if (trace) draft_ms += xe2::core::xe_ms_since(begin);
+            }
+            if (tree.count) {
+                const auto begin = std::chrono::steady_clock::now();
+                pipe.tree_forward(tok, pos, tree, rows);
+                if (trace) {
+                    verify_ms += xe2::core::xe_ms_since(begin);
+                    int widths[16]{};
+                    bool branched = false;
+                    for (int i = 0; i < tree.count; ++i) {
+                        const int parent = tree.parents[i] + 1;
+                        const int n = ++widths[parent];
+                        branched |= n > 1;
+                        auto& peak = parent ? peak_deep : peak_root;
+                        if (n > peak) peak = n;
+                    }
+                    branch_rounds += branched;
+                }
+                ++spec_stats.rounds;
+                spec_stats.drafted += tree.count;
+                spec_stats.verify_rows += tree.count + 1;
+            } else {
+                pipe.forward_topk({tok}, pos, false, rows);
+                ++spec_stats.serial_steps;
+            }
+            int row = 0;
+            for (;;) {
+                const auto& r = rows.at((size_t)row);
+                if (!do_sample) tok = r.idx[0];
+                else if (topk_row_is_exact(r)) tok = sampler.sample_from_topk(r.val, r.idx, r.count, sp);
+                else {
+                    pipe.read_last_logits_row(row, logits);
+                    tok = sampler.sample_one(logits.data(), vocab, sp);
+                }
+                gen.push_back(tok);
+                emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, nullptr);
+                if (hit_eos || (int)gen.size() >= max_tokens || io.should_abort()) break;
+                const int next = tree.child(row, tok);
+                if (next < 0) break;
+                jumps += next > row + 1;
+                row = next;
+                ++spec_stats.accepted;
+            }
+            if (tree.count) pipe.tree_commit(pos, tree, row);
+            else pipe.dflash_commit(pos, 1);
+            pos += 1 + (row ? tree.depths[row - 1] : 0);
+            ++steps;
+        }
+        if (trace) std::fprintf(stderr,
+            "[nc-tree] gen=%zu rounds=%lld branched=%lld noncontiguous=%lld max_root=%lld max_deep=%lld draft_ms=%.3f verify_ms=%.3f\n",
+            gen.size(), spec_stats.rounds, branch_rounds, jumps, peak_root, peak_deep, draft_ms, verify_ms);
+    } else if (spec_on) {
         struct Target {
             xe2::NemoChonkPipeline& p;
             std::vector<int>& kv;
@@ -8575,6 +8644,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             NemoChonkSlotPool::Turn* turn;
             std::function<int(const std::vector<int32_t>&, int, std::vector<int32_t>&)> shared;
             int mtp_propose(const std::vector<int32_t>& hist, int at, int k, std::vector<int32_t>& out) {
+                if (p.has_dflash()) return p.dflash_propose(hist.back(), at, k, out);
                 if (shared_round) return shared(hist, at, out);
                 if (turn && !turn->mtp_allowed()) return 0;
                 return p.mtp_propose(hist, at, k, out);
@@ -8605,6 +8675,23 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             }
             kv_tokens.resize((size_t)at);
             for (int32_t id : t) kv_tokens.push_back((int)id);
+        };
+        // Rejection sampling over the k draft rows, then the bonus row; same order of RNG draws as glm5_spec_decode.
+        auto verify_rows = [&](const int* drafts, int k, int& out_acc, int& out_bonus, auto&& accept, auto&& bonus) {
+            out_acc = 0;
+            for (int d = 0; d < k; ++d) {
+                int repl = 0;
+                if (!accept(d, repl)) {
+                    out_bonus = repl;
+                    return;
+                }
+                if (stop_on_eos && eos_ids.count(drafts[d])) {
+                    out_bonus = drafts[d];
+                    return;
+                }
+                ++out_acc;
+            }
+            out_bonus = bonus();
         };
         if (do_sample) {
             if (gpu_topk_eligible) {
@@ -8655,12 +8742,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                     }
                     kv_tokens.resize((size_t)at);
                     for (int32_t id : t) kv_tokens.push_back((int)id);
-                    out_acc = 0;
-                    out_bonus = 0;
-                    bool rejected = false;
                     std::vector<float> full_row;
-                    for (int d = 0; d < k; ++d) {
-                        int repl = 0;
+                    verify_rows(drafts, k, out_acc, out_bonus, [&](int d, int& repl) {
                         bool ok = false;
                         if (topk_row_is_exact(rows[(size_t)d])) {
                             ok = sampler.verify_draft_token_dist_topk(
@@ -8675,30 +8758,16 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                 full_row.data(), vocab, drafts[d], q_ids[(size_t)d].data(),
                                 q_probs[(size_t)d].data(), (int)q_ids[(size_t)d].size(), sp, repl);
                         }
-                        if (ok) {
-                            if (stop_on_eos && eos_ids.count(drafts[d])) {
-                                out_bonus = drafts[d];
-                                rejected = true;
-                                break;
-                            }
-                            ++out_acc;
-                        } else {
-                            out_bonus = repl;
-                            rejected = true;
-                            break;
-                        }
-                    }
-                    if (!rejected) {
+                        return ok;
+                    }, [&] {
                         if (topk_row_is_exact(rows[(size_t)k])) {
-                            out_bonus = sampler.sample_from_topk(rows[(size_t)k].val, rows[(size_t)k].idx,
-                                                                 rows[(size_t)k].count, sp);
-                        } else {
-                            if (from_shared) full_row.swap(step_output.full[(size_t)k]);
-                            else pipe.read_last_logits_row(k, full_row);
-                            if (full_row.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
-                            out_bonus = sampler.sample_one(full_row.data(), vocab, sp);
+                            return sampler.sample_from_topk(rows[(size_t)k].val, rows[(size_t)k].idx, rows[(size_t)k].count, sp);
                         }
-                    }
+                        if (from_shared) full_row.swap(step_output.full[(size_t)k]);
+                        else pipe.read_last_logits_row(k, full_row);
+                        if (full_row.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
+                        return sampler.sample_one(full_row.data(), vocab, sp);
+                    });
                 };
             } else if (gpu_nucleus) {
                 cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int p, int k_req,
@@ -8706,10 +8775,47 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                            std::vector<std::vector<float>>& q_probs) {
                     if (shared_round) return shared_propose(hist, p, out_d, &q_ids, &q_probs);
                     if (turn && !turn->mtp_allowed()) return 0;
-                    auto sample_fn = [&](const float* row, int v, std::vector<int>& ids, std::vector<float>& probs) {
-                        return sampler.sample_with_probs(row, v, sp, ids, probs);
+                    // Rejection sampling is exact for any proposal distribution as long as q is the one drawn from, so the
+                    // draft samples its compact row; only target rows need the certified nucleus.
+                    auto sample_row = [&](const xe2::NemoChonkTopKRow& row, std::vector<int>& ids, std::vector<float>& probs) {
+                        return sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
                     };
-                    return pipe.mtp_propose_sampled(hist, p, k_req, sample_fn, out_d, q_ids, q_probs);
+                    return pipe.mtp_propose_sampled_topk(hist, p, k_req, sample_row, out_d, q_ids, q_probs);
+                };
+                cfg.verify_dist_fast = [&](const std::vector<int32_t>& t, int at, const int* drafts, int k,
+                                           const std::vector<std::vector<int>>& q_ids,
+                                           const std::vector<std::vector<float>>& q_probs,
+                                           int& out_acc, int& out_bonus) {
+                    std::vector<xe2::NemoChonkTopKRow> rows;
+                    pipe.forward_topk(t, at, true, rows);
+                    kv_tokens.resize((size_t)at);
+                    for (int32_t id : t) kv_tokens.push_back((int)id);
+                    const std::vector<float> temps((size_t)k + 1, sp.temperature);
+                    std::vector<xe2::NemoChonkTop64MassRow> mass((size_t)k + 1);
+                    pipe.read_top64_and_mass_rows(k + 1, temps.data(), mass.data());
+                    std::vector<float> full_row;
+                    verify_rows(drafts, k, out_acc, out_bonus, [&](int d, int& repl) {
+                        const auto& mr = mass[(size_t)d];
+                        const auto& ids = q_ids[(size_t)d];
+                        const auto& probs = q_probs[(size_t)d];
+                        bool ok = false;
+                        if (sampler.verify_draft_nucleus(mr.s0, mr.v0, mr.is_tp2 ? &mr.s1 : nullptr, mr.v1, sp, drafts[d],
+                                                         ids.data(), probs.data(), (int)ids.size(), ok, repl)) {
+                            return ok;
+                        }
+                        pipe.read_last_logits_row(d, full_row);
+                        return sampler.verify_draft_token_dist(full_row.data(), vocab, drafts[d], ids.data(), probs.data(),
+                                                               (int)ids.size(), sp, repl);
+                    }, [&] {
+                        const auto& mr = mass[(size_t)k];
+                        int picked = -1;
+                        if (mr.is_tp2 ? sampler.sample_nucleus_from_tp2_topk(mr.s0, mr.v0, mr.s1, mr.v1, sp, picked)
+                                      : sampler.sample_nucleus_from_topk(mr.s0, mr.v0, sp, picked)) {
+                            return picked;
+                        }
+                        pipe.read_last_logits_row(k, full_row);
+                        return sampler.sample_one(full_row.data(), vocab, sp);
+                    });
                 };
                 cfg.serial_sample_fast = [&](const std::vector<int32_t>& t, int at) -> int {
                     if (shared_round) {
@@ -8740,6 +8846,37 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                   int n_q, int& repl) {
                 return sampler.verify_draft_token_dist(row, vocab, draft_tok, q_ids, q_probs, n_q, sp, repl);
             };
+        }
+        if (df) {
+            cfg.commit_rows = [&](int at, int n) { pipe.dflash_commit(at, n); };
+            if (do_sample) {
+                // A zero-accept streak can otherwise sideline a recovered
+                // drafter for up to 32 tokens. Keep this local to Nano sampling.
+                if (xe2::nc_dflash_default_on("XE_NC_DFLASH_SHORT_BACKOFF"))
+                    cfg.mtp_backoff = xe2::Glm5SpecBackoff(5, 2, 4);
+                // Sampled chain uses the selector's conditional proposal law by default;
+                // set XE_NC_DFLASH_SAMPLE=0 to revert to a point-mass chain.
+                cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int at, int k,
+                                           std::vector<int32_t>& out, std::vector<std::vector<int>>& ids,
+                                           std::vector<std::vector<float>>& probs) {
+                    xe2::NcDFlashDraw draw;
+                    if (xe2::nc_dflash_default_on("XE_NC_DFLASH_SAMPLE")) {
+                        draw = [&](const float* scores, const int* tokens, int count) {
+                            return sampler.sample_topk_with_probs(scores, tokens, count, sp,
+                                                                  ids.emplace_back(), probs.emplace_back());
+                        };
+                    }
+                    const auto plan = pipe.dflash_plan(hist.back(), at, k, false, sp.temperature, draw);
+                    out.assign(plan.tokens.begin(), plan.tokens.begin() + plan.count);
+                    const int n = plan.count;
+                    if (draw) return n;
+                    for (int i = 0; i < n; ++i) {
+                        ids.push_back({out[i]});
+                        probs.push_back({1.f});
+                    }
+                    return n;
+                };
+            }
         }
         spec_stats = xe2::glm5_spec_decode(target, drafter, pick, emit, cfg, prompt, gen, hit_eos, first_argmax);
         steps = (int)spec_stats.steps();
@@ -8801,8 +8938,9 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         xe2::core::xe_print_decode_header(timing, steps);
         xe2::core::xe_print_guard_note(io.guard_stop());
         std::printf("\n");
-    if (spec_on) {
-            const std::string summary = xe2::glm5_spec_summary(plan, spec_stats, pipe.mtp_stats());
+        if (spec_on) {
+            std::string summary = xe2::glm5_spec_summary(plan, spec_stats, df ? "" : pipe.mtp_stats());
+            if (df && summary.starts_with("[mtp]")) summary.replace(0, 5, "[dflash2]");
             std::fputs(summary.c_str(), stdout);
         }
         const std::string tstats = pipe.tier_stats();
@@ -11665,8 +11803,8 @@ static int run_main(int argc, char** original_argv) {
         std::fprintf(stderr, "Inkling-2-Mini DSpark supports --dspark 1..7 (got %d)\n", dspark_k);
         return 1;
     }
-    if (model_type != "qwen3_5" && model_type != "qwen3_5_text" && !dflash2_dir.empty()) {
-        std::fprintf(stderr, "Error: --dflash2 is currently supported on Qwen3.5/Qwen3.8 hybrid models (got model_type=%s)\n", model_type.c_str());
+    if (model_type != "qwen3_5" && model_type != "qwen3_5_text" && !nemochonk_type && !dflash2_dir.empty()) {
+        std::fprintf(stderr, "Error: --dflash2 is supported on Qwen3.5/Qwen3.8 hybrid models and NemoChonk Nano EXL3 (got model_type=%s)\n", model_type.c_str());
         return 1;
     }
     if (want_loop) {
@@ -12745,9 +12883,22 @@ static int run_main(int argc, char** original_argv) {
         // NemoChonk reads xe2::vram_reserve_bytes() directly; po.model.vram_reserve_bytes holds extra
         // caller-managed headroom (such as the vision encoder) so --vram-reserve-mb is never double-counted.
         const xe2::NemoChonkConfig nc_cfg = xe2::NemoChonkConfig::from_dir(model_dir);
-        const bool nc_no_mtp = xe2::env_flag_on("XE_NO_MTP") || (mtp_k_set && mtp_k == 0);
+        const bool nc_df = !dflash2_dir.empty();
+        if (nc_df) {
+            if (max_concurrent > 1 || tp_size > 1 || ep_size > 1 || po.pp > 1 || selected.size() > 1 ||
+                !dflash2_lmhead_path.empty() || !dflash_vocab_map.empty() || (mtp_k_set && mtp_k > 0))
+                throw std::invalid_argument("NemoChonk --dflash2 needs one GPU, one slot, the target head and no --mtp-k > 0");
+            if (!set_draft_k) draft_k = 7;
+            po.model.dflash2_dir = dflash2_dir;
+            po.model.verify_rows = draft_k + 1;
+            if (prefix_cache_enabled) {
+                std::fprintf(stderr, "[nc-dflash2] disabling prefix reuse until draft KV snapshots are available\n");
+                prefix_cache_enabled = false;
+            }
+        }
+        const bool nc_no_mtp = nc_df || xe2::env_flag_on("XE_NO_MTP") || (mtp_k_set && mtp_k == 0);
         const int nc_mtp_k = nc_no_mtp ? 0 : (mtp_k_set ? mtp_k : (nc_cfg.has_mtp ? std::min(nc_cfg.mtp_depth, xe2::kNemoChonkMtpMaxK) : 0));
-        po.model.rollback = (nc_mtp_k > 0);
+        po.model.rollback = nc_df || (nc_mtp_k > 0);
         po.model.mtp_disable = nc_no_mtp;
         po.model.slots = serve_mode ? std::max(1, max_concurrent) : 1;
         po.model.prefill_chunk = prefill_chunk;  // the slot-mode scratch is sized for the prefill chunk at load
@@ -12779,8 +12930,8 @@ static int run_main(int argc, char** original_argv) {
                                      "nemochonk_vision kernel module (remove --no-vision)");
         }
         xe2::NemoChonkPipeline pipe(model_dir, po);
-        const int eff_mtp_k = pipe.has_mtp() ? nc_mtp_k : 0;
-        std::printf("[nemochonk] %s | mtp_k=%d\n", pipe.describe().c_str(), eff_mtp_k);
+        const int eff_mtp_k = nc_df ? draft_k : (pipe.has_mtp() ? nc_mtp_k : 0);
+        std::printf("[nemochonk] %s | %s=%d\n", pipe.describe().c_str(), nc_df ? "dflash2_k" : "mtp_k", eff_mtp_k);
         std::unique_ptr<xe2::NemoChonkVisionEncoder> nc_vision;
         if (nc_vision_enabled) {
             const auto tv0 = std::chrono::steady_clock::now();
@@ -12823,7 +12974,7 @@ static int run_main(int argc, char** original_argv) {
             hc.api_key = api_key;
             hc.idle_exit_seconds = idle_exit_seconds;
             hc.version = XE_SERVE_VERSION;
-            hc.drafter = eff_mtp_k > 0 ? "mtp" : "none";
+            hc.drafter = nc_df ? "dflash2" : (eff_mtp_k > 0 ? "mtp" : "none");
             if (nc_vision) {
                 hc.vision = true;
                 hc.vision_vram_mib = (int)(nc_vision->device_weight_bytes() >> 20);
