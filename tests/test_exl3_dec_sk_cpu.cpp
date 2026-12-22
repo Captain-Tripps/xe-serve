@@ -66,6 +66,11 @@ int main() {
         CHECK(bad_bytes == 0, "target=%d: %d shapes overflow the partial scratch", target, bad_bytes);
         CHECK(bad_full == 0, "target=%d: %d full grids were split", target, bad_full);
     }
+    // Paired b10 decode: two-slice work-groups only where the four-slice grid leaves a partial last wave.
+    CHECK(exl3_pair_ks2_fits(8192 + 4096, 64), "B70 qkv + z: 96 tiles run as one two-slice wave");
+    CHECK(!exl3_pair_ks2_fits(8192, 64), "B70: 64 tiles already fill one four-slice wave");
+    CHECK(!exl3_pair_ks2_fits(16384, 64), "B70: 128 tiles fill two four-slice waves");
+    CHECK(!exl3_pair_ks2_fits(8192 + 4096, 40), "B60: 96 tiles overflow one two-slice wave");
     // Multi-WG rot_asum partition counts (independent of M, bounded by [1, min(K/128, 64)]).
     CHECK(exl3_rot_asum_n_part(2560) == 20, "K=2560 n_part=%d expected 20", exl3_rot_asum_n_part(2560));
     CHECK(exl3_rot_asum_n_part(3072) == 24, "K=3072 n_part=%d expected 24", exl3_rot_asum_n_part(3072));
