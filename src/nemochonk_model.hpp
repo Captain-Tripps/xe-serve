@@ -152,6 +152,8 @@ public:
     int forward_stage(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                       std::vector<float>* logits, bool all_logits = false, bool skip_logits = false,
                       const std::function<bool()>* abort_fn = nullptr);
+    // Prepare the standard mixer scratch and return its safe deterministic EXL3 sweep width.
+    int prepare_exl3_wide_rows();
     int forward_stage_wide_3tier(const std::vector<int32_t>& tokens, int start_pos, uint16_t* h_streams,
                                  std::vector<float>* logits, bool skip_logits = false,
                                  const std::function<bool()>* abort_fn = nullptr);
