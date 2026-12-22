@@ -298,6 +298,9 @@ bool controller_authorized(const HttpRequest& req, const ModelResidency& model) 
            xe2::proto::constant_time_equal(key->second, model.key);
 }
 
+// Cheap read-only routes that a watchdog or a scraper polls. They are answered even while every worker is busy.
+bool is_probe_path(const std::string& path) { return is_health_path(path) || path == "/metrics"; }
+
 // Routes that answer without credentials even when --api-key is set: CORS preflight and the health probe.
 bool is_public_route(const HttpRequest& req) {
     return req.method == "OPTIONS" || (req.method == "GET" && is_health_path(req.path));
@@ -3731,22 +3734,69 @@ int run_openai_http_server(
         }
     };
 
-    auto handle_client = [&](int cfd) {
-        xe2::run_http_connection(cfd, stop_requested,
-            [&](int fd, HttpRequest& req, std::string& ra) {
-                return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key,
-                                           ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds}, residency);
-            },
-            handle_request, [&](int rc) {
-            if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds size limit", cfg.cors_origin);
-            else if (rc == 408) send_http_error(cfd, 408, "Request Timeout", "Timed out while reading the request", cfg.cors_origin);
-            else send_http_error(cfd, 400, "Bad Request", "Malformed HTTP request", cfg.cors_origin);
-        }, cfg.keep_alive_idle_seconds);
+    const auto read_request = [&](int fd, HttpRequest& req, std::string& ra) {
+        return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key,
+                                 ReadLimits{cfg.header_timeout_seconds, cfg.request_timeout_seconds}, residency);
+    };
+    const auto read_failed = [&](int cfd, int rc) {
+        if (rc == 413) send_http_error(cfd, 413, "Payload Too Large", "Request exceeds size limit", cfg.cors_origin);
+        else if (rc == 408) send_http_error(cfd, 408, "Request Timeout", "Timed out while reading the request", cfg.cors_origin);
+        else send_http_error(cfd, 400, "Bad Request", "Malformed HTTP request", cfg.cors_origin);
+    };
+    const auto reject_busy = [&](int cfd) {
+        timeval write_timeout{0, 200000};
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &write_timeout, sizeof(write_timeout));
+        send_http_error(cfd, 429, "Too Many Requests", "Server concurrency limit reached", cfg.cors_origin, "rate_limit_error");
     };
 
+    auto handle_client = [&](int cfd) {
+        xe2::run_http_connection(cfd, stop_requested, read_request, handle_request,
+                                 [&](int rc) { read_failed(cfd, rc); }, cfg.keep_alive_idle_seconds);
+    };
+
+    // Probe lane (#370). Every worker can be held at once: by generations, by clients that stopped reading, by idle
+    // keep-alive connections. A liveness probe or a metrics scrape then waited in the queue behind them or got the 429,
+    // and a watchdog could not tell a busy server from a dead one. While no worker is free, a new connection is looked
+    // at here first: GET /health and GET /metrics are answered on this lane (one request, then close), anything else
+    // joins the queue as before. A connection that sends nothing costs the lane a quarter of a second, so the lane has
+    // as many threads as the pool, and a probe gets two seconds to finish its headers.
     std::unique_ptr<xe2::HttpWorkerPool> pool;
+    const auto read_probe = [&](int fd, HttpRequest& req, std::string& ra) {
+        return read_http_request(fd, req, ra, cfg.max_body_bytes, cfg.api_key, ReadLimits{2.0, 2.0}, residency);
+    };
+    auto handle_probe = [&](int cfd) {
+        if (is_probe_path(xe2::peek_get_target(cfd, stop_requested))) {
+            xe2::run_http_connection(cfd, stop_requested, read_probe,
+                [&](int fd, HttpRequest& req, bool, bool& reused) {
+                    bool unused = false;
+                    if (req.method == "GET" && is_probe_path(req.path)) handle_request(fd, req, /*keep_alive=*/false, unused);
+                    else reject_busy(fd);
+                    reused = false;
+                },
+                [&](int rc) { read_failed(cfd, rc); }, 0.0);
+            return;
+        }
+        // The lane closes its descriptor when this returns; the connection lives on in the queue through a duplicate.
+        const int queued = xe_dup_socket(cfd);
+        if (queued >= 0 && pool->enqueue(queued)) return;
+        if (queued >= 0) xe_close_socket(queued);
+        // Take what the client already sent off the socket: closing with unread bytes resets the connection and the
+        // client would lose the 429.
+        char sink[4096];
+        for (size_t got = 0; got < kMaxHeaderBytes;) {
+            pollfd pfd{cfd, POLLIN, 0}; // Windows has no MSG_DONTWAIT: only read what is already there
+            if (::poll(&pfd, 1, 0) <= 0) break;
+            const ssize_t n = ::recv(cfd, sink, sizeof(sink), MSG_DONTWAIT);
+            if (n <= 0) break;
+            got += static_cast<size_t>(n);
+        }
+        reject_busy(cfd);
+    };
+
+    std::unique_ptr<xe2::HttpWorkerPool> probes;
     try {
         pool = std::make_unique<xe2::HttpWorkerPool>(workers, workers, handle_client);
+        probes = std::make_unique<xe2::HttpWorkerPool>(workers, workers, handle_probe);
     } catch (const std::exception& e) {
         xe_close_socket(srv_fd);
         std::cerr << "[http] Cannot start worker pool: " << e.what() << '\n';
@@ -3795,17 +3845,15 @@ int run_openai_http_server(
             continue;
         }
 
-        if (!pool->enqueue(cfd)) {
-            timeval write_timeout{0, 200000};
-            ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &write_timeout, sizeof(write_timeout));
-            send_http_error(cfd, 429, "Too Many Requests", "Server concurrency limit reached",
-                            cfg.cors_origin, "rate_limit_error");
+        if (!(pool->saturated() && probes->enqueue(cfd)) && !pool->enqueue(cfd)) {
+            reject_busy(cfd);
             xe_close_socket(cfd);
         }
     }
 
     xe_close_socket(srv_fd);
     gpu_gate.shutdown();
+    probes->stop(); // first: its handler queues connections on the pool
     pool->stop();
     std::cout << "\n[http] Shutdown complete.\n" << std::flush;
     return 0;
