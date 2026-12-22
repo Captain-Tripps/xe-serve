@@ -8,6 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+- **Qwen3.8-Flash-Next chat-template parity (`src/tokenizer.{hpp,cpp}`, `src/http_server.cpp`, `tests/test_qwen3_i8_and_o11y_cpu.cpp`):** `qwen4_exp` now renders the checkpoint's own `chat_template.jinja` (SHA-256 `c3cf9e34...`) instead of the Qwen4-35B-A3B hardcoded prompt. Tool responses use the template's `<tool_response>` user-turn format and reasoning effort maps to the template's `xhigh` (default / API `high`), `medium`, and `low` tiers; unknown revisions of this template fail closed. The server advertises `low/medium/high/xhigh` with `xhigh` as default for Qwen3.8.
+
 ## [0.19.0] - 2026-12-22
 
 > **Minor feature & community PR release — new 0-spill kernel pack required.** `v0.19.0` ships `xe-serve-kernels-v0.19.0.tar.gz`, SHA-256 `b2ced98dc736582aec7a0e07528d64bea842a2da56b3eec087e724fb8ff6af39`: `114` required files (`38` required modules x `.spv` + `_bmg_g21.bin` + `_bmg_g31.bin`; `141` files total across `47` modules including `9` optional modules; `1,281` unique kernels, `0 B` spill across `bmg_g21` and `bmg_g31`, `0/47` `.spv` declaring `OpCapability Float64`). Upgrade steps: [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md).
