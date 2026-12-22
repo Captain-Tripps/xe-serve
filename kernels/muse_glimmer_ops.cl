@@ -5,6 +5,7 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+#include "xe2_common.h"
 // DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
 #include "dg2_block_io.h"
 
@@ -105,19 +106,7 @@ inline float mg_e2m1_raw(uint c) {
     return convert_float(as_half(h));
 }
 
-inline float8 mg_e2m1_u32_to_f8_raw(uint w) {
-    ushort8 h = (ushort8)(
-        (ushort)(((w & 7u) << 9) | ((w & 8u) << 12)),
-        (ushort)((((w >> 4) & 7u) << 9) | (((w >> 4) & 8u) << 12)),
-        (ushort)((((w >> 8) & 7u) << 9) | (((w >> 8) & 8u) << 12)),
-        (ushort)((((w >> 12) & 7u) << 9) | (((w >> 12) & 8u) << 12)),
-        (ushort)((((w >> 16) & 7u) << 9) | (((w >> 16) & 8u) << 12)),
-        (ushort)((((w >> 20) & 7u) << 9) | (((w >> 20) & 8u) << 12)),
-        (ushort)((((w >> 24) & 7u) << 9) | (((w >> 24) & 8u) << 12)),
-        (ushort)((((w >> 28) & 7u) << 9) | (((w >> 28) & 8u) << 12))
-    );
-    return convert_float8(as_half8(h));
-}
+inline float8 mg_e2m1_u32_to_f8_raw(uint w) { return convert_float8(xe2_e2m1_u32_to_h8(w)); }
 
 // Exact FP8 E4M3FN (8-bit) -> fp32 (full value = raw * 256.0f).
 inline float mg_e4m3_to_f(uint c) {

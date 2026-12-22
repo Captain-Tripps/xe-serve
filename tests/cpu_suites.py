@@ -374,6 +374,7 @@ EXCLUDED = {
     "test_qwen4_hc_grouped_gpu": "needs an Intel GPU and compiled kernel modules",
     "test_i8_m4_gpu": "needs a GPU and the four-row Qwen4 INT8 kernels",
     "test_qwen4_router_m4_gpu": "needs a GPU (four-row fused MoE router)",
+    "test_nemochonk_exl3_plan_gpu": "needs a GPU (GPU-planned EXL3 expert groups and rotation vs the host plan and the separate kernels)",
     "test_nemochonk_vision_gpu": "needs a GPU, a Mistral 5 checkpoint and reference embeddings (Pixtral encoder)",
     "test_qwen3_shared_kv_gpu": "needs a GPU (shared-KV Verify kernel vs CPU reference)",
     "test_gemma4_e4b_xmx_parity": "needs a Gemma-4 E4B model directory and a GPU",

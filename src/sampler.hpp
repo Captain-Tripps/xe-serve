@@ -492,6 +492,36 @@ public:
                !p.reports_logprobs() && p.suppressed_token_id < 0;
     }
     bool sample_nucleus_from_topk(const GpuTop64Mass& g, int V, const SamplingParams& p, int& out_token) {
+        if (!build_nucleus_from_topk(g, V, p)) return false;
+        out_token = record(draw_from_active(), p);
+        return true;
+    }
+    // Same certified distribution, for lossless speculative rounds. s1 == nullptr: one shard (V0 = vocabulary), else the
+    // two --tp 2 shards. Both return false without an RNG draw when the row is not certified; the caller then runs
+    // sample_with_probs / verify_draft_token_dist on the full row, which these reproduce bit for bit.
+    bool sample_nucleus_with_probs(const GpuTop64Mass& s0, int V0, const GpuTop64Mass* s1, int V1, const SamplingParams& p,
+                                   std::vector<int>& out_ids, std::vector<float>& out_probs, int& out_token) {
+        if (!(s1 ? build_nucleus_from_tp2_topk(s0, V0, *s1, V1, p) : build_nucleus_from_topk(s0, V0, p))) return false;
+        out_ids.clear();
+        out_probs.clear();
+        for (const auto& kv : active_) {
+            out_ids.push_back(kv.first);
+            out_probs.push_back(kv.second);
+        }
+        out_token = draw_from_active();
+        return true;
+    }
+    bool verify_draft_nucleus(const GpuTop64Mass& s0, int V0, const GpuTop64Mass* s1, int V1, const SamplingParams& p,
+                              int draft_tok, const int* q_ids, const float* q_probs, int n_q, bool& accepted,
+                              int& replacement_tok) {
+        if (!(s1 ? build_nucleus_from_tp2_topk(s0, V0, *s1, V1, p) : build_nucleus_from_topk(s0, V0, p))) return false;
+        accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok);
+        record(accepted ? draft_tok : replacement_tok, p);
+        return true;
+    }
+
+private:
+    bool build_nucleus_from_topk(const GpuTop64Mass& g, int V, const SamplingParams& p) {
         if (!nucleus_from_topk_ok(p)) throw std::logic_error("sample_nucleus_from_topk: unsupported sampling settings");
         const float inv_t = 1.0f / p.temperature;
         if (!std::isfinite(inv_t) || g.row_has_nan || !(g.mass > 0.0f) || !std::isfinite(g.mass)) return false;
@@ -516,20 +546,27 @@ public:
             const double kept = keep_nucleus(p.top_p);
             const float inv_sum = (kept > 0.0) ? static_cast<float>(1.0 / kept) : 1.0f;
             for (auto& kv : active_) kv.second *= inv_sum;
-            out_token = record(draw_from_active(), p);
             return true;
         }
         const double err = logit_mass_rel_bound(V);
         const double mass = (double)g.mass;
-        return finish_nucleus_from_bounds(g.val, g.idx, mx, inv_t, cutoff, mass * (1.0 - err), mass * (1.0 + err), p, out_token);
+        return finish_nucleus_from_bounds(g.val, g.idx, mx, inv_t, cutoff, mass * (1.0 - err), mass * (1.0 + err), p);
     }
 
+public:
     // Two-shard (--tp 2) certified top-p draw (top_k == 0, min_p == 0). Each shard provides its sorted top-64
     // (idx already offset to global vocab ids) and its local float softmax mass relative to its own finite max
     // over V0 / V1 logits (kMassWorkGroups work-groups). Returns false (0 RNG draws) whenever the full-row draw
     // cannot be proven identical.
     bool sample_nucleus_from_tp2_topk(const GpuTop64Mass& s0, int V0, const GpuTop64Mass& s1, int V1,
                                       const SamplingParams& p, int& out_token) {
+        if (!build_nucleus_from_tp2_topk(s0, V0, s1, V1, p)) return false;
+        out_token = record(draw_from_active(), p);
+        return true;
+    }
+
+private:
+    bool build_nucleus_from_tp2_topk(const GpuTop64Mass& s0, int V0, const GpuTop64Mass& s1, int V1, const SamplingParams& p) {
         if (!nucleus_from_topk_ok(p)) throw std::logic_error("sample_nucleus_from_tp2_topk: unsupported sampling settings");
         if (p.min_p > 0.0f) return false;
         const float inv_t = 1.0f / p.temperature;
@@ -576,7 +613,6 @@ public:
             const double kept = keep_nucleus(p.top_p);
             const float inv_sum = (kept > 0.0) ? static_cast<float>(1.0 / kept) : 1.0f;
             for (auto& kv : active_) kv.second *= inv_sum;
-            out_token = record(draw_from_active(), p);
             return true;
         }
 
@@ -604,12 +640,11 @@ public:
             }
         }
         if (!(mass_lo > 0.0) || !std::isfinite(mass_hi)) return false;
-        return finish_nucleus_from_bounds(mval, midx, mx, inv_t, cutoff, mass_lo, mass_hi, p, out_token);
+        return finish_nucleus_from_bounds(mval, midx, mx, inv_t, cutoff, mass_lo, mass_hi, p);
     }
 
-private:
     bool finish_nucleus_from_bounds(const float* top_val, const int* top_idx, float mx, float inv_t, float cutoff,
-                                    double mass_lo, double mass_hi, const SamplingParams& p, int& out_token) {
+                                    double mass_lo, double mass_hi, const SamplingParams& p) {
         active_.clear();
         for (int i = 0; i < GpuTop64Mass::K; ++i) {
             if (top_val[i] > cutoff) active_.emplace_back(top_idx[i], std::exp((top_val[i] - mx) * inv_t));
@@ -630,7 +665,6 @@ private:
         active_.resize(keep);
         const float inv_sum = (float)(1.0 / cum);
         for (auto& kv : active_) kv.second *= inv_sum;
-        out_token = record(draw_from_active(), p);
         return true;
     }
 
