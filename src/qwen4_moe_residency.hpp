@@ -289,7 +289,8 @@ public:
             const int layer = key / E_, s = ps[i];
             assign(layer, key, s);
             if (rrip_) r_link(s, kRripIns);
-            stamp_[s] = refill ? min_clock : (uint64_t)(n - 1 - i);
+            stamp_[s] = refill ? std::max<uint64_t>(stamp_of(min_clock, 0, layer), tail_[layer] >= 0 ? stamp_[tail_[layer]] : 0ULL)
+                               : (uint64_t)(n - 1 - i);
             push_tail(layer, s);
             loads.push_back({key, s});
         }

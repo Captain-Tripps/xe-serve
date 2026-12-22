@@ -14625,13 +14625,14 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
             by_c0.reserve(ranked.size());
             const int L0 = layer_begin_;
             for (const int32_t k : ranked) {
-                const int gl = L0 + k / E;
+                const int ml = k / E;
+                const int gl = L0 + ml;
                 const auto& lw = layers_[(size_t)gl];
                 if (lw.moe_cache_idx == 0) {
                     const int e = k % E;
-                    bool all_pinned = (size_t)gl < moe_host_.size() && moe_host_[(size_t)gl].size() == mc0.tensors.size();
+                    bool all_pinned = (size_t)ml < moe_host_.size() && moe_host_[(size_t)ml].size() == mc0.tensors.size();
                     for (size_t t = 0; all_pinned && t < mc0.tensors.size(); ++t) {
-                        if (moe_host_[(size_t)gl][t] == nullptr) all_pinned = false;
+                        if (moe_host_[(size_t)ml][t] == nullptr) all_pinned = false;
                     }
                     if (all_pinned) by_c0.push_back(lw.moe_local * E + e);
                 }
@@ -14640,12 +14641,12 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
             const auto loads = mc0.res->warm_start(by_c0, rw_stamp, /*refill=*/true);
             size_t n_rw = 0;
             for (const auto& ld : loads) {
-                const int gl = mc0.layers[(size_t)(ld.key / E)];
+                const int ml = mc0.layers[(size_t)(ld.key / E)];
                 const int e = ld.key % E;
                 for (size_t t = 0; t < mc0.tensors.size(); ++t) {
                     const auto& ct = mc0.tensors[t];
                     l0_.h2d(static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert,
-                            moe_host_[(size_t)gl][t] + (size_t)e * ct.per_expert, ct.per_expert);
+                            moe_host_[(size_t)ml][t] + (size_t)e * ct.per_expert, ct.per_expert);
                 }
                 if (++n_rw % 256 == 0) l0_.sync();
             }
