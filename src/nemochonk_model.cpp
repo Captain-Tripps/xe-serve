@@ -6683,39 +6683,38 @@ void NemoChonkModel::Impl::x3_load_kernels() {
 // ids of every layer, so each layer starts with an equal share.
 void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) {
     const auto t0 = std::chrono::steady_clock::now();
+    const int ep_sz = eff_ep_size();
+    const int ep_rk = eff_ep_rank();
+    const int local_E = dsv41_ep_local_count(cfg.num_experts, ep_rk, ep_sz);
     struct Src { uint64_t key; std::string base; uint32_t freq; };
     std::unordered_map<uint64_t, uint32_t> prof;
     if (!opt.moe_hot_profile.empty()) {
-        const std::string sp = nemochonk_hot_profile_stage_path(opt.moe_hot_profile, bb, be, eff_ep_rank(), eff_ep_size());
+        const std::string sp = nemochonk_hot_profile_stage_path(opt.moe_hot_profile, bb, be, ep_rk, ep_sz);
         for (const auto& en : nemochonk_load_hot_profile(sp, (uint32_t)cfg.dim, (uint32_t)cfg.num_experts, bb, be)) {
             prof[en.key] = en.freq;
         }
     }
-    std::vector<std::pair<int, std::string>> layers;  // (layer tag, checkpoint prefix)
-    if (with_mtp) layers.push_back({9999, "mtp.layers.0.ffn."});
-    for (auto& b : blocks) {
-        if (b.spec.ffn != NemoChonkFfnKind::ShortcutMoe) continue;
-        layers.push_back({b.spec.block_idx, nc_exl3_block_prefix(b.spec.block_idx) + "ffn."});
-    }
+    const auto layers = nc_exl3_stage_moe_layers(cfg, bb, be, with_mtp);
     auto prepare = [&](MoeLayerWeights& m) {
         m.resident = false;
-        m.local_E = cfg.num_experts;
+        m.local_E = local_E;
         m.disk.assign((size_t)cfg.num_experts, ExpertDiskLoc{});
         m.slot_map_dev = rt->alloc_device((size_t)cfg.num_experts * sizeof(int32_t));
     };
     for (auto& b : blocks) if (b.spec.ffn == NemoChonkFfnKind::ShortcutMoe) prepare(b.moe);
     if (with_mtp) prepare(mtp.moe);
 
+    const std::vector<int> owned = nc_exl3_owned_experts(cfg.num_experts, ep_rk, ep_sz);
     std::vector<Src> all;
-    all.reserve(layers.size() * (size_t)cfg.num_experts);
-    auto add = [&](const std::pair<int, std::string>& l, int e) {
-        const uint64_t key = ExpertTierPool::make_key(l.first, e);
+    all.reserve(layers.size() * owned.size());
+    auto add = [&](const NcExl3StageLayer& l, int e) {
+        const uint64_t key = ExpertTierPool::make_key(l.layer_tag, e);
         const auto it = prof.find(key);
-        all.push_back({key, nc_exl3_expert_base(l.second, e), it == prof.end() ? 0u : it->second});
+        all.push_back({key, nc_exl3_expert_base(l.hf_prefix, e), it == prof.end() ? 0u : it->second});
     };
-    const size_t first = with_mtp ? 1 : 0;
-    if (with_mtp) for (int e = 0; e < cfg.num_experts; ++e) add(layers[0], e);
-    for (int e = 0; e < cfg.num_experts; ++e) {
+    const size_t first = (with_mtp && !layers.empty() && layers[0].layer_tag == 9999) ? 1 : 0;
+    if (first == 1) for (int e : owned) add(layers[0], e);
+    for (int e : owned) {
         for (size_t l = first; l < layers.size(); ++l) add(layers[l], e);
     }
     if (!prof.empty()) {
@@ -6725,7 +6724,9 @@ void NemoChonkModel::Impl::x3_load_experts(SafetensorsStore& st, bool with_mtp) 
         double steps = 2000.0, total = 0.0;
         if (const char* ev = std::getenv("XE_NC_PROFILE_STEPS")) steps = std::max(0, std::atoi(ev));
         for (const Src& s : all) if ((uint32_t)(s.key >> 32) != 9999u) total += s.freq;
-        const double scale = total > 0.0 ? steps * (double)(layers.size() - first) * cfg.num_experts_per_tok / total : 0.0;
+        const double scale = total > 0.0
+                                 ? steps * (double)(layers.size() - first) * ((double)cfg.num_experts_per_tok / (double)ep_sz) / total
+                                 : 0.0;
         for (const Src& s : all) {
             if (s.freq == 0) continue;
             const uint32_t start = scale > 0.0 ? std::max(1u, (uint32_t)std::min(1e9, s.freq * scale)) : std::min(s.freq, 12u);
@@ -7253,23 +7254,25 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         }
     }
 
-    // 8. Decide 100%-resident vs 3-tier VRAM->RAM->NVMe LRU cache for routed MXFP4 experts!
+    // 8. Decide 100%-resident vs 3-tier VRAM->RAM->NVMe LRU cache for routed MXFP4/EXL3 experts!
     const size_t I = (size_t)cfg.expert_hidden_dim;
     const size_t L = (size_t)cfg.expert_latent_dim;
-    const bool x3 = cfg.exl3_mul1;
-    if (x3) {
-        if (d.eff_ep_size() > 1 || d.bb != 0 || d.be != cfg.num_blocks()) {
-            throw std::runtime_error("NemoChonk EXL3 runs on one GPU (--pp 1, --tp 1, --ep 1)");
+    const bool x3_cfg = cfg.exl3_mul1;
+    if (x3_cfg) {
+        if (d.eff_ep_size() > 1) {
+            throw std::runtime_error("NemoChonk EXL3 runs on one GPU or --pp N/auto (--tp 1, --ep 1)");
         }
-        std::vector<std::string> moe_prefixes;
-        for (const auto& b : d.blocks) {
-            if (b.spec.ffn == NemoChonkFfnKind::ShortcutMoe) moe_prefixes.push_back(nc_exl3_block_prefix(b.spec.block_idx) + "ffn.");
+        const auto stage_layers = nc_exl3_stage_moe_layers(cfg, d.bb, d.be, load_mtp);
+        if (!stage_layers.empty()) {
+            std::vector<std::string> moe_prefixes;
+            moe_prefixes.reserve(stage_layers.size());
+            for (const auto& sl : stage_layers) moe_prefixes.push_back(sl.hf_prefix);
+            d.x3 = true;
+            d.x3_lay = nc_exl3_expert_layout(st, cfg, moe_prefixes);
+            d.x3_load_kernels();
         }
-        if (load_mtp) moe_prefixes.push_back("mtp.layers.0.ffn.");
-        d.x3 = true;
-        d.x3_lay = nc_exl3_expert_layout(st, cfg, moe_prefixes);
-        d.x3_load_kernels();
     }
+    const bool x3 = d.x3;
     const size_t w1_b = x3 ? d.x3_lay.w1 : I * (L / 2), w1s_b = x3 ? d.x3_lay.w1s : I * (L / 32);
     const size_t w2_b = x3 ? d.x3_lay.w2 : L * (I / 2), w2s_b = x3 ? d.x3_lay.w2s : L * (I / 32);
     const size_t one_exp_b = w1_b + w1s_b + w2_b + w2s_b;
@@ -7298,7 +7301,7 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     const bool all_resident = !x3 && (opt.expert_vram_slots <= 0) && (avail_vram >= all_experts_bytes);
 
     {
-        const std::string why = nc_slots_residency_error(opt.slots, x3, !all_resident && stage_moe_layers > 0,
+        const std::string why = nc_slots_residency_error(opt.slots, x3_cfg, !all_resident && stage_moe_layers > 0,
                                                          all_experts_bytes / 1073741824.0, avail_vram / 1073741824.0);
         if (!why.empty()) throw std::runtime_error(why);
     }
@@ -7314,28 +7317,29 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
         d.tier.expert_bytes = one_exp_b;
         d.tier.init_padded_layout();
         const size_t hslot_b = d.tier.host_slot_bytes;
-        int slots = (opt.expert_vram_slots > 0) ? opt.expert_vram_slots
-                                                : (int)((avail_3tier > one_exp_b ? avail_3tier - one_exp_b : avail_3tier) / one_exp_b);
-        slots = std::max(slots, cfg.num_experts_per_tok * 4);
-        const int total_experts = stage_moe_layers * cfg.num_experts;
-        // EXL3: 96 probation slots, so that all 40 experts of a verify step fit beside the previous ones, and two prefill
-        // stripes of 48 experts.
-        constexpr int kX3ProbSlots = 96;
-        if (x3) slots = std::min(std::max(slots, 4 * kX3ProbSlots), total_experts + kX3ProbSlots);
+        const NcExl3TierPlan x3_plan = x3
+            ? nc_exl3_plan_tiers(stage_moe_layers, cfg.num_experts, ep_rk, ep_sz, one_exp_b, hslot_b, avail_3tier,
+                                 opt.expert_vram_slots, cfg.num_experts_per_tok)
+            : NcExl3TierPlan{};
+        int slots = x3 ? x3_plan.vram_slots
+                       : ((opt.expert_vram_slots > 0)
+                              ? opt.expert_vram_slots
+                              : (int)((avail_3tier > one_exp_b ? avail_3tier - one_exp_b : avail_3tier) / one_exp_b));
+        if (!x3) slots = std::max(slots, cfg.num_experts_per_tok * 4);
         d.tier.num_slots = slots;
         d.tier.exclusive = x3;
         if (x3) {
             d.tier.small_head[0] = d.x3_lay.w1s_head;
             d.tier.small_head[1] = d.x3_lay.w2s_head;
         }
-        int def_prob = x3 ? kX3ProbSlots : (slots >= 64) ? 32 : 0;
+        int def_prob = x3 ? x3_plan.prob_slots : (slots >= 64) ? 32 : 0;
         if (const char* pe = x3 ? nullptr : std::getenv("XE_NC_PROB_SLOTS")) {
             const int pv = std::atoi(pe);
             if (pv >= 32 && pv < slots - 64) def_prob = pv;
         }
         d.tier.prob_slots = def_prob;
         d.tier.main_slots = slots - d.tier.prob_slots;
-        d.tier.stripe_cap = (d.tier.prob_slots >= 32) ? std::min(x3 ? 48 : 16, d.tier.prob_slots / 2) : 0;
+        d.tier.stripe_cap = x3 ? x3_plan.stripe_cap : ((d.tier.prob_slots >= 32) ? std::min(16, d.tier.prob_slots / 2) : 0);
         d.tier.w1_slab = rt.alloc_device((size_t)slots * w1_b);
         d.tier.w1s_slab = rt.alloc_device((size_t)slots * w1s_b);
         d.tier.w2_slab = rt.alloc_device((size_t)slots * w2_b);
@@ -7351,17 +7355,16 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
             d.tier.prefill_stage[1] = static_cast<uint8_t*>(rt.alloc_host_cached(st_b, 4096));
         }
         // EXL3: exactly the experts that VRAM cannot hold, plus spare slots for the swaps in flight
-        constexpr int kX3SpareHostSlots = 64;
-        const uint64_t x3_host_b = x3 ? (uint64_t)(std::max(0, total_experts - d.tier.main_slots) + kX3SpareHostSlots) * hslot_b : 0;
+        const uint64_t x3_host_b = x3 ? x3_plan.host_bytes : 0;
         if (x3) {
             uint64_t avail_kb = 0;
             std::ifstream mi("/proc/meminfo");
             for (std::string line; std::getline(mi, line);) {
                 if (line.rfind("MemAvailable:", 0) == 0) avail_kb = std::strtoull(line.c_str() + 13, nullptr, 10);
             }
-            std::printf("[nemochonk] EXL3 experts: %d of %.2f MiB; VRAM %d slots (%.2f GiB), RAM %.2f GiB pinned (available %.1f GiB)\n",
-                        total_experts, one_exp_b / 1048576.0, slots, (double)slots * one_exp_b / 1073741824.0,
-                        x3_host_b / 1073741824.0, avail_kb / 1048576.0);
+            std::printf("[nemochonk] EXL3 experts (gpu%d blocks=%d..%d ep=%d/%d): %d of %.2f MiB; VRAM %d slots (%.2f GiB), RAM %.2f GiB pinned (available %.1f GiB)\n",
+                        opt.device, d.bb, d.be, ep_rk, ep_sz, x3_plan.total_experts, one_exp_b / 1048576.0, slots,
+                        (double)slots * one_exp_b / 1073741824.0, x3_host_b / 1073741824.0, avail_kb / 1048576.0);
             if (opt.host_tier_disabled || avail_kb * 1024ULL < x3_host_b + (4ULL << 30)) {
                 throw std::runtime_error("NemoChonk EXL3: the RAM tier needs " + std::to_string(x3_host_b >> 20) +
                                          " MiB of pinned memory plus 4 GiB headroom (fail-closed)");
@@ -7371,7 +7374,7 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
             const uint64_t stage_res = (d.tier.stripe_cap > 0) ? (2ULL * (uint64_t)d.tier.stripe_cap * hslot_b) : 0ULL;
             const uint64_t eff_host_b = (opt.expert_host_bytes > stage_res + hslot_b)
                                             ? (opt.expert_host_bytes - stage_res) : opt.expert_host_bytes;
-            d.tier.host_slots = x3 ? (int)(x3_host_b / hslot_b) : (int)(eff_host_b / hslot_b);
+            d.tier.host_slots = x3 ? x3_plan.host_slots : (int)(eff_host_b / hslot_b);
             d.tier.host_usable_slots = (d.tier.host_slots >= 4) ? (d.tier.host_slots - 1) : d.tier.host_slots;
             d.tier.host_slot_heads.assign((size_t)d.tier.host_slots, ExpertTierPool::PieceHeads{{0, 0, 0, 0}});
             // Allocate in <= 1.5 GiB chunks (kHostChunkSlots = 128) per Battlemage large-MoE playbook!
@@ -7790,8 +7793,9 @@ void NemoChonkModel::rollback(int keep_pos) {
         d.restore_verify_state(keep_pos);
     }
     d.cur_pos = keep_pos;
-    if (d.mtp.loaded && d.mtp.synced_pos > keep_pos) {
-        d.mtp.synced_pos = keep_pos;
+    if (d.mtp.loaded) {
+        if (d.mtp.synced_pos > keep_pos) d.mtp.synced_pos = keep_pos;
+        d.mtp.recent_h_count = std::clamp(keep_pos - d.mtp.recent_h_start, 0, d.mtp.recent_h_count);
     }
 }
 
