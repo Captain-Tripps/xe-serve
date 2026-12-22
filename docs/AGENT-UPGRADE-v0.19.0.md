@@ -1,6 +1,6 @@
 # Agent Upgrade Guide — `xe-serve v0.19.0`
 
-> **Mandatory 0-spill `v0.19.0` kernel pack:** **`47` modules** (`38` required + `9` optional), **`141` files** (`47` `bmg_g21` + `47` `bmg_g31` + `47` `.spv`), **`1,260` unique kernels**, **`0 B` spill** on both `bmg_g21` and `bmg_g31`, and **`0 / 47` Float64 `.spv`**.
+> **Mandatory 0-spill `v0.19.0` kernel pack:** **`47` modules** (`38` required + `9` optional), **`141` files** (`47` `bmg_g21` + `47` `bmg_g31` + `47` `.spv`), **`1,280` unique kernels**, **`0 B` spill** on both `bmg_g21` and `bmg_g31`, and **`0 / 47` Float64 `.spv`**.
 > The pinned release kernel-pack SHA-256 is stamped at the `v0.19.0` tag. Run `xe-serve update` (or `git pull --ff-only && ./install.sh --install-bin`, or `bash kernels/build_all.sh` locally with `ocloc`) once `v0.19.0` is tagged.
 
 ---

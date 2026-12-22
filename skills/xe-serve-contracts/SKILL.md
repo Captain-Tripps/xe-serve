@@ -13,7 +13,7 @@ Core philosophy: **fail closed** (never guess quant/geometry from filenames or s
 
 - **Dual-SKU `0 B` spill & zero-FP64 SPIR-V (`./kernels/build_all.sh`):** every dispatched kernel must compile with `0 B` spill on both `bmg_g21` and `bmg_g31`, and every `.spv` (`47/47`) must declare zero `OpCapability Float64` (guard AOT-only `double` paths behind `#ifndef XE2_PORTABLE_SPV`). `parse_stats()` fails closed directly on `.ze_info` schema drift (`per_thread_scratch_size` without `spill_size:` or missing `execution_environment`/`simd_size`).
 - **Lean `_decode128` twins (`VER-019`):** prune prefill-only kernels with `-D<MOD>_DECODE128_ONLY`; list every decode-dispatched prefix in `build_all.sh` (never narrow a filter to hide a spill).
-- **Manifest & load-time gate:** keep `install.sh` (`KERNEL_STEMS` `38` required / `OPTIONAL_KERNEL_STEMS` `9` optional = `47` modules, `114` required / `141` total files, `1,260` unique kernels) synced with `src/hardware_doctor.hpp` (`tests/test_kernel_manifest.py`), grep `src/` + `tests/` before pruning kernels, and keep `L0Runtime` `zeKernelGetProperties().spillMemSize == 0` active (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
+- **Manifest & load-time gate:** keep `install.sh` (`KERNEL_STEMS` `38` required / `OPTIONAL_KERNEL_STEMS` `9` optional = `47` modules, `114` required / `141` total files, `1,280` unique kernels) synced with `src/hardware_doctor.hpp` (`tests/test_kernel_manifest.py`), grep `src/` + `tests/` before pruning kernels, and keep `L0Runtime` `zeKernelGetProperties().spillMemSize == 0` active (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
 
 ## 2. Strict wire, cache, and manifest contracts
 
