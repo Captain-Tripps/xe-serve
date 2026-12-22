@@ -5,6 +5,8 @@
 #pragma OPENCL EXTENSION cl_intel_subgroups : enable
 #pragma OPENCL EXTENSION cl_intel_subgroups_short : enable
 #pragma OPENCL EXTENSION cl_khr_fp16 : enable
+// DG2/Xe1: no LSC 2-D block reads; the header shims the builtins.
+#include "dg2_block_io.h"
 
 // ============================================================================================================
 // Muse Glimmer 1.5 (30B) + DFlash-2 Assistant Xe2 Kernels (bmg_g21 / bmg_g31, hard 0 B spill gate).

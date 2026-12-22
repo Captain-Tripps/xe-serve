@@ -146,6 +146,8 @@ add_executable(xe-serve
     src/nemotron_h_model.cpp
     src/inkling2_model.cpp
     src/llama_model.cpp
+    src/lfm3_model.cpp
+    src/lfm3_dflash2.cpp
     src/qwen4_vision.cpp
     src/qwen4_dflash2.cpp
     src/deepseek_v41_engram.cpp
@@ -204,6 +206,18 @@ if(XE_SERVE_FAULT_INJECT)
     foreach(_xe_tgt xe-serve xe_serve_cli_os xe_serve_http_o2)
         target_compile_definitions(${_xe_tgt} PRIVATE XE_SERVE_FAULT_INJECT)
     endforeach()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_muse_prefix_gpu.cpp")
+    add_executable(test_muse_prefix_gpu EXCLUDE_FROM_ALL
+        tests/test_muse_prefix_gpu.cpp
+        src/muse_glimmer_model.cpp
+        src/l0_runtime.cpp
+        src/safetensors.cpp
+    )
+    target_include_directories(test_muse_prefix_gpu PRIVATE src)
+    target_compile_options(test_muse_prefix_gpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(test_muse_prefix_gpu PRIVATE ze_loader Threads::Threads)
 endif()
 
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")

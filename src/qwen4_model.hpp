@@ -342,10 +342,26 @@ class Qwen4DFlash2Drafter;
 // A prefix snapshot on its way into an admitted slot. The worker owns copies and error until state leaves Busy; entry keeps the sources alive.
 struct Q4PrefixUpload {
     enum : int { Busy, Done, Failed, Undrained };
+    // Shared wake handle installed by the scheduler; the worker notifies without retaining a raw scheduler pointer.
+    struct Notifier {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool alive = true;
+        std::function<void()> on_done;
+    };
     std::shared_ptr<const Q4PrefixEntry> entry;
     std::vector<Q4UploadCopy> copies;
     std::atomic<int> state{Busy};
     std::exception_ptr error;
+    std::shared_ptr<Notifier> notifier;
+    void finish(int final_state) {
+        state.store(final_state, std::memory_order_release);
+        if (notifier) {
+            std::lock_guard<std::mutex> lk(notifier->mu);
+            notifier->cv.notify_all();
+            if (notifier->alive && notifier->on_done) notifier->on_done();
+        }
+    }
 };
 
 class Qwen4Engine {
@@ -597,6 +613,8 @@ public:
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t256_silu_row_{};    // b4..b10 (256-GRF, 128Mx256N i8xu8 fused up+SiLU -> per-row INT8, I=256)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t512_{};             // b4..b10 (256-GRF, 128Mx512N i8xu8 gate, reads A_gate 1x)
     std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t512_silu_row_{};    // b4..b10 (256-GRF, 128Mx512N i8xu8 fused up+SiLU -> per-row INT8, I=512)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t384_{};             // b4..b10 (256-GRF, 128Mx384N i8xu8 gate/down, I=384 TP=2)
+    std::array<ze_kernel_handle_t, 9> k_exl3_moe_pre_i8u8_t384_silu_row_{};    // b4..b10 (256-GRF, 128Mx384N i8xu8 fused up+SiLU -> per-row INT8, I=384)
     ze_kernel_handle_t k_exl3_moe_silu_row_ = nullptr;                         // fused SwiGLU+suh+FWHT128 -> per-row INT8 for i8u8 down
     Q4Linear lm_head_exl3_;
     void* d_exl3_a_f16_    = nullptr; // [max(M*max_lin_k, P_max*max(H,I_moe), 2*P_dec*H)] FP16
@@ -1519,6 +1537,11 @@ public:
     std::mutex upload_mu_;
     std::condition_variable upload_cv_;
     std::deque<std::shared_ptr<Q4PrefixUpload>> upload_q_;
+    std::shared_ptr<Q4PrefixUpload::Notifier> upload_notifier_;
+    void set_prefix_upload_notifier(std::shared_ptr<Q4PrefixUpload::Notifier> n) {
+        std::lock_guard<std::mutex> lk(upload_mu_);
+        upload_notifier_ = std::move(n);
+    }
     // Names every buffer a restore of snap writes into the selected slot, for both restore paths.
     template <class Vec, class Cow> void visit_restore(const Q4RankSnapshot& snap, Vec&& upload_vec, Cow&& upload_cow);
     void run_prefix_upload(Q4PrefixUpload& u);
@@ -1895,6 +1918,12 @@ private:
     void moe_hot_save(const char* when) noexcept;
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
+    bool try_launch_exl3_moe_wave_i8u8(const Q4LayerWeights& lw, void* x, void* slot_ids,
+                                       void* perm_w, void* tiles_w, void* nt_w,
+                                       void* gate_buf, void* up_buf, void* exp_out,
+                                       int rows, int nt, int I, int top_k,
+                                       bool all_f16, bool use_t32,
+                                       int sg_slot, int su_slot, int sd_slot);
     void moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int M, int I);
     // Tile GEMM kernel of one XeBit3 / XeBit4 routed projection. The bucket pass emits a single
     // tile size for both projections, so a tile is only used when each projection has a kernel

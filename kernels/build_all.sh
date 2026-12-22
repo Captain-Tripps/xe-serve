@@ -68,6 +68,9 @@ TARGETS = [
     ("qwen3_dflash2", "qwen3_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      9, True, None),
+    ("lfm3_ops", "lfm3_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     5, True, None),
     ("qwen3_verify_shared_kv", "qwen3_verify_shared_kv.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      1, True, None),
@@ -237,10 +240,10 @@ TARGETS = [
     # Dense: 10 decode + 12 Split-K (10 partial, 2 reduce) + 16 prefill, plus 4 LM-head projections.
     # MoE: 17 decode + 70 prefill + 7 pre32, including DeepSeek expert-slab kernels.
     # The remaining 13 handle input transforms, activations and weighted reduction.
-    # 166 = 165 (main #322) + 1 (exl3_moe_input_had128_pos_f16 row-parallel large-P MoE input rotation).
+    # 191 = 179 + 12 (t384 and t384_silu_row x b4..b10 for I_moe=384 TP=2 rank-0 AR straggler).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     179, True, None),
+     191, True, None),
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
@@ -295,6 +298,10 @@ TARGETS = [
     ("qwen4_paged_kv", "qwen4_paged_kv.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      8, True, None),
+    # Optional zero-copy shared-prefix paged BF16 global KV kernels for Muse Glimmer (XE_MUSE_KV_ZEROCOPY=1): 0-spill gated.
+    ("muse_paged_kv", "muse_paged_kv.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     4, True, None),
     # Optional XeDraft-v2 L2-resident 16K INT4 g128 shortlist draft head (kernels/xedraft_v2_l2_head.cl): pure 128-GRF, 0-spill gated.
     ("xedraft_v2_l2_head", "xedraft_v2_l2_head.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
@@ -711,11 +718,11 @@ for stem, cl_file, opts, *_ in selected:
         spv_cache = spv_res["cache"]
     for dev, res in aot_results:
         shutil.copy2(res["outputs"]["bin"], root / f"{stem}_{dev}.bin")
-        # Arch-specific SPIR-V: ocloc's SPIR-V is emitted for the device it was
-        # compiled for, so keep <stem>_<dev>.spv next to the AOT binary (the
-        # portable <stem>.spv below stays the first target's unless the source
-        # requires the FP32-only portable variant).
-        shutil.copy2(res["outputs"]["spv"], root / f"{stem}_{dev}.spv")
+        # Only the separate DG2/Xe1 fork consumes arch-specific SPIR-V. Battlemage
+        # uses the validated portable fallback, so stale bmg_* SPIR-V is never published.
+        if dev == "acm_g10":
+            validate_spv(res["outputs"]["spv"], f"{stem} ({dev})")
+            shutil.copy2(res["outputs"]["spv"], root / f"{stem}_{dev}.spv")
         if not spv_saved:
             shutil.copy2(res["outputs"]["spv"], root / f"{stem}.spv")
             spv_saved = True

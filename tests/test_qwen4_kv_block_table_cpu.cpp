@@ -13,6 +13,7 @@
 
 #include "../src/qwen4_kv_block_table.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -219,6 +220,90 @@ void test_cow_detach_on_unaligned_write() {
     std::printf("[PASS] COW detach on unaligned write\n");
 }
 
+void test_prepare_restore_partial_and_full_miss() {
+    CpuBackend be;
+    const auto g = make_geom(3, 2);
+    auto toks_a = make_tokens(2048, 1000);
+    auto toks_partial = make_tokens(3072, 1000);
+    auto toks_miss = make_tokens(2048, 9000);
+    for (size_t i = 1024; i < toks_partial.size(); ++i) toks_partial[i] += 20000;
+    const Q4KvBlockPool::KeyContext ctx{1024, 0x0202, 0, 4242ULL};
+
+    {
+        Q4KvBlockPool pool(be, g, 2, 8, 8);
+        assert(pool.prepare_slot_write(0, 0, 2048));
+        const int32_t a0 = pool.slot_phys_id(0, 0);
+        const int32_t a1 = pool.slot_phys_id(0, 1);
+        for (int layer = 0; layer < g.num_qsa_layers; ++layer) {
+            std::memset(pool.block_layer_ptr(a0, layer), 0x50 + layer, g.layer_block_bytes());
+            std::memset(pool.block_layer_ptr(a1, layer), 0x70 + layer, g.layer_block_bytes());
+        }
+        assert(pool.publish_prefix_blocks(0, ctx, toks_a.data(), toks_a.size()) == 2);
+
+        // A restores into the second slot as two shared blocks.
+        assert(pool.prepare_restore(1, ctx, toks_a.data(), toks_a.size()) == 2);
+        assert(pool.slot_phys_id(1, 0) == a0 && pool.slot_phys_id(1, 1) == a1);
+        assert(pool.phys_refcount(a0) == 3 && pool.phys_refcount(a1) == 3);
+
+        // Partial B keeps only block zero shared and allocates the missing tail.
+        assert(pool.prepare_restore(1, ctx, toks_partial.data(), toks_partial.size()) == 1);
+        assert(pool.slot_num_blocks(1) == 3);
+        assert(pool.slot_phys_id(1, 0) == a0);
+        assert(pool.slot_phys_id(1, 1) != a1);
+        assert(pool.phys_refcount(a0) == 3);
+        assert(pool.phys_refcount(a1) == 2);
+        for (size_t b = 1; b < 3; ++b) {
+            const int32_t pid = pool.slot_phys_id(1, static_cast<int>(b));
+            for (int layer = 0; layer < g.num_qsa_layers; ++layer)
+                std::memset(pool.block_layer_ptr(pid, layer), static_cast<int>(0x90 + b + layer), g.layer_block_bytes());
+        }
+
+        // Reattaching A must not disturb either published A plane.
+        assert(pool.prepare_restore(1, ctx, toks_a.data(), toks_a.size()) == 2);
+        for (int layer = 0; layer < g.num_qsa_layers; ++layer) {
+            const auto* p0 = static_cast<const uint8_t*>(pool.block_layer_ptr(a0, layer));
+            const auto* p1 = static_cast<const uint8_t*>(pool.block_layer_ptr(a1, layer));
+            assert(std::all_of(p0, p0 + g.layer_block_bytes(),
+                               [&](uint8_t v) { return v == uint8_t(0x50 + layer); }));
+            assert(std::all_of(p1, p1 + g.layer_block_bytes(),
+                               [&](uint8_t v) { return v == uint8_t(0x70 + layer); }));
+        }
+
+        // A sub-block prompt (17 tokens) can never attach a 1024-token block: it is a full
+        // miss, releases the old attachment and allocates exactly one private block.
+        auto toks_sub = make_tokens(17, 1000);
+        assert(pool.prepare_restore(1, ctx, toks_sub.data(), toks_sub.size()) == 0);
+        assert(pool.slot_num_blocks(1) == 1);
+        assert(pool.slot_phys_id(1, 0) != a0);
+        assert(pool.phys_refcount(a0) == 2 && pool.phys_refcount(a1) == 2);
+
+        // A full miss releases the old attachment before allocating replacement blocks.
+        assert(pool.prepare_restore(1, ctx, toks_miss.data(), toks_miss.size()) == 0);
+        assert(pool.slot_num_blocks(1) == 2);
+        assert(pool.slot_phys_id(1, 0) != a0 && pool.slot_phys_id(1, 1) != a1);
+        assert(pool.phys_refcount(a0) == 2 && pool.phys_refcount(a1) == 2);
+        for (size_t b = 0; b < 2; ++b) {
+            const int32_t pid = pool.slot_phys_id(1, static_cast<int>(b));
+            for (int layer = 0; layer < g.num_qsa_layers; ++layer)
+                std::memset(pool.block_layer_ptr(pid, layer), 0xB0 + layer, g.layer_block_bytes());
+        }
+        assert(pool.prepare_restore(1, ctx, toks_a.data(), toks_a.size()) == 2);
+        for (int layer = 0; layer < g.num_qsa_layers; ++layer) {
+            const auto* p0 = static_cast<const uint8_t*>(pool.block_layer_ptr(a0, layer));
+            const auto* p1 = static_cast<const uint8_t*>(pool.block_layer_ptr(a1, layer));
+            assert(std::all_of(p0, p0 + g.layer_block_bytes(),
+                               [&](uint8_t v) { return v == uint8_t(0x50 + layer); }));
+            assert(std::all_of(p1, p1 + g.layer_block_bytes(),
+                               [&](uint8_t v) { return v == uint8_t(0x70 + layer); }));
+        }
+        pool.release_slot(0);
+        pool.release_slot(1);
+    }
+    assert(be.live.empty());
+    assert(be.alloc_count == be.free_count);
+    std::printf("[PASS] prepare_restore partial/full miss and shared-plane preservation\n");
+}
+
 void test_eviction_safety_and_collision_witness() {
     CpuBackend be;
     const auto g = make_geom(2, 2);
@@ -258,6 +343,7 @@ int main() {
     test_geometry();
     test_zerocopy_c8_32k_sharing();
     test_cow_detach_on_unaligned_write();
+    test_prepare_restore_partial_and_full_miss();
     test_eviction_safety_and_collision_witness();
     std::printf("[ALL PASS] test_qwen4_kv_block_table_cpu\n");
     return 0;
