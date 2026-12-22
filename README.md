@@ -22,6 +22,16 @@
 - **Every Battlemage card (`10–32 GB` VRAM) and `16 GB` RAM PCs:** streams cold MoE experts (`VRAM -> RAM -> O_DIRECT NVMe`), supports `9.54 GiB` `LM4` PLE tables, fits `1M` single-card context (`k8v4` / `int4`), and scales across GPUs (`--tp 2`, `--pp auto`, `--ep 2`).
 - **Quality-first serving:** exposes OpenAI Chat, Anthropic Messages (`/v1/messages`), and OpenAI Responses (`/v1/responses`) APIs with lossless speculative decoding (`ndiff = 0`) and real model-card sampling benchmarks (`T > 0`).
 
+## What Sets `xe-serve` Apart
+
+| Dimension | Typical GPU / Local Serving Stacks | `xe-serve` |
+|---|---|---|
+| **Weights & Quants** | Proprietary offline bakes, engine-locked repacks, or multi-100 GB prep pipelines | **Standard public Hugging Face weights** — native zero-conversion **EXL3 (`mul1`)**, MXFP4, FP8, INT4 QAT, and BF16 |
+| **Toolchain & Kernels** | Multi-GB oneAPI / SYCL / PyTorch runtimes, JIT stalls, or unverified register spills | **Pure C++20 + Level-Zero** with a SHA-256-verified **`0 B`-spill AOT pack** (`bmg_g21`, `bmg_g31`, zero-FP64 SPIR-V) |
+| **Speculative Decoding** | Approximate drafting or greedy-only speedups that can drift from the base model | **Bit-exact lossless drafting (`ndiff = 0`, `drafts > 0` verified)** across MTP, DFlash-2, Glimpse, and SoloSpec |
+| **Benchmarks & Quality** | Deterministic `T=0` speed headlines, short-prompt cherries, or unmeasured quant drift | **Real model-card sampling (`T > 0`, `n=3` medians)** across `4K -> 256K+` (never greedy speed headlines), multi-domain **KL vs BF16**, **NIAH recall**, and 200+ CI/sanitizer suites |
+| **Hardware & Context** | VRAM-only limits (`32 GB`-only assumptions or `128K` context caps) | **Full `10–32 GB` Arc + `16 GB` RAM coverage** via 3-tier `VRAM -> RAM -> NVMe` MoE, zero-copy paged KV, `1M` single-card context, and `--tp 2` / `--pp auto` |
+
 > **When to use Cascadia instead:** if you run Windows, multi-PC LAN clusters, or Intel AI PCs (Panther Lake, Lunar Lake, or Arrow Lake iGPU/NPU), use **[Cascadia](https://github.com/labscommunity/cascadia)** (Apache-2.0) or **[Cascadia Enterprise](https://cascadia.to)**. See [`docs/CASCADIA.md`](docs/CASCADIA.md).
 
 ---
@@ -90,7 +100,7 @@ All figures below use real model-card sampling (`T > 0`, thinking on); speculati
 
 ## Supported Models
 
-`xe-serve` supports 10 model families: **Qwen4-35B-A3B** (text, vision, `--loop`, `--lora`, EXL3 & XeBit), **Meta Muse Glimmer 1.5** (`30B` INT4 QAT / EXL3, 50L vision, `DFlash-2`, `1M` Q4 KV), **Mistral 5 / NemoChonk** (`Nano 95B` & `Flash 422B` MXFP4 / EXL3, Depth-3 MTP, Pixtral vision), **DeepSeek-V4.1-Flash** (`748B`/`763B` EXL3 / FP8 / MXFP4, DSpark), **GLM-5.3-Flash** (`318B` EXL3, Layer-45 MTP), **Gemma-4** (`E2B`–`31B`), **Qwen3.8 / 3.5** (`27B` & `180B`), **NemotronH / Cascade-3** (`30B-A3B`, XML tools), **Llama-3.1 / 3.3**, and **Inkling-2**.
+`xe-serve` supports 11 model families: **Qwen4-35B-A3B** (text, vision, `--loop`, `--lora`, EXL3 & XeBit), **Meta Muse Glimmer 1.5** (`30B` INT4 QAT / EXL3, 50L vision, `DFlash-2`, `1M` Q4 KV), **Mistral 5 / NemoChonk** (`Nano 95B` & `Flash 422B` MXFP4 / EXL3, Depth-3 MTP, Pixtral vision), **DeepSeek-V4.1-Flash** (`748B`/`763B` EXL3 / FP8 / MXFP4, DSpark), **GLM-5.3-Flash** (`318B` EXL3, Layer-45 MTP), **Gemma-4** (`E2B`–`31B`), **Qwen3.8 / 3.5** (`27B` & `180B`), **NemotronH / Cascade-3** (`30B-A3B`, XML tools), **LiquidAI LFM3** (`1.7B` BF16 + `DFlash-2`), **Llama-3.1 / 3.3**, and **Inkling-2**.
 
 - Pre-quantized collections: [Qwen4-35B-A3B Tiers + PLE + DFlash-2](https://huggingface.co/collections/SergiioB/xe-serve-qwen4-35b-a3b-intel-arc-battlemage-6b13db5dbb20ee56eb44363f) · [Qwen3.8, Gemma-4 & Xe2 Models](https://huggingface.co/collections/SergiioB/xe-serve-qwen38-gemma-4-and-xe2-models-6b13db5e1608b0905bca833f) · [EXL3 Conversion Guide](docs/EXL3-CONVERSION-GUIDE.md).
 - Missing a model? Open a [Model Support Request](https://github.com/SergiioB/xe-serve/issues/new?template=model-request.yml).
@@ -101,7 +111,7 @@ All figures below use real model-card sampling (`T > 0`, thinking on); speculati
 
 | If you want to... | Read this |
 |---|---|
-| Orient in the repo, build rules, and engineering invariants | [`AGENTS.md`](AGENTS.md) |
+| Orient in the repo, build rules, and engineering invariants | [`AGENTS.md`](AGENTS.md) · [`docs/INDEX.md`](docs/INDEX.md) |
 | Pick the right model, quant, and launch flags for an Arc rig | [`skills/xe-serve-rig-advisor/SKILL.md`](skills/xe-serve-rig-advisor/SKILL.md) |
 | Follow card-by-card setup guides (B570 to 2x B70, 16 GB RAM, DeepSeek) | [`docs/HARDWARE-SETUP-GUIDE.md`](docs/HARDWARE-SETUP-GUIDE.md) |
 | Look up every CLI flag, environment variable, and HTTP endpoint | [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md) |
@@ -109,7 +119,7 @@ All figures below use real model-card sampling (`T > 0`, thinking on); speculati
 | Map `src/` engines, kernels, and subsystem ownership | [`skills/xe-serve-architecture/SKILL.md`](skills/xe-serve-architecture/SKILL.md) |
 | Check model-specific playbooks and known tuning recipes | [`skills/xe-serve-model-playbooks/SKILL.md`](skills/xe-serve-model-playbooks/SKILL.md) |
 | Verify format, parity, and release contracts | [`skills/xe-serve-contracts/SKILL.md`](skills/xe-serve-contracts/SKILL.md) |
-| Upgrade between versions or inspect release deltas | [`docs/AGENT-UPGRADE-v0.18.0.md`](docs/AGENT-UPGRADE-v0.18.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
+| Upgrade between versions or inspect release deltas | [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md) · [`docs/AGENT-UPGRADE-v0.18.0.md`](docs/AGENT-UPGRADE-v0.18.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
 
 ---
 
@@ -130,5 +140,6 @@ python3 tools/xe_release_bench.py report --model ~/models/Qwen4-35B-A3B-XeBit4.3
 
 ## Community & License
 
+- **Docs & Guides:** [Docs & Skills Map](docs/INDEX.md) · [Upgrade Guide (`v0.19.0`)](docs/AGENT-UPGRADE-v0.19.0.md) · [Changelog](CHANGELOG.md)
 - **Community:** [Discord](https://discord.gg/VvJ5urCfva) · [Contributing](CONTRIBUTING.md) · [Ko-fi](https://ko-fi.com/sergiiobs) · [b70-launcher GUI](https://github.com/SergiioB/b70-launcher)
 - **License:** [Apache-2.0](LICENSE) (preserve [`NOTICE`](NOTICE) and cite via [`CITATION.cff`](CITATION.cff)).

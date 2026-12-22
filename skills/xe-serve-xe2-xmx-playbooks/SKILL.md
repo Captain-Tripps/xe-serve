@@ -5,7 +5,7 @@ description: Use when diagnosing slow prefill/decode or choosing an Xe2/XMX opti
 
 # Xe2/XMX performance playbook
 
-> **Jump:** §1 Regimes · §2 Silicon constants · §3 Decode laws · §4 Prefill laws · §5 Shipped primitives · §6 Dead ends
+> **Jump:** §1 Regimes · §2 Silicon constants · §3 Decode laws · §4 Prefill laws · §5 Shipped primitives · §6 Dead ends · §7 Host wait-hunter
 
 Applies to Battlemage (`bmg_g21`: B570/B580/B50/B60; `bmg_g31`: Pro B65/B70). Build, spill gate and AB/BA workflow: `xe-serve-kernel-pr`. TP/PP/replay: `xe-serve-multi-gpu-and-graphs`.
 
@@ -83,5 +83,15 @@ Each entry names the setup that failed. A different shape can justify one new me
 - **GRF / tiling:** 128-GRF for every kernel without a per-kernel profile; L2-Strip at `M <= 16` (`3,608` launches per step on Muse); `WY_SUB=512` on one GPU; tile-order MoE Hadamard; strip-mined MoE `down_proj + reduce`.
 - **Numerics:** uncalibrated INT4 activations on W4A8 or BF16 QAT models (false refusals on Muse); verify-only BF16 WY GDN (not exact); SLM-tree to subgroup exact reduction (`11.9 -> 66.5 us`).
 - **Multi-GPU:** BF16 VNNI hyper-connection weights and `hc_m_sub=512` at `--tp 2`; a `5 ms` P2P spin cap at `--ep 2`; PP micro-chunking on NVMe-backed MoE.
+
+## 7. Hunting `100×–1000×` host waits & decode vs prefill impact
+
+Before assuming a model is GPU-bound, run this **4-step wait-hunter pass** on every new or slow engine (`#363` found `549×` & `154×` waits hiding in plain sight):
+1. **Static grep scan (`src/`):** `grep -rnE "sleep_for|usleep|nanosleep|sched_yield|this_thread::yield|wait_for|->sync\(|\.sync\(|zeEventHostSynchronize|zeCommandQueueSynchronize|zeFenceHostSynchronize" src/` — flag every hit inside a per-token, per-layer, per-chunk, or multi-GPU/batch loop.
+2. **Attribute wall vs GPU time:** run `XE_SERVE_TS_PROFILE=1` and compare `sum(GPU kernel time)` vs wall time. Any gap `> 5%` is host dispatch, sync/sleep polling, `d2h()+sync()`, or un-overlapped DMA/NVMe wait.
+3. **Classify impact (Decode vs Prefill):**
+   - **Decode-critical (`10–100×` per-token/per-layer sensitivity):** fixed `sleep_for(1ms)` polling (`1,060 → 1.9 µs` via CV `Notifier`, **`549×`**), bare futex/unbounded yield multi-GPU barriers (`3,965 → 25.7 ns` via 3-phase adaptive Dekker in `src/spin_wait.hpp`, **`154×`**), unbatched `clock_gettime` in `L0Runtime::host_wait` (**`32×`** fewer syscalls with `Batch=32`), per-layer router `d2h()+sync()`, and `20 ms` yield storms (cap `<= 2 ms`).
+   - **Prefill / Multi-turn TTFT-critical:** per-chunk `rt->sync()` between prefill chunks, synchronous `Q4PrefixUpload` / snapshot capture sleeps, fixed multi-ms batch rendezvous timers (`5,000 → 500 µs`, **`10×`**), and per-stripe blocking `pread`/`rt->sync()` instead of async `io_uring` `PRE_COLD` + event-chained `BCS1`/`CCS` ping-pong.
+4. **Fix rule:** replace polling sleeps with CV `Notifier`, replace bare barriers with adaptive Dekker, hoist/coalesce `d2h()` syncs, and verify with TSan + ASan + live AB/BA (`ndiff = 0`).
 
 Report the regime, MBU or TOPS, AB/BA with spread, `ndiff`, spill on both SKUs and what was not tested. Then pass `xe-serve-contracts` §8.

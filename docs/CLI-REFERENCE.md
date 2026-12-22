@@ -1,4 +1,9 @@
-# xe-serve CLI & Environment Reference (`v0.17.0`)
+# xe-serve CLI & Environment Reference (`v0.19.0`)
+
+> **Flag Tiers — Start Here:**
+> - **Tier 1 (Zero-Config Auto — 95% of users):** Run `xe-serve quickstart` or `xe-serve run --model <dir>`. It auto-detects GPUs + RAM via `xe-serve doctor` and enables all lossless defaults automatically.
+> - **Tier 2 (Top 5 Power Flags):** `--max-concurrent`, `--kv-quant` / `--max-seq`, `--dflash` / `--mtp-k` / `--dspark`, `--moe-host-gb` / `--moe-hot-profile`, and `--vision-residency ram|cpu` / `--no-vision`.
+> - **Tier 3 (Advanced / Rollback `XE_*`):** Ignore for normal use — reserved for narrow opt-ins, A/B diagnostics, or safe rollbacks.
 
 Defaults are compiled into the binary. When a model has a narrower limit than the parser, the narrower limit wins and unsupported combinations fail closed. CLI flags beat environment variables.
 
@@ -311,7 +316,9 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `--int8-lm-head` / `--bf16-lmh` / `--bf16-hc` / `--bf16-head` | INT8 or exact BF16 `lm_head` and Hyper-Connections (`--bf16-head` = both) |
 | `--eval-seq-logits <in.bin> <out.bin>`, `--eval-prefill-logits <in> <out>`, `--dump-logits <file>`, `--verify-vision <png> <ref>` | FP16 row-logits evaluators for KL against a reference; debug comparison |
 
-## Environment variables
+## Environment variables — Advanced / Rollback / Diagnostics (Ignore for Normal Use)
+
+> **Most users should skip this entire table.** Lossless wins are ON by default or auto-wired by `xe-serve run --model <dir>`. Use `XE_*` variables only for narrow opt-in memory/swarm overrides, A/B measurement, or safe rollback when filing a bug report.
 
 | Variable | Meaning |
 |---|---|
@@ -389,7 +396,13 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_MG_XMX_DRAFT_ATTN` | Muse Glimmer 1.5 DFlash-2 drafter attention over the draft block (`B <= 16`): `1` (default) uses the XMX kernel `mg_dflash_bidir_attn_xmx_d128`, `0` falls back to the scalar `mg_dflash_bidir_attn_slm_s1_d128` |
 | `XE_MG_TS_DRAFT` | With `XE_SERVE_TS_PROFILE=1`, `1` also prints the per-kernel `[TS-PROFILE ...]` table of the Muse Glimmer 1.5 DFlash-2 drafter (`draft_propose`, `draft_ingest`) |
 | `XE_HC_G32` | Qwen4 INT8 group-32 Hyper-Connections (`1` default; set `0` on native Arc B580 to recover `~5%` MTP-K2 decode speed while keeping `ndiff = 0`) |
-| `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: GDN recurrent state stored as BF16 with the recurrence still FP32 (opt-in: the state is rounded to BF16 at every store). Qwen4 `60 → 30 MiB/slot`; Qwen3.5/3.8 hybrids too (Qwen3.8-27B: `144 → 72 MiB` resident, `-151 MB` state traffic per decode token). Any other value fails closed |
+| `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: GDN recurrent state stored as BF16 with the recurrence still FP32 (opt-in: state rounded to BF16 at every store; any other value fails closed). Qwen4 `60 → 30 MiB/slot`; Qwen3.5/3.8 hybrids too (`Qwen3.8-27B`: `144 → 72 MiB` resident, `-151 MB` state traffic/tok, `0-ULP` fused core). Use for high concurrency (`C=8..32`) on `24–32 GB` cards; keep `fp32` on native B580 single-stream |
+| `XE_KV_ZEROCOPY_PREFIX` | Qwen4 multi-slot serving (`0\|1`, default `0`): `1` enables zero-copy shared-prefix `kv_block_table` deduplication across concurrent slots (`9.45×` lower KV VRAM / `-89.4%` and `-18.1%` TTFT at `C=8` `~4K` shared prefix on `1× B70`, `8/8` serial and `8/8` concurrent exact). Requires single-rank INT8 KV Qwen4; `0` rolls back cleanly |
+| `XE_MUSE_KV_ZEROCOPY` | Muse Glimmer 1.5 multi-slot serving (`0\|1`, default `0`): `1` enables zero-copy shared-prefix paged global KV deduplication across concurrent slots (`-35.5%` KV VRAM, `-42.5%` TTFT, `1.44×` aggregate throughput at `C=8` `3.9K` shared prefix on `1× B70`, `8/8` serial exact). Requires single-GPU full-model BF16 KV `D=128` without `--dflash`; `0` rolls back cleanly. Tuning overrides: `XE_MUSE_KV_ZEROCOPY_CACHE_BLOCKS` (`16..4096`, default `256`) and `XE_MUSE_KV_ZEROCOPY_SWA_SNAPS` (`1..64`, default `8`) |
+| `XE_QSA_INDEX` | Qwen4 sparse-attention indexer format: `bf16` (default) or `crht2b` (`34 B/group`, `7.53×` smaller index: `2.50 GiB → 340 MiB` at `4M`, `20/20` NIAH @ `131K`). Use for `256K–4M` single-card contexts; `bf16` is the rollback |
+| `XE_DFLASH_L2_HEAD`, `XE_MUSE_DFLASH_L2_HEAD` | Opt-in L2-resident `INT4 g128` shortlist draft head (`0\|1`, default `0`) for Qwen4 (`17 MiB`) and Muse Glimmer 1.5 (`20.7 MiB`). Enable only when paired with a corpus-frequency vocabulary map (`>= 92%` hit); `0` rolls back cleanly |
+| `XE_GLM5_MLA_VNNI` | GLM-5.3-Flash absorbed-MLA (`0\|1`, default `0`): `1` packs `kv_b` into VNNI layout at load (`+0 B` VRAM, `1.59–1.80×` cold-HBM kernel win at `M=12..16`, `ndiff = 0`; E2E remains NVMe-bound on `1× B70` offload) |
+| `XE_DUMP_EATS64` | Opt-in Engine-as-Teacher (`--dump-eats64`) trace path for capturing quantized target hidden states + top-64 logits to fine-tune speculative drafters (`tools/train_glimpse_eats64.py`, `tools/train_muse_dflash_eats64.py`); default off |
 | `XE_SERVE_RESIDENCY_KEY` | Enable [local model residency](#local-model-residency) for batched single-device Qwen4 serving |
 | `XE_API_KEY`, `XE_SERVE_API_KEY`; `XE_NO_UPDATE_CHECK`, `XE_SERVE_NO_UPDATE_CHECK`; `XE_COMPACT_THRESHOLD` | Auth key when `--api-key` is absent (`XE_API_KEY` wins); opt out of update checks (`DO_NOT_TRACK`, `CI` too); soft compaction threshold (`--compact-threshold`) |
 | `XE_VRAM_RESERVE_MB`, `XE_VRAM_CAP_GIB`, `XE_MOE_CACHE_SLOTS`, `XE_MOE_CACHE_POLICY`, `XE_MOE_HOST_GB`, `XE_NGRAM_RESIDENCY`, `XE_NGRAM_CACHE_MB` | Alternatives to the matching flags (prefer the flags) |
