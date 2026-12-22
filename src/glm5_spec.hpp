@@ -479,20 +479,22 @@ Glm5SpecStats glm5_spec_decode(Target& target, Mtp& mtp, Pick&& pick, Emit&& emi
             solo->observe_ms(1 + k, verify_ms);
             if (!use_solo) solo->observe_alt(emitted, mtp_ms + verify_ms);
         }
+        // Never count verified drafts that were rolled back past an early stop (non-EOS stop, client abort, max_tokens).
+        const int committed_acc = std::min(acc, emitted);
         ++st.rounds;
         st.drafted += k;
-        st.accepted += acc;
+        st.accepted += committed_acc;
         st.verify_rows += 1 + k;
         if (use_solo) {
             ++st.solo_rounds;
             st.solo_drafted += k;
-            st.solo_accepted += acc;
-            solo_bo.on_round(acc);
+            st.solo_accepted += committed_acc;
+            solo_bo.on_round(committed_acc);
         } else {
             ++st.mtp_rounds;
         }
         if (!m.empty()) {
-            const int graded = std::min(acc, (int)m.size());
+            const int graded = std::min(committed_acc, (int)m.size());
             st.mtp_drafted += (long long)m.size();
             st.mtp_accepted += graded;
             mtp_bo.on_round(graded);

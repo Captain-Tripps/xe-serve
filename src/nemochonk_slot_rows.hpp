@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -41,6 +42,57 @@ inline std::vector<NcRowChunk> nc_row_chunks(int M) {
 // a second chunk would cost every large linear layer again.
 inline bool nc_slot_step_drafts(size_t writers) {
     return writers > 0 && 2 * writers <= (size_t)kNemoChonkRowChunk;
+}
+
+// Default active-writer occupancy ceiling for NemoChonkSlotPool MTP drafting (validated via live 2x B70 AB/BA).
+// At active_writers <= 2, solo (C=1) runs full Depth-K MTP and C=2 fits 1 draft/slot in one 4-row chunk;
+// above 2 active writers, MTP drafting stays off even if a partial rendezvous batch has <= 2 writers.
+inline constexpr int kNemoChonkAdaptiveMtpDefaultMaxActive = 2;
+
+// Parse XE_NC_ADAPTIVE_MTP_MAX_ACTIVE (fail-closed):
+//   unset / empty / "auto" -> default_max_active
+//   "0"                    -> disable MTP drafting in NemoChonkSlotPool for all occupancies
+//   "1" .. "16"            -> permit MTP drafting only while active decoding writers <= threshold
+inline int nc_adaptive_mtp_max_active(const char* env_val,
+                                      int default_max_active = kNemoChonkAdaptiveMtpDefaultMaxActive) {
+    if (env_val == nullptr || env_val[0] == '\0' || std::strcmp(env_val, "auto") == 0) {
+        return default_max_active;
+    }
+    const char* p = env_val;
+    for (const char* q = p; *q; ++q) {
+        if (*q < '0' || *q > '9') {
+            throw std::invalid_argument(
+                std::string("Fail-closed: XE_NC_ADAPTIVE_MTP_MAX_ACTIVE must be 'auto' or an integer in 0..") +
+                std::to_string(kNemoChonkSlotRowsMax) + " (got '" + env_val + "')");
+        }
+    }
+    if (std::strlen(p) > 4) {
+        throw std::invalid_argument(
+            std::string("Fail-closed: XE_NC_ADAPTIVE_MTP_MAX_ACTIVE must be 'auto' or an integer in 0..") +
+            std::to_string(kNemoChonkSlotRowsMax) + " (got '" + env_val + "')");
+    }
+    char* end = nullptr;
+    const long v = std::strtol(p, &end, 10);
+    if (end == nullptr || *end != '\0' || v < 0 || v > kNemoChonkSlotRowsMax) {
+        throw std::invalid_argument(
+            std::string("Fail-closed: XE_NC_ADAPTIVE_MTP_MAX_ACTIVE must be 'auto' or an integer in 0..") +
+            std::to_string(kNemoChonkSlotRowsMax) + " (got '" + env_val + "')");
+    }
+    return (int)v;
+}
+
+// Occupancy-aware MTP draft gates for NemoChonkSlotPool:
+// - Solo turn: active_writers == 1 (or 0 if non-shared writer), permitted iff max_active >= 1 and active_writers <= max_active.
+// - Shared step: checks total active decoding writers (not only the current rendezvous batch size) against max_active
+//   so partial rendezvous batches under C >= 3 load never fire mtp_propose_slots and lose slot-kernel/graph-replay paths.
+inline bool nc_adaptive_mtp_allow_solo(int active_writers, int max_active) {
+    if (max_active <= 0) return false;
+    return active_writers <= max_active;
+}
+
+inline bool nc_adaptive_mtp_allow_shared(size_t step_writers, int active_writers, int max_active) {
+    if (max_active <= 0 || active_writers <= 0 || active_writers > max_active) return false;
+    return nc_slot_step_drafts(step_writers);
 }
 
 struct NcSlotsConfig {

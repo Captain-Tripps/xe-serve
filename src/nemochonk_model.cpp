@@ -7757,8 +7757,9 @@ void NemoChonkModel::rollback(int keep_pos) {
         d.restore_verify_state(keep_pos);
     }
     d.cur_pos = keep_pos;
-    if (d.mtp.loaded && d.mtp.synced_pos > keep_pos) {
-        d.mtp.synced_pos = keep_pos;
+    if (d.mtp.loaded) {
+        if (d.mtp.synced_pos > keep_pos) d.mtp.synced_pos = keep_pos;
+        d.mtp.recent_h_count = std::clamp(keep_pos - d.mtp.recent_h_start, 0, d.mtp.recent_h_count);
     }
 }
 
