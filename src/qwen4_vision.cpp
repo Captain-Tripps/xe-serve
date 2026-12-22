@@ -3,6 +3,8 @@
 
 #include "qwen4_vision.hpp"
 #include <atomic>
+#include <exception>
+#include <mutex>
 #include <thread>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -1514,20 +1516,30 @@ void cpu_parallel_for(int count, int n_threads, Fn&& fn) {
         return;
     }
     std::atomic<int> next{0};
+    std::atomic<bool> failed{false};
+    std::mutex err_mu;
+    std::exception_ptr first_err;
     const int chunk = std::max(1, count / (nt * 4));
     std::vector<std::thread> pool;
     pool.reserve((size_t)(nt - 1));
     auto worker = [&]() {
-        while (true) {
-            int start = next.fetch_add(chunk, std::memory_order_relaxed);
-            if (start >= count) break;
-            int end = std::min(count, start + chunk);
-            fn(start, end);
+        try {
+            while (!failed.load(std::memory_order_relaxed)) {
+                int start = next.fetch_add(chunk, std::memory_order_relaxed);
+                if (start >= count) break;
+                int end = std::min(count, start + chunk);
+                fn(start, end);
+            }
+        } catch (...) {
+            failed.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!first_err) first_err = std::current_exception();
         }
     };
     for (int t = 1; t < nt; ++t) pool.emplace_back(worker);
     worker();
     for (auto& th : pool) th.join();
+    if (first_err) std::rethrow_exception(first_err);
 }
 
 inline void cpu_store_epilogue(uint16_t* dst, float val, int epilogue) noexcept {
