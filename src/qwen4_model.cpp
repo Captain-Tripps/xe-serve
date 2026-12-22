@@ -13618,16 +13618,18 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
             reqs.push_back((size_t)hc_b);
             reqs.push_back((size_t)blk_b);
             reqs.push_back((size_t)inj_b);
+            for (int c = 1; c < sc; ++c) {
+                reqs.push_back((size_t)topkw_b);
+                reqs.push_back((size_t)shg_b);
+            }
         } else {
             for (int c = 1; c < sc; ++c) {
                 reqs.push_back((size_t)hc_b);
                 reqs.push_back((size_t)blk_b);
                 reqs.push_back((size_t)inj_b);
+                reqs.push_back((size_t)topkw_b);
+                reqs.push_back((size_t)shg_b);
             }
-        }
-        for (int c = 1; c < sc; ++c) {
-            reqs.push_back((size_t)topkw_b);
-            reqs.push_back((size_t)shg_b);
         }
         reqs.push_back(p_sc * (size_t)top_k * (size_t)H * 2u); // d_lm_exp_out
         if (is_exl3_) {
