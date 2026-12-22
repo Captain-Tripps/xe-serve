@@ -37,6 +37,7 @@
 #include "qwen4_ep.hpp"
 #include "qwen4_pp_split.hpp"
 #include "qwen4_prefix_cache.hpp"
+#include "qwen4_prefix_upload_runs.hpp"
 #include "qwen4_tp_int8.hpp"
 #include "qwen4_step_graph.hpp"
 #include "qwen4_tp_pipeline.hpp"
@@ -341,7 +342,6 @@ class Qwen4DFlash2Drafter;
 // A prefix snapshot on its way into an admitted slot. The worker owns copies and error until state leaves Busy; entry keeps the sources alive.
 struct Q4PrefixUpload {
     enum : int { Busy, Done, Failed, Undrained };
-    struct Copy { uint8_t* dst; const uint8_t* src; size_t bytes; };
     // Shared wake handle installed by the scheduler; the worker notifies without retaining a raw scheduler pointer.
     struct Notifier {
         std::mutex mu;
@@ -350,7 +350,7 @@ struct Q4PrefixUpload {
         std::function<void()> on_done;
     };
     std::shared_ptr<const Q4PrefixEntry> entry;
-    std::vector<Copy> copies;
+    std::vector<Q4UploadCopy> copies;
     std::atomic<int> state{Busy};
     std::exception_ptr error;
     std::shared_ptr<Notifier> notifier;
