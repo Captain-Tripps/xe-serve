@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include "l0_module_path.hpp"
 #include "env_num.hpp"
 #include "host_pin_budget.hpp"
 #include "vram_reserve.hpp"
@@ -94,6 +95,7 @@ void L0Runtime::list_devices() {
             uint32_t ip_minor = (ip_ext.ipVersion >> 14) & 0xFFu;
             const char* arch = "spirv-jit";
             if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
+            else if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) arch = "acm_g10";
             else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
             uint64_t kmd_usable = 0;
             uint64_t vram = query_device_vram_bytes(dev, &kmd_usable);
@@ -145,6 +147,7 @@ std::vector<L0Runtime::GpuDeviceInfo> L0Runtime::probe_devices() {
             uint32_t ip_minor = (ip_ext.ipVersion >> 14) & 0xFFu;
             std::string arch = "spirv-jit";
             if ((ip_major == 20 && ip_minor == 1) || (props.deviceId & 0xFFF0u) == 0xE200u || (props.deviceId & 0xFFF0u) == 0xE210u) arch = "bmg_g21";
+            else if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) arch = "acm_g10";
             else if ((ip_major == 20 && ip_minor == 2) || (props.deviceId & 0xFFF0u) == 0xE220u) arch = "bmg_g31";
             uint64_t vram = query_device_vram_bytes(dev);
             out.push_back(GpuDeviceInfo{props.name, vram, props.deviceId, arch});
@@ -241,6 +244,19 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
     }
     ts_mask_ = (props.kernelTimestampValidBits >= 64) ? UINT64_MAX : ((1ULL << props.kernelTimestampValidBits) - 1ULL);
 
+    // This engine never drives integrated GPUs: the kernels are written for
+    // discrete Arc parts (Xe2 BMG or, in the DG2 fork, Xe1 ACM). Refusing here
+    // keeps an iGPU (for example an Alder Lake Iris Xe sitting at index 0 next
+    // to the Arc card) from being selected by a default `--device 0`.
+#if defined(ZE_DEVICE_PROPERTY_FLAG_INTEGRATED)
+    if (props.flags & ZE_DEVICE_PROPERTY_FLAG_INTEGRATED) {
+        throw std::runtime_error(
+            "device " + std::to_string(device_idx) + " (" + std::string(props.name) +
+            ") is an integrated GPU; xe-serve only runs on discrete Intel Arc cards "
+            "(use --list-devices and pass --device <index of the Arc card>)");
+    }
+#endif
+
     ip_version_ = ip_ext.ipVersion;
     uint32_t ip_major = (ip_version_ >> 22) & 0x3FFu;
     uint32_t ip_minor = (ip_version_ >> 14) & 0xFFu;
@@ -252,6 +268,8 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
         arch_tag_ = "bmg_g21";
     } else if ((device_id_ & 0xFFF0u) == 0xE220u) {
         arch_tag_ = "bmg_g31";
+    } else if (ip_major == 12 && (ip_minor == 55 || ip_minor == 56 || ip_minor == 57)) {
+        arch_tag_ = "acm_g10"; // DG2 / Xe1: A770, A770M, A750, A580 (DG2 fork target)
     } else {
         arch_tag_.clear(); // Unknown Intel Xe stepping -> portable SPIR-V JIT fallback
     }
@@ -356,6 +374,8 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
         }
     }
     if (const char* e = std::getenv("XE_L0_SPIN_SYNC")) spin_sync_ = !(e[0] == '0' && e[1] == '\0');
+    spin_us_ = parse_wait_us_env("XE_L0_SPIN_US", std::getenv("XE_L0_SPIN_US"), 200u, 20000u);
+    yield_limit_us_ = parse_wait_us_env("XE_L0_YIELD_LIMIT_US", std::getenv("XE_L0_YIELD_LIMIT_US"), 2000u, 50000u);
 }
 
 bool L0Runtime::try_drain_for_teardown() noexcept {
@@ -477,7 +497,38 @@ L0Runtime::~L0Runtime() {
     if (teardown_confirmed_) *teardown_confirmed_ = ok;
 }
 
+namespace {
+
+// Level Zero returns an anonymous enum; print it as hex plus the build log so a
+// failed zeModuleCreate is diagnosable instead of just "failed with empty log".
+std::string module_build_log_text(ze_module_build_log_handle_t log) {
+    if (!log) return "<no build log handle>";
+    size_t lsz = 0;
+    if (zeModuleBuildLogGetString(log, &lsz, nullptr) != ZE_RESULT_SUCCESS || lsz == 0) {
+        return "<empty build log>";
+    }
+    std::string s(lsz, '\0');
+    if (zeModuleBuildLogGetString(log, &lsz, s.data()) != ZE_RESULT_SUCCESS) {
+        return "<build log unreadable>";
+    }
+    s.resize(std::char_traits<char>::length(s.c_str()));
+    return s;
+}
+
+std::string describe_module_failure(const char* what, const std::string& path,
+                                    ze_result_t r, ze_module_build_log_handle_t log) {
+    char hex[16];
+    std::snprintf(hex, sizeof(hex), "0x%08x", (unsigned)r);
+    std::string msg = what + (" failed for " + path) + " (ze_result_t=" + hex + "): ";
+    msg += module_build_log_text(log);
+    return msg;
+}
+
+}  // namespace
+
 ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
+    const bool prof = (std::getenv("XE_LOAD_PROFILE") != nullptr && std::getenv("XE_LOAD_PROFILE")[0] == '1');
+    const auto t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) throw std::runtime_error("Cannot open zebin: " + path);
     size_t sz = (size_t)ifs.tellg();
@@ -491,19 +542,20 @@ ze_module_handle_t L0Runtime::load_zebin(const std::string& path) {
     mdesc.pInputModule = bin.data();
     ze_module_handle_t mod = nullptr;
     ze_module_build_log_handle_t log = nullptr;
+    const auto t1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ze_result_t r = zeModuleCreate(context_, device_, &mdesc, &mod, &log);
+    const auto t2 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (prof) {
+        const auto sl = path.rfind('/');
+        const char* base = (sl == std::string::npos) ? path.c_str() : path.c_str() + sl + 1;
+        std::fprintf(stderr, "[load-prof] zeModuleCreate %s sz=%.2fMiB read=%.1fms create=%.1fms\n",
+                     base, sz / 1048576.0,
+                     std::chrono::duration<double, std::milli>(t1 - t0).count(),
+                     std::chrono::duration<double, std::milli>(t2 - t1).count());
+    }
     if (r != ZE_RESULT_SUCCESS) {
-        std::string msg = "zeModuleCreate failed for " + path;
-        if (log) {
-            size_t lsz = 0;
-            zeModuleBuildLogGetString(log, &lsz, nullptr);
-            if (lsz > 0) {
-                std::string s(lsz, '\0');
-                zeModuleBuildLogGetString(log, &lsz, s.data());
-                msg += ": " + s;
-            }
-            zeModuleBuildLogDestroy(log);
-        }
+        std::string msg = describe_module_failure("zeModuleCreate(native)", path, r, log);
+        if (log) zeModuleBuildLogDestroy(log);
         throw std::runtime_error(msg);
     }
     if (log) zeModuleBuildLogDestroy(log);
@@ -530,17 +582,8 @@ ze_module_handle_t L0Runtime::load_spirv(const std::string& path, const std::str
     ze_module_build_log_handle_t log = nullptr;
     ze_result_t r = zeModuleCreate(context_, device_, &mdesc, &mod, &log);
     if (r != ZE_RESULT_SUCCESS) {
-        std::string msg = "zeModuleCreate(SPIR-V) failed for " + path;
-        if (log) {
-            size_t lsz = 0;
-            zeModuleBuildLogGetString(log, &lsz, nullptr);
-            if (lsz > 0) {
-                std::string ls(lsz, '\0');
-                zeModuleBuildLogGetString(log, &lsz, ls.data());
-                msg += ": " + ls;
-            }
-            zeModuleBuildLogDestroy(log);
-        }
+        std::string msg = describe_module_failure("zeModuleCreate(SPIR-V)", path, r, log);
+        if (log) zeModuleBuildLogDestroy(log);
         throw std::runtime_error(msg);
     }
     if (log) zeModuleBuildLogDestroy(log);
@@ -550,19 +593,26 @@ ze_module_handle_t L0Runtime::load_spirv(const std::string& path, const std::str
 
 ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const std::string& stem,
                                           const std::string& jit_build_flags) {
+    const bool l0_debug = std::getenv("XE_SERVE_L0_DEBUG") != nullptr;
     if (!force_spirv_ && !arch_tag_.empty()) {
         std::string aot = kernel_dir + "/" + stem + "_" + arch_tag_ + ".bin";
         std::ifstream test(aot, std::ios::binary);
         if (test.good()) {
             try {
-                return load_zebin(aot);
+                ze_module_handle_t mod = load_zebin(aot);
+                if (l0_debug) std::fprintf(stderr, "[L0] loaded native module %s\n", aot.c_str());
+                return mod;
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[L0] AOT load failed for %s (%s); falling back to SPIR-V JIT\n",
                              aot.c_str(), e.what());
             }
+        } else if (l0_debug) {
+            std::fprintf(stderr, "[L0] no native module %s\n", aot.c_str());
         }
     }
-    std::string spv = kernel_dir + "/" + stem + ".spv";
+    // DG2/Xe1 is the only arch-specific SPIR-V consumer. Battlemage uses the
+    // validated portable SPIR-V rather than a stale arch-specific artifact.
+    std::string spv = l0_select_spv_path(kernel_dir, stem, arch_tag_);
     {
         std::ifstream test(spv, std::ios::binary);
         if (test.good()) {
@@ -571,7 +621,9 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
                             force_spirv_ ? "--force-spirv requested" : "no prebuilt AOT for this GPU arch");
                 spirv_notified_ = true;
             }
-            return load_spirv(spv, jit_build_flags);
+            ze_module_handle_t mod = load_spirv(spv, jit_build_flags);
+            if (l0_debug) std::fprintf(stderr, "[L0] loaded SPIR-V module %s\n", spv.c_str());
+            return mod;
         }
     }
     throw std::runtime_error("No compatible AOT (.bin) or SPIR-V (.spv) kernel module found for " + stem + " in " + kernel_dir);
@@ -663,7 +715,9 @@ ze_kernel_handle_t L0Runtime::get_kernel(ze_module_handle_t mod, const std::stri
     ze_kernel_handle_t k = nullptr;
     ze_result_t r = zeKernelCreate(mod, &kdesc, &k);
     if (r != ZE_RESULT_SUCCESS) {
-        throw std::runtime_error("zeKernelCreate failed for " + name);
+        char hex[16];
+        std::snprintf(hex, sizeof(hex), "0x%08x", (unsigned)r);
+        throw std::runtime_error("zeKernelCreate failed for " + name + " (ze_result_t=" + hex + ")");
     }
     register_kernel_props(k, name, false);
     kernels_[key] = k;
@@ -762,8 +816,12 @@ void L0Runtime::free_device(void* ptr, size_t bytes) {
 void* L0Runtime::alloc_host_impl(size_t bytes, size_t align, uint32_t flags) {
     if (bytes == 0) bytes = 64;
     if (!HostPinBudget::process().try_acquire(bytes, pin_current_available(bytes))) {
+        const uint64_t hr = HostPinBudget::process().headroom_bytes();
+        char hr_buf[64];
+        std::snprintf(hr_buf, sizeof(hr_buf), "%.0f MiB (%.2f GiB)", hr / 1048576.0, hr / 1073741824.0);
         throw std::runtime_error("pinned host allocation of " + std::to_string(bytes) +
-                                 " bytes refused: host memory budget requires 4 GiB of MemAvailable headroom");
+                                 " bytes refused: host memory budget requires " + std::string(hr_buf) +
+                                 " of MemAvailable headroom (override with XE_HOST_PIN_HEADROOM_MB=<MiB>)");
     }
     HostPinReservation pin(bytes);
     ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
@@ -986,7 +1044,9 @@ void L0Runtime::event_host_reset(ze_event_handle_t ev) {
 
 void L0Runtime::event_host_sync(ze_event_handle_t ev) {
     const HostScope prof(HostPhase::Sync);
-    ze_check(host_wait([ev](uint64_t ns) { return zeEventHostSynchronize(ev, ns); }), "zeEventHostSynchronize");
+    ze_check(host_wait([ev] { return zeEventQueryStatus(ev); },
+                       [ev](uint64_t ns) { return zeEventHostSynchronize(ev, ns); }),
+             "zeEventHostSynchronize");
 }
 
 void L0Runtime::event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us) {
@@ -995,30 +1055,12 @@ void L0Runtime::event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us) {
         ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
         return;
     }
-    using clk = std::chrono::steady_clock;
-    const auto t0 = clk::now();
-    const auto spin_lim = std::chrono::microseconds(spin_us);
-    const auto yield_lim = std::chrono::microseconds(20000);
-    for (;;) {
-        for (int i = 0; i < 32; ++i) {
-            const ze_result_t r = zeEventQueryStatus(ev);
-            if (r != ZE_RESULT_NOT_READY) {
-                ze_check(r, "zeEventQueryStatus");
-                return;
-            }
-#if defined(__x86_64__) || defined(_M_X64)
-            _mm_pause();
-#endif
-        }
-        const auto waited = clk::now() - t0;
-        if (waited >= yield_lim) {
-            ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
-            return;
-        }
-        if (waited >= spin_lim) {
-            std::this_thread::yield();
-        }
-    }
+    using std::chrono::microseconds;
+    const uint32_t yield_us = std::max(spin_us, yield_limit_us_);
+    ze_check(spin_then_block_batched(ZE_RESULT_NOT_READY, microseconds(spin_us), microseconds(yield_us),
+                                     [ev] { return zeEventQueryStatus(ev); },
+                                     [ev] { return zeEventHostSynchronize(ev, UINT64_MAX); }),
+             "zeEventHostSynchronize");
 }
 
 void L0Runtime::copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
@@ -1082,6 +1124,13 @@ bool L0Runtime::create_host_event_pair(ze_event_pool_handle_t& pool, ze_event_ha
     ed.index = 1;
     if (zeEventCreate(pool, &ed, &ev1) != ZE_RESULT_SUCCESS) { zeEventDestroy(ev0); zeEventPoolDestroy(pool); pool = nullptr; ev0 = nullptr; return false; }
     return true;
+}
+
+void L0Runtime::destroy_host_event_pair(ze_event_pool_handle_t& pool, ze_event_handle_t& ev0, ze_event_handle_t& ev1) noexcept {
+    if (ev0) zeEventDestroy(ev0);
+    if (ev1) zeEventDestroy(ev1);
+    if (pool) zeEventPoolDestroy(pool);
+    pool = nullptr; ev0 = nullptr; ev1 = nullptr;
 }
 
 void L0Runtime::bcs_wait(ze_event_handle_t ev) {
@@ -1162,11 +1211,16 @@ void L0Runtime::barrier() {
     ze_check(zeCommandListAppendBarrier(active_cl_, nullptr, 0, nullptr), "barrier");
 }
 
-template <class Wait> ze_result_t L0Runtime::host_wait(Wait&& wait) {
-    if (!spin_sync_) return wait(UINT64_MAX);
+template <class Poll, class Wait> ze_result_t L0Runtime::host_wait(Poll&& poll, Wait&& wait) {
+    if (!spin_sync_ || yield_limit_us_ == 0) return wait(UINT64_MAX);
     using std::chrono::microseconds;
-    return spin_then_block(ZE_RESULT_NOT_READY, microseconds(200), microseconds(20000),
-                           [&] { return wait(0); }, [&] { return wait(UINT64_MAX); });
+    const uint32_t spin_us = std::min(spin_us_, yield_limit_us_);
+    return spin_then_block_batched(ZE_RESULT_NOT_READY, microseconds(spin_us), microseconds(yield_limit_us_),
+                                   std::forward<Poll>(poll), [&] { return wait(UINT64_MAX); });
+}
+
+template <class Wait> ze_result_t L0Runtime::host_wait(Wait&& wait) {
+    return host_wait([&] { return wait(0); }, wait);
 }
 
 void L0Runtime::sync() {

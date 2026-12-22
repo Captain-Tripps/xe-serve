@@ -7,7 +7,7 @@ Fastest way for humans and coding agents to find the exact doc or skill without 
 | I want to... | Open this |
 |---|---|
 | **Copy-paste the exact command for my GPU + RAM** | [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETUP-GUIDE.md#0-quick-copy-paste-i-have-x-gpu--y-ram--run-this) |
-| **See what's new in `v0.19.0` & when to turn on each flag** | [`AGENT-UPGRADE-v0.19.0.md`](AGENT-UPGRADE-v0.19.0.md) *(current stable: [`AGENT-UPGRADE-v0.18.0.md`](AGENT-UPGRADE-v0.18.0.md))* |
+| **See what's new in `v0.19.0` & when to turn on each flag** | [`AGENT-UPGRADE-v0.19.0.md`](AGENT-UPGRADE-v0.19.0.md) *(prior: [`AGENT-UPGRADE-v0.18.0.md`](AGENT-UPGRADE-v0.18.0.md))* |
 | **Look up a CLI flag or `XE_*` environment variable** | [`CLI-REFERENCE.md`](CLI-REFERENCE.md) |
 | **Pick a quant tier or convert a Hugging Face model to EXL3** | [`QUANTIZATION-TIERS.md`](QUANTIZATION-TIERS.md) · [`EXL3-CONVERSION-GUIDE.md`](EXL3-CONVERSION-GUIDE.md) |
 | **Check real-sampling benchmarks or release measurement rules** | [`BENCHMARKS.md`](BENCHMARKS.md) · [`RELEASE-CONDITIONS.md`](RELEASE-CONDITIONS.md) |

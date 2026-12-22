@@ -1,11 +1,11 @@
 ---
 name: xe-serve-rig-advisor
-description: Use when recommending a model, quant tier, multi-GPU mode (--tp 2, --pp auto, --ep 2, split fleet), --moe-host-gb, --kv-quant, or ready-to-run xe-serve launch flags across all 10 model families for an Intel Arc Battlemage machine.
+description: Use when recommending a model, quant tier, multi-GPU mode (--tp 2, --pp auto, --ep 2, split fleet), --moe-host-gb, --kv-quant, or ready-to-run xe-serve launch flags across all 11 model families for an Intel Arc Battlemage machine.
 ---
 
 # xe-serve universal rig advisor
 
-> **Jump:** §1 Hardware & `--moe-host-gb` safety · §2 Heterogeneous multi-GPU (`76 GB`) · §3 Flagship large MoEs & Muse Glimmer 1.5 · §4 Qwen4 & remaining 5 families
+> **Jump:** §1 Hardware & `--moe-host-gb` safety · §2 Heterogeneous multi-GPU (`76 GB`) · §3 Flagship large MoEs & Muse Glimmer 1.5 · §4 Qwen4 & remaining 6 families
 
 ## 1. Map hardware first & enforce `--moe-host-gb` ceilings
 
@@ -51,21 +51,22 @@ Never run symmetric `--tp 3` across mismatched VRAM or narrow PCIe4 `x4` slots; 
 - **GLM-5.3-Flash (`318B` EXL3 `2.5 bpw`, `2× 32 GB` + `>= 64 GB` RAM):** `--pp auto` wins decode (`22.50 tok/s`), `--ep 2` wins `16K–32K` prefill (`1,283 tok/s`); always use **`--mtp-k 2`**:
   `xe-serve serve --model ~/models/GLM-5.3-Flash-EXL3-2.5 --pp auto --devices all --moe-host-gb 44 --mtp-k 2 --prefix-cache --max-seq 131072 --port 8000`
 
-## 4. Qwen4-35B-A3B & remaining 5 families
+## 4. Qwen4-35B-A3B & remaining 6 families
 
-- **Qwen4-35B-A3B** (`LM4` `9.54 GiB` PLE on `16–32 GB` RAM, `INT8` `19.37 GiB` on `32–64+ GB`; `1207` MTP on `10–16 GB`, Glimpse/DFlash-2 on `24–32 GB` & `2×`):
-  - **B570/B580 (`10–12 GB`):** `[XE_HC_G32=0] xe-serve serve --model <exl3-3.65> --ngram-table <lm4> --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 --mtp-weights <mtp> --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision` (`16 GB` RAM: `--moe-host-gb 4 --max-seq 32768 --prefix-cache-nvme-dir <dir>`; pre-build `.xeh1` with `tools/xe_moe_profile_xeh1.py` for `+86.9%` decode / `2.19×` prefill on `11.2 GiB` B580 sim).
+- **Qwen4-35B-A3B** (`LM4` `9.54 GiB` PLE on `16–32 GB` RAM, `INT8` `19.37 GiB` on `32–64+ GB`; `1207` MTP on `10–16 GB`, Glimpse/DFlash-2 on `24–32 GB` & `2×`; `XE_HOST_PIN_HEADROOM_MB` defaults to `4096` MiB):
+  - **B570/B580 (`10–12 GB`):** `[XE_HC_G32=0] xe-serve serve --model <exl3-3.65> --ngram-table <lm4> --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 --mtp-weights <mtp> --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision` (`16 GB` RAM: `--moe-host-gb 4 --max-seq 32768 --prefix-cache-nvme-dir <dir>`).
   - **Pro B50 (`16 GB`):** same with `<exl3-4.17> --moe-host-gb 16` (or `3.65` + `14`).
   - **Pro B60 (`24 GB`):** `--model <exl3-4.17> --ngram-table <int8> --max-concurrent 4 --mtp-weights <mtp> --mtp-k 3 --prefill-layer-slice 2 --kv-quant int8 --max-seq 131072`.
-  - **Pro B65/B70 (`32 GB`):** `--model <exl3-4.17> --ngram-table <int8> --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2` (multi-agent shared prefix `C=2..8`: add `XE_KV_ZEROCOPY_PREFIX=1` for `-3.10 GiB` KV VRAM & `4.2×` faster start; `1M–4M`: `--kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1` + `XE_QSA_INDEX=crht2b`; `C=16..32`: `XE_GDN_SSTATE=bf16 --max-concurrent 16`).
+  - **Pro B65/B70 (`32 GB`):** `--model <exl3-4.17> --ngram-table <int8> --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2` (multi-agent shared prefix `C=2..8`: add `XE_KV_ZEROCOPY_PREFIX=1` for `9.45×` lower KV VRAM & `-18.1%` TTFT; `1M–4M`: `--kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1` + `XE_QSA_INDEX=crht2b`; `C=16..32`: `XE_GDN_SSTATE=bf16 --max-concurrent 16`).
   - **`2×` GPUs (`--tp 2`):** `--tp 2 --tp-collective-dtype int8 --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 1048576` (batched TP2 swarm default ON).
 
 | Family | Best rig & launch flags (`xe-serve serve --model <dir> ...`) | Key constraints |
 |---|---|---|
 | **Qwen3.8-180B** (`qwen4_exp`) | `2× B70`: `--tp 2 --max-seq 262144 --no-vision` *(or `--pp auto --devices all`; `1× B70`: `--moe-cache-slots auto --moe-host-gb 28`)* | Supports `--tp 2`, `--pp auto`, and `--solospec`; `1× B70` `256K` `k8v4`. |
 | **Qwen3.8 `27B`** | `1× B60/B65/B70`: `--exl3-prefill-dtype auto --kv-quant int8 --max-seq 131072` | INT8 L2-Strip auto (`--tp 2` supported on `2×`; `XE_GDN_SSTATE=bf16` halves GDN state). |
-| **Gemma-4 `E2B..31B`** | `10–32 GB`: `--dflash <drafter> --dflash-k 4 --kv-dtype bf16-shared --max-seq 32768` *(`26B-A4B`: `--mtp-model <dir> --mtp-k 3`)* | `v0.19.0` `4×` split-K `D=512` SLM (`+13.4%` at `32K` DFlash); omit drafter for default Tier-2 COW prefix cache. |
-| **Cascade-3 / NemotronH `30B-A3B`** | `1× B70`: `--max-concurrent 8 --port 8000` *(multi-user `C=8`: `2.97×` tok/s, `35.9×` TTFT)* or `--dflash <drafter> --dflash-k 7` *(SSM prefix cache ON by default: `10–16.4×` faster multi-turn TTFT)* | `1` GPU; `--max-concurrent 1..8` (`+1.84 GiB` VRAM for 8 slots, `0%` `C=1` regression); Cascade-3 has native XML tools and `~46.8 MiB` SSM `LineagePrefixCache` with both plain and `--dflash`. |
+| **Gemma-4 `E2B..31B`** | `10–32 GB`: `--dflash <drafter> --dflash-k 4 --kv-dtype bf16-shared --max-seq 32768` *(or `--max-concurrent 16`; `26B-A4B`: `--mtp-model <dir> --mtp-k 3`)* | `v0.19.0` adds `C=16` (`262.24 tok/s`, `4.91×`) and `4×` split-K `D=512` SLM (`+13.4%` at `32K` DFlash); exact FP16 L2-Strip auto on `12B`; omit drafter for default Tier-2 COW prefix cache. |
+| **Cascade-3 / NemotronH `30B-A3B`** | `1× B70`: `--max-concurrent 8 --port 8000` *(multi-user `C=8`: `361.07 tok/s`, `2.89×`, `8/8` exact)* or `--dflash <drafter> --dflash-k 7` *(SSM prefix cache ON by default)* | `1` GPU; `1` seq with drafter + `~46.8 MiB` SSM `LineagePrefixCache` (default ON), or up to `8` batched slots (`--max-concurrent 2..8`, no drafter/prefix cache); Cascade-3 has native XML tools. |
+| **LiquidAI `LFM3-1.7B` (`#385`)** | Any `>= 6 GB` Arc: `--dflash <lfm3-dflash2-dir> --dflash-k 15 --max-seq 32768` | Day-0 BF16 + lossless `DFlash-2` (`20,429.9` `4K` prefill, `134.87 → 182.16 tok/s`, `4.14 GiB` VRAM, `ndiff = 0`). |
 | **Llama / Qwen3 (`8B`+) & Inkling-2** | `C=1`: `--exl3-prefill-dtype auto --kv-quant int8 --prefix-cache --max-seq 131072` *(Inkling-2 `C=1`: `--dspark 5 --max-seq 32768`)* · `C>1`: `--max-concurrent 4` | `DenseBatchScheduler v2` (`Llama`/`Qwen3` `C=2..32` w/ live idle-slot prefix reuse; `Inkling-2` `C=2..16`, BF16 KV) excludes `--prefix-cache-mb > 0`, `--dspark`, `--suffix-draft`, `--tp`, `--pp`. |
 
 Always cite real model-card sampling only, label `--vram-cap` figures `VRAM-cap sim on B70`, and verify flag combinations against `docs/CLI-REFERENCE.md`. To record or submit structured real-sampling + quant-viability results without opening a GitHub issue, use built-in `xe-serve bench --endpoint http://127.0.0.1:8000/v1` (or `https://xecores.com/xecores-runner.py` for cross-engine comparisons, always asking user consent before `--submit`) or query `GET https://xecores.com/api/v1/results?engine=xe-serve` (`docs/BENCHMARKS.md`).

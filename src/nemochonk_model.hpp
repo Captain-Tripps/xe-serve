@@ -10,6 +10,8 @@
 #include "dsv41_ep.hpp"
 #include "l0_runtime.hpp"
 #include "nemochonk_config.hpp"
+#include "nemochonk_slot_rows.hpp"
+#include "sampler.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +44,7 @@ struct NemoChonkOptions {
     uint64_t vram_reserve_bytes = 0;
     bool rollback = false;                     // allocate GDP/conv verify snapshots for MTP rollback()
     int slots = 1;                             // independent sequences (KV, recurrent and MTP state each); see activate_slot()
+    int prefill_chunk = 0;                     // --prefill-chunk the pipeline prefills with (sizes the slot-mode scratch)
     bool mtp_disable = false;                  // --no-mtp: skip loading built-in MTP block
     bool use_fp8_dense = true;                 // quantize qscale_weight BF16 linears to FP8 1x32 UE8M0 on load
     std::string moe_hot_profile;               // --moe-hot-profile: preload/save hottest VRAM+RAM experts (.nchp)
@@ -77,7 +80,8 @@ struct NemoChonkSlotRow {
     int32_t token = 0;
     int pos = 0;
 };
-constexpr int kNemoChonkMaxSlotRows = 4;
+// Steps above kNemoChonkRowChunk rows run their linear layers and routed experts in chunks of at most that many rows.
+constexpr int kNemoChonkMaxSlotRows = kNemoChonkSlotRowsMax;
 // One MTP draft for a slot: `hist` holds the tokens 0..pos, the pending token last.
 struct NemoChonkSlotDraft {
     int slot = 0;
@@ -92,6 +96,14 @@ struct NemoChonkTopKRow {
     int   idx[kMaxCand] = {};
     int   count = 0;
     float tail_bound = -1e38f;
+};
+
+struct NemoChonkTop64MassRow {
+    GpuTop64Mass s0{};
+    GpuTop64Mass s1{};
+    int v0 = 0;
+    int v1 = 0;
+    bool is_tp2 = false;
 };
 
 // Strict total order for GPU top-K candidates: descending value, smaller token id on ties, NaNs last.
@@ -150,6 +162,7 @@ public:
     void forward_topk(const std::vector<int32_t>& tokens, int start_pos, NemoChonkStageState* io,
                       bool all_rows, std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, float* dst_shard);
+    void read_top64_and_mass_rows(int rows, const float* temperatures, GpuTop64Mass* out);
     // Input-embedding overrides for prompt positions this stage embeds (sorted, non-overlapping spans).
     void set_embed_overrides(std::vector<NemoChonkEmbedSpan> spans);
     void clear_embed_overrides();
@@ -180,6 +193,12 @@ public:
     // Several slots share one KV memory. slot_memory_fits gives the slot memory for that many tokens, false when the pool
     // is short; the make-room callback runs when a request outgrows its memory and frees an idle slot's.
     bool slot_memory_fits(int slot, int tokens);
+    // Maps the slot memory a forward writing positions below `tokens` needs (same rounding as the forward's own check),
+    // without the make-room callback. --tp 2 reserves this way on both ranks before a parallel forward.
+    bool reserve_slot_memory(int slot, int tokens);
+    // With several slots (non-EXL3) the forward scratch is allocated once at load for this many rows and never grows;
+    // 0 = it grows on demand (one slot, or EXL3 whose 3-tier reserve covers it).
+    int scratch_rows_reserved() const;
     // First MTP draft of several slots in one pass. ok[i] is false when the slot has no hidden state to draft from.
     void mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows, std::vector<bool>& ok);
     void rollback_slot(int slot, int keep_pos);
@@ -282,6 +301,7 @@ public:
     void forward_topk(const std::vector<int32_t>& tokens, int pos, bool all_rows,
                       std::vector<NemoChonkTopKRow>& out_rows);
     void read_last_logits_row(int row, std::vector<float>& out_row);
+    void read_top64_and_mass_rows(int rows, const float* temperatures, NemoChonkTop64MassRow* out);
     // Vision: replace the input embeddings of prompt positions (applied on every stage that embeds tokens).
     void set_embed_overrides(const std::vector<NemoChonkEmbedSpan>& spans);
     void clear_embed_overrides();
@@ -291,14 +311,14 @@ public:
     // All later calls work on this sequence. The caller serialises calls and switches only between whole calls.
     void activate_slot(int slot);
     int num_slots() const { return opt_.model.slots; }
-    void mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows, std::vector<bool>& ok) {
-        stages_[0]->mtp_propose_slots(reqs, out_rows, ok);
-    }
-    void rollback_slot(int slot, int keep_pos) { stages_[0]->rollback_slot(slot, keep_pos); }
-    bool slot_memory_fits(int slot, int tokens) { return stages_[0]->slot_memory_fits(slot, tokens); }
-    void release_slot_memory(int slot) { stages_[0]->release_slot_memory(slot); }
-    void set_make_room(std::function<bool()> fn) { stages_[0]->set_make_room(std::move(fn)); }
-    int slot_memory_tokens() const { return stages_[0]->slot_memory_tokens(); }
+    void mtp_propose_slots(const std::vector<NemoChonkSlotDraft>& reqs, std::vector<NemoChonkTopKRow>& out_rows, std::vector<bool>& ok);
+    void rollback_slot(int slot, int keep_pos);
+    bool slot_memory_fits(int slot, int tokens);
+    void release_slot_memory(int slot);
+    // --tp 2 keeps the callback here and reserves on both ranks before every parallel forward: freeing a slot from
+    // inside a rank's forward would synchronise the other rank's runtime mid-step.
+    void set_make_room(std::function<bool()> fn);
+    int slot_memory_tokens() const;
 
     const NemoChonkConfig& config() const;
     int max_seq_len() const;
@@ -320,6 +340,11 @@ public:
 
 private:
     void ep_parallel(std::function<void()> rank0_job, std::function<void()> rank1_job);
+    // --tp 2 with several slots: map the memory slot `slot` needs below `tokens` on both ranks (fail-closed).
+    void tp_reserve_slot(int slot, int tokens);
+    // Several slots: a forward of `rows` must fit the scratch reserved at load; checked before any rank runs, since a
+    // failure inside a parallel call aborts the TP group for good.
+    void check_scratch_rows(int rows) const;
     void ensure_decode_pinned(size_t elems, size_t n_bufs = 2);
     void release_pinned();
     bool setup_link();
@@ -336,6 +361,8 @@ private:
     bool peer_p2p_ = false;
     bool ep_mode_ = false;
     bool tp_mode_ = false;
+    int active_slot_ = 0;
+    std::function<bool()> make_room_;          // --tp 2 with several slots (see set_make_room)
     Dsv41EpPeer ep_peer_;
     std::unique_ptr<NemoChonkEpWorkers> ep_workers_;
     std::unique_ptr<NemoChonkPpWorkers> pp_workers_;

@@ -1,6 +1,6 @@
 ---
 name: xe-serve-adding-a-model
-description: Use when adding a new model architecture, checkpoint variant, or sidecar to xe-serve — covering fail-closed detection, Day-0 Xe2 defaults, 11 banned anti-patterns, 1x->Nx multi-GPU, Day-0 vision, whole tool-calling, and the >=70% roofline gate.
+description: Use when adding a new model architecture, checkpoint variant, or sidecar to xe-serve — covering fail-closed detection, Day-0 Xe2 defaults, 12 banned anti-patterns, 1x->Nx multi-GPU, Day-0 vision, whole tool-calling, and the >=70% roofline gate.
 ---
 
 # xe-serve adding a model
@@ -17,7 +17,7 @@ Classify the work first and keep categories separate: **(1)** new architecture, 
 4. **Zero-host-overhead runtime:** recorded command-list replay ON by default (with **single-sync in-graph sampled top-K + mass + `512 B` pinned D2H** so sampled `M=1` uses `1` sync/tok), `L0Runtime::launch()` (`KernelDispatchCache`), GPU top-64 + `min_p`, `clamp_spec_accepted_tokens()` + `SpecAdaptiveBackoff`, and default-ON bit-exact prefix caching (`LineagePrefixCache` or Tier-2 COW, `// h2d-batch-synced` restore).
 5. **`1× → N×` multi-GPU & opt-in CPU-cold:** scale `--pp auto` across `1..N` GPUs (adjacent-hop P2P + pinned-host fallback + `2*(S-1)` wave-pipelined prefill); wire `hardware_policy.hpp`, `hardware_doctor.hpp`, `launcher_catalog.hpp`, and `xe-serve-rig-advisor`. Keep `--moe-cpu-cold auto|on|off` strictly opt-in (runtime CPUID + scalar fallback).
 
-## 2. Eleven banned first-pass anti-patterns
+## 2. Twelve banned first-pass anti-patterns
 
 1. Arbitrary `dim` guards leaving `> 25%` of decode bytes in BF16 when FP8 `1×32 UE8M0` passes KL/top-1.
 2. Scalar `for (t = 0; t < M)` linear-attention prefill — ship **chunkwise WY XMX DPAS** (`~6–10 ms/1K` vs `77.8 ms/1K`).
@@ -30,6 +30,7 @@ Classify the work first and keep categories separate: **(1)** new architecture, 
 9. **Out-of-distribution activation quantization (`W4A4` on `W4A8`/BF16 QAT models — ALWAYS DISCARD):** never lower activation precision below a checkpoint's QAT contract (`INT4` activations on `Muse-Glimmer-1.5-30B-INT4` caused false refusals); delete lossy candidate kernels/flags if coding/math/long-context coherence degrades.
 10. **Shipping a multimodal checkpoint text-only:** whenever an official checkpoint includes a native vision tower (`vision_config` / `model.vision_tower.*`), wire and verify native GPU vision on Day 0 (`--no-vision` opt-out; auto-disable fail-closed only when a quant omits/alters vision weights).
 11. **Reusing a single chunk-sized pinned `h_tok_ids` buffer across un-synced prefill chunks:** clobbers in-flight `rt->h2d(d_tok_ids)` DMAs; size pinned `h_tok_ids` to `std::max(opt.max_seq_len, cap)`, index by `+ start_pos`, and gate on `8K` + `64K` + `256K` Needle-in-a-Haystack exact recall.
+12. **Fixed `sleep_for` polling, unbounded yields, or unbatched sync waits in hot serving/engine paths (`100×–1000×` host-stall trap):** never poll async uploads, barriers, or queues with `sleep_for(1ms)` (`549×` slower than a `condition_variable` `Notifier`), unbounded `sched_yield`/`futex` barriers (`154×` slower than 3-phase adaptive Dekker), unbatched `clock_gettime` in spin loops (batch every `32` iterations), or fixed multi-millisecond rendezvous timers (default `<= 500 µs` with env override). Reuse `src/spin_wait.hpp` + `L0Runtime::host_wait` (`<= 2 ms` yield cap), and note Battlemage hardware limit: **`256-GRF` kernels allow at most `32` SGs (`512` work-items/WG)** — `1024`-WI `256-GRF` compiles `0 B` spill in `ocloc` but fails `zeKernelCreate` (`0x78000013`).
 
 ## 3. EXL3-first, QAT dense, sparse MoE & multi-GPU rules
 

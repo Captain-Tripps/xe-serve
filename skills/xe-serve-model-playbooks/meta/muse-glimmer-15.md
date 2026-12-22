@@ -100,10 +100,11 @@ All speed figures below use **real model-card sampling (`T=1.0, P=0.95, K=64, se
 
 - **`--pp 2` (`2× Arc Pro B70`, zero AllReduce prefill waves):** `4K` `3,581.9` · `16K` **`3,834.2 tok/s`** (`4.27 s`) · `64K` **`2,922.8 tok/s`** (`22.42 s`).
 - **`[TS-MBU]` (`1× B70`, `608 GB/s` peak):** `lm_head` **`572.47 GB/s` (`94.16% MBU`)**, fused `mlp_gu` **`554–560 GB/s` (`91.2–92.2% MBU`)**, `mlp_down` **`535–550 GB/s` (`88.1–90.5% MBU`)**; full 52-layer `M=12` verify = **`35.37 ms` GPU active** (`0.121 ms` gaps across `637` launches = **`99.66%` busy**).
-- **`v0.19.0` EXL3 & drafting updates (`1× B70`, real sampling `T=1.0, P=0.95, K=64`, `ndiff = 0`):**
-  - **Paired EXL3 decode/verify (default ON):** `K=11` Code **`68.9 → 90.6 tok/s` (`+31.4%`)**, `K=15` Code **`142.3 → 161.1 tok/s` (`+13.2%`)**, plain `M=1` `32.6 → 35.2 tok/s`.
-  - **Opt-in `XE_MUSE_DFLASH_L2_HEAD=1` (`20.7 MiB` L2 shortlist head):** pair with a corpus-frequency vocabulary map (`>= 92%` hit) for `+18.7%` stacked (`K=11` `62.8 → 74.5 tok/s`, `K=15` `113.9 → 130.5 tok/s`, `97.5%` L2 hit); keep OFF on cold prose without a vocab map.
-  - **Engine-as-Teacher (`--dump-eats64` + `tools/train_muse_dflash_eats64.py`):** opt-in XPU drafter fine-tuning (`+2.83%` `K=15` / `+0.8–1.5 pp` acc in `64 s` on `1× B70` from 6 shards; scale corpus + re-quantize to INT4 for larger gains).
+- **`v0.19.0` EXL3, batching & zero-copy updates (`1× B70`, `n=3` real sampling `T=1.0, P=0.95, K=64`):**
+  - **EXL3 `4.0bpw` + `DFlash-2 K=11` (`5.0bpw` assistant):** `C=1` plain **`35.11` → `66.36 tok/s` (`1.89×`, `tau=3.05`, `18.8%` acc; greedy `ndiff = 0`, `128/128`, `drafted=412`)**.
+  - **Continuous batching (`C=8 / C=16`):** **`221.70 tok/s` (`C=8`, `6.31×`)** / **`344.65 tok/s` (`C=16`, `9.82×`)**.
+  - **Opt-in `XE_MUSE_KV_ZEROCOPY=1` (`#383`, `C=8`, `max_seq=8192`, `3,941`-tok shared prefix, BF16 KV, no `--dflash`):** `2.03 GiB` KV → **`1.22 GiB` static + `0.09 GiB` paged pool** (`-35.5%` KV VRAM, `2.50×` dedup), TTFT `20.89 → 12.02 s` (`-42.5%`, `1.74×`), agg `35.43 → 50.95 tok/s` (`1.44×`); greedy `8/8` serial exact (`7/8` concurrent `C=8`, `1` BF16 paged-vs-contiguous tie-break).
+  - **Opt-in `XE_MUSE_DFLASH_L2_HEAD=1` (`20.7 MiB` L2 shortlist head) & `--dump-eats64`:** enable L2 head only when paired with a corpus-frequency vocabulary map (`>= 92%` hit); keep OFF on cold prose.
 - **Parity & 0-spill verification:**
   1. `0 B` register spill on BOTH `bmg_g21` and `bmg_g31` across every dispatched kernel (`muse_glimmer_ops` 256-GRF + `muse_glimmer_ops_decode128` 128-GRF, enforced at build time and load time via `spillMemSize == 0`).
   2. Bit-exact greedy speculative parity (`ndiff = 0`): `1×` serial vs `DFlash-2 K=11` **`63/63`**, `2× --tp 2` serial vs `DFlash-2 K=15` **`63/63`**, native 50L Vision serial vs `DFlash-2 K=11` **`25/25`** + verbatim OCR on non-square shapes & bar charts; Needle-in-a-Haystack **`4/4` (`100%`)** exact recall (`8K` `int4`, `64K` `int4` & `bf16`, `256K` `2× --tp 2` `int4`).

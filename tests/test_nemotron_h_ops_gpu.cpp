@@ -368,6 +368,7 @@ int main(int argc, char** argv) {
         ze_kernel_handle_t k_conv_c = rt.get_kernel(mod, "nh_mamba_conv_silu_chunk_bf16");
         ze_kernel_handle_t k_conv_s = rt.get_kernel(mod, "nh_mamba_conv_state_chunk_bf16");
         ze_kernel_handle_t k_ssm_c = rt.get_kernel(mod, "nh_mamba_ssm_chunk_bf16");
+        ze_kernel_handle_t k_ssm_r = rt.get_kernel(mod, "nh_mamba_ssm_rows128_bf16");
         const int H = 64, P = 64, G = 8, N = 128, K = 4, I = H * P, CD = I + 2 * G * N;
         const int XS = CD + 96, DS = H + 32;  // row strides of the strided inputs (x slice and dt slice)
         const float dt_min = 0.001f, dt_max = 0.1f;
@@ -409,7 +410,7 @@ int main(int argc, char** argv) {
         };
         // Chunked: the rows [0, M) as chunks of the given sizes.
         auto chunks = [&](const std::vector<int>& sizes, std::vector<uint16_t>& co, std::vector<uint16_t>& y,
-                          std::vector<uint16_t>& st, std::vector<float>& ss) {
+                          std::vector<uint16_t>& st, std::vector<float>& ss, bool direct) {
             d.put(dst, st0); d.put(dssm, ssm0);
             int M = 0;
             for (int n : sizes) M += n;
@@ -421,8 +422,13 @@ int main(int argc, char** argv) {
                 rt.launch(k_conv_c, (uint32_t)((CD + 255) / 256), (uint32_t)((n + 31) / 32), 1u, 256u, 1u, 1u, xr, dst, dw, db, dcoM,
                           CD, K, XS, n);
                 rt.launch(k_conv_s, (uint32_t)((CD + 255) / 256), 1u, 1u, 256u, 1u, 1u, xr, dst, CD, K, XS, n);
-                rt.launch(k_ssm_c, (uint32_t)H, (uint32_t)((P + 63) / 64), 1u, 256u, 1u, 1u, dcoM, dtr, ddtb, dA, dD, dssm, dyM, H, P, G,
-                          N, dt_min, dt_max, CD, DS, n);
+                if (direct) {
+                    rt.launch(k_ssm_r, (uint32_t)H, (uint32_t)(P / 16), 1u, 128u, 1u, 1u, dcoM, dtr, ddtb, dA, dD, dssm,
+                              dssm, dyM, H, P, G, dt_min, dt_max, CD, DS, n, 0);
+                } else {
+                    rt.launch(k_ssm_c, (uint32_t)H, (uint32_t)((P + 63) / 64), 1u, 256u, 1u, 1u, dcoM, dtr, ddtb, dA, dD,
+                              dssm, dyM, H, P, G, N, dt_min, dt_max, CD, DS, n);
+                }
                 const auto c = d.down<uint16_t>(dcoM, (size_t)n * CD);
                 const auto yy = d.down<uint16_t>(dyM, (size_t)n * I);
                 std::copy(c.begin(), c.end(), co.begin() + (long)r0 * CD);
@@ -436,17 +442,22 @@ int main(int argc, char** argv) {
         for (const auto& plan : plans) {
             int M = 0;
             for (int n : plan) M += n;
-            std::vector<uint16_t> co_s, y_s, st_s, co_c, y_c, st_c;
-            std::vector<float> ss_s, ss_c;
+            std::vector<uint16_t> co_s, y_s, st_s, co_c, y_c, st_c, co_r, y_r, st_r;
+            std::vector<float> ss_s, ss_c, ss_r;
             steps(M, co_s, y_s, st_s, ss_s);
-            chunks(plan, co_c, y_c, st_c, ss_c);
+            chunks(plan, co_c, y_c, st_c, ss_c, false);
+            chunks(plan, co_r, y_r, st_r, ss_r, true);
             const bool same = co_s == co_c && y_s == y_c && st_s == st_c &&
                               std::memcmp(ss_s.data(), ss_c.data(), ss_s.size() * 4) == 0;
+            const bool same_direct = co_s == co_r && y_s == y_r && st_s == st_r &&
+                                     std::memcmp(ss_s.data(), ss_r.data(), ss_s.size() * 4) == 0;
             std::string desc;
             for (int n : plan) desc += (desc.empty() ? "" : "+") + std::to_string(n);
-            std::printf("  mamba chunk %-6s: conv/y/conv-state/ssm-state %s the %d step launches\n", desc.c_str(),
-                        same ? "bit-identical to" : "DIFFER from", M);
+            std::printf("  mamba chunk %-6s: conv/y/conv-state/ssm-state %s the %d step launches (rows128 %s)\n",
+                        desc.c_str(), same ? "bit-identical to" : "DIFFER from", M,
+                        same_direct ? "bit-identical" : "DIFFER");
             CHECK(same, "chunk plan %s differs from %d steps", desc.c_str(), M);
+            CHECK(same_direct, "rows128 chunk plan %s differs from %d steps", desc.c_str(), M);
         }
     }
 

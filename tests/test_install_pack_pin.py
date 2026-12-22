@@ -14,10 +14,18 @@ stem name. Three values in that block are hand-edited on every release and no ga
   SRC_SHA             prefixes the stamp kernels/.src_sha256 with a literal version+abi string that
                       no other file agrees with.
 
+It also exercises the shared `--verify-kernel-dir` compatibility gate against simulated kernel
+packs (required stems plus the four NUL-terminated xe2_ops symbols in every target) and the
+BMG/DG2 SPIR-V selection helper.
+
 No GPU, no network, no ocloc.
 """
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -99,8 +107,162 @@ check("/releases/download/${pack_ver}/" in inst, "release URL is built from pack
 check(inst.count("${KERNEL_PACK_VERSION:-$XE_SERVE_VERSION}") == 1,
       "pack_ver falls back to XE_SERVE_VERSION when KERNEL_PACK_VERSION is unset")
 
+# 6. The shared --verify-kernel-dir compatibility gate accepts a complete simulated pack and
+#    fails closed on every per-target symbol loss, an obscured missing stem and an empty file.
+INSTALL = ROOT / "install.sh"
+SYMBOLS = [
+    "nh_mamba_conv_silu_step_slots_bf16",
+    "nh_mamba_ssm_step_slots_bf16",
+    "nh_qkv_rope_store_slots_bf16",
+    "attn_gqa_bf16_d128_slots",
+]
+XE2_TARGETS = ["xe2_ops.spv", "xe2_ops_bmg_g21.bin", "xe2_ops_bmg_g31.bin"]
+
+
+def kernel_stems():
+    match = re.search(r'^KERNEL_STEMS="([^"]+)"', inst, re.MULTILINE)
+    assert match, "KERNEL_STEMS not found in install.sh"
+    return match.group(1).split()
+
+
+def symbol_blob(symbols=SYMBOLS):
+    out = bytearray()
+    for sym in symbols:
+        out += b"\0.text." + sym.encode() + b"\0"
+    return bytes(out)
+
+
+def make_pack(root: Path):
+    root.mkdir(parents=True, exist_ok=True)
+    for stem in kernel_stems():
+        for suffix in (".spv", "_bmg_g21.bin", "_bmg_g31.bin"):
+            path = root / f"{stem}{suffix}"
+            if stem == "xe2_ops":
+                path.write_bytes(symbol_blob())
+            else:
+                path.write_bytes(b"kernel\0")
+
+
+def verify(pack_dir: Path):
+    return subprocess.run(
+        ["bash", str(INSTALL), "--verify-kernel-dir", str(pack_dir)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+
+
+def test_symbol_gate():
+    with tempfile.TemporaryDirectory() as td:
+        pack = Path(td) / "pack"
+        make_pack(pack)
+        good = verify(pack)
+        check(good.returncode == 0, "--verify-kernel-dir accepts a complete simulated pack")
+
+        full_blob = symbol_blob()
+        for target in XE2_TARGETS:
+            path = pack / target
+            for missing in SYMBOLS:
+                kept = [s for s in SYMBOLS if s != missing]
+                path.write_bytes(symbol_blob(kept))
+                bad = verify(pack)
+                check(bad.returncode != 0 and missing in bad.stderr,
+                      f"{target} missing {missing} fails closed")
+                path.write_bytes(full_blob)
+            assert verify(pack).returncode == 0
+
+        xe2_spv = pack / "xe2_ops.spv"
+        saved = xe2_spv.read_bytes()
+        xe2_spv.unlink()
+        decoy = pack / "decoy.spv"
+        decoy.write_bytes(symbol_blob())
+        missing_required = verify(pack)
+        check(missing_required.returncode != 0 and "xe2_ops" in missing_required.stderr,
+              "missing required stem obscured by an extra .spv fails closed")
+        decoy.unlink()
+        xe2_spv.write_bytes(saved)
+        assert verify(pack).returncode == 0
+
+        qwen4_spv = pack / "qwen4_ops.spv"
+        saved = qwen4_spv.read_bytes()
+        qwen4_spv.write_bytes(b"")
+        empty_required = verify(pack)
+        check(empty_required.returncode != 0 and "qwen4_ops" in empty_required.stderr,
+              "zero-byte required file fails closed (-s rather than -f)")
+        qwen4_spv.write_bytes(saved)
+
+
+def test_docker_uses_shared_gate():
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    dockerignore = (ROOT / ".dockerignore").read_text()
+    package = (ROOT / "tools" / "package_release_bundle.sh").read_text()
+    check("COPY install.sh ./" in dockerfile, "Dockerfile kernel stage copies install.sh")
+    check("bash install.sh --verify-kernel-dir kernels" in dockerfile,
+          "Dockerfile invokes the shared kernel-pack gate")
+    check("!install.sh" in dockerignore, ".dockerignore allowlists install.sh")
+    check('bash "$REPO_ROOT/install.sh" --verify-kernel-dir "$KERNELS_DIR"' in package,
+          "package_release_bundle.sh invokes the shared kernel-pack gate")
+
+
+def test_spv_selection_helper():
+    cxx = shutil.which(os.environ.get("CXX", "g++"))
+    check(cxx is not None, "g++ is available for the l0_module_path helper regression")
+    if not cxx:
+        return
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        pack_dir = tmp / "kernels"
+        pack_dir.mkdir()
+        for name, data in {
+            "xe2_ops.spv": b"portable",
+            "xe2_ops_bmg_g31.spv": b"stale-bmg",
+            "xe2_ops_acm_g10.spv": b"acm",
+        }.items():
+            (pack_dir / name).write_bytes(data)
+        driver = tmp / "driver.cpp"
+        driver.write_text(
+            '#include "l0_module_path.hpp"\n'
+            '#include <iostream>\n'
+            'int main(int argc, char** argv) {\n'
+            '  if (argc != 4) return 2;\n'
+            '  std::cout << xe2::l0_select_spv_path(argv[1], argv[2], argv[3]);\n'
+            '}\n'
+        )
+        exe = tmp / "driver"
+        built = subprocess.run(
+            [cxx, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src"),
+             str(driver), "-o", str(exe)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        check(built.returncode == 0, "l0_module_path helper driver compiles" if built.returncode == 0
+              else "l0_module_path helper driver compiles: " + built.stderr.strip().splitlines()[-1])
+        if built.returncode != 0:
+            return
+
+        def selected(arch):
+            return subprocess.run(
+                [str(exe), str(pack_dir), "xe2_ops", arch], check=True, stdout=subprocess.PIPE, text=True
+            ).stdout
+
+        generic = str(pack_dir / "xe2_ops.spv")
+        check(selected("bmg_g31") == generic, "stale BMG SPIR-V never overrides the portable artifact")
+        check(selected("bmg_g21") == generic, "clean BMG selects the portable artifact")
+        check(selected("acm_g10") == str(pack_dir / "xe2_ops_acm_g10.spv"),
+              "DG2/Xe1 selects its arch-specific SPIR-V")
+        (pack_dir / "xe2_ops_acm_g10.spv").unlink()
+        check(selected("acm_g10") == generic, "missing DG2 SPIR-V falls back to portable")
+
+
+test_symbol_gate()
+test_docker_uses_shared_gate()
+test_spv_selection_helper()
+
 print()
 if failures:
     print("%d CHECK(S) FAILED" % len(failures))
     sys.exit(1)
-print("ALL INSTALL PACK PIN CHECKS PASSED!")
+print("ALL KERNEL PACK GATE CHECKS PASSED!")

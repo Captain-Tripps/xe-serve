@@ -24,6 +24,7 @@ Catches:
 17. Concise evergreen README.md, translations, docs/CASCADIA.md & issue-template onboarding hygiene.
 18. Intel IGC dot_acc_sat non-uniform uchar4 constant miscompile hazard.
 19. Intel IGC intel_sub_group_2d_block_{write,read} vector-pointer cast miscompile hazard (libigc2 2.28.4 / ze_info 1.73).
+20. Raw host sleep gate across src/** (sleep_for/sleep_until/usleep/nanosleep outside the audited pidfd fallback).
 """
 import ast
 import glob
@@ -820,9 +821,11 @@ def check_hot_decode_no_sync():
     recorded_step_bodies = (
         ("gemma4_model.cpp", "Gemma4Engine::enqueue_step_body"),
         ("inkling2_model.cpp", "Inkling2Engine::encode_forward"),
+        ("lfm3_model.cpp", "Lfm3Engine::enqueue_step_body"),
         ("llama_model.cpp", "LlamaDenseEngine::enqueue_step_body"),
         ("nemochonk_model.cpp", "void run_mtp_forward"),
         ("nemotron_h_model.cpp", "NemotronHEngine::step_body"),
+        ("nemotron_h_model.cpp", "NemotronHEngine::step_rows"),
         ("qwen3_hybrid_model.cpp", "Qwen3HybridEngine::enqueue_step_body"),
         ("qwen4_model.cpp", "Qwen4Engine::enqueue_step_body"),
     )
@@ -888,6 +891,30 @@ def check_hot_decode_no_sync():
     )
 
 
+def check_hot_path_no_raw_sleep():
+    """Ban raw host sleeps in inference/runtime sources; adaptive_wait's non-pidfd process-wait fallback is the one cold-path exception."""
+    sleep_pat = re.compile(r"\b(?:(?:std::)?this_thread::)?sleep_(?:for|until)\s*\(|\busleep\s*\(|\bnanosleep\s*\(")
+    bad = []
+    allowed_fallback = 0
+    files = sorted(glob.glob(f"{ROOT}/src/**/*.cpp", recursive=True) + glob.glob(f"{ROOT}/src/**/*.hpp", recursive=True))
+    for path in files:
+        raw = open(path).read()
+        nc = _blank_cpp_comments_and_strings(raw)
+        bn = os.path.basename(path)
+        for m in sleep_pat.finditer(nc):
+            line_no = raw.count("\n", 0, m.start()) + 1
+            line = raw.splitlines()[line_no - 1].strip()
+            if bn == "adaptive_wait.hpp" and "std::this_thread::sleep_for" in line:
+                allowed_fallback += 1
+                continue
+            bad.append(f"{bn}:{line_no}: raw host sleep in src hot-path surface: {line[:120]}")
+    if allowed_fallback != 1:
+        bad.append(f"adaptive_wait.hpp: expected exactly one audited pidfd-unavailable sleep_for fallback, found {allowed_fallback}")
+    if bad:
+        raise AssertionError("Raw host sleep gate violation(s):\n  " + "\n  ".join(bad[:30]))
+    print(f"[PASS] Raw host sleep gate ({len(files)} src files recursively, 0 sleep_for/sleep_until/usleep/nanosleep outside the pidfd fallback)")
+
+
 def check_header_modularity_budget():
     """G6: ratchet header size ceilings (no new src/**/*.hpp > 900 LOC) and contain #include \"qwen4_model.hpp\"."""
     max_new_header_lines = 900
@@ -915,6 +942,7 @@ def check_header_modularity_budget():
         "main.cpp",
         "qwen4_model.cpp",
         "qwen4_dflash2.hpp",
+        "qwen4_pp_group.hpp",
     }
 
     src_root = os.path.join(ROOT, "src")
@@ -978,6 +1006,40 @@ def check_docker_and_release_parity():
             raise AssertionError(f"Could not parse {macro} in src/version.hpp or {var} in install.sh")
         if m_macro.group(1) != m_var.group(1):
             raise AssertionError(f"Kernel pack mismatch: version.hpp {macro}={m_macro.group(1)}, install.sh {var}={m_var.group(1)}")
+
+    if not re.search(r"^FROM ubuntu:[\d.]+@sha256:[0-9a-f]{64} AS base$", df_txt, re.M):
+        raise AssertionError("Pin the Ubuntu base by digest")
+    if not re.search(r"^ARG APT_SNAPSHOT=\d{8}T\d{6}Z$", df_txt, re.M):
+        raise AssertionError("Pin the Ubuntu archive snapshot in UTC")
+    with open(os.path.join(ROOT, ".github", "workflows", "docker.yml")) as workflow:
+        workflow_txt = workflow.read()
+        if not re.search(r"^\s+BUILD_KERNELS=pack$", workflow_txt, re.M):
+            raise AssertionError("Published images must require the verified kernel pack")
+        if not re.search(r"^\s+cache-from: type=gha,scope=\S+$", workflow_txt, re.M):
+            raise AssertionError("Docker workflow must restore the scoped GitHub Actions BuildKit cache")
+        if not re.search(r"^\s+cache-to: type=gha,mode=max,scope=\S+", workflow_txt, re.M):
+            raise AssertionError("Docker workflow must export the scoped GitHub Actions BuildKit cache in mode=max")
+
+    # Docker production hardening / incremental-rebuild contract. /build is a cache mount,
+    # so the compiled binary must be copied out of it before the RUN ends; otherwise the
+    # builder stage would contain no executable at all.
+    docker_required = {
+        "BuildKit syntax directive": r"^# syntax=docker/dockerfile:",
+        "persistent CMake/Ninja build cache": r"--mount=type=cache,id=xe-serve-cmake-build,target=/build",
+        "persistent ccache cache": r"--mount=type=cache,id=xe-serve-ccache,target=/ccache",
+        "binary copied out of cache-mounted /build": r"install -D -m 0755 /build/xe-serve /out/xe-serve",
+        "stripped runtime binary": r"strip --strip-unneeded /out/xe-serve",
+        "healthcheck against /health": r"^HEALTHCHECK .*\n?\s*CMD curl .*127\.0\.0\.1:8000/health",
+        "non-root runtime user": r"^USER xe$",
+        "OCI revision label": r"org\.opencontainers\.image\.revision",
+        "parallel IGC artifact stage": r"^FROM scratch AS intel-igc-artifact$",
+        "parallel Level Zero artifact stage": r"^FROM scratch AS level-zero-artifact$",
+    }
+    missing = [name for name, pattern in docker_required.items() if not re.search(pattern, df_txt, re.M)]
+    if missing:
+        raise AssertionError("Docker pipeline contract violation(s): " + ", ".join(missing))
+    if "/out/xe-serve" not in df_txt or "COPY --link --from=builder /out/xe-serve" not in df_txt:
+        raise AssertionError("Runtime must copy /out/xe-serve because cache-mounted /build is not committed to the image")
 
     # 2. Keep Dockerfile kernel binary count gate aligned with 3 * len(KERNEL_STEMS) in install.sh.
     m_stems = re.search(r'^KERNEL_STEMS="([^"]+)"', inst_txt, re.M)
@@ -1102,7 +1164,7 @@ def check_spdx_headers():
 
 XE_CORE_COLD_HEADERS = {"manifest_v2.hpp"}  # load-time only: may use std::string
 XE_CORE_HOT_BANNED = re.compile(r"#include\s*<(?:string|iostream|mutex|unordered_map|functional)>")
-XE_CORE_MODEL_IDENT = re.compile(r"\b(?:Q4\w*|Q3\w*|Qwen\w*|Gemma\w*|Inkling\w*|Llama\w*)\b")
+XE_CORE_MODEL_IDENT = re.compile(r"\b(?:Q4\w*|Q3\w*|Qwen\w*|Gemma\w*|Inkling\w*|Llama\w*|Lfm\w*)\b")
 
 
 def check_xe_core_contract():
@@ -1514,6 +1576,39 @@ def _slm_exclusive_branches(body, blocks, r_pos, w_pos):
         pos = close_of[open_pos] + 1
 
 
+def check_qwen4_slot_tables_sized():
+    """Every per-layer pointer table of Q4SlotState must be sized for every slot.
+
+    Qwen4Engine::select_slot() indexes each std::vector<void*> member of Q4SlotState for the slot it switches to.
+    A table that init_slot_pool() sized for slot 0 only reads out of bounds on the first request that lands on
+    another slot. init_slot_pool() therefore sizes all slots through one list (size_layer_tables); this gate keeps
+    that list in step with the struct.
+    """
+    hdr = open(f"{ROOT}/src/qwen4_model.hpp").read()
+    m = re.search(r"struct Q4SlotState \{(.*?)\n\};", hdr, re.S)
+    if not m:
+        raise AssertionError("src/qwen4_model.hpp: struct Q4SlotState not found")
+    tables = set(re.findall(r"^\s*std::vector<void\*>\s+(\w+)\s*;", m.group(1), re.M))
+    if not tables:
+        raise AssertionError("src/qwen4_model.hpp: no std::vector<void*> member found in Q4SlotState")
+    src = open(f"{ROOT}/src/qwen4_model.cpp").read()
+    m = re.search(r"const auto size_layer_tables = \[L\]\(Q4SlotState& st\) \{(.*?)\n    \};", src, re.S)
+    if not m:
+        raise AssertionError("src/qwen4_model.cpp: size_layer_tables not found in Qwen4Engine::init_slot_pool()")
+    sized = set(re.findall(r"&st\.(\w+)", m.group(1)))
+    calls = len(re.findall(r"\bsize_layer_tables\((?:s0|st)\);", src))
+    bad = []
+    if tables - sized:
+        bad.append("Q4SlotState tables not sized for every slot: " + ", ".join(sorted(tables - sized)))
+    if sized - tables:
+        bad.append("size_layer_tables names no Q4SlotState table: " + ", ".join(sorted(sized - tables)))
+    if calls != 2:
+        bad.append(f"size_layer_tables must size slot 0 and the later slots (found {calls} of 2 calls)")
+    if bad:
+        raise AssertionError("Qwen4 slot table sizing gate failed:\n  " + "\n  ".join(bad))
+    print(f"[PASS] Qwen4 slot table sizing gate ({len(tables)} per-layer tables sized for every slot)")
+
+
 def check_slm_reduction_result_slot():
     """Block shared local memory that one reduction still reads while the next one already writes it.
 
@@ -1602,6 +1697,7 @@ if __name__ == "__main__":
     check_privacy()
     check_h2d_lifetimes()
     check_hot_decode_no_sync()
+    check_hot_path_no_raw_sleep()
     check_header_modularity_budget()
     check_docker_and_release_parity()
     check_tests_wired_into_ci()
@@ -1613,4 +1709,5 @@ if __name__ == "__main__":
     check_igc_dot_acc_sat_bug()
     check_igc_2d_block_vector_ptr_bug()
     check_slm_reduction_result_slot()
+    check_qwen4_slot_tables_sized()
     print("ALL STATIC STABILITY GATES PASSED!")

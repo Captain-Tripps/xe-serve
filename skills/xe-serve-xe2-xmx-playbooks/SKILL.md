@@ -5,7 +5,7 @@ description: Use when diagnosing slow prefill/decode or choosing Xe2/XMX optimiz
 
 # Xe2/XMX max-performance playbook
 
-> **Jump:** §1 Four roofline regimes · §2 `[TS-MBU]`, QAT `W4A8` & DPAS break-even laws · §3 Shipped Xe2 primitives · §4 Verified dead ends
+> **Jump:** §1 Four roofline regimes · §2 `[TS-MBU]`, QAT `W4A8` & DPAS break-even laws · §3 Shipped Xe2 primitives · §4 Verified dead ends · §5 Hunting `100×–1000×` waits (decode vs prefill impact)
 
 Applies to all Intel Arc Battlemage SKUs (`bmg_g21`: B570/B580/B50/B60; `bmg_g31`: Pro B65/B70). Pair with `xe-serve-kernel-pr` (build/AB-BA workflow) and `xe-serve-multi-gpu-and-graphs` (TP/PP/replay).
 
@@ -45,6 +45,16 @@ Profile attribution with `XE_SERVE_TS_PROFILE=1 XE_SERVE_TS_MBU_GBPS=<bw>` (`src
 
 - **Memory / driver:** direct Host-USM GPU cold-MoE reads (`-31%` vs BCS+VRAM); single `> 4 GiB` `alloc_imported_host()` (`DEVICE_LOST`); sub-offset (`offset > 0`) `zeVirtualMemMap` VMEM slab slicing on Intel NEO (`SIGSEGV` in `zeVirtualMemUnmap`); reusing one chunk-sized pinned `h_tok_ids` across un-synced prefill chunks (DMA overwrite race); permanent pinned host copy when `slots == E` (`0x70000003` OOM); blocking prefill host population when `l2 == 0`.
 - **Kernels / GRF / QAT:** uncalibrated `W4A4` (`INT4` activations) on `W4A8`/BF16 QAT models (false refusal on Muse Glimmer — **always discard**); `if (lane == 0)` scale loads in `mg_q4_gemv_2r_i8_*` (`-21%`); conditional software-pipelined prefetch in `128-GRF` `mg_q4_xmx_m16_i8_*` (`0x70000001` hang) or SLM-transposing 16-row Q4 weights (`+57%` verify wall) or running L2-Strip for `M <= 16` (`3,608` launches/step); transposing `embed_tokens` scales to `[G, V]`; enabling target logit transform on Muse `DFlash-2` (`4.97 → 1.54 tok/step`); SLM LUT low-bit (`QuIP#`/`HYB-256`, `236–441 GB/s` bank-conflict cap); SLM tree → subgroup exact reductions (`11.9 → 66.5 µs`); blanket `128-GRF` without `[TS-PROFILE]` Pareto check; explicit key-row prefetch in Split-KV (`-10%`); branchless `select()` replacing uniform `if (ch == 0)` (`+18%` slower); extra `+8/+16` LSC prefetches (`+11–12%` slower) or extra live register across `EXL3_I8_STEP_K64` (`2.8 KiB` spill); single-SG scalar FP8 (`~11 GB/s`); Ozaki INT8 BF16 / Blelloch GDN / 2-stage DRAM-spilling Mamba-2 SSD / non-exact verify-only BF16 WY GDN.
-- **Tiling / multi-GPU:** `WY_SUB=512` on `1×` (`Hv=32`); BF16 VNNI HC weights / `hc_m_sub=512` on TP=2; tile-order MoE Hadamard (`gu_tile_i8`); N-strip-mined MoE `down_proj + reduce`; defaulting `StripInt4` ON for sparse MoE; short `~5 ms` `--ep 2` P2P spin cap; unconditional PP micro-chunking on NVMe MoE.
+- **Tiling / multi-GPU:** `WY_SUB=512` on `1×` (`Hv=32`); BF16 VNNI HC weights / `hc_m_sub=512` on TP=2; tile-order MoE Hadamard (`gu_tile_i8`); N-strip-mined MoE `down_proj + reduce`; defaulting `StripInt4` ON for sparse MoE; short `~5 ms` `--ep 2` P2P spin cap; unconditional PP micro-chunking on NVMe MoE; `1024`-WI (`64`-SG) `256-GRF` kernels on Battlemage (exceeds Xe2 hardware limit of `32` SGs = `512` WI/WG at `256-GRF`, fails `zeKernelCreate` `0x78000013` even when `ocloc` reports `0 B` spill).
+
+## 5. Hunting `100×–1000×` host waits & decode vs prefill impact
+
+Before assuming a model is GPU-bound, run this **4-step wait-hunter pass** on every new or slow engine (`#363` found `549×` & `154×` waits hiding in plain sight):
+1. **Static grep scan (`src/`):** `grep -rnE "sleep_for|usleep|nanosleep|sched_yield|this_thread::yield|wait_for|->sync\(|\.sync\(|zeEventHostSynchronize|zeCommandQueueSynchronize|zeFenceHostSynchronize" src/` — flag every hit inside a per-token, per-layer, per-chunk, or multi-GPU/batch loop.
+2. **Attribute wall vs GPU time:** run `XE_SERVE_TS_PROFILE=1` and compare `sum(GPU kernel time)` vs wall time. Any gap `> 5%` is host dispatch, sync/sleep polling, `d2h()+sync()`, or un-overlapped DMA/NVMe wait.
+3. **Classify impact (Decode vs Prefill):**
+   - **Decode-critical (`10–100×` per-token/per-layer sensitivity):** fixed `sleep_for(1ms)` polling (`1,060 → 1.9 µs` via CV `Notifier`, **`549×`**), bare futex/unbounded yield multi-GPU barriers (`3,965 → 25.7 ns` via 3-phase adaptive Dekker in `src/spin_wait.hpp`, **`154×`**), unbatched `clock_gettime` in `L0Runtime::host_wait` (**`32×`** fewer syscalls with `Batch=32`), per-layer router `d2h()+sync()`, and `20 ms` yield storms (cap `<= 2 ms`).
+   - **Prefill / Multi-turn TTFT-critical:** per-chunk `rt->sync()` between prefill chunks, synchronous `Q4PrefixUpload` / snapshot capture sleeps, fixed multi-ms batch rendezvous timers (`5,000 → 500 µs`, **`10×`**), and per-stripe blocking `pread`/`rt->sync()` instead of async `io_uring` `PRE_COLD` + event-chained `BCS1`/`CCS` ping-pong.
+4. **Fix rule:** replace polling sleeps with CV `Notifier`, replace bare barriers with adaptive Dekker, hoist/coalesce `d2h()` syncs, and verify with TSan + ASan + live AB/BA (`ndiff = 0`).
 
 Attach regime + `% MBU`/TOPS, AB/BA + rollback result, `ndiff = 0`, `0 B` spill, disclosure tuple, and pass **`xe-serve-contracts §8`**.

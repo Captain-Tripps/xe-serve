@@ -673,7 +673,7 @@ void test_source_contracts() {
                 "silent all-slots-protected fallback removed");
         require(eng.find("h_raw_lanes_ = (cold_pipe_ && use_bcs && gpu_repack_ok) ? 2 : 1;") != std::string::npos &&
                     eng.find("h_raw_stage_bytes = h_raw_lane_bytes_ * (uint64_t)h_raw_lanes_;") != std::string::npos &&
-                    eng.find("const int hlane = pipelined ? (cold_pipe_lane_++ & 1) : 0;") != std::string::npos &&
+                    eng.find("pipelined ? (cold_pipe_lane_++ & 1) : 0") != std::string::npos &&
                     eng.find("cold_host_lane_up_ev_[hlane]") != std::string::npos &&
                     eng.find("alloc_cold_ev()") != std::string::npos,
                 "double-buffered pinned host cold-read staging (2 host lanes + BCS upload events)");

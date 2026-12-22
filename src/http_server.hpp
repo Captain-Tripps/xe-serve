@@ -40,6 +40,10 @@ struct GenerateRequest {
     std::shared_ptr<xe2::StructuredOutput> structured;
     std::vector<std::string> stop_strings;
     bool stop_on_eos = true;
+    // Optional xe-serve scheduling hint parsed from x_priority. 1.0 is the
+    // ordinary default; experimental DP swarm allocation uses it only when
+    // explicitly enabled, so the uniform scheduler remains unchanged.
+    double priority_weight = 1.0;
     // Polled by backends on their owning thread between prefill chunks / queue waits: true means the
     // client is gone or the server is stopping, so the slot can be released before the first token.
     std::function<bool()> abort_probe;
@@ -85,6 +89,8 @@ struct GenerateStats {
     PrefixCacheResult prefix_result = PrefixCacheResult::Disabled;
     int cache_miss_pos = -1;            // Cache-Miss Inspector: first diverging token index (-1 when hit/disabled)
     std::string cache_miss_reason;      // Cache-Miss Inspector: empty/token_mismatch/mode_mismatch_*/split_mismatch/image_mismatch/budget_zero/evicted_by_budget/capture_refused
+    double tier2_restore_ms = 0.0;      // Tier-2 host-snapshot restore time (0 = no Tier-2 restore ran)
+    double tier2_capture_ms = 0.0;      // Tier-2 host-snapshot capture time (0 = no Tier-2 capture ran)
     // Set by the backend when the decode path that actually ran is outside the greedy parity
     // guarantee (ndiff = 0 vs serial greedy), e.g. "g4df_batch_verify". Empty = covered.
     // The server reports it as X-Xe-Exact: false + X-Xe-Exact-Reason.
@@ -143,6 +149,9 @@ struct HttpServerConfig {
     // Empty = no authentication. Otherwise every route except GET /health, GET /v1/health and CORS
     // preflight requires "Authorization: Bearer <api_key>" or "x-api-key: <api_key>" (--api-key / XE_API_KEY / XE_SERVE_API_KEY).
     std::string api_key;
+    // Empty disables live-repository grounding. When set, response_format schemas may use
+    // x-xe-live-path / x-xe-live-substring; without it those schemas fail closed at request time.
+    std::string repo_grounding_root;
     // Exit the serve loop after this many seconds with no requests in flight (0 = never).
     double idle_exit_seconds = 0.0;
     // True when the backend restores prompt prefixes (reported via GenerateStats::cached_tokens).

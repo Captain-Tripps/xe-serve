@@ -55,6 +55,9 @@ public:
     // mappings and the shared page-cache copy). Used by layer-pipelined EXL3 loads so a next-layer
     // prefetch already in flight is never dropped.
     void drop_pages_prefix(const std::string& prefix) const;
+    // Non-blocking OS page-cache readahead hint (POSIX_FADV_WILLNEED) for every byte range matching `prefix`.
+    // Zero threads, zero temporary buffers, no-op cost when warm.
+    void advise_prefix_willneed(const std::string& prefix) const;
     // Sequentially warms the page-cache ranges backing every tensor whose name starts with `prefix`.
     // Large contiguous ranges are split across a small number of pread workers; bytes are discarded
     // after the read, leaving the existing mmap views zero-copy. This is a load-time hint/prefetch,

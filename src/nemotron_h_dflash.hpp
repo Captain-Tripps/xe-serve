@@ -32,6 +32,12 @@ public:
 
     const NHDFlashConfig& cfg() const { return cfg_; }
     int max_draft() const { return kMaxDraft; }
+    int ctx_pos() const { return ctx_pos_; }  // context positions [0, ctx_pos()) are ingested
+
+    // Keep the context up to position pos and drop the rest (0 <= pos <= ctx_pos()): the K/V rows below pos are a
+    // function of the tokens below pos only and stay as they are, so the context continues at pos. The serve prefix
+    // cache restoring the target's Mamba state to an earlier point of the lineage rewinds the drafter with it.
+    void rewind_to(int pos);
 
     // Project tap rows r0 .. r0+n-1 of the target's last forward into the context K/V of every draft layer, for
     // target positions [pos0, pos0 + n). Call only for committed rows.
