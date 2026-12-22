@@ -988,6 +988,22 @@ def test_greedy_requires_every_requested_drafter_and_repeat() -> None:
     assert rb.greedy_parity(serial, {"mtp": draft, "dflash": {}}, 2)["status"] == "unverified"
     assert rb.greedy_parity(serial, {"mtp": draft, "dflash": draft}, 2)["status"] == "ok"
 
+    different = [101, 102, 104]
+    failed = {**draft, "_token_ids_runs": [different], "repeats": 1, "failed_runs": 1,
+              "gen_tokens_runs": [2], "spec_drafted_runs": [2]}
+    for arm in (failed, {**draft, "_token_ids_runs": [different] * 2, "spec_drafted_runs": [2, 0]}):
+        p = rb.greedy_parity(serial, {"dflash": arm}, 2)
+        assert p["status"] == "error" and p["ndiff"] == 1 and not p["evidence_complete"], p
+        assert p["unverified_modes"] == "dflash"
+        receipt["scenarios"]["S0_greedy_speculative_parity"] = p
+        report = rb.build_hardware_report_markdown(receipt)
+        assert "**ndiff = 1**" in report and "draft evidence: dflash" in report
+
+    unstable = {**serial, "_token_ids_runs": [[101, 102, 103], different]}
+    p = rb.greedy_parity(unstable, {"dflash": {}}, 2)
+    assert p["status"] == "error" and p["repeat_ndiff"] == p["ndiff"] == 1, p
+    assert not p["comparisons"] and not p["evidence_complete"]
+
 
 def test_cmd_run_standard_profile_without_mtp_drafts() -> None:
     with tempfile.TemporaryDirectory() as td:

@@ -6235,7 +6235,7 @@ void Qwen4Engine::restore_prefix_entry(const Q4PrefixEntry& entry) {
 }
 
 std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr<const Q4PrefixEntry> entry) {
-    if (upload_disabled_ || l0_.dma_fault_poisoned_ || cfg_.has_mtp || entry->ranks.size() != 1 || entry->gdn_state_dtype != gdn_state_dtype_) return nullptr;
+    if (kv_zc_enabled_ || upload_disabled_ || l0_.dma_fault_poisoned_ || cfg_.has_mtp || entry->ranks.size() != 1 || entry->gdn_state_dtype != gdn_state_dtype_) return nullptr;
     const Q4RankSnapshot& snap = entry->ranks[0];
     if (snap.len <= 0 || snap.len > max_seq_ || (int)entry->tokens.size() != snap.len || (int)snap.S_state.size() != total_state_layers()) return nullptr;
     validate_q4_rank_snapshot_gdn_dtype(snap, gdn_state_dtype_, gdn_sstate_layer_bytes());

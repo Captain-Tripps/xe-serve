@@ -6634,6 +6634,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         int live_len = live_state ? live_state->match_strict_prefix(prompt, false, true, image_keys, engine.gdn_state_dtype()) : 0;
         auto snap = prefix_cache->find_best(prompt, false, true,
                                             xe2::q4_request_split(prompt, system_prefix_tokens), image_keys, engine.gdn_state_dtype());
+        if (snap && !xe2::q4_paged_snapshot_hit_allowed(xe2::q4_engine_paged_kv(engine), *snap)) snap.reset();
         if (live_state) live_state->invalidate();
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {

@@ -605,14 +605,17 @@ def greedy_parity(serial: dict, arms: Dict[str, dict], repeats: int) -> dict:
                 "sha256_match": token_sha256(ref) == token_sha256(rows[0]),
             })
     result["evidence_complete"] = not incomplete
-    if result["comparisons"]:
-        result.update(ndiff=max([repeat_ndiff] + [c["ndiff"] for c in result["comparisons"]]),
-                      repeat_ndiff=repeat_ndiff, token_count=len(ref), serial_sha256=token_sha256(ref))
+    result["repeat_ndiff"] = repeat_ndiff
+    if ref:
+        result.update(token_count=len(ref), serial_sha256=token_sha256(ref))
+    if result["comparisons"] or repeat_ndiff:
+        result["ndiff"] = max([repeat_ndiff] + [c["ndiff"] for c in result["comparisons"]])
     if incomplete:
         result["unverified_modes"] = ", ".join(incomplete)
+    if result.get("ndiff"):
+        result.update(status="error", error="greedy token mismatch across modes or repeats")
+    elif incomplete:
         result["error"] = "incomplete repeats, token rows or draft evidence: " + ", ".join(incomplete)
-    elif result["ndiff"]:
-        result.update(status="error", error="greedy speculative output differs from serial output")
     else:
         result["status"] = "ok"
     return result
@@ -2725,6 +2728,9 @@ def build_hardware_report_markdown(receipt: Dict[str, Any]) -> str:
                                  f"tokens `{comp.get('token_count', '?')}`")
             else:
                 lines.append(f"Serial/speculative token parity: `{parity.get('status')}`")
+                if parity.get("ndiff"):
+                    lines.append(f"Greedy token mismatch: **ndiff = {parity['ndiff']}** "
+                                 f"(within repeats: {parity.get('repeat_ndiff', 0)}).")
                 if parity.get("unverified_modes"):
                     lines.append(f"Missing repeat, token or draft evidence: {parity['unverified_modes']}.")
         lines += ["", f"Throughput omitted. Reporting speed requires {SAMPLING_REQUIREMENTS}.", ""]
