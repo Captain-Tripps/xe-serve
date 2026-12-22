@@ -8039,10 +8039,14 @@ public:
         }
         void stop_writing() {
             std::unique_lock<std::mutex> lk(p_.mu_);
-            if (!held_ && keep_ >= 0) hold_locked(lk);
             if (writer_) --p_.writers_;
             writer_ = false;
             p_.cv_.notify_all();
+            if (!held_ && keep_ >= 0) hold_locked(lk);
+        }
+        bool mtp_allowed() const {
+            std::lock_guard<std::mutex> lk(p_.mu_);
+            return xe2::nc_adaptive_mtp_allow_solo(p_.writers_, p_.adaptive_mtp_max_active_);
         }
         // Start of a round. True: this request writes alone and holds the engine. False: use step().
         bool alone() {
@@ -8155,6 +8159,7 @@ private:
     void run_step_locked(std::unique_lock<std::mutex>& lk) {
         stepping_ = true;
         lock_engine(lk);
+        const int active_writers = writers_;
         std::vector<StepReq*> reqs;
         reqs.swap(pending_);
         lk.unlock();
@@ -8164,8 +8169,8 @@ private:
         try {
             for (auto* r : reqs) if (r->keep >= 0) pipe_.rollback_slot(r->slot, r->keep);
             // A step takes four rows at the price of its large linear layers (more rows run in chunks of four), so up
-            // to two writers get a draft each.
-            if (xe2::nc_slot_step_drafts(reqs.size())) {
+            // to two writers get a draft each — gated by total active decoding writers (XE_NC_ADAPTIVE_MTP_MAX_ACTIVE).
+            if (xe2::nc_adaptive_mtp_allow_shared(reqs.size(), active_writers, adaptive_mtp_max_active_)) {
                 std::vector<xe2::NemoChonkSlotDraft> ask;
                 std::vector<StepReq*> who;
                 for (auto* r : reqs) {
@@ -8263,6 +8268,7 @@ private:
     uint64_t rounds_ = 0;
     int short_of_memory_ = 0;
     const std::chrono::microseconds rendezvous_wait_{xe2::nc_rendezvous_wait_us(std::getenv("XE_NC_RENDEZVOUS_US"))};
+    const int adaptive_mtp_max_active_{xe2::nc_adaptive_mtp_max_active(std::getenv("XE_NC_ADAPTIVE_MTP_MAX_ACTIVE"))};
 };
 
 // Mistral 5 / NemoChonk session (Nano 95B-A7B & Flash 422B-A24B): lineage prefix cache + Depth-3 MoE MTP
@@ -8547,11 +8553,14 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         struct Drafter {
             xe2::NemoChonkPipeline& p;
             const bool& shared_round;
+            NemoChonkSlotPool::Turn* turn;
             std::function<int(const std::vector<int32_t>&, int, std::vector<int32_t>&)> shared;
             int mtp_propose(const std::vector<int32_t>& hist, int at, int k, std::vector<int32_t>& out) {
-                return shared_round ? shared(hist, at, out) : p.mtp_propose(hist, at, k, out);
+                if (shared_round) return shared(hist, at, out);
+                if (turn && !turn->mtp_allowed()) return 0;
+                return p.mtp_propose(hist, at, k, out);
             }
-        } drafter{pipe, shared_round, [&](const std::vector<int32_t>& hist, int at, std::vector<int32_t>& out) {
+        } drafter{pipe, shared_round, turn, [&](const std::vector<int32_t>& hist, int at, std::vector<int32_t>& out) {
                       return shared_propose(hist, at, out, nullptr, nullptr);
                   }};
         xe2::Glm5SpecConfig cfg;
@@ -8560,7 +8569,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         cfg.max_seq = max_seq;
         cfg.vocab = vocab;
         cfg.greedy = !do_sample;
-        cfg.eos = &eos_ids;
+        cfg.eos = stop_on_eos ? &eos_ids : nullptr;
         cfg.abort = [&]() {  // once per round, between whole engine calls
             start_round();
             return io.should_abort();
@@ -8584,6 +8593,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                            std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
                                            std::vector<std::vector<float>>& q_probs) {
                     if (shared_round) return shared_propose(hist, p, out_d, &q_ids, &q_probs);
+                    if (turn && !turn->mtp_allowed()) return 0;
                     auto sample_tk = [&](const xe2::NemoChonkTopKRow& row, std::vector<int>& ids, std::vector<float>& probs) {
                         if (topk_row_is_exact(row)) {
                             return sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
@@ -8644,7 +8654,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                 q_probs[(size_t)d].data(), (int)q_ids[(size_t)d].size(), sp, repl);
                         }
                         if (ok) {
-                            if (eos_ids.count(drafts[d])) {
+                            if (stop_on_eos && eos_ids.count(drafts[d])) {
                                 out_bonus = drafts[d];
                                 rejected = true;
                                 break;
@@ -8671,6 +8681,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                            std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
                                            std::vector<std::vector<float>>& q_probs) {
                     if (shared_round) return shared_propose(hist, p, out_d, &q_ids, &q_probs);
+                    if (turn && !turn->mtp_allowed()) return 0;
                     auto sample_fn = [&](const float* row, int v, std::vector<int>& ids, std::vector<float>& probs) {
                         return sampler.sample_with_probs(row, v, sp, ids, probs);
                     };
@@ -8694,6 +8705,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                 cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int p, int k_req,
                                            std::vector<int32_t>& out_d, std::vector<std::vector<int>>& q_ids,
                                            std::vector<std::vector<float>>& q_probs) {
+                    if (turn && !turn->mtp_allowed()) return 0;
                     auto sample_fn = [&](const float* row, int v, std::vector<int>& ids, std::vector<float>& probs) {
                         return sampler.sample_with_probs(row, v, sp, ids, probs);
                     };
