@@ -42,7 +42,7 @@ TARGETS = [
     # 94 = 87 + 7 Llama M9 multi-slot / m32 kernels.
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     94, True, None),
+     97, True, None),
     ("xe2_ops_decode128", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE2_OPS_DECODE128_ONLY",
      14, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_")),
@@ -180,10 +180,10 @@ TARGETS = [
     # 88 = 86 (v0.16.1 pruned) + 2 (grouped M=2..8 XeBit3 MoE verify kernels, #145).
     ("qwen4_moe_kernels", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     88, True, None),
+     89, True, None),
     ("qwen4_moe_kernels_decode128", "qwen4_moe_kernels.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DQWEN4_MOE_DECODE128_ONLY",
-     71, False, (
+     72, False, (
          "qwen4_moe_x4_", "qwen4_moe_x3_", "qwen4_moe_xebit3_", "qwen4_fwht128_", "qwen4_x4_dec_prerot_",
          "qwen4_moe_group_", "qwen4_moe_bucket_slm", "qwen4_moe_gather_bf16", "qwen4_silu_mul_vec_bf16",
          "qwen4_moe_gather_i8", "qwen4_moe_silu_actq8_had128", "qwen4_moe_bucket_scan_par",
@@ -218,7 +218,7 @@ TARGETS = [
     # 56 = 54 (PR #322 m32_n320) + 2 (PR #326 m16_n160_sk2, m32_n160_sk2).
     ("qwen4_i8_tiers", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread -ze-opt-large-register-file",
-     56, True, None),
+     57, True, None),
     ("qwen4_i8_tiers_decode128", "qwen4_i8_tiers.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DQWEN4_I8_TIERS_DECODE128_ONLY",
      39, False, (
@@ -246,9 +246,10 @@ TARGETS = [
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
      191, True, None),
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
+    # 84 = 83 + 1 (exl3_pair_dec_b10_ks2 single-wave qkv + z decode).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     83, False, (
+     84, False, (
          "exl3_pair_", "exl3_sh_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
