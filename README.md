@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/SergiioB/xe-serve/releases/latest"><img src="https://img.shields.io/github/v/release/SergiioB/xe-serve?style=flat-square&color=0EA5E9" alt="Latest Release" /></a>
-  <a href="docs/AGENT-UPGRADE-v0.18.0.md"><img src="https://img.shields.io/badge/upgrade-v0.18.0%20Guide-6366F1?style=flat-square" alt="v0.18.0 Upgrade Guide" /></a>
+  <a href="docs/AGENT-UPGRADE-v0.19.0.md"><img src="https://img.shields.io/badge/upgrade-v0.19.0%20Guide-6366F1?style=flat-square" alt="v0.19.0 Upgrade Guide" /></a>
   <a href="docs/HARDWARE-SETUP-GUIDE.md"><img src="https://img.shields.io/badge/setup-Hardware%20Guide-10B981?style=flat-square" alt="Hardware Setup Guide" /></a>
   <a href="docs/BENCHMARKS.md"><img src="https://img.shields.io/badge/benchmarks-Verified%20Receipts-2563EB?style=flat-square" alt="Verified Benchmarks" /></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-Keep%20a%20Changelog-1E3A5F?style=flat-square" alt="Changelog" /></a>
@@ -119,7 +119,7 @@ All figures below use real model-card sampling (`T > 0`, thinking on); speculati
 | Map `src/` engines, kernels, and subsystem ownership | [`skills/xe-serve-architecture/SKILL.md`](skills/xe-serve-architecture/SKILL.md) |
 | Check model-specific playbooks and known tuning recipes | [`skills/xe-serve-model-playbooks/SKILL.md`](skills/xe-serve-model-playbooks/SKILL.md) |
 | Verify format, parity, and release contracts | [`skills/xe-serve-contracts/SKILL.md`](skills/xe-serve-contracts/SKILL.md) |
-| Upgrade between versions or inspect release deltas | [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md) · [`docs/AGENT-UPGRADE-v0.18.0.md`](docs/AGENT-UPGRADE-v0.18.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
+| Upgrade between versions or inspect release deltas | [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md) · [`docs/AGENT-UPGRADE-v0.19.0.md`](docs/AGENT-UPGRADE-v0.19.0.md) · [`CHANGELOG.md`](CHANGELOG.md) |
 
 ---
 
