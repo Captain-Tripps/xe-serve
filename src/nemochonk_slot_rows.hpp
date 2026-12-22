@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -41,6 +42,57 @@ inline std::vector<NcRowChunk> nc_row_chunks(int M) {
 // a second chunk would cost every large linear layer again.
 inline bool nc_slot_step_drafts(size_t writers) {
     return writers > 0 && 2 * writers <= (size_t)kNemoChonkRowChunk;
+}
+
+// Default active-writer occupancy ceiling for NemoChonkSlotPool MTP drafting (validated via live 2x B70 AB/BA).
+// At active_writers <= 2, solo (C=1) runs full Depth-K MTP and C=2 fits 1 draft/slot in one 4-row chunk;
+// above 2 active writers, MTP drafting stays off even if a partial rendezvous batch has <= 2 writers.
+inline constexpr int kNemoChonkAdaptiveMtpDefaultMaxActive = 2;
+
+// Parse XE_NC_ADAPTIVE_MTP_MAX_ACTIVE (fail-closed):
+//   unset / empty / "auto" -> default_max_active
+//   "0"                    -> disable MTP drafting in NemoChonkSlotPool for all occupancies
+//   "1" .. "16"            -> permit MTP drafting only while active decoding writers <= threshold
+inline int nc_adaptive_mtp_max_active(const char* env_val,
+                                      int default_max_active = kNemoChonkAdaptiveMtpDefaultMaxActive) {
+    if (env_val == nullptr || env_val[0] == '\0' || std::strcmp(env_val, "auto") == 0) {
+        return default_max_active;
+    }
+    const char* p = env_val;
+    for (const char* q = p; *q; ++q) {
+        if (*q < '0' || *q > '9') {
+            throw std::invalid_argument(
+                std::string("Fail-closed: XE_NC_ADAPTIVE_MTP_MAX_ACTIVE must be 'auto' or an integer in 0..") +
+                std::to_string(kNemoChonkSlotRowsMax) + " (got '" + env_val + "')");
+        }
+    }
+    if (std::strlen(p) > 4) {
+        throw std::invalid_argument(
+            std::string("Fail-closed: XE_NC_ADAPTIVE_MTP_MAX_ACTIVE must be 'auto' or an integer in 0..") +
+            std::to_string(kNemoChonkSlotRowsMax) + " (got '" + env_val + "')");
+    }
+    char* end = nullptr;
+    const long v = std::strtol(p, &end, 10);
+    if (end == nullptr || *end != '\0' || v < 0 || v > kNemoChonkSlotRowsMax) {
+        throw std::invalid_argument(
+            std::string("Fail-closed: XE_NC_ADAPTIVE_MTP_MAX_ACTIVE must be 'auto' or an integer in 0..") +
+            std::to_string(kNemoChonkSlotRowsMax) + " (got '" + env_val + "')");
+    }
+    return (int)v;
+}
+
+// Occupancy-aware MTP draft gates for NemoChonkSlotPool:
+// - Solo turn: active_writers == 1 (or 0 if non-shared writer), permitted iff max_active >= 1 and active_writers <= max_active.
+// - Shared step: checks total active decoding writers (not only the current rendezvous batch size) against max_active
+//   so partial rendezvous batches under C >= 3 load never fire mtp_propose_slots and lose slot-kernel/graph-replay paths.
+inline bool nc_adaptive_mtp_allow_solo(int active_writers, int max_active) {
+    if (max_active <= 0) return false;
+    return active_writers <= max_active;
+}
+
+inline bool nc_adaptive_mtp_allow_shared(size_t step_writers, int active_writers, int max_active) {
+    if (max_active <= 0 || active_writers <= 0 || active_writers > max_active) return false;
+    return nc_slot_step_drafts(step_writers);
 }
 
 struct NcSlotsConfig {
@@ -90,6 +142,22 @@ inline int nc_prefill_step(int env_chunk, int chunk, bool is_3tier, bool tp) {
     if (chunk > 0) return chunk < (is_3tier ? 2048 : 4096) ? chunk : (is_3tier ? 2048 : 4096);
     return is_3tier ? 2048 : (tp ? 4096 : 1024);
 }
+
+// Wide EXL3 reuses two allocations that are otherwise idle during the expert sweep.
+// The phase arena holds BF16 results for every (token, routing rank) plus IDs and
+// weights. The ordinary MoE pair buffer holds one BF16 latent per input token.
+// Round down to whole mixer strips so each new sweep starts at a strip boundary.
+inline constexpr int kNcWideStrip = 2048;
+inline int nc_exl3_wide_rows(int requested, size_t arena_bytes, size_t latent_rows, int latent, int top_k) {
+    if (requested < kNcWideStrip || latent <= 0 || top_k <= 0) return 0;
+    if (top_k > 32) throw std::runtime_error("NemoChonk: EXL3 reduction supports at most 32 experts per token");
+    const size_t pair_bytes = (size_t)latent * sizeof(uint16_t) + sizeof(int32_t) + sizeof(float);
+    size_t cap = arena_bytes / pair_bytes / (size_t)top_k;
+    if (cap > latent_rows) cap = latent_rows;
+    if (cap > (size_t)requested) cap = (size_t)requested;
+    return (int)(cap / kNcWideStrip) * kNcWideStrip;
+}
+
 inline int nc_env_prefill_chunk() {
     if (const char* ev = std::getenv("XE_NC_PREFILL_CHUNK")) {
         const int v = std::atoi(ev);

@@ -3286,7 +3286,8 @@ Qwen4Engine::~Qwen4Engine() {
         if (d_ep_recv_) { l0_.free_device(d_ep_recv_, ep_recv_bytes_); d_ep_recv_ = nullptr; }
         if (h_ep_host_) { l0_.free_host(h_ep_host_); h_ep_host_ = nullptr; }
     } catch (...) {}
-    if (moe_slots_ > 0 && (moe_stats_.hits + moe_stats_.misses + moe_stats_.pre_hits + moe_stats_.pre_misses +
+    if (moe_slots_ > 0 && (moe_stats_.hits.load(std::memory_order_relaxed) + moe_stats_.misses.load(std::memory_order_relaxed) +
+                           moe_stats_.pre_hits.load(std::memory_order_relaxed) + moe_stats_.pre_misses.load(std::memory_order_relaxed) +
                            moe_cpu_cold_stats_.cpu_evals) > 0) {
         std::fprintf(stderr, "%s\n", moe_cache_summary().c_str());
     }
@@ -5684,6 +5685,19 @@ void Qwen4Engine::clear_vision_context() {
     }
 }
 
+Qwen4Engine::MoeMetrics Qwen4Engine::moe_metrics_snapshot() const noexcept {
+    MoeMetrics out;
+    out.decode_hits = moe_stats_.hits.load(std::memory_order_relaxed);
+    out.decode_misses = moe_stats_.misses.load(std::memory_order_relaxed);
+    out.prefill_hits = moe_stats_.pre_hits.load(std::memory_order_relaxed);
+    out.prefill_misses = moe_stats_.pre_misses.load(std::memory_order_relaxed);
+    for (const auto& mc : moe_classes_) {
+        if (mc.res) out.active_slots += (uint64_t)mc.res->active_slots();
+        out.total_slots += (uint64_t)mc.S;
+    }
+    return out;
+}
+
 void Qwen4Engine::reset_state() {
     invalidate_prefill_prefetch();
     if (slice_in_flight_ && slice_slot_ == active_slot_) abort_prefill_layer_slice();
@@ -6277,12 +6291,14 @@ std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr
     ensure_slot_kv_capacity(active_slot_, snap.len);
     token_history_ = entry->tokens;
     auto u = std::make_shared<Q4PrefixUpload>();
-    auto add = [&](void* dst, size_t off, const uint8_t* src, size_t n) { u->copies.push_back({static_cast<uint8_t*>(dst) + off, src, n}); };
+    // The first block of every destination buffer is marked: a copy must not run on from one buffer into the next (qwen4_prefix_upload_runs.hpp).
+    auto add = [&](void* dst, size_t off, const uint8_t* src, size_t n, bool head) { u->copies.push_back({static_cast<uint8_t*>(dst) + off, src, n, head}); };
     visit_restore(snap,
-        [&](void* dst, const std::vector<uint8_t>& src) { if (!src.empty()) add(dst, 0, src.data(), src.size()); },
+        [&](void* dst, const std::vector<uint8_t>& src) { if (!src.empty()) add(dst, 0, src.data(), src.size(), true); },
         [&](void* dst, const Q4CowBuf& src) {
             size_t off = 0;
-            for (const auto& blk : src.blocks) if (blk && !blk->empty()) { add(dst, off, blk->data(), blk->size()); off += blk->size(); }
+            bool head = true;
+            for (const auto& blk : src.blocks) if (blk && !blk->empty()) { add(dst, off, blk->data(), blk->size(), head); head = false; off += blk->size(); }
         });
     u->entry = std::move(entry);
     {
@@ -6295,38 +6311,19 @@ std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr
 }
 
 // Fills one pinned half from the blocks, hands it to the copy engine and fills the other meanwhile. A half is refilled only after the list
-// that reads it has drained. Blocks that are contiguous on the card go as one copy.
+// that reads it has drained. Blocks of one buffer that are contiguous on the card go as one copy; q4_walk_prefix_upload keeps buffers apart.
 void Qwen4Engine::run_prefix_upload(Q4PrefixUpload& u) {
     auto drain = [&] { ze_check(zeCommandListHostSynchronize(upload_cl_, UINT64_MAX), "prefix upload sync"); };
     int half = 0;
-    size_t fill = 0, run0 = 0;
-    uint8_t* run_dst = nullptr;
     bool in_flight = false;
-    auto close_run = [&] {
-        if (run_dst && fill > run0)
-            ze_check(zeCommandListAppendMemoryCopy(upload_cl_, run_dst, h_upload_stage_ + half * kUploadHalfBytes + run0, fill - run0, nullptr, 0, nullptr), "prefix upload copy");
-        run_dst = nullptr;
-        run0 = fill;
-    };
     try {
-        for (const auto& c : u.copies) {
-            size_t off = 0;
-            while (off < c.bytes) {
-                if (fill == kUploadHalfBytes) {
-                    if (in_flight) drain();
-                    close_run();
-                    in_flight = true;
-                    half ^= 1;
-                    fill = run0 = 0;
-                }
-                const size_t n = std::min(c.bytes - off, kUploadHalfBytes - fill);
-                if (!run_dst || run_dst + (fill - run0) != c.dst + off) { close_run(); run_dst = c.dst + off; }
-                std::memcpy(h_upload_stage_ + half * kUploadHalfBytes + fill, c.src + off, n);
-                fill += n;
-                off += n;
-            }
-        }
-        close_run();
+        q4_walk_prefix_upload(u.copies, kUploadHalfBytes,
+            [&](const Q4UploadCopy& c, size_t off, size_t fill, size_t n) { std::memcpy(h_upload_stage_ + half * kUploadHalfBytes + fill, c.src + off, n); },
+            [&](uint8_t* dst, size_t run0, size_t n) {
+                ze_check(zeCommandListAppendMemoryCopy(upload_cl_, dst, h_upload_stage_ + half * kUploadHalfBytes + run0, n, nullptr, 0, nullptr), "prefix upload copy");
+            },
+            [&] { if (in_flight) drain(); },
+            [&] { in_flight = true; half ^= 1; });
         drain();
     } catch (...) {
         upload_undrained_ = zeCommandListHostSynchronize(upload_cl_, UINT64_MAX) != ZE_RESULT_SUCCESS;
@@ -10524,19 +10521,23 @@ VramBreakdown Qwen4Engine::vram_breakdown(int device_idx, uint64_t vision_vram_b
 
 std::string Qwen4Engine::moe_cache_summary() const {
     const auto& s = moe_stats_;
+    const uint64_t s_hits = s.hits.load(std::memory_order_relaxed);
+    const uint64_t s_misses = s.misses.load(std::memory_order_relaxed);
+    const uint64_t s_pre_hits = s.pre_hits.load(std::memory_order_relaxed);
+    const uint64_t s_pre_misses = s.pre_misses.load(std::memory_order_relaxed);
     char buf[1024];
-    const double dec_total = (double)(s.hits + s.misses);
-    const double pre_total = (double)(s.pre_hits + s.pre_misses);
+    const double dec_total = (double)(s_hits + s_misses);
+    const double pre_total = (double)(s_pre_hits + s_pre_misses);
     const double gib = 1073741824.0;
     std::snprintf(buf, sizeof(buf),
         "[moe-cache] slots=%d/%d VRAM=%.2f GiB pinned-host=%.2f GiB policy=%s classes=%zu | decode: hit %.1f%% (%llu/%llu) %.2f misses/token "
         "(all layers) over %llu tokens | prefill: %llu chunks %llu waves hit %.1f%% (%llu/%llu) | H2D %.2f GiB (decode %.2f, prefill %.2f) | stage %.1f ms route %.1f ms",
         moe_slots_, local_layers() * cfg_.num_experts, moe_slot_vram_bytes_ / gib, moe_pinned_bytes_ / gib,
         moe_rrip_ ? "rrip" : (moe_global_ ? "global" : "per-layer"), moe_classes_.size(),
-        dec_total > 0 ? 100.0 * (double)s.hits / dec_total : 0.0, (unsigned long long)s.hits, (unsigned long long)dec_total,
-        s.dec_tokens > 0 ? (double)s.misses / (double)s.dec_tokens : 0.0,
+        dec_total > 0 ? 100.0 * (double)s_hits / dec_total : 0.0, (unsigned long long)s_hits, (unsigned long long)dec_total,
+        s.dec_tokens > 0 ? (double)s_misses / (double)s.dec_tokens : 0.0,
         (unsigned long long)s.dec_tokens, (unsigned long long)s.pre_chunks, (unsigned long long)s.pre_waves,
-        pre_total > 0 ? 100.0 * (double)s.pre_hits / pre_total : 0.0, (unsigned long long)s.pre_hits, (unsigned long long)pre_total,
+        pre_total > 0 ? 100.0 * (double)s_pre_hits / pre_total : 0.0, (unsigned long long)s_pre_hits, (unsigned long long)pre_total,
         s.bytes_h2d / gib, (s.bytes_h2d - s.bytes_h2d_pre) / gib, s.bytes_h2d_pre / gib, s.stage_ms, s.route_ms);
     std::string out = buf;
     {
@@ -11449,7 +11450,7 @@ void Qwen4Engine::init_moe_cache() {
             }
             moe_build_classes(g2, s2, global, rrip);
         }
-        moe_stats_ = MoeStats{};
+        moe_stats_.reset();
         moe_clock_ = moe_clock_cur_ = 0;
     }
 
@@ -11606,7 +11607,7 @@ void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups,
     }
 }
 
-// --moe-kv-lend: rebuild class 0's slabs as elastic virtual ranges. Slots [0, S) keep fixed pages; slots [S, S_max) map
+// --moe-kv-lend: rebuild the largest class's slabs as elastic virtual ranges. Slots [0, S) keep fixed pages; slots [S, S_max) map
 // unified-KV pool pages while the pool has headroom (moe_kv_lend_grow) and return them before KV needs them
 // (moe_kv_lend_reclaim). S_max keeps every tensor slab <= 4 GiB - 64 KiB, the range the AOT kernels address without the
 // canary, and never exceeds the class's expert count.
@@ -11616,11 +11617,11 @@ void Qwen4Engine::moe_kv_lend_init() {
         throw std::runtime_error("Fail-closed: --moe-kv-lend needs the unified paged KV pool (--kv-unified) on a driver with "
                                  "Level-Zero virtual memory; this engine runs static KV slots");
     }
-    if (moe_classes_.size() != 1) {
-        throw std::runtime_error("Fail-closed: --moe-kv-lend lends to one residency class; this engine has " + std::to_string(moe_classes_.size()) +
-                                 " (layers with different expert shapes, or slabs regrouped below 4 GiB). Drop --moe-kv-lend.");
-    }
-    auto& mc = moe_classes_[0];
+    // One class borrows; the others (layers with a different expert shape) keep their fixed slots.
+    std::vector<size_t> class_layers;
+    for (const auto& c : moe_classes_) class_layers.push_back(c.layers.size());
+    moe_lend_class_ = moe_lend_class_index(class_layers);
+    auto& mc = moe_classes_[moe_lend_class_];
     const int S = mc.S;
     std::vector<uint64_t> pe;
     for (const auto& ct : mc.tensors) pe.push_back(ct.per_expert);
@@ -11648,8 +11649,8 @@ void Qwen4Engine::moe_kv_lend_init() {
     moe_lend_geom_ = MoeLendGeometry{S, s_max, l0_.vmem_chunk_bytes(), pe};
     uint64_t slot_bytes = 0;
     for (uint64_t b : pe) slot_bytes += b;
-    std::fprintf(stderr, "[moe-kv-lend] %d fixed expert slots, up to %d more on free unified-KV pages (%.2f MiB per slot)\n",
-                 S, s_max - S, (double)slot_bytes / 1048576.0);
+    std::fprintf(stderr, "[moe-kv-lend] class %zu of %zu (%zu layers): %d fixed expert slots, up to %d more on free unified-KV pages (%.2f MiB per slot)\n",
+                 moe_lend_class_ + 1, moe_classes_.size(), mc.layers.size(), S, s_max - S, (double)slot_bytes / 1048576.0);
 }
 
 // Forward start: lend free pool pages to the expert cache in whole quanta, keeping the reserve free. New slots are unused
@@ -11663,7 +11664,7 @@ void Qwen4Engine::moe_kv_lend_grow() {
     }
     const int target = moe_lend_->grow_target(l0_.vmem_available_chunks());
     if (target <= moe_lend_->lent()) return;
-    auto& mc = moe_classes_[0];
+    auto& mc = moe_classes_[moe_lend_class_];
     std::vector<L0Runtime::VmemGrow> grows;
     for (const auto& ct : mc.tensors) grows.push_back({ct.vm_range, (size_t)(moe_lend_geom_->s_base + target) * ct.per_expert});
     if (!l0_.vmem_ensure_mapped_all(grows)) return;
@@ -11681,7 +11682,7 @@ void Qwen4Engine::moe_kv_lend_reclaim(uint64_t need_chunks) {
     l0_.sync_queue();
     if (l0_.has_copy_engine()) l0_.sync_bcs();
     imm_dirty_ = false;
-    auto& mc = moe_classes_[0];
+    auto& mc = moe_classes_[moe_lend_class_];
     mc.res->set_active_slots(moe_lend_geom_->s_base + target);
     for (size_t t = 0; t < mc.tensors.size(); ++t) {
         l0_.vmem_trim(mc.tensors[t].vm_range, (size_t)moe_lend_geom_->tensor_chunks(t, target));
@@ -12830,8 +12831,8 @@ void Qwen4Engine::moe_cache_plan_decode(const Q4LayerWeights& lw, int M, bool de
         plan = mc.res->route_decode(lw.moe_local, h_topk_ids_, P, cfg_.top_k, moe_clock_cur_,
                                     /*count_hits=*/!moe_step_is_verify_);
     }
-    moe_stats_.hits += (uint64_t)(plan.n_distinct - (int)plan.loads.size());
-    moe_stats_.misses += plan.loads.size();
+    moe_stats_.hits.fetch_add((uint64_t)(plan.n_distinct - (int)plan.loads.size()), std::memory_order_relaxed);
+    moe_stats_.misses.fetch_add((uint64_t)plan.loads.size(), std::memory_order_relaxed);
     for (int p = 0; p < P; ++p) {
         if (used_cpu_cold && skip_pair[(size_t)p]) {
             if (plan.slot_ids[p] != -1) {
@@ -12971,8 +12972,8 @@ void Qwen4Engine::moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, in
     } else {
         plan = mc.res->plan_prefill(lw.moe_local, h_topk_ids_, P, top_k, moe_clock_cur_);
     }
-    moe_stats_.pre_hits += (uint64_t)plan.n_hits;
-    moe_stats_.pre_misses += (uint64_t)plan.n_misses;
+    moe_stats_.pre_hits.fetch_add((uint64_t)plan.n_hits, std::memory_order_relaxed);
+    moe_stats_.pre_misses.fetch_add((uint64_t)plan.n_misses, std::memory_order_relaxed);
     ++moe_stats_.pre_chunks;
 
     static const bool no_t2_prefill_warm = (env_switch("XE_NO_TIER2_PREFILL_WARM", false));
@@ -13331,8 +13332,8 @@ void Qwen4Engine::moe_cache_prefill_exl3(const Q4LayerWeights& lw, void* x, int 
     } else {
         plan = mc.res->plan_prefill(lw.moe_local, h_topk_ids_, P, top_k, moe_clock_cur_);
     }
-    moe_stats_.pre_hits += (uint64_t)plan.n_hits;
-    moe_stats_.pre_misses += (uint64_t)plan.n_misses;
+    moe_stats_.pre_hits.fetch_add((uint64_t)plan.n_hits, std::memory_order_relaxed);
+    moe_stats_.pre_misses.fetch_add((uint64_t)plan.n_misses, std::memory_order_relaxed);
     ++moe_stats_.pre_chunks;
 
     static const bool no_t2_prefill_warm = (env_switch("XE_NO_TIER2_PREFILL_WARM", false));
@@ -13618,16 +13619,18 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
             reqs.push_back((size_t)hc_b);
             reqs.push_back((size_t)blk_b);
             reqs.push_back((size_t)inj_b);
+            for (int c = 1; c < sc; ++c) {
+                reqs.push_back((size_t)topkw_b);
+                reqs.push_back((size_t)shg_b);
+            }
         } else {
             for (int c = 1; c < sc; ++c) {
                 reqs.push_back((size_t)hc_b);
                 reqs.push_back((size_t)blk_b);
                 reqs.push_back((size_t)inj_b);
+                reqs.push_back((size_t)topkw_b);
+                reqs.push_back((size_t)shg_b);
             }
-        }
-        for (int c = 1; c < sc; ++c) {
-            reqs.push_back((size_t)topkw_b);
-            reqs.push_back((size_t)shg_b);
         }
         reqs.push_back(p_sc * (size_t)top_k * (size_t)H * 2u); // d_lm_exp_out
         if (is_exl3_) {
@@ -13759,6 +13762,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
     // keep borrowing unmapped KV reserve for layer-major scratch across every group that still fits.
     int chunk_pos = 0;
     int done = 0;
+    bool did_any_loan = false;
     while (chunk_pos < n_cand) {
         if (should_abort && should_abort()) break;
         const int rem_cand = n_cand - chunk_pos;
@@ -13821,6 +13825,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         auto [sc, page_state, loan_plan] = pick_group(sc_try);
         if (sc < 2) break;
         const bool use_loan = loan_plan.ok && loan_plan.loan_slots > 0;
+        if (use_loan) did_any_loan = true;
         if (use_loan && chunk_pos == 0) {
             std::fprintf(stderr, "[moe-cache] layer-major Prefill Slab Loan: borrowing %d/%d slots from class 0 for %d-chunk (%d tok) 1-sweep prefill\n",
                          loan_plan.loan_slots, loan_orig_active, sc, P_try);
@@ -14225,8 +14230,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     } else {
                         plan = mc.res->plan_prefill(lw.moe_local, h_lm_topk, P_pairs, top_k, moe_clock_cur_);
                     }
-                    moe_stats_.pre_hits += (uint64_t)plan.n_hits;
-                    moe_stats_.pre_misses += (uint64_t)plan.n_misses;
+                    moe_stats_.pre_hits.fetch_add((uint64_t)plan.n_hits, std::memory_order_relaxed);
+                    moe_stats_.pre_misses.fetch_add((uint64_t)plan.n_misses, std::memory_order_relaxed);
                     ++moe_stats_.pre_chunks;
                     moe_stats_.pre_waves += (uint64_t)plan.waves.size();
 
@@ -14576,6 +14581,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     stage_in(c);
                     l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
                                hc_buf[(size_t)c], blk_buf[(size_t)c], inj_buf[(size_t)c], H);
+                    // mtp_forward(..., from_target_h=true) reads d_h_pre_mixer_, NOT d_hc_state_.
+                    l0_.d2d(d_h_pre_mixer_, hc_buf[(size_t)c], (size_t)Mc * (size_t)hc_dim * 2);
                     if (c > 0) {
                         l0_.d2d(d_hc_state_, hc_buf[(size_t)c], (size_t)Mc * (size_t)hc_dim * 2);
                     }
@@ -14613,6 +14620,44 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
         done += P_sc;
         chunk_pos += sc;
+    }
+    // Re-warm tail MoE VRAM slots freed by Prefill Slab Loan from pinned host mirror using moe_hot_
+    // so decode starts with a full hot cache (~100 ms once after prefill vs cold-refill miss storm).
+    if (did_any_loan && done > 0 && moe_hot_ && !moe_classes_.empty() && !moe_host_.empty() && !fatal_dma_fault_) {
+        auto& mc0 = moe_classes_[0];
+        if (mc0.res) {
+            const std::vector<int32_t> ranked = moe_hot_->ranked_keys();
+            std::vector<int32_t> by_c0;
+            by_c0.reserve(ranked.size());
+            const int L0 = layer_begin_;
+            for (const int32_t k : ranked) {
+                const int ml = k / E;
+                const int gl = L0 + ml;
+                const auto& lw = layers_[(size_t)gl];
+                if (lw.moe_cache_idx == 0) {
+                    const int e = k % E;
+                    bool all_pinned = (size_t)ml < moe_host_.size() && moe_host_[(size_t)ml].size() == mc0.tensors.size();
+                    for (size_t t = 0; all_pinned && t < mc0.tensors.size(); ++t) {
+                        if (moe_host_[(size_t)ml][t] == nullptr) all_pinned = false;
+                    }
+                    if (all_pinned) by_c0.push_back(lw.moe_local * E + e);
+                }
+            }
+            uint64_t rw_stamp = moe_clock_cur_;
+            const auto loads = mc0.res->warm_start(by_c0, rw_stamp, /*refill=*/true);
+            size_t n_rw = 0;
+            for (const auto& ld : loads) {
+                const int ml = mc0.layers[(size_t)(ld.key / E)];
+                const int e = ld.key % E;
+                for (size_t t = 0; t < mc0.tensors.size(); ++t) {
+                    const auto& ct = mc0.tensors[t];
+                    l0_.h2d(static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert,
+                            moe_host_[(size_t)ml][t] + (size_t)e * ct.per_expert, ct.per_expert);
+                }
+                if (++n_rw % 256 == 0) l0_.sync();
+            }
+            if (n_rw > 0) l0_.sync();
+        }
     }
     return done;
 }

@@ -253,6 +253,30 @@ static void test_reserve() {
     }
 }
 
+static void test_exl3_wide_rows() {
+    // Nano 95B at the default strip size. The old 32K sweep held a single
+    // accumulator per token. Ordered reduction needs all ten BF16 outputs.
+    constexpr size_t arena = 256782336;  // 2048-row GDP projection, convolution and WY scratch
+    constexpr size_t latent_rows = 2048 * 10;
+    constexpr size_t per_row = 10 * (768 * 2 + 4 + 4);
+    CHECK(nc_exl3_wide_rows(32768, arena, latent_rows, 768, 10) == 16384);
+    CHECK(nc_exl3_wide_rows(8192, arena, latent_rows, 768, 10) == 8192);
+    CHECK(nc_exl3_wide_rows(8191, arena, latent_rows, 768, 10) == 6144);
+    CHECK(nc_exl3_wide_rows(32768, 8192 * per_row, 8192, 768, 10) == 8192);
+    CHECK(nc_exl3_wide_rows(32768, 8192 * per_row - 1, 8192, 768, 10) == 6144);
+    CHECK(nc_exl3_wide_rows(32768, 8192 * per_row, 8191, 768, 10) == 6144);
+    CHECK(nc_exl3_wide_rows(32768, 2048 * per_row - 1, 8192, 768, 10) == 0);
+    CHECK(nc_exl3_wide_rows(32768, arena, 2047, 768, 10) == 0);
+    CHECK(nc_exl3_wide_rows(32768, arena, latent_rows, 0, 10) == 0);
+    CHECK(nc_exl3_wide_rows(32768, arena, latent_rows, 768, 0) == 0);
+    CHECK(nc_exl3_wide_rows(2048, arena, latent_rows, 768, 32) == 2048);
+    CHECK(nc_exl3_wide_rows(2047, arena, latent_rows, 768, 10) == 0);
+    bool rejected = false;
+    try { (void)nc_exl3_wide_rows(32768, arena, latent_rows, 768, 33); }
+    catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected);  // the existing kernel owns at most 32 routes
+}
+
 // Slot-mode scratch: sized at load for the largest forward a request can run, never grown later.
 static void test_scratch_sizing() {
     // Same rule as the pipeline's prefill step.
@@ -361,6 +385,7 @@ static void test_kv_layout() {
 }
 
 int main() {
+    test_exl3_wide_rows();
     test_scratch_sizing();
     test_chunks();
     test_draft_policy();

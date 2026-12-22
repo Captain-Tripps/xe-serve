@@ -161,6 +161,11 @@ struct HttpServerConfig {
     std::function<xe2::Q4CaptureRefusalStats()> prefix_cache_refusals;
     // Unified KV pool scheduler counter. Null when the backend has no unified paged KV pool.
     std::function<uint64_t()> kv_pool_exhausted;
+    struct MoeMetricsSnapshot {
+        uint64_t decode_hits = 0, decode_misses = 0, prefill_hits = 0, prefill_misses = 0;
+        uint64_t active_slots = 0, total_slots = 0;
+    };
+    std::function<MoeMetricsSnapshot()> moe_metrics;
     std::shared_ptr<const xe2::QueueWaitStats> queue_wait; // scheduler queue gauges/histogram for /metrics; null = not exported
     // Largest prompt+generation (tokens) the backend's unified KV pool can hold for one request; 0 or a null
     // function = no limit beyond max_seq. A prompt that cannot fit is the client's input, so it is refused

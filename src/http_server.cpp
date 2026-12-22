@@ -590,9 +590,23 @@ struct ParsedToolCall {
     std::string arguments_json;
 };
 
+// A Qwen XML call reported while it decodes (ToolCallStreamParser::stream_calls), with the text and whole calls around it,
+// in the order the model wrote them. Start: the call's index, id and name, once <function=NAME> names a known tool. Args:
+// the next piece of its arguments' JSON, each time a parameter is delimited. End: the call; cut when the output ended
+// inside it or its whole body does not parse, and then it holds only the parameters already delimited. The Args pieces
+// of a call concatenate to End's arguments_json.
+struct ToolStreamEvent {
+    enum Kind { Text, Call, Start, Args, End };
+    Kind kind = Text;
+    std::string text;    // Text: content; Args: the piece
+    ParsedToolCall call; // Call: a whole call; Start, Args: index, id, name; End: the call
+    bool cut = false;    // End
+};
+
 struct ToolParseOut {
     std::string content;
     std::vector<ParsedToolCall> calls;
+    std::vector<ToolStreamEvent> events; // only while streaming calls: everything above, in order, plus Start/Args/End
 };
 
 std::string ascii_trim(std::string_view in) {
@@ -939,6 +953,12 @@ public:
         visible_bytes_ = received_bytes_;
     }
 
+    // Report Qwen XML calls while they decode, as ToolParseOut::events: Start once <function=NAME> names a known tool,
+    // an Args piece each time a parameter is delimited, End at </tool_call>. Other formats, and Qwen calls with a Hermes
+    // JSON body, still arrive whole (as Call events).
+    void stream_calls(bool on) { stream_ = on && format_ == ToolFormat::Qwen; }
+    bool streams_calls() const { return stream_; }
+
     // Stop strings can delay or split a tag. Mark its end in visible UTF-8 bytes
     // before filtering and consume it only once all its bytes cleared the filter.
     void note_visible_token(int32_t id, std::string_view piece) {
@@ -987,7 +1007,7 @@ public:
                 if (pos != std::string::npos) {
                     std::string pre = hold_.substr(0, pos);
                     if (!pre.empty() && !(next_index_ > 0 && is_all_ascii_ws(pre))) {
-                        out.content += pre;
+                        add_text(out, pre);
                     }
                     hold_.erase(0, pos + open_.size());
                     in_call_ = true;
@@ -1001,7 +1021,7 @@ public:
                 // filter can split the tag even if it was a single control ID.
                 if (next_index_ > 0 && is_all_ascii_ws(std::string_view(hold_).substr(0, hold_.size() - keep))) break;
                 if (hold_.size() > keep) {
-                    out.content += hold_.substr(0, hold_.size() - keep);
+                    add_text(out, hold_.substr(0, hold_.size() - keep));
                     hold_.erase(0, hold_.size() - keep);
                 }
                 break;
@@ -1013,6 +1033,10 @@ public:
                     std::string body = hold_.substr(0, pos);
                     hold_.erase(0, pos + close_.size());
                     in_call_ = false;
+                    if (started_) {
+                        end_stream(body, out);
+                        continue;
+                    }
                     ParsedToolCall tc;
                     const bool valid = gemma
                         ? xe2::parse_gemma_tool_call(body, tc.name, tc.arguments_json) && schemas_.contains(tc.name)
@@ -1021,12 +1045,13 @@ public:
                     if (valid) {
                         tc.index = next_index_++;
                         tc.id = make_tool_call_id();
-                        out.calls.push_back(std::move(tc));
+                        add_call(out, std::move(tc));
                     } else {
-                        out.content += open_ + body + close_;
+                        add_text(out, open_ + body + close_);
                     }
                     continue;
                 }
+                if (stream_) step_stream(out);
                 break;
             }
         }
@@ -1058,19 +1083,22 @@ public:
         }
         if (in_call_) {
             ParsedToolCall tc;
-            // Recover only a complete XML function when the model omitted the outer closing tag.
-            if (format_ == ToolFormat::Qwen && parse_xml_tool_call(ascii_trim(hold_), schemas_, tc)) {
+            if (started_) {
+                // The client already has this call open: it ends here, whole if its body parses, else cut.
+                end_stream(hold_, out);
+            } else if (format_ == ToolFormat::Qwen && parse_xml_tool_call(ascii_trim(hold_), schemas_, tc)) {
+                // Recover only a complete XML function when the model omitted the outer closing tag.
                 tc.index = next_index_++;
                 tc.id = make_tool_call_id();
-                out.calls.push_back(std::move(tc));
+                add_call(out, std::move(tc));
             } else if (!(length_limited && format_ == ToolFormat::Qwen)) {
-                out.content += open_ + hold_;
+                add_text(out, open_ + hold_);
             }
             hold_.clear();
             in_call_ = false;
         } else if (!hold_.empty()) {
             if (!(next_index_ > 0 && is_all_ascii_ws(hold_))) {
-                out.content += hold_;
+                add_text(out, hold_);
             }
             hold_.clear();
         }
@@ -1078,6 +1106,94 @@ public:
     }
 
 private:
+    void add_text(ToolParseOut& out, const std::string& text) {
+        out.content += text;
+        if (stream_ && !text.empty()) out.events.push_back({ToolStreamEvent::Text, text, {}, false});
+    }
+
+    void add_call(ToolParseOut& out, ParsedToolCall tc) {
+        if (stream_) out.events.push_back({ToolStreamEvent::Call, "", tc, false});
+        out.calls.push_back(std::move(tc));
+    }
+
+    // The open call's body up to END parsed as a whole call: the parameters before END, closed with </function>.
+    bool parse_stream_prefix(std::string_view body, size_t end, ParsedToolCall& tc) const {
+        std::string head = ascii_trim(body.substr(0, end));
+        if (!head.ends_with("</function>")) head += "</function>";
+        return parse_xml_tool_call(head, schemas_, tc);
+    }
+
+    // The next Args piece: TC's arguments JSON less its closing brace, past what was sent, if it extends it.
+    void send_args(ToolParseOut& out, const ParsedToolCall& tc) {
+        const std::string_view json = tc.arguments_json;
+        if (json.size() < 3) return; // "{}": nothing delimited yet
+        const std::string_view head = json.substr(0, json.size() - 1);
+        if (head.size() <= sent_.size() || !head.starts_with(sent_)) return;
+        out.events.push_back({ToolStreamEvent::Args, std::string(head.substr(sent_.size())), stream_call_, false});
+        sent_ = head;
+    }
+
+    // hold_ is the open call's body so far, and only grows until the call closes. Start once <function=NAME> names a
+    // tool of the request (parse_xml_tool_call refuses any other name, and such a call still ends as text). The whole
+    // parse reads a value up to the last </parameter> before the next <parameter=, so a parameter is delimited once
+    // the next <parameter= or </function> follows it; the body up to there then parses as a whole call, and its JSON
+    // less the closing brace extends what was sent. So the pieces are always a prefix of the whole parse.
+    void step_stream(ToolParseOut& out) {
+        static constexpr std::string_view fn_open = "<function=", param_open = "<parameter=", fn_close = "</function>";
+        const std::string_view body = hold_;
+        if (!started_) {
+            const size_t at = body.find_first_not_of(" \t\r\n");
+            if (at == body.npos || !body.substr(at).starts_with(fn_open)) return;
+            const size_t gt = body.find('>', at + fn_open.size());
+            if (gt == body.npos) return;
+            std::string name = ascii_trim(body.substr(at + fn_open.size(), gt - at - fn_open.size()));
+            if (!schemas_.contains(name)) return;
+            started_ = true;
+            stream_call_ = ParsedToolCall{};
+            stream_call_.index = next_index_++;
+            stream_call_.id = make_tool_call_id();
+            stream_call_.name = std::move(name);
+            sent_.clear();
+            scan_ = gt + 1;
+            out.events.push_back({ToolStreamEvent::Start, "", stream_call_, false});
+        }
+        // The last delimiter since the previous push; a tag can straddle two pushes.
+        const size_t from = scan_ > param_open.size() ? scan_ - param_open.size() + 1 : 0;
+        scan_ = body.size();
+        size_t end = body.npos;
+        for (size_t at = body.find(param_open, from); at != body.npos; at = body.find(param_open, at + 1)) end = at;
+        if (const size_t fc = body.find(fn_close, from); fc != body.npos) end = fc + fn_close.size();
+        ParsedToolCall tc;
+        if (end != body.npos && parse_stream_prefix(body, end, tc)) send_args(out, tc);
+    }
+
+    // The streamed call ends, at </tool_call> (BODY is its body) or at the end of the output (BODY is what arrived).
+    // Whole when BODY parses as this call. Else cut: it keeps the parameters up to the last </parameter> when they
+    // parse and extend what was sent, otherwise exactly what was sent.
+    void end_stream(const std::string& body, ToolParseOut& out) {
+        ParsedToolCall tc;
+        const bool whole = parse_tool_call_body(body, schemas_, tc) && tc.name == stream_call_.name &&
+                           std::string_view(tc.arguments_json).starts_with(sent_);
+        if (!whole) {
+            const size_t pe = body.rfind("</parameter>");
+            if (pe == body.npos || !parse_stream_prefix(body, pe + 12, tc) ||
+                !std::string_view(tc.arguments_json).starts_with(sent_)) {
+                tc.arguments_json = sent_.empty() ? "{}" : sent_ + "}";
+            }
+        }
+        tc.index = stream_call_.index;
+        tc.id = stream_call_.id;
+        tc.name = stream_call_.name;
+        if (tc.arguments_json.size() > sent_.size()) {
+            out.events.push_back({ToolStreamEvent::Args, tc.arguments_json.substr(sent_.size()), stream_call_, false});
+        }
+        if (whole) out.calls.push_back(tc);
+        out.events.push_back({ToolStreamEvent::End, "", std::move(tc), !whole});
+        started_ = false;
+        sent_.clear();
+        scan_ = 0;
+    }
+
     // DSML: text before a calls block is content, without the whitespace the template writes before the block
     // ("\n\n<｜DSML｜ calls>"), so a client that sends the reply back re-renders the same prompt. Each invoke becomes a
     // tool call as soon as its closing tag arrives.
@@ -1302,6 +1418,11 @@ private:
     int block_out_ = 0; // DSML: invokes of the open calls block already returned (as calls, or as text)
     xe2::MuseAtemSchemaMap muse_schemas_;
     std::unique_ptr<xe2::MuseAtemStreamParser> muse_parser_;
+    bool stream_ = false;        // stream_calls()
+    bool started_ = false;       // a streamed call's Start is out and its End is not
+    ParsedToolCall stream_call_; // its index, id and name
+    std::string sent_;           // its Args pieces so far
+    size_t scan_ = 0;            // bytes of hold_ step_stream has searched for delimiters
 };
 
 // Families whose chat template renders OpenAI tools and whose output the tool-call parser understands.
@@ -2403,6 +2524,12 @@ struct GenSink {
     std::function<bool(const std::string&)> on_reasoning;
     std::function<bool(const std::string&)> on_content;
     std::function<bool(const ParsedToolCall&)> on_tool_call;
+    // Set by an adapter that streams Qwen XML calls while they decode: on_tool_start when the call's name is read (index,
+    // id, name), on_tool_args with each piece of its arguments' JSON, on_tool_end with the call. on_tool_call then sees
+    // only the calls that arrive whole.
+    std::function<bool(const ParsedToolCall&)> on_tool_start;
+    std::function<bool(const std::string&)> on_tool_args;
+    std::function<bool(const ParsedToolCall&)> on_tool_end;
     std::function<bool()> on_wait; // polled while the request is queued or prefilling (keep-alives)
     xe2::HttpLogprobReports* logprobs = nullptr;
 };
@@ -2416,6 +2543,7 @@ struct GenResult {
     std::string full_reasoning;
     std::string full_content;
     std::vector<ParsedToolCall> tool_calls;
+    bool tool_call_cut = false; // a streamed call ended cut (output ended inside it, or its body did not parse)
 };
 
 // Runs generation for a prepared request: token stream -> UTF-8 decode -> reasoning split ->
@@ -2433,11 +2561,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
     if (sink.logprobs && stop_filter.active()) stop_reports.emplace(*sink.logprobs);
     const ToolFormat tool_format = tool_format_for(cfg.model_family, tok);
     ToolCallStreamParser tool_parser(p.tool_schemas, tool_format);
-    if (tools_enabled) {
-        const std::string tc_prefill = tok.chat_tool_choice_prefill(cfg.model_family, p.chat_opt);
-        if (!tc_prefill.empty()) tool_parser.push(tc_prefill);
-        if (cfg.model_family.starts_with("qwen4")) tool_parser.use_qwen_controls(tok);
-    }
+    tool_parser.stream_calls(static_cast<bool>(sink.on_tool_start));
 
     auto emit_delta = [&](const ReasoningDelta& d) -> bool {
         if (d.reasoning.empty() && d.content.empty()) return true;
@@ -2474,16 +2598,72 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
         return true;
     };
 
+    // Streaming calls: the parser's events in order. A call that may be the one that trips the loop guard is held until
+    // it is whole, so a call the guard refuses never reaches the client, as when calls arrive whole.
+    std::vector<ToolStreamEvent> held;
+    auto emit_tool_out = [&](const ToolParseOut& out) -> bool {
+        if (!tool_parser.streams_calls()) {
+            if (!out.content.empty() && !emit_delta(ReasoningDelta{"", out.content})) return false;
+            return out.calls.empty() || emit_tool_calls(out.calls);
+        }
+        auto send = [&](const ToolStreamEvent& ev) -> bool {
+            const bool ok = ev.kind == ToolStreamEvent::Start ? sink.on_tool_start(ev.call)
+                          : ev.kind == ToolStreamEvent::Args  ? !sink.on_tool_args || sink.on_tool_args(ev.text)
+                                                              : !sink.on_tool_end || sink.on_tool_end(ev.call);
+            if (!ok) r.client_disconnected = true;
+            return ok;
+        };
+        for (const auto& ev : out.events) {
+            switch (ev.kind) {
+                case ToolStreamEvent::Text:
+                    if (!emit_delta(ReasoningDelta{"", ev.text})) return false;
+                    break;
+                case ToolStreamEvent::Call:
+                    if (!emit_tool_calls({ev.call})) return false;
+                    break;
+                case ToolStreamEvent::Start:
+                    if (turn_loop_guard.may_trigger(ev.call.name)) held.push_back(ev);
+                    else if (!send(ev)) return false;
+                    break;
+                case ToolStreamEvent::Args:
+                    if (!held.empty()) held.push_back(ev);
+                    else if (!send(ev)) return false;
+                    break;
+                case ToolStreamEvent::End:
+                    if (!ev.cut && turn_loop_guard.observe(ev.call.name, ev.call.arguments_json)) {
+                        tool_loop_triggered = true;
+                        held.clear();
+                        return false;
+                    }
+                    for (const auto& h : held) {
+                        if (!send(h)) return false;
+                    }
+                    held.clear();
+                    if (!ev.cut) r.tool_calls.push_back(ev.call);
+                    r.tool_call_cut |= ev.cut;
+                    if (!send(ev)) return false;
+                    break;
+            }
+        }
+        return true;
+    };
+    if (tools_enabled) {
+        // A named tool_choice puts the call's opening in the prompt, so a streamed call opens before the first token.
+        const std::string tc_prefill = tok.chat_tool_choice_prefill(cfg.model_family, p.chat_opt);
+        if (!tc_prefill.empty()) {
+            const ToolParseOut opened = tool_parser.push(tc_prefill);
+            if (tool_parser.streams_calls()) emit_tool_out(opened);
+        }
+        if (cfg.model_family.starts_with("qwen4")) tool_parser.use_qwen_controls(tok);
+    }
+
     auto emit_safe_content = [&](const std::string& safe) -> bool {
         if (safe.empty()) return true;
         if (stop_reports) stop_reports->release(safe.size());
         if (!tools_enabled) {
             return emit_delta(ReasoningDelta{"", safe});
         }
-        ToolParseOut out = tool_parser.push(safe);
-        if (!out.content.empty() && !emit_delta(ReasoningDelta{"", out.content})) return false;
-        if (!out.calls.empty() && !emit_tool_calls(out.calls)) return false;
-        return true;
+        return emit_tool_out(tool_parser.push(safe));
     };
 
     // P1-7: Split reasoning BEFORE stop-string filtering so stop strings only match visible content!
@@ -2579,9 +2759,7 @@ GenResult run_generation(const HttpServerConfig& cfg, const Tokenizer& tok, cons
             if (!rem.empty()) emit_safe_content(rem);
         }
         if (tools_enabled && !r.client_disconnected && !tool_loop_triggered) {
-            ToolParseOut fin = tool_parser.finish(r.stats.finish_reason == "length");
-            if (!fin.content.empty()) emit_delta(ReasoningDelta{"", fin.content});
-            if (!fin.calls.empty()) emit_tool_calls(fin.calls);
+            emit_tool_out(tool_parser.finish(r.stats.finish_reason == "length"));
         }
     }
     if (tool_loop_triggered) r.stats.finish_reason = "tool_loop";
@@ -2834,7 +3012,7 @@ int run_openai_http_server(
 
     StructuredVocabCache structured_vocab_cache;
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
-                                                              cfg.kv_pool_exhausted, cfg.queue_wait);
+                                                              cfg.kv_pool_exhausted, cfg.queue_wait, cfg.moe_metrics);
     const auto& listener = cfg;
     xe2::GpuRequestGate gpu_gate;
     const auto& history_limits = cfg.response_history;
@@ -3127,6 +3305,16 @@ int run_openai_http_server(
                 const std::string& full_content = gen.full_content;
                 const std::vector<ParsedToolCall>& all_tool_calls = gen.tool_calls;
 
+                // Reasoning-token count for usage.completion_tokens_details.reasoning_tokens
+                // (mirrors the /v1/responses path below): tokenize the reasoning block, capped at the
+                // completion total. Clients that read this field (Hermes usage accounting) otherwise
+                // leave the counter at 0 even when reasoning_content is full.
+                int reasoning_tokens = 0;
+                if (!full_reasoning.empty()) {
+                    reasoning_tokens = std::min(stats.completion_tokens,
+                        (int)tok.encode(full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
+                }
+
                 if (is_chat && !all_tool_calls.empty() && stats.finish_reason == "stop") {
                     stats.finish_reason = "tool_calls";
                 }
@@ -3159,7 +3347,9 @@ int run_openai_http_server(
                             uch += ",\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                    ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                                    ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                                   ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}";
+                                   ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
+                                   "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
+                                   "}}";
                         }
                         uch += ",\"timings\":" + build_timings_json(stats) + "}\n\n";
                         send_str(cfd, uch);
@@ -3194,7 +3384,9 @@ int run_openai_http_server(
                                "\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                                ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
+                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
+                               "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
+                               "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     } else {
                         body = "{\"id\":" + json_escape(req_id) +
@@ -3205,7 +3397,9 @@ int run_openai_http_server(
                                "\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                                ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
+                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
+                               "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
+                               "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     }
                     reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive,
@@ -3316,6 +3510,13 @@ int run_openai_http_server(
                 sink.on_tool_call = [&](const ParsedToolCall& tc) {
                     return send_ev(asm_msg.tool_use(xe2::proto::ToolCallOut{tc.id, tc.name, tc.arguments_json}));
                 };
+                if (stream) {
+                    // A tool_use block opens when the call's name is read and its input arrives a parameter at a
+                    // time, as on Anthropic's own stream, instead of whole when the call has ended.
+                    sink.on_tool_start = [&](const ParsedToolCall& tc) { return send_ev(asm_msg.tool_start(tc.id, tc.name)); };
+                    sink.on_tool_args = [&](const std::string& piece) { return send_ev(asm_msg.tool_args(piece)); };
+                    sink.on_tool_end = [&](const ParsedToolCall& tc) { return send_ev(asm_msg.tool_end(tc.arguments_json)); };
+                }
 
                 GenResult gen = run_generation(cfg, tok, generate_fn, prep, cfd, sink, *metrics);
                 heartbeat.stop();
@@ -3337,8 +3538,10 @@ int run_openai_http_server(
                 usage.cache_creation_tokens = anthropic_cache_creation_tokens(
                     cfg, prep, usage.prompt_tokens, usage.cached_tokens);
                 usage.cached_tokens = anthropic_cache_read_tokens(prep, usage.prompt_tokens, usage.cached_tokens);
+                // A streamed call the output ended inside is not a call to run: the reply stops for its length (or its
+                // stop string), as Anthropic's does when max_tokens cuts a tool_use block.
                 const std::string stop_reason = xe2::anthropic::stop_reason_for(
-                    gen.stats.finish_reason, asm_msg.tool_call_count() > 0, !gen.matched_stop.empty());
+                    gen.stats.finish_reason, asm_msg.tool_call_count() > 0 && !gen.tool_call_cut, !gen.matched_stop.empty());
                 const std::string stop_seq = (stop_reason == "stop_sequence") ? gen.matched_stop : std::string();
                 if (stream) {
                     if (!send_message_start(usage.cached_tokens)) return;

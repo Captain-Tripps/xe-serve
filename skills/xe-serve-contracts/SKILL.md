@@ -33,12 +33,14 @@ Core philosophy: **fail closed** (never guess quant/geometry from filenames or s
   - Any scope-exit destructor that dispatches GPU work or can throw (guarded by `std::uncaught_exceptions() == entry`) **MUST** be `~Guard() noexcept(false)` (implicit `noexcept(true)` crashes the server via `std::terminate()`).
   - Wrap `dlopen`/C heap allocations (e.g. `WebPDecodeRGB`) in RAII *before* `std::vector::assign()`.
 - **Cross-engine enum audit:** adding a value to a shared policy enum (`Exl3PrefillDtype::Int4`, `Q4KvFormat::ManifoldS4d2b`) requires auditing every `switch`/`==` across all 10 engines (`src/*_{model,engine}.cpp`) so scratch + kernels are allocated everywhere accepted, or rejected fail-closed.
+- **EXL3 Multi-GPU Parity Rule:** any new EXL3 engine or loader must wire `--pp` stage slicing and `--tp`/`--ep` sharding (matching the engine's non-EXL3 multi-GPU topology) or document an explicit architectural waiver in `tests/test_engine_parity_matrix.py` instead of leaving a silent or forgotten single-GPU guard.
 
 ## 4. Differential exactness & speculative parity
 
 - **Exact kernels:** verify `>= 3` seeds, NaN/Inf/signed-zero/subnormals, unaligned tails, `M` and depth boundaries, and unchanged subgroup/reduction order.
 - **Lossy formats & QAT contract rule:** prove (a) KL/`rel_l2` vs BF16 (`tests/quality_gate_suite.py` + `--nc2-known-bad`) and (b) `ndiff = 0` vs CPU/FP32 reference of the same format. **Never** lower activation precision below a checkpoint's QAT contract (discard uncalibrated `W4A4` on `W4A8`/BF16 models immediately if coherence degrades).
 - **Speculative greedy parity (`ndiff = 0`):** `--mtp-k`, `--dflash`, `--dspark`, `--suffix-draft`, `qwen4_tree`, and SoloSpec must match serial greedy (`XE_G4DF_BATCH_VERIFY=1` and `XE_MOE_CPU_COLD=1|fast` sit outside). Always call `clamp_spec_accepted_tokens()` BEFORE committing KV/state/taps (`#189`), check `eos.count(drafts[d])` **before** `++acc` in sampled loops, and keep `SpecAdaptiveBackoff` history-only.
+- **Speculative Accepted-Draft-EOS Contract:** every speculative loop MUST break immediately on an accepted draft EOS (never emit a trailing draft or phantom bonus token), keep KV `pos` and prefix-cache `history` strictly equal to committed KV tokens (never record an uncommitted bonus EOS), and invalidate live prefix-cache state cleanly on any mid-span non-EOS callback/stop-string/guard stop (`tests/test_spec_eos_contract_cpu.cpp`).
 
 ## 5. Static audit (`19` gates) & `G1–G8` matrix
 

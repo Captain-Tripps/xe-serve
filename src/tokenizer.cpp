@@ -4010,6 +4010,11 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 sp(" to=");
             } else if (!thinking && opt.tools_json.empty() && opt.tool_choice_mode != "required") {
                 sp(" to=user<|message|>");
+            } else if (!thinking) {
+                // Thinking off with tools: a to=user route would end the turn and lose tool calls,
+                // so close an empty reasoning block instead — the model continues the turn
+                // (to=commentary / to=tool / to=user) without spending to=self tokens.
+                sp(" to=self<|message|><|eom|>");
             }
         }
         return;
@@ -4095,6 +4100,10 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
             }
         };
 
+        int last_user_idx = -1;
+        for (size_t mi = 0; mi < messages.size(); ++mi) {
+            if (messages[mi].role == "user") last_user_idx = (int)mi;
+        }
         for (size_t mi = 0; mi < messages.size(); ++mi) {
             const auto& m = messages[mi];
             if (m.role == "system" || m.role == "developer") {
@@ -4108,6 +4117,9 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 }
                 sp("[INST]");
                 emit_nc_content(m);
+                if ((int)mi == last_user_idx && opt.add_generation_prompt && opt.tool_choice_mode == "required") {
+                    dt("\n\nYou MUST call at least one of the provided functions in your response.");
+                }
                 sp("[/INST]");
             } else if (m.role == "assistant") {
                 if (!m.reasoning.empty()) {

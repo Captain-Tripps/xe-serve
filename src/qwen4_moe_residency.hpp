@@ -30,6 +30,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -139,8 +140,8 @@ public:
                                         " need more than " + std::to_string(kMaxWaves) + " waves");
         }
         check_active(S - prob_slots);
-        active_ = S - prob_slots;
-        quota_ = (active_ - F_) / L;
+        active_.store(S - prob_slots, std::memory_order_relaxed);
+        quota_ = (active_slots() - F_) / L;
         slot_of_.assign((size_t)L * E, -1);
         key_of_.assign(S, -1);
         prev_.assign(S, -1);
@@ -160,8 +161,8 @@ public:
         head_.assign(L, -1);
         tail_.assign(L, -1);
         owned_.assign(L, 0);
-        free_.reserve(active_);
-        for (int s = active_ - 1; s >= 0; --s) free_.push_back(s);   // pop order: slot 0, 1, 2, ...
+        free_.reserve(active_slots());
+        for (int s = active_slots() - 1; s >= 0; --s) free_.push_back(s);   // pop order: slot 0, 1, 2, ...
         seen_.assign(E, 0);
         last_.assign(E, -1);
         cnt_.assign(E, 0);
@@ -176,7 +177,7 @@ public:
         call_slot_epoch_.assign(E, 0);
         journal_idx_.assign((size_t)L * E, -1);
         prob_last_wave_.assign((size_t)std::max(0, prob_slots), -1);
-        stream_slots_.reserve((size_t)std::max(1, active_));
+        stream_slots_.reserve((size_t)std::max(1, active_slots()));
     }
 
     int layers() const { return L_; }
@@ -188,8 +189,8 @@ public:
     bool global() const { return global_; }
     bool rrip() const { return rrip_; }
     int free_count() const { return (int)free_.size(); }
-    int active_slots() const { return active_; }
-    int persistent_slots() const { return active_; }
+    int active_slots() const { return active_.load(std::memory_order_relaxed); }
+    int persistent_slots() const { return active_.load(std::memory_order_relaxed); }
     int probation_slots() const { return prob_slots_; }
     bool prefill_stream() const { return prefill_stream_; }
     bool prefill_freq_residency() const { return prefill_freq_residency_; }
@@ -237,14 +238,15 @@ public:
     // keys held in [n, active) and returns them. Precondition: no plan of this planner is in flight on the device (the
     // engine drains the compute and copy engines before a shrink). n must satisfy the same minimum as the constructor.
     std::vector<int32_t> set_active_slots(int n) {
-        if (prob_slots_ > 0 && n != active_) {
+        if (prob_slots_ > 0 && n != active_slots()) {
             throw std::logic_error("MoeResidency::set_active_slots: probation slots are not compatible with an elastic window");
         }
         if (n > S_ - prob_slots_) throw std::invalid_argument("MoeResidency: active slots " + std::to_string(n) + " > capacity " + std::to_string(S_ - prob_slots_));
         check_active(n);
         std::vector<int32_t> evicted;
-        if (n < active_) {
-            for (int s = n; s < active_; ++s) {
+        const int old_active = active_slots();
+        if (n < old_active) {
+            for (int s = n; s < old_active; ++s) {
                 if (key_of_[s] < 0) continue;
                 evicted.push_back(key_of_[s]);
                 unlink(s);
@@ -252,47 +254,49 @@ public:
             }
             free_.erase(std::remove_if(free_.begin(), free_.end(), [n](int32_t s) { return s >= n; }), free_.end());
         } else {
-            for (int s = n - 1; s >= active_; --s) free_.push_back(s);   // pop order: lowest new slot first
+            for (int s = n - 1; s >= old_active; --s) free_.push_back(s);   // pop order: lowest new slot first
         }
-        active_ = n;
+        active_.store(n, std::memory_order_relaxed);
         quota_ = (n - F_) / L_;
         return evicted;
     }
 
-    // Fills an empty cache from a ranking (class-local key = layer * E + expert, hottest first). Keeps the float free and,
-    // under the per-layer policy, every layer within its quota. Lists run coldest (head, evicted first) to hottest. All
-    // warm stamps are below `min_clock * L`: the engine starts its clock at >= min_clock so every real use is newer.
-    std::vector<MoeLoad> warm_start(std::span<const int32_t> keys_hot_first, uint64_t& min_clock) {
-        if ((int)free_.size() != active_) throw std::logic_error("MoeResidency::warm_start: the cache is not empty");
-        const size_t cap = (size_t)(active_ - F_);
-        std::vector<int32_t> take;
-        std::vector<int32_t> per_layer(L_, 0);
+    // Fills free non-float slots hottest-first (lowest physical slots for hottest keys so elastic tail loans evict coldest first).
+    // When `refill` is false (startup), requires an empty cache and writes `min_clock`; when true, refills freed tail slots using `min_clock`.
+    std::vector<MoeLoad> warm_start(std::span<const int32_t> keys_hot_first, uint64_t& min_clock, bool refill = false) {
+        if (!refill && (int)free_.size() != active_slots()) throw std::logic_error("MoeResidency::warm_start: the cache is not empty");
+        const int avail = (int)free_.size() - F_;
+        if (avail <= 0) return {};
+        const size_t cap = (size_t)avail;
+        std::vector<int32_t> take, per_layer(L_, 0);
         std::vector<uint8_t> seen((size_t)L_ * E_, 0);
         for (int32_t key : keys_hot_first) {
             if (take.size() == cap) break;
-            if (key < 0 || (int64_t)key >= (int64_t)L_ * E_) throw std::invalid_argument("MoeResidency::warm_start: key " + std::to_string(key) + " out of range");
-            if (seen[(size_t)key]) throw std::invalid_argument("MoeResidency::warm_start: duplicate key " + std::to_string(key));
+            if (key < 0 || (int64_t)key >= (int64_t)L_ * E_) { if (refill) continue; throw std::invalid_argument("MoeResidency::warm_start: key " + std::to_string(key) + " out of range"); }
+            if (refill && slot_of_[(size_t)key] >= 0) continue;
+            if (seen[(size_t)key]) { if (refill) continue; throw std::invalid_argument("MoeResidency::warm_start: duplicate key " + std::to_string(key)); }
             seen[(size_t)key] = 1;
             const int layer = key / E_;
-            if (!global_ && per_layer[layer] >= quota_) continue;
+            if (!global_ && (refill ? owned_[layer] : 0) + per_layer[layer] >= quota_) continue;
             ++per_layer[layer];
             take.push_back(key);
         }
-        std::vector<MoeLoad> loads;
-        loads.reserve(take.size());
         const size_t n = take.size();
+        std::vector<int> ps(n);
+        for (size_t i = 0; i < n; ++i) { ps[i] = free_.back(); free_.pop_back(); }
+        std::vector<MoeLoad> loads;
+        loads.reserve(n);
         for (size_t i = n; i-- > 0;) {
             const int32_t key = take[i];
-            const int layer = key / E_;
-            const int s = free_.back();
-            free_.pop_back();
+            const int layer = key / E_, s = ps[i];
             assign(layer, key, s);
             if (rrip_) r_link(s, kRripIns);
-            stamp_[s] = (uint64_t)(n - 1 - i);
+            stamp_[s] = refill ? std::max<uint64_t>(stamp_of(min_clock, 0, layer), tail_[layer] >= 0 ? stamp_[tail_[layer]] : 0ULL)
+                               : (uint64_t)(n - 1 - i);
             push_tail(layer, s);
             loads.push_back({key, s});
         }
-        min_clock = ((uint64_t)n + (uint64_t)L_ - 1) / (uint64_t)L_;
+        if (!refill) min_clock = ((uint64_t)n + (uint64_t)L_ - 1) / (uint64_t)L_;
         return loads;
     }
 
@@ -319,7 +323,7 @@ public:
         std::fill(tail_.begin(), tail_.end(), -1);
         std::fill(owned_.begin(), owned_.end(), 0);
         free_.clear();
-        for (int s = active_ - 1; s >= 0; --s) free_.push_back(s);
+        for (int s = active_slots() - 1; s >= 0; --s) free_.push_back(s);
         epoch_ = 0;
         std::fill(seen_.begin(), seen_.end(), 0);
         std::fill(last_.begin(), last_.end(), -1);
@@ -570,7 +574,7 @@ public:
                     const int wi = (int)(i - b0);
                     if (s < 0 && prob_slots_ > 0 && wi < prob_bcap[bank]) {
                         const int pidx = prob_boff[bank] + wi;
-                        s = active_ + pidx;
+                        s = active_slots() + pidx;
                         fence = std::max(fence, prob_last_wave_[(size_t)pidx]);
                         prob_last_wave_[(size_t)pidx] = j;
                         prob_slot = true;
@@ -739,10 +743,10 @@ public:
             if (s < 0 || s >= S_ || seen[s]) fail("free list corrupt");
             seen[s] = 1;
             if (key_of_[s] >= 0 || linked_[s]) fail("free slot still keyed or linked");
-            if (s >= active_) fail("free slot " + std::to_string(s) + " outside the active window");
+            if (s >= active_slots()) fail("free slot " + std::to_string(s) + " outside the active window");
         }
-        for (int s = active_; s < S_; ++s) if (key_of_[s] >= 0 || linked_[s]) fail("retired slot " + std::to_string(s) + " still keyed or linked");
-        if ((int)free_.size() + n_keyed != active_) fail("free + keyed != active slots");
+        for (int s = active_slots(); s < S_; ++s) if (key_of_[s] >= 0 || linked_[s]) fail("retired slot " + std::to_string(s) + " still keyed or linked");
+        if ((int)free_.size() + n_keyed != active_slots()) fail("free + keyed != active slots");
         if (rrip_) {
             int n_ring = 0;
             for (int r = 0; r < kRripR; ++r) {
@@ -956,7 +960,7 @@ private:
             }
         }
         if (prob_slots_ > 0 && prob_used_ < prob_slots_) {
-            const int s = active_ + prob_used_++;
+            const int s = active_slots() + prob_used_++;
             streamed = true;
             ++stats_.dec_streamed;
             return s;
@@ -1033,7 +1037,7 @@ private:
     }
 
     int L_, E_, S_, W_, F_ = 0, quota_ = 0;
-    int active_ = 0;                   // slots [0, active_) take persistent keys (active_ == S_ - prob_slots_ without --moe-kv-lend)
+    std::atomic<int> active_{0};           // slots [0, active_) take persistent keys (active_ == S_ - prob_slots_ without --moe-kv-lend)
     bool global_;
     int prob_slots_ = 0;               // probation (tail-streaming) slots [active_, S_) shared across layers
     bool prefill_stream_ = false;      // zero-Belady prefill ordering + end trim + LFU fallback
