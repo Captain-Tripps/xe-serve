@@ -520,12 +520,8 @@ public:
     bool sample_nucleus_with_probs(const GpuTop64Mass& s0, int V0, const GpuTop64Mass* s1, int V1, const SamplingParams& p,
                                    std::vector<int>& out_ids, std::vector<float>& out_probs, int& out_token) {
         if (!(s1 ? build_nucleus_from_tp2_topk(s0, V0, *s1, V1, p) : build_nucleus_from_topk(s0, V0, p))) return false;
-        out_ids.clear();
-        out_probs.clear();
-        for (const auto& kv : active_) {
-            out_ids.push_back(kv.first);
-            out_probs.push_back(kv.second);
-        }
+        out_ids.clear(); out_probs.clear();
+        for (const auto& kv : active_) { out_ids.push_back(kv.first); out_probs.push_back(kv.second); }
         out_token = draw_from_active();
         return true;
     }
@@ -538,10 +534,7 @@ public:
         if (!build_target()) return false;
         bool already_built = true;
         accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok, [&] {
-            if (already_built) {
-                already_built = false;
-                return;
-            }
+            if (already_built) { already_built = false; return; }
             (void)build_target();
         });
         record(accepted ? draft_tok : replacement_tok, p);
@@ -759,8 +752,7 @@ public:
     // (draft tokens are committed only if accepted during verify_draft_token_dist).
     int sample_with_probs(const float* logits, int V, const SamplingParams& p,
                           std::vector<int>& out_ids, std::vector<float>& out_probs) {
-        out_ids.clear();
-        out_probs.clear();
+        out_ids.clear(); out_probs.clear();
         const float* filtered = V > 0 ? adjusted(logits, V, p) : logits;
         if (p.temperature <= 0.0f || V <= 0) {
             int tok = 0;
@@ -768,17 +760,12 @@ public:
             for (int i = 0; i < V; ++i) {
                 if (std::isfinite(filtered[i]) && filtered[i] > bv) { bv = filtered[i]; tok = i; }
             }
-            out_ids.push_back(tok);
-            out_probs.push_back(1.0f);
+            out_ids.push_back(tok); out_probs.push_back(1.0f);
             return tok;
         }
         build_dist(filtered, V, p);
-        out_ids.reserve(active_.size());
-        out_probs.reserve(active_.size());
-        for (const auto& kv : active_) {
-            out_ids.push_back(kv.first);
-            out_probs.push_back(kv.second);
-        }
+        out_ids.reserve(active_.size()); out_probs.reserve(active_.size());
+        for (const auto& kv : active_) { out_ids.push_back(kv.first); out_probs.push_back(kv.second); }
         return draw_from_active();
     }
 
