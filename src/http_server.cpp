@@ -3012,7 +3012,7 @@ int run_openai_http_server(
 
     StructuredVocabCache structured_vocab_cache;
     auto metrics = std::make_shared<xe2::HttpMetricsRegistry>(cfg.prefix_cache_bytes, cfg.prefix_cache_refusals,
-                                                              cfg.kv_pool_exhausted, cfg.queue_wait);
+                                                              cfg.kv_pool_exhausted, cfg.queue_wait, cfg.moe_metrics);
     const auto& listener = cfg;
     xe2::GpuRequestGate gpu_gate;
     const auto& history_limits = cfg.response_history;

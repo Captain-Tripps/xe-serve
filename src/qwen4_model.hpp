@@ -1394,13 +1394,25 @@ public:
     };
     struct MoeWave { int rows0 = 0, rows1 = 0, tiles0 = 0, tiles1 = 0, fence = -1; std::vector<MoeLoad> loads; };
     struct MoeStats {
-        uint64_t hits = 0, misses = 0;           // unique (layer, step, expert) lookups
+        std::atomic<uint64_t> hits{0}, misses{0};           // unique (layer, step, expert) lookups
         uint64_t dec_steps = 0, dec_tokens = 0;  // decode / verify steps (M <= max_decode_batch_) seen by layer 0
-        uint64_t pre_hits = 0, pre_misses = 0, pre_waves = 0, pre_chunks = 0;
+        std::atomic<uint64_t> pre_hits{0}, pre_misses{0};
+        uint64_t pre_waves = 0, pre_chunks = 0;
         uint64_t bytes_h2d = 0, bytes_h2d_pre = 0; // all copies / the prefill share
         double   stage_ms = 0.0, route_ms = 0.0; // planning+copy issue; router D2H wait (decode+prefill)
         double   route_dec_ms = 0.0, route_plan_ms = 0.0, route_issue_ms = 0.0, route_slot_h2d_ms = 0.0; // decode breakdown
         uint64_t route_syncs = 0, route_overlapped = 0, copy_cmds = 0;
+
+        void reset() noexcept {
+            hits.store(0, std::memory_order_relaxed);
+            misses.store(0, std::memory_order_relaxed);
+            pre_hits.store(0, std::memory_order_relaxed);
+            pre_misses.store(0, std::memory_order_relaxed);
+            dec_steps = dec_tokens = pre_waves = pre_chunks = 0;
+            bytes_h2d = bytes_h2d_pre = 0;
+            stage_ms = route_ms = route_dec_ms = route_plan_ms = route_issue_ms = route_slot_h2d_ms = 0.0;
+            route_syncs = route_overlapped = copy_cmds = 0;
+        }
     };
     // MoE cache state (moe_slots_ == 0: every expert resident)
     MoeCacheOptions moe_opt_;
@@ -1603,6 +1615,11 @@ public:
     void attach_loop_adapter(const std::string& kernel_dir, const std::string& loop_dir, int loop_depth);
     void warmup_graphs(int max_verify_m, bool include_topk);
     bool has_loop_adapter() const { return loop_.enabled; }
+    struct MoeMetrics {
+        uint64_t decode_hits = 0, decode_misses = 0, prefill_hits = 0, prefill_misses = 0;
+        uint64_t active_slots = 0, total_slots = 0;
+    };
+    MoeMetrics moe_metrics_snapshot() const noexcept;
     int loop_depth() const { return loop_.num_passes; }
     const std::string& loop_sha256() const { return loop_.sha256; }
     bool loop_zero_gates() const { return loop_.zero_gates; }
