@@ -8606,6 +8606,23 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             kv_tokens.resize((size_t)at);
             for (int32_t id : t) kv_tokens.push_back((int)id);
         };
+        // Rejection sampling over the k draft rows, then the bonus row; same order of RNG draws as glm5_spec_decode.
+        auto verify_rows = [&](const int* drafts, int k, int& out_acc, int& out_bonus, auto&& accept, auto&& bonus) {
+            out_acc = 0;
+            for (int d = 0; d < k; ++d) {
+                int repl = 0;
+                if (!accept(d, repl)) {
+                    out_bonus = repl;
+                    return;
+                }
+                if (stop_on_eos && eos_ids.count(drafts[d])) {
+                    out_bonus = drafts[d];
+                    return;
+                }
+                ++out_acc;
+            }
+            out_bonus = bonus();
+        };
         if (do_sample) {
             if (gpu_topk_eligible) {
                 cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int p, int k_req,
@@ -8655,12 +8672,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                     }
                     kv_tokens.resize((size_t)at);
                     for (int32_t id : t) kv_tokens.push_back((int)id);
-                    out_acc = 0;
-                    out_bonus = 0;
-                    bool rejected = false;
                     std::vector<float> full_row;
-                    for (int d = 0; d < k; ++d) {
-                        int repl = 0;
+                    verify_rows(drafts, k, out_acc, out_bonus, [&](int d, int& repl) {
                         bool ok = false;
                         if (topk_row_is_exact(rows[(size_t)d])) {
                             ok = sampler.verify_draft_token_dist_topk(
@@ -8675,30 +8688,16 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                 full_row.data(), vocab, drafts[d], q_ids[(size_t)d].data(),
                                 q_probs[(size_t)d].data(), (int)q_ids[(size_t)d].size(), sp, repl);
                         }
-                        if (ok) {
-                            if (stop_on_eos && eos_ids.count(drafts[d])) {
-                                out_bonus = drafts[d];
-                                rejected = true;
-                                break;
-                            }
-                            ++out_acc;
-                        } else {
-                            out_bonus = repl;
-                            rejected = true;
-                            break;
-                        }
-                    }
-                    if (!rejected) {
+                        return ok;
+                    }, [&] {
                         if (topk_row_is_exact(rows[(size_t)k])) {
-                            out_bonus = sampler.sample_from_topk(rows[(size_t)k].val, rows[(size_t)k].idx,
-                                                                 rows[(size_t)k].count, sp);
-                        } else {
-                            if (from_shared) full_row.swap(step_output.full[(size_t)k]);
-                            else pipe.read_last_logits_row(k, full_row);
-                            if (full_row.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
-                            out_bonus = sampler.sample_one(full_row.data(), vocab, sp);
+                            return sampler.sample_from_topk(rows[(size_t)k].val, rows[(size_t)k].idx, rows[(size_t)k].count, sp);
                         }
-                    }
+                        if (from_shared) full_row.swap(step_output.full[(size_t)k]);
+                        else pipe.read_last_logits_row(k, full_row);
+                        if (full_row.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
+                        return sampler.sample_one(full_row.data(), vocab, sp);
+                    });
                 };
             } else if (gpu_nucleus) {
                 cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int p, int k_req,
@@ -8706,10 +8705,47 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                            std::vector<std::vector<float>>& q_probs) {
                     if (shared_round) return shared_propose(hist, p, out_d, &q_ids, &q_probs);
                     if (turn && !turn->mtp_allowed()) return 0;
-                    auto sample_fn = [&](const float* row, int v, std::vector<int>& ids, std::vector<float>& probs) {
-                        return sampler.sample_with_probs(row, v, sp, ids, probs);
+                    // Rejection sampling is exact for any proposal distribution as long as q is the one drawn from, so the
+                    // draft samples its compact row; only target rows need the certified nucleus.
+                    auto sample_row = [&](const xe2::NemoChonkTopKRow& row, std::vector<int>& ids, std::vector<float>& probs) {
+                        return sampler.sample_topk_with_probs(row.val, row.idx, row.count, sp, ids, probs);
                     };
-                    return pipe.mtp_propose_sampled(hist, p, k_req, sample_fn, out_d, q_ids, q_probs);
+                    return pipe.mtp_propose_sampled_topk(hist, p, k_req, sample_row, out_d, q_ids, q_probs);
+                };
+                cfg.verify_dist_fast = [&](const std::vector<int32_t>& t, int at, const int* drafts, int k,
+                                           const std::vector<std::vector<int>>& q_ids,
+                                           const std::vector<std::vector<float>>& q_probs,
+                                           int& out_acc, int& out_bonus) {
+                    std::vector<xe2::NemoChonkTopKRow> rows;
+                    pipe.forward_topk(t, at, true, rows);
+                    kv_tokens.resize((size_t)at);
+                    for (int32_t id : t) kv_tokens.push_back((int)id);
+                    const std::vector<float> temps((size_t)k + 1, sp.temperature);
+                    std::vector<xe2::NemoChonkTop64MassRow> mass((size_t)k + 1);
+                    pipe.read_top64_and_mass_rows(k + 1, temps.data(), mass.data());
+                    std::vector<float> full_row;
+                    verify_rows(drafts, k, out_acc, out_bonus, [&](int d, int& repl) {
+                        const auto& mr = mass[(size_t)d];
+                        const auto& ids = q_ids[(size_t)d];
+                        const auto& probs = q_probs[(size_t)d];
+                        bool ok = false;
+                        if (sampler.verify_draft_nucleus(mr.s0, mr.v0, mr.is_tp2 ? &mr.s1 : nullptr, mr.v1, sp, drafts[d],
+                                                         ids.data(), probs.data(), (int)ids.size(), ok, repl)) {
+                            return ok;
+                        }
+                        pipe.read_last_logits_row(d, full_row);
+                        return sampler.verify_draft_token_dist(full_row.data(), vocab, drafts[d], ids.data(), probs.data(),
+                                                               (int)ids.size(), sp, repl);
+                    }, [&] {
+                        const auto& mr = mass[(size_t)k];
+                        int picked = -1;
+                        if (mr.is_tp2 ? sampler.sample_nucleus_from_tp2_topk(mr.s0, mr.v0, mr.s1, mr.v1, sp, picked)
+                                      : sampler.sample_nucleus_from_topk(mr.s0, mr.v0, sp, picked)) {
+                            return picked;
+                        }
+                        pipe.read_last_logits_row(k, full_row);
+                        return sampler.sample_one(full_row.data(), vocab, sp);
+                    });
                 };
                 cfg.serial_sample_fast = [&](const std::vector<int32_t>& t, int at) -> int {
                     if (shared_round) {
