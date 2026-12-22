@@ -27,7 +27,6 @@ class L0Runtime;
 
 struct NcImageEmbeds {
     int cols = 0, rows = 0;
-    uint64_t content_hash = 0;
     Qwen4ImageCache::Embeddings embeds_bf16; // [rows * cols, text_dim]
 };
 

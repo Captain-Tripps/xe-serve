@@ -71,15 +71,6 @@ size_t num_elems(const TensorView& tv) {
     return n;
 }
 
-uint64_t fnv1a64(const uint8_t* p, size_t n) {
-    uint64_t h = 1469598103934665603ULL;
-    for (size_t i = 0; i < n; ++i) {
-        h ^= p[i];
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
 struct DevBuf {
     L0Runtime* rt = nullptr;
     void* ptr = nullptr;
@@ -546,10 +537,7 @@ bool NemoChonkVisionEncoder::probe_image(const uint8_t* bytes, size_t len, int& 
                                          std::string& err) const {
     int w = 0, h = 0;
     if (!image_dims(bytes, len, w, h, err)) return false;
-    const auto [cols, rows] = ncv::image_token_grid(w, h, impl_->cfg);
-    grid_h = rows * impl_->cfg.spatial_merge_size;
-    grid_w = cols * impl_->cfg.spatial_merge_size;
-    num_tokens = rows * cols;
+    ncv::request_grid(w, h, impl_->cfg, grid_h, grid_w, num_tokens);
     return true;
 }
 
@@ -560,7 +548,6 @@ Qwen4ImageCache::Stats NemoChonkVisionEncoder::image_cache_stats() const {
 NcImageEmbeds NemoChonkVisionEncoder::encode_image(const uint8_t* bytes, size_t len) {
     if (!bytes || len == 0 || len > (size_t)INT32_MAX) throw std::runtime_error("NemoChonkVision: empty image buffer");
     const auto digest = sha256_bytes({bytes, len});
-    const auto hash = fnv1a64(bytes, len); // Preserve the existing prefix-cache identity.
     auto reuse = [&](Qwen4ImageCache::Embeddings embeds) {
         int w = 0, h = 0;
         std::string err;
@@ -569,7 +556,7 @@ NcImageEmbeds NemoChonkVisionEncoder::encode_image(const uint8_t* bytes, size_t 
         if (embeds->size() != (size_t)rows * cols * impl_->cfg.text_dim) {
             throw std::runtime_error("NemoChonkVision: inconsistent cached image geometry");
         }
-        return NcImageEmbeds{cols, rows, hash, std::move(embeds)};
+        return NcImageEmbeds{cols, rows, std::move(embeds)};
     };
     if (auto hit = impl_->cache.find(digest)) return reuse(std::move(hit));
 
@@ -584,7 +571,7 @@ NcImageEmbeds NemoChonkVisionEncoder::encode_image(const uint8_t* bytes, size_t 
     auto embeds = std::make_shared<std::vector<uint16_t>>();
     impl_->forward(pp, *embeds);
     impl_->cache.remember(digest, embeds);
-    return {pp.cols, pp.rows, hash, std::move(embeds)};
+    return {pp.cols, pp.rows, std::move(embeds)};
 }
 
 } // namespace xe2

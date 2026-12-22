@@ -86,6 +86,14 @@ can omit it. Rebuild with `ONLY_STEMS=nemochonk_vision bash kernels/build_all.sh
 if needed. Explicit vision requests fail on missing or incompatible weights.
 Automatic discovery can fall back to text when an embedded EXL3 tower is unsupported.
 
+For two to four NemoChonk slots on **one GPU**, pass `--max-concurrent 2`,
+`3` or `4` with `--vision` or an explicit `--vision-residency ram|vram`.
+Multi-slot serving stays text-only by default. Each request binds its own image
+rows during prefill. The encoder is shared and uses the existing image cache.
+Image encoding holds the engine lock, so several uncached images in one prefill
+segment can delay other requests' decode steps. Vision supports at most four
+slots. TP, EP and multi-stage PP are unsupported in this mode.
+
 ## Memory and cache
 
 | Option | Default | Notes |
