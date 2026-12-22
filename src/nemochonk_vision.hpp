@@ -33,8 +33,10 @@ struct NcImageEmbeds {
 
 class NemoChonkVisionEncoder {
 public:
-    // params.json declares a vision_encoder and the checkpoint carries its patch conv weights.
+    // Consolidated or HF EXL3 configuration with a matching patch convolution.
     static bool has_vision_weights(const std::string& model_dir);
+    // Validate the embedded tower before reserving VRAM. No weight conversion or GPU allocation.
+    static void validate_exl3(const std::string& model_dir, const NcVisionConfig& cfg);
     // The optional nemochonk_vision kernel module (AOT .bin or portable .spv) is in kernel_dir.
     static bool kernels_present(const std::string& kernel_dir);
     // VRAM this encoder needs at peak (resident weights + arena + the largest image's scratch), for the

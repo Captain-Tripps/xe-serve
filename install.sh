@@ -477,6 +477,37 @@ else
   echo "    Found all ${KERNEL_STEM_COUNT} compiled kernel modules (bmg_g21 + bmg_g31 + SPIR-V) in kernels/."
 fi
 
+# Older verified packs may omit Pixtral. build_all.sh writes beside itself,
+# so isolate its output while keeping the normal compiler cache.
+build_optional_pixtral() (
+  cd kernels || exit 1
+  triple=(nemochonk_vision{.spv,_bmg_g21.bin,_bmg_g31.bin})
+  stage=""
+  for file in "${triple[@]}"; do
+    if [[ ! -f "$file" || ! -s "$file" || nemochonk_vision.cl -nt "$file" ]]; then
+      stage="$(mktemp -d .pixtral.XXXXXXXX)" || exit 1
+      break
+    fi
+  done
+  [[ -n "$stage" ]] || exit 0
+  trap 'rm -rf -- "$stage"' EXIT
+  cp build_all.sh nemochonk_vision.cl "$stage/" || exit 1
+  cache="${XE_KERNEL_BUILD_CACHE:-build/cache}"
+  [[ "$cache" = /* ]] || cache="$PWD/$cache"
+  XE_KERNEL_BUILD_CACHE="$cache" ONLY_STEMS=nemochonk_vision bash "$stage/build_all.sh" || exit 1
+
+  # A restricted target list can also succeed with an incomplete triple.
+  outputs=()
+  for file in "${triple[@]}"; do
+    [[ -f "$stage/$file" && -s "$stage/$file" && ! -L "$stage/$file" && ! -d "$file" ]] || exit 1
+    outputs+=("$stage/$file")
+  done
+  mv -f "${outputs[@]}" ./
+)
+if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && ! build_optional_pixtral; then
+  echo "[Notice] Optional NemoChonk vision kernel build failed." >&2
+fi
+
 echo "==> Building xe-serve (Release)..."
 if command -v ccache >/dev/null 2>&1; then
   export CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS:-pch_defines,time_macros}"

@@ -12,10 +12,12 @@
 6. install.sh derives printed kernel counts dynamically from KERNEL_STEMS (no stale hardcoded counts).
 """
 import ast
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -112,6 +114,69 @@ for stale_pat, desc in (
 ):
     if re.search(stale_pat, inst_text):
         failures.append(desc)
+
+# Run only the optional install block with a mock that writes beside itself like build_all.sh.
+with tempfile.TemporaryDirectory() as tmp:
+    directory = Path(tmp) / "kernels"
+    directory.mkdir()
+    (directory / "nemochonk_vision.cl").write_text("fixture")
+    (directory / "build_all.sh").write_text("""set -eu
+cd "$(dirname "$0")"
+[[ "$ONLY_STEMS" = nemochonk_vision && "$XE_KERNEL_BUILD_CACHE" = "$(dirname "$PWD")/build/cache" ]]
+echo new > nemochonk_vision.spv
+case "$MOCK_BUILD" in
+  fail) exit 1 ;;
+  partial) exit 0 ;;
+  empty) touch nemochonk_vision_bmg_g31.bin ;;
+  complete) echo new > nemochonk_vision_bmg_g31.bin ;;
+esac
+echo new > nemochonk_vision_bmg_g21.bin
+""")
+    start = inst_text.index("build_optional_pixtral()")
+    block = inst_text[start:inst_text.index('echo "==> Building xe-serve (Release)..."', start)]
+    harness = 'set -euo pipefail\nocloc() { :; }\nXE_KERNEL_BUILD_CACHE=build/cache\nexport MOCK_BUILD="$1"\n' + block
+    triple = [directory / ("nemochonk_vision" + ext) for ext in (".spv", "_bmg_g21.bin", "_bmg_g31.bin")]
+    for mode, expected in (("fail", None), ("partial", None), ("empty", "old"), ("fail", "old"), ("complete", "new")):
+        if expected == "old":
+            for path in triple:
+                path.write_text("old\n")
+                os.utime(path, (1, 1))
+        result = subprocess.run(["bash", "-c", harness, "install.sh", mode], cwd=tmp,
+                                capture_output=True, text=True, check=True)
+        actual = [path.read_text().strip() if path.exists() else None for path in triple]
+        warned = "Optional NemoChonk vision kernel build failed" in result.stderr
+        if actual != [expected] * 3 or any(directory.glob(".pixtral.*")) or warned != (mode != "complete"):
+            failures.append(f"optional Pixtral build ({mode}) left {actual}, expected {expected}: {result.stderr}")
+
+# Packaging must allow absent optional modules, keep complete ones and reject partial ones.
+with tempfile.TemporaryDirectory() as tmp:
+    directory = Path(tmp)
+    cmd = ["bash", str(ROOT / "tools/package_release_bundle.sh"), "--binary", "/bin/true",
+           "--kernels-dir", tmp, "--out-dir", tmp, "--version", "v0.0.0-test"]
+    expected = set()
+    xe2_fixture = (
+        b"fixture nh_mamba_conv_silu_step_slots_bf16 nh_mamba_ssm_step_slots_bf16 "
+        b"nh_qkv_rope_store_slots_bf16 attn_gqa_bf16_d128_slots\n"
+    )
+    for stems in (installed, optional):
+        for stem in stems:
+            payload = xe2_fixture if stem == "xe2_ops" else b"fixture"
+            for ext in (".spv", "_bmg_g21.bin", "_bmg_g31.bin"):
+                (directory / (stem + ext)).write_bytes(payload)
+                expected.add(stem + ext)
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+        with tarfile.open(next(directory.glob("*.tar.gz"))) as bundle:
+            actual = {Path(name).name for name in bundle.getnames() if "/kernels/" in name}
+            if actual != expected:
+                failures.append(f"release bundle has unexpected module contents: {actual ^ expected}")
+    partial = directory / "nemochonk_vision_bmg_g31.bin"
+    partial.unlink()
+    for state in ("missing", "empty"):
+        if state == "empty":
+            partial.touch()
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if not result.returncode or partial.name not in result.stderr:
+            failures.append(f"release bundle accepted {state} {partial.name}")
 
 # Exercise the kernel's actual tile origin and ring mapping on CPU. Mask equality
 # alone misses a changed grouping of the online softmax reductions.

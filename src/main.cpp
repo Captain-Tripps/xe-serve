@@ -11377,11 +11377,16 @@ static int run_main(int argc, char** original_argv) {
             vision_weights_path.clear();
         }
     }
-    // Mistral 5 / NemoChonk: Pixtral vision weights ship inside the consolidated checkpoint; the encoder needs the
-    // optional nemochonk_vision kernel module, without which the engine stays text-only.
+    // Mistral 5 / NemoChonk: consolidated or EXL3 Pixtral tower. An explicit directory can override the tower.
+    // The optional nemochonk_vision module is required for image requests.
+    const std::string& nc_vision_dir = vision_path.empty() ? model_dir : vision_path;
     const bool nc_vision_weights = model_type == "nemochonk" && !no_vision &&
-                                   xe2::NemoChonkVisionEncoder::has_vision_weights(model_dir);
-    const bool nc_vision_avail = nc_vision_weights && xe2::NemoChonkVisionEncoder::kernels_present(kernel_dir);
+                                   xe2::NemoChonkVisionEncoder::has_vision_weights(nc_vision_dir);
+    bool nc_vision_avail = nc_vision_weights && xe2::NemoChonkVisionEncoder::kernels_present(kernel_dir);
+    if (model_type == "nemochonk" && want_vision && !nc_vision_avail) {
+        throw std::runtime_error(nc_vision_weights ? "NemoChonk --vision requires the nemochonk_vision kernel module"
+                                                   : "NemoChonk --vision requires a compatible vision checkpoint directory");
+    }
     if (nc_vision_weights && !nc_vision_avail) {
         std::fprintf(stderr, "[NcVision] Kernel module nemochonk_vision is missing from %s: serving text-only "
                              "(rebuild with kernels/build_all.sh or install a kernel pack that ships it)\n",
@@ -11924,7 +11929,7 @@ static int run_main(int argc, char** original_argv) {
             umsg.role = "user";
             umsg.content = chat_text;
             if (!cli_image_paths.empty() && model_type == "nemochonk") {
-                const xe2::NcVisionConfig ncfg = xe2::NcVisionConfig::from_dir(model_dir);
+                const xe2::NcVisionConfig ncfg = xe2::NcVisionConfig::from_dir(nc_vision_dir);
                 for (const auto& ipath : cli_image_paths) {
                     std::ifstream ifs(ipath, std::ios::binary);
                     if (!ifs) throw std::runtime_error("Cannot open --image file: " + ipath);
@@ -12698,8 +12703,22 @@ static int run_main(int argc, char** original_argv) {
         // Vision: reserve the encoder's peak VRAM before the expert tier sizes itself.
         const bool nc_vision_resident = vision_residency_requested == xe2::VisionWeightResidency::Device;
         if (nc_vision_avail && po.model.slots == 1) {
-            po.model.vram_reserve_bytes += xe2::NemoChonkVisionEncoder::planned_vram_bytes(
-                xe2::NcVisionConfig::from_dir(model_dir), nc_vision_resident);
+            try {
+                const auto vcfg = xe2::NcVisionConfig::from_dir(nc_vision_dir);
+                if (vcfg.text_dim != nc_cfg.dim || vcfg.image_token_id != tok.token_to_id("[IMG]") ||
+                    vcfg.image_break_token_id != tok.token_to_id("[IMG_BREAK]") ||
+                    vcfg.image_end_token_id != tok.token_to_id("[IMG_END]")) {
+                    throw std::runtime_error("NemoChonk vision projector or image token IDs do not match the text checkpoint");
+                }
+                if (vcfg.exl3) xe2::NemoChonkVisionEncoder::validate_exl3(nc_vision_dir, vcfg);
+                po.model.vram_reserve_bytes += xe2::NemoChonkVisionEncoder::planned_vram_bytes(vcfg, nc_vision_resident);
+            } catch (const std::exception& ex) {
+                if (vision_explicit || vision_residency_flag || !nc_cfg.exl3_mul1) throw;
+                std::fprintf(stderr, "[NcVision] Unsupported embedded tower (%s). Serving text only.\n", ex.what());
+                nc_vision_avail = false;
+            }
+        } else if (want_vision && po.model.slots > 1) {
+            throw std::runtime_error("NemoChonk --vision requires --max-concurrent 1");
         } else if (!cli_image_paths.empty()) {
             throw std::runtime_error("Fail-closed: --image on nemochonk needs the checkpoint's vision encoder and the "
                                      "nemochonk_vision kernel module (remove --no-vision)");
@@ -12710,7 +12729,7 @@ static int run_main(int argc, char** original_argv) {
         std::unique_ptr<xe2::NemoChonkVisionEncoder> nc_vision;
         if (nc_vision_avail && po.model.slots == 1) {
             const auto tv0 = std::chrono::steady_clock::now();
-            nc_vision = std::make_unique<xe2::NemoChonkVisionEncoder>(pipe.primary_runtime(), kernel_dir, model_dir,
+            nc_vision = std::make_unique<xe2::NemoChonkVisionEncoder>(pipe.primary_runtime(), kernel_dir, nc_vision_dir,
                                                                       nc_vision_resident, vision_image_cache_bytes);
             const auto& vc = nc_vision->config();
             std::printf("[NcVision] Enabled: %dL Pixtral ViT + patch merger + adapter | residency=%s | "
