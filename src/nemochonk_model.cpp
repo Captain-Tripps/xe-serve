@@ -2026,6 +2026,12 @@ struct NemoChonkModel::Impl {
         return p;
     }
 
+    void alloc_x3_prefill_ids() {
+        const int cap = (int)moe_subset_pairs_cap + 16;
+        nc_exl3_ensure_id_banks(*rt, cap, x3_ids_pinned, x3_ids_cap);
+        s_x3_ids = alloc_scratch((size_t)cap * sizeof(int32_t));
+    }
+
     void ensure_scratch(int rows) {
         const int want = std::max(rows, kMaxVerify);
         if (want <= scratch_rows) return;
@@ -2150,16 +2156,7 @@ struct NemoChonkModel::Impl {
         moe_subset_pairs_cap = tier.active ? std::min<size_t>(M * TK, std::max<size_t>(M, tier_pair_limit)) : (M * TK);
         s_moe_u_sorted = (want > kMaxVerify) ? alloc_scratch(moe_subset_pairs_cap * L * 2) : nullptr;
         s_moe_h = alloc_scratch(std::max(moe_subset_pairs_cap * I * 2, M * HD * 2));
-        if (x3 && want > kMaxVerify) {
-            s_x3_ids = alloc_scratch((moe_subset_pairs_cap + 16) * 4);
-            if ((int)moe_subset_pairs_cap + 16 > x3_ids_cap) {
-                const int cap = (int)moe_subset_pairs_cap + 16;
-                auto* ids = static_cast<int32_t*>(rt->alloc_host_cached(2ULL * cap * sizeof(int32_t), 4096));
-                if (x3_ids_pinned) rt->free_host(x3_ids_pinned);
-                x3_ids_pinned = ids;
-                x3_ids_cap = cap;
-            }
-        }
+        if (x3 && want > kMaxVerify) alloc_x3_prefill_ids();
         s_dense_h = s_moe_h;
         s_moe_y = alloc_scratch(M * TK * L * 2);
         if (x3 && wide_cap_rows > 0) {
@@ -3278,14 +3275,7 @@ struct NemoChonkModel::Impl {
         if (M > 4 && !slot_step && s_moe_u_sorted == nullptr) {
             s_moe_u_sorted = alloc_scratch((size_t)moe_subset_pairs_cap * (size_t)L * 2);
         }
-        if (x3 && M > 4 && !slot_step && s_x3_ids == nullptr) {
-            s_x3_ids = alloc_scratch((moe_subset_pairs_cap + 16) * 4);
-            if ((int)moe_subset_pairs_cap + 16 > x3_ids_cap) {
-                if (x3_ids_pinned) rt->free_host(x3_ids_pinned);
-                x3_ids_cap = (int)moe_subset_pairs_cap + 16;
-                x3_ids_pinned = static_cast<int32_t*>(rt->alloc_host_cached((size_t)x3_ids_cap * 4, 4096));
-            }
-        }
+        if (x3 && M > 4 && !slot_step && s_x3_ids == nullptr) alloc_x3_prefill_ids();
         const bool use_grouped = (M > 4) && !slot_step && (s_moe_u_sorted != nullptr);
         if (slot_step && use_grouped) throw std::logic_error("NemoChonk: a shared step reached the grouped expert path");
         const int total_mk_est = M * TK;
@@ -4229,11 +4219,13 @@ struct NemoChonkModel::Impl {
     }
 
     // start_pos >= 0 applies emb_overrides for absolute positions [start_pos, start_pos + M).
-    void embed_tokens_to_dev(const std::vector<int32_t>& tokens, void* dst_dev, int start_pos = -1) {
+    void embed_tokens_to_dev(const std::vector<int32_t>& tokens, void* dst_dev, int start_pos = -1, bool catchup = false) {
         const int M = (int)tokens.size();
         const int D = cfg.dim;
         const uint16_t* emb_base = tok_emb_host_ptr->data();
-        if (M <= kMaxVerify && emb_pinned_host != nullptr) {
+        // The next proposal can overwrite the decode staging buffer while a
+        // catch-up upload is pending. Reuse the fenced prefill buffers for it.
+        if (!catchup && M <= kMaxVerify && emb_pinned_host != nullptr) {
             if (!active_pos_dev) stage_embed_tokens_pinned(tokens, start_pos);
             rt->h2d(dst_dev, emb_pinned_host, (size_t)M * (size_t)D * sizeof(uint16_t));
             return;
@@ -4289,7 +4281,7 @@ struct NemoChonkModel::Impl {
         const int M = (int)tokens.size();
         const int D = cfg.dim;
         ensure_scratch(M);
-        embed_tokens_to_dev(tokens, s_emb);
+        embed_tokens_to_dev(tokens, s_emb, -1, kv_only);
 
         // 1. [RMSNorm(e, norm_e), RMSNorm(h, norm_h)] -> s_mtp_cat [M, 2*D]
         rt->launch(k_mtp_concat_rmsnorm, (uint32_t)M, 2, 1, 256, 1, 1,
@@ -8103,7 +8095,7 @@ int NemoChonkModel::mtp_propose_sampled_topk(const std::vector<int32_t>& hist, i
                 if (q_ids[qi] == draft_tok) { p_draft = q_probs[qi]; break; }
             }
             const float accept_thr = std::min(0.95f, conf_base + 0.12f * (float)step);
-            if (p_draft < accept_thr) break;
+            if (!nc_confident_proposal(q_probs, accept_thr)) break;
         }
         out_drafts.push_back(draft_tok);
         out_q_ids.push_back(std::move(q_ids));
@@ -9161,9 +9153,8 @@ int NemoChonkPipeline::mtp_propose_sampled_topk(const std::vector<int32_t>& hist
         tp_reserve_slot(active_slot_, pos + k);  // MTP KV of the drafts lives in the slot memory too
         const int k_clamped = std::min(k, std::min(kNemoChonkMtpMaxK, max_seq_len() - pos - 1));
         if (k_clamped <= 0) return 0;
-        // Confidence-Gated Adaptive MTP (100% lossless exact target distribution!):
-        // On 3-tier Flash 422B, skip drafting uncertain tokens (eliminates wasted NVMe misses on doomed drafts)
-        // while keeping full Depth-3 (K=3) on high-confidence tokens! Override via XE_NC_MTP_CONF (0 = off).
+        // The peak of q gates the current proposal. After submission, the sampled
+        // probability can determine whether to draft another token.
         float conf_base = (!stages_.empty() && stages_[0]->is_3tier()) ? 0.50f : 0.0f;
         if (const char* ce = std::getenv("XE_NC_MTP_CONF")) {
             conf_base = std::strtof(ce, nullptr);
@@ -9194,7 +9185,7 @@ int NemoChonkPipeline::mtp_propose_sampled_topk(const std::vector<int32_t>& hist
                     if (q_ids[qi] == draft_tok) { p_draft = q_probs[qi]; break; }
                 }
                 const float accept_thr = std::min(0.95f, conf_base + 0.12f * (float)step);
-                if (p_draft < accept_thr) break;
+                if (!nc_confident_proposal(q_probs, accept_thr)) break;
             }
             out_drafts.push_back(draft_tok);
             out_q_ids.push_back(std::move(q_ids));
