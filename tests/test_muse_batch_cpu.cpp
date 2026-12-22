@@ -946,8 +946,11 @@ int main() {
     eos.tokens = {7, -1};
     eos.finish();
     int emitted = 0;
-    auto stats = eos.consume([&](int t, auto*) { ++emitted; return t == 7; }, [](bool) {});
-    assert(emitted == 1 && stats.completion_tokens == 2 && reported == 3);
+    int eos_cancels = 0;
+    auto stats = eos.consume([&](int t, auto*) { ++emitted; return t == 7; },
+                             [&](bool cancel) { eos_cancels += cancel; });
+    assert(emitted == 1 && stats.completion_tokens == 2 && stats.finish_reason == "stop" && reported == 3);
+    assert(!eos.cancelled && eos_cancels == 0);
 
     // Per-slot lineage prefix cache: live hit, slot affinity, checkpoint restore, and vision isolation.
     {

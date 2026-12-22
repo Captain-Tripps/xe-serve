@@ -65,6 +65,7 @@ struct Job {
     GenerateStats consume(TokenCallback emit, QueueEvent&& queue_event) {
         exception_ptr failure;
         int observed = 0;
+        bool stopped = false;
         bool notified = false;
         unique_lock lock(output_mu);
         while (true) {
@@ -88,11 +89,13 @@ struct Job {
             lock.unlock();
             if (resumed) queue_event(false);
             try {
-                if (!cancelled) {
+                if (!cancelled && !stopped) {
                     if (has) {
                         ++observed;
                         if (req.on_generated_token) req.on_generated_token();
-                        if (t < 0 || !emit(t, nullptr))
+                        if (t < 0)
+                            stopped = true;
+                        else if (!emit(t, nullptr))
                             cancelled = true;
                     } else if (req.abort_probe && req.abort_probe())
                         cancelled = true;
@@ -114,7 +117,7 @@ struct Job {
         if (error[0])
             throw runtime_error(error.data());
         // EOS counts as a generated token under the server contract.
-        if (cancelled && observed < req.max_tokens) stats.finish_reason = "stop";
+        if (stopped || (cancelled && observed < req.max_tokens)) stats.finish_reason = "stop";
         stats.completion_tokens = observed;
         return stats;
     }
