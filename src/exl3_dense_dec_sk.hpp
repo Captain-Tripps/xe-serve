@@ -67,6 +67,7 @@ struct Exl3DecSk {
     Exl3DpKernels prefill{};
     void* strip = nullptr;
     ze_kernel_handle_t pair_dec = nullptr;
+    ze_kernel_handle_t pair_dec_ks2 = nullptr;                     // optional: exl3_pair_dec_b10_ks2
     ze_kernel_handle_t pair_rot = nullptr, pair_sk = nullptr, pair_reduce = nullptr;
     ze_kernel_handle_t pair_rot_asum = nullptr, pair_rot_asum_mwg = nullptr, pair_dec_b8 = nullptr;
     ze_kernel_handle_t pair_sk_rot_b8 = nullptr, sh_sk_silu_down_b8 = nullptr;
@@ -95,6 +96,9 @@ inline Exl3DecSk exl3_dec_sk_load(L0Runtime& l0, ze_module_handle_t mod_decode12
     if (exl3_dec_sk_env_disabled()) return s;
     // Older packs still support the original per-part path.
     s.pair_dec = l0.try_get_kernel(mod_decode128, "exl3_pair_dec_b10");
+    const char* no_ks2 = std::getenv("XE_EXL3_NO_PAIR_KS2");
+    if (no_ks2 == nullptr || std::string(no_ks2) != "1")
+        s.pair_dec_ks2 = l0.try_get_kernel(mod_decode128, "exl3_pair_dec_b10_ks2");
     s.pair_rot = l0.try_get_kernel(mod_decode128, "exl3_pair_rot");
     // Only pre-flattening packs export this six-argument ABI.
     constexpr const char* legacy_pair_sk = "exl3_pair_sk_b10";
@@ -135,6 +139,13 @@ inline Exl3DecSk exl3_dec_sk_load(L0Runtime& l0, ze_module_handle_t mod_decode12
     return s;
 }
 
+// exl3_pair_dec_b10 runs 32 subgroups per 128-column tile and the device holds target_wgs such work-groups at 128 GRF.
+// True when that grid needs a partial extra wave but the 16-subgroup exl3_pair_dec_b10_ks2 grid fits in one.
+constexpr bool exl3_pair_ks2_fits(int width, int target_wgs) noexcept {
+    const int tiles = width / 128;
+    return tiles > target_wgs && tiles <= 2 * target_wgs && tiles % target_wgs != 0;
+}
+
 // Two adjacent 5-bit projections, each with its own rotation and unchanged Split-K order.
 // M=1 has contiguous output halves. Keep verify batches on the original strided path.
 inline bool exl3_dec_pair_m1(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Part& a, const Q4Exl3Part& b,
@@ -152,6 +163,10 @@ inline bool exl3_dec_pair_m1(L0Runtime& l0, const Exl3DecSk& s, const Q4Exl3Part
     if (bytes + 2 * size_t(K) * sizeof(uint16_t) > exl3_dec_sk_max_part_bytes(s.target_wgs)) return false;
     void* rotated = static_cast<char*>(s.part) + bytes;
     l0.launch(s.pair_rot, K / 128, 1, 2, 16, 1, 1, x, a.suh, b.suh, rotated, K);
+    if (sk == 1 && s.pair_dec_ks2 && exl3_pair_ks2_fits(width, s.target_wgs)) {
+        l0.launch(s.pair_dec_ks2, width / 128, 1, 1, 256, 1, 1, rotated, a.w_pack, b.w_pack, a.svh, b.svh, out, N, b.N, K);
+        return true;
+    }
     if (s.pair_dec) {
         l0.launch(s.pair_dec, width / 128, sk, 1, 512, 1, 1, rotated, a.w_pack, b.w_pack, s.part,
                   a.svh, b.svh, out, N, b.N, K);
