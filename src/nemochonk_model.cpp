@@ -2060,6 +2060,12 @@ struct NemoChonkModel::Impl {
         return p;
     }
 
+    void alloc_x3_prefill_ids() {
+        const int cap = (int)moe_subset_pairs_cap + 16;
+        nc_exl3_ensure_id_banks(*rt, cap, x3_ids_pinned, x3_ids_cap);
+        s_x3_ids = alloc_scratch((size_t)cap * sizeof(int32_t));
+    }
+
     void ensure_scratch(int rows) {
         const int want = std::max(rows, kMaxVerify);
         if (want <= scratch_rows) return;
@@ -2184,16 +2190,7 @@ struct NemoChonkModel::Impl {
         moe_subset_pairs_cap = tier.active ? std::min<size_t>(M * TK, std::max<size_t>(M, tier_pair_limit)) : (M * TK);
         s_moe_u_sorted = (want > kMaxVerify) ? alloc_scratch(moe_subset_pairs_cap * L * 2) : nullptr;
         s_moe_h = alloc_scratch(std::max(moe_subset_pairs_cap * I * 2, M * HD * 2));
-        if (x3 && want > kMaxVerify) {
-            s_x3_ids = alloc_scratch((moe_subset_pairs_cap + 16) * 4);
-            if ((int)moe_subset_pairs_cap + 16 > x3_ids_cap) {
-                const int cap = (int)moe_subset_pairs_cap + 16;
-                auto* ids = static_cast<int32_t*>(rt->alloc_host_cached(2ULL * cap * sizeof(int32_t), 4096));
-                if (x3_ids_pinned) rt->free_host(x3_ids_pinned);
-                x3_ids_pinned = ids;
-                x3_ids_cap = cap;
-            }
-        }
+        if (x3 && want > kMaxVerify) alloc_x3_prefill_ids();
         s_dense_h = s_moe_h;
         s_moe_y = alloc_scratch(M * TK * L * 2);
         if (x3 && wide_cap_rows > 0) {
@@ -3337,14 +3334,7 @@ struct NemoChonkModel::Impl {
         if (M > 4 && !slot_step && s_moe_u_sorted == nullptr) {
             s_moe_u_sorted = alloc_scratch((size_t)moe_subset_pairs_cap * (size_t)L * 2);
         }
-        if (x3 && M > 4 && !slot_step && s_x3_ids == nullptr) {
-            s_x3_ids = alloc_scratch((moe_subset_pairs_cap + 16) * 4);
-            if ((int)moe_subset_pairs_cap + 16 > x3_ids_cap) {
-                if (x3_ids_pinned) rt->free_host(x3_ids_pinned);
-                x3_ids_cap = (int)moe_subset_pairs_cap + 16;
-                x3_ids_pinned = static_cast<int32_t*>(rt->alloc_host_cached((size_t)x3_ids_cap * 4, 4096));
-            }
-        }
+        if (x3 && M > 4 && !slot_step && s_x3_ids == nullptr) alloc_x3_prefill_ids();
         const bool use_grouped = (M > 4) && !slot_step && (s_moe_u_sorted != nullptr);
         if (slot_step && use_grouped) throw std::logic_error("NemoChonk: a shared step reached the grouped expert path");
         const int total_mk_est = M * TK;

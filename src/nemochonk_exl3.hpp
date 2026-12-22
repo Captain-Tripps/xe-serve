@@ -255,6 +255,17 @@ inline void nc_exl3_pack_expert(const SafetensorsStore& st, const NemoChonkConfi
     std::memcpy(w2s + (size_t)I * 2, d.svh, (size_t)L * 2);
 }
 
+// Host uploads of adjacent EXL3 prefill stripes can overlap even for a
+// 5..16-row prompt. Each bank holds every pair ID and the final tile count.
+template <typename Runtime>
+inline void nc_exl3_ensure_id_banks(Runtime& rt, int required, int32_t*& ids, int& bank_cap) {
+    if (required <= bank_cap) return;
+    auto* next = static_cast<int32_t*>(rt.alloc_host_cached(2ULL * required * sizeof(int32_t), 4096));
+    if (ids) rt.free_host(ids);
+    ids = next;
+    bank_cap = required;
+}
+
 // 96 probation slots hold all experts of a verify step beside the previous ones, plus two 48-expert prefill stripes.
 inline constexpr int kNcExl3ProbSlots = 96;
 inline constexpr int kNcExl3SpareHostSlots = 64;

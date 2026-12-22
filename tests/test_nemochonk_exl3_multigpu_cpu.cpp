@@ -25,6 +25,31 @@ static int g_fail = 0;
         }                                                                     \
     } while (0)
 
+static void test_prefill_id_banks() {
+    struct MockRuntime {
+        size_t bytes = 0;
+        int allocations = 0;
+        void* alloc_host_cached(size_t n, size_t) {
+            bytes = n;
+            ++allocations;
+            return new int32_t[n / sizeof(int32_t)];
+        }
+        void free_host(void* p) { delete[] static_cast<int32_t*>(p); }
+    } rt;
+    int32_t* ids = nullptr;
+    int cap = 0;
+    // The first short prompt uses 16 rows of scratch. With ten routes per
+    // token it can already need more than one 48-expert stripe.
+    for (int rows : {16, 16, 256, 16}) {
+        const int pairs = rows * 10;
+        nc_exl3_ensure_id_banks(rt, pairs + 16, ids, cap);
+        CHECK(cap >= pairs + 1);
+        CHECK(rt.bytes >= (size_t)(cap + pairs + 1) * sizeof(int32_t));
+    }
+    CHECK(rt.allocations == 2);
+    rt.free_host(ids);
+}
+
 static NemoChonkConfig make_nano_like_config(int num_experts = 512, bool has_mtp = true) {
     NemoChonkConfig c;
     c.exl3_mul1 = true;
@@ -222,6 +247,7 @@ static void test_slots_config_and_residency_exl3_multigpu() {
 }
 
 int main() {
+    test_prefill_id_banks();
     test_pp_stage_partitioning();
     test_ep_tp_sharding_and_tiers();
     test_hot_profile_paths();
