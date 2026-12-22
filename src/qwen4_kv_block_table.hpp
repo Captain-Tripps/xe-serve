@@ -76,6 +76,8 @@ public:
         virtual ~Backend() = default;
         virtual void* alloc_block(size_t bytes) = 0;
         virtual void free_block(void* ptr, size_t bytes) noexcept = 0;
+        virtual void* alloc_host_block(size_t bytes) { return alloc_block(bytes); }
+        virtual void free_host_block(void* ptr, size_t bytes) noexcept { free_block(ptr, bytes); }
         virtual void d2d(void* dst, const void* src, size_t bytes) = 0;
         virtual void h2d(void* dst, const void* src, size_t bytes) = 0;
         virtual void d2h(void* dst, const void* src, size_t bytes) = 0;
@@ -111,6 +113,32 @@ public:
     bool ensure_slot_blocks(int slot_id, int needed_tokens) {
         std::lock_guard<std::mutex> lk(mu_);
         return table_.ensure_slot_blocks(slot_id, needed_tokens);
+    }
+
+    bool ensure_slot_blocks_streaming(int slot_id, int needed_tokens, int resident_blocks, int pin_head_blocks = 1) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return table_.ensure_slot_blocks_streaming(slot_id, needed_tokens, resident_blocks, pin_head_blocks);
+    }
+
+    size_t demote_cold_blocks(int slot_id, int resident_blocks, int active_end_block, int pin_head_blocks = 1) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return table_.demote_cold_blocks(slot_id, resident_blocks, active_end_block, pin_head_blocks, geom_.pool_off());
+    }
+
+    bool is_host_block(int32_t pid) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return table_.is_host_block(pid);
+    }
+
+    size_t count_slot_host_blocks(int slot_id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return table_.count_slot_host_blocks(slot_id);
+    }
+
+    void collect_slot_layer_host_blocks(int qsa_layer_idx, int slot_id, uint64_t* out_ptrs, int max_blocks,
+                                        std::vector<std::pair<int, const void*>>& out_host_blks) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        table_.collect_slot_layer_host_blocks(qsa_layer_idx, slot_id, out_ptrs, max_blocks, out_host_blks);
     }
 
     bool prepare_slot_write(int slot_id, int start_pos, int end_pos) {
@@ -200,7 +228,10 @@ private:
         Backend& b;
         void* alloc_block(size_t bytes) { return b.alloc_block(bytes); }
         void free_block(void* ptr, size_t bytes) noexcept { b.free_block(ptr, bytes); }
+        void* alloc_host_block(size_t bytes) { return b.alloc_host_block(bytes); }
+        void free_host_block(void* ptr, size_t bytes) noexcept { b.free_host_block(ptr, bytes); }
         void d2d(void* dst, const void* src, size_t bytes) { b.d2d(dst, src, bytes); }
+        void d2h(void* dst, const void* src, size_t bytes) { b.d2h(dst, src, bytes); }
         void sync() { b.sync(); }
     };
 

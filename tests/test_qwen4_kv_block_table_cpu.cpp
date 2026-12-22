@@ -64,6 +64,28 @@ struct CpuBackend final : Q4KvBlockPool::Backend {
     void d2h(void* dst, const void* src, size_t bytes) override {
         std::memcpy(dst, src, bytes);
     }
+    void* alloc_host_block(size_t bytes) override {
+        if (fail_host_after >= 0 && static_cast<int>(host_alloc_count) >= fail_host_after) {
+            throw std::runtime_error("simulated HostPinBudget exhaustion");
+        }
+        auto a = std::make_unique<Alloc>();
+        a->data.assign(bytes, 0);
+        void* p = a->data.data();
+        live_host.emplace(p, std::move(a));
+        ++host_alloc_count;
+        return p;
+    }
+    void free_host_block(void* ptr, size_t bytes) noexcept override {
+        auto it = live_host.find(ptr);
+        assert(it != live_host.end());
+        assert(it->second->data.size() == bytes);
+        live_host.erase(it);
+        ++host_free_count;
+    }
+    std::map<void*, std::unique_ptr<Alloc>> live_host;
+    size_t host_alloc_count = 0;
+    size_t host_free_count = 0;
+    int fail_host_after = -1;
     void sync() override { ++sync_count; }
 };
 
@@ -337,6 +359,85 @@ void test_eviction_safety_and_collision_witness() {
     std::printf("[PASS] eviction safety & collision witness\n");
 }
 
+void test_streaming_vram_bound_and_rollback() {
+    CpuBackend be;
+    const auto g = make_geom(2, 2);
+    const int kResBlocks = 24;
+    const size_t n_lay = static_cast<size_t>(g.num_qsa_layers);
+
+    // 1. Cold single-jump write 0 -> 64K must never allocate > kResBlocks VRAM blocks.
+    {
+        Q4KvBlockPool pool(be, g, 1, 128, 0);
+        const int end_pos = 64 * 1024;
+        const int end_blk = (end_pos - 1) >> Q4KvBlockGeom::kBlockShift;
+        (void)pool.demote_cold_blocks(0, kResBlocks, end_blk, 1);
+        assert(pool.ensure_slot_blocks_streaming(0, end_pos, kResBlocks, 1));
+        assert(!pool.prepare_slot_write(0, 0, end_pos));
+        assert(pool.slot_num_blocks(0) == 64);
+        assert(pool.stats().vram_allocated_blocks == static_cast<size_t>(kResBlocks));
+        assert(pool.stats().host_allocated_blocks == 40);
+        assert(be.alloc_count == static_cast<size_t>(kResBlocks) * n_lay);
+        assert(be.host_alloc_count == 40u * n_lay);
+        assert(!pool.is_host_block(pool.slot_phys_id(0, 0)));  // sink pinned in VRAM
+        for (int b = 1; b < 41; ++b) assert(pool.is_host_block(pool.slot_phys_id(0, b)));
+        for (int b = 41; b < 64; ++b) assert(!pool.is_host_block(pool.slot_phys_id(0, b)));
+        pool.release_slot(0);
+    }
+    assert(be.live.empty() && be.live_host.empty());
+    assert(be.alloc_count == be.free_count);
+    assert(be.host_alloc_count == be.host_free_count);
+
+    // 2. Incremental growth 24K -> 46K -> 64K reuses demoted VRAM blocks without overshoot.
+    {
+        const size_t vram_base = be.alloc_count;
+        Q4KvBlockPool pool(be, g, 1, 128, 0);
+        auto step_write = [&](int s, int e) {
+            const int end_blk = (e - 1) >> Q4KvBlockGeom::kBlockShift;
+            (void)pool.demote_cold_blocks(0, kResBlocks, end_blk, 1);
+            (void)pool.ensure_slot_blocks_streaming(0, e, kResBlocks, 1);
+            (void)pool.prepare_slot_write(0, s, e);
+            assert(pool.stats().vram_allocated_blocks <= static_cast<size_t>(kResBlocks));
+            assert((be.alloc_count - vram_base) <= static_cast<size_t>(kResBlocks) * n_lay);
+        };
+        step_write(0, 24 * 1024);
+        assert(pool.stats().host_allocated_blocks == 0);
+        step_write(24 * 1024, 46 * 1024);
+        assert(pool.count_slot_host_blocks(0) == 22);
+        step_write(46 * 1024, 64 * 1024);
+        assert(pool.count_slot_host_blocks(0) == 40);
+        assert(pool.stats().vram_allocated_blocks == static_cast<size_t>(kResBlocks));
+        pool.release_slot(0);
+    }
+    assert(be.live.empty() && be.live_host.empty());
+
+    // 3. Mid-loop alloc_host_block failure in demote_cold_blocks rolls back cleanly with sync().
+    {
+        Q4KvBlockPool pool(be, g, 1, 64, 0);
+        assert(pool.ensure_slot_blocks_streaming(0, 24 * 1024, kResBlocks, 1));
+        const size_t sync_before = be.sync_count;
+        // Allow exactly 1 host block (n_lay allocs), fail on the 2nd.
+        be.fail_host_after = static_cast<int>(be.host_alloc_count + n_lay);
+        bool threw = false;
+        try {
+            (void)pool.demote_cold_blocks(0, kResBlocks, 30, 1);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        be.fail_host_after = -1;
+        assert(threw);
+        assert(be.sync_count > sync_before);
+        // No block was switched to host and the rolled-back host block is reusable.
+        assert(pool.count_slot_host_blocks(0) == 0);
+        assert(pool.demote_cold_blocks(0, kResBlocks, 30, 1) == 7);
+        assert(pool.count_slot_host_blocks(0) == 7);
+        pool.release_slot(0);
+    }
+    assert(be.live.empty() && be.live_host.empty());
+    assert(be.alloc_count == be.free_count);
+    assert(be.host_alloc_count == be.host_free_count);
+    std::printf("[PASS] streaming VRAM bound, incremental growth, and demote rollback\n");
+}
+
 } // namespace
 
 int main() {
@@ -345,6 +446,7 @@ int main() {
     test_cow_detach_on_unaligned_write();
     test_prepare_restore_partial_and_full_miss();
     test_eviction_safety_and_collision_witness();
+    test_streaming_vram_bound_and_rollback();
     std::printf("[ALL PASS] test_qwen4_kv_block_table_cpu\n");
     return 0;
 }
