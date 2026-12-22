@@ -4149,8 +4149,18 @@ void DeepseekV41Model::bf16_linear(const void* x, const void* w, void* y, int M,
     // M = 1..kMaxVerify (16) stays on M-invariant dsv41_bf16_linear_r4 by default (ndiff = 0 for --dspark 0..15);
     // dsv41_bf16_linear_xmx is gated strictly at M > kMaxVerify (unless opt-in XE_DSV41_XMX_SMALL=1).
     if (dsv41_pick_bf16_linear(M, Kd, xmx_small_) == Dsv41Bf16LinKind::Xmx) {
-        rt_->launch(K("dsv41_bf16_linear_xmx"), (uint32_t)((N + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
-                    128u, 1u, 1u, x, w, y, M, N, Kd, Kd, out_f32 ? 1 : 0);
+        // dsv41_bf16_linear_xmx_blk is bit-identical to dsv41_bf16_linear_xmx (same ascending 16-wide DPAS K
+        // steps in FP32, same output rounding; bitwise parity in tests/test_dsv41_gemm_gpu.cpp) but reads every
+        // 128-column weight panel once instead of re-streaming both operands per 32x32 work-group: 1.1x-12x at
+        // M = 1..512 on bmg_g31. Requires K % 32 == 0 (the 32x32 tile only needs K % 16 == 0).
+        if ((Kd % 32) == 0) {
+            const int mg = (M + 31) / 32, ng = (N + 127) / 128;
+            rt_->launch(K("dsv41_bf16_linear_xmx_blk"), (uint32_t)(mg * ng), 1u, 1u, 128u, 1u, 1u,
+                        x, w, y, M, N, Kd, Kd, out_f32 ? 1 : 0);
+        } else {
+            rt_->launch(K("dsv41_bf16_linear_xmx"), (uint32_t)((N + 31) / 32), (uint32_t)((M + 31) / 32), 1u,
+                        128u, 1u, 1u, x, w, y, M, N, Kd, Kd, out_f32 ? 1 : 0);
+        }
         return;
     }
     // 4 output rows per sub-group share the activation loads (M <= 8 per y-group); M-invariant per row.
