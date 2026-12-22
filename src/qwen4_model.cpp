@@ -5736,7 +5736,7 @@ struct RankSnapshotSizes {
           mtp_kv_scale((size_t)len * engine.cfg_.num_kv_heads * engine.kv_scale_row()),
           mtp_k_sink(engine.kv_sink_bytes(engine.kv_layout_.has_k_sink(), engine.cfg_.num_kv_heads)),
           mtp_v_sink(engine.kv_sink_bytes(engine.kv_layout_.has_v_sink(), engine.cfg_.num_kv_heads)),
-          has_mtp(include_mtp && engine.cfg_.has_mtp && engine.tp_rank_ == 0) {}
+          has_mtp(include_mtp && engine.cfg_.has_mtp && engine.tp_rank_ == 0 && !engine.kv_zc_enabled()) {}
 };
 
 } // namespace
@@ -6107,10 +6107,10 @@ void Qwen4Engine::restore_rank_snapshot(const Q4RankSnapshot& snap, const std::v
 std::shared_ptr<Q4PrefixEntry> Qwen4Engine::capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp) {
     auto entry = std::make_shared<Q4PrefixEntry>();
     entry->tokens = tokens;
-    entry->has_mtp = (include_mtp && cfg_.has_mtp);
     entry->gdn_state_dtype = gdn_state_dtype_;
     entry->ranks.resize(1);
     entry->ranks[0] = capture_rank_snapshot((int)tokens.size(), include_mtp);
+    entry->has_mtp = entry->ranks[0].has_mtp;
     entry->recompute_bytes();
     if (kv_zc_enabled_) zc_publish_prefix(entry->tokens, 0);
     return entry;
@@ -6136,18 +6136,19 @@ bool Qwen4Engine::zc_try_restore_prefix(const Q4PrefixEntry& entry) {
     if (!kv_zc_enabled_ || !zc_ || !zc_->pool || entry.ranks.size() != 1) return false;
     const auto& snap = entry.ranks[0];
     if (snap.len <= 0 || snap.len > max_seq_ || (int)entry.tokens.size() != snap.len) return false;
+    if (entry.has_mtp || snap.has_mtp) return false;
     if (entry.gdn_state_dtype != gdn_state_dtype_) return false;
     validate_q4_rank_snapshot_gdn_dtype(snap, gdn_state_dtype_, gdn_sstate_layer_bytes());
     flush_async_prefix_entry();
     l0_.drain_deferred();
+    l0_.sync();
     const uint32_t wire = (static_cast<uint32_t>(q4_kv_quant_wire(kv_layout_.k_quant)) << 8) |
                           static_cast<uint32_t>(q4_kv_quant_wire(kv_layout_.v_quant));
     const Q4KvBlockPool::KeyContext ctx{0, wire, static_cast<uint8_t>(gdn_state_dtype_), 0ULL};
     const size_t full_blocks = static_cast<size_t>(snap.len) >> Q4KvBlockGeom::kBlockShift;
-    const size_t attached = zc_->pool->try_attach_shared_prefix(active_slot_, ctx, entry.tokens.data(), entry.tokens.size());
+    const size_t attached = zc_->pool->prepare_restore(active_slot_, ctx, entry.tokens.data(), entry.tokens.size());
     const size_t need_blks = (static_cast<size_t>(snap.len) + Q4KvBlockGeom::kBlockTokens - 1) >> Q4KvBlockGeom::kBlockShift;
     if (attached < need_blks) {
-        (void)zc_->pool->ensure_slot_blocks(active_slot_, snap.len);
         // If any block after `attached` was uncached (or partial tail), upload ONLY missing blocks from host snapshot!
         const L0Runtime::DmaUnwindGuard dma_guard(l0_);
         const int n_layers = total_state_layers();
@@ -6234,7 +6235,7 @@ void Qwen4Engine::restore_prefix_entry(const Q4PrefixEntry& entry) {
 }
 
 std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr<const Q4PrefixEntry> entry) {
-    if (upload_disabled_ || l0_.dma_fault_poisoned_ || cfg_.has_mtp || entry->ranks.size() != 1 || entry->gdn_state_dtype != gdn_state_dtype_) return nullptr;
+    if (kv_zc_enabled_ || upload_disabled_ || l0_.dma_fault_poisoned_ || cfg_.has_mtp || entry->ranks.size() != 1 || entry->gdn_state_dtype != gdn_state_dtype_) return nullptr;
     const Q4RankSnapshot& snap = entry->ranks[0];
     if (snap.len <= 0 || snap.len > max_seq_ || (int)entry->tokens.size() != snap.len || (int)snap.S_state.size() != total_state_layers()) return nullptr;
     validate_q4_rank_snapshot_gdn_dtype(snap, gdn_state_dtype_, gdn_sstate_layer_bytes());

@@ -130,6 +130,15 @@ public:
         return table_.try_attach_shared_prefix(slot_id, ctx.to_core(), tokens, token_count);
     }
 
+    size_t prepare_restore(int slot_id, const KeyContext& ctx,
+                           const int32_t* tokens, size_t count) {
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t attached = table_.try_attach_shared_prefix(slot_id, ctx.to_core(), tokens, count);
+        if (attached == 0) table_.release_slot(slot_id);
+        table_.ensure_slot_blocks(slot_id, static_cast<int>(count));
+        return attached;
+    }
+
     void release_slot(int slot_id) {
         std::lock_guard<std::mutex> lk(mu_);
         table_.release_slot(slot_id);

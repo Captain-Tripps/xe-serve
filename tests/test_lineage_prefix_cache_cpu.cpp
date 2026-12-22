@@ -7,6 +7,7 @@
 #include <barrier>
 #include <cassert>
 #include <cstdio>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -171,7 +172,41 @@ int main() {
         assert(m.kind == Cache::MatchKind::Snapshot && m.matched_len == 100 && out.id == 1);
     }
 
-    // 5. Disabled cache always misses and stores nothing.
+    // 5. Concurrent scrapes of cur_bytes() race owner mutation and eviction through the
+    // cache's atomic byte accounting; the final value matches the owner's exact byte count.
+    {
+        Cache c(true, /*max_bytes=*/300, /*max_checkpoints=*/4);
+        std::atomic<bool> stop{false};
+        std::atomic<bool> scraper_ok{true};
+        std::thread scraper([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                if (c.cur_bytes() > 300)
+                    scraper_ok.store(false, std::memory_order_relaxed);
+            }
+        });
+        auto p = seq(500);
+        for (int i = 0; i < 80; ++i) {
+            const int end = 100 + (i % 3) * 100;
+            c.record_checkpoint(std::vector<int>(p.begin(), p.begin() + end), true, 100, FakeSnap{i, end});
+            c.set_live(std::vector<int>(p.begin(), p.begin() + std::min(500, end + 25)), true);
+            if ((i % 17) == 16) c.clear();
+        }
+        stop.store(true, std::memory_order_relaxed);
+        scraper.join();
+        assert(scraper_ok.load(std::memory_order_relaxed));
+
+        // Exact final accounting: two fresh 100B checkpoints evict the middle one past 300B,
+        // leaving system (100B) + newest (100B); a clear returns the gauge to zero.
+        Cache exact(true, /*max_bytes=*/250, /*max_checkpoints=*/4);
+        assert(exact.record_checkpoint(std::vector<int>(p.begin(), p.begin() + 100), true, 100, FakeSnap{1, 100}));
+        assert(exact.record_checkpoint(std::vector<int>(p.begin(), p.begin() + 200), true, 100, FakeSnap{2, 200}));
+        assert(exact.record_checkpoint(std::vector<int>(p.begin(), p.begin() + 300), true, 100, FakeSnap{3, 300}));
+        assert(exact.cur_bytes() == 200);
+        exact.clear();
+        assert(exact.cur_bytes() == 0);
+    }
+
+    // 6. Disabled cache always misses and stores nothing.
     {
         Cache c(/*enabled=*/false, 1024, 4);
         auto p = seq(64);

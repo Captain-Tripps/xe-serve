@@ -59,6 +59,7 @@
 #include "propose_finish_pool.hpp"
 #include "qwen4_suffix_cascade.hpp"
 #include "sampler.hpp"
+#include "slot_step_batch.hpp"
 #include "spin_wait.hpp"
 #include "checkpoint_inspect.hpp"
 #include "xecores_bench.hpp"
@@ -4858,9 +4859,13 @@ private:
                     std::shared_ptr<const xe2::Q4PrefixEntry> snap;
                     int snap_len = 0;
                     if (pc_on) {
-                        snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, want_dflash,
-                                                        xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens),
-                                                        job->vision.keys, engine_.gdn_state_dtype());
+                        const bool paged_kv = xe2::q4_engine_paged_kv(engine_);
+                        if (!xe2::q4_paged_skip_snapshot_lookup(paged_kv, want_mtp)) {
+                            snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, want_dflash,
+                                                            xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens),
+                                                            job->vision.keys, engine_.gdn_state_dtype());
+                            if (snap && !xe2::q4_paged_snapshot_hit_allowed(paged_kv, *snap)) snap.reset();
+                        }
                         if (snap) snap_len = (int)snap->tokens.size();
                     }
 
@@ -5908,8 +5913,13 @@ static int run_qwen4_session(EngineT& engine,
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false, image_keys, engine.gdn_state_dtype()) : 0;
-        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false,
-                                            xe2::q4_request_split(prompt, system_prefix_tokens), image_keys, engine.gdn_state_dtype());
+        const bool paged_kv = xe2::q4_engine_paged_kv(engine);
+        std::shared_ptr<const xe2::Q4PrefixEntry> snap;
+        if (!xe2::q4_paged_skip_snapshot_lookup(paged_kv, use_mtp_early)) {
+            snap = prefix_cache->find_best(prompt, use_mtp_early, false,
+                                           xe2::q4_request_split(prompt, system_prefix_tokens), image_keys, engine.gdn_state_dtype());
+            if (snap && !xe2::q4_paged_snapshot_hit_allowed(paged_kv, *snap)) snap.reset();
+        }
         if (!live_len && !snap && io.stats) {
             prefix_cache->diagnose_miss(prompt, use_mtp_early, false,
                                         xe2::q4_request_split(prompt, system_prefix_tokens),
@@ -6909,6 +6919,7 @@ static int run_qwen4_dflash2_session(EngineT& engine,
         int live_len = live_state ? live_state->match_strict_prefix(prompt, false, true, image_keys, engine.gdn_state_dtype()) : 0;
         auto snap = prefix_cache->find_best(prompt, false, true,
                                             xe2::q4_request_split(prompt, system_prefix_tokens), image_keys, engine.gdn_state_dtype());
+        if (snap && !xe2::q4_paged_snapshot_hit_allowed(xe2::q4_engine_paged_kv(engine), *snap)) snap.reset();
         if (live_state) live_state->invalidate();
         int snap_len = snap ? (int)snap->tokens.size() : 0;
         if (live_len >= snap_len && live_len > 0) {

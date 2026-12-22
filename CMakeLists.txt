@@ -208,6 +208,18 @@ if(XE_SERVE_FAULT_INJECT)
     endforeach()
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_muse_prefix_gpu.cpp")
+    add_executable(test_muse_prefix_gpu EXCLUDE_FROM_ALL
+        tests/test_muse_prefix_gpu.cpp
+        src/muse_glimmer_model.cpp
+        src/l0_runtime.cpp
+        src/safetensors.cpp
+    )
+    target_include_directories(test_muse_prefix_gpu PRIVATE src)
+    target_compile_options(test_muse_prefix_gpu PRIVATE -O2 -Wall -Wextra -Werror)
+    target_link_libraries(test_muse_prefix_gpu PRIVATE ze_loader Threads::Threads)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen3_tp_gpu.cpp")
     add_executable(test_qwen3_tp_gpu EXCLUDE_FROM_ALL
         tests/test_qwen3_tp_gpu.cpp

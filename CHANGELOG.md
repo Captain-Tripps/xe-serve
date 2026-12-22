@@ -63,6 +63,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 - **Anthropic Messages prompt caching (`src/anthropic_api.hpp`, `src/http_server.cpp`, `src/main.cpp`):** honor `cache_control` on tool definitions, retain up to four ordered breakpoints while pinning the engine split to breakpoint #0 across agentic turns, and report explicit cache reads / cache writes in streaming and non-streaming usage instead of hardcoded zeroes.
+- Muse batching keys live prefixes by committed input rows, wakes queued requests on cleanup failure and keeps sliding-window snapshot buffers alive through DMA. Sliding-window prefill uses the prior reduction order. Host cache metrics no longer read mutable scheduler state.
+- Qwen4 paged restores preserve shared blocks on misses and bypass non-live MTP snapshots. Paged copies publish only after sync. DeepSeek and dense batch failures no longer strand or re-finish peers, and PD shutdown joins completed workers.
+- Battlemage JIT uses portable SPIR-V. Installation, packaging and Docker reject packs missing required multi-slot symbols; build locally until a matching pack is available. Greedy results with missing drafts or failed repeats are unverified.
 ---
 
 ## [0.18.0] - 2026-12-20

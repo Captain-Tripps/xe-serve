@@ -30,14 +30,31 @@ KERNEL_BIN_COUNT=$((KERNEL_STEM_COUNT * 3))
 # Prints the first required module that lacks a binary in the given directory (default: kernels).
 missing_kernel() {
   local dir="${1:-kernels}"
-  local stem
+  local stem file symbol
   for stem in $KERNEL_STEMS; do
-    if [ ! -f "${dir}/${stem}.spv" ] || [ ! -f "${dir}/${stem}_bmg_g21.bin" ] || [ ! -f "${dir}/${stem}_bmg_g31.bin" ]; then
+    if [ ! -s "${dir}/${stem}.spv" ] || [ ! -s "${dir}/${stem}_bmg_g21.bin" ] || [ ! -s "${dir}/${stem}_bmg_g31.bin" ]; then
       echo "$stem"
       return 0
     fi
   done
+  for file in "$dir"/xe2_ops{.spv,_bmg_g21.bin,_bmg_g31.bin}; do
+    for symbol in nh_mamba_conv_silu_step_slots_bf16 nh_mamba_ssm_step_slots_bf16 nh_qkv_rope_store_slots_bf16 attn_gqa_bf16_d128_slots; do
+      if ! LC_ALL=C grep -aFqw -- "$symbol" "$file"; then
+        echo "${file##*/}: missing $symbol"
+        return 0
+      fi
+    done
+  done
 }
+
+if [[ ${1:-} == --verify-kernel-dir && $# == 2 ]]; then
+  lacking="$(missing_kernel "$2")"
+  if [[ -n $lacking ]]; then
+    echo "Incompatible kernel pack: $lacking" >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 has_level_zero_loader() {
   local ldcfg
@@ -441,6 +458,11 @@ if [ "$need_kernels" -eq 1 ]; then
   if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     echo "==> Building all ${KERNEL_STEM_COUNT} required Xe2 kernel modules locally with ocloc (0-spill verified)..."
     if ONLY_STEMS="${KERNEL_STEMS// /,}" bash kernels/build_all.sh; then
+      lacking="$(missing_kernel kernels)"
+      if [ -n "$lacking" ]; then
+        echo "Error: locally built kernel pack is incompatible: ${lacking}" >&2
+        exit 1
+      fi
       echo "$SRC_SHA" > kernels/.src_sha256
     else
       if [ -n "$KERNELS_SHA256" ]; then
