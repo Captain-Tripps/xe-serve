@@ -1,4 +1,9 @@
-# xe-serve CLI & Environment Reference (`v0.17.0`)
+# xe-serve CLI & Environment Reference (`v0.19.0`)
+
+> **Flag Tiers — Start Here:**
+> - **Tier 1 (Zero-Config Auto — 95% of users):** Run `xe-serve quickstart` or `xe-serve run --model <dir>`. It auto-detects GPUs + RAM via `xe-serve doctor` and enables all lossless defaults automatically.
+> - **Tier 2 (Top 5 Power Flags):** `--max-concurrent`, `--kv-quant` / `--max-seq`, `--dflash` / `--mtp-k` / `--dspark`, `--moe-host-gb` / `--moe-hot-profile`, and `--vision-residency ram|cpu` / `--no-vision`.
+> - **Tier 3 (Advanced / Rollback `XE_*`):** Ignore for normal use — reserved for narrow opt-ins, A/B diagnostics, or safe rollbacks.
 
 Defaults are compiled into the binary. When a model has a narrower limit than the parser, the narrower limit wins and unsupported combinations fail closed. CLI flags beat environment variables.
 
@@ -131,7 +136,7 @@ slots. TP, EP and multi-stage PP are unsupported in this mode.
 | `--dflash [dir]`, `--dflash-k <1..15>` | off, `7` | Block drafting (`ndiff = 0`); Gemma-4 dense `1..7`, Muse Glimmer 1.5 `1..15` (`Muse-Glimmer-1.5-30B-INT4-assistant` or EXL3 `mul1` assistant, `K=11` recommended on `1×`, `K=15` on `--tp 2`), LFM3-1.7B DFlash-2 `1..15` (single-GPU C1 BF16 only, default `15`, explicit drafter dir), needs the drafter dir. Excludes `--mtp-k > 0` |
 | `--swarm-row-alloc <uniform|dp>` | `uniform` | Experimental Qwen4 batched-DFlash row allocator. `uniform` is the legacy uniform/deficit-round-robin planner; `dp` opts into the exact finite-DP allocator using per-job acceptance telemetry and `x_priority` weights. `XE_SWARM_ROW_ALLOC_DP=1` is the environment default when the flag is absent |
 | `--dflash-vocab-map <ids.i32\|auto>` | auto | Compact draft vocabulary |
-| `--dflash2 <dir>`, `--dflash2-lmhead <file>`, `--draft-k <1..15>` | off, `7` | Qwen3.5/3.8 hybrid DFlash-2 |
+| `--dflash2 <dir>`, `--dflash2-lmhead <file>`, `--draft-k <1..15>` | off, `7` | Qwen3.5/3.8 hybrid DFlash-2 or NemoChonk Nano EXL3 with the TensorFold Nano DFlash2 sidecar. Nano requires one GPU and one slot. It reuses the target LM head, excludes external heads, vocab maps and positive MTP depth, and disables prefix reuse. K limits the verified prefix of a fixed 16-row block. |
 | `--suffix-draft <N>` | `0` | Exact n-gram suffix drafting (Inkling `<= 13`, Qwen `<= 15`, others `<= 7`) |
 | `--dspark <0..15>` | auto (`dspark_block_size`, `5` on DeepSeek-V4.1, `0` else) | Built-in DSpark speculative drafter: DeepSeek-V4.1-Flash (`0..15`, `mtp.0..2` + Markov/Confidence head, lossless `ndiff = 0`; above `dspark_block_size` the DSpark blocks chain, see `XE_DSPARK_CHAIN`, up to the 16 exact verify rows) and Inkling-2-Mini (`1..7`) |
 | `--mtp-k <0..7>` | `0` | Native MTP depth. Excludes DFlash and `--pp > 1` |
@@ -140,6 +145,32 @@ slots. TP, EP and multi-stage PP are unsupported in this mode.
 | `--mtp-weights <dir>`, `--mtp-k <0..4>` on `glm5_next` | sidecar or bundled layer 45, `2` | GLM-5.3-Flash layer-45 (NextN) draft block. `--mtp-weights` takes the directory `tools/extract_glm5_mtp_sidecar.py` writes; a checkpoint that keeps layer 45 (`num_nextn_predict_layers = 1`) needs no sidecar. With a block, `--mtp-k` defaults to `2`; `--mtp-k 0` or `--no-mtp` turns drafting off; `--mtp-k > 0` without a block fails closed. Works with `--pp` (the block lives on the last stage) and stacks with SoloSpec. Requests with structured output, a thinking budget or logprobs decode serially |
 
 **GLM-5.3-Flash sidecar and summary lines.** Official `zai-org/GLM-5.3-Flash` keeps layer 45 (the draft block); community repacks usually strip it. `python3 tools/extract_glm5_mtp_sidecar.py --repo zai-org/GLM-5.3-Flash --out <dir> [--local-dir <dir>] [--dry-run] [--layer 45]` extracts just those tensors (FP8 e4m3 `[128,128]` + BF16) into a sidecar for `--mtp-weights <dir>`; `--dry-run` lists what it would fetch and validates the schema without writing. The `[decode]` block of a CLI run adds `[solospec] rounds=.. drafted=.. accepted=.. accept_rate=..%` and, when a block is loaded, `[mtp] k=.. rounds=.. drafted=.. accepted=.. accept_rate=..%` (plus the engine's draft-block counters). Speedups depend on the workload and are not published until measured on `2x B70` with real model-card sampling.
+
+**NemoChonk Nano DFlash2.** Use a matching kernel pack built with `kernels/build_all.sh`. The Nano sidecar requires the four-tap convolution in `qwen3_dflash2`. Fused state updates use the rebuilt `nemochonk_ops_decode128`, the optional fused head projection uses `qwen4_exl3_decode128`, and the tiled INT4 layout uses `muse_glimmer_ops_decode128`. The latter falls back to the original layout when the tiled kernel is unavailable.
+
+The BF16 [TensorFold sidecar](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) can be used directly. To move the row-wise INT8 conversion out of server startup, run the following command with Python 3.11+ and NumPy. Supply a new destination directory. The packer checks the original and packed files against the supported checkpoint revision. Add `--fc` to quantize the shared context projection as well. The selector stays in BF16.
+
+```bash
+python3 tools/pack_nemochonk_dflash2.py "$DRAFT" "$DRAFT_INT8"
+python3 tools/pack_nemochonk_dflash2.py "$DRAFT" "$DRAFT_INT4" --int4
+```
+
+The INT4 option packs 45 projections into unsigned nibbles with an FP16 scale and a fractional offset per 256 weights (4.125 bits per weight including those parameters). The Muse W4A8 kernels unpack in registers. The context projection and selector remain BF16. The `--int4` and `--fc` options are mutually exclusive. Quantization can change draft acceptance and the sampled stream.
+
+**Single-GPU K7 example on Arc Pro B70.** Set `NANO_EXL3` to the Nano EXL3 checkpoint and `DRAFT_INT4` to the packed sidecar directory. All verified lossless fast paths (sampled chain, INT8 draft KV, tiled W4A8 + split-K, fused GDP/EXL3/top-K, paired FP8 GEMV, tight certified gather, replay with immediate-append auto-detection, and `min_conf=0.20`) are enabled by default and can be rolled back individually via `=0`.
+
+```bash
+xe-serve serve --model "$NANO_EXL3" --dflash2 "$DRAFT_INT4" \
+  --max-seq 32768 --max-concurrent 1 --no-vision --no-prefix-cache
+```
+
+For a separate tree experiment with the INT8 sidecar:
+
+```bash
+XE_NC_DFLASH_TREE=1 \
+  xe-serve serve --model "$NANO_EXL3" --dflash2 "$DRAFT_INT8" --draft-k 15 \
+  --max-seq 32768 --max-concurrent 1 --no-vision
+```
 
 ## Prompt and sampling
 
@@ -286,7 +317,9 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `--int8-lm-head` / `--bf16-lmh` / `--bf16-hc` / `--bf16-head` | INT8 or exact BF16 `lm_head` and Hyper-Connections (`--bf16-head` = both) |
 | `--eval-seq-logits <in.bin> <out.bin>`, `--eval-prefill-logits <in> <out>`, `--dump-logits <file>`, `--verify-vision <png> <ref>` | FP16 row-logits evaluators for KL against a reference; debug comparison |
 
-## Environment variables
+## Environment variables — Advanced / Rollback / Diagnostics (Ignore for Normal Use)
+
+> **Most users should skip this entire table.** Lossless wins are ON by default or auto-wired by `xe-serve run --model <dir>`. Use `XE_*` variables only for narrow opt-in memory/swarm overrides, A/B measurement, or safe rollback when filing a bug report.
 
 | Variable | Meaning |
 |---|---|
@@ -317,11 +350,14 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_GLM5_KDA_CHUNK` | GLM-5.3-Flash prefill: `1` (default) runs the chunkwise WY KDA recurrence on row strips of `>= 64` when `linear_lower_bound >= -8` (`glm5_kda_chunk_prep` + `glm5_kda_chunk_recur`, 64-row tiles on the matrix engines); `0` keeps the token-serial recurrence. Needs a kernel pack that carries both kernels. Both agree to rounding only, so with `1` a wide prompt's logits are not bit-identical across `--prefill-chunk` sizes; anything but `0`/`1` fails closed |
 | `XE_GLM5_HC_XMX` | GLM-5.3-Flash prefill: `1` (default) mixes the hyper-connections of row blocks of `>= 32` on the matrix engines (`glm5_hc_fn_split` + `glm5_hc_mix_xmx` + `glm5_hc_sinkhorn`), smaller blocks keep the per-token mix; `0` keeps the per-token mix everywhere. Same output to rounding; with `1` logits are likewise not bit-identical across `--prefill-chunk` sizes. Needs a kernel pack that carries the three kernels; anything but `0`/`1` fails closed |
 | `XE_GLM5_FP8_GROUPED`, `XE_GLM5_FP8_XMX`, `XE_GLM5_FP8_XMX_MIN_M` | GLM-5.3-Flash native FP8 prefill: `XE_GLM5_FP8_GROUPED=1` (default, when the kernels are present) gathers routed token rows on the GPU and runs expert tiles in grouped multi-expert FP8 `[128,128]` XMX launches instead of per-expert gather/projection loops; `0` restores the per-expert path. Tiles below `XE_GLM5_FP8_XMX_MIN_M` (default `17`) keep the scalar projection exactly as the per-expert path does; `XE_GLM5_FP8_XMX=0` disables FP8 XMX dispatch. Same output bit for bit; values outside the fail-closed `0/1` or `1..4096` contracts are rejected |
+| `XE_NO_NH_W8A8_PREFILL` | NemotronH / Cascade-3 prompt rows (`M > 16`): `1` restores the BF16-activation DPAS prefill path, bit for bit, for the dense and the routed expert projections; unset/`0` quantizes the rotated activations to INT8 with one scale per 128-block and runs native W8A8 INT8 DPAS. Prompt logits differ slightly between the two; decode and speculative verify arithmetic are the same |
+| `XE_NO_NH_MOE_W4A8` | NemotronH / Cascade-3 XeBit4 routed experts, prompt rows only: `1` keeps the BF16-activation expert tiles while the dense projections stay on INT8; unset/`0` runs W4A8 INT8 DPAS over 128-pair expert tiles |
 | `XE_NH_SSM_CHECKPOINTS` | NemotronH single-slot speculative verify: `1` makes the rows128 verify scan store the exact SSM state after every row, so commit copies the accepted row's checkpoint; default `0` keeps the scan read-only and rescans the accepted prefix in place on commit. Without the rows128 kernel the legacy copy-and-rescan path is used. On the 23-layer Cascade-3 target this reserves 368 MiB for eight FP32 checkpoints; leave it off for minimum memory use |
 | `XE_EXL3_DENSE_I8` | `1` (default): unpack `>= 6 bpw` EXL3 spine to INT8 at load. `0`: keep native (makes `--tp 2` match 1 GPU token for token) |
 | `XE_EXL3_DENSE_STRIP` | `0` restores per-tile dense EXL3 prefill kernels (same-binary A/B) |
 | `XE_NO_EXL3_ROW_I8` | `1` disables pure-`int32` per-row INT8 L2-strip EXL3 prefill (`exl3_dp_gemm_i8_row`) and restores `g128` (`exl3_dp_gemm_i8`) |
 | `XE_EXL3_NO_SK` | `1` (exact string): every engine runs EXL3 dense decode (`M <= 16`) with the single-pass kernel. Default: narrow projections split their K blocks over up to 8 work-groups (Split-K), chosen from the shape and the Xe core count only, never from `M`. Serial and speculative decoding stay token-identical either way; the two modes differ in FP32 summation order |
+| `XE_EXL3_NO_PAIR_KS2` | `1` (exact string) keeps the four-slice paired 5 bpw decode kernel (`exl3_pair_dec_b10`) where the default is the two-slice, single-wave `exl3_pair_dec_b10_ks2`. Output bytes are the same either way |
 | `XE_EXL3_MOE_PRE_TILE` | Qwen4 EXL3 MoE prefill tile: `auto`, `32`, `128` |
 | `XE_DSV41_GROUPED_MOE` | DeepSeek-V4.1 EXL3 routed experts at `<= 16` rows (decode, DSpark verify and drafter): `1` (default) runs all experts of a layer in 5 launches, `0` restores the per-expert path (same output bit for bit) |
 | `XE_DSV41_NO_PREP_REUSE` | `1` (exact string): DeepSeek-V4.1 rotates the EXL3 input again for every projection. Default: a projection that reads the same input as the previous one, with byte-identical `suh` signs (compressor `wkv`/`wgate`, attention/indexer `wq_b`, shared-expert `w1`/`w3`), reuses the rotated input. Same output bit for bit |
@@ -362,17 +398,46 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_MG_XMX_DRAFT_ATTN` | Muse Glimmer 1.5 DFlash-2 drafter attention over the draft block (`B <= 16`): `1` (default) uses the XMX kernel `mg_dflash_bidir_attn_xmx_d128`, `0` falls back to the scalar `mg_dflash_bidir_attn_slm_s1_d128` |
 | `XE_MG_TS_DRAFT` | With `XE_SERVE_TS_PROFILE=1`, `1` also prints the per-kernel `[TS-PROFILE ...]` table of the Muse Glimmer 1.5 DFlash-2 drafter (`draft_propose`, `draft_ingest`) |
 | `XE_HC_G32` | Qwen4 INT8 group-32 Hyper-Connections (`1` default; set `0` on native Arc B580 to recover `~5%` MTP-K2 decode speed while keeping `ndiff = 0`) |
-| `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: GDN recurrent state stored as BF16 with the recurrence still FP32 (opt-in: the state is rounded to BF16 at every store). Qwen4 `60 → 30 MiB/slot`; Qwen3.5/3.8 hybrids too (Qwen3.8-27B: `144 → 72 MiB` resident, `-151 MB` state traffic per decode token). Any other value fails closed |
+| `XE_GDN_SSTATE` | `fp32` (default) or `bf16`: GDN recurrent state stored as BF16 with the recurrence still FP32 (opt-in: state rounded to BF16 at every store; any other value fails closed). Qwen4 `60 → 30 MiB/slot`; Qwen3.5/3.8 hybrids too (`Qwen3.8-27B`: `144 → 72 MiB` resident, `-151 MB` state traffic/tok, `0-ULP` fused core). Use for high concurrency (`C=8..32`) on `24–32 GB` cards; keep `fp32` on native B580 single-stream |
+| `XE_KV_ZEROCOPY_PREFIX` | Qwen4 multi-slot serving (`0\|1`, default `0`): `1` enables zero-copy shared-prefix `kv_block_table` deduplication across concurrent slots (`9.45×` lower KV VRAM / `-89.4%` and `-18.1%` TTFT at `C=8` `~4K` shared prefix on `1× B70`, `8/8` serial and `8/8` concurrent exact). Requires single-rank INT8 KV Qwen4; `0` rolls back cleanly |
+| `XE_MUSE_KV_ZEROCOPY` | Muse Glimmer 1.5 multi-slot serving (`0\|1`, default `0`): `1` enables zero-copy shared-prefix paged global KV deduplication across concurrent slots (`-35.5%` KV VRAM, `-42.5%` TTFT, `1.44×` aggregate throughput at `C=8` `3.9K` shared prefix on `1× B70`, `8/8` serial exact). Requires single-GPU full-model BF16 KV `D=128` without `--dflash`; `0` rolls back cleanly. Tuning overrides: `XE_MUSE_KV_ZEROCOPY_CACHE_BLOCKS` (`16..4096`, default `256`) and `XE_MUSE_KV_ZEROCOPY_SWA_SNAPS` (`1..64`, default `8`) |
+| `XE_QSA_INDEX` | Qwen4 sparse-attention indexer format: `bf16` (default) or `crht2b` (`34 B/group`, `7.53×` smaller index: `2.50 GiB → 340 MiB` at `4M`, `20/20` NIAH @ `131K`). Use for `256K–4M` single-card contexts; `bf16` is the rollback |
+| `XE_DFLASH_L2_HEAD`, `XE_MUSE_DFLASH_L2_HEAD` | Opt-in L2-resident `INT4 g128` shortlist draft head (`0\|1`, default `0`) for Qwen4 (`17 MiB`) and Muse Glimmer 1.5 (`20.7 MiB`). Enable only when paired with a corpus-frequency vocabulary map (`>= 92%` hit); `0` rolls back cleanly |
+| `XE_GLM5_MLA_VNNI` | GLM-5.3-Flash absorbed-MLA (`0\|1`, default `0`): `1` packs `kv_b` into VNNI layout at load (`+0 B` VRAM, `1.59–1.80×` cold-HBM kernel win at `M=12..16`, `ndiff = 0`; E2E remains NVMe-bound on `1× B70` offload) |
+| `XE_DUMP_EATS64` | Opt-in Engine-as-Teacher (`--dump-eats64`) trace path for capturing quantized target hidden states + top-64 logits to fine-tune speculative drafters (`tools/train_glimpse_eats64.py`, `tools/train_muse_dflash_eats64.py`); default off |
 | `XE_SERVE_RESIDENCY_KEY` | Enable [local model residency](#local-model-residency) for batched single-device Qwen4 serving |
 | `XE_API_KEY`, `XE_SERVE_API_KEY`; `XE_NO_UPDATE_CHECK`, `XE_SERVE_NO_UPDATE_CHECK`; `XE_COMPACT_THRESHOLD` | Auth key when `--api-key` is absent (`XE_API_KEY` wins); opt out of update checks (`DO_NOT_TRACK`, `CI` too); soft compaction threshold (`--compact-threshold`) |
 | `XE_VRAM_RESERVE_MB`, `XE_VRAM_CAP_GIB`, `XE_MOE_CACHE_SLOTS`, `XE_MOE_CACHE_POLICY`, `XE_MOE_HOST_GB`, `XE_NGRAM_RESIDENCY`, `XE_NGRAM_CACHE_MB` | Alternatives to the matching flags (prefer the flags) |
 | `XE_HOST_PIN_HEADROOM_MB` | Opt-in `HostPinBudget` `MemAvailable` headroom floor in MiB (`0..65536`, default `4096` = `4 GiB`; invalid/negative values warn and fall back to `4096`). Lowering below `4096` prints a startup warning because `zeMemAllocHost` pinned DMA memory cannot be swapped by Linux and low headroom risks host OOM or freeze |
+| `XE_MOE_UNION` | Qwen4 routed-expert offload, on by default with `--moe-cache-slots`: VRAM and pinned RAM hold different experts instead of two copies of the same ones. VRAM slots and the `--moe-host-gb` tier are filled at startup, and background reads refill RAM slots that VRAM makes redundant. `0` restores the cold, inclusive tiers. Single-GPU only; off with `--moe-kv-lend 1`, `--moe-cpu-cold`, and the `per-layer` / `rrip` policies |
 | `XE_MOE_CPU_COLD` | `0` off, `1` safe, `fast`: hybrid CPU+GPU cold experts (outside `ndiff = 0`; **never enabled by default**, opt-in via `--moe-cpu-cold on` or `XE_MOE_CPU_COLD=1` after `xe-serve doctor`). `auto`, `on`, `off` are resolved by the hardware policy before the engine starts |
 | `XE_NC_MTP_CONF` | Mistral 5 / NemoChonk base confidence threshold for sampled top-k MTP (`0.0..1.0`, default `0.50` with 3-tier offload, `0.0` on fully resident models). The peak proposal probability gates the current draft. The sampled token's probability can stop subsequent drafts. Set to `0` to disable both gates. |
 | `XE_NC_MTP_SHARED_CONF` | NemoChonk shared decode steps with `--max-concurrent >= 2` and `--mtp-k > 0`. The minimum peak proposal probability for a sampled draft defaults to `0.5`. A value above `1` disables shared drafts, including greedy ones. |
 | `XE_NC_SHARED_MIN_P=1` | Experimental single-GPU NemoChonk shared steps with Min-P and unlimited top-k. Read back complete target rows when the compact head cannot certify the cutoff. Skip uncertified drafts. |
 | `XE_NC_STEP_STATS=1` | Log NemoChonk shared step, draft and full target row counts per completed request. |
 | `XE_NC_HEAD_I8=1` | NemoChonk EXL3 (one GPU or `--tp 2`): convert the output head to INT8 at load instead of running it as stored (EXL3) |
+| `XE_NC_DFLASH_BF16` | Set to `1` to keep the Nano DFlash2 layer projections in BF16. By default the server packs these weights for W8A8 on load. Requires a BF16 source when enabled. |
+| `XE_NC_DFLASH_TREE` | Set to `1` for experimental best-first tree verification. Up to 8 alternatives for the first token and 4 per deeper node, subject to a total budget of `--draft-k` nodes (use `15` for a 16-row batch). The target samples once at each visited node. Unvisited rows are discarded. |
+| `XE_NC_DFLASH_MIN_CONF` | Minimum cumulative probability on the selector's top-32 candidates, in `[0,1]`. Defaults to `0.20` for a chain and `0.01` for a tree. Uses the sampling temperature, or 1 for greedy. The first suggestion is retained by default. |
+| `XE_NC_DFLASH_SKIP_ROOT` | Set to `1` to take one serial step when even the best first tree candidate misses the confidence threshold. |
+| `XE_NC_DFLASH_SHORT_BACKOFF` | Default on (`0` disables). Retries the sampled Nano chain after 2 to 4 serial tokens following five consecutive rounds with no accepted proposals (`0` restores 4 to 32 tokens). Greedy, trees, built-in MTP and other models keep their existing policy. |
+| `XE_NC_DFLASH_SAMPLE` | Default on (`0` disables). Sampled chain with the selector's conditional proposal distribution and exact target rejection sampling. The confidence check runs before each subsequent draw. Greedy and tree decoding are unaffected. |
+| `XE_NC_DFLASH_Q4_SPLIT` | Default `2` (`0` disables, `1` forces 4 splits). `1` uses four K partitions for narrow W4A8 projections with up to 16 rows; `2` selects four or eight partitions by shape and kernel availability. |
+| `XE_NC_DFLASH_Q4_T16` | Default on (`0` disables). Repacks INT4 projections on load in tiles of 16 output rows with automatic fallback to row-major INT4 if the T16 kernel is unavailable. |
+| `XE_NC_DFLASH_KV_I8` | Default on (`0` disables). INT8 draft KV storage; target KV precision is unchanged. Falls back to BF16 if the INT8 kernels are missing. |
+| `XE_NC_DFLASH_FC_GEMV` | Default on (`0` disables). BF16 GEMV on small context and selector input projections when both kernels are available. |
+| `XE_NC_DFLASH_MAX_SPLITS` | Maximum attention partitions for the draft, 1–128 (default `32`). Lower values reduce temporary VRAM. |
+| `XE_NC_DFLASH_PAIR8` | Default on (`0` disables). Paired-column FP8 GEMV in eligible 5–8-row Nano verification steps when `nemochonk_ops_decode128` provides the kernel. |
+| `XE_NC_DFLASH_WIDE` | Default on (`0` disables). Groups EXL3 expert accesses across a verification batch of up to 8 or 16 rows. |
+| `XE_NC_DFLASH_FUSED` | Default on (`0` disables). Processes GDP convolution and recurrence in two GPU launches per layer when rebuilt Nano kernels are present. |
+| `XE_NC_DFLASH_REPLAY` | Default on (`0` disables). Records the fixed prediction block in up to eight Level Zero command lists per sidecar. Timestamp profiling, `XE_NO_GRAPH` and `XE_DFLASH_NO_GRAPH` disable replay. |
+| `XE_NC_DFLASH_APPEND` | Default on (`0` disables). Uses immediate command-list append when the loader exports `zeCommandListImmediateAppendCommandListsWithParameters`, falling back automatically to regular replay otherwise (setting `=1` explicitly fails closed if unavailable). |
+| `XE_NC_DFLASH_FUSED_HEAD` | Default on (`0` disables). Shared exact top-K kernels with selective repair and direct pinned output for the draft selector's 32 candidates. |
+| `XE_NC_DFLASH_HEAD_CHECK` | Diagnostic for the fast head. Repeat the original selection and compare all 32 token IDs and score bits per row. Exclude from timing runs. |
+| `XE_NC_DFLASH_FUSED_PROJ` | Default on (`0` disables). Bit-exact 4 bpw EXL3 output projection for 1–8 rows combining input rotation and split sums (used for both draft and target verify when `qwen4_exl3_decode128` provides the kernel). |
+| `XE_NC_DFLASH_PROJ_CHECK` | Diagnostic for the fused projection. Compare every output bit with the original matrix product. Exclude from timing runs. |
+| `XE_NC_DFLASH_FAST_VERIFY` | Default on (`0` disables). Mask-free causal chains with fused GDP; forks use device-resident masks and reuse dense DSA indices below the sparse cutoff. |
+| `XE_NC_DFLASH_TIGHT_GATHER` | Default on (`0` disables). Certified 5.5-logit window for multi-row DFlash target verification when Min-P and temperature allow (automatic fallback to 8 logits on overflow). |
 | `XE_NCV_SCALAR_ATTN=1` | NemoChonk Pixtral vision diagnostic rollback: use the legacy scalar `head_dim=128` attention kernel instead of the default single-launch Xe2 XMX FlashAttention for AB/BA measurement or rollback |
 | `XE_NC_MOE_I8_XMX` | NemoChonk MXFP4 prefill opt-in: `1` selects the exact `2*E2M1` signed-int8 XMX MoE path (per-32 activation quantization; `0` keeps BF16 XMX) |
 | `XE_NC_GRAPH_REPLAY` | NemoChonk single-slot resident decode/verify and MTP step Level-Zero command-list replay (default `1`; `0` disables replay) |

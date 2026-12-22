@@ -11,9 +11,9 @@ Core philosophy: **fail closed** (never guess quant/geometry from filenames or s
 
 ## 1. Zero-spill & portable SPIR-V kernel gate (build-time + load-time)
 
-- **Dual-SKU `0 B` spill & zero-FP64 SPIR-V (`./kernels/build_all.sh`):** every dispatched kernel must compile with `0 B` spill on both `bmg_g21` and `bmg_g31`, and every `.spv` (`40/40`) must declare zero `OpCapability Float64` (guard AOT-only `double` paths behind `#ifndef XE2_PORTABLE_SPV`). `parse_stats()` fails closed directly on `.ze_info` schema drift (`per_thread_scratch_size` without `spill_size:` or missing `execution_environment`/`simd_size`).
+- **Dual-SKU `0 B` spill & zero-FP64 SPIR-V (`./kernels/build_all.sh`):** every dispatched kernel must compile with `0 B` spill on both `bmg_g21` and `bmg_g31`, and every `.spv` (`47/47`) must declare zero `OpCapability Float64` (guard AOT-only `double` paths behind `#ifndef XE2_PORTABLE_SPV`). `parse_stats()` fails closed directly on `.ze_info` schema drift (`per_thread_scratch_size` without `spill_size:` or missing `execution_environment`/`simd_size`).
 - **Lean `_decode128` twins (`VER-019`):** prune prefill-only kernels with `-D<MOD>_DECODE128_ONLY`; list every decode-dispatched prefix in `build_all.sh` (never narrow a filter to hide a spill).
-- **Manifest & load-time gate:** keep `install.sh` (`KERNEL_STEMS` `37` required / `OPTIONAL_KERNEL_STEMS` `3` optional = `111` required / `120` total files) synced with `src/hardware_doctor.hpp` (`tests/test_kernel_manifest.py`), grep `src/` + `tests/` before pruning kernels, and keep `L0Runtime` `zeKernelGetProperties().spillMemSize == 0` active (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
+- **Manifest & load-time gate:** keep `install.sh` (`KERNEL_STEMS` `38` required / `OPTIONAL_KERNEL_STEMS` `9` optional = `47` modules, `114` required / `141` total files, `1,280` unique kernels) synced with `src/hardware_doctor.hpp` (`tests/test_kernel_manifest.py`), grep `src/` + `tests/` before pruning kernels, and keep `L0Runtime` `zeKernelGetProperties().spillMemSize == 0` active (`XE_ALLOW_KERNEL_SPILLS=1` is diagnostic-only).
 
 ## 2. Strict wire, cache, and manifest contracts
 
@@ -62,6 +62,7 @@ Core philosophy: **fail closed** (never guess quant/geometry from filenames or s
 Per `docs/RELEASE-CONDITIONS.md`:
 - **Zero `--greedy` speed headlines (HARD RULE):** `--greedy` (`temp=0`) is strictly for `ndiff = 0`. Publish real model-card sampling (`n >= 3` median) across full context curves (`4K -> 256K+`, `prefix_cache_hits == 0`) via `tools/xe_release_bench.py`.
 - **Provenance & channels:** label `--vram-cap` runs `VRAM-cap sim on B70` (never native `bmg_g21`). Stable `v0.X.0` moves `:latest`/`:0.X`; patches `v0.X.1..N` reuse unchanged kernel packs; `-rc.N`/`-alpha.N` tag `:v0.X.Y-<pre>` only.
+- **Anti-Flag-Sprawl Rule (HARD RULE):** strict lossless wins (speed, stability, prefix caching, XMX dispatch) MUST be **ON by default** or auto-wired into `xe-serve run` / `xe-serve quickstart` (`--auto`). Never require users to memorize `XE_*` environment variables for mainstream features — reserve `XE_*` strictly for rollback/diagnostics or narrow opt-in overrides with explicit memory/quality trade-offs.
 - **Purple `Merged` PR rule (HARD RULE):** never close an included community PR as `closed` after cherry-picking; merge via `pull_request_merge` or preserve its exact `refs/pull/<N>/head` parent so GitHub marks it purple `Merged`.
 
 ## 7. Peak-silicon roofline gate (new model families)

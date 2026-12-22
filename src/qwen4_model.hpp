@@ -1936,6 +1936,9 @@ private:
     void moe_kv_lend_reclaim(uint64_t need_chunks);
     void moe_hot_init(const std::vector<std::string>& layer_sigs);
     void moe_hot_save(const char* when) noexcept;
+    void moe_union_init(const std::vector<int32_t>& ranked);
+    void moe_union_tick(bool prefill);
+    void moe_union_make_room(int layer, const MoePrefillPlan& plan);
     bool moe_canary(std::string& why);
     void moe_cache_prefill(const Q4LayerWeights& lw, void* x, int M, int I, bool use_t128);
     bool try_launch_exl3_moe_wave_i8u8(const Q4LayerWeights& lw, void* x, void* slot_ids,

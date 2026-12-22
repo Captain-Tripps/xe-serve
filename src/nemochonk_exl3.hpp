@@ -255,6 +255,17 @@ inline void nc_exl3_pack_expert(const SafetensorsStore& st, const NemoChonkConfi
     std::memcpy(w2s + (size_t)I * 2, d.svh, (size_t)L * 2);
 }
 
+// Host uploads of adjacent EXL3 prefill stripes can overlap even for a
+// 5..16-row prompt. Each bank holds every pair ID and the final tile count.
+template <typename Runtime>
+inline void nc_exl3_ensure_id_banks(Runtime& rt, int required, int32_t*& ids, int& bank_cap) {
+    if (required <= bank_cap) return;
+    auto* next = static_cast<int32_t*>(rt.alloc_host_cached(2ULL * required * sizeof(int32_t), 4096));
+    if (ids) rt.free_host(ids);
+    ids = next;
+    bank_cap = required;
+}
+
 // 96 probation slots hold all experts of a verify step beside the previous ones, plus two 48-expert prefill stripes.
 inline constexpr int kNcExl3ProbSlots = 96;
 inline constexpr int kNcExl3SpareHostSlots = 64;
@@ -311,7 +322,7 @@ struct NcExl3TierPlan {
 inline NcExl3TierPlan nc_exl3_plan_tiers(int stage_moe_layers, int num_experts, int ep_rank, int ep_size,
                                          size_t one_exp_bytes, size_t host_slot_bytes, uint64_t avail_vram_bytes,
                                          int opt_vram_slots, int num_experts_per_tok,
-                                         bool host_tier_disabled = false) {
+                                         bool host_tier_disabled = false, int verify_rows = 0) {
     NcExl3TierPlan p;
     p.local_experts_per_layer = dsv41_ep_local_count(num_experts, ep_rank, ep_size);
     p.total_experts = std::max(0, stage_moe_layers) * p.local_experts_per_layer;
@@ -322,9 +333,11 @@ inline NcExl3TierPlan nc_exl3_plan_tiers(int stage_moe_layers, int num_experts, 
                     : (int)((avail_vram_bytes > one_exp_bytes ? avail_vram_bytes - one_exp_bytes : avail_vram_bytes) /
                             one_exp_bytes);
     slots = std::max(slots, num_experts_per_tok * 4);
-    slots = std::min(std::max(slots, 4 * kNcExl3ProbSlots), p.total_experts + kNcExl3ProbSlots);
+    // Reserve room for a verification wave of distinct cold experts before
+    // deriving the main tier and its complementary host allocation.
+    p.prob_slots = std::max(kNcExl3ProbSlots, verify_rows * num_experts_per_tok);
+    slots = std::min(std::max(slots, 4 * kNcExl3ProbSlots), p.total_experts + p.prob_slots);
     p.vram_slots = slots;
-    p.prob_slots = kNcExl3ProbSlots;
     p.main_slots = slots - p.prob_slots;
     p.stripe_cap = (p.prob_slots >= 32) ? std::min(48, p.prob_slots / 2) : 0;
     p.vram_experts = std::min(p.total_experts, p.main_slots);

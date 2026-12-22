@@ -25,6 +25,31 @@ static int g_fail = 0;
         }                                                                     \
     } while (0)
 
+static void test_prefill_id_banks() {
+    struct MockRuntime {
+        size_t bytes = 0;
+        int allocations = 0;
+        void* alloc_host_cached(size_t n, size_t) {
+            bytes = n;
+            ++allocations;
+            return new int32_t[n / sizeof(int32_t)];
+        }
+        void free_host(void* p) { delete[] static_cast<int32_t*>(p); }
+    } rt;
+    int32_t* ids = nullptr;
+    int cap = 0;
+    // The first short prompt uses 16 rows of scratch. With ten routes per
+    // token it can already need more than one 48-expert stripe.
+    for (int rows : {16, 16, 256, 16}) {
+        const int pairs = rows * 10;
+        nc_exl3_ensure_id_banks(rt, pairs + 16, ids, cap);
+        CHECK(cap >= pairs + 1);
+        CHECK(rt.bytes >= (size_t)(cap + pairs + 1) * sizeof(int32_t));
+    }
+    CHECK(rt.allocations == 2);
+    rt.free_host(ids);
+}
+
 static NemoChonkConfig make_nano_like_config(int num_experts = 512, bool has_mtp = true) {
     NemoChonkConfig c;
     c.exl3_mul1 = true;
@@ -135,6 +160,17 @@ static void test_ep_tp_sharding_and_tiers() {
     CHECK(p1.host_slots == p1.ram_experts + kNcExl3SpareHostSlots);
     CHECK(p1.host_bytes == (uint64_t)p1.host_slots * host_slot_b);
 
+    // K7 fits the standard ring. K15 needs 160 probation slots. The extra
+    // entries displace main experts, which must be backed by host storage.
+    const auto k7 = nc_exl3_plan_tiers(29, 512, 0, 1, one_exp_b, host_slot_b, avail_vram, 0, 10, false, 8);
+    const auto k15 = nc_exl3_plan_tiers(29, 512, 0, 1, one_exp_b, host_slot_b, avail_vram, 0, 10, false, 16);
+    CHECK(k7.host_bytes == p1.host_bytes && k7.prob_slots == p1.prob_slots);
+    CHECK(k15.vram_slots == p1.vram_slots && k15.prob_slots == 160);
+    CHECK(k15.main_slots + k15.prob_slots == k15.vram_slots);
+    CHECK(k15.vram_experts + k15.ram_experts == p1.total_experts);
+    CHECK(k15.host_slots == p1.host_slots + (160 - kNcExl3ProbSlots));
+    CHECK(k15.host_bytes == (uint64_t)k15.host_slots * host_slot_b);
+
     // 2x GPU (--tp 2 / --ep 2): 29 * 256 = 7,424 experts/rank -> fits 100% in 22 GiB VRAM!
     const NcExl3TierPlan p2_r0 = nc_exl3_plan_tiers(29, 512, 0, 2, one_exp_b, host_slot_b, avail_vram, 0, 10);
     const NcExl3TierPlan p2_r1 = nc_exl3_plan_tiers(29, 512, 1, 2, one_exp_b, host_slot_b, avail_vram, 0, 10);
@@ -211,6 +247,7 @@ static void test_slots_config_and_residency_exl3_multigpu() {
 }
 
 int main() {
+    test_prefill_id_banks();
     test_pp_stage_partitioning();
     test_ep_tp_sharding_and_tiers();
     test_hot_profile_paths();

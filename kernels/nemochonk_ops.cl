@@ -23,6 +23,8 @@
 //   * EP-2 FP32/BF16 peer-reduce + 2-stage vocab argmax
 // ============================================================================================================
 
+#include "xe2_common.h"
+
 #define NC_SG 16
 
 inline float nc_bf2f(ushort b) { return as_float(((uint)b) << 16); }
@@ -42,18 +44,7 @@ inline float nc_e2m1_raw(uint c) {
     ushort h = (ushort)(((c & 7u) << 9) | ((c & 8u) << 12));
     return convert_float(as_half(h));
 }
-inline half8 nc_e2m1_u32_to_h8(uint w) {
-    ushort8 h = (ushort8)(
-        (ushort)(((w & 7u) << 9) | ((w & 8u) << 12)),
-        (ushort)((((w >> 4) & 7u) << 9) | (((w >> 4) & 8u) << 12)),
-        (ushort)((((w >> 8) & 7u) << 9) | (((w >> 8) & 8u) << 12)),
-        (ushort)((((w >> 12) & 7u) << 9) | (((w >> 12) & 8u) << 12)),
-        (ushort)((((w >> 16) & 7u) << 9) | (((w >> 16) & 8u) << 12)),
-        (ushort)((((w >> 20) & 7u) << 9) | (((w >> 20) & 8u) << 12)),
-        (ushort)((((w >> 24) & 7u) << 9) | (((w >> 24) & 8u) << 12)),
-        (ushort)((((w >> 28) & 7u) << 9) | (((w >> 28) & 8u) << 12)));
-    return as_half8(h);
-}
+inline half8 nc_e2m1_u32_to_h8(uint w) { return xe2_e2m1_u32_to_h8(w); }
 inline float8 nc_e2m1_u32_to_f8(uint w) { return convert_float8(nc_e2m1_u32_to_h8(w)); }
 inline float nc_e2m1_to_f(uint c) { return nc_e2m1_raw(c) * 16384.0f; }
 // Exact FP8 E4M3FN (8-bit) -> fp32 unscaled (2^-8 * val) and full value.
@@ -61,18 +52,7 @@ inline float nc_e4m3_raw(uint c) {
     ushort h = (ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8));
     return convert_float(as_half(h));
 }
-inline half8 nc_e4m3_u32x2_to_h8(uint w0, uint w1) {
-    ushort8 h = (ushort8)(
-        (ushort)(((w0 & 0x7Fu) << 7) | ((w0 & 0x80u) << 8)),
-        (ushort)((((w0 >> 8) & 0x7Fu) << 7) | (((w0 >> 8) & 0x80u) << 8)),
-        (ushort)((((w0 >> 16) & 0x7Fu) << 7) | (((w0 >> 16) & 0x80u) << 8)),
-        (ushort)((((w0 >> 24) & 0x7Fu) << 7) | (((w0 >> 24) & 0x80u) << 8)),
-        (ushort)(((w1 & 0x7Fu) << 7) | ((w1 & 0x80u) << 8)),
-        (ushort)((((w1 >> 8) & 0x7Fu) << 7) | (((w1 >> 8) & 0x80u) << 8)),
-        (ushort)((((w1 >> 16) & 0x7Fu) << 7) | (((w1 >> 16) & 0x80u) << 8)),
-        (ushort)((((w1 >> 24) & 0x7Fu) << 7) | (((w1 >> 24) & 0x80u) << 8)));
-    return as_half8(h);
-}
+inline half8 nc_e4m3_u32x2_to_h8(uint w0, uint w1) { return xe2_e4m3_u32x2_to_h8(w0, w1); }
 inline float8 nc_e4m3_u32x2_to_f8(uint w0, uint w1) { return convert_float8(nc_e4m3_u32x2_to_h8(w0, w1)); }
 inline float nc_e4m3_to_f(uint c) { return nc_e4m3_raw(c) * 256.0f; }
 // Exact UE8M0 -> 2^(c - 127)
@@ -2079,6 +2059,87 @@ kernel void nc_i8_row_gemv_m16(
     #undef NC_I8_M16_RED
 }
 
+#ifdef NC_DECODE128_ONLY
+// Two columns per SIMD16 subgroup, five to eight verification rows.
+// Same K traversal and reduction as serial GEMV. The host checks complete
+// pairs, aligned BF16 input rows and K divisible by 256.
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_fp8_u8_gemv_bf16_pair8(
+    global const ushort* restrict A,
+    global const uchar*  restrict W,
+    global const uchar*  restrict W_sc,
+    global ushort*       restrict C,
+    const int M, const int N, const int K, const int a_stride, const int c_stride, const int c_col_off
+) {
+    const int n = (int)get_group_id(0) * 8 + (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int col = n * 2;
+    if (col + 1 >= N || M < 5 || M > 8 || (K & 255) != 0) return;
+    const int K32 = K >> 5;
+    const int bsub = lane >> 1, hh = lane & 1;
+    global const uchar* wrow0 = W + (size_t)col * (size_t)K;
+    global const uchar* srow0 = W_sc + (size_t)col * (size_t)K32;
+    global const uchar* wrow1 = wrow0 + K;
+    global const uchar* srow1 = srow0 + K32;
+    float a00=0,a01=0,a02=0,a03=0,a04=0,a05=0,a06=0,a07=0;
+    float a10=0,a11=0,a12=0,a13=0,a14=0,a15=0,a16=0,a17=0;
+    // Eight full 32-element blocks per SG. Preserve the existing
+    // per-lane K traversal and FP32 addition order before reduction.
+    __attribute__((opencl_unroll_hint(1)))
+    for (int kb0 = 0; kb0 < K32; kb0 += 8) {
+        const int kb = kb0 + bsub;
+        const int k = (kb << 5) + (hh << 4);
+        const float sc0 = nc_e8m0_to_f((uint)srow0[kb]) * 256.0f;
+        const float sc1 = nc_e8m0_to_f((uint)srow1[kb]) * 256.0f;
+        const uint4 wq0 = *(global const uint4*)(wrow0 + k);
+        const uint4 wq1 = *(global const uint4*)(wrow1 + k);
+        const half8 w0_lo = nc_e4m3_u32x2_to_h8(wq0.x, wq0.y);
+        const half8 w0_hi = nc_e4m3_u32x2_to_h8(wq0.z, wq0.w);
+        const half8 w1_lo = nc_e4m3_u32x2_to_h8(wq1.x, wq1.y);
+        const half8 w1_hi = nc_e4m3_u32x2_to_h8(wq1.z, wq1.w);
+        #define NC_FP8_PAIR8_DOT(ROW, ACC0, ACC1) { \
+            global const uint4* ap = (global const uint4*)(A + (size_t)(ROW) * (size_t)a_stride + k); \
+            const ushort8 u0 = as_ushort8(ap[0]), u1 = as_ushort8(ap[1]); \
+            const float8 af0 = (float8)(nc_bf2f(u0.s0), nc_bf2f(u0.s1), nc_bf2f(u0.s2), nc_bf2f(u0.s3), \
+                                        nc_bf2f(u0.s4), nc_bf2f(u0.s5), nc_bf2f(u0.s6), nc_bf2f(u0.s7)); \
+            const float8 af1 = (float8)(nc_bf2f(u1.s0), nc_bf2f(u1.s1), nc_bf2f(u1.s2), nc_bf2f(u1.s3), \
+                                        nc_bf2f(u1.s4), nc_bf2f(u1.s5), nc_bf2f(u1.s6), nc_bf2f(u1.s7)); \
+            { float8 p = af0 * convert_float8(w0_lo) + af1 * convert_float8(w0_hi); ACC0 += ((p.s0 + p.s1 + p.s2 + p.s3) + (p.s4 + p.s5 + p.s6 + p.s7)) * sc0; } \
+            { float8 p = af0 * convert_float8(w1_lo) + af1 * convert_float8(w1_hi); ACC1 += ((p.s0 + p.s1 + p.s2 + p.s3) + (p.s4 + p.s5 + p.s6 + p.s7)) * sc1; } \
+        }
+        NC_FP8_PAIR8_DOT(0, a00, a10);
+        NC_FP8_PAIR8_DOT(1, a01, a11);
+        NC_FP8_PAIR8_DOT(2, a02, a12);
+        NC_FP8_PAIR8_DOT(3, a03, a13);
+        NC_FP8_PAIR8_DOT(4, a04, a14);
+        if (M > 5) NC_FP8_PAIR8_DOT(5, a05, a15);
+        if (M > 6) NC_FP8_PAIR8_DOT(6, a06, a16);
+        if (M > 7) NC_FP8_PAIR8_DOT(7, a07, a17);
+        #undef NC_FP8_PAIR8_DOT
+    }
+    const size_t base = (size_t)(c_col_off + col);
+    #define NC_FP8_PAIR8_RED(R, ACC0, ACC1) { \
+        const float t0 = sub_group_reduce_add(ACC0); \
+        const float t1 = sub_group_reduce_add(ACC1); \
+        if (lane == 0) { \
+            const size_t dst = base + (size_t)(R) * (size_t)c_stride; \
+            C[dst]     = nc_f2bf(t0); \
+            C[dst + 1] = nc_f2bf(t1); \
+        } \
+    }
+    NC_FP8_PAIR8_RED(0, a00, a10);
+    NC_FP8_PAIR8_RED(1, a01, a11);
+    NC_FP8_PAIR8_RED(2, a02, a12);
+    NC_FP8_PAIR8_RED(3, a03, a13);
+    NC_FP8_PAIR8_RED(4, a04, a14);
+    if (M > 5) NC_FP8_PAIR8_RED(5, a05, a15);
+    if (M > 6) NC_FP8_PAIR8_RED(6, a06, a16);
+    if (M > 7) NC_FP8_PAIR8_RED(7, a07, a17);
+    #undef NC_FP8_PAIR8_RED
+}
+#endif
+
 // 1 row/SG x 8 SGs/WG (Local=128) FP8 E4M3 (1x32 UE8M0) GEMV (M=1..16, 1x weight read, exact kb0+=8 order)!
 // Grid: (ceil(N / 8), 1, 1), Local: (128, 1, 1)
 __attribute__((reqd_work_group_size(128, 1, 1)))
@@ -2352,15 +2413,14 @@ kernel void nc_clamped_relu2_bf16(
 // Updates conv_ring with final 3 raw input rows when commit_ring!=0.
 // When write_snap!=0, stores per-token post-update ring into conv_snap[t, 3, C] for exact MTP rollback.
 // Grid: (ceil(C / 256), 1, 1), Local: (256, 1, 1)
-__attribute__((reqd_work_group_size(256, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(NC_SG)))
-kernel void nc_gdp_conv_silu_bf16(
+inline __attribute__((always_inline)) void nc_gdp_conv_silu_bf16_impl(
     global const ushort* restrict qkv_in,    // [M, in_stride] BF16 (channel c at col c)
     global const ushort* restrict conv_w,    // [C, 4] BF16
     global ushort*       restrict conv_ring, // [3, C] BF16 (row 0 = t-3, row 1 = t-2, row 2 = t-1)
     global ushort*       restrict conv_snap, // [M, 3, C] BF16 (when write_snap!=0, else may alias conv_ring)
     global ushort*       restrict qkv_out,   // [M, C] BF16
-    const int M, const int C, const int in_stride, const int has_init, const int commit_ring, const int write_snap
+    const int M, const int C, const int in_stride, const int has_init, const int commit_ring, const int write_snap,
+    const int capacity, global const uint* restrict ancestors
 ) {
     const int c = (int)get_global_id(0);
     if (c >= C) return;
@@ -2375,6 +2435,17 @@ kernel void nc_gdp_conv_silu_bf16(
     float h2 = has_init ? nc_bf2f(conv_ring[2L * C + c]) : 0.0f;
 
     for (int t = 0; t < M; ++t) {
+        // Branches that extend the previous row reuse its registers. At a
+        // fork the same work item reloads its own saved slice of the parent.
+        if (ancestors && t > 0 && !(ancestors[t] & (1u << (t - 1)))) {
+            const int parent = 31 - (int)clz(ancestors[t] & ((1u << t) - 1u));
+            int slot = write_snap - 1 + parent;
+            if (slot >= capacity) slot -= capacity;
+            const long sb = (long)slot * 3L * C + c;
+            h0 = nc_bf2f(conv_snap[sb]);
+            h1 = nc_bf2f(conv_snap[sb + C]);
+            h2 = nc_bf2f(conv_snap[sb + 2L * C]);
+        }
         float x = nc_bf2f(qkv_in[(long)t * in_stride + c]);
         float acc = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
         qkv_out[(long)t * C + c] = nc_f2bf(nc_silu(acc));
@@ -2383,7 +2454,7 @@ kernel void nc_gdp_conv_silu_bf16(
         h2 = x;
         if (write_snap > 0) {
             int ss = (write_snap - 1) + t;
-            if (ss >= 5) ss -= 5;
+            if (ss >= capacity) ss -= capacity;
             long sb = (long)ss * 3L * C + c;
             conv_snap[sb] = nc_f2bf(h0);
             conv_snap[sb + C] = nc_f2bf(h1);
@@ -2395,6 +2466,35 @@ kernel void nc_gdp_conv_silu_bf16(
         conv_ring[1L * C + c] = nc_f2bf(h1);
         conv_ring[2L * C + c] = nc_f2bf(h2);
     }
+}
+
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_gdp_conv_silu_bf16(
+    global const ushort* restrict qkv_in,    // [M, in_stride] BF16 (channel c at col c)
+    global const ushort* restrict conv_w,    // [C, 4] BF16
+    global ushort*       restrict conv_ring, // [3, C] BF16 (row 0 = t-3, row 1 = t-2, row 2 = t-1)
+    global ushort*       restrict conv_snap, // [M, 3, C] BF16 (when write_snap!=0, else may alias conv_ring)
+    global ushort*       restrict qkv_out,   // [M, C] BF16
+    const int M, const int C, const int in_stride, const int has_init, const int commit_ring, const int write_snap
+) {
+    nc_gdp_conv_silu_bf16_impl(qkv_in, conv_w, conv_ring, conv_snap, qkv_out, M, C, in_stride,
+        has_init, commit_ring, write_snap, 5, (global const uint*)0);
+}
+
+// Topological batch of up to 16 rows, with a circular snapshot per node.
+__attribute__((reqd_work_group_size(256, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_gdp_conv_tree_bf16(
+    global const ushort* restrict qkv_in,    // [M, in_stride] BF16 (channel c at col c)
+    global const ushort* restrict conv_w,    // [C, 4] BF16
+    global ushort*       restrict conv_ring, // [3, C] BF16 (row 0 = t-3, row 1 = t-2, row 2 = t-1)
+    global ushort*       restrict conv_snap, // [M, 3, C] BF16 (when write_snap!=0, else may alias conv_ring)
+    global ushort*       restrict qkv_out,   // [M, C] BF16
+    const int M, const int C, const int in_stride, const int first, const int capacity, global const uint* restrict ancestors
+) {
+    nc_gdp_conv_silu_bf16_impl(qkv_in, conv_w, conv_ring, conv_snap, qkv_out, M, C, in_stride,
+        1, 0, first + 1, capacity, ancestors);
 }
 
 // ---- Shared decode step of several sequence slots: row m of the batch belongs to slot row_slot[m] ----
@@ -2517,9 +2617,7 @@ kernel void nc_gdp_conv_commit_ring_bf16(
 // When write_snap!=0, also writes post-token state to S_snap[t, n_heads, 64, 128] for exact MTP rollback (ndiff=0!).
 // Identical FP32 arithmetic for M=1 decode, M=4 verify, and M=N prefill -> ndiff=0!
 // Grid: (n_heads * 8, 1, 1), Local: (32, 1, 1)  [2 subgroups/WG x 4 V-rows = 8 V-rows/WG; 8 WGs/head = 64 V-rows -> 96 WGs on TP2 = 0 wave quantization!]
-__attribute__((reqd_work_group_size(32, 1, 1)))
-__attribute__((intel_reqd_sub_group_size(NC_SG)))
-kernel void nc_gdp_recur_h3_bf16(
+inline __attribute__((always_inline)) void nc_gdp_recur_h3_bf16_impl(
     global const ushort* restrict qkv_conv,  // [M, Q_dim + K_dim + V_dim] BF16
     global const ushort* restrict db_raw,    // [M, db_stride] BF16 (decay(H) | beta(3*H) at col db_off)
     global const ushort* restrict a_log,     // [n_heads] BF16
@@ -2528,7 +2626,8 @@ kernel void nc_gdp_recur_h3_bf16(
     global float*        restrict S_snap,    // [M, n_heads, 64, 128] FP32 (when write_snap!=0, else aliases S_state)
     global ushort*       restrict out_bf16,  // [M, n_heads, 64] BF16
     const int M, const int n_heads, const int db_stride, const int db_off,
-    const int has_lb, const float lb, const int write_state, const int write_snap
+    const int has_lb, const float lb, const int write_state, const int write_snap,
+    const int capacity, global const uint* restrict ancestors
 ) {
     const int gid = (int)get_group_id(0);
     const int h = gid >> 3;
@@ -2552,6 +2651,18 @@ kernel void nc_gdp_recur_h3_bf16(
     const float qscale = 0.08838834764831845f; // 1 / sqrt(128)
 
     for (int t = 0; t < M; ++t) {
+        // Branches that extend the previous row reuse its registers. At a
+        // fork the same work item reloads its own saved slice of the parent.
+        if (ancestors && t > 0 && !(ancestors[t] & (1u << (t - 1)))) {
+            const int parent = 31 - (int)clz(ancestors[t] & ((1u << t) - 1u));
+            int slot = write_snap - 1 + parent;
+            if (slot >= capacity) slot -= capacity;
+            global const float* parent_s = S_snap + ((long)slot * n_heads + h) * 64L * 128L;
+            s0 = vload8(0, parent_s + (long)(v_blk + 0) * 128L + k_base);
+            s1 = vload8(0, parent_s + (long)(v_blk + 1) * 128L + k_base);
+            s2 = vload8(0, parent_s + (long)(v_blk + 2) * 128L + k_base);
+            s3 = vload8(0, parent_s + (long)(v_blk + 3) * 128L + k_base);
+        }
         // 1. Decay S once per token
         global const ushort* db_row = db_raw + (long)t * (long)db_stride + db_off;
         float g = -alog_exp * nc_softplus(nc_bf2f(db_row[h]) + dtb);
@@ -2626,7 +2737,7 @@ kernel void nc_gdp_recur_h3_bf16(
         }
         if (write_snap > 0) {
             int ss = (write_snap - 1) + t;
-            if (ss >= 5) ss -= 5;
+            if (ss >= capacity) ss -= capacity;
             global float* sn = S_snap + ((long)ss * n_heads + h) * 64L * 128L;
             vstore8(s0, 0, sn + (long)(v_blk + 0) * 128L + k_base);
             vstore8(s1, 0, sn + (long)(v_blk + 1) * 128L + k_base);
@@ -2641,6 +2752,41 @@ kernel void nc_gdp_recur_h3_bf16(
         vstore8(s2, 0, sh + (long)(v_blk + 2) * 128L + k_base);
         vstore8(s3, 0, sh + (long)(v_blk + 3) * 128L + k_base);
     }
+}
+
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_gdp_recur_h3_bf16(
+    global const ushort* restrict qkv_conv,  // [M, Q_dim + K_dim + V_dim] BF16
+    global const ushort* restrict db_raw,    // [M, db_stride] BF16 (decay(H) | beta(3*H) at col db_off)
+    global const ushort* restrict a_log,     // [n_heads] BF16
+    global const ushort* restrict dt_bias,   // [n_heads] BF16
+    global float*        restrict S_state,   // [n_heads, 64, 128] FP32
+    global float*        restrict S_snap,    // [M, n_heads, 64, 128] FP32 (when write_snap!=0, else aliases S_state)
+    global ushort*       restrict out_bf16,  // [M, n_heads, 64] BF16
+    const int M, const int n_heads, const int db_stride, const int db_off,
+    const int has_lb, const float lb, const int write_state, const int write_snap
+) {
+    nc_gdp_recur_h3_bf16_impl(qkv_conv, db_raw, a_log, dt_bias, S_state, S_snap, out_bf16, M, n_heads, db_stride, db_off, has_lb, lb,
+        write_state, write_snap, 5, (global const uint*)0);
+}
+
+// Topological batch of up to 16 rows, with a circular snapshot per node.
+__attribute__((reqd_work_group_size(32, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(NC_SG)))
+kernel void nc_gdp_recur_tree_bf16(
+    global const ushort* restrict qkv_conv,  // [M, Q_dim + K_dim + V_dim] BF16
+    global const ushort* restrict db_raw,    // [M, db_stride] BF16 (decay(H) | beta(3*H) at col db_off)
+    global const ushort* restrict a_log,     // [n_heads] BF16
+    global const ushort* restrict dt_bias,   // [n_heads] BF16
+    global float*        restrict S_state,   // [n_heads, 64, 128] FP32
+    global float*        restrict S_snap,    // [M, n_heads, 64, 128] FP32 (when write_snap!=0, else aliases S_state)
+    global ushort*       restrict out_bf16,  // [M, n_heads, 64] BF16
+    const int M, const int n_heads, const int db_stride, const int db_off,
+    const int has_lb, const float lb, const int first, const int capacity, global const uint* restrict ancestors
+) {
+    nc_gdp_recur_h3_bf16_impl(qkv_conv, db_raw, a_log, dt_bias, S_state, S_snap, out_bf16, M, n_heads, db_stride, db_off, has_lb, lb,
+        0, first + 1, capacity, ancestors);
 }
 
 // Multi-slot register-resident Gated DeltaProduct recurrence (dk=128, dv=64, H=3) for ONE token per row.
