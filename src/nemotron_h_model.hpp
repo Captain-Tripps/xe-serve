@@ -160,13 +160,15 @@ public:
 private:
     friend class NemotronHDFlashDrafter;
     friend struct NemotronHPrefixAccess;
-    ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_moe_pre_ = nullptr, mod_i8_ = nullptr, mod_i8_pre_ = nullptr;
+    ze_module_handle_t mod_xe2_ = nullptr, mod_moe_ = nullptr, mod_moe_pre_ = nullptr, mod_i8_ = nullptr, mod_i8_pre_ = nullptr,
+                       mod_hf128_ = nullptr;
     ze_kernel_handle_t k_embed_ = nullptr, k_rmsnorm_ = nullptr, k_add_rmsnorm_ = nullptr, k_fwht_ = nullptr,
                        k_i8_ = nullptr, k_conv_ = nullptr, k_ssm_ = nullptr, k_gnorm_ = nullptr, k_relu2_ = nullptr,
                        k_router_ = nullptr, k_up_ = nullptr, k_down_ = nullptr, k_qkv_store_ = nullptr, k_attn_ = nullptr,
                        k_attn_s2_ = nullptr, k_gemv_f32_ = nullptr, k_argmax_s1_ = nullptr, k_argmax_s2_ = nullptr,
                        k_topk_s1_ = nullptr, k_topk_s2_ = nullptr, k_conv_chunk_ = nullptr, k_conv_state_ = nullptr,
                        k_ssm_chunk_ = nullptr, k_ssm_rows128_ = nullptr, k_attn_pre_ = nullptr, k_i8_pre_ = nullptr,
+                       k_i8_w8a8_pre_ = nullptr, k_fwht128_actq_ = nullptr,
                        k_bucket_hist_ = nullptr,
                        k_bucket_scatter_ = nullptr, k_up_tile_ = nullptr, k_down_tile_ = nullptr, k_moe_reduce_ = nullptr,
                        k_mass_s1_ = nullptr, k_mass_s2_ = nullptr;
@@ -187,6 +189,7 @@ private:
     void* lm_head_ = nullptr;      // BF16 [V, H] (xebit4_mixed); nullptr for Exl3Mul1
     Q4Exl3Part lm_x3_;             // Exl3Mul1: native mul1 lm_head (FP32 logits)
     bool exl3_ = false;            // cfg_.quant == Exl3Mul1
+    bool prefill_w8a8_ = true;      // prompt int8_had128 rows use native INT8 DPAS unless XE_NO_NH_W8A8_PREFILL is set
     int zx_n_ = 0;                 // row width of in_proj's output rows: mamba_in_proj_n, or its 128-padded EXL3 width
     std::map<int, void*> signs_;  // Hadamard-128 sign vector per rotated input width K
     void* zero_inv_freq_ = nullptr;  // [head_dim / 2] zeros: the RoPE store with angle 0 is an exact copy (no RoPE)
@@ -199,6 +202,8 @@ private:
     void* d_hidden_ = nullptr;
     void* d_norm_ = nullptr;
     void* d_xr_ = nullptr;
+    void* d_xi8_ = nullptr;
+    void* d_sx_ = nullptr;
     void* d_zx_ = nullptr;
     void* d_conv_ = nullptr;
     void* d_y_ = nullptr;
@@ -333,7 +338,9 @@ private:
     // are in h_slot_out_ after a sync (the graph path syncs itself).
     void run_slot_rows(int n, const SlotRun* runs, int n_runs, bool head);
     void i8(const I8Linear& lin, void* x, void* y);
+    bool use_w8a8_pre(const I8Linear& lin, int M) const;
     void i8_rows(const I8Linear& lin, void* x, void* y, int M);
+    void i8_rows_unrotated(const I8Linear& lin, void* x, void* signs, void* rot, void* y, int M);
     void fwht(void* x, void* signs, void* y, int K, int rows);
     // Mamba-2 chunk kernels over M rows in token order; the one call site of each kernel's launch ABI.
     // GPU top-k / top-64 + softmax mass of one FP32 logits row (d_logits_ or a verify row); one launch site each.
