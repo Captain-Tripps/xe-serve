@@ -416,6 +416,23 @@ static void test_warm_start() {
         MoeResidency r2(L, E, 200, W, true);
         CHECK(throws_with([&] { const int32_t dup[] = {5, 6, 5}; r2.warm_start(dup, mc); }, "duplicate"));
     }
+    // warm start puts hottest keys in lowest physical slots and refill=true refills freed tail slots only.
+    {
+        const int S = 64 + 32 + 64 + 64;
+        MoeResidency r(L, E, S, W, true);
+        uint64_t min_clock = 0;
+        const auto first = r.warm_start(ranked, min_clock);
+        CHECK(!first.empty() && first.back().key == ranked[0] && first.back().slot == 0);
+        CHECK(first.front().slot == (int)first.size() - 1);
+        const int shrunk = (int)first.size() - 16;
+        (void)r.set_active_slots(shrunk);
+        r.set_active_slots(S);
+        uint64_t rw_clock = min_clock + 10;
+        const auto refilled = r.warm_start(ranked, rw_clock, /*refill=*/true);
+        CHECK(refilled.size() == 16 && rw_clock == min_clock + 10);
+        for (const auto& ld : refilled) CHECK(ld.slot >= shrunk && ld.slot < shrunk + 16);
+        r.check_invariants();
+    }
     std::puts("warm start: hottest S-F keys resident at token 0, coldest warm key evicted first, used keys outlive warm ones");
 }
 
