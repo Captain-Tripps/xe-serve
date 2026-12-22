@@ -4,6 +4,7 @@
 #include <span>
 #include "muse_glimmer_model.hpp"
 #include "muse_dflash_l2_head.hpp"
+#include "muse_swa_dma.hpp"
 #include "env_flag.hpp"
 #include "exl3_dense_dec_sk.hpp"
 #include "llama_inkling2_exl3_helpers.hpp"
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -952,7 +954,7 @@ struct MuseGlimmerModel::Impl {
         int max_blocks = 0;
         size_t max_swa_snaps = 8;
         uint64_t model_hash = 0;
-        uint64_t swa_snap_bytes = 0;
+        std::atomic<uint64_t> swa_snap_bytes{0};
         std::unique_ptr<core::PagedKvTable<L0Backend>> table;
         void* d_tbl = nullptr;
         uint64_t* h_tbl = nullptr;
@@ -3654,8 +3656,7 @@ void MuseGlimmerModel::zc_release_slot(int slot) {
 }
 
 uint64_t MuseGlimmerModel::zc_cache_bytes() const {
-    if (!impl_->zc || !impl_->zc->table) return 0;
-    return impl_->zc->table->stats().live_vram_bytes + impl_->zc->swa_snap_bytes;
+    return impl_->zc ? impl_->zc->swa_snap_bytes.load(std::memory_order_relaxed) : 0;
 }
 
 void MuseGlimmerModel::zc_log_stats(const char* tag) const {
@@ -3672,7 +3673,7 @@ void MuseGlimmerModel::zc_log_stats(const char* tag) const {
                  (unsigned long long)s.zc_attach_blocks, (unsigned long long)s.zc_attach_calls,
                  (unsigned long long)s.cow_detaches, s.cow_bytes_copied / 1048576.0,
                  s.cached_entries, (unsigned long long)s.evictions,
-                 impl_->zc->swa_snaps.size(), impl_->zc->swa_snap_bytes / 1048576.0);
+                 impl_->zc->swa_snaps.size(), impl_->zc->swa_snap_bytes.load(std::memory_order_relaxed) / 1048576.0);
 }
 
 void MuseGlimmerModel::zc_publish_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int full_end_tokens) {
@@ -3703,7 +3704,7 @@ void MuseGlimmerModel::zc_publish_prefix(int slot, const std::vector<int32_t>& p
         const auto old_k = zc.swa_lru.front();
         zc.swa_lru.pop_front();
         if (auto oit = zc.swa_snaps.find(old_k); oit != zc.swa_snaps.end()) {
-            zc.swa_snap_bytes -= oit->second.bytes();
+            zc.swa_snap_bytes.fetch_sub(oit->second.bytes(), std::memory_order_relaxed);
             zc.swa_snaps.erase(oit);
         }
     }
@@ -3714,31 +3715,12 @@ void MuseGlimmerModel::zc_publish_prefix(int slot, const std::vector<int32_t>& p
     Impl::MuseZcKvState::SwaSnap snap;
     snap.full_end = full_end;
     snap.valid_rows = swa_valid;
-    {
-        L0Runtime::DmaUnwindGuard guard(*rt_);
-        for (const auto& lw : d.layers) {
-            if (lw.is_global) continue;
-            Impl::MuseZcKvState::SwaLayerBuf lb;
-            lb.k.resize((size_t)swa_valid * swa_row_b);
-            lb.v.resize((size_t)swa_valid * swa_row_b);
-            int done = 0;
-            while (done < swa_valid) {
-                const int rslot = (swa_start + done) % lw.ring_cap;
-                const int seg = std::min(swa_valid - done, lw.ring_cap - rslot);
-                const size_t seg_b = (size_t)seg * swa_row_b;
-                const size_t kv_off_b = ((size_t)slot * lw.kv_slot_elems + (size_t)rslot * (size_t)d.hkv_local * (size_t)cfg_.head_dim) * sizeof(uint16_t);
-                rt_->d2h(lb.k.data() + (size_t)done * swa_row_b, static_cast<const uint8_t*>(lw.k_cache) + kv_off_b, seg_b);
-                rt_->d2h(lb.v.data() + (size_t)done * swa_row_b, static_cast<const uint8_t*>(lw.v_cache) + kv_off_b, seg_b);
-                done += seg;
-            }
-            snap.layers.push_back(std::move(lb));
-        }
-        rt_->sync();
-    }
-    zc.swa_snap_bytes += snap.bytes();
+    xe2::muse_capture_swa(*rt_, d.layers, snap.layers, slot, swa_start, swa_valid, swa_row_b);
+    const uint64_t snap_bytes = snap.bytes();
     zc.swa_lru.push_back(snap_key);
     snap.lru_it = std::prev(zc.swa_lru.end());
     zc.swa_snaps.emplace(snap_key, std::move(snap));
+    zc.swa_snap_bytes.fetch_add(snap_bytes, std::memory_order_relaxed);
     zc_log_stats("publish");
 }
 

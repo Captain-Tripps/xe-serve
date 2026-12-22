@@ -56,6 +56,7 @@
 #include "propose_finish_pool.hpp"
 #include "qwen4_suffix_cascade.hpp"
 #include "sampler.hpp"
+#include "slot_step_batch.hpp"
 #include "spin_wait.hpp"
 #include "checkpoint_inspect.hpp"
 #include "xecores_bench.hpp"
@@ -4573,9 +4574,13 @@ private:
                     std::shared_ptr<const xe2::Q4PrefixEntry> snap;
                     int snap_len = 0;
                     if (pc_on) {
-                        snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, want_dflash,
-                                                        xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens),
-                                                        job->vision.keys, engine_.gdn_state_dtype());
+                        const bool paged_kv = xe2::q4_engine_paged_kv(engine_);
+                        if (!xe2::q4_paged_skip_snapshot_lookup(paged_kv, want_mtp)) {
+                            snap = prefix_cache_->find_best(job->req.prompt_ids, want_mtp, want_dflash,
+                                                            xe2::q4_request_split(job->req.prompt_ids, job->req.system_prefix_tokens),
+                                                            job->vision.keys, engine_.gdn_state_dtype());
+                            if (snap && !xe2::q4_paged_snapshot_hit_allowed(paged_kv, *snap)) snap.reset();
+                        }
                         if (snap) snap_len = (int)snap->tokens.size();
                     }
 
@@ -5623,8 +5628,13 @@ static int run_qwen4_session(EngineT& engine,
     const bool pc_on = (prefix_cache != nullptr && prefix_cache->enabled() && dump_logits_path.empty());
     if (pc_on) {
         int live_len = live_state ? live_state->match_strict_prefix(prompt, use_mtp_early, false, image_keys, engine.gdn_state_dtype()) : 0;
-        auto snap = prefix_cache->find_best(prompt, use_mtp_early, false,
-                                            xe2::q4_request_split(prompt, system_prefix_tokens), image_keys, engine.gdn_state_dtype());
+        const bool paged_kv = xe2::q4_engine_paged_kv(engine);
+        std::shared_ptr<const xe2::Q4PrefixEntry> snap;
+        if (!xe2::q4_paged_skip_snapshot_lookup(paged_kv, use_mtp_early)) {
+            snap = prefix_cache->find_best(prompt, use_mtp_early, false,
+                                           xe2::q4_request_split(prompt, system_prefix_tokens), image_keys, engine.gdn_state_dtype());
+            if (snap && !xe2::q4_paged_snapshot_hit_allowed(paged_kv, *snap)) snap.reset();
+        }
         if (!live_len && !snap && io.stats) {
             prefix_cache->diagnose_miss(prompt, use_mtp_early, false,
                                         xe2::q4_request_split(prompt, system_prefix_tokens),
@@ -7791,48 +7801,33 @@ private:
         bool done = false;
     };
     void run_step_locked(std::unique_lock<std::mutex>& lk) {
-        stepping_ = engine_busy_ = true;
-        std::vector<StepReq*> reqs;
-        const size_t take = std::min(pending_.size(), (size_t)max_slots_);
-        reqs.assign(pending_.begin(), pending_.begin() + (long)take);
-        pending_.erase(pending_.begin(), pending_.begin() + (long)take);
-        lk.unlock();
-
-        std::vector<xe2::DsSlotStep> steps;
-        steps.reserve(reqs.size());
-        bool need_logits = false;
-        for (const auto* r : reqs) {
-            steps.push_back({r->slot, r->token, r->pos});
-            need_logits = need_logits || r->want_logits;
-        }
-        std::vector<int32_t> out_toks;
-        std::vector<float> batch_logits;
-        std::exception_ptr error;
-        try {
+        xe2::run_slot_step_batch(pending_, lk, engine_busy_, stepping_, cv_, [&](const std::vector<StepReq*>& reqs) {
+            std::vector<xe2::DsSlotStep> steps;
+            steps.reserve(reqs.size());
+            bool need_logits = false;
+            for (const auto* r : reqs) {
+                steps.push_back({r->slot, r->token, r->pos});
+                need_logits = need_logits || r->want_logits;
+            }
+            std::vector<int32_t> out_toks;
+            std::vector<float> batch_logits;
             out_toks = pipe_.forward_slots(steps, need_logits ? &batch_logits : nullptr);
             if (out_toks.size() != reqs.size()) {
                 throw std::logic_error("deepseek_v41: forward_slots returned wrong token count");
             }
-        } catch (...) {
-            error = std::current_exception();
-        }
-        const int vocab = pipe_.config().vocab;
-        lk.lock();
-        for (size_t i = 0; i < reqs.size(); ++i) {
-            auto* r = reqs[i];
-            if (error) {
-                r->error = error;
-            } else {
+            const int vocab = pipe_.config().vocab;
+            if (need_logits && batch_logits.size() != reqs.size() * (size_t)vocab) {
+                throw std::logic_error("deepseek_v41: forward_slots returned wrong logits size");
+            }
+            for (size_t i = 0; i < reqs.size(); ++i) {
+                auto* r = reqs[i];
                 r->out_tok = out_toks[i];
                 if (r->want_logits && r->logits_out) {
                     const float* src = batch_logits.data() + i * (size_t)vocab;
                     r->logits_out->assign(src, src + vocab);
                 }
             }
-            r->done = true;
-        }
-        stepping_ = engine_busy_ = false;
-        cv_.notify_all();
+        });
     }
     bool free_slot_locked() const {
         for (const auto& s : slots_) if (!s->busy) return true;

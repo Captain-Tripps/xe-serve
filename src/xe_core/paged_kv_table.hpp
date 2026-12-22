@@ -140,27 +140,47 @@ public:
         const size_t b0 = static_cast<size_t>(start_pos) >> block_shift_;
         const size_t b1 = static_cast<size_t>(end_pos - 1) >> block_shift_;
         const size_t lb = geom_.layer_block_bytes, n_lay = static_cast<size_t>(geom_.num_layers);
+        for (size_t b = b0; b <= b1; ++b) attach_scratch_[b] = -1;
         bool did_copy = false;
-        for (size_t b = b0; b <= b1; ++b) {
-            const int32_t old_pid = tbl[b];
-            if (phys_[static_cast<size_t>(old_pid)].refcount <= 1u) continue;
-            const int32_t new_pid = alloc_phys();
-            void* const* src = phys_ptrs_.data() + static_cast<size_t>(old_pid) * n_lay;
-            void** dst = phys_ptrs_.data() + static_cast<size_t>(new_pid) * n_lay;
-            try {
+        try {
+            for (size_t b = b0; b <= b1; ++b) {
+                const int32_t old_pid = tbl[b];
+                if (phys_[static_cast<size_t>(old_pid)].refcount <= 1u) continue;
+                const int32_t new_pid = alloc_phys();
+                attach_scratch_[b] = new_pid;
+                void* const* src = phys_ptrs_.data() + static_cast<size_t>(old_pid) * n_lay;
+                void** dst = phys_ptrs_.data() + static_cast<size_t>(new_pid) * n_lay;
                 for (size_t l = 0; l < n_lay; ++l) backend_.d2d(dst[l], src[l], lb);
-            } catch (...) {
-                free_ids_.push_back(new_pid);
-                throw;
+                did_copy = true;
             }
+            if (did_copy) backend_.sync();
+        } catch (...) {
+            bool drained = false;
+            try {
+                backend_.sync();
+                drained = true;
+            } catch (...) {
+            }
+            if (drained) {
+                for (size_t b = b0; b <= b1; ++b) {
+                    if (attach_scratch_[b] >= 0) free_ids_.push_back(attach_scratch_[b]);
+                }
+            }
+            for (size_t b = b0; b <= b1; ++b) attach_scratch_[b] = -1;
+            throw;
+        }
+        for (size_t b = b0; b <= b1; ++b) {
+            const int32_t new_pid = attach_scratch_[b];
+            attach_scratch_[b] = -1;
+            if (new_pid < 0) continue;
+            const int32_t old_pid = tbl[b];
             add_slot_ref(new_pid);
             tbl[b] = new_pid;
             drop_slot_ref(old_pid);
             ++cow_detaches_;
             cow_bytes_copied_ += geom_.bundle_bytes();
-            did_copy = changed = true;
+            changed = true;
         }
-        if (did_copy) backend_.sync();
         if (changed) slot_dirty_[static_cast<size_t>(slot_id)] = 1u;
         return changed;
     }
@@ -343,7 +363,12 @@ private:
         size_t& len = slot_len_[static_cast<size_t>(slot_id)];
         if (len >= need) return false;
         int32_t* tbl = slot_row(slot_id);
-        while (len < need) { const int32_t pid = alloc_phys(); tbl[len++] = pid; add_slot_ref(pid); }
+        while (len < need) {
+            const int32_t pid = alloc_phys();
+            tbl[len++] = pid;
+            add_slot_ref(pid);
+            slot_dirty_[static_cast<size_t>(slot_id)] = 1u;
+        }
         return true;
     }
     void add_slot_ref(int32_t pid) noexcept {

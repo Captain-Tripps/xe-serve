@@ -65,6 +65,8 @@ SUITES = [
     cpp("test_dflash_ext_cpu"),
     cpp("test_dflash_suffix_cascade_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_dspine_b16_cpu"),
+    cpp("test_slot_step_batch_cpu", flags=PTHREAD),
+    cpp("test_muse_swa_dma_cpu"),
     cpp("test_dflash_vocab_map_cpu"),
     cpp("test_dflash_w4_cpu"),
     cpp("test_eos_ids_cpu"),
@@ -249,7 +251,7 @@ SUITES = [
     cpp("test_llama_kv_i8_cpu"),
     cpp("test_llama_m9_cpu"),
     cpp("test_gemma4_prefix_cache_cpu"),
-    cpp("test_lineage_prefix_cache_cpu"),
+    cpp("test_lineage_prefix_cache_cpu", flags=PTHREAD),
     cpp("test_xe_core_cpu"),
     cpp("test_xe_core_phase1_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_xe_core_concepts_cpu"),
@@ -333,6 +335,7 @@ SUITES = [
     py("test_xe_exl3_allocate"),
     py("test_xe_moe_profile_xeh1"),
     py("test_xe_release_bench"),
+    py("test_install_pack_pin"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_build_muse_vocab_map"),  # Muse XeDraft-v2 static+ring vocab-map builder
     py("test_collapse_qwen4_moe_lora"),
@@ -355,6 +358,7 @@ SUITES = [
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
 # means the suite is broken today and the gap is open; the runner prints those lines on every run.
 EXCLUDED = {
+    "test_muse_prefix_gpu": "needs an Intel GPU, matching kernels and a Muse checkpoint for cold and seeded token traces",
     "test_qwen4_hc_grouped_gpu": "needs an Intel GPU and compiled kernel modules",
     "test_i8_m4_gpu": "needs a GPU and the four-row Qwen4 INT8 kernels",
     "test_qwen4_router_m4_gpu": "needs a GPU (four-row fused MoE router)",
