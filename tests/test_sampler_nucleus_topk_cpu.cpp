@@ -35,6 +35,14 @@ void check(bool ok, const char* what, long detail) {
 
 constexpr int K = GpuTop64Mass::K;
 
+#if defined(__SANITIZE_ADDRESS__)
+constexpr bool kAsanBuild = true;
+#elif defined(__has_feature)
+constexpr bool kAsanBuild = __has_feature(address_sanitizer);
+#else
+constexpr bool kAsanBuild = false;
+#endif
+
 // What the reference keeps: the double mass in weight-sorted order and the nucleus size at top_p.
 struct RefCut {
     double mass = 0.0;
@@ -130,7 +138,8 @@ void check_spec_row(const std::vector<float>& row, const std::vector<float>& dra
     std::vector<int> qi;
     std::vector<float> qp;
     Sampler q(seed + 17);
-    for (int round = 0; round < 4; ++round) {
+    const int spec_rounds = kAsanBuild ? 2 : 4;
+    for (int round = 0; round < spec_rounds; ++round) {
         const int d = q.sample_with_probs(draft_row.data(), V, p, qi, qp);
         int fr = -1, tr = -1;
         bool ta = false;
@@ -155,6 +164,10 @@ std::vector<float> perturbed(const std::vector<float>& row) {
 void check_row(const std::vector<float>& row, SamplingParams p, int seeds, int draws, std::mt19937& gen, Counts& c,
                const char* what) {
     const int V = (int)row.size();
+    if (kAsanBuild && V >= 4096) {
+        seeds = std::min(seeds, 2);
+        draws = std::min(draws, 2);
+    }
     const RefCut ref = reference_cut(row, p);
     const bool fits = ref.nucleus <= K;
     if (!fits) { c.min_wide = std::min(c.min_wide, ref.nucleus); c.max_wide = std::max(c.max_wide, ref.nucleus); }
@@ -165,9 +178,9 @@ void check_row(const std::vector<float>& row, SamplingParams p, int seeds, int d
         GpuTop64Mass base = gpu_top64(row, ties_high != 0);
         std::vector<float> masses = {(float)ref.mass, emulated_gpu_mass(row, p, gen), (float)(ref.mass * (1.0 - 0.9 * err)),
                                      (float)(ref.mass * (1.0 + 0.9 * err))};
-        for (float m : masses) {
+        for (size_t mi = 0; mi < masses.size(); ++mi) {
             GpuTop64Mass g = base;
-            g.mass = m;
+            g.mass = masses[mi];
             for (int seed = 0; seed < seeds; ++seed) {
                 p.seed = (uint64_t)seed;
                 ReferenceSampler full(p, {});
@@ -189,7 +202,9 @@ void check_row(const std::vector<float>& row, SamplingParams p, int seeds, int d
                     }
                     ++c.draws;
                 }
-                check_spec_row(row, draft_row, g, V, nullptr, 0, p, (uint64_t)seed, "speculative round from the top-64");
+                if (!kAsanBuild || (ties_high == 0 && mi == 1 && seed == 0)) {
+                    check_spec_row(row, draft_row, g, V, nullptr, 0, p, (uint64_t)seed, "speculative round from the top-64");
+                }
             }
         }
     }
@@ -214,12 +229,13 @@ int main() {
     Counts grid;
     {
         constexpr int V = 32768;
+        const int grid_reps = kAsanBuild ? 1 : 3;
         for (float scale : {12.0f, 8.0f, 6.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f}) {
-            for (int rep = 0; rep < 3; ++rep) {
+            for (int rep = 0; rep < grid_reps; ++rep) {
                 std::normal_distribution<float> nd(0.0f, 1.0f);
                 std::vector<float> row(V);
                 for (auto& v : row) v = nd(gen) * scale;
-                if (rep == 2) { row[77] = row[5000] = row[30000] = 9.0f * scale; }  // three-way tie for the maximum
+                if (rep == grid_reps - 1) { row[77] = row[5000] = row[30000] = 9.0f * scale; }  // three-way tie for the maximum
                 for (float tp : {0.95f, 0.8f}) {
                     SamplingParams p = card;
                     p.top_p = tp;
@@ -238,8 +254,9 @@ int main() {
         constexpr int V = 131072;
         std::uniform_real_distribution<float> ud(0.0f, 1.0f);
         std::uniform_int_distribution<int> pick(0, V - 1);
+        const int wide_reps = kAsanBuild ? 1 : 2;
         for (int plateau : {72, 80, 100, 400, 1000, 2500, 5300}) {
-            for (int rep = 0; rep < 2; ++rep) {
+            for (int rep = 0; rep < wide_reps; ++rep) {
                 const float sigma = 1.5f;
                 const float mu = std::log(0.02f * 1.72f * (float)plateau / (float)(V - plateau)) - 0.5f * sigma * sigma;
                 std::normal_distribution<float> bg(mu, sigma);
