@@ -4010,6 +4010,11 @@ void Tokenizer::render_chat_spans(const std::string& model_family, const std::ve
                 sp(" to=");
             } else if (!thinking && opt.tools_json.empty() && opt.tool_choice_mode != "required") {
                 sp(" to=user<|message|>");
+            } else if (!thinking) {
+                // Thinking off with tools: a to=user route would end the turn and lose tool calls,
+                // so close an empty reasoning block instead — the model continues the turn
+                // (to=commentary / to=tool / to=user) without spending to=self tokens.
+                sp(" to=self<|message|><|eom|>");
             }
         }
         return;
