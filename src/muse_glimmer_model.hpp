@@ -111,6 +111,15 @@ public:
     int slot_pos(int slot) const;
     void reset_slot_kv(int slot);
 
+    // Zero-copy shared-prefix paged global KV (opt-in XE_MUSE_KV_ZEROCOPY=1).
+    bool kv_zc_enabled() const;
+    size_t zc_try_attach_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int sys_prefix_tokens = 0);
+    void zc_publish_prefix(int slot, const std::vector<int32_t>& prompt_tokens, int full_end_tokens);
+    void zc_prepare_slot_write(int slot, int start_pos, int end_pos);
+    void zc_release_slot(int slot);
+    uint64_t zc_cache_bytes() const;
+    void zc_log_stats(const char* tag) const;
+
     // Core execution entry points
     int forward(const std::vector<int32_t>& tokens, int start_pos, std::vector<float>* logits,
                 bool all_logits = false, bool skip_logits = false,

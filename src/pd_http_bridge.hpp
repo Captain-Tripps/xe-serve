@@ -10,6 +10,7 @@
 // Fail-closed: verifies X-Xe-PD-Key (constant-time), model_hash32, kv_layout, kv_dtype,
 // gdn_state_dtype, request_id, slot_epoch, per-frame CRC32C, and PrefillDone canonical
 // SHA-256 BEFORE invoking sink.on_commit or returning ok == true.
+#include "adaptive_wait.hpp"
 #include "proto_common.hpp"
 #include "pd_http_io.hpp"
 #include "qwen4_pd_scatter.hpp"
@@ -367,7 +368,10 @@ public:
     bool running() const noexcept { return running_.load(std::memory_order_acquire); }
     uint64_t accepted_connections() const noexcept { return accepted_connections_.load(std::memory_order_acquire); }
     // Async-signal-safe stop trigger; call stop() outside signal context to join worker threads.
-    void request_stop() noexcept { stopping_.store(true, std::memory_order_release); }
+    void request_stop() noexcept {
+        stopping_.store(true, std::memory_order_release);
+        wake_fd_.signal();
+    }
 
     bool start(std::string& err) {
         if (running_.load(std::memory_order_acquire)) { err = "server already running"; return false; }
@@ -402,6 +406,7 @@ public:
 
     void stop() {
         stopping_.store(true, std::memory_order_release);
+        wake_fd_.signal();
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (listen_fd_ >= 0) ::shutdown(listen_fd_, SHUT_RDWR);
@@ -415,6 +420,7 @@ public:
             if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
         }
         for (auto& w : workers) if (w && w->th.joinable()) w->th.join();
+        wake_fd_.drain();
         running_.store(false, std::memory_order_release);
     }
 
@@ -423,6 +429,14 @@ private:
         std::thread th;
         std::atomic<bool> done{false};
     };
+
+    // Admission-time reap: refuse to scan or admit once stop was requested, so a connection
+    // accepted concurrently with shutdown is closed instead of being assigned a worker.
+    bool reap_for_admission_locked(std::vector<std::unique_ptr<WorkerSlot>>& out) {
+        if (stopping_.load(std::memory_order_acquire)) return false;
+        reap_finished_workers_locked(out);
+        return true;
+    }
 
     void reap_finished_workers_locked(std::vector<std::unique_ptr<WorkerSlot>>& out) {
         for (auto it = workers_.begin(); it != workers_.end();) {
@@ -447,15 +461,18 @@ private:
             for (auto& w : reaped) if (w && w->th.joinable()) w->th.join();
             reaped.clear();
             if (lfd < 0) break;
-            struct pollfd pfd{lfd, POLLIN, 0};
-            if (::poll(&pfd, 1, 50) <= 0 || !(pfd.revents & POLLIN)) continue;
+            struct pollfd pfds[2] = {{lfd, POLLIN, 0}, {wake_fd_.fd(), POLLIN, 0}};
+            const nfds_t nfds = wake_fd_.valid() ? 2u : 1u;
+            const int poll_ms = wake_fd_.valid() ? -1 : 50;
+            const int pr = ::poll(pfds, nfds, poll_ms);
+            if (wake_fd_.valid() && (pfds[1].revents & POLLIN)) wake_fd_.drain();
+            if (pr <= 0 || !(pfds[0].revents & POLLIN)) continue;
             const int cfd = ::accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
             if (cfd < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
             accepted_connections_.fetch_add(1, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                reap_finished_workers_locked(reaped);
-                if (stopping_.load(std::memory_order_acquire)) { ::close(cfd); break; }
+                if (!reap_for_admission_locked(reaped)) { ::close(cfd); break; }
                 if (active_workers_ >= cfg_.max_concurrent_workers) {
                     detail::set_sock_timeouts(cfd, 1000);
                     (void)detail::send_http_error(cfd, 503, "Service Unavailable", "PD worker saturated");
@@ -469,6 +486,7 @@ private:
                         slot->th = std::thread([this, cfd, raw_slot] {
                             handle_client(cfd);
                             raw_slot->done.store(true, std::memory_order_release);
+                            wake_fd_.signal();
                         });
                         workers_.push_back(std::move(slot));
                     } catch (...) {
@@ -562,6 +580,7 @@ private:
     std::atomic<bool> stopping_{false}, running_{false};
     std::atomic<uint16_t> bound_port_{0};
     std::atomic<uint64_t> accepted_connections_{0};
+    WakeEventFd wake_fd_;
     std::mutex mu_;
     int listen_fd_ = -1;
     uint32_t active_workers_ = 0;

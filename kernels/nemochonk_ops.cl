@@ -163,6 +163,31 @@ inline uint4 nc_e2m1_u32_to_bf16x8_fast(uint v, uint e8) {
                    (u6 >> 16) | (u7 & 0xFFFF0000u));
 }
 
+// Fast exact-to-BF16 unpack of 32 MXFP4 E2M1 nibbles * 2^(ea-127) directly into SLM using hardware FP16->FP32
+// conversion and a hoisted UE8M0 exponent scale (exact for ea in [0, 240], including ea=0 -> 2^-113 normal FP32).
+inline void nc_deq32_f16_to_slm(uint4 qa, uint ea, local uint* d0, local uint* d1) {
+    if (ea <= 240u) {
+        const float sc = as_float((ea + 14u) << 23);
+        #define NC_DEQ8_F16(Q, D, OFF) { \
+            float8 f_ = nc_e2m1_u32_to_f8(Q) * sc; \
+            (D)[((OFF) + 0) * 16] = (as_uint(f_.s0) >> 16) | (as_uint(f_.s1) & 0xFFFF0000u); \
+            (D)[((OFF) + 1) * 16] = (as_uint(f_.s2) >> 16) | (as_uint(f_.s3) & 0xFFFF0000u); \
+            (D)[((OFF) + 2) * 16] = (as_uint(f_.s4) >> 16) | (as_uint(f_.s5) & 0xFFFF0000u); \
+            (D)[((OFF) + 3) * 16] = (as_uint(f_.s6) >> 16) | (as_uint(f_.s7) & 0xFFFF0000u); \
+        }
+        NC_DEQ8_F16(qa.x, d0, 0);
+        NC_DEQ8_F16(qa.y, d0, 4);
+        NC_DEQ8_F16(qa.z, d1, 0);
+        NC_DEQ8_F16(qa.w, d1, 4);
+        #undef NC_DEQ8_F16
+    } else {
+        { const uint4 u = nc_e2m1_u32_to_bf16x8_fast(qa.x, ea); d0[0*16] = u.x; d0[1*16] = u.y; d0[2*16] = u.z; d0[3*16] = u.w; }
+        { const uint4 u = nc_e2m1_u32_to_bf16x8_fast(qa.y, ea); d0[4*16] = u.x; d0[5*16] = u.y; d0[6*16] = u.z; d0[7*16] = u.w; }
+        { const uint4 u = nc_e2m1_u32_to_bf16x8_fast(qa.z, ea); d1[0*16] = u.x; d1[1*16] = u.y; d1[2*16] = u.z; d1[3*16] = u.w; }
+        { const uint4 u = nc_e2m1_u32_to_bf16x8_fast(qa.w, ea); d1[4*16] = u.x; d1[5*16] = u.y; d1[6*16] = u.z; d1[7*16] = u.w; }
+    }
+}
+
 // Exact 2 * E2M1 nibble -> signed int8 byte in {-12,-8,-6,-4,-3,-2,-1,0,+1,+2,+3,+4,+6,+8,+12} (ZERO quant error!).
 // Carry-free 4-lane SWAR: nibbles in bits [3:0], [11:8], [19:16], [27:24] -> signed int8 bytes.
 inline uint nc_e2m1_swar4_to_i8x4(uint nib) {
@@ -197,11 +222,11 @@ inline uint2 nc_e2m1_u32_to_i8x8(uint v) {
     return (uint2)(lo, hi);
 }
 
-// Fast exact-to-BF16 clamped ReLU^2: skips all v <= 0 (50%+ of activations) and uses 1-op hardware exp2 for tanh(z>0)!
+// Branchless exact-to-BF16 clamped ReLU^2: avoids SIMD16 branch divergence so Xe2 overlaps native_exp2/native_recip
+// across unrolled epilogue lanes. Clamping z <= 9.0f keeps exp2 finite (~6.6e7 -> exact-to-BF16 1.0f); fmax(NaN,0)=0.
 inline ushort nc_clamped_relu2_fast(float v, float clamp_scale, float inv_clamp_scale) {
-    if (v <= 0.0f) return (ushort)0;
-    const float z = v * inv_clamp_scale;
-    const float t = (z >= 9.0f) ? 1.0f : (1.0f - 2.0f * native_recip(native_exp2(2.8853900818f * z) + 1.0f));
+    const float z = fmin(fmax(v, 0.0f) * inv_clamp_scale, 9.0f);
+    const float t = 1.0f - 2.0f * native_recip(native_exp2(2.8853900818f * z) + 1.0f);
     const float c = nc_bfr(clamp_scale * t);
     return nc_f2bf(c * c);
 }
@@ -3887,9 +3912,10 @@ kernel void nc_mxfp4_moe_w2_small_grouped(
 // * u_sorted[p0..p0+np-1, K_lat] is 100% contiguous (64B-aligned) -> hardware 2D block read for A!
 // * All 128 threads cooperatively load 128 rows x 64B (128 K = 4 blocks = 1 FULL 64B cache line/row!) into 8.5 KiB
 //   bank-conflict-free transposed SLM W_raw[16][128] + S_raw[4][128] -> ONLY 1 barrier per 128 K!
-// High-Occupancy 16-SG (Local=256) 16.4 KiB-SLM 128M x 128N XMX Grouped MXFP4 GEMM Core!
-// * 256 threads = 128 output rows x 2 K=32 blocks -> ONLY 1 uint4/thread (2x less dequant ALU, 32B coalesced/row)!
-// * 8x SLM weight reuse across 8 sg_m subgroups (16M x 64N/SG = ONLY 8 float8 accs -> 0 B spill!), 1.0x weight reads at np=80!
+// High-Occupancy 16-SG (Local=256) Double-Buffered 32.9 KiB-SLM 128M x 128N XMX Grouped MXFP4 GEMM Core!
+// * 256 threads = 128 output rows x 2 K=32 blocks -> overlaps kb+2 global load + FP16->FP32 hoisted-scale dequant with XMX DPAS!
+// * 8x SLM weight reuse across 8 sg_m subgroups (16M x 64N/SG = ONLY 8 float8 accs -> 0 B spill!), 1 barrier per K=64!
+// Requires K_IN >= 64 and K_IN % 64 == 0.
 #define NC_MOE_XMX_64X128_BODY(A_BASE, W_U8, W_SC, N_OUT, K_IN) \
     const int tid = (int)get_local_id(0); \
     const int sg = (int)get_sub_group_id(); \
@@ -3907,7 +3933,7 @@ kernel void nc_mxfp4_moe_w2_small_grouped(
     const int a_pitch = (K_IN) * 2; \
     global const uchar* w_base = (W_U8) + (size_t)slot * (size_t)(N_OUT) * (size_t)K2; \
     global const uchar* s_base = (W_SC) + (size_t)slot * (size_t)(N_OUT) * (size_t)K32; \
-    local uint W_bf16[4 * 1028] __attribute__((aligned(64))); \
+    local uint W_bf16[2][4 * 1028] __attribute__((aligned(64))); \
     float8 f0 = (float8)(0.0f), f1 = (float8)(0.0f); \
     float8 g0 = (float8)(0.0f), g1 = (float8)(0.0f); \
     float8 h0 = (float8)(0.0f), h1 = (float8)(0.0f); \
@@ -3923,17 +3949,22 @@ kernel void nc_mxfp4_moe_w2_small_grouped(
     const int slm1 = (w_q * 2 + 1) * 1028 + np_a * 128 + nl; \
     const bool do_m1 = (m_base + 8 < np); \
     const int sg_n_off = sg_n * 512; \
+    { \
+        const uint4 qa = *(global const uint4*)(wrow + (size_t)(w_q << 4)); \
+        const uint ea = (uint)srow[w_q]; \
+        nc_deq32_f16_to_slm(qa, ea, &W_bf16[0][slm0], &W_bf16[0][slm1]); \
+    } \
+    barrier(CLK_LOCAL_MEM_FENCE); \
+    int wbuf = 0; \
     for (int kb = 0; kb < K32; kb += 2) { \
-        const int kn = kb + w_q; \
-        const uint4 qa = *(global const uint4*)(wrow + (size_t)(kn << 4)); \
-        const uint ea = (uint)srow[kn]; \
-        local uint* d0 = &W_bf16[slm0]; \
-        { const uint4 u = nc_e2m1_u32_to_bf16x8_fast(qa.x, ea); d0[0*16] = u.x; d0[1*16] = u.y; d0[2*16] = u.z; d0[3*16] = u.w; } \
-        { const uint4 u = nc_e2m1_u32_to_bf16x8_fast(qa.y, ea); d0[4*16] = u.x; d0[5*16] = u.y; d0[6*16] = u.z; d0[7*16] = u.w; } \
-        local uint* d1 = &W_bf16[slm1]; \
-        { const uint4 u = nc_e2m1_u32_to_bf16x8_fast(qa.z, ea); d1[0*16] = u.x; d1[1*16] = u.y; d1[2*16] = u.z; d1[3*16] = u.w; } \
-        { const uint4 u = nc_e2m1_u32_to_bf16x8_fast(qa.w, ea); d1[4*16] = u.x; d1[5*16] = u.y; d1[6*16] = u.z; d1[7*16] = u.w; } \
-        barrier(CLK_LOCAL_MEM_FENCE); \
+        const int nbuf = wbuf ^ 1; \
+        const bool has_nxt = (kb + 2 < K32); \
+        if (has_nxt) { \
+            const int kn = kb + 2 + w_q; \
+            const uint4 qa = *(global const uint4*)(wrow + (size_t)(kn << 4)); \
+            const uint ea = (uint)srow[kn]; \
+            nc_deq32_f16_to_slm(qa, ea, &W_bf16[nbuf][slm0], &W_bf16[nbuf][slm1]); \
+        } \
         if (m_base < np) { \
             _Pragma("unroll") \
             for (int ks = 0; ks < 2; ++ks) { \
@@ -3942,10 +3973,10 @@ kernel void nc_mxfp4_moe_w2_small_grouped(
                 const int s0_off = (ks * 2 + 0) * 1028 + sg_n_off; \
                 const int s1_off = (ks * 2 + 1) * 1028 + sg_n_off; \
                 { \
-                    const int8 w0 = as_int8(intel_sub_group_block_read8(&W_bf16[s0_off])); \
-                    const int8 w1 = as_int8(intel_sub_group_block_read8(&W_bf16[s0_off + 128])); \
-                    const int8 w2 = as_int8(intel_sub_group_block_read8(&W_bf16[s0_off + 256])); \
-                    const int8 w3 = as_int8(intel_sub_group_block_read8(&W_bf16[s0_off + 384])); \
+                    const int8 w0 = as_int8(intel_sub_group_block_read8(&W_bf16[wbuf][s0_off])); \
+                    const int8 w1 = as_int8(intel_sub_group_block_read8(&W_bf16[wbuf][s0_off + 128])); \
+                    const int8 w2 = as_int8(intel_sub_group_block_read8(&W_bf16[wbuf][s0_off + 256])); \
+                    const int8 w3 = as_int8(intel_sub_group_block_read8(&W_bf16[wbuf][s0_off + 384])); \
                     const short8 a0 = as_short8(vload8(0, &ab[0])); \
                     f0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, w0, f0); g0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, w1, g0); \
                     h0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, w2, h0); j0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a0, w3, j0); \
@@ -3954,10 +3985,10 @@ kernel void nc_mxfp4_moe_w2_small_grouped(
                         h1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, w2, h1); j1 = intel_sub_group_bf16_bf16_matrix_mad_k16(a1, w3, j1); } \
                 } \
                 { \
-                    const int8 w0 = as_int8(intel_sub_group_block_read8(&W_bf16[s1_off])); \
-                    const int8 w1 = as_int8(intel_sub_group_block_read8(&W_bf16[s1_off + 128])); \
-                    const int8 w2 = as_int8(intel_sub_group_block_read8(&W_bf16[s1_off + 256])); \
-                    const int8 w3 = as_int8(intel_sub_group_block_read8(&W_bf16[s1_off + 384])); \
+                    const int8 w0 = as_int8(intel_sub_group_block_read8(&W_bf16[wbuf][s1_off])); \
+                    const int8 w1 = as_int8(intel_sub_group_block_read8(&W_bf16[wbuf][s1_off + 128])); \
+                    const int8 w2 = as_int8(intel_sub_group_block_read8(&W_bf16[wbuf][s1_off + 256])); \
+                    const int8 w3 = as_int8(intel_sub_group_block_read8(&W_bf16[wbuf][s1_off + 384])); \
                     const short8 a2 = as_short8(vload8(0, &ab[16])); \
                     f0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a2, w0, f0); g0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a2, w1, g0); \
                     h0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a2, w2, h0); j0 = intel_sub_group_bf16_bf16_matrix_mad_k16(a2, w3, j0); \
@@ -3967,7 +3998,7 @@ kernel void nc_mxfp4_moe_w2_small_grouped(
                 } \
             } \
         } \
-        if (kb + 2 < K32) barrier(CLK_LOCAL_MEM_FENCE); \
+        if (has_nxt) { barrier(CLK_LOCAL_MEM_FENCE); wbuf = nbuf; } \
     }
 
 // 16-SG (Local=256) 128M x 128N XMX Grouped MXFP4 MoE W1 + Clamped ReLU2!

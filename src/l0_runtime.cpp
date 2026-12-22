@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include "l0_module_path.hpp"
 #include "env_num.hpp"
 #include "host_pin_budget.hpp"
 #include "vram_reserve.hpp"
@@ -373,6 +374,8 @@ L0Runtime::L0Runtime(int device_idx, ze_context_handle_t shared_ctx) {
         }
     }
     if (const char* e = std::getenv("XE_L0_SPIN_SYNC")) spin_sync_ = !(e[0] == '0' && e[1] == '\0');
+    spin_us_ = parse_wait_us_env("XE_L0_SPIN_US", std::getenv("XE_L0_SPIN_US"), 200u, 20000u);
+    yield_limit_us_ = parse_wait_us_env("XE_L0_YIELD_LIMIT_US", std::getenv("XE_L0_YIELD_LIMIT_US"), 2000u, 50000u);
 }
 
 bool L0Runtime::try_drain_for_teardown() noexcept {
@@ -607,13 +610,9 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
             std::fprintf(stderr, "[L0] no native module %s\n", aot.c_str());
         }
     }
-    std::string spv = kernel_dir + "/" + stem + ".spv";
-    if (!arch_tag_.empty()) {
-        // Prefer the SPIR-V emitted for this GPU arch (ocloc's SPIR-V is per-device);
-        // <stem>.spv is the portable fallback built for the default Xe2 target.
-        std::string arch_spv = kernel_dir + "/" + stem + "_" + arch_tag_ + ".spv";
-        if (std::ifstream(arch_spv, std::ios::binary).good()) spv = arch_spv;
-    }
+    // DG2/Xe1 is the only arch-specific SPIR-V consumer. Battlemage uses the
+    // validated portable SPIR-V rather than a stale arch-specific artifact.
+    std::string spv = l0_select_spv_path(kernel_dir, stem, arch_tag_);
     {
         std::ifstream test(spv, std::ios::binary);
         if (test.good()) {
@@ -817,8 +816,12 @@ void L0Runtime::free_device(void* ptr, size_t bytes) {
 void* L0Runtime::alloc_host_impl(size_t bytes, size_t align, uint32_t flags) {
     if (bytes == 0) bytes = 64;
     if (!HostPinBudget::process().try_acquire(bytes, pin_current_available(bytes))) {
+        const uint64_t hr = HostPinBudget::process().headroom_bytes();
+        char hr_buf[64];
+        std::snprintf(hr_buf, sizeof(hr_buf), "%.0f MiB (%.2f GiB)", hr / 1048576.0, hr / 1073741824.0);
         throw std::runtime_error("pinned host allocation of " + std::to_string(bytes) +
-                                 " bytes refused: host memory budget requires 4 GiB of MemAvailable headroom");
+                                 " bytes refused: host memory budget requires " + std::string(hr_buf) +
+                                 " of MemAvailable headroom (override with XE_HOST_PIN_HEADROOM_MB=<MiB>)");
     }
     HostPinReservation pin(bytes);
     ze_host_mem_alloc_desc_t hdesc{}; hdesc.stype = ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC;
@@ -1041,7 +1044,9 @@ void L0Runtime::event_host_reset(ze_event_handle_t ev) {
 
 void L0Runtime::event_host_sync(ze_event_handle_t ev) {
     const HostScope prof(HostPhase::Sync);
-    ze_check(host_wait([ev](uint64_t ns) { return zeEventHostSynchronize(ev, ns); }), "zeEventHostSynchronize");
+    ze_check(host_wait([ev] { return zeEventQueryStatus(ev); },
+                       [ev](uint64_t ns) { return zeEventHostSynchronize(ev, ns); }),
+             "zeEventHostSynchronize");
 }
 
 void L0Runtime::event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us) {
@@ -1050,30 +1055,12 @@ void L0Runtime::event_host_sync_spin(ze_event_handle_t ev, uint32_t spin_us) {
         ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
         return;
     }
-    using clk = std::chrono::steady_clock;
-    const auto t0 = clk::now();
-    const auto spin_lim = std::chrono::microseconds(spin_us);
-    const auto yield_lim = std::chrono::microseconds(20000);
-    for (;;) {
-        for (int i = 0; i < 32; ++i) {
-            const ze_result_t r = zeEventQueryStatus(ev);
-            if (r != ZE_RESULT_NOT_READY) {
-                ze_check(r, "zeEventQueryStatus");
-                return;
-            }
-#if defined(__x86_64__) || defined(_M_X64)
-            _mm_pause();
-#endif
-        }
-        const auto waited = clk::now() - t0;
-        if (waited >= yield_lim) {
-            ze_check(zeEventHostSynchronize(ev, UINT64_MAX), "zeEventHostSynchronize");
-            return;
-        }
-        if (waited >= spin_lim) {
-            std::this_thread::yield();
-        }
-    }
+    using std::chrono::microseconds;
+    const uint32_t yield_us = std::max(spin_us, yield_limit_us_);
+    ze_check(spin_then_block_batched(ZE_RESULT_NOT_READY, microseconds(spin_us), microseconds(yield_us),
+                                     [ev] { return zeEventQueryStatus(ev); },
+                                     [ev] { return zeEventHostSynchronize(ev, UINT64_MAX); }),
+             "zeEventHostSynchronize");
 }
 
 void L0Runtime::copy_bcs(void* dst, const void* src, size_t bytes, ze_event_handle_t signal,
@@ -1224,11 +1211,16 @@ void L0Runtime::barrier() {
     ze_check(zeCommandListAppendBarrier(active_cl_, nullptr, 0, nullptr), "barrier");
 }
 
-template <class Wait> ze_result_t L0Runtime::host_wait(Wait&& wait) {
-    if (!spin_sync_) return wait(UINT64_MAX);
+template <class Poll, class Wait> ze_result_t L0Runtime::host_wait(Poll&& poll, Wait&& wait) {
+    if (!spin_sync_ || yield_limit_us_ == 0) return wait(UINT64_MAX);
     using std::chrono::microseconds;
-    return spin_then_block(ZE_RESULT_NOT_READY, microseconds(200), microseconds(20000),
-                           [&] { return wait(0); }, [&] { return wait(UINT64_MAX); });
+    const uint32_t spin_us = std::min(spin_us_, yield_limit_us_);
+    return spin_then_block_batched(ZE_RESULT_NOT_READY, microseconds(spin_us), microseconds(yield_limit_us_),
+                                   std::forward<Poll>(poll), [&] { return wait(UINT64_MAX); });
+}
+
+template <class Wait> ze_result_t L0Runtime::host_wait(Wait&& wait) {
+    return host_wait([&] { return wait(0); }, wait);
 }
 
 void L0Runtime::sync() {

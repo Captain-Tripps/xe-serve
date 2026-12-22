@@ -158,6 +158,22 @@ inline int nc_prefill_step(int env_chunk, int chunk, bool is_3tier, bool tp) {
     if (chunk > 0) return chunk < (is_3tier ? 2048 : 4096) ? chunk : (is_3tier ? 2048 : 4096);
     return is_3tier ? 2048 : (tp ? 4096 : 1024);
 }
+
+// Wide EXL3 reuses two allocations that are otherwise idle during the expert sweep.
+// The phase arena holds BF16 results for every (token, routing rank) plus IDs and
+// weights. The ordinary MoE pair buffer holds one BF16 latent per input token.
+// Round down to whole mixer strips so each new sweep starts at a strip boundary.
+inline constexpr int kNcWideStrip = 2048;
+inline int nc_exl3_wide_rows(int requested, size_t arena_bytes, size_t latent_rows, int latent, int top_k) {
+    if (requested < kNcWideStrip || latent <= 0 || top_k <= 0) return 0;
+    if (top_k > 32) throw std::runtime_error("NemoChonk: EXL3 reduction supports at most 32 experts per token");
+    const size_t pair_bytes = (size_t)latent * sizeof(uint16_t) + sizeof(int32_t) + sizeof(float);
+    size_t cap = arena_bytes / pair_bytes / (size_t)top_k;
+    if (cap > latent_rows) cap = latent_rows;
+    if (cap > (size_t)requested) cap = (size_t)requested;
+    return (int)(cap / kNcWideStrip) * kNcWideStrip;
+}
+
 inline int nc_env_prefill_chunk() {
     if (const char* ev = std::getenv("XE_NC_PREFILL_CHUNK")) {
         const int v = std::atoi(ev);

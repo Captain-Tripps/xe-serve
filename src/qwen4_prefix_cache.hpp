@@ -227,6 +227,28 @@ inline void validate_q4_rank_snapshot_gdn_dtype(const Q4RankSnapshot& snap,
     }
 }
 
+// Paged zero-copy KV shares only target-model QSA blocks. A non-live snapshot carrying MTP state
+// is therefore not a complete restorable state for a paged engine; live slots are unaffected.
+inline bool q4_paged_skip_snapshot_lookup(bool paged_kv, bool want_mtp) noexcept {
+    return paged_kv && want_mtp;
+}
+inline bool q4_ranks_any_mtp(const std::vector<Q4RankSnapshot>& ranks) noexcept {
+    for (const auto& rank : ranks)
+        if (rank.has_mtp) return true;
+    return false;
+}
+inline bool q4_entry_any_rank_mtp(const Q4PrefixEntry& entry) noexcept {
+    return entry.has_mtp || q4_ranks_any_mtp(entry.ranks);
+}
+inline bool q4_paged_snapshot_hit_allowed(bool paged_kv, const Q4PrefixEntry& entry) noexcept {
+    return !paged_kv || !q4_entry_any_rank_mtp(entry);
+}
+template <class Engine>
+inline bool q4_engine_paged_kv(const Engine& engine) {
+    if constexpr (requires { engine.kv_zc_enabled(); }) return engine.kv_zc_enabled();
+    return false;
+}
+
 // Tracks the exact committed token sequence currently resident in a live GPU slot (Tier-1 zero-copy reuse).
 struct Q4LiveSlotState {
     std::vector<int32_t> tokens;
