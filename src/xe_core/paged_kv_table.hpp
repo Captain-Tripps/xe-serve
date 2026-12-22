@@ -171,19 +171,30 @@ public:
         const size_t max_b = std::min(len, static_cast<size_t>(cold_end));
         struct Pending { size_t b; int32_t old_pid; int32_t hpid; };
         std::vector<Pending> pending;
-        for (size_t b = static_cast<size_t>(std::max(0, pin_head_blocks)); b < max_b; ++b) {
-            const int32_t old_pid = tbl[b];
-            if (old_pid < 0 || static_cast<size_t>(old_pid) >= phys_count_) continue;
-            const auto& old_pb = phys_[static_cast<size_t>(old_pid)];
-            if (old_pb.on_host || old_pb.refcount != 1u) continue;
-            const int32_t hpid = alloc_host_phys();
-            void* const* src = phys_ptrs_.data() + static_cast<size_t>(old_pid) * n_lay;
-            void** dst = phys_ptrs_.data() + static_cast<size_t>(hpid) * n_lay;
-            for (size_t l = 0; l < n_lay; ++l) copy_d2h(dst[l], src[l], copy_bytes);
-            pending.push_back({b, old_pid, hpid});
+        try {
+            for (size_t b = static_cast<size_t>(std::max(0, pin_head_blocks)); b < max_b; ++b) {
+                const int32_t old_pid = tbl[b];
+                if (old_pid < 0 || static_cast<size_t>(old_pid) >= phys_count_) continue;
+                const auto& old_pb = phys_[static_cast<size_t>(old_pid)];
+                if (old_pb.on_host || old_pb.refcount != 1u) continue;
+                const int32_t hpid = alloc_host_phys();
+                pending.push_back({b, old_pid, hpid});
+                void* const* src = phys_ptrs_.data() + static_cast<size_t>(old_pid) * n_lay;
+                void** dst = phys_ptrs_.data() + static_cast<size_t>(hpid) * n_lay;
+                for (size_t l = 0; l < n_lay; ++l) copy_d2h(dst[l], src[l], copy_bytes);
+            }
+            if (pending.empty()) return 0;
+            backend_.sync();
+        } catch (...) {
+            bool drained = pending.empty();
+            if (!drained) {
+                try { backend_.sync(); drained = true; } catch (...) {}
+            }
+            if (drained) {
+                for (const auto& pd : pending) free_host_ids_.push_back(pd.hpid);
+            }
+            throw;
         }
-        if (pending.empty()) return 0;
-        backend_.sync();
         for (const auto& pd : pending) {
             add_slot_ref(pd.hpid);
             tbl[pd.b] = pd.hpid;
@@ -208,25 +219,36 @@ public:
         try {
             for (size_t b = b0; b <= b1; ++b) {
                 const int32_t old_pid = tbl[b];
-                if (phys_[static_cast<size_t>(old_pid)].refcount <= 1u) continue;
-                const int32_t new_pid = alloc_phys();
+                const auto& old_pb = phys_[static_cast<size_t>(old_pid)];
+                if (old_pb.refcount <= 1u) continue;
+                const bool on_host = old_pb.on_host;
+                const int32_t new_pid = on_host ? alloc_host_phys() : alloc_phys();
                 attach_scratch_[b] = new_pid;
                 void* const* src = phys_ptrs_.data() + static_cast<size_t>(old_pid) * n_lay;
                 void** dst = phys_ptrs_.data() + static_cast<size_t>(new_pid) * n_lay;
-                for (size_t l = 0; l < n_lay; ++l) backend_.d2d(dst[l], src[l], lb);
-                did_copy = true;
+                if (on_host) {
+                    for (size_t l = 0; l < n_lay; ++l) std::memcpy(dst[l], src[l], lb);
+                } else {
+                    for (size_t l = 0; l < n_lay; ++l) backend_.d2d(dst[l], src[l], lb);
+                    did_copy = true;
+                }
             }
             if (did_copy) backend_.sync();
         } catch (...) {
-            bool drained = false;
-            try {
-                backend_.sync();
-                drained = true;
-            } catch (...) {
+            bool drained = !did_copy;
+            if (!drained) {
+                try {
+                    backend_.sync();
+                    drained = true;
+                } catch (...) {
+                }
             }
             if (drained) {
                 for (size_t b = b0; b <= b1; ++b) {
-                    if (attach_scratch_[b] >= 0) free_ids_.push_back(attach_scratch_[b]);
+                    const int32_t pid = attach_scratch_[b];
+                    if (pid < 0) continue;
+                    if (phys_[static_cast<size_t>(pid)].on_host) free_host_ids_.push_back(pid);
+                    else free_ids_.push_back(pid);
                 }
             }
             for (size_t b = b0; b <= b1; ++b) attach_scratch_[b] = -1;

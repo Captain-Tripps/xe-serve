@@ -4,6 +4,7 @@
 #include "qwen4_model.hpp"
 #include "qwen4_kv_block_table.hpp"
 #include "host_util.hpp"
+#include "host_pin_budget.hpp"
 #include "vram_reserve.hpp"
 #include "qwen4_topk_merge.hpp"
 #include "argmax_geometry.hpp"
@@ -44,7 +45,20 @@ struct Q4ZcKvState {
         void free_block(void* ptr, size_t bytes) noexcept override {
             try { rt.free_device(ptr, bytes); } catch (...) {}
         }
-        void* alloc_host_block(size_t bytes) override { return rt.alloc_host(bytes, 64); }
+        void* alloc_host_block(size_t bytes) override {
+            // L0Runtime::alloc_host acquires from HostPinBudget (honoring XE_HOST_PIN_HEADROOM_MB),
+            // but skips live MemAvailable polling below 1 MiB. Enforce live headroom for every KV block
+            // so Host-RAM streaming never OOMs Linux regardless of layer geometry.
+            const uint64_t hr = HostPinBudget::process().headroom_bytes();
+            const uint64_t avail = mem_available_bytes();
+            if (avail != 0 && (avail <= hr || bytes > avail - hr)) {
+                throw std::runtime_error(
+                    "Host-RAM streaming KV block allocation refused: MemAvailable " +
+                    std::to_string(avail / 1048576ULL) + " MiB leaves less than XE_HOST_PIN_HEADROOM_MB=" +
+                    std::to_string(hr / 1048576ULL) + " MiB headroom");
+            }
+            return rt.alloc_host(bytes, 64);
+        }
         void free_host_block(void* ptr, size_t /*bytes*/) noexcept override {
             try { rt.free_host(ptr); } catch (...) {}
         }
@@ -6240,8 +6254,8 @@ void Qwen4Engine::zc_prepare_slot_write(int slot_id, int start_pos, int end_pos)
     if (!kv_zc_enabled_ || !zc_ || !zc_->pool) return;
     if (kv_host_stream_ && end_pos > 0) {
         const int end_blk = (end_pos - 1) >> Q4KvBlockGeom::kBlockShift;
-        const size_t demoted = zc_->pool->demote_cold_blocks(slot_id, kv_resident_blocks_, end_blk, 1);
-        (void)demoted;
+        (void)zc_->pool->demote_cold_blocks(slot_id, kv_resident_blocks_, end_blk, 1);
+        (void)zc_->pool->ensure_slot_blocks_streaming(slot_id, end_pos, kv_resident_blocks_, 1);
     }
     (void)zc_->pool->prepare_slot_write(slot_id, start_pos, end_pos);
     zc_->sync_slot_tbl(slot_id);
@@ -14603,6 +14617,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                 struct KvStageRestoreGuard {
                     Q4ZcKvState* zc = nullptr;
                     L0Runtime* l0 = nullptr;
+                    bool* fatal = nullptr;
                     int ql = -1;
                     int slot = 0;
                     void restore() {
@@ -14613,9 +14628,9 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                         }
                     }
                     ~KvStageRestoreGuard() {
-                        try { restore(); } catch (...) {}
+                        try { restore(); } catch (...) { if (fatal) *fatal = true; }
                     }
-                } kv_stage_guard{zc_.get(), &l0_, staged_ql, active_slot_};
+                } kv_stage_guard{zc_.get(), &l0_, &fatal_dma_fault_, staged_ql, active_slot_};
                 if (lm_route_async) {
                     l0_.event_host_reset(lm_router_ready_ev_);
                     l0_.event_host_reset(lm_topk_d2h_ev_);

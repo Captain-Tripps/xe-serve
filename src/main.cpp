@@ -53,6 +53,7 @@
 #include "../third_party/stb_image.h"
 #include "qwen4_adaptive_k.hpp"
 #include "qwen4_dflash2.hpp"
+#include "qwen4_kv_block_table.hpp"
 #include "qwen4_pd_adapter.hpp"
 #include "qwen4_solospec.hpp"
 #include "qwen4_vram_radix_cache.hpp"
@@ -254,6 +255,27 @@ static uint64_t qwen4_paged_kv_slot_bytes(const std::string& model_dir, int max_
         tc.has("indexer_head_dim") ? (uint32_t)tc.at("indexer_head_dim").as_int() : 128u,
         tc.has("indexer_compress_ratio") ? (uint32_t)tc.at("indexer_compress_ratio").as_int() : 4u, with_mtp);
     return xe2::q4_kv_slot_bytes(geom, kv_layout, (uint64_t)max_seq).total();
+}
+
+// Per-1024-token physical bundle size across all QSA layers for Qwen4 INT8 paged/streaming KV.
+static uint64_t qwen4_kv_block_bundle_bytes(const std::string& model_dir) {
+    const std::string cfg_path = model_dir + "/config.json";
+    std::ifstream ifs(cfg_path);
+    if (!ifs) throw std::runtime_error("Cannot open " + cfg_path);
+    const JsonVal root = JsonParser::parse(std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>()));
+    const JsonVal& tc = root.has("text_config") ? root.at("text_config") : root;
+    int num_qsa = 0;
+    for (const auto& lt : tc.at("layer_types").arr) {
+        if (lt.as_str() != "linear_attention") ++num_qsa;
+    }
+    xe2::Q4KvBlockGeom geom;
+    geom.num_qsa_layers = num_qsa;
+    geom.hkv = (int)tc.at("num_key_value_heads").as_int();
+    geom.head_dim = (int)tc.at("head_dim").as_int();
+    if (!geom.valid()) {
+        throw std::runtime_error("Fail-closed: model config incompatible with Qwen4 INT8 paged KV block table");
+    }
+    return geom.bundle_bytes();
 }
 
 static xe2::SamplingParams load_model_card_sampling(const std::string& model_dir) {
@@ -13800,13 +13822,15 @@ static int run_main(int argc, char** original_argv) {
         const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_layout, !xe2::env_flag_on("XE_NO_MTP"));
         const uint64_t kv_all_slots = kv_slot_bytes * (uint64_t)std::max(1, max_concurrent);
         if (kv_host_stream && moe_cache.enabled) {
-            // Reserve ONLY the resident VRAM blocks (10 QSA layers x 1.078 MiB/1024-tok block) + safety margin!
+            // Reserve ONLY the resident VRAM blocks (computed from the model's QSA layer count and geometry) + safety margin.
             // Note: static VRAM idx_k_pool + MTP layer are already allocated BEFORE init_moe_cache().
-            const int res_blks = std::max(4, (kv_host_res_toks + 1023) / 1024);
-            const uint64_t res_vram = (uint64_t)res_blks * 10ULL * 1130496ULL + (64ULL << 20);
+            constexpr int kBlkToks = static_cast<int>(xe2::Q4KvBlockGeom::kBlockTokens);
+            const int res_blks = std::max(4, (kv_host_res_toks + kBlkToks - 1) / kBlkToks);
+            const uint64_t blk_bytes = qwen4_kv_block_bundle_bytes(model_dir);
+            const uint64_t res_vram = (uint64_t)res_blks * blk_bytes + (64ULL << 20);
             moe_cache.reserve_bytes += res_vram;
-            std::fprintf(stderr, "[Qwen4] Host-RAM streaming KV reserve for MoE cache: %.1f MiB (%d resident blocks = %d tok in VRAM, cold blocks in pinned Host RAM, max_seq=%d)\n",
-                         (double)res_vram / 1048576.0, res_blks, res_blks * 1024, max_seq);
+            std::fprintf(stderr, "[Qwen4] Host-RAM streaming KV reserve for MoE cache: %.1f MiB (%d resident blocks = %d tok in VRAM, %.2f MiB/block, cold blocks in pinned Host RAM, max_seq=%d)\n",
+                         (double)res_vram / 1048576.0, res_blks, res_blks * kBlkToks, (double)blk_bytes / 1048576.0, max_seq);
         } else if (kv_unified && moe_cache.enabled) {
             // The expert cache must leave the KV pages free. Reserve what every slot maps at max_seq, but past one full
             // slot cap it at 2 GiB: with more slots the pool is shared and the scheduler evicts idle slots.
