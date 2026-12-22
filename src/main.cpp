@@ -6,6 +6,7 @@
 #include "auto_profile.hpp"
 #include "dense_batch_scheduler.hpp"
 #include "drafter.hpp"
+#include "dsv41_slot_pool.hpp"
 #include "eos_ids.hpp"
 #include "eats64_dump.hpp"
 #include "gemma4_dflash.hpp"
@@ -467,7 +468,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
             live->has_dflash = false;
         }
     }
-    // Tier-2 host prefix cache (default ON without drafters, XE_GEMMA4_PREFIX_CACHE=0 to disable):
+    // Tier-2 host prefix cache (default ON, XE_GEMMA4_PREFIX_CACHE=0 to disable):
     // restore a cached prefix longer than Tier-1 holds.
     if (engine.t2_cache_) {
         const xe2::Gemma4T2Hit hit = engine.t2_restore(prompt, cached_tokens);
@@ -517,7 +518,7 @@ static int run_gemma4_session(xe2::Gemma4Engine& engine,
     xe2::host_profile_report("prefill");
     double prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
     // Snapshot before decode overwrites ring slots (adds the D2H of the uncached rows to time-to-first-token).
-    if (engine.t2_cache_) engine.t2_capture(prompt);
+    if (engine.t2_cache_) engine.t2_capture(prompt, false);
 
     if (!dump_logits_path.empty()) {
         std::ofstream ofs(dump_logits_path, std::ios::binary);
@@ -789,7 +790,7 @@ static int run_gemma4_spec_session(xe2::Gemma4Engine& engine,
     xe2::host_profile_report("prefill");
     const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pre0).count();
     // Snapshot before decode overwrites ring slots (captures both target KV and attached DFlash K/V planes).
-    if (engine.t2_cache_) engine.t2_capture(prompt);
+    if (engine.t2_cache_) engine.t2_capture(prompt, dflash);
     if (!io.quiet) {
         xe2::core::xe_print_sampling_banner({
             sp.temperature, sp.top_p, sp.min_p, false, sp.top_k, sp.seed,
@@ -7631,236 +7632,8 @@ static int run_llama_eval_prefill_logits(xe2::LlamaDenseEngine& engine, const st
 using Glm5LineageCache = xe2::LineagePrefixCache<xe2::Glm5NextPipeline::PrefixSnap>;
 using DsLineageCache = xe2::LineagePrefixCache<xe2::DeepseekV41Pipeline::PrefixSnap>;
 
-// Multi-slot coordinator for DeepSeek-V4.1-Flash (--max-concurrent 2..8): gives each active request its own
-// KV/state slot and lineage prefix cache, runs prefills exclusively (with prompt priority over starting a new
-// decode step so simultaneously arriving requests batch from token 1), and coalesces all active writers into
-// one batched forward_slots() call per decode step so dense weights, shared experts, lm_head, and cold
-// NVMe/RAM routed experts are read once across all C users.
-class Dsv41SlotPool {
-public:
-    Dsv41SlotPool(xe2::DeepseekV41Pipeline& pipe, int slots, bool cache_on, uint64_t cache_bytes_per_slot)
-        : pipe_(pipe), max_slots_(slots) {
-        if (slots < 1 || slots > xe2::DeepseekV41Model::kMaxSlots) {
-            throw std::runtime_error("Fail-closed: Dsv41SlotPool slots out of range");
-        }
-        for (int i = 0; i < slots; ++i) slots_.push_back(std::make_unique<Slot>(cache_on, cache_bytes_per_slot));
-    }
-    struct Slot {
-        Slot(bool on, uint64_t bytes) : cache(on, bytes) {}
-        DsLineageCache cache;
-        bool busy = false;
-        uint64_t last_used = 0;
-    };
-    class Turn {
-    public:
-        Turn(Dsv41SlotPool& p, const std::vector<int>& prompt, const std::function<bool()>& aborted) : p_(p) {
-            std::unique_lock<std::mutex> lk(p_.mu_);
-            const uint64_t ticket = p_.wait_next_++;
-            while (!(ticket == p_.wait_serving_ && p_.free_slot_locked())) {
-                p_.cv_.wait_for(lk, std::chrono::milliseconds(20));
-                if (!cancelled_ && aborted()) cancelled_ = true;
-            }
-            slot_ = p_.pick_locked(prompt);
-            p_.slots_[(size_t)slot_]->busy = true;
-            ++p_.wait_serving_;
-            p_.cv_.notify_all();
-        }
-        ~Turn() {
-            std::lock_guard<std::mutex> lk(p_.mu_);
-            auto& s = *p_.slots_[(size_t)slot_];
-            s.busy = false;
-            s.last_used = ++p_.clock_;
-            if (writer_) {
-                writer_ = false;
-                --p_.writers_;
-            }
-            if (held_) {
-                held_ = false;
-                p_.engine_busy_ = false;
-            }
-            p_.cv_.notify_all();
-        }
-        Turn(const Turn&) = delete;
-        Turn& operator=(const Turn&) = delete;
-        void hold_for_prefill() {
-            std::unique_lock<std::mutex> lk(p_.mu_);
-            if (held_) {
-                p_.pipe_.bind_slot(slot_);
-                return;
-            }
-            ++p_.prefill_waiting_;
-            p_.cv_.notify_all();
-            p_.cv_.wait(lk, [&] { return !p_.engine_busy_ && !p_.stepping_; });
-            --p_.prefill_waiting_;
-            p_.engine_busy_ = true;
-            held_ = true;
-            p_.pipe_.bind_slot(slot_);
-            p_.cv_.notify_all();
-        }
-        void release_prefill() {
-            std::lock_guard<std::mutex> lk(p_.mu_);
-            if (!held_) return;
-            held_ = false;
-            p_.engine_busy_ = false;
-            p_.cv_.notify_all();
-        }
-        void start_writing() {
-            std::lock_guard<std::mutex> lk(p_.mu_);
-            if (writer_) return;
-            writer_ = true;
-            ++p_.writers_;
-            p_.cv_.notify_all();
-        }
-        void stop_writing() {
-            std::lock_guard<std::mutex> lk(p_.mu_);
-            if (!writer_) return;
-            writer_ = false;
-            --p_.writers_;
-            p_.cv_.notify_all();
-        }
-        int32_t step(int32_t tok, int pos, bool want_logits, std::vector<float>* logits_out) {
-            std::unique_lock<std::mutex> lk(p_.mu_);
-            if (held_) {
-                held_ = false;
-                p_.engine_busy_ = false;
-                p_.cv_.notify_all();
-            }
-            StepReq rq;
-            rq.slot = slot_;
-            rq.token = tok;
-            rq.pos = pos;
-            rq.want_logits = want_logits;
-            rq.logits_out = logits_out;
-            p_.pending_.push_back(&rq);
-            p_.cv_.notify_all();
-            const auto latest = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
-            while (!rq.done) {
-                const bool can_lead = !p_.stepping_ && !p_.engine_busy_ && p_.prefill_waiting_ == 0 &&
-                                      !p_.pending_.empty() && p_.pending_.front() == &rq;
-                if (!can_lead) {
-                    p_.cv_.wait(lk);
-                } else if ((int)p_.pending_.size() < p_.writers_ && std::chrono::steady_clock::now() < latest) {
-                    p_.cv_.wait_until(lk, latest);
-                } else {
-                    p_.run_step_locked(lk);
-                }
-            }
-            if (rq.error) std::rethrow_exception(rq.error);
-            return rq.out_tok;
-        }
-        int slot() const { return slot_; }
-        bool cancelled() const { return cancelled_; }
-        DsLineageCache* cache() { return &p_.slots_[(size_t)slot_]->cache; }
+using Dsv41SlotPool = xe2::Dsv41SlotPool<xe2::DeepseekV41Pipeline>;
 
-    private:
-        Dsv41SlotPool& p_;
-        int slot_ = -1;
-        bool cancelled_ = false, held_ = false, writer_ = false;
-    };
-    void save_hot_profile() {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return !engine_busy_ && !stepping_; });
-        engine_busy_ = true;
-        lk.unlock();
-        struct Unlock {
-            Dsv41SlotPool* p;
-            ~Unlock() {
-                std::lock_guard<std::mutex> g(p->mu_);
-                p->engine_busy_ = false;
-                p->cv_.notify_all();
-            }
-        } un{this};
-        pipe_.save_hot_profile();
-    }
-    uint64_t cache_bytes() {
-        std::lock_guard<std::mutex> lk(mu_);
-        uint64_t b = 0;
-        for (const auto& s : slots_) if (!s->busy) b += s->cache.cur_bytes();
-        return b;
-    }
-
-private:
-    struct StepReq {
-        int slot = 0;
-        int32_t token = 0;
-        int pos = 0;
-        bool want_logits = false;
-        std::vector<float>* logits_out = nullptr;
-        int32_t out_tok = 0;
-        std::exception_ptr error;
-        bool done = false;
-    };
-    void run_step_locked(std::unique_lock<std::mutex>& lk) {
-        stepping_ = engine_busy_ = true;
-        std::vector<StepReq*> reqs;
-        const size_t take = std::min(pending_.size(), (size_t)max_slots_);
-        reqs.assign(pending_.begin(), pending_.begin() + (long)take);
-        pending_.erase(pending_.begin(), pending_.begin() + (long)take);
-        lk.unlock();
-
-        std::vector<xe2::DsSlotStep> steps;
-        steps.reserve(reqs.size());
-        bool need_logits = false;
-        for (const auto* r : reqs) {
-            steps.push_back({r->slot, r->token, r->pos});
-            need_logits = need_logits || r->want_logits;
-        }
-        std::vector<int32_t> out_toks;
-        std::vector<float> batch_logits;
-        std::exception_ptr error;
-        try {
-            out_toks = pipe_.forward_slots(steps, need_logits ? &batch_logits : nullptr);
-            if (out_toks.size() != reqs.size()) {
-                throw std::logic_error("deepseek_v41: forward_slots returned wrong token count");
-            }
-        } catch (...) {
-            error = std::current_exception();
-        }
-        const int vocab = pipe_.config().vocab;
-        lk.lock();
-        for (size_t i = 0; i < reqs.size(); ++i) {
-            auto* r = reqs[i];
-            if (error) {
-                r->error = error;
-            } else {
-                r->out_tok = out_toks[i];
-                if (r->want_logits && r->logits_out) {
-                    const float* src = batch_logits.data() + i * (size_t)vocab;
-                    r->logits_out->assign(src, src + vocab);
-                }
-            }
-            r->done = true;
-        }
-        stepping_ = engine_busy_ = false;
-        cv_.notify_all();
-    }
-    bool free_slot_locked() const {
-        for (const auto& s : slots_) if (!s->busy) return true;
-        return false;
-    }
-    int pick_locked(const std::vector<int>& prompt) {
-        int best = -1, oldest = -1;
-        int best_match = 0;
-        for (int i = 0; i < (int)slots_.size(); ++i) {
-            const Slot& s = *slots_[(size_t)i];
-            if (s.busy) continue;
-            if (oldest < 0 || s.last_used < slots_[(size_t)oldest]->last_used) oldest = i;
-            if (!s.cache.enabled()) continue;
-            const int m = s.cache.reusable_len(prompt);
-            if (m > best_match) { best_match = m; best = i; }
-        }
-        return (best >= 0 && best_match >= 16) ? best : oldest;
-    }
-    xe2::DeepseekV41Pipeline& pipe_;
-    int max_slots_ = 1;
-    std::vector<std::unique_ptr<Slot>> slots_;
-    std::mutex mu_;
-    std::condition_variable cv_;
-    uint64_t wait_next_ = 0, wait_serving_ = 0, clock_ = 0;
-    int writers_ = 0, prefill_waiting_ = 0;
-    bool engine_busy_ = false, stepping_ = false;
-    std::vector<StepReq*> pending_;
-};
 using NcLineageCache = xe2::LineagePrefixCache<xe2::NemoChonkPipeline::PrefixSnap>;
 using MuseLineageCache = xe2::LineagePrefixCache<xe2::MuseGlimmerPipeline::PrefixSnap>;
 
