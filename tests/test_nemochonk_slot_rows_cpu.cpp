@@ -7,8 +7,10 @@
 #include "../src/nemochonk_slot_rows.hpp"
 #include "../src/nemochonk_slot_policy.hpp"
 #include "../src/lineage_prefix_cache.hpp"
+#include "../src/sampler.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -48,7 +50,137 @@ static void test_chunks() {
     CHECK(c13.size() == 4 && c13[3].r0 == 12 && c13[3].n == 1);
 }
 
+// A token-conditioned gate would yield 60/40 here even though p is uniform.
+// Draw from q=(0.8, 0.2) with the actual sampler and verify against p=(0.5, 0.5).
+static void test_sampled_proposal_gate() {
+    CHECK(nc_confident_proposal({0.8f, 0.2f}, 0.5f));
+    CHECK(nc_confident_proposal({0.2f, 0.8f}, 0.5f));
+    CHECK(nc_confident_proposal({0.5f, 0.5f}, 0.5f));
+    CHECK(!nc_confident_proposal({0.3f, 0.4f, 0.3f}, 0.5f));
+    CHECK(!nc_confident_proposal({}, 0.f));
+
+    SamplingParams sp{};
+    sp.temperature = 1.f;
+    sp.min_p = 0.f;
+    sp.top_p = 1.f;
+    sp.top_k = 2;
+    const int ids[] = {0, 1};
+    const float proposal[] = {std::log(4.f), 0.f}, target[] = {0.f, 0.f};
+    constexpr int n = 50000;
+    Sampler sampler(42);
+    int zeroes = 0;
+    std::vector<int> qi;
+    std::vector<float> q;
+    for (int i = 0; i < n; ++i) {
+        const int draft = sampler.sample_topk_with_probs(proposal, ids, 2, sp, qi, q);
+        int next = -1;
+        if (!nc_confident_proposal(q, .5f)) {
+            next = sampler.sample_from_topk(target, ids, 2, sp);
+        } else if (sampler.verify_draft_token_dist_topk(target, ids, 2, draft, qi.data(), q.data(), (int)q.size(), sp, next)) {
+            next = draft;
+        }
+        CHECK(next == 0 || next == 1);
+        zeroes += next == 0;
+    }
+    CHECK(std::abs(zeroes - n / 2) < n / 50);
+
+    // Continue only after a high-probability accepted first draw. Both
+    // positions must still follow the uniform target, including after rejection.
+    int joint[4] = {};
+    for (int i = 0; i < n; ++i) {
+        int first = -1, second = -1;
+        const int d0 = sampler.sample_with_probs(proposal, 2, sp, qi, q);
+        const bool more = d0 == 0;  // q(0) = .8 passes the continuation threshold
+        const bool ok = sampler.verify_draft_token_dist(target, 2, d0, qi.data(), q.data(), (int)q.size(), sp, first);
+        if (ok) first = d0;
+        if (ok && more) {
+            const int d1 = sampler.sample_with_probs(proposal, 2, sp, qi, q);
+            if (sampler.verify_draft_token_dist(target, 2, d1, qi.data(), q.data(), (int)q.size(), sp, second)) second = d1;
+        } else {
+            second = sampler.sample_one(target, 2, sp);
+        }
+        CHECK((first == 0 || first == 1) && (second == 0 || second == 1));
+        ++joint[2 * first + second];
+    }
+    for (int count : joint) CHECK(std::abs(count - n / 4) < n / 50);
+}
+
 static void test_draft_policy() {
+    struct Row {
+        int count = 2;
+        float val[2] = {-0.5f, 0.0f};
+        float tail_bound = -8.0f;
+    } row;
+    CHECK(nc_row_certified(row, .005f, 1.f));
+    row.tail_bound = std::log(.005f);
+    CHECK(!nc_row_certified(row, .005f, 1.f));
+    row.tail_bound = std::nextafter(row.tail_bound, -INFINITY);
+    CHECK(nc_row_certified(row, .005f, 1.f));
+    CHECK(!nc_row_certified(row, .005f, 2.f));
+    CHECK(!nc_row_certified(row, 0.f, 1.f));
+    row.tail_bound = NAN;
+    CHECK(!nc_row_certified(row, .005f, 1.f));
+    row.count = 3;
+    row.tail_bound = -8.0f;
+    CHECK(!nc_row_certified(row, .005f, 1.f));
+    row.count = 0;
+    CHECK(!nc_row_certified(row, .005f, 1.f));
+
+    // Two requests with one draft each. The second request's target and
+    // bonus occupy global rows 2 and 3. Never reuse their logits on a later step.
+    std::vector<Row> batch(4);
+    batch[0].tail_bound = batch[2].tail_bound = batch[3].tail_bound = 0.f;
+    NcStepOutput<Row> left, right;
+    right.min_p = .005f;
+    std::vector<int> reads;
+    auto read = [&](int id, std::vector<float>& out) {
+        reads.push_back(id);
+        out.assign(1, (float)id);
+    };
+    left.capture(batch, 0, 1, read);   // non-Min-P sibling
+    right.capture(batch, 2, 1, read);
+    CHECK((reads == std::vector<int>{2, 3}));
+    CHECK(right.full[0] == std::vector<float>{2.f});
+    CHECK(right.full[1] == std::vector<float>{3.f});
+    right.capture(batch, 1, 0, read);
+    CHECK(right.full[0].empty() && right.full[1].empty());
+    CHECK(right.shared == 2 && right.draft_rows == 1 && right.fallbacks == 2);
+    bool rejected = false;
+    try { right.capture(batch, 3, 1, read); }
+    catch (const std::logic_error&) { rejected = true; }
+    CHECK(rejected && reads.size() == 2);
+    batch[2].tail_bound = -8.f;
+    right.capture(batch, 2, 1, read);
+    CHECK(right.full[0].empty() && right.full[1] == std::vector<float>{3.f});
+    CHECK((reads == std::vector<int>{2, 3, 3}));
+
+    // T=2 admits -8.5 below the GPU gather margin of 8, even with Min-P .005.
+    batch[0].count = 1;
+    batch[0].val[0] = 0.f;
+    batch[0].tail_bound = -8.f;
+    CHECK(!nc_row_certified(batch[0], 0.f, 2.f, 40));
+    CHECK(!nc_row_certified(batch[0], .005f, 2.f, 40));
+    CHECK(nc_row_certified(batch[0], .005f, 1.f, 40));
+    CHECK(nc_row_certified(batch[0], 0.f, 2.f, 1));
+    left.top_k = 40;
+    left.temperature = 2.f;
+    left.capture(batch, 0, 0, read);
+    CHECK(left.full[0] == std::vector<float>{0.f});
+    batch[0].count = 2;
+    batch[0].val[1] = -8.f;
+    CHECK(!nc_row_certified(batch[0], 0.f, 2.f, 2));
+    batch[0].val[1] = -7.f;
+    CHECK(nc_row_certified(batch[0], 0.f, 2.f, 2));
+
+    // Distinct logits can tie after FP32 exp. The full sampler breaks
+    // ties by token ID, so a lower ID outside the compact row could win.
+    batch[0].val[1] = batch[0].tail_bound = -1.e-8f;
+    CHECK(std::exp(-2.e-8f) == 1.f);
+    CHECK(!nc_row_certified(batch[0], 0.f, 1.f, 1));
+    CHECK(!nc_row_certified(batch[0], .005f, 1.f, 1));
+    batch[0].tail_bound = -1.f;
+    CHECK(nc_row_certified(batch[0], 0.f, 1.f, 1));
+
     CHECK(!nc_slot_step_drafts(0));
     CHECK(nc_slot_step_drafts(1));
     CHECK(nc_slot_step_drafts(2));     // 2 writers x (token + draft) = 4 rows, one chunk (as in #225)
@@ -389,6 +521,7 @@ int main() {
     test_scratch_sizing();
     test_chunks();
     test_draft_policy();
+    test_sampled_proposal_gate();
     test_config_gate();
     test_slot_reclaim();
     test_reserve();
