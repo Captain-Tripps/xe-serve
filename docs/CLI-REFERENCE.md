@@ -71,11 +71,28 @@ Estimate: `0.6 GB/s` of packed expert bytes per physical core (AVX2 path; the sh
 | `--prefill-chunk <N>` | `0` auto | `0..8192` (DeepSeek-V4.1: `0..49152`, auto runs prompts up to 48K in one call; GLM-5.3-Flash: `0..32768`, auto takes the widest chunk that fits VRAM, stepping down `16384 -> 8192 -> 4096 -> 2048 -> 1024 -> 512`); `> 128` supported on Qwen4, Qwen3.5/3.8, NemotronH, Llama/Qwen3, Inkling-2 (`<= 2048`), Gemma-4 (`<= 4096`), DeepSeek-V4.1, GLM-5.3, and NemoChonk |
 | `--exl3-prefill-dtype <auto\|fp16\|int8\|int4>` | `auto` | EXL3 (`mul1`) prefill (`M > 16`) precision. Env `XE_EXL3_PREFILL_DTYPE`. Qwen3.8 / Llama: `auto` = INT8 L2-Strip (`<= 5 bpw`). Gemma-4: `auto` = exact FP16, `int8` opt-in. Qwen4: `auto` = INT8 experts at `<= 5 bpw`. `int4`: strictly opt-in `734 TOPS` `INT4×INT4` (`K=64`) L2-Strip (`0.5 B/wt`) on Qwen4, Qwen3.5/3.8, Gemma-4, and Llama |
 | `--vision [path]` / `--no-vision` | auto | Bare `--vision` finds a sidecar or embedded weights (PNG/JPEG + optional runtime `dlopen("libwebp.so.7")` WebP). EXL3 Qwen4 with embedded non-BF16 vision auto-disables with a notice; explicit `--vision` / `--image` still fails closed |
-| `--vision-residency <vram\|ram>` | `vram` | `ram` keeps the `851.8 MiB` ViT in host RAM with double-buffered `BCS1` block prefetch (`XE_VISION_RESIDENCY`). Mistral 5 / NemoChonk (Pixtral encoder in the consolidated checkpoint, needs the optional `nemochonk_vision` kernel module) defaults to `ram`: `3.05 GiB` pinned host + `0.16 GiB` VRAM layer arena; `vram` = `3.11 GiB` resident |
+| `--vision-residency <vram\|ram>` | `vram` | `ram` keeps the `851.8 MiB` ViT in host RAM with double-buffered `BCS1` block prefetch (`XE_VISION_RESIDENCY`). Mistral 5 / NemoChonk (Pixtral in consolidated or HF EXL3 mul1 checkpoints, requires the optional `nemochonk_vision` kernel module) defaults to `ram`: `3.05 GiB` pinned host + `0.16 GiB` VRAM layer arena; `vram` = `3.11 GiB` resident |
 | `--image <path>` | repeatable | Image for CLI `--chat` |
 | `--lora <dir>`, `--lora-scale <f>` | off, `1.0` | Qwen4 MoE FP32 PEFT LoRA, single GPU (`13` modules incl. `mlp.moe_out` & `linear_attn.in_proj_{a,b}`, rank `1..128`, bit-exact `--lora-scale 0`) |
 | `--loop [dir]`, `--loop-depth <1\|2\|3>` | off | Experimental Looped-Qwen4 add-on |
 | `--force-spirv` | off | Portable SPIR-V JIT instead of AOT pack |
+
+**NemoChonk Nano Pixtral.** Bare `--vision` uses the text checkpoint's encoder. Use
+`--vision <directory>` to select a compatible consolidated BF16 or HF EXL3 mul1
+tower separately. EXL3 weights expand to BF16 during loading, with the same RAM
+or VRAM residency options as the consolidated tower. No converted checkpoint is
+needed. The encoder requires `nemochonk_vision` in the kernel pack. Older packs
+can omit it. Rebuild with `ONLY_STEMS=nemochonk_vision bash kernels/build_all.sh`
+if needed. Explicit vision requests fail on missing or incompatible weights.
+Automatic discovery can fall back to text when an embedded EXL3 tower is unsupported.
+
+For two to four NemoChonk slots on **one GPU**, pass `--max-concurrent 2`,
+`3` or `4` with `--vision` or an explicit `--vision-residency ram|vram`.
+Multi-slot serving stays text-only by default. Each request binds its own image
+rows during prefill. The encoder is shared and uses the existing image cache.
+Image encoding holds the engine lock, so several uncached images in one prefill
+segment can delay other requests' decode steps. Vision supports at most four
+slots. TP, EP and multi-stage PP are unsupported in this mode.
 
 ## Memory and cache
 
@@ -333,7 +350,7 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_DSV41_PREFILL_STREAM` | DeepSeek-V4.1 prefill cold tail-streaming: `1` (default) streams cold prefill misses through probation slots without evicting hot decode experts (zero-Belady); `0` disables |
 | `XE_DSV41_CPU_COLD` | DeepSeek-V4.1 portable self-tuning AVX2 CPU-in-RAM EXL3 offload (`0..8`, default `0` = off): max RAM-resident experts per layer run on CPU in parallel with GPU/PCIe |
 | `XE_DSV41_HOST_S0_SHARE` | DeepSeek-V4.1 partial 2-stage `--pp 2` host RAM split (`0.1..0.9`, default `0.54`): fraction of `--moe-host-gb` assigned to Stage 0 (higher routing entropy) to reduce total NVMe cold reads at zero extra RAM |
-| `XE_EMBED_HOST` | DeepSeek-V4.1 & GLM-5.3 BF16 `embed_tokens` / `embed.weight` mmap host-gather (`1` default on MoE offload, `0` forces VRAM): reclaims `~1.21–1.26 GiB` VRAM (`+159` GLM / `+118` DeepSeek Stage-0 expert slots) with zero extra host RAM and bit-exact `ndiff = 0` output |
+| `XE_EMBED_HOST` | DeepSeek-V4.1 & GLM-5.3 BF16 `embed_tokens` / `embed.weight` mmap host-gather (`1` default on MoE offload, `0` forces VRAM): reclaims `~1.21–1.26 GiB` VRAM (`+159` GLM / `+118` DeepSeek Stage-0 expert slots) with zero extra host RAM and bit-exact `ndiff = 0` output. Muse Glimmer 1.5: opt-in (default `0`); `1` keeps a BF16 `embed_tokens` table (EXL3 / BF16 checkpoints) in pinned host RAM, which frees `2.50 GiB` VRAM and uses the same amount of host RAM; packed INT4 tables stay in VRAM |
 | `XE_QWEN4_PREFILL_STREAM` | Qwen4 / Qwen3.8-Flash-Next `180B` zero-Belady prefill tail-streaming (`1` default, `0` legacy LRU): streams prefill misses through probation slots without evicting hot decode experts |
 | `XE_DSV41_TS_CALL` | DeepSeek-V4.1 profiling: `1` with `XE_SERVE_TS_PROFILE=1` prints GPU busy time, idle gaps and host prologue for each stage call |
 | `XE_SERVE_TS_MBU_GBPS` | With `XE_SERVE_TS_PROFILE=1`, set a positive reference bandwidth in decimal GB/s (`0` default, off). Prints [single-row projection weight bandwidth](EXL3-CONVERSION-GUIDE.md#projection-bandwidth), not hardware traffic counters. |

@@ -69,6 +69,7 @@
 #include "nemochonk_model.hpp"
 #include "nemochonk_slot_policy.hpp"
 #include "nemochonk_vision.hpp"
+#include "nemochonk_vision_request.hpp"
 #include "muse_glimmer_model.hpp"
 #include "muse_batch.hpp"
 #include "muse_glimmer_vision.hpp"
@@ -7945,6 +7946,7 @@ using DsLineageCache = xe2::LineagePrefixCache<xe2::DeepseekV41Pipeline::PrefixS
 using Dsv41SlotPool = xe2::Dsv41SlotPool<xe2::DeepseekV41Pipeline>;
 
 using NcLineageCache = xe2::LineagePrefixCache<xe2::NemoChonkPipeline::PrefixSnap>;
+using NcVisionRequest = xe2::ncv::VisionRequest<xe2::NemoChonkEmbedSpan>;
 using MuseLineageCache = xe2::LineagePrefixCache<xe2::MuseGlimmerPipeline::PrefixSnap>;
 
 // Several NemoChonk requests on one engine (--max-concurrent N): every request gets a slot with its own KV, recurrent and
@@ -8278,6 +8280,7 @@ private:
 // (exact greedy ndiff=0 and lossless sampled rejection sampling via glm5_spec_decode).
 static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                  const std::vector<int>& prompt,
+                                 NcVisionRequest& vision,
                                  int max_tokens,
                                  int mtp_k,
                                  int prefill_chunk,
@@ -8289,12 +8292,11 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                  NcLineageCache* prefix_cache = nullptr,
                                  int system_prefix_tokens = 0,
                                  int think_open_id = -1,
-                                 NemoChonkSlotPool::Turn* turn = nullptr,
-                                 const std::vector<int>* cache_key = nullptr) {
+                                 NemoChonkSlotPool::Turn* turn = nullptr) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     // Prefix-cache identity: the prompt, or (multimodal) the prompt with [IMG] ids replaced by content-hash ids.
-    const std::vector<int>& ckey = cache_key ? *cache_key : prompt;
+    const std::vector<int>& ckey = vision.key(prompt);
     if (ckey.size() != prompt.size()) throw std::runtime_error("nemochonk: prefix-cache key length mismatch");
     const int vocab = pipe.config().vocab_size;
     const int max_seq = pipe.max_seq_len();
@@ -8352,6 +8354,13 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         ckey, cached_tokens, system_prefix_tokens, think_open_id,
         prefix_cache && prefix_cache->enabled() && prefix_cache->max_bytes() > 0);
     int cur_pos = cached_tokens;
+    // Never leave overrides on the pipeline when yielding the engine to another slot.
+    auto prefill_segment = [&](const std::vector<int32_t>& ids, bool skip_output) {
+        return vision.prefill(pipe, cur_pos, (int)ids.size(), abort_cb, [&] {
+            return pipe.prefill_from(ids, cur_pos, prefill_chunk, !skip_output && want_logits ? &logits : nullptr,
+                                     want_mtp, abort_cb, skip_output);
+        });
+    };
     // With other requests waiting, long prompts run in segments and the engine changes hands between them.
     auto run_shared_segs = [&](int target_pos) -> bool {
         constexpr int kSeg = 8192;
@@ -8359,7 +8368,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             turn->yield_prompt();
             if (!turn->contended()) break;
             std::vector<int32_t> sub(p32.begin(), p32.begin() + cur_pos + kSeg);
-            const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, want_mtp, abort_cb, /*skip_output=*/true);
+            const int rc = prefill_segment(sub, /*skip_output=*/true);
             if (rc < 0 && io.should_abort()) return false;
             cur_pos += kSeg;
         }
@@ -8370,7 +8379,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         if (target_pos <= cur_pos) return true;
         if (!run_shared_segs(target_pos)) return false;
         std::vector<int32_t> sub(p32.begin(), p32.begin() + target_pos);
-        const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, want_mtp, abort_cb, /*skip_output=*/true);
+        const int rc = prefill_segment(sub, /*skip_output=*/true);
         if (rc < 0 && io.should_abort()) return false;
         auto snap = pipe.capture_prefix_snapshot();
         const uint64_t sb = snap.bytes();
@@ -8395,8 +8404,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
         return 0;
     }
-    int tok = pipe.prefill_from(p32, cur_pos, prefill_chunk, want_logits ? &logits : nullptr,
-                                want_mtp, abort_cb, /*skip_output=*/false);
+    int tok = prefill_segment(p32, /*skip_output=*/false);
     if (tok < 0 && io.should_abort()) {
         prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
         return 0;
@@ -11390,11 +11398,16 @@ static int run_main(int argc, char** original_argv) {
             vision_weights_path.clear();
         }
     }
-    // Mistral 5 / NemoChonk: Pixtral vision weights ship inside the consolidated checkpoint; the encoder needs the
-    // optional nemochonk_vision kernel module, without which the engine stays text-only.
+    // Mistral 5 / NemoChonk: consolidated or EXL3 Pixtral tower. An explicit directory can override the tower.
+    // The optional nemochonk_vision module is required for image requests.
+    const std::string& nc_vision_dir = vision_path.empty() ? model_dir : vision_path;
     const bool nc_vision_weights = model_type == "nemochonk" && !no_vision &&
-                                   xe2::NemoChonkVisionEncoder::has_vision_weights(model_dir);
+                                   xe2::NemoChonkVisionEncoder::has_vision_weights(nc_vision_dir);
     const bool nc_vision_avail = nc_vision_weights && xe2::NemoChonkVisionEncoder::kernels_present(kernel_dir);
+    if (model_type == "nemochonk" && want_vision && !nc_vision_avail) {
+        throw std::runtime_error(nc_vision_weights ? "NemoChonk --vision requires the nemochonk_vision kernel module"
+                                                   : "NemoChonk --vision requires a compatible vision checkpoint directory");
+    }
     if (nc_vision_weights && !nc_vision_avail) {
         std::fprintf(stderr, "[NcVision] Kernel module nemochonk_vision is missing from %s: serving text-only "
                              "(rebuild with kernels/build_all.sh or install a kernel pack that ships it)\n",
@@ -11937,7 +11950,7 @@ static int run_main(int argc, char** original_argv) {
             umsg.role = "user";
             umsg.content = chat_text;
             if (!cli_image_paths.empty() && model_type == "nemochonk") {
-                const xe2::NcVisionConfig ncfg = xe2::NcVisionConfig::from_dir(model_dir);
+                const xe2::NcVisionConfig ncfg = xe2::NcVisionConfig::from_dir(nc_vision_dir);
                 for (const auto& ipath : cli_image_paths) {
                     std::ifstream ifs(ipath, std::ios::binary);
                     if (!ifs) throw std::runtime_error("Cannot open --image file: " + ipath);
@@ -11949,10 +11962,7 @@ static int run_main(int argc, char** original_argv) {
                     if (!xe2::vision::decode_image_rgb(rimg.bytes.data(), rimg.bytes.size(), src_w, src_h, rgb_tmp, ierr)) {
                         throw std::runtime_error("Invalid --image " + ipath + ": " + ierr);
                     }
-                    const auto [cols, rows] = xe2::ncv::image_token_grid(src_w, src_h, ncfg);
-                    rimg.grid_h = rows * ncfg.spatial_merge_size;
-                    rimg.grid_w = cols * ncfg.spatial_merge_size;
-                    rimg.num_tokens = rows * cols;
+                    const int cols = xe2::ncv::request_grid(src_w, src_h, ncfg, rimg.grid_h, rimg.grid_w, rimg.num_tokens);
                     rimg.content_hash = xe2::vision::hash_bytes_fnv1a64(rimg.bytes.data(), rimg.bytes.size());
                     umsg.parts.push_back({ChatContentPart::Kind::Image, "", rimg.num_tokens, cols});
                     cli_images.push_back(std::move(rimg));
@@ -12708,11 +12718,26 @@ static int run_main(int argc, char** original_argv) {
         po.model.mtp_disable = nc_no_mtp;
         po.model.slots = serve_mode ? std::max(1, max_concurrent) : 1;
         po.model.prefill_chunk = prefill_chunk;  // the slot-mode scratch is sized for the prefill chunk at load
+        bool nc_vision_enabled = xe2::ncv::enable_vision_for_slots(
+            po.model.slots, vision_explicit || vision_residency_flag, nc_vision_avail,
+            po.tp, po.ep, po.pp, po.devices.size());
         // Vision: reserve the encoder's peak VRAM before the expert tier sizes itself.
         const bool nc_vision_resident = vision_residency_requested == xe2::VisionWeightResidency::Device;
-        if (nc_vision_avail && po.model.slots == 1) {
-            po.model.vram_reserve_bytes += xe2::NemoChonkVisionEncoder::planned_vram_bytes(
-                xe2::NcVisionConfig::from_dir(model_dir), nc_vision_resident);
+        if (nc_vision_enabled) {
+            try {
+                const auto vcfg = xe2::NcVisionConfig::from_dir(nc_vision_dir);
+                if (vcfg.text_dim != nc_cfg.dim || vcfg.image_token_id != tok.token_to_id("[IMG]") ||
+                    vcfg.image_break_token_id != tok.token_to_id("[IMG_BREAK]") ||
+                    vcfg.image_end_token_id != tok.token_to_id("[IMG_END]")) {
+                    throw std::runtime_error("NemoChonk vision projector or image token IDs do not match the text checkpoint");
+                }
+                if (vcfg.exl3) xe2::NemoChonkVisionEncoder::validate_exl3(nc_vision_dir, vcfg);
+                po.model.vram_reserve_bytes += xe2::NemoChonkVisionEncoder::planned_vram_bytes(vcfg, nc_vision_resident);
+            } catch (const std::exception& ex) {
+                if (vision_explicit || vision_residency_flag || !nc_cfg.exl3_mul1) throw;
+                std::fprintf(stderr, "[NcVision] Unsupported embedded tower (%s). Serving text only.\n", ex.what());
+                nc_vision_enabled = false;
+            }
         } else if (!cli_image_paths.empty()) {
             throw std::runtime_error("Fail-closed: --image on nemochonk needs the checkpoint's vision encoder and the "
                                      "nemochonk_vision kernel module (remove --no-vision)");
@@ -12721,9 +12746,9 @@ static int run_main(int argc, char** original_argv) {
         const int eff_mtp_k = pipe.has_mtp() ? nc_mtp_k : 0;
         std::printf("[nemochonk] %s | mtp_k=%d\n", pipe.describe().c_str(), eff_mtp_k);
         std::unique_ptr<xe2::NemoChonkVisionEncoder> nc_vision;
-        if (nc_vision_avail && po.model.slots == 1) {
+        if (nc_vision_enabled) {
             const auto tv0 = std::chrono::steady_clock::now();
-            nc_vision = std::make_unique<xe2::NemoChonkVisionEncoder>(pipe.primary_runtime(), kernel_dir, model_dir,
+            nc_vision = std::make_unique<xe2::NemoChonkVisionEncoder>(pipe.primary_runtime(), kernel_dir, nc_vision_dir,
                                                                       nc_vision_resident, vision_image_cache_bytes);
             const auto& vc = nc_vision->config();
             std::printf("[NcVision] Enabled: %dL Pixtral ViT + patch merger + adapter | residency=%s | "
@@ -12735,44 +12760,7 @@ static int run_main(int argc, char** original_argv) {
         } else if (model_type == "nemochonk" && !nc_vision_weights) {
             std::printf("[NcVision] %s\n", no_vision ? "Disabled (--no-vision)" : "No vision weights in checkpoint (text-only)");
         }
-        // Encodes the request's images, installs their [IMG] embedding overrides on the pipeline and returns the
-        // prefix-cache key (empty for text-only prompts). Overrides stay installed until the guard clears them.
-        struct NcVisionRequest {
-            std::vector<xe2::NcImageEmbeds> encoded;
-            std::vector<int> cache_key;
-        };
-        struct NcOverrideGuard {
-            xe2::NemoChonkPipeline& p;
-            ~NcOverrideGuard() { p.clear_embed_overrides(); }
-        };
-        auto nc_prepare_vision = [&](const std::vector<int>& prompt_ids, const std::vector<RequestImage>& images,
-                                     NcVisionRequest& vr) {
-            if (images.empty()) return;
-            if (!nc_vision) throw std::runtime_error("Multimodal request received but the NemoChonk vision encoder is not loaded");
-            const auto& vc = nc_vision->config();
-            std::vector<std::pair<int, int>> grids;
-            std::vector<uint64_t> hashes;
-            for (size_t i = 0; i < images.size(); ++i) {
-                vr.encoded.push_back(nc_vision->encode_image(images[i].bytes.data(), images[i].bytes.size()));
-                const auto& e = vr.encoded.back();
-                if (e.rows * e.cols != images[i].num_tokens) {
-                    throw std::runtime_error("NemoChonk vision: image " + std::to_string(i) + " encoded to " +
-                                             std::to_string(e.rows * e.cols) + " tokens, prompt reserved " +
-                                             std::to_string(images[i].num_tokens));
-                }
-                grids.emplace_back(e.cols, e.rows);
-                hashes.push_back(e.content_hash);
-            }
-            const auto rows = xe2::ncv::align_image_rows(prompt_ids, grids, vc);
-            std::vector<xe2::NemoChonkEmbedSpan> ov;
-            ov.reserve(rows.size());
-            for (const auto& r : rows) {
-                const auto& e = vr.encoded[(size_t)r.image];
-                ov.push_back({r.pos, r.count, e.embeds_bf16->data() + (size_t)r.row * (size_t)e.cols * (size_t)vc.text_dim});
-            }
-            vr.cache_key = xe2::ncv::cache_key_prompt(prompt_ids, rows, hashes);
-            pipe.set_embed_overrides(ov);
-        };
+        xe2::ncv::ImagePrefixIds nc_image_ids; // shared by all slots of this encoder
         if (serve_mode) {
             HttpServerConfig hc;
             hc.host = host;
@@ -12815,9 +12803,6 @@ static int run_main(int argc, char** original_argv) {
             hc.prefix_cache_bytes = [&nc_pc] { return nc_pc.cur_bytes(); };
             const int nc_think_open = tok.reasoning_block(model_type).open_id;
             if (max_concurrent > 1) {
-                hc.vision = false;
-                hc.vision_vram_mib = 0;
-                hc.vision_probe = {};
                 hc.max_concurrent = max_concurrent;
                 NemoChonkSlotPool slot_pool(pipe, max_concurrent, prefix_cache_enabled, nc_pc_budget);
                 hc.prefix_cache = prefix_cache_enabled;
@@ -12828,10 +12813,11 @@ static int run_main(int argc, char** original_argv) {
                 return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                     GenerateStats st;
                     SessionIO io = make_server_io(req, std::move(cb), st);
-                    NemoChonkSlotPool::Turn turn(slot_pool, req.prompt_ids, req.max_tokens, [&io] { return io.should_abort(); });
-                    if (turn.cancelled()) return st;
+                    NcVisionRequest vision(req.prompt_ids, req.images, nc_vision.get(), nc_image_ids);
+                    NemoChonkSlotPool::Turn turn(slot_pool, vision.key(req.prompt_ids), req.max_tokens, [&io] { return io.should_abort(); });
+                    if (turn.cancelled() || io.should_abort()) return st;
                     if (req.on_start) req.on_start();
-                    run_nemochonk_session(pipe, req.prompt_ids, req.max_tokens, eff_mtp_k, prefill_chunk,
+                    run_nemochonk_session(pipe, req.prompt_ids, vision, req.max_tokens, eff_mtp_k, prefill_chunk,
                                           req.stop_on_eos, eos_ids, req.sampling, "", io, turn.cache(),
                                           req.system_prefix_tokens, nc_think_open, &turn);
                     return st;
@@ -12847,22 +12833,17 @@ static int run_main(int argc, char** original_argv) {
             return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
                 GenerateStats st;
                 SessionIO io = make_server_io(req, std::move(cb), st);
-                NcVisionRequest vr;
-                NcOverrideGuard og{pipe};
-                nc_prepare_vision(req.prompt_ids, req.images, vr);
-                run_nemochonk_session(pipe, req.prompt_ids, req.max_tokens, eff_mtp_k, prefill_chunk,
+                NcVisionRequest vision(req.prompt_ids, req.images, nc_vision.get(), nc_image_ids);
+                run_nemochonk_session(pipe, req.prompt_ids, vision, req.max_tokens, eff_mtp_k, prefill_chunk,
                                       req.stop_on_eos, eos_ids, req.sampling, "", io,
-                                      nc_pc.enabled() ? &nc_pc : nullptr, req.system_prefix_tokens, nc_think_open,
-                                      nullptr, vr.cache_key.empty() ? nullptr : &vr.cache_key);
+                                      nc_pc.enabled() ? &nc_pc : nullptr, req.system_prefix_tokens, nc_think_open);
                 return st;
             });
         }
         Tokenizer::StreamDecoder* dec = nullptr;
         SessionIO io = make_cli_io(dec);
-        NcVisionRequest cli_vr;
-        NcOverrideGuard cli_og{pipe};
-        nc_prepare_vision(prompt, cli_images, cli_vr);
-        int rc = run_nemochonk_session(pipe, prompt, max_tokens, eff_mtp_k, prefill_chunk, stop_on_eos, eos_ids, sp,
+        NcVisionRequest vision(prompt, cli_images, nc_vision.get(), nc_image_ids);
+        int rc = run_nemochonk_session(pipe, prompt, vision, max_tokens, eff_mtp_k, prefill_chunk, stop_on_eos, eos_ids, sp,
                                        dump_logits_path, io);
         finish_cli_io(dec);
         return rc;
