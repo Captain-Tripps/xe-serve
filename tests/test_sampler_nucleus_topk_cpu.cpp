@@ -113,6 +113,44 @@ struct Counts {
     int min_wide = 1 << 30, max_wide = 0;
 };
 
+// One speculative round per seed: a proposal from the certified row, then its verification against the same row. Both must
+// match sample_with_probs / verify_draft_token_dist on the full row in tokens, probabilities and RNG state. `s1` is the
+// second --tp 2 shard or null.
+void check_spec_row(const std::vector<float>& row, const std::vector<float>& draft_row, const GpuTop64Mass& s0, int V0,
+                    const GpuTop64Mass* s1, int V1, SamplingParams p, uint64_t seed, const char* what) {
+    const int V = (int)row.size();
+    Sampler full(seed), top(seed);
+    std::vector<int> fi, ti;
+    std::vector<float> fp, tp;
+    int tt = -1;
+    const int ft = full.sample_with_probs(row.data(), V, p, fi, fp);
+    if (!top.sample_nucleus_with_probs(s0, V0, s1, V1, p, ti, tp, tt)) tt = top.sample_with_probs(row.data(), V, p, ti, tp);
+    check(tt == ft && ti == fi && tp == fp, what, (long)seed);
+    // A proposal from another distribution, so that acceptance, rejection and the residual draw all occur.
+    std::vector<int> qi;
+    std::vector<float> qp;
+    Sampler q(seed + 17);
+    for (int round = 0; round < 4; ++round) {
+        const int d = q.sample_with_probs(draft_row.data(), V, p, qi, qp);
+        int fr = -1, tr = -1;
+        bool ta = false;
+        const bool fa = full.verify_draft_token_dist(row.data(), V, d, qi.data(), qp.data(), (int)qi.size(), p, fr);
+        if (!top.verify_draft_nucleus(s0, V0, s1, V1, p, d, qi.data(), qp.data(), (int)qi.size(), ta, tr)) {
+            ta = top.verify_draft_token_dist(row.data(), V, d, qi.data(), qp.data(), (int)qi.size(), p, tr);
+        }
+        check(ta == fa && (fa || tr == fr), what, (long)seed * 10 + round);
+    }
+    check(top.sample_one(row.data(), V, p) == full.sample_one(row.data(), V, p), "same RNG state after a speculative round", (long)seed);
+}
+
+std::vector<float> perturbed(const std::vector<float>& row) {
+    std::mt19937 rng(99);
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> out(row);
+    for (auto& v : out) v += nd(rng);
+    return out;
+}
+
 // Every mass variant and tie order, `draws` consecutive draws per seed, each compared with the reference draw.
 void check_row(const std::vector<float>& row, SamplingParams p, int seeds, int draws, std::mt19937& gen, Counts& c,
                const char* what) {
@@ -122,6 +160,7 @@ void check_row(const std::vector<float>& row, SamplingParams p, int seeds, int d
     if (!fits) { c.min_wide = std::min(c.min_wide, ref.nucleus); c.max_wide = std::max(c.max_wide, ref.nucleus); }
     ++c.rows;
     const double err = logit_mass_rel_bound(V);
+    const std::vector<float> draft_row = perturbed(row);
     for (int ties_high = 0; ties_high < 2; ++ties_high) {
         GpuTop64Mass base = gpu_top64(row, ties_high != 0);
         std::vector<float> masses = {(float)ref.mass, emulated_gpu_mass(row, p, gen), (float)(ref.mass * (1.0 - 0.9 * err)),
@@ -150,6 +189,7 @@ void check_row(const std::vector<float>& row, SamplingParams p, int seeds, int d
                     }
                     ++c.draws;
                 }
+                check_spec_row(row, draft_row, g, V, nullptr, 0, p, (uint64_t)seed, "speculative round from the top-64");
             }
         }
     }
@@ -341,6 +381,7 @@ int main() {
                 return sh;
             };
             const RefCut ref = reference_cut(row, p);
+            const std::vector<float> draft_row = perturbed(row);
             ++tp2.rows;
             for (int variant = 0; variant < 2; ++variant) {
                 const GpuTop64Mass s0 = mk_shard(r0, 0, variant == 1);
@@ -361,6 +402,7 @@ int main() {
                             check(top.sample_one(row.data(), V, p) == want, "tp2 fallback draw matches reference", d);
                         }
                     }
+                    check_spec_row(row, draft_row, s0, V0, &s1, V1, p, p.seed, "tp2 speculative round from the top-64");
                 }
             }
         };
