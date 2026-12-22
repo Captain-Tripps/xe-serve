@@ -532,8 +532,18 @@ public:
     bool verify_draft_nucleus(const GpuTop64Mass& s0, int V0, const GpuTop64Mass* s1, int V1, const SamplingParams& p,
                               int draft_tok, const int* q_ids, const float* q_probs, int n_q, bool& accepted,
                               int& replacement_tok) {
-        if (!(s1 ? build_nucleus_from_tp2_topk(s0, V0, *s1, V1, p) : build_nucleus_from_topk(s0, V0, p))) return false;
-        accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok);
+        auto build_target = [&] {
+            return s1 ? build_nucleus_from_tp2_topk(s0, V0, *s1, V1, p) : build_nucleus_from_topk(s0, V0, p);
+        };
+        if (!build_target()) return false;
+        bool already_built = true;
+        accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok, [&] {
+            if (already_built) {
+                already_built = false;
+                return;
+            }
+            (void)build_target();
+        });
         record(accepted ? draft_tok : replacement_tok, p);
         return true;
     }
