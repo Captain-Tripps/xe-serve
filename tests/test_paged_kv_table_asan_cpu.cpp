@@ -55,13 +55,18 @@ struct MemBackend {
     size_t syncs = 0;
     bool fail_next_alloc = false;
     bool fail_next_d2d = false;
+    bool fail_next_sync = false;
+    int d2d_fail_after = -1;
+    int alloc_fail_after = -1;
     bool track_map = true;
 
     void* alloc_block(size_t bytes) {
-        if (fail_next_alloc) {
+        if (fail_next_alloc || alloc_fail_after == 0) {
             fail_next_alloc = false;
+            alloc_fail_after = -1;
             return nullptr;
         }
+        if (alloc_fail_after > 0) --alloc_fail_after;
         auto a = std::make_unique<Alloc>();
         a->data.assign(bytes, 0);
         void* p = a->data.data();
@@ -78,14 +83,22 @@ struct MemBackend {
         ++frees;
     }
     void d2d(void* dst, const void* src, size_t bytes) {
-        if (fail_next_d2d) {
+        if (fail_next_d2d || d2d_fail_after == 0) {
             fail_next_d2d = false;
+            d2d_fail_after = -1;
             throw std::runtime_error("d2d injected failure");
         }
+        if (d2d_fail_after > 0) --d2d_fail_after;
         std::memcpy(dst, src, bytes);
         ++d2ds;
     }
-    void sync() { ++syncs; }
+    void sync() {
+        ++syncs;
+        if (fail_next_sync) {
+            fail_next_sync = false;
+            throw std::runtime_error("sync injected failure");
+        }
+    }
 };
 
 struct PreallocBackend {
@@ -251,6 +264,94 @@ void test_backward_shift_hash_and_exception_safety() {
     std::printf("[PASS] backward-shift hash churn, self-attach, trim recycle & exception safety\n");
 }
 
+void test_cow_failure_drains_and_retry() {
+    const PagedKvGeom g{16, 3, 64};
+    MemBackend be;
+    {
+        PagedKvTable<MemBackend> tbl(be, g, 2, 4, 4);
+        const auto toks = seq_tokens(32, 500);
+        const PagedKvKeyContext ctx{16, 1, 0, 0xC0AULL};
+
+        assert(tbl.prepare_slot_write(0, 0, 32));
+        assert(tbl.publish_prefix_blocks(0, ctx, toks.data(), toks.size()) == 2);
+        assert(tbl.try_attach_shared_prefix(1, ctx, toks.data(), toks.size()) == 2);
+        const int32_t shared0 = tbl.slot_phys_id(1, 0);
+        const int32_t shared1 = tbl.slot_phys_id(1, 1);
+        assert(tbl.phys_refcount(shared0) == 3 && tbl.phys_refcount(shared1) == 3);
+        for (int layer = 0; layer < 3; ++layer) {
+            std::memset(tbl.block_layer_ptr(shared0, layer), 0x30 + layer, 64);
+            std::memset(tbl.block_layer_ptr(shared1, layer), 0x40 + layer, 64);
+        }
+        (void)tbl.take_slot_dirty(1);
+
+        // The fourth copy is the first layer of the second shared block. Growth has
+        // already appended a third block, so the failed attempt must stay dirty.
+        be.d2d_fail_after = 3;
+        bool caught = false;
+        try {
+            (void)tbl.prepare_slot_write(1, 0, 48);
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        assert(caught);
+        assert(tbl.slot_phys_id(1, 0) == shared0);
+        assert(tbl.slot_phys_id(1, 1) == shared1);
+        assert(tbl.phys_refcount(shared0) == 3 && tbl.phys_refcount(shared1) == 3);
+        assert(tbl.take_slot_dirty(1));
+
+        // A post-copy sync failure follows the same drain path, but nothing was
+        // published or mutated in the slot row: the unchanged row stays clean.
+        be.fail_next_sync = true;
+        caught = false;
+        try {
+            (void)tbl.prepare_slot_write(1, 0, 48);
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        assert(caught);
+        assert(tbl.slot_phys_id(1, 0) == shared0);
+        assert(tbl.slot_phys_id(1, 1) == shared1);
+        assert(!tbl.take_slot_dirty(1));
+
+        assert(tbl.prepare_slot_write(1, 0, 48));
+        const int32_t cow0 = tbl.slot_phys_id(1, 0);
+        const int32_t cow1 = tbl.slot_phys_id(1, 1);
+        assert(cow0 != shared0 && cow1 != shared1);
+        assert(tbl.phys_refcount(cow0) == 1 && tbl.phys_refcount(cow1) == 1);
+        assert(tbl.phys_refcount(shared0) == 2 && tbl.phys_refcount(shared1) == 2);
+        for (int layer = 0; layer < 3; ++layer) {
+            assert(static_cast<const uint8_t*>(tbl.block_layer_ptr(cow0, layer))[0] == uint8_t(0x30 + layer));
+            assert(static_cast<const uint8_t*>(tbl.block_layer_ptr(cow1, layer))[0] == uint8_t(0x40 + layer));
+        }
+        tbl.release_slot(0);
+        tbl.release_slot(1);
+    }
+    assert(be.live.empty());
+
+    // A late growth allocation failure (after the first block's three layer allocations)
+    // leaves the already-appended block in the row, and the slot stays dirty.
+    MemBackend be2;
+    {
+        PagedKvTable<MemBackend> growth(be2, g, 1, 4, 4);
+        (void)growth.take_slot_dirty(0);
+        be2.alloc_fail_after = 3;
+        bool caught = false;
+        try {
+            (void)growth.prepare_slot_write(0, 0, 32);
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        assert(caught);
+        assert(growth.slot_num_blocks(0) == 1);
+        assert(growth.take_slot_dirty(0));
+        assert(growth.prepare_slot_write(0, 0, 32));
+        assert(growth.slot_num_blocks(0) == 2);
+        growth.release_slot(0);
+    }
+    assert(be2.live.empty());
+    std::printf("[PASS] COW copy/sync/growth failure drain, dirty state and retry\n");
+}
+
 void test_randomized_stress() {
     const PagedKvGeom g{16, 4, 64};
     constexpr int kSlots = 6;
@@ -362,6 +463,7 @@ int main() {
     test_geom_and_validation();
     test_zero_heap_alloc_hot_paths();
     test_backward_shift_hash_and_exception_safety();
+    test_cow_failure_drains_and_retry();
     test_randomized_stress();
     std::printf("[ALL PASS] test_paged_kv_table_asan_cpu\n");
     return 0;

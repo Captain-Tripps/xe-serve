@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include "l0_runtime.hpp"
+#include "l0_module_path.hpp"
 #include "env_num.hpp"
 #include "host_pin_budget.hpp"
 #include "vram_reserve.hpp"
@@ -609,13 +610,9 @@ ze_module_handle_t L0Runtime::load_module(const std::string& kernel_dir, const s
             std::fprintf(stderr, "[L0] no native module %s\n", aot.c_str());
         }
     }
-    std::string spv = kernel_dir + "/" + stem + ".spv";
-    if (!arch_tag_.empty()) {
-        // Prefer the SPIR-V emitted for this GPU arch (ocloc's SPIR-V is per-device);
-        // <stem>.spv is the portable fallback built for the default Xe2 target.
-        std::string arch_spv = kernel_dir + "/" + stem + "_" + arch_tag_ + ".spv";
-        if (std::ifstream(arch_spv, std::ios::binary).good()) spv = arch_spv;
-    }
+    // DG2/Xe1 is the only arch-specific SPIR-V consumer. Battlemage uses the
+    // validated portable SPIR-V rather than a stale arch-specific artifact.
+    std::string spv = l0_select_spv_path(kernel_dir, stem, arch_tag_);
     {
         std::ifstream test(spv, std::ios::binary);
         if (test.good()) {

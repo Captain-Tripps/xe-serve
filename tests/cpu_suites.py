@@ -65,9 +65,12 @@ SUITES = [
     cpp("test_dflash_ext_cpu"),
     cpp("test_dflash_suffix_cascade_cpu", opt=["-O3", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_dspine_b16_cpu"),
+    cpp("test_slot_step_batch_cpu", flags=PTHREAD),
+    cpp("test_muse_swa_dma_cpu"),
     cpp("test_dflash_vocab_map_cpu"),
     cpp("test_dflash_w4_cpu"),
     cpp("test_eos_ids_cpu"),
+    cpp("test_engine_slot_dispatch_cpu", flags=PTHREAD),
     cpp("test_exl3_dense_prefill_cpu"),
     cpp("test_exl3_dec_sk_cpu"),
     cpp("test_ts_mbu_cpu"),
@@ -90,6 +93,7 @@ SUITES = [
     cpp("test_i8_tiers_and_prefix", flags=PTHREAD),
     cpp("test_interleave_policy_cpu"),
     cpp("test_kv_int4_cpu"),
+    cpp("test_lfm3_cpu"),
     cpp("test_kv_pool_admission_cpu"),
     cpp("test_m16_single_pass_cpu"),
     cpp("test_manifold_kv_cpu"),
@@ -176,6 +180,7 @@ SUITES = [
         opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
     cpp("test_spec_adaptive_backoff_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_spec_commit_clamp_cpu"),
+    cpp("test_spec_eos_contract_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_thinking_budget_cpu"),
     cpp("test_track3_xe2_kernels_cpu", flags=["-ffp-contract=off"]),
     cpp("test_vram_reserve_cpu"),
@@ -209,6 +214,7 @@ SUITES = [
     cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_dsv41_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_glm53_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_lfm_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_vision_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_inspect_and_templates", srcs=["src/checkpoint_inspect.cpp", "src/safetensors.cpp"] + HTTP_SRC,
         flags=CPU_ONLY + GC + PTHREAD),
@@ -249,7 +255,7 @@ SUITES = [
     cpp("test_llama_kv_i8_cpu"),
     cpp("test_llama_m9_cpu"),
     cpp("test_gemma4_prefix_cache_cpu"),
-    cpp("test_lineage_prefix_cache_cpu"),
+    cpp("test_lineage_prefix_cache_cpu", flags=PTHREAD),
     cpp("test_xe_core_cpu"),
     cpp("test_xe_core_phase1_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_xe_core_concepts_cpu"),
@@ -296,6 +302,7 @@ SUITES = [
     cpp("test_dsv41_spec_hybrid_cpu"),
     cpp("test_dsv41_residency_ext_cpu", flags=PTHREAD),
     cpp("test_dsv41_cache_cpu"),
+    cpp("test_dsv41_slot_pool_cpu", flags=PTHREAD),
     cpp("test_dsv41_decode_residency_cpu"),
     cpp("test_exl3_cpu_cold_moe_cpu", flags=["-pthread"]),
     cpp("test_dsv41_ep2_cpu", flags=PTHREAD),
@@ -333,6 +340,7 @@ SUITES = [
     py("test_xe_exl3_allocate"),
     py("test_xe_moe_profile_xeh1"),
     py("test_xe_release_bench"),
+    py("test_install_pack_pin"),
     py("test_xe_check_hf_quant"),  # offline HF quant compatibility and hardware-fit fixtures
     py("test_build_muse_vocab_map"),  # Muse XeDraft-v2 static+ring vocab-map builder
     py("test_collapse_qwen4_moe_lora"),
@@ -355,6 +363,7 @@ SUITES = [
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
 # means the suite is broken today and the gap is open; the runner prints those lines on every run.
 EXCLUDED = {
+    "test_muse_prefix_gpu": "needs an Intel GPU, matching kernels and a Muse checkpoint for cold and seeded token traces",
     "test_qwen4_hc_grouped_gpu": "needs an Intel GPU and compiled kernel modules",
     "test_i8_m4_gpu": "needs a GPU and the four-row Qwen4 INT8 kernels",
     "test_qwen4_router_m4_gpu": "needs a GPU (four-row fused MoE router)",
@@ -419,6 +428,7 @@ EXCLUDED = {
     "test_glm53_gpu": "needs a GPU and synthetic GLM-5.3 fixtures (hybrid KDA/DSA, EXL3/FP8, 3-tier and --pp 2 parity)",
     "test_glm53_prefill_gpu": "needs a GPU and a synthetic GLM-5.3 fixture (chunkwise KDA, XMX mHC, strip-tiled wide chunks and the P2P stage hand-off against their fallbacks)",
     "test_glm53_tokenizer": "needs a GLM-5.3 tokenizer.json and Python transformers (run standalone against the zai-org tokenizer)",
+    "test_lfm_tokenizer": "needs an LFM3 tokenizer.json/chat_template.jinja and Python transformers (run standalone against the official checkpoint)",
 }
 
 GROUPS = ("cpp", "py", "py-torch")
