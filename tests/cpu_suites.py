@@ -269,6 +269,7 @@ SUITES = [
     cpp("test_nemotron_h_prefix_cache_cpu"),
     py("test_nemotron_h_cascade3_tokenizer"),
     cpp("test_nemochonk_cpu", flags=["-ffp-contract=off"]),
+    cpp("test_nemochonk_exl3_multigpu_cpu", flags=PTHREAD),
     cpp("test_nemochonk_slot_rows_cpu"),
     cpp("test_nemochonk_adaptive_mtp_eos_cpu", flags=["-pthread"]),
     cpp("test_nemochonk_tokenizer_cpu", srcs=TOK),
