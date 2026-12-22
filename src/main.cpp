@@ -33,6 +33,8 @@
 #include "inkling2_prefix_cache.hpp"
 #include "json_mini.hpp"
 #include "llama_model.hpp"
+#include "lfm3_model.hpp"
+#include "lfm3_dflash2.hpp"
 #include "mem_summary.hpp"
 #include "quickstart_advisor.hpp"
 #include "launcher_catalog.hpp"
@@ -2421,6 +2423,288 @@ static int run_qwen3_dflash2_session(xe2::Qwen3HybridEngine& engine,
         }
         if (io.print_tokens) xe2::core::xe_print_token_ids(gen.data(), gen.size());
     }
+    return 0;
+}
+
+// LFM3 drafts a fixed sixteen-row block (anchor + fifteen prediction rows).
+struct Lfm3LivePrefixGuard {
+    SimpleLivePrefixState* live = nullptr;
+    bool keep = false;
+    ~Lfm3LivePrefixGuard() {
+        if (live && !keep) live->clear();
+    }
+};
+
+static int run_lfm3_session(xe2::Lfm3Engine& engine,
+                            xe2::Lfm3DFlash2Drafter* drafter,
+                            const std::vector<int>& prompt,
+                            int prefill_chunk,
+                            int max_tokens,
+                            int draft_k,
+                            bool stop_on_eos,
+                            const std::set<int>& eos_ids,
+                            const xe2::SamplingParams& sp,
+                            const std::string& dump_logits_path,
+                            const SessionIO& io_in = {},
+                            SimpleLivePrefixState* live = nullptr) {
+    SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
+    require_no_thinking_budget(io, "LFM3 DFlash2 verify");
+    if (io.structured || sp.reports_logprobs()) draft_k = 0;
+    if (drafter == nullptr) draft_k = 0;
+    auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
+    const int vocab_size = engine.cfg_.vocab_size;
+    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
+    const bool gpu_tk = sp.uses_gpu_topk() && !io.structured;
+    const bool gpu_nucleus = !gpu_tk && !io.structured && xe2::Sampler::nucleus_from_topk_ok(sp);
+    xe2::Sampler sampler(sp, prompt);
+    int nucleus_fallbacks = 0;
+    Lfm3LivePrefixGuard live_guard{live};
+
+    int cached_tokens = 0;
+    int miss_pos = -1;
+    std::string miss_reason;
+    PrefixCacheResult pc_res = PrefixCacheResult::Disabled;
+    if (live) {
+        const char* miss_c = "";
+        cached_tokens = live->match_strict(prompt, /*need_dflash=*/drafter != nullptr, miss_pos, miss_c);
+        miss_reason = miss_c;
+        if (cached_tokens == 0) {
+            engine.reset_state();
+            live->clear();
+            live->has_dflash = (drafter != nullptr);
+        } else {
+            pc_res = PrefixCacheResult::Live;
+        }
+    } else {
+        engine.reset_state();
+    }
+
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto ms_since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+
+    const int n_prompt = (int)prompt.size();
+    if (live) {
+        live->tokens.reserve((size_t)engine.max_seq_);
+    }
+    int pos = cached_tokens;
+    int first_tok = 0;
+    std::vector<float> logits_host;
+    if ((do_sample && !gpu_tk) || !dump_logits_path.empty()) {
+        logits_host.resize((size_t)17 * vocab_size);
+    }
+    std::vector<int> positions_buf((size_t)std::max(prefill_chunk, 16));
+    std::vector<int> prefill_out((size_t)std::max(prefill_chunk, 16));
+    const auto t_pre0 = now();
+    while (pos < n_prompt) {
+        if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) {
+            if (live) live->clear();
+            return 0;
+        }
+        const int chunk = std::min(prefill_chunk, n_prompt - pos);
+        const bool is_last = (pos + chunk == n_prompt);
+        for (int i = 0; i < chunk; ++i) positions_buf[(size_t)i] = pos + i;
+        const bool need_full = is_last && ((do_sample && !gpu_tk && !gpu_nucleus) || !dump_logits_path.empty());
+        engine.forward_batch(&prompt[(size_t)pos], positions_buf.data(), chunk,
+                             is_last ? prefill_out.data() : nullptr, is_last,
+                             need_full ? logits_host.data() : nullptr, is_last && gpu_tk);
+        if (drafter) drafter->ingest_context(pos, chunk);
+        if (live) live->tokens.insert(live->tokens.end(), prompt.begin() + pos, prompt.begin() + pos + chunk);
+        if (is_last) {
+            if (!do_sample) {
+                first_tok = prefill_out[(size_t)chunk - 1];
+            } else if (gpu_tk) {
+                const int lm_rows = chunk <= engine.max_decode_batch_ ? chunk : 1;
+                const int row = (chunk <= engine.max_decode_batch_) ? chunk - 1 : 0;
+                std::vector<float> tv((size_t)lm_rows * sp.top_k);
+                std::vector<int> ti((size_t)lm_rows * sp.top_k);
+                engine.read_topk_logits(lm_rows, sp.top_k, tv.data(), ti.data());
+                first_tok = sampler.sample_from_topk(tv.data() + (size_t)row * sp.top_k,
+                                                     ti.data() + (size_t)row * sp.top_k, sp.top_k, sp);
+            } else if (gpu_nucleus) {
+                const int lm_rows = chunk <= engine.max_decode_batch_ ? chunk : 1;
+                const int row = (chunk <= engine.max_decode_batch_) ? chunk - 1 : 0;
+                std::vector<xe2::GpuTop64Mass> rows((size_t)lm_rows);
+                engine.read_top64_and_mass_batch(lm_rows, sp.temperature, rows.data());
+                if (!sampler.sample_nucleus_from_topk(rows[(size_t)row], vocab_size, sp, first_tok)) {
+                    ++nucleus_fallbacks;
+                    engine.read_all_logits(logits_host.data(), lm_rows);
+                    first_tok = xe2::sample_structured_target(sampler, logits_host.data() + (size_t)row * vocab_size,
+                                                              vocab_size, sp, io.structured, eos_ids);
+                }
+            } else {
+                first_tok = xe2::sample_structured_target(sampler, logits_host.data(),
+                                                          vocab_size, sp, io.structured, eos_ids);
+            }
+        }
+        pos += chunk;
+    }
+    const double prefill_ms = ms_since(t_pre0);
+
+    if (!dump_logits_path.empty()) {
+        std::ofstream ofs(dump_logits_path, std::ios::binary);
+        if (!ofs) throw std::runtime_error("Cannot open --dump-logits file: " + dump_logits_path);
+        ofs.write(reinterpret_cast<const char*>(logits_host.data()),
+                  (size_t)vocab_size * sizeof(float));
+    }
+
+    std::vector<int> gen;
+    gen.reserve((size_t)std::min(engine.max_seq_, std::max(1, max_tokens)));
+    gen.push_back(first_tok);
+    bool hit_eos = false;
+    emit_token_if_cb(io, first_tok, hit_eos, is_eos(first_tok), stop_on_eos);
+    if (!io.quiet) {
+        xe2::core::xe_print_sampling_banner({sp.temperature, sp.top_p, sp.min_p, false, sp.top_k, sp.seed,
+            do_sample ? "sampled: deterministic DFlash2 drafts, exact target row samples" : "greedy: exact argmax verify"});
+        xe2::core::xe_print_prefill_summary({n_prompt, cached_tokens, 1, prefill_ms, 0.0, false}, first_tok);
+        if (live && pc_res == PrefixCacheResult::Live) {
+            std::printf("[prefix-cache] live: %d of %d prompt tokens reused (miss at %d, %s)\n",
+                        cached_tokens, n_prompt, miss_pos, miss_reason.c_str());
+        }
+    }
+
+    const int k_max = drafter ? std::min({draft_k, drafter->max_draft(), engine.max_decode_batch_ - 1}) : 0;
+    std::vector<float> batch_tk_v((size_t)16 * 64u);
+    std::vector<int> batch_tk_i((size_t)16 * 64u);
+    std::vector<xe2::GpuTop64Mass> batch_nuc(16);
+    bool batch_ready = false;
+    int verify_rows_current = 0;
+    bool full_rows_ready = false;
+
+    auto target_choice = [&](int r, const int* greedy_rows) -> int {
+        if (!do_sample) return greedy_rows[r];
+        if (gpu_tk) {
+            if (!batch_ready) engine.read_topk_logits(r + 1, sp.top_k, batch_tk_v.data(), batch_tk_i.data());
+            return sampler.sample_from_topk(batch_tk_v.data() + (size_t)r * sp.top_k,
+                                            batch_tk_i.data() + (size_t)r * sp.top_k, sp.top_k, sp);
+        }
+        if (gpu_nucleus) {
+            int tok = 0;
+            if (!batch_ready) engine.read_top64_and_mass_batch(r + 1, sp.temperature, batch_nuc.data());
+            if (sampler.sample_nucleus_from_topk(batch_nuc[(size_t)r], vocab_size, sp, tok)) return tok;
+            ++nucleus_fallbacks;
+        }
+        if (!full_rows_ready) {
+            engine.read_all_logits(logits_host.data(), verify_rows_current);
+            full_rows_ready = true;
+        }
+        return xe2::sample_structured_target(sampler, logits_host.data() + (size_t)r * vocab_size,
+                                             vocab_size, sp, io.structured, eos_ids);
+    };
+
+    int cur_tok = first_tok;
+    int rounds = 0, total_drafted = 0, total_accepted = 0;
+    double draft_ms = 0.0, verify_ms = 0.0, commit_ms = 0.0;
+    std::vector<int> drafts(17, 0), v_toks(17, 0), v_pos(17, 0), next_toks(17, 0);
+    std::vector<int> accept_hist(17, 0);
+    xe2::SpecAdaptiveBackoff spec_backoff;
+    const auto t_dec0 = now();
+
+    while (!hit_eos && (int)gen.size() < max_tokens && pos < engine.max_seq_) {
+        int k_cap = xe2::core::xe_clamp_draft_window(k_max, max_tokens - (int)gen.size(), engine.max_seq_, pos,
+                                                     engine.max_decode_batch_);
+        if (drafter && pos + drafter->cfg_.block_size > drafter->ring_cap_) k_cap = 0;
+        const bool bo_blocked = (k_cap > 0 && spec_backoff.blocked());
+        const int k = bo_blocked ? 0 : spec_backoff.choose_k(k_cap);
+        if (bo_blocked) spec_backoff.tick();
+
+        if (k > 0) {
+            const auto td = now();
+            int all15[15];
+            drafter->propose(cur_tok, pos, all15);
+            for (int i = 0; i < k; ++i) drafts[(size_t)i] = all15[i];
+            draft_ms += ms_since(td);
+        }
+
+        v_toks[0] = cur_tok;
+        v_pos[0] = pos;
+        for (int i = 0; i < k; ++i) {
+            v_toks[(size_t)i + 1] = drafts[(size_t)i];
+            v_pos[(size_t)i + 1] = pos + 1 + i;
+        }
+        const int m_ver = 1 + k;
+        const auto tv = now();
+        const bool need_full = do_sample && !gpu_tk && !gpu_nucleus;
+        engine.forward_batch(v_toks.data(), v_pos.data(), m_ver, next_toks.data(), true,
+                             nullptr, gpu_tk || gpu_nucleus);
+        batch_ready = false;
+        verify_rows_current = m_ver;
+        full_rows_ready = false;
+        if (need_full) {
+            engine.read_all_logits(logits_host.data(), m_ver);
+            full_rows_ready = true;
+        }
+        if (gpu_tk) {
+            engine.read_topk_logits(m_ver, sp.top_k, batch_tk_v.data(), batch_tk_i.data());
+            batch_ready = true;
+        } else if (gpu_nucleus) {
+            engine.read_top64_and_mass_batch(m_ver, sp.temperature, batch_nuc.data());
+            batch_ready = true;
+        }
+        const auto vr = xe2::core::xe_verify_choice_match(
+            drafts.data(), k, (int)gen.size(), max_tokens,
+            [&](int r) { return target_choice(r, next_toks.data()); },
+            [&](int t) { return stop_on_eos && is_eos(t); });
+        int n_acc = vr.accepted;
+        int bonus = vr.bonus;
+        const bool matched_stop_draft = (n_acc < k && bonus == drafts[(size_t)n_acc]);
+        xe2::clamp_spec_accepted_tokens(drafts.data(), n_acc, bonus,
+                                        (int)gen.size(), max_tokens, stop_on_eos, eos_ids);
+        verify_ms += ms_since(tv);
+
+        const auto tc = now();
+        if (drafter) drafter->ingest_context(pos, 1 + n_acc);
+        commit_ms += ms_since(tc);
+        rounds += 1;
+        if (k > 0) {
+            spec_backoff.on_round(k, n_acc + (matched_stop_draft ? 1 : 0));
+            total_drafted += k;
+            total_accepted += n_acc;
+            accept_hist[(size_t)n_acc] += 1;
+        }
+        if (live) {
+            live->tokens.push_back(cur_tok);
+            for (int i = 0; i < n_acc; ++i) live->tokens.push_back(drafts[(size_t)i]);
+            live->has_dflash = (drafter != nullptr);
+        }
+        for (int i = 0; i < n_acc && !hit_eos && (int)gen.size() < max_tokens; ++i) {
+            gen.push_back(drafts[(size_t)i]);
+            emit_token_if_cb(io, drafts[(size_t)i], hit_eos, is_eos(drafts[(size_t)i]), stop_on_eos);
+        }
+        if (!hit_eos && (int)gen.size() < max_tokens) {
+            gen.push_back(bonus);
+            emit_token_if_cb(io, bonus, hit_eos, is_eos(bonus), stop_on_eos);
+        }
+        pos += 1 + n_acc;
+        cur_tok = bonus;
+    }
+
+    const double dec_ms = ms_since(t_dec0);
+    const xe2::core::XeSessionTiming timing{n_prompt, cached_tokens, (int)gen.size(), prefill_ms, dec_ms, false};
+    const int gen_after_first = timing.gen_after_first();
+    fill_stats(io, n_prompt, (int)gen.size(), prefill_ms, dec_ms, hit_eos, total_drafted, total_accepted, cached_tokens, rounds);
+    if (io.stats) {
+        io.stats->prefix_result = pc_res;
+        io.stats->cache_miss_pos = miss_pos;
+        io.stats->cache_miss_reason = miss_reason;
+    }
+    if (!io.quiet) {
+        xe2::core::xe_print_decode_header(timing, rounds);
+        if (k_max > 0) {
+            std::printf(" [lfm3-dflash2-K%d: drafted=%d accepted=%d accept_rate=%.1f%% tau=%.2f tok/round | draft=%.2fms verify=%.2fms commit=%.2fms per round]",
+                        k_max, total_drafted, total_accepted,
+                        total_drafted ? 100.0 * total_accepted / total_drafted : 0.0,
+                        (double)gen_after_first / std::max(1, rounds), draft_ms / std::max(1, rounds),
+                        verify_ms / std::max(1, rounds), commit_ms / std::max(1, rounds));
+        }
+        xe2::core::xe_print_nucleus_fallbacks(nucleus_fallbacks, "rows");
+        xe2::core::xe_print_guard_note(io.guard_stop());
+        std::printf("\n");
+        if (io.print_tokens) xe2::core::xe_print_token_ids(gen.data(), gen.size());
+    }
+    const bool natural_stop = stop_on_eos && !gen.empty() && is_eos(gen.back());
+    live_guard.keep = !hit_eos || natural_stop;
     return 0;
 }
 
@@ -11256,9 +11540,9 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("--prefill-chunk must be in 0..4096 on muse_glimmer (got " + std::to_string(prefill_chunk) + ")");
     }
     if (!qwen4_moe_type && !qwen3_hybrid_type && !gemma4_chunk_type && !llama_dense_type && !dsv41_type && !glm5_type && !nemochonk_type && !muse_glimmer_type &&
-        model_type != "nemotron_h" && model_type != "inkling2_loop" && prefill_chunk > 128) {
-        // Gemma-4 and Llama/Qwen3 validate the chunk in the engine (E4B up to 4096, Gemma-4/Llama EXL3 up to 2048).
-        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4, deepseek_v41, glm53, nemochonk and muse_glimmer");
+        model_type != "nemotron_h" && model_type != "inkling2_loop" && model_type != "lfm3" && prefill_chunk > 128) {
+        // Gemma-4, Llama/Qwen3 and LFM3 validate the chunk in the engine (E4B up to 4096, Gemma-4/Llama EXL3/LFM3 up to 2048).
+        throw std::runtime_error("--prefill-chunk > 128 is only supported on qwen4_moe, qwen3_5, nemotron_h, llama/qwen3, inkling2_loop, Gemma-4, deepseek_v41, glm53, nemochonk, muse_glimmer and lfm3");
     }
     xe2::Q4KvLayout kv_layout = xe2::q4_kv_layout_from_cli(kv_quant_str);
     const xe2::Q4KvQuant kv_quant = kv_layout.asymmetric() ? xe2::Q4KvQuant::Bf16 : kv_layout.k_quant;
@@ -11334,8 +11618,8 @@ static int run_main(int argc, char** original_argv) {
         throw std::runtime_error("Gemma-4 MTP requires --mtp-model <Gemma-4 Assistant directory>");
     }
     if (want_dflash) {
-        if (!qwen4_full_type && !gemma4_type && !muse_glimmer_type && model_type != "nemotron_h") {
-            std::fprintf(stderr, "Error: --dflash is for Qwen4 MoE, Qwen3.5/3.8 hybrid, dense Gemma-4, Muse Glimmer 1.5 and NemotronH (got model_type=%s)\n", model_type.c_str());
+        if (!qwen4_full_type && !gemma4_type && !muse_glimmer_type && model_type != "nemotron_h" && model_type != "lfm3") {
+            std::fprintf(stderr, "Error: --dflash is for Qwen4 MoE, Qwen3.5/3.8 hybrid, dense Gemma-4, Muse Glimmer 1.5, NemotronH and LFM3 (got model_type=%s)\n", model_type.c_str());
             return 1;
         }
         if (muse_glimmer_type) {
@@ -11391,7 +11675,7 @@ static int run_main(int argc, char** original_argv) {
             }
         }
         if (dflash_dir.empty()) dflash_dir = xe2::addons::resolve_dir("dflash", model_dir);
-        if (!gemma4_type && !muse_glimmer_type && model_type != "nemotron_h") {
+        if (!gemma4_type && !muse_glimmer_type && model_type != "nemotron_h" && model_type != "lfm3") {
             // XE_DFLASH_COMPACT_V=0 is the full target head. Do not pick up a sidecar over that.
             // An explicit path or "auto" still loads the map (n_fixed 0 then keeps the whole file).
             const char* compact_env = std::getenv("XE_DFLASH_COMPACT_V");
@@ -11401,6 +11685,21 @@ static int run_main(int argc, char** original_argv) {
             if (dflash_vocab_map != spec) {
                 std::printf("[dflash] vocab map %s -> %s\n",
                             spec.empty() ? "sidecar" : spec.c_str(), dflash_vocab_map.c_str());
+            }
+        }
+        if (model_type == "lfm3") {
+            if (!dflash_vocab_map.empty()) {
+                std::fprintf(stderr, "Error: --dflash-vocab-map is unsupported on LFM3 (native full-vocabulary DFlash2 only)\n");
+                return 1;
+            }
+            if (dflash_dir.empty()) {
+                std::fprintf(stderr, "Error: --dflash on LFM3 needs the DFlash2 drafter directory\n");
+                return 1;
+            }
+            if (!set_dflash_k) dflash_k = 15;
+            if (max_concurrent != 1 || tp_size != 1 || pp_size != 1 || pp_auto || moe_cache.enabled || suffix_k > 0 || mtp_k > 0 || want_loop) {
+                std::fprintf(stderr, "Error: LFM3 --dflash is single-GPU C1 only and cannot combine with MoE cache, suffix draft, MTP, loop, TP or PP\n");
+                return 1;
             }
         }
         if (mtp_k > 0) {
@@ -13739,6 +14038,54 @@ static int run_main(int argc, char** original_argv) {
             }
         }
         int rc = run_llama_session(engine, prompt, chunk, max_tokens, 0, stop_on_eos, eos_ids, sp, dump_logits_path, io);
+        finish_cli_io(dec);
+        return rc;
+    }
+
+
+    if (model_type == "lfm3") {
+        if (kv_dtype_str != "bf16" || kv_quant_explicit) {
+            throw std::runtime_error("LFM3 supports BF16 weights and BF16 KV only; --kv-quant/--kv-dtype are unsupported (fail-closed)");
+        }
+        if (max_concurrent != 1 || tp_size != 1 || pp_size != 1 || pp_auto || moe_cache.enabled || suffix_k > 0 || mtp_k > 0 || want_loop) {
+            throw std::runtime_error("LFM3 is implemented as a single-GPU C1 BF16 engine without MoE cache, suffix draft, MTP, loop, TP or PP");
+        }
+        if (max_seq > 262144) throw std::runtime_error("LFM3 --max-seq must be <= 262144");
+        const bool int8_lmh = xe2::env_flag_on("XE_INT8_LMH") && !xe2::env_flag_on("XE_BF16_LMH");
+        xe2::Lfm3Engine engine(l0, kernel_dir, model_dir, max_seq,
+                               want_dflash ? dflash_dir : std::string(), !no_graph, int8_lmh);
+        if (prefill_chunk > engine.max_batch_) {
+            throw std::runtime_error("Fail-closed: LFM3 --prefill-chunk must be in [1, " +
+                                     std::to_string(engine.max_batch_) + "]");
+        }
+        const int chunk = (prefill_chunk > 0) ? prefill_chunk : 2048;
+        xe2::Lfm3DFlash2Drafter* df = engine.drafter_.get();
+        if (serve_mode) {
+            auto hcfg = make_http_cfg(engine.max_seq_);
+            hcfg.prefix_cache = prefix_cache_enabled;
+            hcfg.drafter = df ? "dflash2" : "none";
+            hcfg.thinking_budget_enforced = false;
+            SimpleLivePrefixState live_state;
+            SimpleLivePrefixState* live_ptr = prefix_cache_enabled ? &live_state : nullptr;
+            return serve_or_repl(hcfg, tok, [&](const GenerateRequest& req, TokenCallback cb) {
+                GenerateStats st;
+                SessionIO io = make_server_io(req, std::move(cb), st);
+                try {
+                    run_lfm3_session(engine, df, req.prompt_ids, chunk, req.max_tokens,
+                                     want_dflash ? dflash_k : 0, req.stop_on_eos, eos_ids, req.sampling,
+                                     "", io, live_ptr);
+                } catch (...) {
+                    live_state.clear();
+                    throw;
+                }
+                return st;
+            });
+        }
+        Tokenizer::StreamDecoder* dec = nullptr;
+        SessionIO io = make_cli_io(dec);
+        int rc = run_lfm3_session(engine, df, prompt, chunk, max_tokens,
+                                  want_dflash ? dflash_k : 0, stop_on_eos, eos_ids, sp,
+                                  dump_logits_path, io, nullptr);
         finish_cli_io(dec);
         return rc;
     }

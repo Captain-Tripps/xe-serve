@@ -146,6 +146,8 @@ add_executable(xe-serve
     src/nemotron_h_model.cpp
     src/inkling2_model.cpp
     src/llama_model.cpp
+    src/lfm3_model.cpp
+    src/lfm3_dflash2.cpp
     src/qwen4_vision.cpp
     src/qwen4_dflash2.cpp
     src/deepseek_v41_engram.cpp
