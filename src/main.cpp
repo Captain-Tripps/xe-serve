@@ -13780,6 +13780,14 @@ static int run_main(int argc, char** original_argv) {
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
             hcfg.prefix_cache_refusals = [&prefix_cache] { return prefix_cache.capture_refusal_stats(); };
+            if (engine.moe_slots_ > 0) {
+                hcfg.moe_metrics = [&engine]() {
+                    const auto m = engine.moe_metrics_snapshot();
+                    return HttpServerConfig::MoeMetricsSnapshot{
+                        m.decode_hits, m.decode_misses, m.prefill_hits, m.prefill_misses,
+                        m.active_slots, m.total_slots};
+                };
+            }
             hcfg.vision = (vision_enc != nullptr || lazy_vision);
             hcfg.vision_vram_mib = vision_vram_mib;
             hcfg.loop_depth = engine.has_loop_adapter() ? engine.loop_depth() : 1;
