@@ -10761,6 +10761,7 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--moe-hot-profile") moe_hot_profile_arg = next_val(a, i);
         else if (a == "--kv-dtype") kv_dtype_str = next_val(a, i);
         else if (a == "--kv-quant") { kv_quant_str = next_val(a, i); kv_quant_explicit = true; }
+        else if (a == "--kv-resident") setenv("XE_KV_HOST_RESIDENT_TOKENS", next_val(a, i).c_str(), 1);
         else if (a == "--prompt-ids") prompt_csv = next_val(a, i);
         else if (a == "--prompt-file") prompt_file = next_val(a, i);
         else if (a == "--prompt") prompt_text = next_val(a, i);
@@ -13638,11 +13639,24 @@ static int run_main(int argc, char** original_argv) {
         }
         // Demand-paged KV maps VRAM only as a slot's context grows. Older drivers without virtual memory fall back to
         // static KV inside Qwen4Engine. The loop adapter keeps static KV.
-        const bool kv_unified = (kv_unified_flag == 1) || (kv_unified_flag == -1 && loop_depth <= 1);
+        const int kv_host_res_toks = xe2::env_int("XE_KV_HOST_RESIDENT_TOKENS", 0, 0, 1048576);
+        const bool kv_host_stream = (kv_host_res_toks > 0);
+        if (kv_host_stream) {
+            moe_cache.kv_lend = false; // Full +2.4 GiB is already given permanently to moe-cache!
+        }
+        const bool kv_unified = !kv_host_stream && ((kv_unified_flag == 1) || (kv_unified_flag == -1 && loop_depth <= 1));
         const size_t kv_pool_bytes = (kv_pool_mb > 0) ? ((size_t)kv_pool_mb << 20) : 0;
         const uint64_t kv_slot_bytes = qwen4_paged_kv_slot_bytes(model_dir, max_seq, kv_layout, !xe2::env_flag_on("XE_NO_MTP"));
         const uint64_t kv_all_slots = kv_slot_bytes * (uint64_t)std::max(1, max_concurrent);
-        if (kv_unified && moe_cache.enabled) {
+        if (kv_host_stream && moe_cache.enabled) {
+            // Reserve ONLY the resident VRAM blocks (10 QSA layers x 1.078 MiB/1024-tok block) + safety margin!
+            // Note: static VRAM idx_k_pool + MTP layer are already allocated BEFORE init_moe_cache().
+            const int res_blks = std::max(4, (kv_host_res_toks + 1023) / 1024);
+            const uint64_t res_vram = (uint64_t)res_blks * 10ULL * 1130496ULL + (64ULL << 20);
+            moe_cache.reserve_bytes += res_vram;
+            std::fprintf(stderr, "[Qwen4] Host-RAM streaming KV reserve for MoE cache: %.1f MiB (%d resident blocks = %d tok in VRAM, cold blocks in pinned Host RAM, max_seq=%d)\n",
+                         (double)res_vram / 1048576.0, res_blks, res_blks * 1024, max_seq);
+        } else if (kv_unified && moe_cache.enabled) {
             // The expert cache must leave the KV pages free. Reserve what every slot maps at max_seq, but past one full
             // slot cap it at 2 GiB: with more slots the pool is shared and the scheduler evicts idle slots.
             const uint64_t kv_reserve = (kv_pool_bytes > 0) ? kv_pool_bytes

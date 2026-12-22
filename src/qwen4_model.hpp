@@ -415,6 +415,8 @@ public:
     size_t mid_slots_ = 0;             // capacity of d_mid_o_ / d_mid_ml_ in (row, head, split) slots
     bool kv_unified_ = false;          // Hardware-MMU unified paged KV pool (--kv-unified, RFC #25)
     bool kv_zc_enabled_ = false;       // Zero-copy shared-prefix paged KV block table (XE_KV_ZEROCOPY_PREFIX=1)
+    bool kv_host_stream_ = false;      // Host-RAM cold-KV streaming (--kv-resident / XE_KV_HOST_RESIDENT_TOKENS)
+    int  kv_resident_blocks_ = 0;      // Max QSA KV blocks (1024 tok each) kept resident in VRAM
     std::unique_ptr<Q4ZcKvState> zc_;  // Allocated only when kv_zc_enabled_ is true
     size_t kv_pool_bytes_ = 0;         // Explicit physical KV pool budget in bytes (0 = auto from free VRAM)
     std::vector<KvRangeShape> kv_slot_shapes_; // one slot's pooled ranges on this rank, in slot_kv_range_ids order
