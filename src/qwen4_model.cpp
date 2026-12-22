@@ -11589,7 +11589,7 @@ void Qwen4Engine::moe_build_classes(const std::vector<std::vector<int>>& groups,
     }
 }
 
-// --moe-kv-lend: rebuild class 0's slabs as elastic virtual ranges. Slots [0, S) keep fixed pages; slots [S, S_max) map
+// --moe-kv-lend: rebuild the largest class's slabs as elastic virtual ranges. Slots [0, S) keep fixed pages; slots [S, S_max) map
 // unified-KV pool pages while the pool has headroom (moe_kv_lend_grow) and return them before KV needs them
 // (moe_kv_lend_reclaim). S_max keeps every tensor slab <= 4 GiB - 64 KiB, the range the AOT kernels address without the
 // canary, and never exceeds the class's expert count.
@@ -11599,11 +11599,11 @@ void Qwen4Engine::moe_kv_lend_init() {
         throw std::runtime_error("Fail-closed: --moe-kv-lend needs the unified paged KV pool (--kv-unified) on a driver with "
                                  "Level-Zero virtual memory; this engine runs static KV slots");
     }
-    if (moe_classes_.size() != 1) {
-        throw std::runtime_error("Fail-closed: --moe-kv-lend lends to one residency class; this engine has " + std::to_string(moe_classes_.size()) +
-                                 " (layers with different expert shapes, or slabs regrouped below 4 GiB). Drop --moe-kv-lend.");
-    }
-    auto& mc = moe_classes_[0];
+    // One class borrows; the others (layers with a different expert shape) keep their fixed slots.
+    std::vector<size_t> class_layers;
+    for (const auto& c : moe_classes_) class_layers.push_back(c.layers.size());
+    moe_lend_class_ = moe_lend_class_index(class_layers);
+    auto& mc = moe_classes_[moe_lend_class_];
     const int S = mc.S;
     std::vector<uint64_t> pe;
     for (const auto& ct : mc.tensors) pe.push_back(ct.per_expert);
@@ -11631,8 +11631,8 @@ void Qwen4Engine::moe_kv_lend_init() {
     moe_lend_geom_ = MoeLendGeometry{S, s_max, l0_.vmem_chunk_bytes(), pe};
     uint64_t slot_bytes = 0;
     for (uint64_t b : pe) slot_bytes += b;
-    std::fprintf(stderr, "[moe-kv-lend] %d fixed expert slots, up to %d more on free unified-KV pages (%.2f MiB per slot)\n",
-                 S, s_max - S, (double)slot_bytes / 1048576.0);
+    std::fprintf(stderr, "[moe-kv-lend] class %zu of %zu (%zu layers): %d fixed expert slots, up to %d more on free unified-KV pages (%.2f MiB per slot)\n",
+                 moe_lend_class_ + 1, moe_classes_.size(), mc.layers.size(), S, s_max - S, (double)slot_bytes / 1048576.0);
 }
 
 // Forward start: lend free pool pages to the expert cache in whole quanta, keeping the reserve free. New slots are unused
@@ -11646,7 +11646,7 @@ void Qwen4Engine::moe_kv_lend_grow() {
     }
     const int target = moe_lend_->grow_target(l0_.vmem_available_chunks());
     if (target <= moe_lend_->lent()) return;
-    auto& mc = moe_classes_[0];
+    auto& mc = moe_classes_[moe_lend_class_];
     std::vector<L0Runtime::VmemGrow> grows;
     for (const auto& ct : mc.tensors) grows.push_back({ct.vm_range, (size_t)(moe_lend_geom_->s_base + target) * ct.per_expert});
     if (!l0_.vmem_ensure_mapped_all(grows)) return;
@@ -11664,7 +11664,7 @@ void Qwen4Engine::moe_kv_lend_reclaim(uint64_t need_chunks) {
     l0_.sync_queue();
     if (l0_.has_copy_engine()) l0_.sync_bcs();
     imm_dirty_ = false;
-    auto& mc = moe_classes_[0];
+    auto& mc = moe_classes_[moe_lend_class_];
     mc.res->set_active_slots(moe_lend_geom_->s_base + target);
     for (size_t t = 0; t < mc.tensors.size(); ++t) {
         l0_.vmem_trim(mc.tensors[t].vm_range, (size_t)moe_lend_geom_->tensor_chunks(t, target));

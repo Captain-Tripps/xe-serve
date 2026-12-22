@@ -57,6 +57,15 @@ static void test_parser() {
     std::puts("parser: 0/1/unset accepted, 8 malformed values fail closed");
 }
 
+static void test_lend_class_index() {
+    CHECK(moe_lend_class_index({40}) == 0);
+    CHECK(moe_lend_class_index({5, 35}) == 1);   // mixed 5/4-bit checkpoint whose first layer is in the small class
+    CHECK(moe_lend_class_index({35, 5}) == 0);
+    CHECK(moe_lend_class_index({20, 20}) == 0);  // the first class wins a tie
+    CHECK(throws_with([] { (void)moe_lend_class_index({}); }, "no residency class"));
+    std::puts("lend class: the class with the most layers borrows");
+}
+
 // ---- 2. geometry: hand-computed page counts ----------------------------------------------------------------------
 static void test_geometry() {
     // chunk 100 B, two tensors of 30 B and 7 B per slot, 10 fixed slots, capacity 20.
@@ -605,6 +614,7 @@ int main() {
         g_dir = made;
     }
     test_parser();
+    test_lend_class_index();
     test_geometry();
     for (uint64_t seed : {1, 2, 3, 4}) test_lender_pool(seed);
     test_lender_reserve_edge();
