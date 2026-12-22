@@ -12,7 +12,7 @@
 
 - **Dense `12B` (`12–32 GB`):** DFlash `--dflash <dir> --dflash-k 4` (`ndiff = 0` greedy parity incl. `> 2048` ring wrap; `XE_G4DF_BATCH_VERIFY=1` is opt-in approximate).
 - **Sparse `26B-A4B` (`#110`, `src/gemma4_mtp.*`):** native BF16 `26B-A4B` Assistant MTP (`--mtp-model <gemma-4-26B-A4B-it-assistant> --mtp-k 1..7`, 4L `H=1024`, tied `262,144` XMX head, shared target KV, XMX LM head + `1024`-row prefill default, `ndiff = 0`).
-- **`gemma4_t2_v1` Tier-2 COW prefix cache (`src/gemma4_prefix_cache.hpp`):** **default ON when no drafter is loaded** (`4.96×` faster `4.8K` restore, `exact = True`). Passing explicit `--prefix-cache` together with `--dflash` / `--mtp-model` fails closed — omit `--prefix-cache` when running a drafter.
+- **`gemma4_t2_v1` Tier-2 COW prefix cache (`src/gemma4_prefix_cache.hpp`), `--max-concurrent 2..16` & `PrefillAbortGate` (`v0.19.0`):** Tier-2 COW cache is **default ON when no drafter is loaded** (`4.96×` faster `4.8K` restore, `exact = True`). Passing explicit `--prefix-cache` together with `--dflash` / `--mtp-model` fails closed — omit `--prefix-cache` when running a drafter. Multi-slot serving (`--max-concurrent 2..16`) requires resident experts; `PrefillAbortGate` (`#266`) aborts long prefills cleanly in `~0.2–0.3 s` on disconnect or `SIGTERM`.
 - **Whole Gemma tool calling:** `src/gemma_tool_format.hpp` across Chat, Messages, and Responses.
 
 ## 3. Verified recipes & real-sampling receipts

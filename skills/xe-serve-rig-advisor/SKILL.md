@@ -9,7 +9,7 @@ description: Use when recommending a model, quant tier, multi-GPU mode (--tp 2, 
 
 ## 1. Map hardware first & enforce `--moe-host-gb` ceilings
 
-Run `xe-serve doctor --model <dir> [--json]` (and `python3 tools/xe_check_hf_quant.py <hf_repo> --vram-gb <V> --gpus <N> --ram-gb <R>` before downloading shards). Collect:
+For 95% of users, start with **`xe-serve quickstart`** or **`xe-serve run --model <dir>`** (`--auto` via `xe-serve doctor`). When tuning manually, run `xe-serve doctor --model <dir> [--json]` (and `python3 tools/xe_check_hf_quant.py <hf_repo> --vram-gb <V> --gpus <N> --ram-gb <R>` before downloading shards). Collect:
 1. **GPU(s) & GDDR6 BW:** `10 GB` B570 (`380 GB/s`) · `12 GB` B580 (`456 GB/s`) · `16 GB` Pro B50 (`224 GB/s`, 70W) · `24 GB` Pro B60 (`456 GB/s`) · `32 GB` Pro B65/B65S/B70 (`608 GB/s`) + card count (`1×..8×`) & PCIe width (`x16` vs `x4`).
 2. **Host RAM, CPU & Storage:** `16..256+ GB` RAM, core count/ISA, and NVMe gen (`Gen3 ~2.4` / `Gen4 ~6.5` / `Gen5 ~12+ GB/s`; SATA `~0.5 GB/s` = resident models only).
 3. **Display warning (`#29`):** desktop compositors on an inference Arc card can halve decode throughput — move monitors to the iGPU.
@@ -37,10 +37,10 @@ Never run symmetric `--tp 3` across mismatched VRAM or narrow PCIe4 `x4` slots; 
 
 - **Meta Muse Glimmer 1.5 (`30B` Dense `INT4` QAT `W4A8` + 50L Vision / `EXL3 mul1` / `BF16` + `DFlash-2`):**
   - `13.38 GiB` INT4 LLM + `1.57 GiB` 50L Vision + `1.44 GiB` `DFlash-2` assistant (`~4.33 GiB` Q4 KV at `1M`, `19.15 GiB` total on `1× B70`); or `aktor-lab/Muse-Glimmer-1.5-30B-EXL3-4.0bpw` (`15.18 GiB` LLM + `3.58 GiB` BF16 Vision) + `SharkQuant/...-assistant-EXL3-5.0bpw`.
-  - **`1× Pro B65/B70` (`32 GB`):** `xe-serve serve --model ~/models/Muse-Glimmer-1.5-30B-INT4 --dflash ~/models/Muse-Glimmer-1.5-30B-INT4-assistant --dflash-k 15 --kv-quant int4 --max-seq 262144 --port 8000` *(`--dflash-k 11..15`; raise `--max-seq 1048576 --no-vision` for `1M`; `1× B60`: `--max-seq 262144`; `1× Pro B50`: `--kv-quant int4 --max-seq 65536 --no-vision` without DFlash)*.
+  - **`1× Pro B65/B70` (`32 GB`):** `xe-serve serve --model ~/models/Muse-Glimmer-1.5-30B-INT4 --dflash ~/models/Muse-Glimmer-1.5-30B-INT4-assistant --dflash-k 15 --kv-quant int4 --max-seq 262144 --port 8000` *(`--dflash-k 11..15`; raise `--max-seq 1048576 --no-vision` for `1M`; `1× B60`: `--max-seq 262144`; `1× Pro B50`: `--kv-quant int4 --max-seq 65536 --no-vision` without DFlash, or add **`XE_EMBED_HOST=1`** `#371` on EXL3 checkpoints to free `2.50 GiB` VRAM for `3.0 bpw` + DFlash-2 at `128K`)*.
   - **`2× B580 / B50 / B60 / B70` (`--tp 2`):** `xe-serve serve --model ~/models/Muse-Glimmer-1.5-30B-INT4 --tp 2 --dflash ~/models/Muse-Glimmer-1.5-30B-INT4-assistant --dflash-k 15 --kv-quant int4 --max-seq 1048576 --port 8000` *(add `--no-vision` on `2× B580 12 GB` so rank 0 fits; or `--pp auto --devices all` across `2×/4×/8×` GPUs)*.
-- **Mistral 5 / NemoChonk (`Nano 95B` `58 GiB` & `Flash 422B` `241 GiB` MXFP4):**
-  - Nano `95B`: `2× B70` **`--tp 2 --mtp-k 3 --max-seq 262144`** (100% resident, `166–172 tok/s`) · `3×–4×` **`--pp auto --devices all`** · `1× B70` `--moe-host-gb 40`.
+- **Mistral 5 / NemoChonk (`Nano 95B` `58 GiB` & `Flash 422B` `241 GiB` MXFP4 / EXL3):**
+  - Nano `95B`: `2× B70` MXFP4 **`--tp 2 --max-concurrent 16 --max-seq 262144`** (`244.75 tok/s`, `16/16` exact) or **`--tp 2 --mtp-k 3`** (`166–172 tok/s` `C=1`) · EXL3 `95B`: **`--pp auto --devices all`** (`#393`) or **`--tp 2`** (`#245`, `C=1`) · `1×` multimodal: `--max-concurrent 2..4 --vision` (`#360`, supports native Pixtral EXL3 `#359`) · `1× B70` `--moe-host-gb 40`.
   - Flash `422B`: `8× B70` `--pp auto --devices all` (resident) · `4× B70 + 128 GB` `--pp auto --devices all --moe-host-gb 96 --mtp-k 3` · `2× B70 + 64 GB` `--tp 2 --moe-host-gb 42 --mtp-k 3 --moe-hot-profile ~/.cache/xe-serve/flash422b.nchp`.
 - **DeepSeek-V4.1-Flash (`748B 1017` / `763B 1214` EXL3 `2.5 bpw` + matching FP8 Engram):** match `1214`↔`1214` / `1017`↔`1017` `--engram-dir` on NVMe; use **`--dspark 5`** when `mtp.*` exists (never `10` on `64 GB` RAM):
   ```bash
@@ -54,7 +54,7 @@ Never run symmetric `--tp 3` across mismatched VRAM or narrow PCIe4 `x4` slots; 
 ## 4. Qwen4-35B-A3B & remaining 6 families
 
 - **Qwen4-35B-A3B** (`LM4` `9.54 GiB` PLE on `16–32 GB` RAM, `INT8` `19.37 GiB` on `32–64+ GB`; `1207` MTP on `10–16 GB`, Glimpse/DFlash-2 on `24–32 GB` & `2×`; `XE_HOST_PIN_HEADROOM_MB` defaults to `4096` MiB):
-  - **B570/B580 (`10–12 GB`):** `[XE_HC_G32=0] xe-serve serve --model <exl3-3.65> --ngram-table <lm4> --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 --mtp-weights <mtp> --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision` (`16 GB` RAM: `--moe-host-gb 4 --max-seq 32768 --prefix-cache-nvme-dir <dir>`).
+  - **B570/B580 (`10–12 GB`):** `[XE_HC_G32=0] xe-serve serve --model <exl3-3.65> --ngram-table <lm4> --moe-cache-slots auto --moe-host-gb 14 --moe-hot-profile ~/.cache/xe-serve/qwen4.xeh1 --mtp-weights <mtp> --mtp-k 2 --kv-quant int8 --max-seq 131072 --no-vision` (`16 GB` RAM: `--moe-host-gb 4 --max-seq 32768 --prefix-cache-nvme-dir <dir>`; swap `--no-vision` for `--vision-residency cpu` `#333` when zero-VRAM images are needed; `--moe-kv-lend` now works on mixed-bitrate checkpoints `#380`).
   - **Pro B50 (`16 GB`):** same with `<exl3-4.17> --moe-host-gb 16` (or `3.65` + `14`).
   - **Pro B60 (`24 GB`):** `--model <exl3-4.17> --ngram-table <int8> --max-concurrent 4 --mtp-weights <mtp> --mtp-k 3 --prefill-layer-slice 2 --kv-quant int8 --max-seq 131072`.
   - **Pro B65/B70 (`32 GB`):** `--model <exl3-4.17> --ngram-table <int8> --dflash --dflash-k 7 --max-concurrent 4 --kv-quant int8 --max-seq 262144 --prefill-layer-slice 2` (multi-agent shared prefix `C=2..8`: add `XE_KV_ZEROCOPY_PREFIX=1` for `9.45×` lower KV VRAM & `-18.1%` TTFT; `1M–4M`: `--kv-quant k8v4 --max-seq 1048576 --no-vision --max-concurrent 1` + `XE_QSA_INDEX=crht2b`; `C=16..32`: `XE_GDN_SSTATE=bf16 --max-concurrent 16`).

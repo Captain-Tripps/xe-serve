@@ -42,8 +42,9 @@ This compact global KV footprint enables **`1M` context on a single `32 GB` card
 ## 3. Sampling, reasoning & serving contract
 
 - **Model-card real sampling:** `T=1.0, P=0.95, K=64` (never publish `--greedy` `tok/s` headlines; reserve `--greedy` strictly for `ndiff = 0` parity checks).
-- **Reasoning effort:** Per-request `reasoning_effort` supports **`low`**, **`medium`**, **`high`**, and **`xhigh`**. Cap runaway chains with `--thinking-token-budget <N>` and `--thinking-budget-message <text|default|none>`.
-- **Prefix cache:** Keep `--prefix-cache` ON (lineage-safe, `ndiff = 0`).
+- **Reasoning effort & tools (`#358`):** Per-request `reasoning_effort` supports **`off`**, **`low`**, **`medium`**, **`high`**, and **`xhigh`**. With `reasoning_effort="off"` and tools enabled, the prompt closes an empty `to=self` block (`#358`) so the model emits `0` reasoning tokens while still invoking tools normally. Cap runaway chains with `--thinking-token-budget <N>` and `--thinking-budget-message <text|default|none>`.
+- **Image-aware prefix cache (`#384`):** Keep `--prefix-cache` ON (lineage-safe, `ndiff = 0`). Requests carrying images now key each image's `<|patch|>` span by SHA-256 of the image bytes, so multi-turn screenshot loops reuse prior KV instead of re-prefilling (`10K` turn 2 `9.7 s → 0.3 s` on `1× Pro B60`).
+- **Opt-in `XE_EMBED_HOST=1` (`#371`):** Keeps a BF16 `embed_tokens` table (EXL3 / BF16 checkpoints) in pinned host RAM, freeing **`2.50 GiB` VRAM** (`ndiff = 0`; unlocks EXL3 `3.0 bpw` + DFlash-2 at `128K` on `1× Pro B50`). Packed INT4 QAT tables stay in VRAM.
 
 ---
 

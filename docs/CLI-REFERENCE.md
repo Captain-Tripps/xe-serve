@@ -1,4 +1,9 @@
-# xe-serve CLI & Environment Reference (`v0.17.0`)
+# xe-serve CLI & Environment Reference (`v0.19.0`)
+
+> **Flag Tiers — Start Here:**
+> - **Tier 1 (Zero-Config Auto — 95% of users):** Run `xe-serve quickstart` or `xe-serve run --model <dir>`. It auto-detects GPUs + RAM via `xe-serve doctor` and enables all lossless defaults automatically.
+> - **Tier 2 (Top 5 Power Flags):** `--max-concurrent`, `--kv-quant` / `--max-seq`, `--dflash` / `--mtp-k` / `--dspark`, `--moe-host-gb` / `--moe-hot-profile`, and `--vision-residency ram|cpu` / `--no-vision`.
+> - **Tier 3 (Advanced / Rollback `XE_*`):** Ignore for normal use — reserved for narrow opt-ins, A/B diagnostics, or safe rollbacks.
 
 Defaults are compiled into the binary. When a model has a narrower limit than the parser, the narrower limit wins and unsupported combinations fail closed. CLI flags beat environment variables.
 
@@ -285,7 +290,9 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `--int8-lm-head` / `--bf16-lmh` / `--bf16-hc` / `--bf16-head` | INT8 or exact BF16 `lm_head` and Hyper-Connections (`--bf16-head` = both) |
 | `--eval-seq-logits <in.bin> <out.bin>`, `--eval-prefill-logits <in> <out>`, `--dump-logits <file>`, `--verify-vision <png> <ref>` | FP16 row-logits evaluators for KL against a reference; debug comparison |
 
-## Environment variables
+## Environment variables — Advanced / Rollback / Diagnostics (Ignore for Normal Use)
+
+> **Most users should skip this entire table.** Lossless wins are ON by default or auto-wired by `xe-serve run --model <dir>`. Use `XE_*` variables only for narrow opt-in memory/swarm overrides, A/B measurement, or safe rollback when filing a bug report.
 
 | Variable | Meaning |
 |---|---|

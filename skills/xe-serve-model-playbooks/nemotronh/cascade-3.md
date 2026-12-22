@@ -11,7 +11,7 @@
 ## 2. Multi-user batching (`C=1..8`) & DFlash SSM prefix cache (`v0.19.0`)
 
 - **Continuous batching (`--max-concurrent 1..8`):** per-slot conv/SSM/KV arrays and 4 `0 B`-spill slot-indexed kernels (`nh_mamba_conv_silu_step_slots_bf16`, `nh_mamba_ssm_step_slots_bf16`, `nh_qkv_rope_store_slots_bf16`, `attn_gqa_bf16_d128_slots`). `8` slots add `+1.84 GiB` total VRAM (`+1.50 GiB` KV, `+0.37 GiB` Mamba state at `max_seq=33,000`) with **`0.00%` `C=1` regression**.
-- **DFlash + `LineagePrefixCache` together (default ON):** `drafter_ctx_pos` + `rewind_to(pos)` + `restore_for_dflash(...)` allow `--dflash` to reuse the `~46.8 MiB` SSM prefix cache across multi-turn conversations and shared system prompts (`--no-prefix-cache` rolls back cleanly).
+- **DFlash + `LineagePrefixCache` together (default ON) & verify graph replay (`v0.19.0`):** `drafter_ctx_pos` + `rewind_to(pos)` + `restore_for_dflash(...)` allow `--dflash` to reuse the `~46.8 MiB` SSM prefix cache across multi-turn conversations and shared system prompts (`--no-prefix-cache` rolls back cleanly). Exact `nh_mamba_ssm_rows128_bf16` verify scan + Level-Zero verify graph replay run by default (opt-in `XE_NH_SSM_CHECKPOINTS=1` trades `+368 MiB` for direct checkpoint commit).
 - **Exactness (`ndiff = 0`):** verified bit-exact over HTTP across `C=8` concurrent vs `C=1` serial (`8/8` exact).
 
 ## 3. Recipes & verified `1× Arc Pro B70` `v0.19.0` receipts (`T=1.0, top_p=0.95, top_k=0`, `n=3` medians)
