@@ -38,16 +38,18 @@ TARGETS = [
     # 85 = 81 + 4 NemotronH multi-slot decode kernels (nh_mamba_conv_silu_step_slots_bf16,
     # nh_mamba_ssm_step_slots_bf16, nh_qkv_rope_store_slots_bf16, attn_gqa_bf16_d128_slots).
     # 86 = 85 + nh_mamba_ssm_rows128_bf16 (direct register scan with optional speculative checkpoints).
+    # 87 = 86 + gelu_tanh_mul_split_bf16 (eliminates 2x d2d_2d copies on Gemma-4 EXL3 MoE).
+    # 94 = 87 + 7 Llama M9 multi-slot / m32 kernels.
     ("xe2_ops", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     86, True, None),
+     94, True, None),
     ("xe2_ops_decode128", "xe2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DXE2_OPS_DECODE128_ONLY",
-     11, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_")),
-    # 60 = 39 pruned live kernels + 21 (Inkling-2 XMX prefill & decode kernels, #126).
+     14, False, ("attn_gqa_slm_", "qwen3_gdn_decode_core_m1", "xe2_logit_")),
+    # 61 = 60 (39 pruned live kernels + 21 Inkling-2 XMX prefill & decode kernels, #126) + 1 sorted softcap SwiGLU+asum.
     ("inkling2_ops", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     60, True, None),
+     61, True, None),
     ("inkling2_ops_decode128", "inkling2_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DINKLING2_DECODE128_ONLY",
      25, False, (
@@ -66,6 +68,9 @@ TARGETS = [
     ("qwen3_dflash2", "qwen3_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      9, True, None),
+    ("lfm3_ops", "lfm3_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     5, True, None),
     ("qwen3_verify_shared_kv", "qwen3_verify_shared_kv.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      1, True, None),
@@ -235,10 +240,10 @@ TARGETS = [
     # Dense: 10 decode + 12 Split-K (10 partial, 2 reduce) + 16 prefill, plus 4 LM-head projections.
     # MoE: 17 decode + 70 prefill + 7 pre32, including DeepSeek expert-slab kernels.
     # The remaining 13 handle input transforms, activations and weighted reduction.
-    # 166 = 165 (main #322) + 1 (exl3_moe_input_had128_pos_f16 row-parallel large-P MoE input rotation).
+    # 191 = 179 + 12 (t384 and t384_silu_row x b4..b10 for I_moe=384 TP=2 rank-0 AR straggler).
     ("qwen4_exl3", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     166, True, None),
+     191, True, None),
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
@@ -259,10 +264,10 @@ TARGETS = [
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     100, True, None),
+     107, True, None),
     ("nemochonk_ops_decode128", "nemochonk_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DNC_DECODE128_ONLY",
-     66, False, ("nc_",)),
+     73, False, ("nc_",)),
     # NemoChonk EXL3 experts: weighted accumulation for the wide prefill (the projections run in qwen4_exl3).
     ("nemochonk_exl3_ops", "nemochonk_exl3_ops.cl",
      "-cl-std=CL3.0",
@@ -272,10 +277,10 @@ TARGETS = [
     # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
     ("muse_glimmer_ops", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     79, True, None),
+     84, True, None),
     ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
-     69, False, ("mg_",)),
+     72, False, ("mg_",)),
     # 8 = Mistral 5 / NemoChonk Pixtral vision tower helpers (RMSNorm, 2D RoPE, scalar + XMX D128 attention,
     # SwiGLU, add, 2x2 patch merge, GELU-tanh); GEMMs reuse nemochonk_ops' nc_bf16_xmx_gemm_nt. 256-GRF, 0-spill gated.
     ("nemochonk_vision", "nemochonk_vision.cl",
@@ -293,6 +298,10 @@ TARGETS = [
     ("qwen4_paged_kv", "qwen4_paged_kv.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      8, True, None),
+    # Optional zero-copy shared-prefix paged BF16 global KV kernels for Muse Glimmer (XE_MUSE_KV_ZEROCOPY=1): 0-spill gated.
+    ("muse_paged_kv", "muse_paged_kv.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     4, True, None),
     # Optional XeDraft-v2 L2-resident 16K INT4 g128 shortlist draft head (kernels/xedraft_v2_l2_head.cl): pure 128-GRF, 0-spill gated.
     ("xedraft_v2_l2_head", "xedraft_v2_l2_head.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt",
@@ -709,11 +718,11 @@ for stem, cl_file, opts, *_ in selected:
         spv_cache = spv_res["cache"]
     for dev, res in aot_results:
         shutil.copy2(res["outputs"]["bin"], root / f"{stem}_{dev}.bin")
-        # Arch-specific SPIR-V: ocloc's SPIR-V is emitted for the device it was
-        # compiled for, so keep <stem>_<dev>.spv next to the AOT binary (the
-        # portable <stem>.spv below stays the first target's unless the source
-        # requires the FP32-only portable variant).
-        shutil.copy2(res["outputs"]["spv"], root / f"{stem}_{dev}.spv")
+        # Only the separate DG2/Xe1 fork consumes arch-specific SPIR-V. Battlemage
+        # uses the validated portable fallback, so stale bmg_* SPIR-V is never published.
+        if dev == "acm_g10":
+            validate_spv(res["outputs"]["spv"], f"{stem} ({dev})")
+            shutil.copy2(res["outputs"]["spv"], root / f"{stem}_{dev}.spv")
         if not spv_saved:
             shutil.copy2(res["outputs"]["spv"], root / f"{stem}.spv")
             spv_saved = True

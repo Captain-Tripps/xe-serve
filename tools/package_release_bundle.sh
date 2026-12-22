@@ -160,6 +160,8 @@ if [ "${#missing_kernels[@]}" -gt 0 ]; then
   exit 1
 fi
 
+bash "$REPO_ROOT/install.sh" --verify-kernel-dir "$KERNELS_DIR"
+
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 

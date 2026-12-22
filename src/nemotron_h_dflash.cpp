@@ -261,6 +261,7 @@ void NemotronHDFlashDrafter::ingest_context(int pos0, int n, int r0) {
         }
     }
     ctx_pos_ = pos0 + n;
+    target_.imm_dirty_ = true;
 }
 
 void NemotronHDFlashDrafter::rewind_to(int pos) {
@@ -328,6 +329,7 @@ void NemotronHDFlashDrafter::propose(int anchor_tok, int anchor_pos, int K, int*
     l0_.launch(target_.k_argmax_s2_, (uint32_t)K, 1, 1, 256, 1, 1, d_wg_val_, d_wg_idx_, d_out_tok_, num_lm_wg_);
     l0_.d2h(h_out_tok_, d_out_tok_, (size_t)K * sizeof(int));
     l0_.sync();
+    target_.imm_dirty_ = false;
     for (int i = 0; i < K; ++i) draft_out[i] = h_out_tok_[i];
 }
 

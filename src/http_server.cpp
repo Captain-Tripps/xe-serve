@@ -3127,6 +3127,16 @@ int run_openai_http_server(
                 const std::string& full_content = gen.full_content;
                 const std::vector<ParsedToolCall>& all_tool_calls = gen.tool_calls;
 
+                // Reasoning-token count for usage.completion_tokens_details.reasoning_tokens
+                // (mirrors the /v1/responses path below): tokenize the reasoning block, capped at the
+                // completion total. Clients that read this field (Hermes usage accounting) otherwise
+                // leave the counter at 0 even when reasoning_content is full.
+                int reasoning_tokens = 0;
+                if (!full_reasoning.empty()) {
+                    reasoning_tokens = std::min(stats.completion_tokens,
+                        (int)tok.encode(full_reasoning, /*add_bos=*/false, /*allow_special=*/false).size());
+                }
+
                 if (is_chat && !all_tool_calls.empty() && stats.finish_reason == "stop") {
                     stats.finish_reason = "tool_calls";
                 }
@@ -3159,7 +3169,9 @@ int run_openai_http_server(
                             uch += ",\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                    ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                                    ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                                   ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}";
+                                   ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
+                                   "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
+                                   "}}";
                         }
                         uch += ",\"timings\":" + build_timings_json(stats) + "}\n\n";
                         send_str(cfd, uch);
@@ -3194,7 +3206,9 @@ int run_openai_http_server(
                                "\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                                ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
+                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
+                               "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
+                               "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     } else {
                         body = "{\"id\":" + json_escape(req_id) +
@@ -3205,7 +3219,9 @@ int run_openai_http_server(
                                "\"usage\":{\"prompt_tokens\":" + std::to_string(stats.prompt_tokens) +
                                ",\"completion_tokens\":" + std::to_string(stats.completion_tokens) +
                                ",\"total_tokens\":" + std::to_string(stats.prompt_tokens + stats.completion_tokens) +
-                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) + "}}," +
+                               ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(stats.cached_tokens) +
+                               "},\"completion_tokens_details\":{\"reasoning_tokens\":" + std::to_string(reasoning_tokens) +
+                               "}}," +
                                "\"timings\":" + build_timings_json(stats) + "}";
                     }
                     reused = send_http_json(cfd, 200, "OK", body, cfg.cors_origin, keep_alive,
@@ -3496,6 +3512,10 @@ int run_openai_http_server(
                 const std::string timings = build_timings_json(gen.stats);
                 const std::string final_items = asm_resp.finish_items();
                 asm_resp.stored(response_history.remember(asm_resp.id(), std::move(history), asm_resp.output_items()));
+                const auto gen_headers = build_generation_headers(cfg, gen.stats, prep.greq.sampling);
+                history = {};
+                prep = {};
+                history_lease.reset();
                 if (stream) {
                     send_str(cfd, final_items + asm_resp.finish(usage, incomplete, timings, inc_reason));
                 } else {
@@ -3503,7 +3523,7 @@ int run_openai_http_server(
                         incomplete ? "incomplete" : "completed", &usage, incomplete, timings, inc_reason);
                     reused = send_http_json(cfd, 200, "OK", json,
                                             cfg.cors_origin, keep_alive,
-                                            build_generation_headers(cfg, gen.stats, prep.greq.sampling)) && keep_alive;
+                                            gen_headers) && keep_alive;
                 }
                 return;
             }
@@ -3547,13 +3567,19 @@ int run_openai_http_server(
     }
 
     auto next_history_expiry = xe2::responses::ResponseHistory::Clock::now();
+    const int wake_fd = xe2::serve_wake_fd();
+    if (!stop_requested()) xe2::serve_wake_drain();
     while (!stop_requested()) {
+        int poll_ms = (wake_fd >= 0) ? -1 : 200;
         if (history_limits.enabled() && history_limits.ttl.count()) {
             const auto now = xe2::responses::ResponseHistory::Clock::now();
             if (now >= next_history_expiry) {
                 response_history.stats(now);
                 next_history_expiry = now + std::chrono::seconds(1);
             }
+            const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(next_history_expiry - now).count();
+            const int wait_ms = static_cast<int>(std::clamp<long long>(rem_ms, 1LL, 1000LL));
+            poll_ms = (poll_ms < 0) ? wait_ms : std::min(poll_ms, wait_ms);
         }
         if (cfg.idle_exit_seconds > 0) {
             std::lock_guard<std::mutex> lk(conn_mu);
@@ -3562,10 +3588,17 @@ int run_openai_http_server(
                 std::cout << "[http] No requests for " << (long long)idle_s << " s: exiting (--idle-exit)\n" << std::flush;
                 break;
             }
+            const long long rem_ms = (active_conns == 0)
+                ? static_cast<long long>((cfg.idle_exit_seconds - idle_s) * 1000.0) + 1
+                : 1000LL;
+            const int wait_ms = static_cast<int>(std::clamp<long long>(rem_ms, 1LL, 1000LL));
+            poll_ms = (poll_ms < 0) ? wait_ms : std::min(poll_ms, wait_ms);
         }
-        pollfd pfd{srv_fd, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, 200);
-        if (pr <= 0) continue;
+        pollfd pfds[2] = {{srv_fd, POLLIN, 0}, {wake_fd, POLLIN, 0}};
+        const nfds_t nfds = (wake_fd >= 0) ? 2u : 1u;
+        int pr = ::poll(pfds, nfds, poll_ms);
+        if (wake_fd >= 0 && (pfds[1].revents & POLLIN)) xe2::serve_wake_drain();
+        if (pr <= 0 || !(pfds[0].revents & POLLIN)) continue;
         sockaddr_in caddr{};
         socklen_t clen = sizeof(caddr);
         int cfd = ::accept(srv_fd, (sockaddr*)&caddr, &clen);

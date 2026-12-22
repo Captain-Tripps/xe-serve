@@ -154,10 +154,15 @@ with tempfile.TemporaryDirectory() as tmp:
     cmd = ["bash", str(ROOT / "tools/package_release_bundle.sh"), "--binary", "/bin/true",
            "--kernels-dir", tmp, "--out-dir", tmp, "--version", "v0.0.0-test"]
     expected = set()
+    xe2_fixture = (
+        b"fixture nh_mamba_conv_silu_step_slots_bf16 nh_mamba_ssm_step_slots_bf16 "
+        b"nh_qkv_rope_store_slots_bf16 attn_gqa_bf16_d128_slots\n"
+    )
     for stems in (installed, optional):
         for stem in stems:
+            payload = xe2_fixture if stem == "xe2_ops" else b"fixture"
             for ext in (".spv", "_bmg_g21.bin", "_bmg_g31.bin"):
-                (directory / (stem + ext)).write_bytes(b"fixture")
+                (directory / (stem + ext)).write_bytes(payload)
                 expected.add(stem + ext)
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
         with tarfile.open(next(directory.glob("*.tar.gz"))) as bundle:
@@ -172,6 +177,37 @@ with tempfile.TemporaryDirectory() as tmp:
         result = subprocess.run(cmd, capture_output=True, text=True)
         if not result.returncode or partial.name not in result.stderr:
             failures.append(f"release bundle accepted {state} {partial.name}")
+
+# Exercise the kernel's actual tile origin and ring mapping on CPU. Mask equality
+# alone misses a changed grouping of the online softmax reductions.
+muse = (ROOT / "kernels/muse_glimmer_ops.cl").read_text()
+helpers = muse[muse.index("inline int mgx_tile_slot"):muse.index("inline uint mgx_tile_mask")]
+prefill = muse.split("kernel void mg_gqa_prefill_xmx_d128(", 1)[1]
+geometry = prefill[prefill.index("const int pos_first"):prefill.index("const uint inv_rows")]
+with tempfile.TemporaryDirectory() as tmp:
+    probe = Path(tmp) / "muse_tiles"
+    source = helpers + """
+int main() {
+    const int ring_cap = 6144, swa_window = 2048, m0 = 0;
+    for (int pos0 = 2040; pos0 <= 8224; ++pos0) {
+        const int q_cnt = 8;
+""" + geometry + """
+        const int first = pos0 < 2048 ? 0 : pos0 - 2047;
+        if (k_start != first || n_tiles != (pos0 + 8 - first + 15) / 16) return 1;
+        for (int tile = 0; tile < n_tiles; ++tile) {
+            for (int lane = 0; lane < 16; ++lane) {
+                const int key = first + 16 * tile + lane;
+                const int slot = mgx_tile_slot(tile, lane, k_start, k_end, ring_cap);
+                if (slot != (key < pos0 + 8 ? key % ring_cap : -1)) return 2;
+            }
+        }
+    }
+}
+"""
+    subprocess.run(["g++", "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-x", "c++", "-", "-o", str(probe)], input=source, text=True, check=True)
+    if subprocess.run([str(probe)]).returncode:
+        failures.append("Muse SWA changed the first reduction tile or crossed the ring incorrectly")
 
 for f in sorted(set(failures)):
     print(f"[FAIL] {f}")

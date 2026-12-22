@@ -315,7 +315,7 @@ int main(int argc, char** argv) {
                 const int ns = kNhSplits[b], n = r1 - r0;
                 rt.launch(k_attn, (uint32_t)ns, (uint32_t)Hkv, (uint32_t)n, (uint32_t)(G * 16), 1u, 1u,
                           (uint8_t*)dqo + (size_t)r0 * Hq * D * 2, dkc, dvc, (int*)dposo + r0, dmo, dml,
-                          (uint8_t*)douto + (size_t)r0 * Hq * D * 2, Hq, Hkv, D, ns, 0, 0, scale, (int*)dsloto + r0, STRIDE);
+                          (uint8_t*)douto + (size_t)r0 * Hq * D * 2, Hq, Hkv, D, ns, 0, 0, scale, (int*)dsloto + r0, (long)STRIDE);
                 if (ns > 1) rt.launch(k_s2, (uint32_t)Hq, (uint32_t)n, 1u, (uint32_t)D, 1u, 1u, dmo, dml,
                                       (uint8_t*)douto + (size_t)r0 * Hq * D * 2, Hq, D, ns);
                 r0 = r1;
