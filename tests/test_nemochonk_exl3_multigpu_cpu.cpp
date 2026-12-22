@@ -145,6 +145,13 @@ static void test_ep_tp_sharding_and_tiers() {
     CHECK(p2_r0.host_slots == kNcExl3SpareHostSlots);
     CHECK(p2_r0.host_bytes == (uint64_t)kNcExl3SpareHostSlots * host_slot_b);
 
+    // Fully resident rank with --moe-host-gb off omits spare host slots; partial residency still requires RAM.
+    const NcExl3TierPlan p2_no_host = nc_exl3_plan_tiers(29, 512, 0, 2, one_exp_b, host_slot_b, avail_vram, 0, 10, true);
+    CHECK(p2_no_host.ram_experts == 0 && p2_no_host.host_slots == 0 && p2_no_host.host_bytes == 0);
+    const NcExl3TierPlan p2_tight_no_host = nc_exl3_plan_tiers(29, 512, 0, 2, one_exp_b, host_slot_b, 8ULL << 30, 0, 10, true);
+    CHECK(p2_tight_no_host.ram_experts > 0 && p2_tight_no_host.host_slots == p2_tight_no_host.ram_experts + kNcExl3SpareHostSlots);
+    CHECK(p2_tight_no_host.host_bytes > 0);
+
     // Tighter VRAM (e.g. 12 GiB free on B580/B60): partial VRAM + RAM on each rank, half the total RAM of 1x GPU.
     const NcExl3TierPlan p2_tight = nc_exl3_plan_tiers(29, 512, 0, 2, one_exp_b, host_slot_b, 8ULL << 30, 0, 10);
     CHECK(p2_tight.total_experts == 7424);

@@ -75,6 +75,7 @@
 #include "muse_glimmer_vision.hpp"
 #include "glm5_spec.hpp"
 #include "lineage_prefix_cache.hpp"
+#include "sha256.hpp"
 #include "cli_config.hpp"
 #include "env_num.hpp"
 #include "cli_repl.hpp"
@@ -3266,6 +3267,11 @@ static int run_verify_vision_ref(int device_idx, bool force_spirv,
 // Startup line for a loaded vision encoder. Under vram it is the historical report of the resident weight VRAM;
 // under ram the weights sit in host RAM and the auto-sizers reserved room for one encode's transient instead.
 static void print_vision_enabled(const xe2::Qwen4VisionEncoder& enc, double weights_vram_mib, uint64_t reserve_bytes) {
+    if (enc.residency() == xe2::VisionWeightResidency::Cpu) {
+        std::printf("[vision] enabled (residency=cpu: %.1f MiB of weights in host RAM, 0.0 MiB weight VRAM, 0.0 MiB reserved)\n",
+                    (double)enc.host_weight_bytes() / 1048576.0);
+        return;
+    }
     if (enc.residency() == xe2::VisionWeightResidency::HostRam) {
         std::printf("[vision] enabled (residency=ram: %.1f MiB of weights in host RAM, %.1f MiB of weight VRAM, %.1f MiB reserved for one encode)\n",
                     (double)enc.host_weight_bytes() / 1048576.0, weights_vram_mib, (double)reserve_bytes / 1048576.0);
@@ -6033,9 +6039,10 @@ static int run_qwen4_session(EngineT& engine,
     std::vector<int> positions_buf(std::max(prefill_chunk, 16));
     std::vector<int> mtp_tok_buf(std::max(prefill_chunk, 16));
     const xe2::Q4PrefillCheckpoint checkpoint((pc_on && plan.system_len == 0) ? prefix_cache : nullptr, prompt, cached_tokens, image_keys);
+    const bool pc_snapshots_active = pc_on && (prefix_cache->max_bytes() > 0);
     while (pos < n_prompt) {
         if (prefill_aborted(io, pos, n_prompt, t_pre0, cached_tokens)) return 0;
-        if (eats64 == nullptr && prefill_layer_slice == 0 && engine.can_layer_major_prefill() && !(vision && vision->context.active()) && !pc_on) {
+        if (eats64 == nullptr && prefill_layer_slice == 0 && engine.can_layer_major_prefill() && !(vision && vision->context.active()) && !pc_snapshots_active) {
             const int lm_n = use_mtp ? (n_prompt - pos - 1) : (n_prompt - pos);
             const bool lm_want_lm = !use_mtp;
             const bool want_full_logits = lm_want_lm && (!dump_logits_path.empty() || (do_sample && !use_gpu_topk));
@@ -8882,7 +8889,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
                                     MuseLineageCache* prefix_cache = nullptr,
                                     int system_prefix_tokens = 0,
                                     int think_open_id = -1,
-                                    const xe2::MuseGlimmerVisionContext* vision = nullptr) {
+                                    const xe2::MuseGlimmerVisionContext* vision = nullptr,
+                                    const std::vector<int>* vision_cache_key = nullptr) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab_size;
@@ -8892,9 +8900,13 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         throw std::runtime_error("muse_glimmer: prompt must be 1.." + std::to_string(max_seq - 1) + " tokens");
     }
     const bool has_vision = (vision != nullptr && vision->active());
-    if (has_vision) {
-        // Different images of the same resolution share identical <|patch|> token IDs; bypass and invalidate
-        // lineage prefix caching so KV from one image is never restored for another image or text turn.
+    // Cache ops use the image-keyed prompt; the GPU still prefills the real one.
+    const bool keyed_vision = has_vision && vision_cache_key != nullptr &&
+                              vision_cache_key->size() == prompt.size() &&
+                              prefix_cache != nullptr && prefix_cache->enabled();
+    const std::vector<int>& cache_key = keyed_vision ? *vision_cache_key : prompt;
+    if (has_vision && !keyed_vision) {
+        // No image key: same-size images share <|patch|> IDs, so bypass the cache.
         if (prefix_cache && prefix_cache->enabled()) prefix_cache->invalidate_all();
         prefix_cache = nullptr;
         pipe.reset();
@@ -8925,7 +8937,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
 
     if (prefix_cache && prefix_cache->enabled()) {
         xe2::MuseGlimmerPipeline::PrefixSnap snap;
-        auto m = prefix_cache->match_and_prepare(prompt, spec_on, &snap);
+        auto m = prefix_cache->match_and_prepare(cache_key, spec_on, &snap);
         cached_tokens = m.matched_len;
         miss_pos = m.miss_pos;
         miss_reason = m.miss_reason;
@@ -8956,7 +8968,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         if (rc < 0 && io.should_abort()) return false;
         auto snap = pipe.capture_prefix_snapshot();
         const uint64_t sb = snap.bytes();
-        prefix_cache->record_checkpoint(std::vector<int>(prompt.begin(), prompt.begin() + target_pos),
+        prefix_cache->record_checkpoint(std::vector<int>(cache_key.begin(), cache_key.begin() + target_pos),
                                         spec_on, sb, std::move(snap));
         cur_pos = target_pos;
         return true;
@@ -8979,7 +8991,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     if (bp.capture_prompt_end) {
         auto snap = pipe.capture_prefix_snapshot();
         const uint64_t sb = snap.bytes();
-        prefix_cache->record_checkpoint(prompt, spec_on, sb, std::move(snap));
+        prefix_cache->record_checkpoint(cache_key, spec_on, sb, std::move(snap));
     }
     tok = budgeted_token(io, [&] {
         return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
@@ -8998,7 +9010,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         xe2::core::xe_print_prefill_summary({n_prompt, cached_tokens, 1, prefill_ms, 0.0, true}, tok);
     }
     std::vector<int> gen{tok};
-    std::vector<int> kv_tokens(prompt.begin(), prompt.end());
+    std::vector<int> kv_tokens(cache_key.begin(), cache_key.end());
     bool hit_eos = false;
     emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
     int pos = n_prompt;
@@ -9935,7 +9947,7 @@ static void print_usage() {
         "                                prints the decision and why. Env: XE_MOE_CPU_COLD=auto|on|off.\n"
         "  --moe-kv-lend 0|1             Qwen4 MoE only, with --moe-cache-slots and --kv-unified: lend unmapped unified-KV pages to extra\n"
         "                                expert slots while contexts are short, and take them back (drain, evict, unmap) before KV needs them.\n"
-        "                                A reserve of 1/16 of the pool is never lent. One residency class only. Bit-exact. Env: XE_MOE_KV_LEND.\n"
+        "                                A reserve of 1/16 of the pool is never lent. Extra slots go to the largest residency class. Bit-exact. Env: XE_MOE_KV_LEND.\n"
         "  --moe-hot-profile PATH        Qwen4 MoE only, with --moe-cache-slots: persistent hot-expert ranking (XEH1, CRC32C, bound to the model\n"
         "                                and layer range; a mismatch fails closed). Fills VRAM slots hottest-first at start, pre-stages the next\n"
         "                                ranks into tier-2 host RAM, saves atomically on shutdown and every 300 s. Env: XE_MOE_HOT_PROFILE.\n"
@@ -10698,6 +10710,13 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--no-vision") no_vision = true;
         else if (a == "--vision-residency") { vision_residency_flag = true; vision_residency_arg = next_val(a, i); }
+        else if (a == "--vision-device") {
+            vision_residency_flag = true;
+            std::string dev = next_val(a, i);
+            if (dev == "gpu") vision_residency_arg = "vram";
+            else if (dev == "cpu") vision_residency_arg = "cpu";
+            else throw std::runtime_error("--vision-device must be gpu or cpu (got '" + dev + "')");
+        }
         else if (a == "--image") cli_image_paths.push_back(next_val(a, i));
         else if (a == "--verify-vision") {
             verify_vision_png = next_val(a, i);
@@ -11103,13 +11122,24 @@ static int run_main(int argc, char** original_argv) {
         (void)xe2::parse_exl3_prefill_dtype(ev);
     }
     if ((want_vision || !vision_path.empty()) && no_vision) throw std::runtime_error("--vision and --no-vision cannot both be specified");
+    auto vision_residency_env_or_device = [](bool consult_device) -> const char* {
+        const char* r = std::getenv("XE_VISION_RESIDENCY");
+        if (r && r[0] != '\0') return r;
+        if (!consult_device) return r;
+        const char* d = std::getenv("XE_VISION_DEVICE");
+        if (!d || d[0] == '\0') return r;
+        if (std::strcmp(d, "gpu") == 0) return "vram";
+        if (std::strcmp(d, "cpu") == 0) return "cpu";
+        throw std::runtime_error("XE_VISION_DEVICE must be gpu or cpu (got '" + std::string(d) + "')");
+    };
     if (!verify_vision_png.empty()) {
         kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
         std::string vpath = xe2::vision::discover_vision_weights_path(model_dir, vision_path);
         if (vpath.empty()) throw std::runtime_error("--verify-vision requires --vision <path> or vision weights inside --model");
         // --verify-vision is the Qwen4 vision tower by definition, so the checkpoint checks of the resolver are met.
         const xe2::VisionResidencyInput residency_in{vision_residency_flag, vision_residency_arg,
-                                                     std::getenv("XE_VISION_RESIDENCY"), no_vision, true, true, "qwen4"};
+                                                     vision_residency_env_or_device(!vision_residency_flag && !no_vision),
+                                                     no_vision, true, true, "qwen4"};
         return run_verify_vision_ref(device_idx, force_spirv, kernel_dir, vpath, model_dir,
                                      verify_vision_png, verify_vision_ref, xe2::resolve_vision_residency(residency_in));
     }
@@ -11414,8 +11444,11 @@ static int run_main(int argc, char** original_argv) {
                      kernel_dir.c_str());
     }
     const xe2::VisionWeightResidency vision_residency_requested = xe2::resolve_vision_residency({
-        vision_residency_flag, vision_residency_arg, std::getenv("XE_VISION_RESIDENCY"), no_vision,
-        !vision_weights_path.empty() || nc_vision_avail, qwen4_moe_type || nc_vision_avail, model_type});
+        vision_residency_flag, vision_residency_arg,
+        vision_residency_env_or_device(!vision_residency_flag && !no_vision &&
+                                       (qwen4_moe_type || nc_vision_avail) &&
+                                       (!vision_weights_path.empty() || nc_vision_avail)),
+        no_vision, !vision_weights_path.empty() || nc_vision_avail, qwen4_moe_type || nc_vision_avail, model_type});
     xe2::Qwen4VisionConfig vision_cfg; // kept for the host-only lazy HTTP image probe below
     const bool vision_cfg_loaded = !vision_weights_path.empty();
     if (vision_cfg_loaded) xe2::vision::load_vision_config_from_dir(model_dir, vision_cfg);
@@ -12722,6 +12755,9 @@ static int run_main(int argc, char** original_argv) {
             po.model.slots, vision_explicit || vision_residency_flag, nc_vision_avail,
             po.tp, po.ep, po.pp, po.devices.size());
         // Vision: reserve the encoder's peak VRAM before the expert tier sizes itself.
+        if (nc_vision_avail && vision_residency_requested == xe2::VisionWeightResidency::Cpu) {
+            throw std::runtime_error("Fail-closed: --vision-residency cpu is currently supported for Qwen4 Vision only, not NemoChonk");
+        }
         const bool nc_vision_resident = vision_residency_requested == xe2::VisionWeightResidency::Device;
         if (nc_vision_enabled) {
             try {
@@ -12732,7 +12768,7 @@ static int run_main(int argc, char** original_argv) {
                     throw std::runtime_error("NemoChonk vision projector or image token IDs do not match the text checkpoint");
                 }
                 if (vcfg.exl3) xe2::NemoChonkVisionEncoder::validate_exl3(nc_vision_dir, vcfg);
-                po.model.vram_reserve_bytes += xe2::NemoChonkVisionEncoder::planned_vram_bytes(vcfg, nc_vision_resident);
+                po.primary_vram_reserve_bytes = xe2::NemoChonkVisionEncoder::planned_vram_bytes(vcfg, nc_vision_resident);
             } catch (const std::exception& ex) {
                 if (vision_explicit || vision_residency_flag || !nc_cfg.exl3_mul1) throw;
                 std::fprintf(stderr, "[NcVision] Unsupported embedded tower (%s). Serving text only.\n", ex.what());
@@ -12996,14 +13032,33 @@ static int run_main(int argc, char** original_argv) {
                         mg_vision.get(), req.prompt_ids, req.images, req_mg_encoded);
                 }
                 const bool has_vis = req_vctx.active();
-                if (has_vis && mg_pc.enabled()) {
+                // Key the prefix cache by each image's SHA-256 so multi-turn image chats stay cached.
+                std::vector<int> req_cache_key;
+                if (has_vis && mg_pc.enabled() && req_vctx.spans.size() == req.images.size()) {
+                    std::vector<std::pair<int, int>> key_spans;
+                    std::vector<uint64_t> key_digests;
+                    key_spans.reserve(req_vctx.spans.size());
+                    key_digests.reserve(req_vctx.spans.size());
+                    for (size_t i = 0; i < req_vctx.spans.size(); ++i) {
+                        const auto& bytes = req.images[i].bytes;
+                        const xe2::Sha256Digest d =
+                            xe2::sha256_bytes(std::span<const uint8_t>(bytes.data(), bytes.size()));
+                        uint64_t h = 0;
+                        std::memcpy(&h, d.data(), sizeof(h));
+                        key_spans.emplace_back(req_vctx.spans[i].prompt_pos, req_vctx.spans[i].num_tokens);
+                        key_digests.push_back(h);
+                    }
+                    req_cache_key = xe2::muse_vision::cache_key_prompt(req.prompt_ids, key_spans, key_digests);
+                } else if (has_vis && mg_pc.enabled()) {
                     mg_pc.invalidate_all();
                 }
+                const bool keyed = !req_cache_key.empty();
                 run_muse_glimmer_session(pipe, req.prompt_ids, req.max_tokens, eff_dflash_k, prefill_chunk,
                                          req.stop_on_eos, eos_ids, req.sampling, "", io,
-                                         (!has_vis && mg_pc.enabled()) ? &mg_pc : nullptr,
+                                         ((!has_vis || keyed) && mg_pc.enabled()) ? &mg_pc : nullptr,
                                          req.system_prefix_tokens, mg_think_open,
-                                         has_vis ? &req_vctx : nullptr);
+                                         has_vis ? &req_vctx : nullptr,
+                                         keyed ? &req_cache_key : nullptr);
                 return st;
             });
         }
@@ -13767,6 +13822,14 @@ static int run_main(int argc, char** original_argv) {
             hcfg.prefix_cache = prefix_cache.enabled();
             hcfg.prefix_cache_bytes = [&prefix_cache] { return prefix_cache.cur_bytes(); };
             hcfg.prefix_cache_refusals = [&prefix_cache] { return prefix_cache.capture_refusal_stats(); };
+            if (engine.moe_slots_ > 0) {
+                hcfg.moe_metrics = [&engine]() {
+                    const auto m = engine.moe_metrics_snapshot();
+                    return HttpServerConfig::MoeMetricsSnapshot{
+                        m.decode_hits, m.decode_misses, m.prefill_hits, m.prefill_misses,
+                        m.active_slots, m.total_slots};
+                };
+            }
             hcfg.vision = (vision_enc != nullptr || lazy_vision);
             hcfg.vision_vram_mib = vision_vram_mib;
             hcfg.loop_depth = engine.has_loop_adapter() ? engine.loop_depth() : 1;

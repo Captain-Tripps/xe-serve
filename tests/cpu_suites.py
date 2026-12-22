@@ -213,6 +213,7 @@ SUITES = [
     cpp("test_thinking_budget_families_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_call_arg_order_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_tool_call_reasoning_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
+    cpp("test_anthropic_tool_stream_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_dsv41_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_glm53_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_lfm_tools_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),

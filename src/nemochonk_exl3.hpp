@@ -306,9 +306,12 @@ struct NcExl3TierPlan {
 };
 
 // Sizes the exclusive VRAM + pinned-RAM tiers for one stage/rank of an EXL3 NemoChonk model.
+// When every local expert fits in VRAM (ram_experts == 0), host_tier_disabled omits the spare swap slots so
+// --moe-host-gb off remains valid.
 inline NcExl3TierPlan nc_exl3_plan_tiers(int stage_moe_layers, int num_experts, int ep_rank, int ep_size,
                                          size_t one_exp_bytes, size_t host_slot_bytes, uint64_t avail_vram_bytes,
-                                         int opt_vram_slots, int num_experts_per_tok) {
+                                         int opt_vram_slots, int num_experts_per_tok,
+                                         bool host_tier_disabled = false) {
     NcExl3TierPlan p;
     p.local_experts_per_layer = dsv41_ep_local_count(num_experts, ep_rank, ep_size);
     p.total_experts = std::max(0, stage_moe_layers) * p.local_experts_per_layer;
@@ -326,7 +329,8 @@ inline NcExl3TierPlan nc_exl3_plan_tiers(int stage_moe_layers, int num_experts, 
     p.stripe_cap = (p.prob_slots >= 32) ? std::min(48, p.prob_slots / 2) : 0;
     p.vram_experts = std::min(p.total_experts, p.main_slots);
     p.ram_experts = p.total_experts - p.vram_experts;
-    p.host_slots = p.ram_experts + kNcExl3SpareHostSlots;
+    const int spare = (host_tier_disabled && p.ram_experts == 0) ? 0 : kNcExl3SpareHostSlots;
+    p.host_slots = p.ram_experts + spare;
     p.host_bytes = (uint64_t)p.host_slots * (uint64_t)host_slot_bytes;
     return p;
 }
