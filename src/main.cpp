@@ -3267,6 +3267,11 @@ static int run_verify_vision_ref(int device_idx, bool force_spirv,
 // Startup line for a loaded vision encoder. Under vram it is the historical report of the resident weight VRAM;
 // under ram the weights sit in host RAM and the auto-sizers reserved room for one encode's transient instead.
 static void print_vision_enabled(const xe2::Qwen4VisionEncoder& enc, double weights_vram_mib, uint64_t reserve_bytes) {
+    if (enc.residency() == xe2::VisionWeightResidency::Cpu) {
+        std::printf("[vision] enabled (residency=cpu: %.1f MiB of weights in host RAM, 0.0 MiB weight VRAM, 0.0 MiB reserved)\n",
+                    (double)enc.host_weight_bytes() / 1048576.0);
+        return;
+    }
     if (enc.residency() == xe2::VisionWeightResidency::HostRam) {
         std::printf("[vision] enabled (residency=ram: %.1f MiB of weights in host RAM, %.1f MiB of weight VRAM, %.1f MiB reserved for one encode)\n",
                     (double)enc.host_weight_bytes() / 1048576.0, weights_vram_mib, (double)reserve_bytes / 1048576.0);
@@ -10692,6 +10697,13 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--no-vision") no_vision = true;
         else if (a == "--vision-residency") { vision_residency_flag = true; vision_residency_arg = next_val(a, i); }
+        else if (a == "--vision-device") {
+            vision_residency_flag = true;
+            std::string dev = next_val(a, i);
+            if (dev == "gpu") vision_residency_arg = "vram";
+            else if (dev == "cpu") vision_residency_arg = "cpu";
+            else throw std::runtime_error("--vision-device must be gpu or cpu (got '" + dev + "')");
+        }
         else if (a == "--image") cli_image_paths.push_back(next_val(a, i));
         else if (a == "--verify-vision") {
             verify_vision_png = next_val(a, i);
@@ -11097,13 +11109,24 @@ static int run_main(int argc, char** original_argv) {
         (void)xe2::parse_exl3_prefill_dtype(ev);
     }
     if ((want_vision || !vision_path.empty()) && no_vision) throw std::runtime_error("--vision and --no-vision cannot both be specified");
+    auto vision_residency_env_or_device = [](bool consult_device) -> const char* {
+        const char* r = std::getenv("XE_VISION_RESIDENCY");
+        if (r && r[0] != '\0') return r;
+        if (!consult_device) return r;
+        const char* d = std::getenv("XE_VISION_DEVICE");
+        if (!d || d[0] == '\0') return r;
+        if (std::strcmp(d, "gpu") == 0) return "vram";
+        if (std::strcmp(d, "cpu") == 0) return "cpu";
+        throw std::runtime_error("XE_VISION_DEVICE must be gpu or cpu (got '" + std::string(d) + "')");
+    };
     if (!verify_vision_png.empty()) {
         kernel_dir = resolve_kernel_dir(kernel_dir, explicit_kernels);
         std::string vpath = xe2::vision::discover_vision_weights_path(model_dir, vision_path);
         if (vpath.empty()) throw std::runtime_error("--verify-vision requires --vision <path> or vision weights inside --model");
         // --verify-vision is the Qwen4 vision tower by definition, so the checkpoint checks of the resolver are met.
         const xe2::VisionResidencyInput residency_in{vision_residency_flag, vision_residency_arg,
-                                                     std::getenv("XE_VISION_RESIDENCY"), no_vision, true, true, "qwen4"};
+                                                     vision_residency_env_or_device(!vision_residency_flag && !no_vision),
+                                                     no_vision, true, true, "qwen4"};
         return run_verify_vision_ref(device_idx, force_spirv, kernel_dir, vpath, model_dir,
                                      verify_vision_png, verify_vision_ref, xe2::resolve_vision_residency(residency_in));
     }
@@ -11408,8 +11431,11 @@ static int run_main(int argc, char** original_argv) {
                      kernel_dir.c_str());
     }
     const xe2::VisionWeightResidency vision_residency_requested = xe2::resolve_vision_residency({
-        vision_residency_flag, vision_residency_arg, std::getenv("XE_VISION_RESIDENCY"), no_vision,
-        !vision_weights_path.empty() || nc_vision_avail, qwen4_moe_type || nc_vision_avail, model_type});
+        vision_residency_flag, vision_residency_arg,
+        vision_residency_env_or_device(!vision_residency_flag && !no_vision &&
+                                       (qwen4_moe_type || nc_vision_avail) &&
+                                       (!vision_weights_path.empty() || nc_vision_avail)),
+        no_vision, !vision_weights_path.empty() || nc_vision_avail, qwen4_moe_type || nc_vision_avail, model_type});
     xe2::Qwen4VisionConfig vision_cfg; // kept for the host-only lazy HTTP image probe below
     const bool vision_cfg_loaded = !vision_weights_path.empty();
     if (vision_cfg_loaded) xe2::vision::load_vision_config_from_dir(model_dir, vision_cfg);
@@ -12716,6 +12742,9 @@ static int run_main(int argc, char** original_argv) {
             po.model.slots, vision_explicit || vision_residency_flag, nc_vision_avail,
             po.tp, po.ep, po.pp, po.devices.size());
         // Vision: reserve the encoder's peak VRAM before the expert tier sizes itself.
+        if (nc_vision_avail && vision_residency_requested == xe2::VisionWeightResidency::Cpu) {
+            throw std::runtime_error("Fail-closed: --vision-residency cpu is currently supported for Qwen4 Vision only, not NemoChonk");
+        }
         const bool nc_vision_resident = vision_residency_requested == xe2::VisionWeightResidency::Device;
         if (nc_vision_enabled) {
             try {
