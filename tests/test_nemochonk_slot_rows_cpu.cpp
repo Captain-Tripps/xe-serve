@@ -567,6 +567,9 @@ static void test_scratch_sizing() {
     CHECK(nc_prefill_step(0, 0, false, false) == 1024);
     CHECK(nc_prefill_step(0, 0, false, true) == 4096);
     CHECK(nc_prefill_step(0, 0, true, true) == 2048);
+    CHECK(nc_prefill_step(0, 0, false, false, /*exl3=*/true) == 2048);  // resident EXL3 on one GPU or --pp
+    CHECK(nc_prefill_step(0, 0, false, true, true) == 4096);
+    CHECK(nc_prefill_step(0, 512, false, false, true) == 512);
     CHECK(nc_prefill_step(0, 512, false, true) == 512);
     CHECK(nc_prefill_step(0, 8192, false, true) == 4096);
     CHECK(nc_prefill_step(0, 8192, true, false) == 2048);

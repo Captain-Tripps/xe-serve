@@ -23,6 +23,8 @@
 //   * EP-2 FP32/BF16 peer-reduce + 2-stage vocab argmax
 // ============================================================================================================
 
+#include "xe2_common.h"
+
 #define NC_SG 16
 
 inline float nc_bf2f(ushort b) { return as_float(((uint)b) << 16); }
@@ -42,18 +44,7 @@ inline float nc_e2m1_raw(uint c) {
     ushort h = (ushort)(((c & 7u) << 9) | ((c & 8u) << 12));
     return convert_float(as_half(h));
 }
-inline half8 nc_e2m1_u32_to_h8(uint w) {
-    ushort8 h = (ushort8)(
-        (ushort)(((w & 7u) << 9) | ((w & 8u) << 12)),
-        (ushort)((((w >> 4) & 7u) << 9) | (((w >> 4) & 8u) << 12)),
-        (ushort)((((w >> 8) & 7u) << 9) | (((w >> 8) & 8u) << 12)),
-        (ushort)((((w >> 12) & 7u) << 9) | (((w >> 12) & 8u) << 12)),
-        (ushort)((((w >> 16) & 7u) << 9) | (((w >> 16) & 8u) << 12)),
-        (ushort)((((w >> 20) & 7u) << 9) | (((w >> 20) & 8u) << 12)),
-        (ushort)((((w >> 24) & 7u) << 9) | (((w >> 24) & 8u) << 12)),
-        (ushort)((((w >> 28) & 7u) << 9) | (((w >> 28) & 8u) << 12)));
-    return as_half8(h);
-}
+inline half8 nc_e2m1_u32_to_h8(uint w) { return xe2_e2m1_u32_to_h8(w); }
 inline float8 nc_e2m1_u32_to_f8(uint w) { return convert_float8(nc_e2m1_u32_to_h8(w)); }
 inline float nc_e2m1_to_f(uint c) { return nc_e2m1_raw(c) * 16384.0f; }
 // Exact FP8 E4M3FN (8-bit) -> fp32 unscaled (2^-8 * val) and full value.
@@ -61,18 +52,7 @@ inline float nc_e4m3_raw(uint c) {
     ushort h = (ushort)(((c & 0x7Fu) << 7) | ((c & 0x80u) << 8));
     return convert_float(as_half(h));
 }
-inline half8 nc_e4m3_u32x2_to_h8(uint w0, uint w1) {
-    ushort8 h = (ushort8)(
-        (ushort)(((w0 & 0x7Fu) << 7) | ((w0 & 0x80u) << 8)),
-        (ushort)((((w0 >> 8) & 0x7Fu) << 7) | (((w0 >> 8) & 0x80u) << 8)),
-        (ushort)((((w0 >> 16) & 0x7Fu) << 7) | (((w0 >> 16) & 0x80u) << 8)),
-        (ushort)((((w0 >> 24) & 0x7Fu) << 7) | (((w0 >> 24) & 0x80u) << 8)),
-        (ushort)(((w1 & 0x7Fu) << 7) | ((w1 & 0x80u) << 8)),
-        (ushort)((((w1 >> 8) & 0x7Fu) << 7) | (((w1 >> 8) & 0x80u) << 8)),
-        (ushort)((((w1 >> 16) & 0x7Fu) << 7) | (((w1 >> 16) & 0x80u) << 8)),
-        (ushort)((((w1 >> 24) & 0x7Fu) << 7) | (((w1 >> 24) & 0x80u) << 8)));
-    return as_half8(h);
-}
+inline half8 nc_e4m3_u32x2_to_h8(uint w0, uint w1) { return xe2_e4m3_u32x2_to_h8(w0, w1); }
 inline float8 nc_e4m3_u32x2_to_f8(uint w0, uint w1) { return convert_float8(nc_e4m3_u32x2_to_h8(w0, w1)); }
 inline float nc_e4m3_to_f(uint c) { return nc_e4m3_raw(c) * 256.0f; }
 // Exact UE8M0 -> 2^(c - 127)

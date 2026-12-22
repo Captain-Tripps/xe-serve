@@ -272,10 +272,11 @@ inline std::string nc_slots_residency_error(int slots, bool exl3, bool tier_acti
 
 // Rows of one prefill forward, the same rule NemoChonkPipeline::prefill_from applies: XE_NC_PREFILL_CHUNK
 // (`env_chunk`, 0 = unset), else --prefill-chunk capped to 2048 (3-tier) or 4096, else 2048 / 4096 (TP) / 1024.
-inline int nc_prefill_step(int env_chunk, int chunk, bool is_3tier, bool tp) {
+// Resident EXL3 experts take 2048: decoding a trellis tile costs the same for 20 rows as for 128.
+inline int nc_prefill_step(int env_chunk, int chunk, bool is_3tier, bool tp, bool exl3 = false) {
     if (env_chunk > 0) return env_chunk;
     if (chunk > 0) return chunk < (is_3tier ? 2048 : 4096) ? chunk : (is_3tier ? 2048 : 4096);
-    return is_3tier ? 2048 : (tp ? 4096 : 1024);
+    return is_3tier ? 2048 : (tp ? 4096 : (exl3 ? 2048 : 1024));
 }
 
 // Wide EXL3 reuses two allocations that are otherwise idle during the expert sweep.
