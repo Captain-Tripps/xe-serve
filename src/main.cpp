@@ -35,6 +35,7 @@
 #include "llama_model.hpp"
 #include "lfm3_model.hpp"
 #include "lfm3_dflash2.hpp"
+#include "nc_dflash_layout.hpp"
 #include "mem_summary.hpp"
 #include "quickstart_advisor.hpp"
 #include "launcher_catalog.hpp"
@@ -8815,15 +8816,15 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             if (do_sample) {
                 // A zero-accept streak can otherwise sideline a recovered
                 // drafter for up to 32 tokens. Keep this local to Nano sampling.
-                if (xe2::env_flag_on("XE_NC_DFLASH_SHORT_BACKOFF"))
+                if (xe2::nc_dflash_default_on("XE_NC_DFLASH_SHORT_BACKOFF"))
                     cfg.mtp_backoff = xe2::Glm5SpecBackoff(5, 2, 4);
-                // By default the chain is a point mass. In sampled mode
-                // retain the exact proposal law used for each conditional draw.
+                // Sampled chain uses the selector's conditional proposal law by default;
+                // set XE_NC_DFLASH_SAMPLE=0 to revert to a point-mass chain.
                 cfg.mtp_propose_dist = [&](const std::vector<int32_t>& hist, int at, int k,
                                            std::vector<int32_t>& out, std::vector<std::vector<int>>& ids,
                                            std::vector<std::vector<float>>& probs) {
                     xe2::NcDFlashDraw draw;
-                    if (xe2::env_flag_on("XE_NC_DFLASH_SAMPLE")) {
+                    if (xe2::nc_dflash_default_on("XE_NC_DFLASH_SAMPLE")) {
                         draw = [&](const float* scores, const int* tokens, int count) {
                             return sampler.sample_topk_with_probs(scores, tokens, count, sp,
                                                                   ids.emplace_back(), probs.emplace_back());
@@ -12851,7 +12852,7 @@ static int run_main(int argc, char** original_argv) {
             if (max_concurrent > 1 || tp_size > 1 || ep_size > 1 || po.pp > 1 || selected.size() > 1 ||
                 !dflash2_lmhead_path.empty() || !dflash_vocab_map.empty() || (mtp_k_set && mtp_k > 0))
                 throw std::invalid_argument("NemoChonk --dflash2 needs one GPU, one slot, the target head and no --mtp-k > 0");
-            if (!set_draft_k) draft_k = 3;
+            if (!set_draft_k) draft_k = 7;
             po.model.dflash2_dir = dflash2_dir;
             po.model.verify_rows = draft_k + 1;
             if (prefix_cache_enabled) {

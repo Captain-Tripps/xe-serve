@@ -67,7 +67,7 @@ static void test_layout(int n, int k, unsigned seed) {
 static void test_modes() {
     constexpr auto name = "XE_NC_DFLASH_Q4_SPLIT";
     unsetenv(name);
-    CHECK(nc_dflash_split_mode() == 0);
+    CHECK(nc_dflash_split_mode() == 2);
     for (const char* off : {"", "0", "off", "False", "no"}) {
         setenv(name, off, 1);
         CHECK(nc_dflash_split_mode() == 0);

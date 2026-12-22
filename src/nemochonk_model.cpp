@@ -2642,7 +2642,7 @@ struct NemoChonkModel::Impl {
         ze_module_handle_t m128 = rt->load_module(opt.kernel_dir, "qwen4_exl3_decode128", "-cl-std=CL3.0 -cl-mad-enable");
         k_x3_head_rot = rt->get_kernel(m128, "exl3_input_had128_bf16");
         k_x3_head_dec = rt->get_kernel(m128, "exl3_mul1_lmhead_dec_b" + std::to_string(lin.exl3_bits2));
-        if (!opt.dflash2_dir.empty() && lin.exl3_bits2 == 8 && env_flag_on("XE_NC_DFLASH_FUSED_PROJ")) {
+        if (!opt.dflash2_dir.empty() && lin.exl3_bits2 == 8 && nc_dflash_default_on("XE_NC_DFLASH_FUSED_PROJ")) {
             k_x3_proj_rot = rt->try_get_kernel(m128, "exl3_input_had128_bf16_asum4");
             k_x3_proj_dec = rt->try_get_kernel(m128, "exl3_mul1_lmhead_dec_b8_asum4");
         }
@@ -4584,11 +4584,11 @@ struct NemoChonkModel::Impl {
         const int D = cfg.dim;
         const int nrows = all_rows ? M_rows : 1;
         void* h_src = all_rows ? h_dev : (static_cast<uint8_t*>(h_dev) + (size_t)(M_rows - 1) * (size_t)D * 2);
-        if (full_topk && !use_mtp_head && k_x3_proj_dec && nrows >= 1 && nrows <= 8 &&
+        if (!use_mtp_head && k_x3_proj_dec && nrows >= 1 && nrows <= 8 &&
             D == 3072 && V_loc == nc_dflash_detail::kVocab && v_off == 0) {
             // s_argmax_v has >= 256 floats. Its first 32 slots hold four
             // disjoint row sums until projection finishes on the in-order list.
-            rt->ts_project(nrows, -1, "dflash_lm_head", [&] { return head.bytes; }, [&] {
+            rt->ts_project(nrows, -1, full_topk ? "dflash_lm_head" : "lm_head", [&] { return head.bytes; }, [&] {
                 rt->launch(k_x3_proj_rot, 4, (uint32_t)nrows, 1, 16, 1, 1,
                            h_src, head.suh, x3_head_a, s_argmax_v, nrows, D);
                 rt->launch(k_x3_proj_dec, (uint32_t)(V_loc / 128), 1, 1, 512, 1, 1,
@@ -6849,7 +6849,7 @@ void NemoChonkModel::Impl::x3_load_kernels() {
         k_x3_pre[p] = rt->get_kernel(m256, "exl3_mul1_moe_pre_f16_b" + std::to_string(bits[p]));
     }
     x3_wide_verify = !opt.dflash2_dir.empty() && opt.verify_rows > kNemoChonkRowChunk &&
-                     cfg.num_experts_per_tok <= 16 && env_flag_on("XE_NC_DFLASH_WIDE") &&
+                     cfg.num_experts_per_tok <= 16 && nc_dflash_default_on("XE_NC_DFLASH_WIDE") &&
                      !env_flag_on("XE_NC_NO_M16_KERNELS");
     if (x3_wide_verify) {
         x3_dec_pairs = std::max(64, (opt.verify_rows * cfg.num_experts_per_tok + 15) & ~15);
@@ -7038,7 +7038,7 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
     d.k_bf16_narrow_gemv_f32_m16 = rt.try_get_kernel(d.mod128, "nc_bf16_narrow_gemv_f32_m16");
     d.k_i8_row_gemv_m16 = rt.try_get_kernel(d.mod128, "nc_i8_row_gemv_m16");
     d.k_fp8_gemv_m16 = rt.try_get_kernel(d.mod128, "nc_fp8_u8_gemv_bf16_m16");
-    if (!opt.dflash2_dir.empty() && env_flag_on("XE_NC_DFLASH_PAIR8")) {
+    if (!opt.dflash2_dir.empty() && nc_dflash_default_on("XE_NC_DFLASH_PAIR8")) {
         d.k_fp8_pair8 = rt.try_get_kernel(d.mod128, "nc_fp8_u8_gemv_bf16_pair8");
         std::fprintf(stderr, "[nc-dflash2] paired FP8 GEMV: %s\n", d.k_fp8_pair8 ? "enabled" : "not in pack");
     }
@@ -7496,31 +7496,44 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
                 throw std::invalid_argument("XE_NC_DFLASH_MIN_CONF must be in [0,1]");
         } else if (env_flag_on("XE_NC_DFLASH_TREE")) {
             d.draft_floor = .01f;
+        } else {
+            d.draft_floor = .20f;
         }
         if (opt.slots != 1 || tp != 1 || opt.ep_size > 1 || d.bb != 0 || !is_last ||
             !opt.mtp_disable || !opt.rollback || !cfg.exl3_mul1 || cfg.dim != 3072 ||
             cfg.num_blocks() != 40 || cfg.vocab_size != 262144)
             throw std::invalid_argument("NemoChonk DFlash2 requires one complete Nano EXL3 target, one slot and MTP off");
         d.draft_proj_check = env_flag_on("XE_NC_DFLASH_PROJ_CHECK");
-        if (env_flag_on("XE_NC_DFLASH_FUSED_PROJ")) {
-            if (!d.k_x3_proj_dec || !d.k_x3_proj_rot)
-                throw std::invalid_argument("XE_NC_DFLASH_FUSED_PROJ requires a native 4 bpw EXL3 output head and rebuilt qwen4_exl3_decode128");
-            std::fprintf(stderr, "[nc-dflash2-head] fused EXL3 projection enabled, rows=1..8, check=%d\n",
-                         (int)d.draft_proj_check);
+        const char* raw_proj = std::getenv("XE_NC_DFLASH_FUSED_PROJ");
+        const bool proj_explicit = raw_proj != nullptr && raw_proj[0] != '\0' && env_bool("XE_NC_DFLASH_FUSED_PROJ");
+        if (nc_dflash_default_on("XE_NC_DFLASH_FUSED_PROJ")) {
+            if (!d.k_x3_proj_dec || !d.k_x3_proj_rot) {
+                if (proj_explicit || d.draft_proj_check)
+                    throw std::invalid_argument("XE_NC_DFLASH_FUSED_PROJ requires a native 4 bpw EXL3 output head and rebuilt qwen4_exl3_decode128");
+            } else {
+                std::fprintf(stderr, "[nc-dflash2-head] fused EXL3 projection enabled, rows=1..8, check=%d\n",
+                             (int)d.draft_proj_check);
+            }
         } else if (d.draft_proj_check) {
             throw std::invalid_argument("XE_NC_DFLASH_PROJ_CHECK requires XE_NC_DFLASH_FUSED_PROJ");
         }
         d.dflash = std::make_unique<NcDFlash>(rt, opt.dflash2_dir, opt.kernel_dir, opt.max_seq_len, d.mod_xe2);
-        d.tight_verify_gather = env_flag_on("XE_NC_DFLASH_TIGHT_GATHER") && !env_flag_on("XE_NC_USE_TOPK_SORT");
+        d.tight_verify_gather = nc_dflash_default_on("XE_NC_DFLASH_TIGHT_GATHER") && !env_flag_on("XE_NC_USE_TOPK_SORT");
         if (d.tight_verify_gather) {
             std::fprintf(stderr, "[nc-dflash2] tight target gather enabled (min margin=%.1f, certified fallback)\n",
                          kNcTightGatherMargin);
         }
-        if (env_flag_on("XE_NC_DFLASH_FUSED")) {
+        const char* raw_fused = std::getenv("XE_NC_DFLASH_FUSED");
+        const bool fused_explicit = raw_fused != nullptr && raw_fused[0] != '\0' && env_bool("XE_NC_DFLASH_FUSED");
+        if (nc_dflash_default_on("XE_NC_DFLASH_FUSED")) {
             d.k_tree_conv = rt.try_get_kernel(d.mod128, "nc_gdp_conv_tree_bf16");
             d.k_tree_recur = rt.try_get_kernel(d.mod128, "nc_gdp_recur_tree_bf16");
-            if (!d.k_tree_conv || !d.k_tree_recur)
-                throw std::runtime_error("XE_NC_DFLASH_FUSED requires a rebuilt nemochonk_ops_decode128 module");
+            if (!d.k_tree_conv || !d.k_tree_recur) {
+                d.k_tree_conv = nullptr;
+                d.k_tree_recur = nullptr;
+                if (fused_explicit)
+                    throw std::runtime_error("XE_NC_DFLASH_FUSED requires a rebuilt nemochonk_ops_decode128 module");
+            }
         }
         if (env_flag_on("XE_NC_DFLASH_TREE")) {
             for (const auto& b : cfg.blocks) {
@@ -7538,7 +7551,7 @@ void NemoChonkModel::Impl::init(const std::string& model_dir) {
             constexpr int rows = NcDFlashTree::capacity + 1;
             d.tree_masks = static_cast<uint32_t*>(rt.alloc_host(rows * sizeof(uint32_t), 64));
             for (int i = 0; i < rows; ++i) d.tree_masks[i] = (1u << (i + 1)) - 1u;
-            d.fast_verify = env_flag_on("XE_NC_DFLASH_FAST_VERIFY");
+            d.fast_verify = nc_dflash_default_on("XE_NC_DFLASH_FAST_VERIFY");
             if (d.fast_verify) {
                 if (d.k_tree_mask) d.tree_masks_dev = rt.alloc_device(rows * sizeof(uint32_t), 64);
                 std::fprintf(stderr, "[nc-dflash2] fast verify enabled (GDP chain masks bypassed, tree=%s)\n",

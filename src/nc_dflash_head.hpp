@@ -5,6 +5,7 @@
 
 #include "env_flag.hpp"
 #include "l0_runtime.hpp"
+#include "nc_dflash_layout.hpp"
 #include "nc_dflash_selector.hpp"
 #include "nemochonk_model.hpp"
 
@@ -92,12 +93,22 @@ class NcDFlashHead {
 public:
     void init(L0Runtime& rt, ze_module_handle_t q128) {
         const bool check = env_flag_on("XE_NC_DFLASH_HEAD_CHECK");
-        if (!env_flag_on("XE_NC_DFLASH_FUSED_HEAD")) {
+        const char* raw = std::getenv("XE_NC_DFLASH_FUSED_HEAD");
+        const bool explicit_on = raw != nullptr && raw[0] != '\0' && env_bool("XE_NC_DFLASH_FUSED_HEAD");
+        const bool want = nc_dflash_default_on("XE_NC_DFLASH_FUSED_HEAD");
+        if (!want) {
             if (check) throw std::invalid_argument("XE_NC_DFLASH_HEAD_CHECK requires XE_NC_DFLASH_FUSED_HEAD");
             return;
         }
-        fast1_ = rt.get_kernel(q128, "qwen4_topk64_s1_fast");
-        fast2_ = rt.get_kernel(q128, "qwen4_topk64_s2_fast");
+        fast1_ = rt.try_get_kernel(q128, "qwen4_topk64_s1_fast");
+        fast2_ = rt.try_get_kernel(q128, "qwen4_topk64_s2_fast");
+        if (!fast1_ || !fast2_) {
+            fast1_ = nullptr;
+            fast2_ = nullptr;
+            if (explicit_on || check)
+                throw std::runtime_error("XE_NC_DFLASH_FUSED_HEAD requires qwen4_topk64_s1_fast/s2_fast in qwen4_ops_decode128");
+            return;
+        }
         if (check) unchecked_merge_ = rt.get_kernel(q128, "qwen4_topk64_s2");
         std::fprintf(stderr, "[nc-dflash2-head] exact top-%d, pinned output, check=%d\n", K, (int)check);
     }

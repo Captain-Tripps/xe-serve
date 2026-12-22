@@ -22,10 +22,19 @@ inline bool nc_dflash_pair8_shape(int rows, int n, int k, int stride, const void
            (reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(w)) % 16 == 0;
 }
 
-// Preserve the original boolean switch. Mode 2 chooses SK4 or SK8 per shape.
+// Boolean switch that defaults to ON when unset/empty, while preserving strict
+// fail-closed parsing for explicit values (0/1, true/false, yes/no, on/off).
+inline bool nc_dflash_default_on(const char* name) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return true;
+    return env_bool(name);
+}
+
+// Preserve the original boolean switch. Mode 2 (default) chooses SK4 or SK8 per shape.
 inline int nc_dflash_split_mode() {
     const char* value = std::getenv("XE_NC_DFLASH_Q4_SPLIT");
-    if (value && std::strcmp(value, "2") == 0) return 2;
+    if (value == nullptr) return 2;
+    if (std::strcmp(value, "2") == 0) return 2;
     return env_bool("XE_NC_DFLASH_Q4_SPLIT") ? 1 : 0;
 }
 

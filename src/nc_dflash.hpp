@@ -50,12 +50,15 @@ class NcDFlash {
     const int max_seq;
     const bool bf16 = env_flag_on("XE_NC_DFLASH_BF16");
     const int split_mode = nc_dflash_split_mode();
-    const int split_cap = static_cast<int>(env_int("XE_NC_DFLASH_MAX_SPLITS", max_splits, 1, max_splits));
+    const int split_cap = static_cast<int>(env_int("XE_NC_DFLASH_MAX_SPLITS", 32, 1, max_splits));
     bool q4_t16 = false;
     bool kv_i8 = false;
     int* ingest_args = nullptr;
-    const bool append = env_flag_on("XE_NC_DFLASH_APPEND");
-    const bool replay = (env_flag_on("XE_NC_DFLASH_REPLAY") || append) &&
+    const bool append_explicit = std::getenv("XE_NC_DFLASH_APPEND") != nullptr &&
+                                 std::getenv("XE_NC_DFLASH_APPEND")[0] != '\0' &&
+                                 env_bool("XE_NC_DFLASH_APPEND");
+    const bool append = nc_dflash_default_on("XE_NC_DFLASH_APPEND");
+    const bool replay = (nc_dflash_default_on("XE_NC_DFLASH_REPLAY") || append_explicit) &&
                         !env_flag_on("XE_NO_GRAPH") && !env_flag_on("XE_DFLASH_NO_GRAPH");
     // Level Zero WithParameters has pNext, unlike the six-argument Exp API.
     // Look up the optional entry point only when requested. Older loaders
@@ -70,7 +73,8 @@ class NcDFlash {
     int pos = 0;
     Projection fc;
     void *taps, *hn, *fn, *hidden_projection, *d_anchor;
-    void *h, *norm, *tmp, *conv, *coeff, *qkv, *q, *key, *val, *part, *ml, *att, *gu, *act;
+    void *h, *h_mask, *norm, *tmp, *conv, *coeff, *qkv, *q, *key, *val, *part, *ml, *att, *gu, *act;
+    const uint16_t* h_mask_src = nullptr;
     void *x8, *sx, *selector_dev;
     uint16_t *noise_host, *selector_host;
     int* anchor_host;
@@ -89,7 +93,7 @@ class NcDFlash {
     void init_q4(const std::string& kernels, const std::string& flags) {
         auto mg = rt.load_module(kernels, "muse_glimmer_ops_decode128", flags + " -DMG_DECODE128_ONLY");
         k_q4quant = rt.get_kernel(mg, "mg_act_quant_i8");
-        if (env_flag_on("XE_NC_DFLASH_Q4_T16")) {
+        if (nc_dflash_default_on("XE_NC_DFLASH_Q4_T16")) {
             k_q4mm = rt.try_get_kernel(mg, "mg_q4_t16_xmx_m16_i8_bf16");
             if (k_q4mm) {
                 q4_t16 = true;
@@ -342,7 +346,8 @@ public:
              ze_module_handle_t xe2_ops) : rt(runtime), max_seq(seq) {
         if (append && replay) {
             append_lists = reinterpret_cast<Append>(dlsym(RTLD_DEFAULT, "zeCommandListImmediateAppendCommandListsWithParameters"));
-            if (!append_lists) throw std::runtime_error("NemoChonk DFlash2: immediate append unavailable");
+            if (!append_lists && append_explicit)
+                throw std::runtime_error("NemoChonk DFlash2: immediate append unavailable");
         }
         std::ifstream file(path + "/config.json");
         if (!file) throw std::runtime_error("NemoChonk DFlash2: missing config.json");
@@ -368,13 +373,13 @@ public:
             throw std::runtime_error("NemoChonk DFlash2 requires four-tap convolution. Rebuild qwen3_dflash2 with kernels/build_all.sh");
         k_qkv = rt.get_kernel(q4, "q4df_qkv_norm_rope_bf16");
         k_attn = rt.get_kernel(q4, "q4df_block_attn_xmx_m16_bf16");
-        if (env_flag_on("XE_NC_DFLASH_KV_I8")) {
+        if (nc_dflash_default_on("XE_NC_DFLASH_KV_I8")) {
             k_ctx_i8 = rt.try_get_kernel(q4, "q4df_ctx_kv_norm_rope_store_dev_i8");
             k_attn_i8 = rt.try_get_kernel(q4, "q4df_block_attn_xmx_m16_i8kv");
             kv_i8 = k_ctx_i8 && k_attn_i8;
             if (!kv_i8) std::fprintf(stderr, "[nc-dflash2] INT8 KV kernels unavailable, using BF16 KV\n");
         }
-        if (env_flag_on("XE_NC_DFLASH_FC_GEMV")) {
+        if (nc_dflash_default_on("XE_NC_DFLASH_FC_GEMV")) {
             auto nc128 = rt.load_module(kernels, "nemochonk_ops_decode128", f128 + " -DNC_DECODE128_ONLY");
             k_bf16_gemv = rt.try_get_kernel(nc128, "nc_bf16_gemv_bf16");
             k_bf16_gemv_m16 = rt.try_get_kernel(nc128, "nc_bf16_gemv_bf16_m16");
@@ -401,6 +406,7 @@ public:
         norm = rows(tap_capacity, H);
         qkv = rows(tap_capacity, H + 2 * KV * D);
         h = rows(B, H);
+        h_mask = rows(B - 1, H);
         coeff = rows(B, coeffs);
         conv = rows(B, H);
         q = rows(B, H);
@@ -462,10 +468,17 @@ public:
             throw std::logic_error("NemoChonk DFlash2: invalid draft span");
         if (replay) graphs.before_staging(rt);
         else graphs.require_healthy(rt);
+        if (h_mask_src != embeddings) {
+            for (int i = 1; i < B; ++i)
+                std::memcpy(noise_host + i * H, embeddings + (size_t)999 * H, H * 2);
+            L0Runtime::DmaUnwindGuard drain(rt);
+            rt.h2d(h_mask, noise_host + H, (size_t)(B - 1) * H * 2);
+            rt.sync();
+            h_mask_src = embeddings;
+        }
         anchor_host[0] = at;
         anchor_host[1] = anchor;
-        for (int i = 0; i < B; ++i)
-            std::memcpy(noise_host + i * H, embeddings + (size_t)(i == 0 ? anchor : 999) * H, H * 2);
+        std::memcpy(noise_host, embeddings + (size_t)anchor * H, H * 2);
         NcDFlashShape shape{k, {}};
         static_assert(B == 16 && max_splits == 128);
         for (size_t i = 0; i < layers.size(); ++i)
@@ -479,7 +492,7 @@ public:
                     return true;
                 });
             if (ran && !reported_replay) {
-                std::fprintf(stderr, "[nc-dflash2] predict replay active, k=%d append=%d\n", k, int(append));
+                std::fprintf(stderr, "[nc-dflash2] predict replay active, k=%d append=%d\n", k, int(append_lists != nullptr));
                 reported_replay = true;
             }
         } else {
@@ -491,7 +504,8 @@ public:
 private:
     void emit_predict(const NcDFlashShape& shape) {
         rt.h2d(d_anchor, anchor_host, 2 * sizeof(int));
-        rt.h2d(h, noise_host, B * H * 2);
+        rt.h2d(h, noise_host, H * 2);
+        rt.d2d(static_cast<uint16_t*>(h) + H, h_mask, (size_t)(B - 1) * H * 2);
         rt.launch(k_norm, B, 1, 1, 256, 1, 1, h, layers[0].in_norm, norm, H, eps);
         for (size_t i = 0; i < layers.size(); ++i) {
             const auto& w = layers[i];
