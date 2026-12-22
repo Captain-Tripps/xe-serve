@@ -259,40 +259,41 @@ public:
         return evicted;
     }
 
-    // Fills an empty cache from a ranking (class-local key = layer * E + expert, hottest first). Keeps the float free and,
-    // under the per-layer policy, every layer within its quota. Lists run coldest (head, evicted first) to hottest. All
-    // warm stamps are below `min_clock * L`: the engine starts its clock at >= min_clock so every real use is newer.
-    std::vector<MoeLoad> warm_start(std::span<const int32_t> keys_hot_first, uint64_t& min_clock) {
-        if ((int)free_.size() != active_) throw std::logic_error("MoeResidency::warm_start: the cache is not empty");
-        const size_t cap = (size_t)(active_ - F_);
-        std::vector<int32_t> take;
-        std::vector<int32_t> per_layer(L_, 0);
+    // Fills free non-float slots hottest-first (lowest physical slots for hottest keys so elastic tail loans evict coldest first).
+    // When `refill` is false (startup), requires an empty cache and writes `min_clock`; when true, refills freed tail slots using `min_clock`.
+    std::vector<MoeLoad> warm_start(std::span<const int32_t> keys_hot_first, uint64_t& min_clock, bool refill = false) {
+        if (!refill && (int)free_.size() != active_) throw std::logic_error("MoeResidency::warm_start: the cache is not empty");
+        const int avail = (int)free_.size() - F_;
+        if (avail <= 0) return {};
+        const size_t cap = (size_t)avail;
+        std::vector<int32_t> take, per_layer(L_, 0);
         std::vector<uint8_t> seen((size_t)L_ * E_, 0);
         for (int32_t key : keys_hot_first) {
             if (take.size() == cap) break;
-            if (key < 0 || (int64_t)key >= (int64_t)L_ * E_) throw std::invalid_argument("MoeResidency::warm_start: key " + std::to_string(key) + " out of range");
-            if (seen[(size_t)key]) throw std::invalid_argument("MoeResidency::warm_start: duplicate key " + std::to_string(key));
+            if (key < 0 || (int64_t)key >= (int64_t)L_ * E_) { if (refill) continue; throw std::invalid_argument("MoeResidency::warm_start: key " + std::to_string(key) + " out of range"); }
+            if (refill && slot_of_[(size_t)key] >= 0) continue;
+            if (seen[(size_t)key]) { if (refill) continue; throw std::invalid_argument("MoeResidency::warm_start: duplicate key " + std::to_string(key)); }
             seen[(size_t)key] = 1;
             const int layer = key / E_;
-            if (!global_ && per_layer[layer] >= quota_) continue;
+            if (!global_ && (refill ? owned_[layer] : 0) + per_layer[layer] >= quota_) continue;
             ++per_layer[layer];
             take.push_back(key);
         }
-        std::vector<MoeLoad> loads;
-        loads.reserve(take.size());
         const size_t n = take.size();
+        std::vector<int> ps(n);
+        for (size_t i = 0; i < n; ++i) { ps[i] = free_.back(); free_.pop_back(); }
+        std::vector<MoeLoad> loads;
+        loads.reserve(n);
         for (size_t i = n; i-- > 0;) {
             const int32_t key = take[i];
-            const int layer = key / E_;
-            const int s = free_.back();
-            free_.pop_back();
+            const int layer = key / E_, s = ps[i];
             assign(layer, key, s);
             if (rrip_) r_link(s, kRripIns);
-            stamp_[s] = (uint64_t)(n - 1 - i);
+            stamp_[s] = refill ? min_clock : (uint64_t)(n - 1 - i);
             push_tail(layer, s);
             loads.push_back({key, s});
         }
-        min_clock = ((uint64_t)n + (uint64_t)L_ - 1) / (uint64_t)L_;
+        if (!refill) min_clock = ((uint64_t)n + (uint64_t)L_ - 1) / (uint64_t)L_;
         return loads;
     }
 

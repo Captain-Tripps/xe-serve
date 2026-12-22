@@ -13758,6 +13758,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
     // keep borrowing unmapped KV reserve for layer-major scratch across every group that still fits.
     int chunk_pos = 0;
     int done = 0;
+    bool did_any_loan = false;
     while (chunk_pos < n_cand) {
         if (should_abort && should_abort()) break;
         const int rem_cand = n_cand - chunk_pos;
@@ -13820,6 +13821,7 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
         auto [sc, page_state, loan_plan] = pick_group(sc_try);
         if (sc < 2) break;
         const bool use_loan = loan_plan.ok && loan_plan.loan_slots > 0;
+        if (use_loan) did_any_loan = true;
         if (use_loan && chunk_pos == 0) {
             std::fprintf(stderr, "[moe-cache] layer-major Prefill Slab Loan: borrowing %d/%d slots from class 0 for %d-chunk (%d tok) 1-sweep prefill\n",
                          loan_plan.loan_slots, loan_orig_active, sc, P_try);
@@ -14612,6 +14614,43 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
 
         done += P_sc;
         chunk_pos += sc;
+    }
+    // Re-warm tail MoE VRAM slots freed by Prefill Slab Loan from pinned host mirror using moe_hot_
+    // so decode starts with a full hot cache (~100 ms once after prefill vs cold-refill miss storm).
+    if (did_any_loan && done > 0 && moe_hot_ && !moe_classes_.empty() && !moe_host_.empty() && !fatal_dma_fault_) {
+        auto& mc0 = moe_classes_[0];
+        if (mc0.res) {
+            const std::vector<int32_t> ranked = moe_hot_->ranked_keys();
+            std::vector<int32_t> by_c0;
+            by_c0.reserve(ranked.size());
+            const int L0 = layer_begin_;
+            for (const int32_t k : ranked) {
+                const int gl = L0 + k / E;
+                const auto& lw = layers_[(size_t)gl];
+                if (lw.moe_cache_idx == 0) {
+                    const int e = k % E;
+                    bool all_pinned = (size_t)gl < moe_host_.size() && moe_host_[(size_t)gl].size() == mc0.tensors.size();
+                    for (size_t t = 0; all_pinned && t < mc0.tensors.size(); ++t) {
+                        if (moe_host_[(size_t)gl][t] == nullptr) all_pinned = false;
+                    }
+                    if (all_pinned) by_c0.push_back(lw.moe_local * E + e);
+                }
+            }
+            uint64_t rw_stamp = moe_clock_cur_;
+            const auto loads = mc0.res->warm_start(by_c0, rw_stamp, /*refill=*/true);
+            size_t n_rw = 0;
+            for (const auto& ld : loads) {
+                const int gl = mc0.layers[(size_t)(ld.key / E)];
+                const int e = ld.key % E;
+                for (size_t t = 0; t < mc0.tensors.size(); ++t) {
+                    const auto& ct = mc0.tensors[t];
+                    l0_.h2d(static_cast<uint8_t*>(ct.dev) + (size_t)ld.slot * ct.per_expert,
+                            moe_host_[(size_t)gl][t] + (size_t)e * ct.per_expert, ct.per_expert);
+                }
+                if (++n_rw % 256 == 0) l0_.sync();
+            }
+            if (n_rw > 0) l0_.sync();
+        }
     }
     return done;
 }
