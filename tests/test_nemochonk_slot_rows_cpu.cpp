@@ -5,6 +5,9 @@
 // slot configuration gate and the --tp 2 KV reservation on both ranks.
 
 #include "../src/nemochonk_slot_rows.hpp"
+#include "../src/nc_dflash_tree.hpp"
+#include "../src/sampler.hpp"
+#include <cmath>
 #include "../src/nemochonk_slot_policy.hpp"
 #include "../src/lineage_prefix_cache.hpp"
 #include "../src/sampler.hpp"
@@ -29,6 +32,155 @@ static int g_fail = 0;
 
 static_assert(kNemoChonkRowChunk == 4, "row-invariant GEMV / MoE decode kernels cover M <= 4");
 static_assert(kNemoChonkSlotRowsMax == 16, "forward scratch and pinned top-K readback hold kMaxVerify = 16 rows");
+
+static void test_forward_replay_key() {
+    // All single-request states must be distinct, especially 0, 8 and 16.
+    for (int rows = 1; rows <= 16; ++rows) {
+        auto key = [&](int slot, bool shared) {
+            return nc_forward_replay_key(rows, slot, true, false, false, shared, 4, 1, 0);
+        };
+        for (int slot = 0; slot <= 16; ++slot) {
+            CHECK(key(slot, true) == key(0, true));
+            CHECK(key(slot, false) != key(0, true));
+            CHECK((key(slot, false) & 31) == (uint64_t)rows);
+            for (int prev = 0; prev < slot; ++prev) CHECK(key(prev, false) != key(slot, false));
+        }
+    }
+}
+
+static void test_verify_chains() {
+    CHECK(nc_dflash_gather_margin(1.f, .005f) == 5.5f);
+    CHECK(nc_dflash_gather_margin(1.2f, .005f) == 8.f);
+    CHECK(nc_dflash_gather_margin(1.f, .004f) == 8.f);
+    CHECK(nc_dflash_gather_margin(0.f, .005f) == 8.f);
+    CHECK(nc_dflash_gather_margin(1.f, 0.f) == 8.f);
+    CHECK(!nc_verify_is_chain(0, 0));
+    CHECK(!nc_verify_is_chain(17, 0x1ffffu));
+    CHECK(!nc_verify_is_chain(32, 0xffffffffu));
+    for (int n = 0; n <= NcDFlashTree::capacity; ++n) {
+        // Check the chain and all single forks, including interior forks
+        // followed by a chain whose last two rows are adjacent.
+        for (int fork = 0; fork < std::max(n, 1); ++fork) {
+            for (int parent = -1; parent < std::max(fork - 1, 0); ++parent) {
+                NcDFlashTree tree;
+                tree.count = n;
+                for (int i = 0; i < n; ++i) {
+                    tree.tokens[i] = i;
+                    const int p = i == fork ? parent : i - 1;
+                    tree.parents[i] = p;
+                    tree.depths[i] = p < 0 ? 1 : tree.depths[p] + 1;
+                }
+                const auto masks = tree.masks();
+                CHECK(nc_verify_is_chain(n + 1, masks[n]) == (fork == 0));
+            }
+        }
+    }
+}
+
+static void test_verify_gather() {
+    // At T=1 the first four scores survive Min-P=.005. The tight gather
+    // must keep the score at equality and preserve the sampled law.
+    constexpr float mx = 4.f;
+    struct Row {
+        int count = 5;
+        float val[7] = {mx, mx, 0.f, mx + std::log(.005f), mx - kNcTightGatherMargin, -2.f, -3.5f};
+        float tail_bound = mx - kNcTightGatherMargin;
+    } row;
+    CHECK(nc_row_certified(row, .005f, 1.f));
+    CHECK(!nc_row_certified(row, .005f, 1.1f));
+    CHECK(!nc_row_certified(row, .003f, 1.f));
+    CHECK(!nc_row_certified(row, .005f, 0.f));
+    CHECK(!nc_row_certified(row, 0.f, 1.f));
+    const auto tail = row.tail_bound;
+    row.tail_bound = mx + std::log(.005f);
+    CHECK(!nc_row_certified(row, .005f, 1.f));
+    row.tail_bound = tail;
+    SamplingParams sp{};
+    sp.temperature = 1.f;
+    sp.min_p = .005f;
+    sp.top_p = 1.f;
+    sp.top_k = 0;
+    const int ids[] = {1, 2, 0, 3, 5, 6, 4};
+    for (int seed : {42, 143, 244}) {
+        Sampler wide(seed), tight(seed);
+        std::vector<int> wi, ti;
+        std::vector<float> wp, tp;
+        const int a = wide.sample_topk_with_probs(row.val, ids, 7, sp, wi, wp);
+        const int b = tight.sample_topk_with_probs(row.val, ids, row.count, sp, ti, tp);
+        CHECK(a == b && wi.size() == 4 && wi == ti && wp == tp);
+    }
+    // A real Min-P boundary: 64 survivors, with an optional 65th score
+    // inside only the wide window. A retry preserves the baseline sampler.
+    std::array<float, 65> logits;
+    logits.fill(-1.f);
+    logits[63] = 0.f;
+    for (float last : {-6.f, -20.f}) {
+        logits[64] = last;
+        int counts[2] = {1, 0}, calls = 0;
+        const float width = nc_verify_gather(5.5f, counts, 2, 64, [&](float w) {
+            ++calls;
+            counts[1] = (int)std::count_if(logits.begin(), logits.end(), [w](float x) { return x >= -w; });
+        });
+        CHECK(width == 8.f && calls == 2 && counts[1] == (last == -6.f ? 65 : 64));
+    }
+    for (int count : {63, 65}) {
+        int calls = 0;
+        CHECK(nc_verify_gather(5.5f, &count, 1, 64, [&](float) { ++calls; }) == 5.5f && calls == 1);
+    }
+    int full = 64, calls = 0;
+    CHECK(nc_verify_gather(8.f, &full, 1, 64, [&](float) { ++calls; }) == 8.f && calls == 1);
+}
+
+static void test_verify_slices() {
+    // A non-commutative recurrence plus the last three inputs exercise the
+    // two histories kept by GDP. Every prefix, including zero and all rows,
+    // must survive for a possible rollback before the next forward.
+    struct State {
+        uint32_t s = 7;
+        std::array<int, 3> c = {-2, -1, 0};
+        void step(int t) {
+            s = 31u * s + (uint32_t)(c[0] + 3 * c[1] + 5 * c[2] + t);
+            c = {c[1], c[2], t};
+        }
+    };
+    for (int slots = 5; slots <= 17; ++slots) {
+        for (int start = 0; start < slots; ++start) {
+            for (int rows = 1; rows < slots; ++rows) {
+                State ring[17];
+                int visited = 0;
+                nc_verify_slices(slots, start, rows, [&](int first, int n, int live, int dst) {
+                    CHECK(first == visited && n > 0 && n <= 5);
+                    CHECK(live == (start + first) % slots);
+                    CHECK(dst == (live + 1) % slots && dst + n <= slots);
+                    State st = ring[live];
+                    for (int i = 0; i < n; ++i) {
+                        CHECK(dst + i != start);
+                        st.step(++visited);
+                        ring[dst + i] = st;
+                    }
+                });
+                CHECK(visited == rows);
+                State serial;
+                for (int keep = 0; keep <= rows; ++keep) {
+                    const State& actual = ring[(start + keep) % slots];
+                    CHECK(actual.s == serial.s && actual.c == serial.c);
+                    serial.step(keep + 1);
+                }
+            }
+        }
+    }
+    auto invalid = [](int slots, int live, int rows) {
+        try { nc_verify_slices(slots, live, rows, [](int, int, int, int) {}); }
+        catch (const std::logic_error&) { return true; }
+        return false;
+    };
+    CHECK(invalid(4, 0, 3));
+    CHECK(invalid(18, 0, 16));
+    CHECK(invalid(9, -1, 1));
+    CHECK(invalid(9, 9, 1));
+    CHECK(invalid(9, 1, 0));
+    CHECK(invalid(9, 1, 9));
+}
 
 static void test_chunks() {
     CHECK(nc_row_chunks(0).empty());
@@ -520,6 +672,10 @@ static void test_kv_layout() {
 }
 
 int main() {
+    test_forward_replay_key();
+    test_verify_chains();
+    test_verify_gather();
+    test_verify_slices();
     test_exl3_wide_rows();
     test_scratch_sizing();
     test_chunks();

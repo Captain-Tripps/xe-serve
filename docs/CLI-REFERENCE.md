@@ -130,7 +130,7 @@ slots. TP, EP and multi-stage PP are unsupported in this mode.
 | `--dflash [dir]`, `--dflash-k <1..15>` | off, `7` | Block drafting (`ndiff = 0`); Gemma-4 dense `1..7`, Muse Glimmer 1.5 `1..15` (`Muse-Glimmer-1.5-30B-INT4-assistant` or EXL3 `mul1` assistant, `K=11` recommended on `1×`, `K=15` on `--tp 2`), LFM3-1.7B DFlash-2 `1..15` (single-GPU C1 BF16 only, default `15`, explicit drafter dir), needs the drafter dir. Excludes `--mtp-k > 0` |
 | `--swarm-row-alloc <uniform|dp>` | `uniform` | Experimental Qwen4 batched-DFlash row allocator. `uniform` is the legacy uniform/deficit-round-robin planner; `dp` opts into the exact finite-DP allocator using per-job acceptance telemetry and `x_priority` weights. `XE_SWARM_ROW_ALLOC_DP=1` is the environment default when the flag is absent |
 | `--dflash-vocab-map <ids.i32\|auto>` | auto | Compact draft vocabulary |
-| `--dflash2 <dir>`, `--dflash2-lmhead <file>`, `--draft-k <1..15>` | off, `7` | Qwen3.5/3.8 hybrid DFlash-2 |
+| `--dflash2 <dir>`, `--dflash2-lmhead <file>`, `--draft-k <1..15>` | off, `7` | Qwen3.5/3.8 hybrid DFlash-2 or NemoChonk Nano EXL3 with the TensorFold Nano DFlash2 sidecar. Nano requires one GPU and one slot. It reuses the target LM head, excludes external heads, vocab maps and positive MTP depth, and disables prefix reuse. K limits the verified prefix of a fixed 16-row block. |
 | `--suffix-draft <N>` | `0` | Exact n-gram suffix drafting (Inkling `<= 13`, Qwen `<= 15`, others `<= 7`) |
 | `--dspark <0..15>` | auto (`dspark_block_size`, `5` on DeepSeek-V4.1, `0` else) | Built-in DSpark speculative drafter: DeepSeek-V4.1-Flash (`0..15`, `mtp.0..2` + Markov/Confidence head, lossless `ndiff = 0`; above `dspark_block_size` the DSpark blocks chain, see `XE_DSPARK_CHAIN`, up to the 16 exact verify rows) and Inkling-2-Mini (`1..7`) |
 | `--mtp-k <0..7>` | `0` | Native MTP depth. Excludes DFlash and `--pp > 1` |
@@ -139,6 +139,32 @@ slots. TP, EP and multi-stage PP are unsupported in this mode.
 | `--mtp-weights <dir>`, `--mtp-k <0..4>` on `glm5_next` | sidecar or bundled layer 45, `2` | GLM-5.3-Flash layer-45 (NextN) draft block. `--mtp-weights` takes the directory `tools/extract_glm5_mtp_sidecar.py` writes; a checkpoint that keeps layer 45 (`num_nextn_predict_layers = 1`) needs no sidecar. With a block, `--mtp-k` defaults to `2`; `--mtp-k 0` or `--no-mtp` turns drafting off; `--mtp-k > 0` without a block fails closed. Works with `--pp` (the block lives on the last stage) and stacks with SoloSpec. Requests with structured output, a thinking budget or logprobs decode serially |
 
 **GLM-5.3-Flash sidecar and summary lines.** Official `zai-org/GLM-5.3-Flash` keeps layer 45 (the draft block); community repacks usually strip it. `python3 tools/extract_glm5_mtp_sidecar.py --repo zai-org/GLM-5.3-Flash --out <dir> [--local-dir <dir>] [--dry-run] [--layer 45]` extracts just those tensors (FP8 e4m3 `[128,128]` + BF16) into a sidecar for `--mtp-weights <dir>`; `--dry-run` lists what it would fetch and validates the schema without writing. The `[decode]` block of a CLI run adds `[solospec] rounds=.. drafted=.. accepted=.. accept_rate=..%` and, when a block is loaded, `[mtp] k=.. rounds=.. drafted=.. accepted=.. accept_rate=..%` (plus the engine's draft-block counters). Speedups depend on the workload and are not published until measured on `2x B70` with real model-card sampling.
+
+**NemoChonk Nano DFlash2.** Use a matching kernel pack built with `kernels/build_all.sh`. The Nano sidecar requires the four-tap convolution in `qwen3_dflash2`. Fused state updates use the rebuilt `nemochonk_ops_decode128`, the optional fused head projection uses `qwen4_exl3_decode128`, and the tiled INT4 layout uses `muse_glimmer_ops_decode128`. The latter falls back to the original layout when the tiled kernel is unavailable.
+
+The BF16 [TensorFold sidecar](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) can be used directly. To move the row-wise INT8 conversion out of server startup, run the following command with Python 3.11+ and NumPy. Supply a new destination directory. The packer checks the original and packed files against the supported checkpoint revision. Add `--fc` to quantize the shared context projection as well. The selector stays in BF16.
+
+```bash
+python3 tools/pack_nemochonk_dflash2.py "$DRAFT" "$DRAFT_INT8"
+python3 tools/pack_nemochonk_dflash2.py "$DRAFT" "$DRAFT_INT4" --int4
+```
+
+The INT4 option packs 45 projections into unsigned nibbles with an FP16 scale and a fractional offset per 256 weights (4.125 bits per weight including those parameters). The Muse W4A8 kernels unpack in registers. The context projection and selector remain BF16. The `--int4` and `--fc` options are mutually exclusive. Quantization can change draft acceptance and the sampled stream.
+
+**Single-GPU K7 example on Arc Pro B70.** Set `NANO_EXL3` to the Nano EXL3 checkpoint and `DRAFT_INT4` to the packed sidecar directory. All verified lossless fast paths (sampled chain, INT8 draft KV, tiled W4A8 + split-K, fused GDP/EXL3/top-K, paired FP8 GEMV, tight certified gather, replay with immediate-append auto-detection, and `min_conf=0.20`) are enabled by default and can be rolled back individually via `=0`.
+
+```bash
+xe-serve serve --model "$NANO_EXL3" --dflash2 "$DRAFT_INT4" \
+  --max-seq 32768 --max-concurrent 1 --no-vision --no-prefix-cache
+```
+
+For a separate tree experiment with the INT8 sidecar:
+
+```bash
+XE_NC_DFLASH_TREE=1 \
+  xe-serve serve --model "$NANO_EXL3" --dflash2 "$DRAFT_INT8" --draft-k 15 \
+  --max-seq 32768 --max-concurrent 1 --no-vision
+```
 
 ## Prompt and sampling
 
@@ -375,6 +401,28 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_NC_SHARED_MIN_P=1` | Experimental single-GPU NemoChonk shared steps with Min-P and unlimited top-k. Read back complete target rows when the compact head cannot certify the cutoff. Skip uncertified drafts. |
 | `XE_NC_STEP_STATS=1` | Log NemoChonk shared step, draft and full target row counts per completed request. |
 | `XE_NC_HEAD_I8=1` | NemoChonk EXL3 (one GPU or `--tp 2`): convert the output head to INT8 at load instead of running it as stored (EXL3) |
+| `XE_NC_DFLASH_BF16` | Set to `1` to keep the Nano DFlash2 layer projections in BF16. By default the server packs these weights for W8A8 on load. Requires a BF16 source when enabled. |
+| `XE_NC_DFLASH_TREE` | Set to `1` for experimental best-first tree verification. Up to 8 alternatives for the first token and 4 per deeper node, subject to a total budget of `--draft-k` nodes (use `15` for a 16-row batch). The target samples once at each visited node. Unvisited rows are discarded. |
+| `XE_NC_DFLASH_MIN_CONF` | Minimum cumulative probability on the selector's top-32 candidates, in `[0,1]`. Defaults to `0.20` for a chain and `0.01` for a tree. Uses the sampling temperature, or 1 for greedy. The first suggestion is retained by default. |
+| `XE_NC_DFLASH_SKIP_ROOT` | Set to `1` to take one serial step when even the best first tree candidate misses the confidence threshold. |
+| `XE_NC_DFLASH_SHORT_BACKOFF` | Default on (`0` disables). Retries the sampled Nano chain after 2 to 4 serial tokens following five consecutive rounds with no accepted proposals (`0` restores 4 to 32 tokens). Greedy, trees, built-in MTP and other models keep their existing policy. |
+| `XE_NC_DFLASH_SAMPLE` | Default on (`0` disables). Sampled chain with the selector's conditional proposal distribution and exact target rejection sampling. The confidence check runs before each subsequent draw. Greedy and tree decoding are unaffected. |
+| `XE_NC_DFLASH_Q4_SPLIT` | Default `2` (`0` disables, `1` forces 4 splits). `1` uses four K partitions for narrow W4A8 projections with up to 16 rows; `2` selects four or eight partitions by shape and kernel availability. |
+| `XE_NC_DFLASH_Q4_T16` | Default on (`0` disables). Repacks INT4 projections on load in tiles of 16 output rows with automatic fallback to row-major INT4 if the T16 kernel is unavailable. |
+| `XE_NC_DFLASH_KV_I8` | Default on (`0` disables). INT8 draft KV storage; target KV precision is unchanged. Falls back to BF16 if the INT8 kernels are missing. |
+| `XE_NC_DFLASH_FC_GEMV` | Default on (`0` disables). BF16 GEMV on small context and selector input projections when both kernels are available. |
+| `XE_NC_DFLASH_MAX_SPLITS` | Maximum attention partitions for the draft, 1–128 (default `32`). Lower values reduce temporary VRAM. |
+| `XE_NC_DFLASH_PAIR8` | Default on (`0` disables). Paired-column FP8 GEMV in eligible 5–8-row Nano verification steps when `nemochonk_ops_decode128` provides the kernel. |
+| `XE_NC_DFLASH_WIDE` | Default on (`0` disables). Groups EXL3 expert accesses across a verification batch of up to 8 or 16 rows. |
+| `XE_NC_DFLASH_FUSED` | Default on (`0` disables). Processes GDP convolution and recurrence in two GPU launches per layer when rebuilt Nano kernels are present. |
+| `XE_NC_DFLASH_REPLAY` | Default on (`0` disables). Records the fixed prediction block in up to eight Level Zero command lists per sidecar. Timestamp profiling, `XE_NO_GRAPH` and `XE_DFLASH_NO_GRAPH` disable replay. |
+| `XE_NC_DFLASH_APPEND` | Default on (`0` disables). Uses immediate command-list append when the loader exports `zeCommandListImmediateAppendCommandListsWithParameters`, falling back automatically to regular replay otherwise (setting `=1` explicitly fails closed if unavailable). |
+| `XE_NC_DFLASH_FUSED_HEAD` | Default on (`0` disables). Shared exact top-K kernels with selective repair and direct pinned output for the draft selector's 32 candidates. |
+| `XE_NC_DFLASH_HEAD_CHECK` | Diagnostic for the fast head. Repeat the original selection and compare all 32 token IDs and score bits per row. Exclude from timing runs. |
+| `XE_NC_DFLASH_FUSED_PROJ` | Default on (`0` disables). Bit-exact 4 bpw EXL3 output projection for 1–8 rows combining input rotation and split sums (used for both draft and target verify when `qwen4_exl3_decode128` provides the kernel). |
+| `XE_NC_DFLASH_PROJ_CHECK` | Diagnostic for the fused projection. Compare every output bit with the original matrix product. Exclude from timing runs. |
+| `XE_NC_DFLASH_FAST_VERIFY` | Default on (`0` disables). Mask-free causal chains with fused GDP; forks use device-resident masks and reuse dense DSA indices below the sparse cutoff. |
+| `XE_NC_DFLASH_TIGHT_GATHER` | Default on (`0` disables). Certified 5.5-logit window for multi-row DFlash target verification when Min-P and temperature allow (automatic fallback to 8 logits on overflow). |
 | `XE_NCV_SCALAR_ATTN=1` | NemoChonk Pixtral vision diagnostic rollback: use the legacy scalar `head_dim=128` attention kernel instead of the default single-launch Xe2 XMX FlashAttention for AB/BA measurement or rollback |
 | `XE_NC_MOE_I8_XMX` | NemoChonk MXFP4 prefill opt-in: `1` selects the exact `2*E2M1` signed-int8 XMX MoE path (per-32 activation quantization; `0` keeps BF16 XMX) |
 | `XE_NC_GRAPH_REPLAY` | NemoChonk single-slot resident decode/verify and MTP step Level-Zero command-list replay (default `1`; `0` disables replay) |

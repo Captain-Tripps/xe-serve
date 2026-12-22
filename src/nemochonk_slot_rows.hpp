@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,72 @@ namespace xe2 {
 inline constexpr int kNemoChonkRowChunk = 4;
 // Largest shared step: the forward scratch and the pinned top-K readback hold NemoChonkModel::kMaxVerify rows.
 inline constexpr int kNemoChonkSlotRowsMax = 16;
+
+// A recorded single-sequence graph captures the live GDP ring index.
+// K15 needs 17 slots. A shared graph reads its slot indices from device
+// tables instead, so it only needs a distinct mode bit.
+inline constexpr uint64_t nc_forward_replay_key(int rows, int ring, bool verify, bool sparse, bool radix,
+                                                 bool shared, uint64_t mode, uint64_t splits, uint64_t score_bucket) {
+    return (uint64_t(rows) & 31ULL)
+         | ((uint64_t(shared ? 0 : ring) & 31ULL) << 5)
+         | (uint64_t(verify) << 10)
+         | (uint64_t(sparse) << 11)
+         | (uint64_t(radix) << 12)
+         | (uint64_t(shared) << 13)
+         | ((mode & 7ULL) << 14)
+         | ((splits & 255ULL) << 17)
+         | ((score_bucket & 65535ULL) << 25);
+}
+
+// A validated topological tree is a chain iff every row is an ancestor
+// of the final row. Count the pending token in both rows and last_mask.
+inline bool nc_verify_is_chain(int rows, uint32_t last_mask) {
+    return rows >= 1 && rows <= kNemoChonkSlotRowsMax && last_mask == (1u << rows) - 1u;
+}
+
+// Includes the complete support for T=1, Min-P=.005. Like the default
+// 8-logit gather it still requires a tail check for each sampled row.
+inline constexpr float kNcTightGatherMargin = 5.5f;
+inline float nc_dflash_gather_margin(float temperature, float min_p) {
+    // Limit the fast window to requests whose cut is inside it, leaving
+    // headroom for FP32 rounding. Other requests keep the original width.
+    if (!(temperature > 0.f && std::isfinite(temperature) && min_p > 0.f && min_p <= 1.f))
+        return 8.f;
+    return -temperature * std::log(min_p) <= kNcTightGatherMargin - .1f ? kNcTightGatherMargin : 8.f;
+}
+
+// Exactly K tight matches may hide an overflow of the original gather.
+// Its uncertified top-K path samples the full distribution in token-ID
+// order. Repeat the gather in that ambiguous case to preserve seeded draws.
+template<class Gather>
+float nc_verify_gather(float margin, const int* counts, int rows, int capacity, Gather gather) {
+    gather(margin);
+    if (margin < 8.f && std::find(counts, counts + rows, capacity) != counts + rows) {
+        margin = 8.f;
+        gather(margin);
+    }
+    return margin;
+}
+
+// The existing GDP and causal-convolution kernels wrap their snapshot output
+// at five entries. For longer verify passes point them at contiguous slices
+// of the full ring, always with write_snap=1. Each slice starts from the
+// preceding slice's last state, and never overwrites the original live slot.
+inline constexpr int kNcGdpKernelSlots = 5;
+
+template<class Emit>
+inline void nc_verify_slices(int slots, int live, int rows, Emit emit) {
+    if (slots < kNcGdpKernelSlots || slots > kNemoChonkSlotRowsMax + 1 ||
+        live < 0 || live >= slots || rows < 1 || rows >= slots)
+        throw std::logic_error("NemoChonk: invalid recurrent verify range");
+    for (int first = 0; first < rows;) {
+        const int dst = live + 1 == slots ? 0 : live + 1;
+        const int n = std::min({rows - first, slots - dst, kNcGdpKernelSlots});
+        emit(first, n, live, dst);
+        first += n;
+        live = dst + n - 1;
+    }
+}
 
 struct NcRowChunk {
     int r0 = 0;

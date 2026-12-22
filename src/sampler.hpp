@@ -357,21 +357,7 @@ class Sampler {
         for (auto& kv : active_) kv.second *= inv_sum;
     }
 
-    bool reject_sample_active(int draft_tok, const int* q_ids, const float* q_probs, int n_q,
-                              int& replacement_tok) {
-        double p_d = 0.0;
-        for (const auto& kv : active_) {
-            if (kv.first == draft_tok) { p_d = kv.second; break; }
-        }
-        double q_d = 0.0;
-        for (int j = 0; j < n_q; ++j) {
-            if (q_ids[j] == draft_tok) { q_d = q_probs[j]; break; }
-        }
-        std::uniform_real_distribution<double> uni(0.0, 1.0);
-        double u = uni(rng_);
-        if (q_d > 0.0 && u * q_d < p_d) {
-            return true;
-        }
+    double subtract_draft(const int* q_ids, const float* q_probs, int n_q, double scale) {
         // Residual distribution: r(t) = max(0, p(t) - q(t))
         // When n_q > 16, scatter q_probs into reusable q_dense_ for O(N + n_q) instead of O(N * n_q).
         double r_tot = 0.0;
@@ -385,7 +371,7 @@ class Sampler {
             }
             for (auto& kv : active_) {
                 const double qv = (kv.first >= 0) ? (double)q_dense_[(size_t)kv.first] : 0.0;
-                const double rv = (double)kv.second - qv;
+                const double rv = (double)kv.second - qv * scale;
                 kv.second = (rv > 0.0) ? (float)rv : 0.0f;
                 r_tot += kv.second;
             }
@@ -398,15 +384,47 @@ class Sampler {
                 for (int j = 0; j < n_q; ++j) {
                     if (q_ids[j] == kv.first) { qv = q_probs[j]; break; }
                 }
-                double rv = (double)kv.second - qv;
+                double rv = (double)kv.second - qv * scale;
                 kv.second = (rv > 0.0) ? (float)rv : 0.0f;
                 r_tot += kv.second;
             }
         }
-        if (r_tot <= 1e-12) {
-            // Degenerate FP rounding boundary (p == q): accept/emit draft_tok
-            replacement_tok = draft_tok;
+        return r_tot;
+    }
+
+    bool reject_sample_active(int draft_tok, const int* q_ids, const float* q_probs, int n_q,
+                              int& replacement_tok, const auto& build_target) {
+        build_target();
+        double p_d = 0.0;
+        for (const auto& kv : active_) {
+            if (kv.first == draft_tok) { p_d = kv.second; break; }
+        }
+        double q_d = 0.0;
+        for (int j = 0; j < n_q; ++j) {
+            if (q_ids[j] == draft_tok) { q_d = q_probs[j]; break; }
+        }
+        std::uniform_real_distribution<double> uni(0.0, 1.0);
+        double u = uni(rng_);
+        if (q_d > 0.0 && u * q_d < p_d) {
             return true;
+        }
+        double r_tot = subtract_draft(q_ids, q_probs, n_q, 1.0);
+        if (r_tot <= 1e-12) {
+            // FP32 weights can round to [1, epsilon]. A rejected draft
+            // can even be absent from the target (e.g. a hard veto).
+            // Match the masses used for drawing, in double, before
+            // subtracting. A tiny positive residual is still sampleable.
+            build_target();
+            double p_sum = 0.0, q_sum = 0.0;
+            for (const auto& kv : active_) p_sum += kv.second;
+            for (int j = 0; j < n_q; ++j) q_sum += q_probs[j];
+            r_tot = subtract_draft(q_ids, q_probs, n_q, q_sum > 0.0 ? p_sum / q_sum : 1.0);
+            if (!(r_tot > 0.0)) {
+                // Even double can lose a tiny tail. Stay on target support.
+                build_target();
+                replacement_tok = draw_from_active();
+                return false;
+            }
         }
         double r = uni(rng_) * r_tot;
         double acc = 0.0;
@@ -502,20 +520,23 @@ public:
     bool sample_nucleus_with_probs(const GpuTop64Mass& s0, int V0, const GpuTop64Mass* s1, int V1, const SamplingParams& p,
                                    std::vector<int>& out_ids, std::vector<float>& out_probs, int& out_token) {
         if (!(s1 ? build_nucleus_from_tp2_topk(s0, V0, *s1, V1, p) : build_nucleus_from_topk(s0, V0, p))) return false;
-        out_ids.clear();
-        out_probs.clear();
-        for (const auto& kv : active_) {
-            out_ids.push_back(kv.first);
-            out_probs.push_back(kv.second);
-        }
+        out_ids.clear(); out_probs.clear();
+        for (const auto& kv : active_) { out_ids.push_back(kv.first); out_probs.push_back(kv.second); }
         out_token = draw_from_active();
         return true;
     }
     bool verify_draft_nucleus(const GpuTop64Mass& s0, int V0, const GpuTop64Mass* s1, int V1, const SamplingParams& p,
                               int draft_tok, const int* q_ids, const float* q_probs, int n_q, bool& accepted,
                               int& replacement_tok) {
-        if (!(s1 ? build_nucleus_from_tp2_topk(s0, V0, *s1, V1, p) : build_nucleus_from_topk(s0, V0, p))) return false;
-        accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok);
+        auto build_target = [&] {
+            return s1 ? build_nucleus_from_tp2_topk(s0, V0, *s1, V1, p) : build_nucleus_from_topk(s0, V0, p);
+        };
+        if (!build_target()) return false;
+        bool already_built = true;
+        accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok, [&] {
+            if (already_built) { already_built = false; return; }
+            (void)build_target();
+        });
         record(accepted ? draft_tok : replacement_tok, p);
         return true;
     }
@@ -731,8 +752,7 @@ public:
     // (draft tokens are committed only if accepted during verify_draft_token_dist).
     int sample_with_probs(const float* logits, int V, const SamplingParams& p,
                           std::vector<int>& out_ids, std::vector<float>& out_probs) {
-        out_ids.clear();
-        out_probs.clear();
+        out_ids.clear(); out_probs.clear();
         const float* filtered = V > 0 ? adjusted(logits, V, p) : logits;
         if (p.temperature <= 0.0f || V <= 0) {
             int tok = 0;
@@ -740,17 +760,12 @@ public:
             for (int i = 0; i < V; ++i) {
                 if (std::isfinite(filtered[i]) && filtered[i] > bv) { bv = filtered[i]; tok = i; }
             }
-            out_ids.push_back(tok);
-            out_probs.push_back(1.0f);
+            out_ids.push_back(tok); out_probs.push_back(1.0f);
             return tok;
         }
         build_dist(filtered, V, p);
-        out_ids.reserve(active_.size());
-        out_probs.reserve(active_.size());
-        for (const auto& kv : active_) {
-            out_ids.push_back(kv.first);
-            out_probs.push_back(kv.second);
-        }
+        out_ids.reserve(active_.size()); out_probs.reserve(active_.size());
+        for (const auto& kv : active_) { out_ids.push_back(kv.first); out_probs.push_back(kv.second); }
         return draw_from_active();
     }
 
@@ -761,8 +776,9 @@ public:
                                  const int* q_ids, const float* q_probs, int n_q,
                                  const SamplingParams& p, int& replacement_tok) {
         if (p.temperature <= 0.0f) return verify_draft_token(logits, V, draft_tok, p, replacement_tok);
-        build_dist(adjusted(logits, V, p), V, p);
-        const bool accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok);
+        const bool accepted = reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok, [&] {
+            build_dist(adjusted(logits, V, p), V, p);
+        });
         record(accepted ? draft_tok : replacement_tok, p);
         return accepted;
     }
@@ -776,8 +792,9 @@ public:
             replacement_tok = g;
             return false;
         }
-        build_dist_from_topk(vals, idxs, K, p);
-        return reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok);
+        return reject_sample_active(draft_tok, q_ids, q_probs, n_q, replacement_tok, [&] {
+            build_dist_from_topk(vals, idxs, K, p);
+        });
     }
 
     // Sample a token from a small candidate score vector (e.g. 16 DFlash-2 candidates) and

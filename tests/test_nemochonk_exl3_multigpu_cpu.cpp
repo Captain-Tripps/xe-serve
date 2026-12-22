@@ -160,6 +160,17 @@ static void test_ep_tp_sharding_and_tiers() {
     CHECK(p1.host_slots == p1.ram_experts + kNcExl3SpareHostSlots);
     CHECK(p1.host_bytes == (uint64_t)p1.host_slots * host_slot_b);
 
+    // K7 fits the standard ring. K15 needs 160 probation slots. The extra
+    // entries displace main experts, which must be backed by host storage.
+    const auto k7 = nc_exl3_plan_tiers(29, 512, 0, 1, one_exp_b, host_slot_b, avail_vram, 0, 10, false, 8);
+    const auto k15 = nc_exl3_plan_tiers(29, 512, 0, 1, one_exp_b, host_slot_b, avail_vram, 0, 10, false, 16);
+    CHECK(k7.host_bytes == p1.host_bytes && k7.prob_slots == p1.prob_slots);
+    CHECK(k15.vram_slots == p1.vram_slots && k15.prob_slots == 160);
+    CHECK(k15.main_slots + k15.prob_slots == k15.vram_slots);
+    CHECK(k15.vram_experts + k15.ram_experts == p1.total_experts);
+    CHECK(k15.host_slots == p1.host_slots + (160 - kNcExl3ProbSlots));
+    CHECK(k15.host_bytes == (uint64_t)k15.host_slots * host_slot_b);
+
     // 2x GPU (--tp 2 / --ep 2): 29 * 256 = 7,424 experts/rank -> fits 100% in 22 GiB VRAM!
     const NcExl3TierPlan p2_r0 = nc_exl3_plan_tiers(29, 512, 0, 2, one_exp_b, host_slot_b, avail_vram, 0, 10);
     const NcExl3TierPlan p2_r1 = nc_exl3_plan_tiers(29, 512, 1, 2, one_exp_b, host_slot_b, avail_vram, 0, 10);
