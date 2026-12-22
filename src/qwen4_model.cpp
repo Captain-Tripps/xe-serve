@@ -5736,7 +5736,7 @@ struct RankSnapshotSizes {
           mtp_kv_scale((size_t)len * engine.cfg_.num_kv_heads * engine.kv_scale_row()),
           mtp_k_sink(engine.kv_sink_bytes(engine.kv_layout_.has_k_sink(), engine.cfg_.num_kv_heads)),
           mtp_v_sink(engine.kv_sink_bytes(engine.kv_layout_.has_v_sink(), engine.cfg_.num_kv_heads)),
-          has_mtp(include_mtp && engine.cfg_.has_mtp && engine.tp_rank_ == 0) {}
+          has_mtp(include_mtp && engine.cfg_.has_mtp && engine.tp_rank_ == 0 && !engine.kv_zc_enabled()) {}
 };
 
 } // namespace
@@ -6107,10 +6107,10 @@ void Qwen4Engine::restore_rank_snapshot(const Q4RankSnapshot& snap, const std::v
 std::shared_ptr<Q4PrefixEntry> Qwen4Engine::capture_prefix_entry(const std::vector<int32_t>& tokens, bool include_mtp) {
     auto entry = std::make_shared<Q4PrefixEntry>();
     entry->tokens = tokens;
-    entry->has_mtp = (include_mtp && cfg_.has_mtp);
     entry->gdn_state_dtype = gdn_state_dtype_;
     entry->ranks.resize(1);
     entry->ranks[0] = capture_rank_snapshot((int)tokens.size(), include_mtp);
+    entry->has_mtp = entry->ranks[0].has_mtp;
     entry->recompute_bytes();
     if (kv_zc_enabled_) zc_publish_prefix(entry->tokens, 0);
     return entry;
@@ -6136,18 +6136,19 @@ bool Qwen4Engine::zc_try_restore_prefix(const Q4PrefixEntry& entry) {
     if (!kv_zc_enabled_ || !zc_ || !zc_->pool || entry.ranks.size() != 1) return false;
     const auto& snap = entry.ranks[0];
     if (snap.len <= 0 || snap.len > max_seq_ || (int)entry.tokens.size() != snap.len) return false;
+    if (entry.has_mtp || snap.has_mtp) return false;
     if (entry.gdn_state_dtype != gdn_state_dtype_) return false;
     validate_q4_rank_snapshot_gdn_dtype(snap, gdn_state_dtype_, gdn_sstate_layer_bytes());
     flush_async_prefix_entry();
     l0_.drain_deferred();
+    l0_.sync();
     const uint32_t wire = (static_cast<uint32_t>(q4_kv_quant_wire(kv_layout_.k_quant)) << 8) |
                           static_cast<uint32_t>(q4_kv_quant_wire(kv_layout_.v_quant));
     const Q4KvBlockPool::KeyContext ctx{0, wire, static_cast<uint8_t>(gdn_state_dtype_), 0ULL};
     const size_t full_blocks = static_cast<size_t>(snap.len) >> Q4KvBlockGeom::kBlockShift;
-    const size_t attached = zc_->pool->try_attach_shared_prefix(active_slot_, ctx, entry.tokens.data(), entry.tokens.size());
+    const size_t attached = zc_->pool->prepare_restore(active_slot_, ctx, entry.tokens.data(), entry.tokens.size());
     const size_t need_blks = (static_cast<size_t>(snap.len) + Q4KvBlockGeom::kBlockTokens - 1) >> Q4KvBlockGeom::kBlockShift;
     if (attached < need_blks) {
-        (void)zc_->pool->ensure_slot_blocks(active_slot_, snap.len);
         // If any block after `attached` was uncached (or partial tail), upload ONLY missing blocks from host snapshot!
         const L0Runtime::DmaUnwindGuard dma_guard(l0_);
         const int n_layers = total_state_layers();
@@ -6234,7 +6235,7 @@ void Qwen4Engine::restore_prefix_entry(const Q4PrefixEntry& entry) {
 }
 
 std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr<const Q4PrefixEntry> entry) {
-    if (upload_disabled_ || l0_.dma_fault_poisoned_ || cfg_.has_mtp || entry->ranks.size() != 1 || entry->gdn_state_dtype != gdn_state_dtype_) return nullptr;
+    if (kv_zc_enabled_ || upload_disabled_ || l0_.dma_fault_poisoned_ || cfg_.has_mtp || entry->ranks.size() != 1 || entry->gdn_state_dtype != gdn_state_dtype_) return nullptr;
     const Q4RankSnapshot& snap = entry->ranks[0];
     if (snap.len <= 0 || snap.len > max_seq_ || (int)entry->tokens.size() != snap.len || (int)snap.S_state.size() != total_state_layers()) return nullptr;
     validate_q4_rank_snapshot_gdn_dtype(snap, gdn_state_dtype_, gdn_sstate_layer_bytes());
@@ -6276,12 +6277,14 @@ std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr
     ensure_slot_kv_capacity(active_slot_, snap.len);
     token_history_ = entry->tokens;
     auto u = std::make_shared<Q4PrefixUpload>();
-    auto add = [&](void* dst, size_t off, const uint8_t* src, size_t n) { u->copies.push_back({static_cast<uint8_t*>(dst) + off, src, n}); };
+    // The first block of every destination buffer is marked: a copy must not run on from one buffer into the next (qwen4_prefix_upload_runs.hpp).
+    auto add = [&](void* dst, size_t off, const uint8_t* src, size_t n, bool head) { u->copies.push_back({static_cast<uint8_t*>(dst) + off, src, n, head}); };
     visit_restore(snap,
-        [&](void* dst, const std::vector<uint8_t>& src) { if (!src.empty()) add(dst, 0, src.data(), src.size()); },
+        [&](void* dst, const std::vector<uint8_t>& src) { if (!src.empty()) add(dst, 0, src.data(), src.size(), true); },
         [&](void* dst, const Q4CowBuf& src) {
             size_t off = 0;
-            for (const auto& blk : src.blocks) if (blk && !blk->empty()) { add(dst, off, blk->data(), blk->size()); off += blk->size(); }
+            bool head = true;
+            for (const auto& blk : src.blocks) if (blk && !blk->empty()) { add(dst, off, blk->data(), blk->size(), head); head = false; off += blk->size(); }
         });
     u->entry = std::move(entry);
     {
@@ -6294,38 +6297,19 @@ std::shared_ptr<Q4PrefixUpload> Qwen4Engine::begin_prefix_upload(std::shared_ptr
 }
 
 // Fills one pinned half from the blocks, hands it to the copy engine and fills the other meanwhile. A half is refilled only after the list
-// that reads it has drained. Blocks that are contiguous on the card go as one copy.
+// that reads it has drained. Blocks of one buffer that are contiguous on the card go as one copy; q4_walk_prefix_upload keeps buffers apart.
 void Qwen4Engine::run_prefix_upload(Q4PrefixUpload& u) {
     auto drain = [&] { ze_check(zeCommandListHostSynchronize(upload_cl_, UINT64_MAX), "prefix upload sync"); };
     int half = 0;
-    size_t fill = 0, run0 = 0;
-    uint8_t* run_dst = nullptr;
     bool in_flight = false;
-    auto close_run = [&] {
-        if (run_dst && fill > run0)
-            ze_check(zeCommandListAppendMemoryCopy(upload_cl_, run_dst, h_upload_stage_ + half * kUploadHalfBytes + run0, fill - run0, nullptr, 0, nullptr), "prefix upload copy");
-        run_dst = nullptr;
-        run0 = fill;
-    };
     try {
-        for (const auto& c : u.copies) {
-            size_t off = 0;
-            while (off < c.bytes) {
-                if (fill == kUploadHalfBytes) {
-                    if (in_flight) drain();
-                    close_run();
-                    in_flight = true;
-                    half ^= 1;
-                    fill = run0 = 0;
-                }
-                const size_t n = std::min(c.bytes - off, kUploadHalfBytes - fill);
-                if (!run_dst || run_dst + (fill - run0) != c.dst + off) { close_run(); run_dst = c.dst + off; }
-                std::memcpy(h_upload_stage_ + half * kUploadHalfBytes + fill, c.src + off, n);
-                fill += n;
-                off += n;
-            }
-        }
-        close_run();
+        q4_walk_prefix_upload(u.copies, kUploadHalfBytes,
+            [&](const Q4UploadCopy& c, size_t off, size_t fill, size_t n) { std::memcpy(h_upload_stage_ + half * kUploadHalfBytes + fill, c.src + off, n); },
+            [&](uint8_t* dst, size_t run0, size_t n) {
+                ze_check(zeCommandListAppendMemoryCopy(upload_cl_, dst, h_upload_stage_ + half * kUploadHalfBytes + run0, n, nullptr, 0, nullptr), "prefix upload copy");
+            },
+            [&] { if (in_flight) drain(); },
+            [&] { in_flight = true; half ^= 1; });
         drain();
     } catch (...) {
         upload_undrained_ = zeCommandListHostSynchronize(upload_cl_, UINT64_MAX) != ZE_RESULT_SUCCESS;
@@ -13617,16 +13601,18 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
             reqs.push_back((size_t)hc_b);
             reqs.push_back((size_t)blk_b);
             reqs.push_back((size_t)inj_b);
+            for (int c = 1; c < sc; ++c) {
+                reqs.push_back((size_t)topkw_b);
+                reqs.push_back((size_t)shg_b);
+            }
         } else {
             for (int c = 1; c < sc; ++c) {
                 reqs.push_back((size_t)hc_b);
                 reqs.push_back((size_t)blk_b);
                 reqs.push_back((size_t)inj_b);
+                reqs.push_back((size_t)topkw_b);
+                reqs.push_back((size_t)shg_b);
             }
-        }
-        for (int c = 1; c < sc; ++c) {
-            reqs.push_back((size_t)topkw_b);
-            reqs.push_back((size_t)shg_b);
         }
         reqs.push_back(p_sc * (size_t)top_k * (size_t)H * 2u); // d_lm_exp_out
         if (is_exl3_) {
@@ -14575,6 +14561,8 @@ int Qwen4Engine::forward_prefill_layer_major(const int* tok_ids, int pos0, int n
                     stage_in(c);
                     l0_.launch(k_hc_comb_only_, (uint32_t)((H + 255) / 256), (uint32_t)Mc, 1, 256, 1, 1,
                                hc_buf[(size_t)c], blk_buf[(size_t)c], inj_buf[(size_t)c], H);
+                    // mtp_forward(..., from_target_h=true) reads d_h_pre_mixer_, NOT d_hc_state_.
+                    l0_.d2d(d_h_pre_mixer_, hc_buf[(size_t)c], (size_t)Mc * (size_t)hc_dim * 2);
                     if (c > 0) {
                         l0_.d2d(d_hc_state_, hc_buf[(size_t)c], (size_t)Mc * (size_t)hc_dim * 2);
                     }

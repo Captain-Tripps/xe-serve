@@ -3422,13 +3422,7 @@ void Qwen3HybridEngine::enqueue_slots_body(int M, const int* slot_ids, int bucke
 
     for (int l = 0; l < L; ++l) {
         Q3LayerWeights& lw = layers_[(size_t)l];
-        if (l == 0) {
-            l0_.launch(k_rmsnorm_1pw_, (uint32_t)M, 1, 1, 256, 1, 1,
-                       d_hidden_, lw.input_layernorm, d_norm_, H, eps);
-        } else {
-            l0_.launch(k_add_rmsnorm_1pw_, (uint32_t)M, 1, 1, 256, 1, 1,
-                       d_hidden_, d_o_out_, lw.input_layernorm, d_norm_, H, eps);
-        }
+        q3_slot_input_norm(*this, l, M, H, lw.input_layernorm, eps);
 
         if (lw.is_linear) {
             int qkvz_stride = c_qkv_ + hv_d;

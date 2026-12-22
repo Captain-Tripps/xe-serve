@@ -68,6 +68,9 @@ TARGETS = [
     ("qwen3_dflash2", "qwen3_dflash2.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      9, True, None),
+    ("lfm3_ops", "lfm3_ops.cl",
+     "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
+     5, True, None),
     ("qwen3_verify_shared_kv", "qwen3_verify_shared_kv.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
      1, True, None),
@@ -716,11 +719,11 @@ for stem, cl_file, opts, *_ in selected:
         spv_cache = spv_res["cache"]
     for dev, res in aot_results:
         shutil.copy2(res["outputs"]["bin"], root / f"{stem}_{dev}.bin")
-        # Arch-specific SPIR-V: ocloc's SPIR-V is emitted for the device it was
-        # compiled for, so keep <stem>_<dev>.spv next to the AOT binary (the
-        # portable <stem>.spv below stays the first target's unless the source
-        # requires the FP32-only portable variant).
-        shutil.copy2(res["outputs"]["spv"], root / f"{stem}_{dev}.spv")
+        # Only the separate DG2/Xe1 fork consumes arch-specific SPIR-V. Battlemage
+        # uses the validated portable fallback, so stale bmg_* SPIR-V is never published.
+        if dev == "acm_g10":
+            validate_spv(res["outputs"]["spv"], f"{stem} ({dev})")
+            shutil.copy2(res["outputs"]["spv"], root / f"{stem}_{dev}.spv")
         if not spv_saved:
             shutil.copy2(res["outputs"]["spv"], root / f"{stem}.spv")
             spv_saved = True

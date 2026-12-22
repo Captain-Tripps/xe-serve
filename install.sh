@@ -23,21 +23,38 @@ PREBUILT_BIN_DIR="${HOME}/.local/bin"
 
 # Every module kernels/build_all.sh builds (tests/test_kernel_manifest.py keeps the two lists equal).
 KERNEL_STEMS="xe2_ops inkling2_ops inkling2_ops_decode128 qwen3_gdn qwen3_dflash2 qwen4_dflash2 qwen4_dflash2_decode128 dflash_xmx inkling2_dspark xebit3_kernels xebit3_kernels_decode128 hf_int4_kernels hf_int4_kernels_decode128 qwen4_ops qwen4_ops_decode128 qwen4_kv_int4 qwen4_kv_int4_decode128 qwen4_kv_manifold qwen4_kv_manifold_decode128 qwen4_loop qwen4_vision qwen4_moe_kernels qwen4_moe_kernels_decode128 qwen4_i8_tiers qwen4_i8_tiers_decode128 qwen4_multislot qwen4_exl3 qwen4_exl3_decode128 exl3_dense_prefill_l2 glm5_next_ops glm5_next_ops_decode128 deepseek_v41_ops deepseek_v41_ops_decode128 nemochonk_ops nemochonk_ops_decode128 nemochonk_exl3_ops muse_glimmer_ops muse_glimmer_ops_decode128"
-OPTIONAL_KERNEL_STEMS="qwen3_verify_shared_kv xe2_ops_decode128 qwen4_tree nemochonk_vision qwen4_qsa_crht2b qwen4_paged_kv muse_paged_kv xedraft_v2_l2_head"
+OPTIONAL_KERNEL_STEMS="qwen3_verify_shared_kv xe2_ops_decode128 qwen4_tree nemochonk_vision qwen4_qsa_crht2b qwen4_paged_kv muse_paged_kv xedraft_v2_l2_head lfm3_ops"
 KERNEL_STEM_COUNT="$(set -- $KERNEL_STEMS; echo $#)"
 KERNEL_BIN_COUNT=$((KERNEL_STEM_COUNT * 3))
 
 # Prints the first required module that lacks a binary in the given directory (default: kernels).
 missing_kernel() {
   local dir="${1:-kernels}"
-  local stem
+  local stem file symbol
   for stem in $KERNEL_STEMS; do
-    if [ ! -f "${dir}/${stem}.spv" ] || [ ! -f "${dir}/${stem}_bmg_g21.bin" ] || [ ! -f "${dir}/${stem}_bmg_g31.bin" ]; then
+    if [ ! -s "${dir}/${stem}.spv" ] || [ ! -s "${dir}/${stem}_bmg_g21.bin" ] || [ ! -s "${dir}/${stem}_bmg_g31.bin" ]; then
       echo "$stem"
       return 0
     fi
   done
+  for file in "$dir"/xe2_ops{.spv,_bmg_g21.bin,_bmg_g31.bin}; do
+    for symbol in nh_mamba_conv_silu_step_slots_bf16 nh_mamba_ssm_step_slots_bf16 nh_qkv_rope_store_slots_bf16 attn_gqa_bf16_d128_slots; do
+      if ! LC_ALL=C grep -aFqw -- "$symbol" "$file"; then
+        echo "${file##*/}: missing $symbol"
+        return 0
+      fi
+    done
+  done
 }
+
+if [[ ${1:-} == --verify-kernel-dir && $# == 2 ]]; then
+  lacking="$(missing_kernel "$2")"
+  if [[ -n $lacking ]]; then
+    echo "Incompatible kernel pack: $lacking" >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 has_level_zero_loader() {
   local ldcfg
@@ -441,6 +458,11 @@ if [ "$need_kernels" -eq 1 ]; then
   if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     echo "==> Building all ${KERNEL_STEM_COUNT} required Xe2 kernel modules locally with ocloc (0-spill verified)..."
     if ONLY_STEMS="${KERNEL_STEMS// /,}" bash kernels/build_all.sh; then
+      lacking="$(missing_kernel kernels)"
+      if [ -n "$lacking" ]; then
+        echo "Error: locally built kernel pack is incompatible: ${lacking}" >&2
+        exit 1
+      fi
       echo "$SRC_SHA" > kernels/.src_sha256
     else
       if [ -n "$KERNELS_SHA256" ]; then
