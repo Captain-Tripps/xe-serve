@@ -12726,7 +12726,7 @@ static int run_main(int argc, char** original_argv) {
                     throw std::runtime_error("NemoChonk vision projector or image token IDs do not match the text checkpoint");
                 }
                 if (vcfg.exl3) xe2::NemoChonkVisionEncoder::validate_exl3(nc_vision_dir, vcfg);
-                po.model.vram_reserve_bytes += xe2::NemoChonkVisionEncoder::planned_vram_bytes(vcfg, nc_vision_resident);
+                po.primary_vram_reserve_bytes = xe2::NemoChonkVisionEncoder::planned_vram_bytes(vcfg, nc_vision_resident);
             } catch (const std::exception& ex) {
                 if (vision_explicit || vision_residency_flag || !nc_cfg.exl3_mul1) throw;
                 std::fprintf(stderr, "[NcVision] Unsupported embedded tower (%s). Serving text only.\n", ex.what());

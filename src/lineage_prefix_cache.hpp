@@ -38,10 +38,12 @@ inline LineageBreakpoints plan_lineage_breakpoints(const std::vector<int>& promp
     const int n = (int)prompt.size();
     if (n < 2) return bp;
 
-    // System+tools boundary: only split if large enough to be worth a segment boundary.
+    // System+tools boundary: split whenever the suffix leaves at least one token to evaluate.
+    // A short user turn still benefits: the next session restores the system snapshot instead of
+    // re-prefilling it.
     if (system_prefix_tokens > matched_len &&
         system_prefix_tokens >= 1024 &&
-        n - system_prefix_tokens >= 256) {
+        n - system_prefix_tokens >= 1) {
         bp.system_pos = system_prefix_tokens;
     }
 
