@@ -109,3 +109,13 @@ Full copy-paste recipes by GPU × RAM: [`HARDWARE-SETUP-GUIDE.md`](HARDWARE-SETU
 - **Greedy parity scope:** every `ndiff = 0` speculative claim above is measured under greedy controls with `drafted > 0` verified on every speculative arm (`Muse DFlash-2`: `128/128`, `drafted=412`; `Qwen4 MTP-K2`: `128/128`, `drafted=107`; `LFM3 DFlash-2`: `128/128`, `drafted=450`).
 - **Zero-copy parity semantics (`#383`):** Qwen4 `XE_KV_ZEROCOPY_PREFIX=1` is `8/8` exact on both `C=1` serial and `C=8` concurrent (`ZC=1` vs `ZC=0`); comparing `C=8` (`M=8` GEMM) against `C=1` (`M=1` GEMV) produces `5/8` identically on both `ZC=0` and `ZC=1` due to expected BF16 rounding. Muse `XE_MUSE_KV_ZEROCOPY=1` is `8/8` exact on `C=1` serial (`ZC=1` vs `ZC=0`) and `8/8` on `ZC=0` `C=8` vs `C=1`, and `7/8` on concurrent `C=8` (`ZC=1` vs `ZC=0`, `1` prompt diverged on a BF16 near-tie between paged and contiguous global attention).
 - **Engine parity matrix:** `tests/test_engine_parity_matrix.py` passes `11 engines × 7 contracts` with `0` regressions and `2` explicit waivers (`lfm3` EXL3, `inkling2` tool-calling).
+---
+
+## Troubleshooting: Stopping Reasoning Loops & Overthinking
+
+Local reasoning models (Qwen4, Muse, Cascade-3, DeepSeek, GLM-5) can occasionally get stuck repeating phrases or second-guessing inside `<think>` blocks. We intentionally do **not** force-close thinking by default because aggressive automatic closing reduces math and coding accuracy. Use these built-in controls instead:
+
+1. **Always use real model-card sampling** (for example `T=1.0, top_p=0.95, top_k=20` on Qwen4) — never run interactive chat with `--greedy` (`T=0`), which strongly amplifies loops.
+2. **Hard-stop degenerate repetition loops:** pass **`--repetition-guard`** (or `"repetition_guard": true` per request) to abort any 2..8-token block repeated 8 times in a row with `finish_reason: "repetition"` and immediately free the GPU slot (leave off for intentionally repetitive JSON/tables).
+3. **Cap runaway thinking gracefully:** add **`--thinking-token-budget 2048 --thinking-budget-message default`** (or `--reasoning-effort low|off` / `--no-think` when you want direct answers).
+4. **Mild repetition damping:** if a specific quant loops on long prose, add a gentle `--presence-penalty 0.2..0.5` (avoid large penalties that degrade code).

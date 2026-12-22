@@ -251,3 +251,13 @@ Full flag list: [`CLI-REFERENCE.md`](CLI-REFERENCE.md) · Upgrade summary: [`AGE
 ## 9. Submit native results (B570 / B580 / Pro B50 / Pro B60 / B65)
 
 We own Arc Pro B70s only, so every other card's rows above are `VRAM-cap sim on B70` or community receipts. Run `python3 tools/xe_release_bench.py report` (sanitized, never auto-uploads) and use the [Native Hardware Benchmark](https://github.com/SergiioB/xe-serve/issues/new?template=native-hardware-benchmark.yml) form, or open a PR on this guide. Submissions are credited by GitHub handle.
+---
+
+## Troubleshooting: Stopping Reasoning Loops & Overthinking
+
+Local reasoning models (Qwen4, Muse, Cascade-3, DeepSeek, GLM-5) can occasionally get stuck repeating phrases or second-guessing inside `<think>` blocks. We intentionally do **not** force-close thinking by default because aggressive automatic closing reduces math and coding accuracy. Use these built-in controls instead:
+
+1. **Always use real model-card sampling** (for example `T=1.0, top_p=0.95, top_k=20` on Qwen4) — never run interactive chat with `--greedy` (`T=0`), which strongly amplifies loops.
+2. **Hard-stop degenerate repetition loops:** pass **`--repetition-guard`** (or `"repetition_guard": true` per request) to abort any 2..8-token block repeated 8 times in a row with `finish_reason: "repetition"` and immediately free the GPU slot (leave off for intentionally repetitive JSON/tables).
+3. **Cap runaway thinking gracefully:** add **`--thinking-token-budget 2048 --thinking-budget-message default`** (or `--reasoning-effort low|off` / `--no-think` when you want direct answers).
+4. **Mild repetition damping:** if a specific quant loops on long prose, add a gentle `--presence-penalty 0.2..0.5` (avoid large penalties that degrade code).
