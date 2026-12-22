@@ -70,6 +70,7 @@
 #include "muse_glimmer_vision.hpp"
 #include "glm5_spec.hpp"
 #include "lineage_prefix_cache.hpp"
+#include "sha256.hpp"
 #include "cli_config.hpp"
 #include "env_num.hpp"
 #include "cli_repl.hpp"
@@ -8766,7 +8767,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
                                     MuseLineageCache* prefix_cache = nullptr,
                                     int system_prefix_tokens = 0,
                                     int think_open_id = -1,
-                                    const xe2::MuseGlimmerVisionContext* vision = nullptr) {
+                                    const xe2::MuseGlimmerVisionContext* vision = nullptr,
+                                    const std::vector<int>* vision_cache_key = nullptr) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab_size;
@@ -8776,9 +8778,13 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         throw std::runtime_error("muse_glimmer: prompt must be 1.." + std::to_string(max_seq - 1) + " tokens");
     }
     const bool has_vision = (vision != nullptr && vision->active());
-    if (has_vision) {
-        // Different images of the same resolution share identical <|patch|> token IDs; bypass and invalidate
-        // lineage prefix caching so KV from one image is never restored for another image or text turn.
+    // Cache ops use the image-keyed prompt; the GPU still prefills the real one.
+    const bool keyed_vision = has_vision && vision_cache_key != nullptr &&
+                              vision_cache_key->size() == prompt.size() &&
+                              prefix_cache != nullptr && prefix_cache->enabled();
+    const std::vector<int>& cache_key = keyed_vision ? *vision_cache_key : prompt;
+    if (has_vision && !keyed_vision) {
+        // No image key: same-size images share <|patch|> IDs, so bypass the cache.
         if (prefix_cache && prefix_cache->enabled()) prefix_cache->invalidate_all();
         prefix_cache = nullptr;
         pipe.reset();
@@ -8809,7 +8815,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
 
     if (prefix_cache && prefix_cache->enabled()) {
         xe2::MuseGlimmerPipeline::PrefixSnap snap;
-        auto m = prefix_cache->match_and_prepare(prompt, spec_on, &snap);
+        auto m = prefix_cache->match_and_prepare(cache_key, spec_on, &snap);
         cached_tokens = m.matched_len;
         miss_pos = m.miss_pos;
         miss_reason = m.miss_reason;
@@ -8840,7 +8846,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         if (rc < 0 && io.should_abort()) return false;
         auto snap = pipe.capture_prefix_snapshot();
         const uint64_t sb = snap.bytes();
-        prefix_cache->record_checkpoint(std::vector<int>(prompt.begin(), prompt.begin() + target_pos),
+        prefix_cache->record_checkpoint(std::vector<int>(cache_key.begin(), cache_key.begin() + target_pos),
                                         spec_on, sb, std::move(snap));
         cur_pos = target_pos;
         return true;
@@ -8863,7 +8869,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     if (bp.capture_prompt_end) {
         auto snap = pipe.capture_prefix_snapshot();
         const uint64_t sb = snap.bytes();
-        prefix_cache->record_checkpoint(prompt, spec_on, sb, std::move(snap));
+        prefix_cache->record_checkpoint(cache_key, spec_on, sb, std::move(snap));
     }
     tok = budgeted_token(io, [&] {
         return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
@@ -8882,7 +8888,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         xe2::core::xe_print_prefill_summary({n_prompt, cached_tokens, 1, prefill_ms, 0.0, true}, tok);
     }
     std::vector<int> gen{tok};
-    std::vector<int> kv_tokens(prompt.begin(), prompt.end());
+    std::vector<int> kv_tokens(cache_key.begin(), cache_key.end());
     bool hit_eos = false;
     emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
     int pos = n_prompt;
@@ -12892,14 +12898,33 @@ static int run_main(int argc, char** original_argv) {
                         mg_vision.get(), req.prompt_ids, req.images, req_mg_encoded);
                 }
                 const bool has_vis = req_vctx.active();
-                if (has_vis && mg_pc.enabled()) {
+                // Key the prefix cache by each image's SHA-256 so multi-turn image chats stay cached.
+                std::vector<int> req_cache_key;
+                if (has_vis && mg_pc.enabled() && req_vctx.spans.size() == req.images.size()) {
+                    std::vector<std::pair<int, int>> key_spans;
+                    std::vector<uint64_t> key_digests;
+                    key_spans.reserve(req_vctx.spans.size());
+                    key_digests.reserve(req_vctx.spans.size());
+                    for (size_t i = 0; i < req_vctx.spans.size(); ++i) {
+                        const auto& bytes = req.images[i].bytes;
+                        const xe2::Sha256Digest d =
+                            xe2::sha256_bytes(std::span<const uint8_t>(bytes.data(), bytes.size()));
+                        uint64_t h = 0;
+                        std::memcpy(&h, d.data(), sizeof(h));
+                        key_spans.emplace_back(req_vctx.spans[i].prompt_pos, req_vctx.spans[i].num_tokens);
+                        key_digests.push_back(h);
+                    }
+                    req_cache_key = xe2::muse_vision::cache_key_prompt(req.prompt_ids, key_spans, key_digests);
+                } else if (has_vis && mg_pc.enabled()) {
                     mg_pc.invalidate_all();
                 }
+                const bool keyed = !req_cache_key.empty();
                 run_muse_glimmer_session(pipe, req.prompt_ids, req.max_tokens, eff_dflash_k, prefill_chunk,
                                          req.stop_on_eos, eos_ids, req.sampling, "", io,
-                                         (!has_vis && mg_pc.enabled()) ? &mg_pc : nullptr,
+                                         ((!has_vis || keyed) && mg_pc.enabled()) ? &mg_pc : nullptr,
                                          req.system_prefix_tokens, mg_think_open,
-                                         has_vis ? &req_vctx : nullptr);
+                                         has_vis ? &req_vctx : nullptr,
+                                         keyed ? &req_cache_key : nullptr);
                 return st;
             });
         }
