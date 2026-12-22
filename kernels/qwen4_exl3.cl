@@ -3361,6 +3361,83 @@ kernel void exl3_sh_sk_silu_down_b8(
     }
 }
 
+// Fuse rotation with the four row sums used by EXL3_DENSE_DEC_BODY. Keep the
+// original FP16 rounding and (blk, pair, lane) order *within* each K split.
+// A single sum over all K would move a rounding point before the affine FMA.
+// Grid (4, M, 1), Local (16, 1, 1). M=1..8, K a multiple of 128.
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(16, 1, 1)))
+kernel void exl3_input_had128_bf16_asum4(
+    global const ushort* restrict X_bf16,
+    global const half*   restrict Suh,
+    global half*         restrict Out_f16,
+    global float*        restrict Asum,  // [4,8] with zero padding
+    const int M, const int K
+) {
+    const int ks = (int)get_group_id(0);
+    const int m = (int)get_group_id(1);
+    const int lane = (int)get_sub_group_local_id();
+    float sum = 0.0f;
+    for (int blk = ks; blk < (K >> 7); blk += 4) {
+        const int base = blk * 128;
+        const ushort8 xraw = intel_sub_group_block_read_us8(X_bf16 + (long)m * K + base);
+        const ushort8 sraw = intel_sub_group_block_read_us8((global const ushort*)(Suh + base));
+        float v[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j)
+            v[j] = intel_convert_as_bfloat16_float(xraw[j]) * (float)as_half(sraw[j]);
+        exl3_fwht128_sg16(v, lane);
+        ushort8 out_h;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) out_h[j] = as_ushort((half)v[j]);
+        intel_sub_group_block_write_us8((global ushort*)(Out_f16 + (long)m * K + base), out_h);
+        #pragma unroll
+        for (int j = 0; j < 8; j += 2)
+            sum += exl3_f16_bits_to_f32(out_h[j]) + exl3_f16_bits_to_f32(out_h[j+1]);
+    }
+    sum = sub_group_reduce_add(sum);
+    if (lane == 0) Asum[ks * 8 + m] = sum;
+    if (m == 0 && lane >= M && lane < 8) Asum[ks * 8 + lane] = 0.0f;
+}
+
+// b8 (4 bpw) lm_head, FP32 output for 1..8 rows. The rotation above supplies
+// the same sums to every output tile, removing their accumulation from DPAS.
+// Grid (N/128, 1, 1), Local (512, 1, 1).
+#define EXL3_HEAD8_PAIR(P_IDX, B0_T, B1_T) { \
+    ushort _ab[16]; \
+    intel_sub_group_2d_block_read_16b_8r16x2c((global void*)A_f16, K * 2, M, K * 2, \
+                                               (int2)(blk * 128 + (P_IDX) * 32, 0), _ab); \
+    acc0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(0, _ab)), (B0_T), acc0); \
+    acc0 = intel_sub_group_f16_f16_matrix_mad_k16(as_short8(vload8(1, _ab)), (B1_T), acc0); \
+}
+__attribute__((intel_reqd_sub_group_size(16)))
+__attribute__((reqd_work_group_size(512, 1, 1)))
+kernel void exl3_mul1_lmhead_dec_b8_asum4(
+    global const half*  restrict A_f16,
+    global const float* restrict Asum,
+    global const uint*  restrict W_pack,
+    global const half*  restrict Svh,
+    global float*       restrict Out,
+    const int M, const int N, const int K
+) {
+    local float slm_part[4][8][8][16];
+    const int sg = (int)get_sub_group_id();
+    const int lane = (int)get_sub_group_local_id();
+    const int ks = sg >> 3, n_sg = sg & 7, ch = lane >> 3;
+    const int n0 = (int)get_group_id(0) * 128 + n_sg * 16;
+    const int col = n0 + lane;
+    const int n_blk = K >> 7;
+    const int apply_out_h128 = 1;
+    float8 acc0 = (float8)(0.0f);
+    __attribute__((opencl_unroll_hint(1)))
+    for (int blk = ks; blk < n_blk; blk += 4) {
+        EXL3_BLK_STEP_b8(W_pack, n_blk * 16, blk, exl3_tile_f16_raw_from_v4, EXL3_HEAD8_PAIR);
+    }
+    const float8 asum0 = vload8(ks, Asum);
+    EXL3_DEC_EPI_SLICE_TYPED(acc0, asum0, 0, M, Out, Svh, EXL3_DEC_STORE_F32);
+}
+#undef EXL3_HEAD8_PAIR
+
 // Hoisted-Asum b12 (6 bpw) lm_head FP32 decode/verify (M=1..16). Drops per-pair FP32 asum math & 8r16x1c prefetches.
 __attribute__((intel_reqd_sub_group_size(16)))
 __attribute__((reqd_work_group_size(512, 1, 1)))
