@@ -200,6 +200,7 @@ SUITES = [
     cpp("test_unicode_number_cpu"),
     cpp("test_structured_output", srcs=TOK + STRUCT),
     cpp("test_structured_output_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
+    cpp("test_mistral_tool_constraint_cpu", srcs=TOK + STRUCT),
     cpp("test_structured_speculative_cpu", srcs=TOK + STRUCT),
     cpp("test_hot_path_zero_alloc_cpu", srcs=TOK + STRUCT, flags=PTHREAD),
     cpp("test_live_repo_bitmask", srcs=TOK + STRUCT, flags=PTHREAD),

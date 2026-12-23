@@ -11,6 +11,7 @@
 //   g++ -std=c++20 -O2 -Wall -Wextra -Werror -Isrc tests/test_http_boundary_cpu.cpp src/http_server.cpp src/tokenizer.cpp src/structured_output.cpp -lpthread -o /tmp/t_hb
 //   /tmp/t_hb
 #include "../src/http_server.hpp"
+#include "../src/mistral_tool_constraint.hpp"
 #include "../src/model_residency.hpp"
 #include "../src/json_mini.hpp"
 #include "../src/sampler.hpp"
@@ -1117,7 +1118,7 @@ void test_http_topk_model_card_inheritance(int port) {
 }
 
 // Mistral v15 control tokens frame whole tool calls on all three APIs.
-void test_mistral_tools(int port, const Tokenizer& tok) {
+void test_mistral_tools(int port, const Tokenizer& tok, bool constrained) {
     const std::string good = R"([TOOL_CALLS]edit[ARGS]{"edits":[{"x":1}],"path":"fixture"})";
     const std::string bad = R"([TOOL_CALLS]edit[ARGS]{"edits":[{"x":1,"path":"fixture"})";
     const struct { const char* path; std::string body; const char* call; const char* error; const char* done; } cases[] = {
@@ -1143,6 +1144,12 @@ void test_mistral_tools(int port, const Tokenizer& tok) {
                    !has(r, "response.output_text.delta") && !has(r, c.call);
         };
         const auto ok = send(good);
+        {
+            std::lock_guard lock(g_backend.mu);
+            const auto& tools = g_backend.last.mistral_tools;
+            check(bool(tools) == constrained && (!tools || !tools->active()),
+                  label + " prepares an idle grammar only when opted in", ok);
+        }
         check(has(status_of(ok), " 200 ") && has(ok, c.call) && has(ok, R"("name":"edit")") && has(ok, "fixture") &&
                   !has(ok, "[TOOL_CALLS]") && !has(ok, "[ARGS]") && (!stream || has(ok, c.done)),
               label + " returns a complete edit", ok);
@@ -1179,6 +1186,12 @@ void test_mistral_tools(int port, const Tokenizer& tok) {
                   invalid.find(R"("code":"invalid_tool_call")", failure) != std::string::npos,
               label + " rejects a malformed closed object and does not store the response", invalid);
         const auto forced = send(good.substr(good.find('{')), R"(,"tool_choice":{"type":"function","name":"edit"})");
+        {
+            std::lock_guard lock(g_backend.mu);
+            const auto& tools = g_backend.last.mistral_tools;
+            check(bool(tools) == constrained && (!tools || tools->active()),
+                  label + " named tool prefill starts inside the arguments", forced);
+        }
         check(has(forced, c.done) && has(forced, c.call) && has(forced, "fixture") && !has(forced, "[ARGS]"),
               label + " accepts a tool_choice prefix from the template", forced);
         const auto pair = send(good + "next" + good);
@@ -1669,10 +1682,11 @@ int main() {
         Tokenizer nh;
         assert(nh.load(dir.string()));
         std::filesystem::remove_all(dir);
-        {
+        for (bool enabled : {false, true}) {
             HttpServerConfig cfg;
             cfg.model_family = "nemochonk";
-            with_server(nh, cfg, [&](int port) { test_mistral_tools(port, nh); });
+            cfg.constrain_mistral_tools = enabled;
+            with_server(nh, cfg, [&](int port) { test_mistral_tools(port, nh, enabled); });
         }
         for (bool is_cascade3 : {false, true}) {
             HttpServerConfig cfg;
