@@ -9170,12 +9170,6 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
         return 0;
     }
-    if (bp.capture_prompt_end) {
-        auto snap = std::make_shared<const xe2::MuseGlimmerPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
-        const uint64_t sb = snap->bytes();
-        prefix_cache->record_checkpoint(cache_key, spec_on, sb, std::move(snap));
-    }
-    if (parking) parking->settle(*prefix_cache);
     tok = budgeted_token(io, [&] {
         return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
                          : tok;
@@ -9198,6 +9192,13 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
     int pos = n_prompt;
     auto t1 = std::chrono::steady_clock::now();
+    // The first token is out: the client does not wait for the checkpoint copy.
+    if (bp.capture_prompt_end) {
+        auto snap = std::make_shared<const xe2::MuseGlimmerPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
+        const uint64_t sb = snap->bytes();
+        prefix_cache->record_checkpoint(cache_key, spec_on, sb, std::move(snap));
+    }
+    if (parking) parking->settle(*prefix_cache);
     int steps = 0;
     int spec_drafted = 0, spec_accepted = 0, spec_rounds = 0;
 
@@ -9220,13 +9221,9 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     };
 
     if (spec_on) {
-        xe2::SpecBackoffConfig bcfg = xe2::SpecAdaptiveBackoff::default_config();
-        if (dflash_k >= 4) {
-            // Muse Glimmer DFlash-2 blocks (K=4..15): even 1 accepted draft (2.0 tok/step) beats serial.
-            bcfg.collapse_rate = 0.04;
-            bcfg.recover_rate = 0.065;
-        }
-        xe2::SpecAdaptiveBackoff backoff(bcfg);
+        // 1x B70, INT4: a serial step takes 27.7 ms, a draft + verify round 35.6 ms at K=4 and 36.5 ms at K=15.
+        xe2::SpecAdaptiveBackoff backoff(dflash_k >= 4 ? xe2::break_even_backoff_config(dflash_k, 0.35)
+                                                       : xe2::SpecAdaptiveBackoff::default_config());
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
             reserve_rows(pos + xe2::MuseGlimmerModel::kMaxVerify + 1);
