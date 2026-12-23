@@ -2285,6 +2285,19 @@ struct MuseGlimmerModel::Impl {
         st.drop_pages();
     }
 
+    // Every device buffer that holds linear global KV (row = position), with its bytes per row.
+    template <typename F> void for_each_global_kv(F&& f) const {
+        const size_t vals = (size_t)hkv_local * (size_t)cfg.head_dim;
+        for (const auto& lw : layers) {
+            if (!lw.is_global) continue;
+            const size_t kv_b = lw.kv_q4 ? vals / 2 : vals * sizeof(uint16_t);
+            f(lw.k_cache, kv_b);
+            f(lw.v_cache, kv_b);
+            if (!lw.kv_q4) continue;
+            for (void* sc : {lw.k_sc, lw.k_off, lw.v_sc, lw.v_off}) f(sc, vals / 32 * sizeof(uint16_t));
+        }
+    }
+
     void load_dflash_assistant(const std::string& draft_dir) {
         df.cfg = MuseDFlashConfig::from_dir(draft_dir, &cfg);
         if (slots > 1 && (df.cfg.block_size != 16 ||
@@ -4098,6 +4111,45 @@ void MuseGlimmerModel::decode_verify_block(const std::vector<int32_t>& tokens, i
     if (d.slots > 1) d.last = std::move(completed);
 }
 
+uint64_t MuseGlimmerModel::global_kv_row_bytes() const {
+    if (impl_->slots > 1 || impl_->zc) return 0;
+    uint64_t b = 0;
+    impl_->for_each_global_kv([&](void*, size_t row_b) { b += row_b; });
+    return b;
+}
+
+MuseGlimmerModel::GlobalKvRows MuseGlimmerModel::read_global_kv_rows(int first, int last) {
+    if (global_kv_row_bytes() == 0 || first < 0 || last <= first || last > opt_.max_seq_len)
+        throw std::logic_error("MuseGlimmer: invalid global KV row range");
+    GlobalKvRows r;
+    r.first = first;
+    r.last = last;
+    const size_t n = (size_t)(last - first);
+    r.data.reset(new uint8_t[n * global_kv_row_bytes()]);
+    uint8_t* dst = r.data.get();
+    L0Runtime::DmaUnwindGuard guard(*rt_);
+    impl_->for_each_global_kv([&](void* buf, size_t row_b) {
+        rt_->d2h(dst, static_cast<const uint8_t*>(buf) + (size_t)first * row_b, n * row_b);
+        dst += n * row_b;
+    });
+    rt_->sync();
+    return r;
+}
+
+void MuseGlimmerModel::write_global_kv_rows(const GlobalKvRows& r, int limit) {
+    if (global_kv_row_bytes() == 0 || !r.data) throw std::logic_error("MuseGlimmer: no global KV rows to restore");
+    const size_t n = (size_t)(r.last - r.first);
+    const int last = std::min(r.last, limit);
+    if (last <= r.first) return;
+    const uint8_t* src = r.data.get();
+    L0Runtime::DmaUnwindGuard guard(*rt_);
+    impl_->for_each_global_kv([&](void* buf, size_t row_b) {
+        rt_->h2d(static_cast<uint8_t*>(buf) + (size_t)r.first * row_b, src, (size_t)(last - r.first) * row_b); // h2d-batch-synced
+        src += n * row_b;
+    });
+    rt_->sync();
+}
+
 MuseGlimmerModel::StagePrefixSnap MuseGlimmerModel::capture_prefix_snapshot() {
     if (impl_->slots > 1) throw std::logic_error("batched snapshots unsupported; use capture_slot_prefix_snapshot");
     return capture_slot_prefix_snapshot(0);
@@ -5114,6 +5166,9 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
                                                          SpecAdaptiveBackoff& backoff) {
     MuseSpecStepResult res;
     const bool greedy = !sp.needs_cpu_selection();
+    // Penalties with temperature 0 still pick one argmax per row: propose the argmax chain, verify the penalized row.
+    const bool sample_drafts = sp.temperature > 0.0f;
+    const bool penalized_topk = PenalizedTopK::eligible(sp);
     const int k_eff = has_dflash() ? backoff.choose_k(std::min(k_cap, dflash_max_k())) : 0;
 
     // Cooldown or no drafter -> 1-token serial step (bit-exact!)
@@ -5130,6 +5185,14 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
                 std::vector<MuseGlimmerTopKRow> rows;
                 forward_topk({anchor_tok}, anchor_pos, false, rows);
                 next_tok = sampler.sample_from_topk(rows[0].val, rows[0].idx, rows[0].count, sp);
+            } else if (penalized_topk) {
+                std::vector<MuseGlimmerTopKRow> rows;
+                forward_topk({anchor_tok}, anchor_pos, false, rows);
+                if (!sampler.sample_penalized_topk(rows[0].val, rows[0].idx, rows[0].count, rows[0].tail_bound, sp, next_tok)) {
+                    std::vector<float> row;
+                    read_last_logits_row(0, row);
+                    next_tok = sampler.sample_one(row.data(), config().vocab_size, sp);
+                }
             } else {
                 std::vector<float> logits;
                 (void)decode_step(anchor_tok, anchor_pos, &logits);
@@ -5151,8 +5214,12 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
     std::vector<std::vector<int>> q_ids;
     std::vector<std::vector<float>> q_probs;
     const int k = dflash_propose(anchor_tok, anchor_pos, k_eff, drafts,
-                                 greedy ? nullptr : &sp, greedy ? nullptr : &sampler,
-                                 greedy ? nullptr : &q_ids, greedy ? nullptr : &q_probs);
+                                 sample_drafts ? &sp : nullptr, sample_drafts ? &sampler : nullptr,
+                                 sample_drafts ? &q_ids : nullptr, sample_drafts ? &q_probs : nullptr);
+    if (!sample_drafts) { // verify_*() ignores q at temperature 0
+        q_ids.resize((size_t)std::max(k, 0));
+        q_probs.resize((size_t)std::max(k, 0));
+    }
     if (k <= 0) {
         return dflash_spec_step(anchor_tok, anchor_pos, 0, emitted_so_far, max_tokens,
                                 stop_on_eos, eos_ids, sp, sampler, backoff);
@@ -5198,6 +5265,38 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
             }
             if (!rejected) {
                 bonus = sampler.sample_from_topk(rows[(size_t)k].val, rows[(size_t)k].idx, rows[(size_t)k].count, sp);
+            }
+        } else if (penalized_topk) {
+            // The top-64 list usually proves the penalized row; only rows it cannot prove are read back in full.
+            std::vector<MuseGlimmerTopKRow> rows;
+            std::vector<float> full;
+            forward_topk(v_toks, anchor_pos, true, rows);
+            bool rejected = false;
+            for (int d = 0; d < k && !rejected; ++d) {
+                const auto& r = rows[(size_t)d];
+                const auto& qi = q_ids[(size_t)d];
+                const auto& qp = q_probs[(size_t)d];
+                int repl = 0;
+                bool ok = false;
+                if (!sampler.verify_penalized_topk(r.val, r.idx, r.count, r.tail_bound, drafts[(size_t)d],
+                                                   qi.data(), qp.data(), (int)qi.size(), sp, ok, repl)) {
+                    read_last_logits_row(d, full);
+                    ok = sampler.verify_draft_token_dist(full.data(), V, drafts[(size_t)d], qi.data(), qp.data(),
+                                                         (int)qi.size(), sp, repl);
+                }
+                if (ok) {
+                    ++n_acc;
+                } else {
+                    bonus = repl;
+                    rejected = true;
+                }
+            }
+            if (!rejected) {
+                const auto& r = rows[(size_t)k];
+                if (!sampler.sample_penalized_topk(r.val, r.idx, r.count, r.tail_bound, sp, bonus)) {
+                    read_last_logits_row(k, full);
+                    bonus = sampler.sample_one(full.data(), V, sp);
+                }
             }
         } else {
             std::vector<float> all_logits;

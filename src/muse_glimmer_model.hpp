@@ -164,6 +164,15 @@ public:
         }
     };
 
+    // Rows [first, last) of every global-KV layer in host RAM (single slot; the SWA rings are in StagePrefixSnap).
+    struct GlobalKvRows {
+        int first = 0, last = 0;
+        std::unique_ptr<uint8_t[]> data; // buffer after buffer in for_each_global_kv() order
+    };
+    uint64_t global_kv_row_bytes() const; // 0: this KV layout has no linear rows to copy
+    GlobalKvRows read_global_kv_rows(int first, int last);
+    void write_global_kv_rows(const GlobalKvRows& rows, int limit); // only rows below `limit`
+
     StagePrefixSnap capture_prefix_snapshot();
     void restore_prefix_snapshot(const StagePrefixSnap& snap);
     StagePrefixSnap capture_slot_prefix_snapshot(int slot);
@@ -314,6 +323,7 @@ public:
             throw std::logic_error("Muse batching requires a single GPU with multiple slots");
         return *stages_.front();
     }
+    MuseGlimmerModel* single_model() { return (stages_.size() == 1 && !tp_mode_) ? stages_.front().get() : nullptr; }
     int num_stages() const { return (int)stages_.size(); }
     bool tp2() const { return tp_mode_; }
     std::string describe() const;
