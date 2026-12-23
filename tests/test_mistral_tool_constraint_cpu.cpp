@@ -59,16 +59,16 @@ int main() {
     const auto vocab = xe2::build_structured_vocabulary(tok);
     const auto tools = JsonParser::parse(R"([
       {"type":"function","function":{"name":"edit","parameters":{
-        "type":"object","required":["path","edits"],"properties":{
+        "type":"object","additionalProperties":false,"required":["path","edits"],"properties":{
           "path":{"type":"string"},"edits":{"type":"array","items":{
-            "type":"object","required":["oldText","newText"],
+            "type":"object","additionalProperties":false,"required":["oldText","newText"],
             "properties":{"oldText":{"type":"string"},"newText":{"type":"string"}}}}}}}},
       {"type":"function","function":{"name":"editor","parameters":{
         "type":"object","required":["text"],"properties":{"text":{"type":"string","pattern":"\\S"}}}}},
       {"type":"function","function":{"name":"fallback","parameters":{
         "type":"object","allOf":[{"properties":{"text":{"type":"string"}}}]}}},
       {"type":"function","function":{"name":"read","parameters":{
-        "type":"object","required":["path"],"properties":{
+        "type":"object","additionalProperties":false,"required":["path"],"properties":{
           "path":{"type":"string"},"limit":{"type":"integer"},"offset":{"type":"integer"}}}}},
       {"type":"function","function":{"name":"map","parameters":{
         "type":"object","properties":{"a":{"type":"string"}},"additionalProperties":true}}}
@@ -172,6 +172,22 @@ int main() {
     feed(c, R"("text":)");
     assert(!allowed(c, byte_base + '1'));
     feed(c, R"("ok"})");
+    // Omitted additionalProperties is open at every level. An extra nested
+    // path is legal but does not satisfy the required path on the outer object.
+    auto open_tools = tools;
+    auto& edit = open_tools.arr[0].obj.at("function").obj.at("parameters");
+    edit.obj.erase("additionalProperties");
+    edit.obj.at("properties").obj.at("edits").obj.at("items").obj.erase("additionalProperties");
+    MistralToolConstraint extra(tok, vocab, open_tools, opt);
+    feed(extra, "[TOOL_CALLS]edit[ARGS]", true);
+    feed(extra, R"({"edits":[{"newText":"y","oldText":"x)");
+    assert(allowed(extra, misplaced_path));
+    extra.accept(misplaced_path);
+    feed(extra, R"(:"inner"}])");
+    assert(!allowed(extra, end) && !allowed(extra, byte_base + '}'));
+    feed(extra, R"(,"path":"outer","other":1})");
+    assert(!extra.active() && allowed(extra, end));
+
     // An unsupported composition degrades only that function to JSON-object mode.
     feed(c, "[TOOL_CALLS]fallback[ARGS]", true);
     assert(c.active() && !allowed(c, byte_base + '['));

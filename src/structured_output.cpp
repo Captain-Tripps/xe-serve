@@ -1550,27 +1550,20 @@ StructuredConstraintSpec parse_response_format(const JsonVal& body) {
 
 namespace {
 
-// Only narrow records that actually declare their fields. Preserve an explicit
-// additionalProperties policy and leave dictionaries open. Never change the prompt.
-void constrain_tool_records(JsonVal& schema) {
+// Preserve the caller's additionalProperties policy, including the open default.
+void strip_tool_refinements(JsonVal& schema) {
     if (schema.type != JsonVal::Object) return;
     // Keep the structural grammar when the caller adds scalar refinements.
     // The tool executor still needs to check the original schema and values.
     for (const char* key : {"pattern", "minLength", "maxLength", "format", "minimum", "maximum",
                             "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minItems", "maxItems"})
         schema.obj.erase(key);
-    if (schema.has("properties") && !schema.at("properties").obj.empty() && !schema.has("additionalProperties")) {
-        bool declared = true;
-        if (schema.has("required"))
-            for (const auto& k : schema.at("required").arr) declared &= schema.at("properties").has(k.str);
-        if (declared) schema.obj["additionalProperties"].type = JsonVal::Bool; // false
-    }
     for (auto& [k, child] : schema.obj) {
-        if (k == "items" || k == "additionalProperties") constrain_tool_records(child);
+        if (k == "items" || k == "additionalProperties") strip_tool_refinements(child);
         else if (k == "properties" || k == "$defs" || k == "definitions") {
-            for (auto& field : child.obj) constrain_tool_records(field.second);
+            for (auto& field : child.obj) strip_tool_refinements(field.second);
         } else if (k == "anyOf" || k == "oneOf") {
-            for (auto& alt : child.arr) constrain_tool_records(alt);
+            for (auto& alt : child.arr) strip_tool_refinements(alt);
         }
     }
 }
@@ -1587,7 +1580,7 @@ StructuredConstraintSpec tool_argument_spec(const JsonVal& fn) {
         if (schema.at("type").str == "object" && !schema.has("$ref") && !schema.has("oneOf") &&
             !schema.has("anyOf") && !schema.has("const") && !schema.has("enum") &&
             !schema_has_live_annotation_recursive(schema)) {
-            constrain_tool_records(schema);
+            strip_tool_refinements(schema);
             try {
                 return {StructuredConstraintSpec::Mode::JsonSchema, cached_schema_grammar(schema, true)};
             } catch (const std::invalid_argument&) {
