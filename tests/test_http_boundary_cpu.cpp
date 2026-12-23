@@ -1148,7 +1148,7 @@ void test_mistral_tools(int port, const Tokenizer& tok, bool constrained) {
             std::lock_guard lock(g_backend.mu);
             const auto& tools = g_backend.last.mistral_tools;
             check(bool(tools) == constrained && (!tools || !tools->active()),
-                  label + " prepares an idle grammar only when opted in", ok);
+                  label + " prepares an idle grammar when enabled", ok);
         }
         check(has(status_of(ok), " 200 ") && has(ok, c.call) && has(ok, R"("name":"edit")") && has(ok, "fixture") &&
                   !has(ok, "[TOOL_CALLS]") && !has(ok, "[ARGS]") && (!stream || has(ok, c.done)),

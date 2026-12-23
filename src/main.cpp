@@ -13095,7 +13095,7 @@ static int run_main(int argc, char** original_argv) {
             hc.idle_exit_seconds = idle_exit_seconds;
             hc.version = XE_SERVE_VERSION;
             hc.drafter = nc_df ? "dflash2" : (eff_mtp_k > 0 ? "mtp" : "none");
-            hc.constrain_mistral_tools = xe2::env_flag_on("XE_NC_TOOL_GRAMMAR");
+            hc.constrain_mistral_tools = xe2::mistral_tool_grammar_enabled();
             if (nc_vision) {
                 hc.vision = true;
                 hc.vision_vram_mib = (int)(nc_vision->device_weight_bytes() >> 20);

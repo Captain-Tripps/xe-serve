@@ -3,15 +3,23 @@
 
 #pragma once
 
+#include "env_flag.hpp"
 #include "structured_output.hpp"
 #include "tokenizer.hpp"
 
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <set>
 #include <vector>
 
 namespace xe2 {
+
+inline bool mistral_tool_grammar_enabled() {
+    constexpr auto name = "XE_NC_TOOL_GRAMMAR";
+    const char* value = std::getenv(name);
+    return !value || !*value || env_flag_on(name);
+}
 
 // Per-request Mistral v15 decoder. Ordinary text and reasoning stay unconstrained.
 // The template owns the opener and [ARGS] IDs. A name is a path through ordinary

@@ -13,6 +13,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
@@ -54,6 +55,15 @@ void load_fixture(Tokenizer& tok) {
 } // namespace
 
 int main() {
+    constexpr auto flag = "XE_NC_TOOL_GRAMMAR";
+    unsetenv(flag);
+    assert(xe2::mistral_tool_grammar_enabled());
+    setenv(flag, "0", 1);
+    assert(!xe2::mistral_tool_grammar_enabled());
+    setenv(flag, "1", 1);
+    assert(xe2::mistral_tool_grammar_enabled());
+    unsetenv(flag);
+
     Tokenizer tok;
     load_fixture(tok);
     const auto vocab = xe2::build_structured_vocabulary(tok);
