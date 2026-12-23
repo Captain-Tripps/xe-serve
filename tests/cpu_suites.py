@@ -261,6 +261,7 @@ SUITES = [
     cpp("test_gemma4_prefix_cache_cpu"),
     cpp("test_lineage_prefix_cache_cpu", flags=PTHREAD),
     cpp("test_lineage_parking_cpu", flags=PTHREAD),
+    cpp("test_muse_q4_strip_cpu"),
     cpp("test_xe_core_cpu"),
     cpp("test_xe_core_phase1_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_xe_core_concepts_cpu"),
@@ -376,6 +377,7 @@ SUITES = [
 # means the suite is broken today and the gap is open; the runner prints those lines on every run.
 EXCLUDED = {
     "test_muse_prefix_gpu": "needs an Intel GPU, matching kernels and a Muse checkpoint for cold and seeded token traces",
+    "test_muse_kv_tiles_gpu": "needs an Intel GPU and compiled kernel modules (Muse BF16 KV attention, linear vs ring cache, byte parity)",
     "test_muse_q4_t16_gpu": "needs an Intel GPU and compiled kernel modules (tiled vs row-major Muse INT4 projection kernels, byte parity)",
     "test_qwen4_hc_grouped_gpu": "needs an Intel GPU and compiled kernel modules",
     "test_i8_m4_gpu": "needs a GPU and the four-row Qwen4 INT8 kernels",

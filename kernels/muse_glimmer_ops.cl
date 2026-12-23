@@ -6334,6 +6334,31 @@ kernel void mg_bf16_gemm_xmx_bf16(
 #define MGX_KT 1024
 #define MGX_VT 1024
 
+// KV tile loads: one 2D message per sub-group fetches 16 tokens x 16 dims. Sub-groups 8..15 read K transposed (dword
+// columns = VNNI rows), 0..7 read V VNNI-packed. y = cache row of the tile's first token, rows = readable cache rows;
+// rows past the surface read as 0. A tile that wraps at the ring end takes its second part from a read at y - ring_cap.
+inline uint8 mgx_read_k16(const global ushort* c, const int pitch, const int rows, const int x, const int y) {
+    uint d[8];
+    intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)c, pitch, rows, pitch, (int2)(x >> 1, y), d);
+    return vload8(0, d);
+}
+inline uint8 mgx_read_v16(const global ushort* c, const int pitch, const int rows, const int x, const int y) {
+    uint d[8];
+    intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)c, pitch, rows, pitch, (int2)(x, y), d);
+    return vload8(0, d);
+}
+#define MGX_LOAD_TILE(FN, R, C, SL) { \
+    const int _y = sub_group_broadcast((SL), 0); \
+    if (_y >= 0) { \
+        R = FN(C, kv_pitch, kv_rows, kv_x, _y); \
+        if (ring_cap > 0 && _y + 16 > ring_cap) R |= FN(C, kv_pitch, kv_rows, kv_x, _y - ring_cap); \
+    } \
+}
+#define MGX_LOAD_K(SL) if (sg >= 8) MGX_LOAD_TILE(mgx_read_k16, kr, K_cache, SL)
+#define MGX_LOAD_V(SL) if (sg <  8) MGX_LOAD_TILE(mgx_read_v16, vr, V_cache, SL)
+#define MGX_STORE_K(B) if (sg >= 8) intel_sub_group_block_write8(k_slm + (B) * MGX_KT + (sg & 7) * 128, kr);
+#define MGX_STORE_V(B) if (sg <  8) intel_sub_group_block_write8(v_slm + (B) * MGX_VT + (sg & 7) * 128, vr);
+
 inline int mgx_tile_slot(const int J, const int lane, const int k_start, const int k_end, const int ring_cap) {
     const int k_pos = k_start + J * 16 + lane;
     if (k_pos >= k_end) return -1;
@@ -6381,9 +6406,6 @@ kernel void mg_gqa_prefill_xmx_d128(
     const int m0    = wg_q * 8;
     if (m0 >= M || hk >= H_kv) return;
     const int q_cnt = min(8, M - m0);
-    const ulong kv_tok = (ulong)H_kv * 128ULL;
-    const int vp    = sg & 7;
-    const int vh    = sg >> 3;
     const float qk_scale = attn_scale * MG_LOG2E;
 
     const int pos_first = pos0 + m0;
@@ -6406,28 +6428,11 @@ kernel void mg_gqa_prefill_xmx_d128(
         #undef MGX_LOAD_Q_ROW
     }
 
-    uint4   kr = (uint4)(0u);
-    ushort4 va = (ushort4)(0), vb = (ushort4)(0);
-    const global ushort* kc = K_cache + (size_t)hk * 128ULL + (size_t)sg * 8ULL;
-    const global ushort* vc = V_cache + (size_t)hk * 128ULL + (size_t)vh * 64ULL;
+    uint8 kr = (uint8)(0u), vr = (uint8)(0u);
+    const int kv_pitch = H_kv * 256;
+    const int kv_rows  = (ring_cap > 0) ? min(ring_cap, k_end) : k_end;
+    const int kv_x     = hk * 128 + (sg & 7) * 16;
 
-    #define MGX_LOAD_K(SL) { \
-        if ((SL) >= 0) kr = vload4(0, (const global uint*)(kc + (ulong)(uint)(SL) * kv_tok)); \
-    }
-    #define MGX_LOAD_V(SL) { \
-        const int _nta = sub_group_broadcast((SL), 2 * vp); \
-        const int _ntb = sub_group_broadcast((SL), 2 * vp + 1); \
-        va = (_nta >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_nta * kv_tok) : (ushort4)(0); \
-        vb = (_ntb >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_ntb * kv_tok) : (ushort4)(0); \
-    }
-    #define MGX_STORE_K(B) intel_sub_group_block_write4(k_slm + (B) * MGX_KT + sg * 64, kr);
-    #define MGX_STORE_V(B) { \
-        local uint* _nvs = v_slm + (B) * MGX_VT + vh * 512 + vp * 16; \
-        intel_sub_group_block_write(_nvs +   0, as_uint((ushort2)(va.s0, vb.s0))); \
-        intel_sub_group_block_write(_nvs + 128, as_uint((ushort2)(va.s1, vb.s1))); \
-        intel_sub_group_block_write(_nvs + 256, as_uint((ushort2)(va.s2, vb.s2))); \
-        intel_sub_group_block_write(_nvs + 384, as_uint((ushort2)(va.s3, vb.s3))); \
-    }
     #define MGX_TILE(J, SL, AM) { \
         SL = mgx_tile_slot((J), lane, k_start, k_end, ring_cap); \
         AM = mgx_tile_mask((J), lane, k_start, k_end, pos_first, q_cnt, swa_window); \
@@ -6504,10 +6509,6 @@ kernel void mg_gqa_prefill_xmx_d128(
         MGX_TILE(i + 4, s3, am3);
     }
     #undef MGX_TILE
-    #undef MGX_STORE_V
-    #undef MGX_STORE_K
-    #undef MGX_LOAD_V
-    #undef MGX_LOAD_K
 
     if (hvalid) {
         #define MGX_STORE_ROW(R) if ((R) < q_cnt) { \
@@ -6558,9 +6559,6 @@ kernel void mg_gqa_splitkv_xmx_d128(
     const int m0    = wg_q * 8;
     if (m0 >= M || hk >= H_kv || sp >= n_splits) return;
     const int q_cnt = min(8, M - m0);
-    const ulong kv_tok = (ulong)H_kv * 128ULL;
-    const int vp    = sg & 7;
-    const int vh    = sg >> 3;
     const float qk_scale = attn_scale * MG_LOG2E;
 
     const int pos_first = pos0 + m0;
@@ -6586,28 +6584,11 @@ kernel void mg_gqa_splitkv_xmx_d128(
         #undef MGX_LOAD_Q_ROW
     }
 
-    uint4   kr = (uint4)(0u);
-    ushort4 va = (ushort4)(0), vb = (ushort4)(0);
-    const global ushort* kc = K_cache + (size_t)hk * 128ULL + (size_t)sg * 8ULL;
-    const global ushort* vc = V_cache + (size_t)hk * 128ULL + (size_t)vh * 64ULL;
+    uint8 kr = (uint8)(0u), vr = (uint8)(0u);
+    const int kv_pitch = H_kv * 256;
+    const int kv_rows  = (ring_cap > 0) ? min(ring_cap, k_end) : k_end;
+    const int kv_x     = hk * 128 + (sg & 7) * 16;
 
-    #define MGX_LOAD_K(SL) { \
-        if ((SL) >= 0) kr = vload4(0, (const global uint*)(kc + (ulong)(uint)(SL) * kv_tok)); \
-    }
-    #define MGX_LOAD_V(SL) { \
-        const int _nta = sub_group_broadcast((SL), 2 * vp); \
-        const int _ntb = sub_group_broadcast((SL), 2 * vp + 1); \
-        va = (_nta >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_nta * kv_tok) : (ushort4)(0); \
-        vb = (_ntb >= 0) ? intel_sub_group_block_read_us4(vc + (ulong)(uint)_ntb * kv_tok) : (ushort4)(0); \
-    }
-    #define MGX_STORE_K(B) intel_sub_group_block_write4(k_slm + (B) * MGX_KT + sg * 64, kr);
-    #define MGX_STORE_V(B) { \
-        local uint* _nvs = v_slm + (B) * MGX_VT + vh * 512 + vp * 16; \
-        intel_sub_group_block_write(_nvs +   0, as_uint((ushort2)(va.s0, vb.s0))); \
-        intel_sub_group_block_write(_nvs + 128, as_uint((ushort2)(va.s1, vb.s1))); \
-        intel_sub_group_block_write(_nvs + 256, as_uint((ushort2)(va.s2, vb.s2))); \
-        intel_sub_group_block_write(_nvs + 384, as_uint((ushort2)(va.s3, vb.s3))); \
-    }
     #define MGX_TILE(J, SL, AM) { \
         const int _nt0 = (a0 + (J) * n_splits) << 4; \
         SL = mgx_tile_slot(0, lane, _nt0, k_end, ring_cap); \
@@ -6687,10 +6668,6 @@ kernel void mg_gqa_splitkv_xmx_d128(
         }
     }
     #undef MGX_TILE
-    #undef MGX_STORE_V
-    #undef MGX_STORE_K
-    #undef MGX_LOAD_V
-    #undef MGX_LOAD_K
 
     if (hvalid) {
         // m is kept in the log2 domain here; mg_gqa_splitkv_s2_bf16 expects natural-log units (exp2((m_i - m_g) * log2e)).

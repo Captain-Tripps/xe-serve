@@ -3,6 +3,7 @@
 
 #include <span>
 #include "muse_glimmer_model.hpp"
+#include "muse_q4_strip.hpp"
 #include "muse_dflash_l2_head.hpp"
 #include "muse_swa_dma.hpp"
 #include "env_flag.hpp"
@@ -1786,7 +1787,7 @@ struct MuseGlimmerModel::Impl {
     }
 
     // L2-Strip Dequant-Once helper for FRACTIONAL_Q4 exact QAT INT8 (367 TOPS, M > xmx_m32_max).
-    // Dynamically scales strip size against A_i8 bytes within SKU L2 budget and uses 64x128 mg_dp_gemm_i8_sm for small-M/narrow strips.
+    // muse_q4_strip_columns() picks the strip width that fills whole rounds of work-groups on this GPU.
     void launch_q4_l2strip_bf16(const MuseLinear& lin, void* x, void* y, int M, bool reuse_act) {
         const int K = lin.K;
         const int N = lin.N;
@@ -1794,11 +1795,7 @@ struct MuseGlimmerModel::Impl {
             rt->launch(k_act_quant_i8, (uint32_t)M, 1, 1, 256, 1, 1,
                        x, d_xi8, d_xsc, d_xgsum, M, K);
         }
-        const size_t a_i8_bytes = (size_t)M * (size_t)K;
-        const size_t avail = (q4_l2_target_bytes > a_i8_bytes) ? (q4_l2_target_bytes - a_i8_bytes) : q4_strip_min_bytes;
-        const size_t strip_budget = std::max(q4_strip_min_bytes, std::min(q4_strip_cap_bytes, avail));
-        int strip_n = (int)(strip_budget / (size_t)K);
-        strip_n = std::max(128, (strip_n / 128) * 128);
+        const int strip_n = muse_q4_strip_columns(M, N, K, gpu_xe_cores, q4_strip_cap_bytes);
         const uint32_t gy_dq = (uint32_t)(K / 256);
         for (int nb = 0; nb < N; nb += strip_n) {
             const int nc = std::min(strip_n, N - nb);
@@ -1809,7 +1806,7 @@ struct MuseGlimmerModel::Impl {
                 rt->launch(k_q4_strip_dequant_i8, ceil_div_u32(nc, 64), gy_dq, 1, 64, 1, 1,
                            lin.w_dev, d_q4_strip, nb, nc, K);
             }
-            if (M <= 768 && nc <= 768) {
+            if (muse_q4_strip_small_groups(M, nc, gpu_xe_cores)) {
                 rt->launch(k_dp_gemm_i8_sm, ceil_div_u32(nc, 128), ceil_div_u32(M, 64), 1, 128, 1, 1,
                            d_xi8, d_xsc, d_xgsum, d_q4_strip, lin.sc_dev, lin.off_dev, y, M, nc, K, N, nb);
             } else {
