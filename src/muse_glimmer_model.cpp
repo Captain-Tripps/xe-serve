@@ -5,6 +5,8 @@
 #include "muse_glimmer_model.hpp"
 #include "muse_q4_strip.hpp"
 #include "muse_dflash_l2_head.hpp"
+#include "muse_spec_policy.hpp"
+#include "qwen4_adaptive_k.hpp"
 #include "muse_swa_dma.hpp"
 #include "env_flag.hpp"
 #include "exl3_dense_dec_sk.hpp"
@@ -3558,7 +3560,8 @@ struct MuseGlimmerModel::Impl {
                                std::vector<int32_t>& out_drafts,
                                const SamplingParams* sp, Sampler* sampler,
                                std::vector<std::vector<int>>* out_q_ids,
-                               std::vector<std::vector<float>>* out_q_probs) {
+                               std::vector<std::vector<float>>* out_q_probs,
+                               std::vector<float>* out_conf = nullptr) {
         const int top_k = std::min(df.cfg.selector_top_k, 64);
         const int rank = df.cfg.selector_rank;
         const int V = df.cfg.vocab_size;
@@ -3588,6 +3591,7 @@ struct MuseGlimmerModel::Impl {
         out_drafts.reserve((size_t)k);
         if (out_q_ids) { out_q_ids->clear(); out_q_ids->reserve((size_t)k); }
         if (out_q_probs) { out_q_probs->clear(); out_q_probs->reserve((size_t)k); }
+        if (out_conf) { out_conf->clear(); out_conf->reserve((size_t)k); }
 
         std::vector<float> ph((size_t)rank);
         std::vector<float> row_scores((size_t)top_k);
@@ -3618,6 +3622,8 @@ struct MuseGlimmerModel::Impl {
                 }
                 row_scores[(size_t)c] = unary[(size_t)e * (size_t)top_k + (size_t)c] + dot;
             }
+
+            if (out_conf) out_conf->push_back(top_prob_t1(row_scores.data(), top_k)); // fixed before the draw below
 
             int chosen = 0;
             if (greedy) {
@@ -4472,22 +4478,24 @@ int MuseGlimmerModel::dflash_finish_selector(int anchor_tok, int k,
                                              std::vector<int32_t>& out_drafts,
                                              const SamplingParams* sp, Sampler* sampler,
                                              std::vector<std::vector<int>>* out_q_ids,
-                                             std::vector<std::vector<float>>* out_q_probs) {
+                                             std::vector<std::vector<float>>* out_q_probs,
+                                     std::vector<float>* out_conf) {
     return impl_->dflash_finish_selector(anchor_tok, k, merged_unary, mask_hidden,
-                                         out_drafts, sp, sampler, out_q_ids, out_q_probs);
+                                         out_drafts, sp, sampler, out_q_ids, out_q_probs, out_conf);
 }
 
 int MuseGlimmerModel::dflash_propose(int anchor_tok, int anchor_pos, int k, std::vector<int32_t>& out_drafts,
                                      const SamplingParams* sp, Sampler* sampler,
                                      std::vector<std::vector<int>>* out_q_ids,
-                                     std::vector<std::vector<float>>* out_q_probs) {
+                                     std::vector<std::vector<float>>* out_q_probs,
+                                     std::vector<float>* out_conf) {
     std::vector<MuseGlimmerTopKRow> unary;
     std::vector<uint16_t> sel_h;
     {
         MuseDraftTs ts(rt_, "draft_propose");
         impl_->dflash_propose_shard(anchor_tok, anchor_pos, k, unary, sel_h);
     }
-    return impl_->dflash_finish_selector(anchor_tok, k, unary, sel_h, out_drafts, sp, sampler, out_q_ids, out_q_probs);
+    return impl_->dflash_finish_selector(anchor_tok, k, unary, sel_h, out_drafts, sp, sampler, out_q_ids, out_q_probs, out_conf);
 }
 
 std::string MuseGlimmerModel::dflash_stats() const {
@@ -5210,7 +5218,8 @@ void MuseGlimmerPipeline::dflash_ingest_committed(int pos0, int n_rows, int row_
 int MuseGlimmerPipeline::dflash_propose(int anchor_tok, int anchor_pos, int k, std::vector<int32_t>& out_drafts,
                                         const SamplingParams* sp, Sampler* sampler,
                                         std::vector<std::vector<int>>* out_q_ids,
-                                        std::vector<std::vector<float>>* out_q_probs) {
+                                        std::vector<std::vector<float>>* out_q_probs,
+                                        std::vector<float>* out_conf) {
     if (!has_dflash() || k <= 0) return 0;
     const int k_clamped = std::min(k, std::min(dflash_max_k(), max_seq_len() - anchor_pos - 2));
     if (k_clamped <= 0) return 0;
@@ -5224,23 +5233,34 @@ int MuseGlimmerPipeline::dflash_propose(int anchor_tok, int anchor_pos, int k, s
         std::vector<MuseGlimmerTopKRow> merged((size_t)k_clamped);
         for (int e = 0; e < k_clamped; ++e) merged[(size_t)e] = merge_tp2_topk_row(u0[(size_t)e], u1[(size_t)e]);
         return stages_[0]->dflash_finish_selector(anchor_tok, k_clamped, merged, sel_h0,
-                                                  out_drafts, sp, sampler, out_q_ids, out_q_probs);
+                                                  out_drafts, sp, sampler, out_q_ids, out_q_probs, out_conf);
     }
     return stages_.back()->dflash_propose(anchor_tok, anchor_pos, k_clamped, out_drafts,
-                                          sp, sampler, out_q_ids, out_q_probs);
+                                          sp, sampler, out_q_ids, out_q_probs, out_conf);
 }
 
 MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anchor_pos, int k_cap,
                                                          int emitted_so_far, int max_tokens,
                                                          bool stop_on_eos, const std::set<int>& eos_ids,
                                                          const SamplingParams& sp, Sampler& sampler,
-                                                         SpecAdaptiveBackoff& backoff) {
+                                                         SpecAdaptiveBackoff& backoff,
+                                                         MuseSpecPolicy* policy) {
     MuseSpecStepResult res;
     const bool greedy = !sp.needs_cpu_selection();
     // Penalties with temperature 0 still pick one argmax per row: propose the argmax chain, verify the penalized row.
     const bool sample_drafts = sp.temperature > 0.0f;
     const bool penalized_topk = PenalizedTopK::eligible(sp);
-    const int k_eff = has_dflash() ? backoff.choose_k(std::min(k_cap, dflash_max_k())) : 0;
+
+    // 0. A context copy needs no drafter pass, so it also runs while DFlash-2 cools down.
+    std::vector<int32_t> drafts;
+    if (policy && has_dflash()) {
+        const int cap = std::min({MuseGlimmerModel::kMaxVerify - 1, max_tokens - emitted_so_far - 1,
+                                  max_seq_len() - anchor_pos - 2});
+        policy->propose_copy(cap, drafts);
+        res.copied = !drafts.empty();
+    }
+    const int k_eff = res.copied ? (int)drafts.size()
+                    : has_dflash() ? backoff.choose_k(std::min(k_cap, dflash_max_k())) : 0;
 
     // Cooldown or no drafter -> 1-token serial step (bit-exact!)
     if (k_eff <= 0 || anchor_pos + 2 >= max_seq_len()) {
@@ -5281,12 +5301,24 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
     }
 
     // 1. Propose K drafts via DFlash-2
-    std::vector<int32_t> drafts;
     std::vector<std::vector<int>> q_ids;
     std::vector<std::vector<float>> q_probs;
-    const int k = dflash_propose(anchor_tok, anchor_pos, k_eff, drafts,
-                                 sample_drafts ? &sp : nullptr, sample_drafts ? &sampler : nullptr,
-                                 sample_drafts ? &q_ids : nullptr, sample_drafts ? &q_probs : nullptr);
+    std::vector<float> conf;
+    int k = k_eff;
+    if (res.copied) {
+        if (sample_drafts) { // a draft that is a function of history is a point mass
+            for (int32_t t : drafts) {
+                q_ids.push_back({(int)t});
+                q_probs.push_back({1.0f});
+            }
+        }
+    } else {
+        k = dflash_propose(anchor_tok, anchor_pos, k_eff, drafts,
+                           sample_drafts ? &sp : nullptr, sample_drafts ? &sampler : nullptr,
+                           sample_drafts ? &q_ids : nullptr, sample_drafts ? &q_probs : nullptr,
+                           policy ? &conf : nullptr);
+        if (policy && k > 0) k = policy->verify_len(conf.data(), k);
+    }
     if (!sample_drafts) { // verify_*() ignores q at temperature 0
         q_ids.resize((size_t)std::max(k, 0));
         q_probs.resize((size_t)std::max(k, 0));
@@ -5394,7 +5426,11 @@ MuseSpecStepResult MuseGlimmerPipeline::dflash_spec_step(int anchor_tok, int anc
     }
 
     // 3. History-only backoff update + #189 post-EOS / max_tokens over-commit clamping BEFORE KV/DFlash commit!
-    backoff.on_round(k, n_acc);
+    if (!res.copied) backoff.on_round(k, n_acc);
+    if (policy) {
+        if (res.copied) policy->on_copy_round(k, n_acc);
+        else policy->on_draft_round(conf.data(), k, n_acc);
+    }
     const int n_commit = clamp_spec_accepted_tokens(drafts.data(), n_acc, bonus,
                                                     emitted_so_far, max_tokens, stop_on_eos, eos_ids);
     rollback_kv(anchor_pos + n_commit);

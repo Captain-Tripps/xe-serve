@@ -181,6 +181,7 @@ SUITES = [
     cpp("test_glm5_spec_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_glm5_spec_asan_cpu",
         opt=["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall", "-Wextra", "-Werror"]),
+    cpp("test_muse_spec_policy_cpu"),
     cpp("test_spec_adaptive_backoff_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
     cpp("test_spec_commit_clamp_cpu"),
     cpp("test_spec_eos_contract_cpu", opt=["-O2", "-Wall", "-Wextra", "-Wuninitialized", "-Werror"]),
