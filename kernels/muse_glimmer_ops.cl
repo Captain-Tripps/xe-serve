@@ -6156,6 +6156,168 @@ kernel void mg_bf16_gemm_xmx_bf16(
     }
 }
 
+// 27b. Same product for many rows: one 256 x 128 tile per work-group (8 x 4 sub-groups of 32 x 32), so a weight tile is
+//      read from L2 once per 256 rows instead of once per 32. Every operand arrives by 2D block messages in DPAS layout.
+//      A, B, C must be 64-byte aligned, K % 32 == 0, N % 32 == 0. Bytes of a row do not depend on M.
+// Grid: (ceil(N / 128), ceil(M / 256), 1), Local: (512, 1, 1)
+__attribute__((reqd_work_group_size(512, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_bf16_gemm_xmx_wide_bf16(
+    const global ushort* restrict A,
+    const global ushort* restrict B,
+    global ushort*       restrict C,
+    const int M, const int K, const int N
+) {
+    const int sg = (int)get_sub_group_id();
+    const int m0 = (int)get_group_id(1) * 256 + (sg >> 2) * 32;
+    const int n0 = (int)get_group_id(0) * 128 + (sg & 3) * 32;
+    if (m0 >= M || n0 >= N) return;
+    const int pitch = K * 2;
+
+    float8 c0 = (float8)(0.0f), c1 = c0, c2 = c0, c3 = c0, d0 = c0, d1 = c0, d2 = c0, d3 = c0;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        const mg_ushort64 x = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+            (long)A, pitch - 1, M - 1, pitch - 1, (int2)(k0, m0));
+        uint t[8];
+        #define MGW_STEP(ACC, H, DN) { \
+            intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)B, pitch, N, pitch, (int2)((k0 >> 1) + 8 * (H), n0 + (DN)), t); \
+            const int8 _b = as_int8(vload8(0, t)); \
+            ACC##0 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 0 + 4 * (H)), _b, ACC##0); \
+            ACC##1 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 1 + 4 * (H)), _b, ACC##1); \
+            ACC##2 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 2 + 4 * (H)), _b, ACC##2); \
+            ACC##3 = intel_sub_group_bf16_bf16_matrix_mad_k16(MG_AROW(x, 3 + 4 * (H)), _b, ACC##3); }
+        MGW_STEP(c, 0, 0)
+        MGW_STEP(c, 1, 0)
+        MGW_STEP(d, 0, 16)
+        MGW_STEP(d, 1, 16)
+        #undef MGW_STEP
+    }
+    // Rows and columns outside C are dropped by the 2D write.
+    #define MGW_STORE(V, DM, DN) { ushort _o[8]; vstore8(intel_convert_bfloat168_as_ushort8(V), 0, _o); \
+        intel_sub_group_2d_block_write_16b_8r16x1c((global void*)C, N * 2, M, N * 2, (int2)(n0 + (DN), m0 + (DM)), _o); }
+    MGW_STORE(c0, 0, 0)  MGW_STORE(c1, 8, 0)  MGW_STORE(c2, 16, 0)  MGW_STORE(c3, 24, 0)
+    MGW_STORE(d0, 0, 16) MGW_STORE(d1, 8, 16) MGW_STORE(d2, 16, 16) MGW_STORE(d3, 24, 16)
+    #undef MGW_STORE
+}
+
+// V8x. XMX form of mg_vis_attn_bf16 (256-GRF module): one sub-group owns 16 query rows of one head and walks the 16-token
+//      tiles of its segment. Each tile is read once, by 2D block messages that deliver the DPAS layout, and serves both
+//      8-row halves. No SLM and no barrier: neighbouring sub-groups hit the same tiles in L1.
+//      p is applied in BF16 and l sums the same rounded p, so the weights of a row add up to one.
+// Grid: (ceil(N_p / 128), H, 1), Local: (128, 1, 1)
+#define MGV_READ_K(N) intel_sub_group_2d_block_read_transpose_32b_16r8x1c((global void*)K, pitch, N_p, pitch, (int2)(h * 48 + 8 * (N), t0), t)
+#define MGV_READ_V(N) intel_sub_group_2d_block_read_transform_16b_16r16x1c((global void*)V, pitch, N_p, pitch, (int2)(h * 96 + 16 * (N), t0), t)
+#define MGV_READ_Q(DST, R0, N) { ushort _q[8]; \
+    intel_sub_group_2d_block_read_16b_8r16x1c((global void*)Q, pitch, N_p, pitch, (int2)(h * 96 + 16 * (N), (R0)), _q); \
+    DST = (short8)((short)_q[0], (short)_q[1], (short)_q[2], (short)_q[3], (short)_q[4], (short)_q[5], (short)_q[6], (short)_q[7]); }
+#define MGV_TILE (int8)((int)t[0], (int)t[1], (int)t[2], (int)t[3], (int)t[4], (int)t[5], (int)t[6], (int)t[7])
+
+// Raises the running maximum of 8 rows to cover the scores of this tile. Returns the factor for the older sums.
+inline float8 mgv_raise_max(const float8 sc, float8* m_max) {
+    float8 nm;
+    #define MGV_NM(R) nm.s##R = fmax((*m_max).s##R, sub_group_reduce_max(sc.s##R));
+    MGV_NM(0) MGV_NM(1) MGV_NM(2) MGV_NM(3) MGV_NM(4) MGV_NM(5) MGV_NM(6) MGV_NM(7)
+    #undef MGV_NM
+    const float8 al = select((float8)(1.0f), native_exp2(*m_max - nm), isgreater(nm, *m_max));
+    *m_max = nm;
+    return al;
+}
+inline int mgv_any_above(const float8 sc, const float8 m) {
+    const int8 g = isgreater(sc, m);
+    const int4 a = g.lo | g.hi;
+    const int2 b = a.lo | a.hi;
+    return sub_group_ballot((b.x | b.y) != 0).x != 0u;
+}
+
+__attribute__((reqd_work_group_size(128, 1, 1)))
+__attribute__((intel_reqd_sub_group_size(MG_SG)))
+kernel void mg_vis_attn_xmx_d96_bf16(
+    const global ushort* restrict Q,
+    const global ushort* restrict K,
+    const global ushort* restrict V,
+    const global int*    restrict cu_seqlens,
+    global ushort*       restrict O,
+    const int n_segs, const int N_p, const int H, const int D, const float scale
+) {
+    const int lane = (int)get_sub_group_local_id();
+    const int q0   = ((int)get_group_id(0) * 8 + (int)get_sub_group_id()) * 16;
+    const int h    = (int)get_group_id(1);
+    if (q0 >= N_p || h >= H || D != 96) return;
+    const int pitch = H * 192;
+    const float qk_scale = scale * MG_LOG2E;
+
+    // Segment of the first row; the following rows step forward from there. Lane r holds the bounds of row q0 + r.
+    int lo = 0, hi = n_segs - 1;
+    while (lo < hi) {
+        const int mid = (lo + hi + 1) >> 1;
+        if (cu_seqlens[mid] <= q0) lo = mid;
+        else hi = mid - 1;
+    }
+    const int row = min(q0 + lane, N_p - 1);
+    while (cu_seqlens[lo + 1] <= row) ++lo;
+    const int r_lo = cu_seqlens[lo], r_hi = cu_seqlens[lo + 1];
+    const int all_lo = sub_group_reduce_max(r_lo), all_hi = sub_group_reduce_min(r_hi);
+    const int any_lo = sub_group_reduce_min(r_lo), any_hi = sub_group_reduce_max(r_hi);
+
+    short8 qa0, qa1, qa2, qa3, qa4, qa5, qb0, qb1, qb2, qb3, qb4, qb5;
+    MGV_READ_Q(qa0, q0, 0) MGV_READ_Q(qa1, q0, 1) MGV_READ_Q(qa2, q0, 2) MGV_READ_Q(qa3, q0, 3) MGV_READ_Q(qa4, q0, 4) MGV_READ_Q(qa5, q0, 5)
+    MGV_READ_Q(qb0, q0 + 8, 0) MGV_READ_Q(qb1, q0 + 8, 1) MGV_READ_Q(qb2, q0 + 8, 2) MGV_READ_Q(qb3, q0 + 8, 3) MGV_READ_Q(qb4, q0 + 8, 4) MGV_READ_Q(qb5, q0 + 8, 5)
+
+    float8 oa0 = (float8)(0.0f), oa1 = oa0, oa2 = oa0, oa3 = oa0, oa4 = oa0, oa5 = oa0;
+    float8 ob0 = oa0, ob1 = oa0, ob2 = oa0, ob3 = oa0, ob4 = oa0, ob5 = oa0;
+    float8 la = oa0, lb = oa0, ma = (float8)(-1e29f), mb = ma;
+
+    for (int t0 = any_lo & ~15; t0 < any_hi; t0 += 16) {
+        uint t[8];
+        float8 sa = (float8)(0.0f), sb = (float8)(0.0f);
+        #define MGV_QK(N) { MGV_READ_K(N); const int8 _t = MGV_TILE; \
+            sa = intel_sub_group_bf16_bf16_matrix_mad_k16(qa##N, _t, sa); \
+            sb = intel_sub_group_bf16_bf16_matrix_mad_k16(qb##N, _t, sb); }
+        MGV_QK(0) MGV_QK(1) MGV_QK(2) MGV_QK(3) MGV_QK(4) MGV_QK(5)
+        #undef MGV_QK
+        sa *= qk_scale;
+        sb *= qk_scale;
+        if (t0 < all_lo || t0 + 16 > all_hi) {
+            const int tok = t0 + lane;
+            #define MGV_MASK(S, R, L) if (tok < sub_group_broadcast(r_lo, L) || tok >= sub_group_broadcast(r_hi, L)) S.s##R = -1e30f;
+            MGV_MASK(sa, 0, 0) MGV_MASK(sa, 1, 1) MGV_MASK(sa, 2,  2) MGV_MASK(sa, 3,  3) MGV_MASK(sa, 4,  4) MGV_MASK(sa, 5,  5) MGV_MASK(sa, 6,  6) MGV_MASK(sa, 7,  7)
+            MGV_MASK(sb, 0, 8) MGV_MASK(sb, 1, 9) MGV_MASK(sb, 2, 10) MGV_MASK(sb, 3, 11) MGV_MASK(sb, 4, 12) MGV_MASK(sb, 5, 13) MGV_MASK(sb, 6, 14) MGV_MASK(sb, 7, 15)
+            #undef MGV_MASK
+        }
+        if (mgv_any_above(sa, ma)) {
+            const float8 al = mgv_raise_max(sa, &ma);
+            oa0 *= al; oa1 *= al; oa2 *= al; oa3 *= al; oa4 *= al; oa5 *= al; la *= al;
+        }
+        if (mgv_any_above(sb, mb)) {
+            const float8 al = mgv_raise_max(sb, &mb);
+            ob0 *= al; ob1 *= al; ob2 *= al; ob3 *= al; ob4 *= al; ob5 *= al; lb *= al;
+        }
+        const ushort8 pa = intel_convert_bfloat168_as_ushort8(native_exp2(sa - ma));
+        const ushort8 pb = intel_convert_bfloat168_as_ushort8(native_exp2(sb - mb));
+        la += as_float8(convert_uint8(pa) << 16);
+        lb += as_float8(convert_uint8(pb) << 16);
+        #define MGV_PV(N) { MGV_READ_V(N); const int8 _t = MGV_TILE; \
+            oa##N = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(pa), _t, oa##N); \
+            ob##N = intel_sub_group_bf16_bf16_matrix_mad_k16(as_short8(pb), _t, ob##N); }
+        MGV_PV(0) MGV_PV(1) MGV_PV(2) MGV_PV(3) MGV_PV(4) MGV_PV(5)
+        #undef MGV_PV
+    }
+
+    #define MGV_OUT(X, R) mg_f2bf((X).s##R * _i)
+    #define MGV_STORE(P, L, R, R0) if (q0 + (R0) + (R) < N_p) { \
+        const float _l = sub_group_reduce_add(L.s##R); \
+        const float _i = (_l > 0.0f) ? (1.0f / _l) : 0.0f; \
+        global ushort* _o = O + ((size_t)(q0 + (R0) + (R)) * (size_t)H + (size_t)h) * 96ULL + (size_t)lane; \
+        _o[ 0] = MGV_OUT(P##0, R); _o[16] = MGV_OUT(P##1, R); _o[32] = MGV_OUT(P##2, R); \
+        _o[48] = MGV_OUT(P##3, R); _o[64] = MGV_OUT(P##4, R); _o[80] = MGV_OUT(P##5, R); }
+    MGV_STORE(oa, la, 0, 0) MGV_STORE(oa, la, 1, 0) MGV_STORE(oa, la, 2, 0) MGV_STORE(oa, la, 3, 0)
+    MGV_STORE(oa, la, 4, 0) MGV_STORE(oa, la, 5, 0) MGV_STORE(oa, la, 6, 0) MGV_STORE(oa, la, 7, 0)
+    MGV_STORE(ob, lb, 0, 8) MGV_STORE(ob, lb, 1, 8) MGV_STORE(ob, lb, 2, 8) MGV_STORE(ob, lb, 3, 8)
+    MGV_STORE(ob, lb, 4, 8) MGV_STORE(ob, lb, 5, 8) MGV_STORE(ob, lb, 6, 8) MGV_STORE(ob, lb, 7, 8)
+    #undef MGV_STORE
+    #undef MGV_OUT
+}
+
 // 28. Xe2 XMX DPAS Causal GQA Prefill (D=128, up to 16:1 GQA = all 16 SGs active!, BF16 KV, SWA + Global + Ring).
 //     Double-buffered 16 KiB SLM (1 barrier/tile), split-BF16 P=hi+lo for ~2^-17 PV precision, reverse WG scheduling.
 // Grid: (ceil(M / 8), H_kv, 1), Local: (256, 1, 1)

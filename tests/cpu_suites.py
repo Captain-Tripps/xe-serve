@@ -373,6 +373,7 @@ SUITES = [
 # Suites that are in tests/ but are not run here, each with the reason. A reason that starts with KNOWN FAILING
 # means the suite is broken today and the gap is open; the runner prints those lines on every run.
 EXCLUDED = {
+    "test_muse_vision_attn_gpu": "needs an Intel GPU and compiled kernel modules (Muse vision attention and weight GEMM)",
     "test_muse_prefix_gpu": "needs an Intel GPU, matching kernels and a Muse checkpoint for cold and seeded token traces",
     "test_qwen4_hc_grouped_gpu": "needs an Intel GPU and compiled kernel modules",
     "test_i8_m4_gpu": "needs a GPU and the four-row Qwen4 INT8 kernels",

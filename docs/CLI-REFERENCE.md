@@ -395,6 +395,7 @@ With `--response-token-cache-mb` enabled, a stored response may retain the rende
 | `XE_DSV41_TS_CALL` | DeepSeek-V4.1 profiling: `1` with `XE_SERVE_TS_PROFILE=1` prints GPU busy time, idle gaps and host prologue for each stage call |
 | `XE_SERVE_TS_MBU_GBPS` | With `XE_SERVE_TS_PROFILE=1`, set a positive reference bandwidth in decimal GB/s (`0` default, off). Prints [single-row projection weight bandwidth](EXL3-CONVERSION-GUIDE.md#projection-bandwidth), not hardware traffic counters. |
 | `XE_MG_XMX_VERIFY_ATTN` | Muse Glimmer 1.5 BF16-KV decode and DFlash-2 verify attention (`M = 1..16`): `1` (default) uses the XMX split-KV kernel `mg_gqa_splitkv_xmx_d128`, `0` falls back to the scalar `mg_gqa_splitkv_s1_bf16_m4_d128` kernels |
+| `XE_MUSE_VIS_XMX_ATTN` | Muse Glimmer 1.5 vision attention: `1` (default) uses the XMX kernel `mg_vis_attn_xmx_d96_bf16`, `0` falls back to the scalar `mg_vis_attn_bf16` |
 | `XE_MG_XMX_DRAFT_ATTN` | Muse Glimmer 1.5 DFlash-2 drafter attention over the draft block (`B <= 16`): `1` (default) uses the XMX kernel `mg_dflash_bidir_attn_xmx_d128`, `0` falls back to the scalar `mg_dflash_bidir_attn_slm_s1_d128` |
 | `XE_MG_TS_DRAFT` | With `XE_SERVE_TS_PROFILE=1`, `1` also prints the per-kernel `[TS-PROFILE ...]` table of the Muse Glimmer 1.5 DFlash-2 drafter (`draft_propose`, `draft_ingest`) |
 | `XE_HC_G32` | Qwen4 INT8 group-32 Hyper-Connections (`1` default; set `0` on native Arc B580 to recover `~5%` MTP-K2 decode speed while keeping `ndiff = 0`) |
