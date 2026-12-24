@@ -18,6 +18,7 @@
 #include "host_util.hpp"
 #include "http_server.hpp"
 #include "http_worker_pool.hpp"
+#include "muse_spec_policy.hpp"
 #include "spec_adaptive_backoff.hpp"
 #include "model_residency.hpp"
 #include "structured_speculative.hpp"
@@ -9311,6 +9312,12 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         // 1x B70, INT4: a serial step takes 27.7 ms, a draft + verify round 35.6 ms at K=4 and 36.5 ms at K=15.
         xe2::SpecAdaptiveBackoff backoff(dflash_k >= 4 ? xe2::break_even_backoff_config(dflash_k, 0.35)
                                                        : xe2::SpecAdaptiveBackoff::default_config());
+        std::optional<xe2::MuseSpecPolicy> policy;
+        if (xe2::MuseSpecPolicy::env_enabled()) {
+            policy.emplace(dflash_k);
+            policy->observe(prompt.data(), prompt.size());
+            policy->observe(tok);
+        }
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
             reserve_rows(pos + xe2::MuseGlimmerModel::kMaxVerify + 1);
@@ -9318,7 +9325,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
             const int k_cap = std::min({dflash_k, max_tokens - (int)gen.size() - 1, max_seq - pos - 1});
             xe2::MuseSpecStepResult step = pipe.dflash_spec_step(
                 prev_tok, pos, std::max(0, k_cap), (int)gen.size(), max_tokens,
-                stop_on_eos, eos_ids, sp, sampler, backoff);
+                stop_on_eos, eos_ids, sp, sampler, backoff, policy ? &*policy : nullptr);
+            if (policy) policy->observe(step.emitted.data(), step.emitted.size());
             ++steps;
             if (step.used_draft) {
                 ++spec_rounds;
