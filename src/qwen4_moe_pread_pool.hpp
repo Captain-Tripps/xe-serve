@@ -2,6 +2,7 @@
 // Copyright 2026 xe-serve contributors
 
 #pragma once
+#include "platform_compat.hpp"
 // Blocking pread worker pool of the routed-expert tiers (fallback of the io_uring backend). Pure host code.
 #include "qwen4_moe_iouring_policy.hpp"
 
@@ -94,9 +95,9 @@ public:
 
     struct Bounce {
         void* p = nullptr; size_t cap = 0;
-        ~Bounce() { std::free(p); }
+        ~Bounce() { xe_aligned_free(p); }
         uint8_t* get(size_t n) {
-            if (n > cap) { std::free(p); p = nullptr; if (posix_memalign(&p, kMoeIoAlign, n) != 0) throw std::runtime_error("posix_memalign failed"); cap = n; }
+            if (n > cap) { xe_aligned_free(p); p = nullptr; if (posix_memalign(&p, kMoeIoAlign, n) != 0) throw std::runtime_error("posix_memalign failed"); cap = n; }
             return static_cast<uint8_t*>(p);
         }
     };
@@ -116,7 +117,8 @@ public:
             const ssize_t n = ::pread(j.fd, target + got, j.len - got, (off_t)(j.off + got));
             if (n < 0) {
                 if (errno == EINTR) continue;
-                if (j.direct && errno == EINVAL && j.fd_buf >= 0) { fallback_buf = true; break; }
+                // EFAULT: the kernel could not pin this driver memory for O_DIRECT. A buffered read copies instead.
+                if (j.direct && (errno == EINVAL || errno == EFAULT) && j.fd_buf >= 0) { fallback_buf = true; break; }
                 throw std::runtime_error(std::string("pread failed: ") + std::strerror(errno));
             }
             if (n == 0) break;   // EOF: the aligned superset may run past the end of the last tensor

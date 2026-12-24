@@ -5,11 +5,16 @@
 # Build ALL xe-serve OpenCL kernels for:
 #   - bmg_g21 (Intel Arc Pro B50 / B60 / Arc B580 / B570)
 #   - bmg_g31 (Intel Arc Pro B65 / B70)
+#   - lnl_m (Intel Lunar Lake Xe2-LPG iGPU — Arc 130V / 140V, optional)
+#   - ptl (Intel Panther Lake Xe3-LPG iGPU — Arc B390, optional)
 #   - acm_g10 (Intel Arc A770 / A750 / A580 / A770M — DG2/Xe1, DG2 fork)
 #   - Portable SPIR-V (.spv) fallback for any other Intel Xe GPU
 # Enforces hard 0-spill + exact kernel count gate via .ze_info on the Xe2 targets.
 # With KERNEL_DEVS=...,acm_g10 the DG2 target is built too; GATE_FREE_DEVS and
 # ALLOW_MISSING_KERNELS relax the gates for bring-up (see docs/DG2.md).
+# With --igpu-targets (or KERNEL_DEVS=lnl_m,ptl), native iGPU AOT binaries are
+# built when supported by the host ocloc toolchain (default release pack stays
+# bmg_g21 + bmg_g31 + portable SPIR-V).
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
@@ -248,21 +253,23 @@ TARGETS = [
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
     # 84 = 83 + 1 (exl3_pair_dec_b10_ks2 single-wave qkv + z decode).
     # 86 = 84 + 2 (b8 LM-head rotation and projection with four hoisted sums).
+    # 90 = 88 + 2 (exl3_pair_dec_b10_m16 + exl3_mul1_dense_dec_sk_b10_ha).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     86, False, (
-         "exl3_pair_", "exl3_sh_",
+     90, False, (
+         "exl3_pair_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
      )),
     # L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): decode a 128-multiple column strip of the
     # trellis weights into an L2-resident VNNI scratch once, then run a pure XMX GEMM with a fused H128/svh/bias epilogue.
-    # 35 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
-    #    + INT8 g128 GEMM + INT8 row actq + fused SwiGLU INT8 row actq + INT8 row pure-int32 GEMM + FP16 GEMM
-    #    + INT4 g64 actq + INT4 K=64 DPAS GEMM + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM.
+    # 36 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
+    #    + INT8 g128 GEMM + INT8 row actq + fused SwiGLU INT8 row actq + register-cached fused-layout SwiGLU INT8 row actq
+    #    + INT8 row pure-int32 GEMM + FP16 GEMM + INT4 g64 actq + INT4 K=64 DPAS GEMM
+    #    + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM.
     ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     35, True, None),
+     36, True, None),
     # Mistral 5 / NemoChonk (Nano 95B-A7B & Flash 422B-A24B): Wide Residual, GDP H=3, Shortcut Latent MXFP4 MoE,
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",
@@ -281,10 +288,10 @@ TARGETS = [
     # cooperative 128-GRF SLM FlashDecoding, DFlash-2 grouped conv + bidirectional attn, and 256-GRF Xe2 XMX DPAS prefill.
     ("muse_glimmer_ops", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread",
-     87, True, None),
+     96, True, None),  # 96 = 94 + 2 (mg_vis_attn_xmx_d96_bf16, mg_bf16_gemm_xmx_wide_bf16)
     ("muse_glimmer_ops_decode128", "muse_glimmer_ops.cl",
      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY",
-     75, False, ("mg_",)),
+     79, False, ("mg_",)),
     # 8 = Mistral 5 / NemoChonk Pixtral vision tower helpers (RMSNorm, 2D RoPE, scalar + XMX D128 attention,
     # SwiGLU, add, 2x2 patch merge, GELU-tanh); GEMMs reuse nemochonk_ops' nc_bf16_xmx_gemm_nt. 256-GRF, 0-spill gated.
     ("nemochonk_vision", "nemochonk_vision.cl",
@@ -347,12 +354,60 @@ only = {x.strip() for x in os.environ.get("ONLY_STEMS", "").split(",") if x.stri
 DEVS = [d.strip() for d in os.environ.get("KERNEL_DEVS", "bmg_g21,bmg_g31").split(",") if d.strip()]
 GATE_FREE = {d.strip() for d in os.environ.get("KERNEL_GATE_FREE_DEVS", "").split(",") if d.strip()}
 ALLOW_MISSING = os.environ.get("ALLOW_MISSING_KERNELS", "") not in ("", "0")
+IGPU_DEVS = ("lnl_m", "ptl")
 FORCE = "--force" in sys.argv[1:]
-unknown_args = [a for a in sys.argv[1:] if a != "--force"]
+IGPU_TARGETS = "--igpu-targets" in sys.argv[1:]
+unknown_args = [a for a in sys.argv[1:] if a not in ("--force", "--igpu-targets")]
 if unknown_args:
-    raise SystemExit(f"Unknown build_all.sh argument(s): {unknown_args} (supported: --force)")
+    raise SystemExit(f"Unknown build_all.sh argument(s): {unknown_args} (supported: --force, --igpu-targets)")
+if IGPU_TARGETS:
+    for ig in IGPU_DEVS:
+        if ig not in DEVS:
+            DEVS.append(ig)
 if not DEVS:
     raise SystemExit("KERNEL_DEVS is empty")
+# ocloc device string per target: the A770 family (PCI 0x5690-0x569x) is
+# DG2 G12, not the desktop G10; using the wrong stepping makes
+# zeModuleCreate reject the binary at load time.
+OCLOC_DEV = {"acm_g10": os.environ.get("XE_DG2_OCLOC_DEVICE", "0x5690")}
+
+def probe_ocloc_device(dev: str) -> tuple[bool, str]:
+    ocloc_dev = OCLOC_DEV.get(dev, dev)
+    with tempfile.TemporaryDirectory(prefix=f"ocloc-probe-{dev}-", dir=outdir) as td:
+        probe_cl = Path(td) / "probe.cl"
+        probe_cl.write_text("__kernel void xe_probe(void) {}\n")
+        try:
+            r = subprocess.run(
+                [ocloc_bin, "compile", "-file", str(probe_cl), "-device", ocloc_dev,
+                 "-64", "--format", "zebin", "-output", "probe", "-output_no_suffix",
+                 "-out_dir", td],
+                capture_output=True, text=True, timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return False, str(e)
+        if r.returncode == 0:
+            return True, ""
+        lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
+        errs = [ln for ln in lines if "error" in ln.lower() or "invalid" in ln.lower() or "unknown" in ln.lower()]
+        return False, (errs[0] if errs else (lines[0] if lines else f"rc={r.returncode}"))[:160]
+
+skipped_igpu = []
+if any(d in IGPU_DEVS for d in DEVS):
+    supported_devs = []
+    for dev in DEVS:
+        if dev in IGPU_DEVS:
+            ok, reason = probe_ocloc_device(dev)
+            if not ok:
+                skipped_igpu.append(dev)
+                print(f"  [SKIP] iGPU target '{dev}' unsupported by host ocloc ({reason}); '{dev}' will use portable SPIR-V JIT")
+                continue
+        supported_devs.append(dev)
+    DEVS = supported_devs
+    if not DEVS:
+        raise SystemExit(
+            f"No requested KERNEL_DEVS are supported by host ocloc (skipped: {', '.join(skipped_igpu)}); "
+            "LNL/PTL GPUs can still run via portable SPIR-V JIT."
+        )
 missing = []
 unknown = only - {t[0] for t in TARGETS}
 if unknown:
@@ -656,10 +711,6 @@ def build_job(job):
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
-# ocloc device string per target: the A770 family (PCI 0x5690-0x569x) is
-# DG2 G12, not the desktop G10; using the wrong stepping makes
-# zeModuleCreate reject the binary at load time.
-OCLOC_DEV = {"acm_g10": os.environ.get("XE_DG2_OCLOC_DEVICE", "0x5690")}
 jobs = []
 for stem, cl_file, opts, kernel_count, check_all, dec_prefixes in selected:
     for dev in DEVS:
@@ -748,6 +799,8 @@ print(
 )
 if FORCE:
     print("CACHE: --force used; every selected module/target pair was recompiled and re-gated")
+if skipped_igpu:
+    print(f"SKIPPED iGPU TARGET(S): {', '.join(skipped_igpu)} (unsupported by host ocloc; portable SPIR-V JIT available)")
 if missing:
     print(f"UNPORTED: {len(missing)} module/target pairs failed to compile (see [SKIP] above)")
 INNER_PY

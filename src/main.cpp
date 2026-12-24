@@ -18,6 +18,7 @@
 #include "host_util.hpp"
 #include "http_server.hpp"
 #include "http_worker_pool.hpp"
+#include "muse_spec_policy.hpp"
 #include "spec_adaptive_backoff.hpp"
 #include "model_residency.hpp"
 #include "structured_speculative.hpp"
@@ -69,6 +70,7 @@
 #include "deepseek_v41_model.hpp"
 #include "glm5_next_engine.hpp"
 #include "nemochonk_model.hpp"
+#include "mistral_tool_constraint.hpp"
 #include "nemochonk_slot_policy.hpp"
 #include "nemochonk_vision.hpp"
 #include "nemochonk_vision_request.hpp"
@@ -76,6 +78,7 @@
 #include "muse_batch.hpp"
 #include "muse_glimmer_vision.hpp"
 #include "glm5_spec.hpp"
+#include "lineage_parking.hpp"
 #include "lineage_prefix_cache.hpp"
 #include "sha256.hpp"
 #include "cli_config.hpp"
@@ -3389,6 +3392,7 @@ public:
         xe2::Q4DFlashIngestTracker df_ingest;
         int kv_reserved = 0;
         std::shared_ptr<xe2::Q4PrefixEntry> parked_state;
+        std::chrono::steady_clock::time_point t_parked{};
 
         void record_generated_token() {
             ++completion_tokens;
@@ -3807,8 +3811,18 @@ private:
         }
     }
 
+    struct DflashDraft {
+        int row = 0;
+        int k = 0;
+        int k_prop = 0;
+        int selector_k = 0;
+        std::array<int, xe2::kSwarmMaxDraftK * 64> ids;
+        std::array<float, xe2::kSwarmMaxDraftK * 64> probs;
+    };
+
+    template <bool Enabled = kBatchedDflash, std::enable_if_t<Enabled, int> = 0>
     bool run_dflash_round(std::vector<std::shared_ptr<Job>>& active, const std::vector<size_t>& indices,
-                          std::vector<int>& free_slots) requires kBatchedDflash {
+                          std::vector<int>& free_slots) {
         const int input_slots = (int)indices.size();
         if (input_slots < 1 || input_slots > xe2::kSwarmMaxSlots) return false;
         static const bool force_swarm_m32 = [] {
@@ -3852,8 +3866,10 @@ private:
         }
         const std::span<const size_t> round_indices(participant_storage.data(), participant_count);
         const int slots = (int)round_indices.size();
-        const int drafting_slots = (int)std::count_if(round_indices.begin(), round_indices.end(),
-                                                      [&](size_t i) { return active[i]->dflash != nullptr; });
+        int drafting_slots = 0;
+        for (size_t idx : round_indices) {
+            if (active[idx]->dflash != nullptr) ++drafting_slots;
+        }
         if (!drafting_slots) return false;
 
         const uint64_t rec0 = engine_.graph_records();
@@ -3862,15 +3878,7 @@ private:
         constexpr int max_rows = xe2::kMaxMultiSlotVerifyM;
         constexpr int max_draft_k = xe2::kSwarmMaxDraftK;
         constexpr int max_lanes = xe2::kSwarmMaxSlots;
-        struct Draft {
-            int row = 0;
-            int k = 0;
-            int k_prop = 0;
-            int selector_k = 0;
-            std::array<int, max_draft_k * 64> ids;
-            std::array<float, max_draft_k * 64> probs;
-        };
-        std::array<Draft, max_lanes> drafts;
+        std::array<DflashDraft, max_lanes> drafts;
         std::array<int, max_rows> slot_ids{}, tokens{}, positions{}, next{};
         std::array<int, max_rows * 64> topk_ids{};
         std::array<float, max_rows * 64> topk_vals{};
@@ -5068,6 +5076,7 @@ private:
                     continue;
                 }
                 j->finish_reason = "stop";
+                queue_stats_->note_unparked();
                 j->parked_state.reset();
                 slot_live_[(size_t)j->slot_id].invalidate();
                 try {
@@ -5080,9 +5089,12 @@ private:
             if (active.empty() && uploads.empty() && !parked_.empty()) {
                 auto j = parked_.front();
                 parked_.erase(parked_.begin());
+                queue_stats_->note_unparked();
                 try {
                     restore_parked_decoder(j);
                     active.push_back(j);
+                    std::fprintf(stderr, "[KV-POOL] resumed the request on slot %d at %d tokens after %.1f s\n", j->slot_id, j->cur_pos,
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - j->t_parked).count());
                 } catch (...) {
                     j->parked_state.reset();
                     slot_live_[(size_t)j->slot_id].invalidate();
@@ -5106,8 +5118,17 @@ private:
                     throw std::runtime_error("Unified KV pool: single-slot growth exceeds usable capacity");
                 if (victim != active.size()) {
                     auto j = active[victim];
-                    if (park_decoder(j)) parked_.push_back(j);
+                    const bool parked = park_decoder(j);
                     active.erase(active.begin() + (ptrdiff_t)victim);
+                    if (parked) {
+                        // Say so: the request stops producing tokens until the others are done, and nothing else showed why.
+                        j->t_parked = std::chrono::steady_clock::now();
+                        parked_.push_back(j);
+                        queue_stats_->note_parked();
+                        std::fprintf(stderr, "[KV-POOL] parked the request on slot %d at %d tokens: the pool has no room for the "
+                                             "growth of every running request; it resumes once the other %zu running request%s done\n",
+                                     j->slot_id, j->cur_pos, active.size(), active.size() == 1 ? " is" : "s are");
+                    }
                     continue;
                 }
             }
@@ -7977,7 +7998,9 @@ using Dsv41SlotPool = xe2::Dsv41SlotPool<xe2::DeepseekV41Pipeline>;
 
 using NcLineageCache = xe2::LineagePrefixCache<xe2::NemoChonkPipeline::PrefixSnap>;
 using NcVisionRequest = xe2::ncv::VisionRequest<xe2::NemoChonkEmbedSpan>;
-using MuseLineageCache = xe2::LineagePrefixCache<xe2::MuseGlimmerPipeline::PrefixSnap>;
+using MuseSnapPtr = std::shared_ptr<const xe2::MuseGlimmerPipeline::PrefixSnap>;
+using MuseLineageCache = xe2::LineagePrefixCache<MuseSnapPtr>;
+using MuseParkingLot = xe2::LineageParkingLot<MuseSnapPtr, xe2::MuseGlimmerModel::GlobalKvRows>;
 
 // Several NemoChonk requests on one engine (--max-concurrent N): every request gets a slot with its own KV, recurrent and
 // MTP state and its own prefix cache. Requests that write at the same time compute their next tokens in one shared step;
@@ -8322,7 +8345,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                                  NcLineageCache* prefix_cache = nullptr,
                                  int system_prefix_tokens = 0,
                                  int think_open_id = -1,
-                                 NemoChonkSlotPool::Turn* turn = nullptr) {
+                                 NemoChonkSlotPool::Turn* turn = nullptr,
+                                 xe2::MistralToolConstraint* tools = nullptr) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     // Prefix-cache identity: the prompt, or (multimodal) the prompt with [IMG] ids replaced by content-hash ids.
@@ -8334,12 +8358,15 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     if (n_prompt < 1 || n_prompt >= max_seq) {
         throw std::runtime_error("nemochonk: prompt must be 1.." + std::to_string(max_seq - 1) + " tokens");
     }
-    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
-    const bool want_logits = do_sample || !dump_logits_path.empty();
+    // A forced choice can start inside a call. Even greedy MTP uses the row-by-row
+    // verifier for tools so its argmax is taken after masking.
+    bool tool_tail = tools && tools->active();
     const bool df = pipe.has_dflash();
-    const bool spec_on = (mtp_k > 0) && (df || pipe.has_mtp()) &&
+    const bool spec_on = !(tools && df) && (mtp_k > 0) && (df || pipe.has_mtp()) &&
                          xe2::glm5_spec_request_ok(io.structured != nullptr, (bool)io.thinking_budget, sp.reports_logprobs());
     const bool want_mtp = spec_on && !df;
+    const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr || (tools && want_mtp);
+    const bool want_logits = do_sample || tool_tail || !dump_logits_path.empty();
     xe2::Glm5SpecPlan plan;
     plan.mode = xe2::Glm5SoloMode::Off;
     plan.solo_k = 0;
@@ -8446,10 +8473,14 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         prefix_cache->record_checkpoint(ckey, want_mtp, sb, std::move(snap));
     }
     const int first_argmax = tok;
-    tok = budgeted_token(io, [&] {
-        return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
-                         : tok;
-    });
+    auto pick_target = [&](int argmax) {
+        return budgeted_token(io, [&] {
+            if (!do_sample && !tool_tail) return argmax;
+            if (tools && tools->active()) tools->mask(logits.data(), vocab, eos_ids);
+            return xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids);
+        });
+    };
+    tok = pick_target(first_argmax);
     const double prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!dump_logits_path.empty()) {
         std::ofstream ofs(dump_logits_path, std::ios::binary);
@@ -8465,7 +8496,17 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
     std::vector<int> gen{tok};
     std::vector<int> kv_tokens(ckey.begin(), ckey.end());
     bool hit_eos = false;
-    emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
+    int preaccepted = 0, tool_drafts = 0, tool_kept = 0, tool_full = 0;
+    auto emit_selected = [&](int token, const xe2::TokenLogprobInfo* info) {
+        const bool eos = is_eos(token);
+        if (tools && !eos) {
+            if (preaccepted) --preaccepted;
+            else tools->accept(token);
+            tool_tail |= tools->active();
+        }
+        emit_token_if_cb(io, token, hit_eos, eos, stop_on_eos, info);
+    };
+    emit_selected(tok, sampler.logprobs(sp));
     int pos = n_prompt;
     auto t1 = std::chrono::steady_clock::now();
     int steps = 0;
@@ -8480,15 +8521,31 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         if (!gpu_topk_eligible || row.count <= 0) return false;
         return xe2::nc_row_certified(row, sp.min_p, sp.temperature, sp.top_k);
     };
+    auto certify_target = [&](xe2::NemoChonkTopKRow& row) {
+        // The proposal must retain exactly the distribution it was drawn from.
+        // Only filter target candidates. Re-certify using the original tail
+        // bound since a veto of the peak can lower the Min-P threshold.
+        if (tools && tools->active()) {
+            row.count = tools->filter_candidates(row.val, row.idx, row.count, vocab, eos_ids);
+        }
+        return topk_row_is_exact(row);
+    };
     const bool share_min_p = gpu_topk_eligible && sp.top_k == 0 && sp.min_p > 0.0f &&
                              pipe.num_stages() == 1 && xe2::env_flag_on("XE_NC_SHARED_MIN_P");
-    const bool gpu_nucleus = do_sample && !io.structured && !io.thinking_budget &&
+    // Unmasked nucleus masses do not certify a masked distribution.
+    const bool gpu_nucleus = do_sample && !io.structured && !io.thinking_budget && !(tools && want_mtp) &&
                              xe2::Sampler::nucleus_from_topk_ok(sp) && sp.min_p == 0.0f;
-    const bool shares_steps = turn && (gpu_topk_eligible ? (bounded_k || share_min_p)
-                                                         : (gpu_nucleus || (!do_sample && !io.thinking_budget)));
+    bool shares_steps = turn && !tool_tail && (gpu_topk_eligible ? (bounded_k || share_min_p)
+                                                               : (gpu_nucleus || (!do_sample && !io.thinking_budget)));
     if (shares_steps) turn->start_writing();
     bool shared_round = false;  // this round computes its token together with other requests
     auto start_round = [&] {
+        // A shared step can discard the full logits once its unmasked top-k is
+        // certified. Hold our own slot during verification, retaining MTP.
+        if (tool_tail && shares_steps) {
+            turn->stop_writing();
+            shares_steps = shared_round = false;
+        }
         if (shares_steps) shared_round = !turn->alone();
         else if (turn) turn->yield();
     };
@@ -8681,12 +8738,44 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
         cfg.vocab = vocab;
         cfg.greedy = !do_sample;
         cfg.eos = stop_on_eos ? &eos_ids : nullptr;
+        // A verified [TOOL_CALLS] ends the span as its bonus. Do not select any unmasked
+        // tokens past it, even when it is the first accepted draft of a shared step.
+        std::set<int> verify_stops;
+        if (tools) {
+            if (stop_on_eos) verify_stops = eos_ids;
+            verify_stops.insert(tools->opener());
+            cfg.eos = &verify_stops;
+        }
         cfg.abort = [&]() {  // once per round, between whole engine calls
             start_round();
             return io.should_abort();
         };
-        auto pick = [&](const float* row) { return sampler.sample_one(row, vocab, sp); };
-        auto emit = [&](int t, bool& hit) { emit_token_if_cb(io, t, hit, is_eos(t), stop_on_eos, nullptr); };
+        std::vector<float> masked;
+        auto masked_row = [&](const float* row) -> const float* {
+            if (!tools || !tools->active()) return row;
+            masked.assign(row, row + vocab);
+            tools->mask(masked.data(), vocab, eos_ids);
+            ++tool_full;
+            return masked.data();
+        };
+        // Only accepted drafts advance the grammar ahead of emit. A rejected
+        // proposal never touches it. The replacement or bonus advances at emit.
+        auto verify_tool = [&](int id, bool ok) {
+            if (tools && tools->active()) {
+                ++tool_drafts;
+                if (ok && !verify_stops.contains(id)) {
+                    tools->accept(id);
+                    ++preaccepted;
+                    ++tool_kept;
+                }
+            }
+            return ok;
+        };
+        auto pick = [&](const float* row) { return sampler.sample_one(masked_row(row), vocab, sp); };
+        auto emit = [&](int t, bool& stop) {
+            emit_selected(t, nullptr);
+            stop = hit_eos;
+        };
         // Zero-full-vocab-D2H multi-row GPU argmax for greedy MTP verify (32 bytes D2H vs 4.2 MiB!)
         cfg.forward_argmax_rows = [&](const std::vector<int32_t>& t, int at, std::vector<int>& out_toks) {
             if (shared_pos == at) {
@@ -8703,11 +8792,11 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             out_acc = 0;
             for (int d = 0; d < k; ++d) {
                 int repl = 0;
-                if (!accept(d, repl)) {
+                if (!verify_tool(drafts[d], accept(d, repl))) {
                     out_bonus = repl;
                     return;
                 }
-                if (stop_on_eos && eos_ids.count(drafts[d])) {
+                if (cfg.eos && cfg.eos->count(drafts[d])) {
                     out_bonus = drafts[d];
                     return;
                 }
@@ -8743,12 +8832,12 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                     pipe.forward_topk(t, at, false, rows);
                     kv_tokens.resize((size_t)at);
                     for (int32_t id : t) kv_tokens.push_back((int)id);
-                    if (!rows.empty() && topk_row_is_exact(rows[0])) {
+                    if (!rows.empty() && certify_target(rows[0])) {
                         return sampler.sample_from_topk(rows[0].val, rows[0].idx, rows[0].count, sp);
                     }
                     std::vector<float> full_row;
                     pipe.read_last_logits_row(0, full_row);
-                    return sampler.sample_one(full_row.data(), vocab, sp);
+                    return pick(full_row.data());
                 };
                 cfg.verify_dist_fast = [&](const std::vector<int32_t>& t, int at, const int* drafts, int k,
                                            const std::vector<std::vector<int>>& q_ids,
@@ -8767,7 +8856,7 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                     std::vector<float> full_row;
                     verify_rows(drafts, k, out_acc, out_bonus, [&](int d, int& repl) {
                         bool ok = false;
-                        if (topk_row_is_exact(rows[(size_t)d])) {
+                        if (certify_target(rows[(size_t)d])) {
                             ok = sampler.verify_draft_token_dist_topk(
                                 rows[(size_t)d].val, rows[(size_t)d].idx, rows[(size_t)d].count,
                                 drafts[d], q_ids[(size_t)d].data(), q_probs[(size_t)d].data(),
@@ -8777,18 +8866,18 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
                             else pipe.read_last_logits_row(d, full_row);
                             if (full_row.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
                             ok = sampler.verify_draft_token_dist(
-                                full_row.data(), vocab, drafts[d], q_ids[(size_t)d].data(),
+                                masked_row(full_row.data()), vocab, drafts[d], q_ids[(size_t)d].data(),
                                 q_probs[(size_t)d].data(), (int)q_ids[(size_t)d].size(), sp, repl);
                         }
                         return ok;
                     }, [&] {
-                        if (topk_row_is_exact(rows[(size_t)k])) {
+                        if (certify_target(rows[(size_t)k])) {
                             return sampler.sample_from_topk(rows[(size_t)k].val, rows[(size_t)k].idx, rows[(size_t)k].count, sp);
                         }
                         if (from_shared) full_row.swap(step_output.full[(size_t)k]);
                         else pipe.read_last_logits_row(k, full_row);
                         if (full_row.size() != (size_t)vocab) throw std::logic_error("missing shared target logits");
-                        return sampler.sample_one(full_row.data(), vocab, sp);
+                        return pick(full_row.data());
                     });
                 };
             } else if (gpu_nucleus) {
@@ -8866,7 +8955,8 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             }
             cfg.verify_dist = [&](const float* row, int draft_tok, const int* q_ids, const float* q_probs,
                                   int n_q, int& repl) {
-                return sampler.verify_draft_token_dist(row, vocab, draft_tok, q_ids, q_probs, n_q, sp, repl);
+                return verify_tool(draft_tok, sampler.verify_draft_token_dist(
+                    masked_row(row), vocab, draft_tok, q_ids, q_probs, n_q, sp, repl));
             };
         }
         if (df) {
@@ -8908,7 +8998,12 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             start_round();
             if (io.should_abort()) { hit_eos = true; break; }
             const int prev = tok;
-            if (shared_round) {
+            if (tool_tail) {
+                // Reacquire the slot through yield() above before reading full target logits.
+                pipe.forward({(int32_t)tok}, pos, &logits);
+                kv_tokens.push_back(prev);
+                tok = pick_target(-1);
+            } else if (shared_round) {
                 tok = shared_token({(int32_t)tok}, pos);
                 kv_tokens.push_back(prev);
             } else if (gpu_topk_eligible) {
@@ -8927,24 +9022,24 @@ static int run_nemochonk_session(xe2::NemoChonkPipeline& pipe,
             } else {
                 tok = pipe.forward({(int32_t)tok}, pos, do_sample ? &logits : nullptr);
                 kv_tokens.push_back(prev);
-                tok = budgeted_token(io, [&] {
-                    return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
-                                     : tok;
-                });
+                tok = pick_target(tok);
             }
             ++pos;
             ++steps;
             gen.push_back(tok);
-            emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
+            emit_selected(tok, sampler.logprobs(sp));
         }
     }
     if (shares_steps) turn->stop_writing();
     if (turn && xe2::env_flag_on("XE_NC_STEP_STATS")) {
+        if (tools) std::fprintf(stderr, "[nc-tool] checked=%d accepted=%d full=%d\n", tool_drafts, tool_kept, tool_full);
         std::fprintf(stderr, "[nc-step] top_k=%d min_p=%.5f shared=%d drafts=%d full=%d tokens=%zu\n",
                      sp.top_k, sp.min_p, step_output.shared, step_output.draft_rows, step_output.fallbacks, gen.size());
     }
     if (prefix_cache && prefix_cache->enabled() && !io.should_abort()) {
-        prefix_cache->set_live(std::move(kv_tokens), want_mtp);
+        // Keep the MTP-ready prompt checkpoints. A tool turn may have hit
+        // draft backoff or ended in a partially emitted verify block.
+        prefix_cache->set_live(std::move(kv_tokens), want_mtp && !tool_tail);
         cache_committed = true;
     }
     const double dec_ms = xe2::core::xe_ms_since(t1);
@@ -9050,7 +9145,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
                                     int system_prefix_tokens = 0,
                                     int think_open_id = -1,
                                     const xe2::MuseGlimmerVisionContext* vision = nullptr,
-                                    const std::vector<int>* vision_cache_key = nullptr) {
+                                    const std::vector<int>* vision_cache_key = nullptr,
+                                    MuseParkingLot* parking = nullptr) {
     SessionIO io = with_session_guard(io_in, sp, std::chrono::steady_clock::now());
     auto is_eos = [&](int tid) { return eos_ids.count(tid) > 0; };
     const int vocab = pipe.config().vocab_size;
@@ -9071,12 +9167,15 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         prefix_cache = nullptr;
         pipe.reset();
     }
+    if (parking && !(prefix_cache && prefix_cache->enabled())) { // nothing below would save the rows it overwrites
+        parking->clear();
+        parking = nullptr;
+    }
     const bool do_sample = sp.needs_cpu_selection() || io.structured != nullptr;
     const bool want_logits = do_sample || !dump_logits_path.empty();
     const bool spec_on = (dflash_k > 0) && pipe.has_dflash() &&
                          !io.structured && !io.thinking_budget &&
-                         !sp.reports_logprobs() && !sp.has_penalties() &&
-                         sp.suppressed_token_id < 0;
+                         !sp.reports_logprobs() && sp.suppressed_token_id < 0;
 
     xe2::Sampler sampler(sp, prompt);
     std::vector<float> logits;
@@ -9096,7 +9195,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     } cache_guard{prefix_cache, &cache_committed};
 
     if (prefix_cache && prefix_cache->enabled()) {
-        xe2::MuseGlimmerPipeline::PrefixSnap snap;
+        if (parking) parking->select(*prefix_cache, cache_key, spec_on);
+        MuseSnapPtr snap;
         auto m = prefix_cache->match_and_prepare(cache_key, spec_on, &snap);
         cached_tokens = m.matched_len;
         miss_pos = m.miss_pos;
@@ -9104,13 +9204,23 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         if (m.kind == MuseLineageCache::MatchKind::Live) {
             pc_res = PrefixCacheResult::Live;
         } else if (m.kind == MuseLineageCache::MatchKind::Snapshot) {
-            pipe.restore_prefix_snapshot(snap);
+            pipe.restore_prefix_snapshot(*snap);
             pc_res = PrefixCacheResult::Snapshot;
         } else {
             pipe.reset_kv();
         }
         if (io.cache_read_tokens) io.cache_read_tokens->store(cached_tokens, std::memory_order_release);
     }
+
+    // Global-KV rows this request may write so far; a verify block reaches at most kMaxVerify rows past `pos`.
+    int writable = cached_tokens;
+    auto reserve_rows = [&](int end) {
+        if (!parking || end <= writable) return;
+        const int to = std::min(max_seq, end + 1024);
+        parking->before_write(*prefix_cache, writable, to);
+        writable = to;
+    };
+    reserve_rows(n_prompt + xe2::MuseGlimmerModel::kMaxVerify);
 
     const std::vector<int32_t> p32(prompt.begin(), prompt.end());
     // Empty without a probe (CLI): prefill_from then neither polls nor paces the queue between chunks.
@@ -9126,8 +9236,8 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         const int rc = pipe.prefill_from(sub, cur_pos, prefill_chunk, nullptr, spec_on, abort_cb, /*skip_output=*/true,
                                          has_vision ? vision : nullptr);
         if (rc < 0 && io.should_abort()) return false;
-        auto snap = pipe.capture_prefix_snapshot();
-        const uint64_t sb = snap.bytes();
+        auto snap = std::make_shared<const xe2::MuseGlimmerPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
+        const uint64_t sb = snap->bytes();
         prefix_cache->record_checkpoint(std::vector<int>(cache_key.begin(), cache_key.begin() + target_pos),
                                         spec_on, sb, std::move(snap));
         cur_pos = target_pos;
@@ -9147,11 +9257,6 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     if (tok < 0 && io.should_abort()) {
         prefill_aborted(io, cur_pos, n_prompt, t0, cached_tokens);
         return 0;
-    }
-    if (bp.capture_prompt_end) {
-        auto snap = pipe.capture_prefix_snapshot();
-        const uint64_t sb = snap.bytes();
-        prefix_cache->record_checkpoint(cache_key, spec_on, sb, std::move(snap));
     }
     tok = budgeted_token(io, [&] {
         return do_sample ? xe2::sample_structured_target(sampler, logits.data(), vocab, sp, io.structured, eos_ids)
@@ -9175,6 +9280,13 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     emit_token_if_cb(io, tok, hit_eos, is_eos(tok), stop_on_eos, sampler.logprobs(sp));
     int pos = n_prompt;
     auto t1 = std::chrono::steady_clock::now();
+    // The first token is out: the client does not wait for the checkpoint copy.
+    if (bp.capture_prompt_end) {
+        auto snap = std::make_shared<const xe2::MuseGlimmerPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
+        const uint64_t sb = snap->bytes();
+        prefix_cache->record_checkpoint(cache_key, spec_on, sb, std::move(snap));
+    }
+    if (parking) parking->settle(*prefix_cache);
     int steps = 0;
     int spec_drafted = 0, spec_accepted = 0, spec_rounds = 0;
 
@@ -9197,20 +9309,24 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
     };
 
     if (spec_on) {
-        xe2::SpecBackoffConfig bcfg = xe2::SpecAdaptiveBackoff::default_config();
-        if (dflash_k >= 4) {
-            // Muse Glimmer DFlash-2 blocks (K=4..15): even 1 accepted draft (2.0 tok/step) beats serial.
-            bcfg.collapse_rate = 0.04;
-            bcfg.recover_rate = 0.065;
+        // 1x B70, INT4: a serial step takes 27.7 ms, a draft + verify round 35.6 ms at K=4 and 36.5 ms at K=15.
+        xe2::SpecAdaptiveBackoff backoff(dflash_k >= 4 ? xe2::break_even_backoff_config(dflash_k, 0.35)
+                                                       : xe2::SpecAdaptiveBackoff::default_config());
+        std::optional<xe2::MuseSpecPolicy> policy;
+        if (xe2::MuseSpecPolicy::env_enabled()) {
+            policy.emplace(dflash_k);
+            policy->observe(prompt.data(), prompt.size());
+            policy->observe(tok);
         }
-        xe2::SpecAdaptiveBackoff backoff(bcfg);
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
+            reserve_rows(pos + xe2::MuseGlimmerModel::kMaxVerify + 1);
             const int prev_tok = tok;
             const int k_cap = std::min({dflash_k, max_tokens - (int)gen.size() - 1, max_seq - pos - 1});
             xe2::MuseSpecStepResult step = pipe.dflash_spec_step(
                 prev_tok, pos, std::max(0, k_cap), (int)gen.size(), max_tokens,
-                stop_on_eos, eos_ids, sp, sampler, backoff);
+                stop_on_eos, eos_ids, sp, sampler, backoff, policy ? &*policy : nullptr);
+            if (policy) policy->observe(step.emitted.data(), step.emitted.size());
             ++steps;
             if (step.used_draft) {
                 ++spec_rounds;
@@ -9236,6 +9352,7 @@ static int run_muse_glimmer_session(xe2::MuseGlimmerPipeline& pipe,
         std::vector<xe2::MuseGlimmerTopKRow> tk_rows;
         while (!hit_eos && (int)gen.size() < max_tokens && pos < max_seq) {
             if (io.should_abort()) { hit_eos = true; break; }
+            reserve_rows(pos + xe2::MuseGlimmerModel::kMaxVerify + 1);
             const int prev = tok;
             if (gpu_topk_eligible) {
                 pipe.forward_topk({(int32_t)tok}, pos, false, tk_rows);
@@ -10108,7 +10225,8 @@ static void print_usage() {
         "  --moe-kv-lend 0|1             Qwen4 MoE only, with --moe-cache-slots and --kv-unified: lend unmapped unified-KV pages to extra\n"
         "                                expert slots while contexts are short, and take them back (drain, evict, unmap) before KV needs them.\n"
         "                                A reserve of 1/16 of the pool is never lent. Extra slots go to the largest residency class. Bit-exact. Env: XE_MOE_KV_LEND.\n"
-        "  --moe-hot-profile PATH        Qwen4 MoE only, with --moe-cache-slots: persistent hot-expert ranking (XEH1, CRC32C, bound to the model\n"
+        "  --moe-hot-profile PATH        Persistent hot-expert profile for Qwen4 MoE (needs --moe-cache-slots), DeepSeek-V4.1, GLM-5.3 and\n"
+        "                                NemoChonk; any other model type is refused. Qwen4 MoE: XEH1 ranking (CRC32C, bound to the model\n"
         "                                and layer range; a mismatch fails closed). Fills VRAM slots hottest-first at start, pre-stages the next\n"
         "                                ranks into tier-2 host RAM, saves atomically on shutdown and every 300 s. Env: XE_MOE_HOT_PROFILE.\n"
         "  --ngram-table PATH            Qwen4 MoE only: host PLE N-gram table path (XE4NGR1: ngram_int8_row128.bin or ngram_lm4_row128.bin;\n"
@@ -10211,13 +10329,7 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
 
     auto make_hw = [&]() -> HardwareState {
         HardwareState hw;
-        hw.devices = detected;
-        hw.gpus = detected.empty() ? 1 : (int)detected.size();
-        if (!detected.empty()) {
-            uint64_t min_vram = detected.front().vram_bytes;
-            for (const auto& d : detected) min_vram = std::min(min_vram, d.vram_bytes);
-            hw.per_gpu_vram_gb = (double)min_vram / 1073741824.0;
-        }
+        set_detected_gpus(hw, detected);
         const HostRam ram = probe_host_ram_gb();
         hw.host_ram_gb = ram.total_gb;
         hw.host_ram_avail_gb = ram.avail_gb;
@@ -10373,7 +10485,8 @@ static std::vector<MainTopologyDevice> discover_topology_devices() {
             d.topo.vram_bytes = vram;
             d.topo.bandwidth_gbps = xe2::gpu_bandwidth_gbps(props.deviceId);
             d.device_id = props.deviceId;
-            d.arch_tag = xe2::doctor::battlemage_arch(props.deviceId);
+            d.arch_tag = xe2::battlemage_arch(props.deviceId);
+            if (d.arch_tag.empty()) d.arch_tag = xe2::integrated_xe_arch(props.deviceId);
             if (d.arch_tag.empty()) d.arch_tag = "spirv-jit";
             out.push_back(d);
             handles.push_back(dev);
@@ -10415,11 +10528,21 @@ static std::vector<xe2::TopologyGpu> topology_public_devices(const std::vector<M
 
 static std::vector<xe2::TopologyGpu> topology_battlemage_preferred_devices(const std::vector<MainTopologyDevice>& devices) {
     bool has_bmg = false;
-    for (const auto& d : devices) has_bmg = has_bmg || !xe2::doctor::battlemage_arch(d.device_id).empty();
+    bool has_xe_igpu = false;
+    for (const auto& d : devices) {
+        has_bmg = has_bmg || !xe2::battlemage_arch(d.device_id).empty();
+        has_xe_igpu = has_xe_igpu || !xe2::integrated_xe_arch(d.device_id).empty();
+    }
     std::vector<xe2::TopologyGpu> out;
     out.reserve(devices.size());
     for (const auto& d : devices) {
-        if (!has_bmg || !xe2::doctor::battlemage_arch(d.device_id).empty()) out.push_back(d.topo);
+        if (has_bmg) {
+            if (!xe2::battlemage_arch(d.device_id).empty()) out.push_back(d.topo);
+        } else if (has_xe_igpu) {
+            if (!xe2::integrated_xe_arch(d.device_id).empty()) out.push_back(d.topo);
+        } else {
+            out.push_back(d.topo);
+        }
     }
     return out;
 }
@@ -10853,7 +10976,10 @@ static int run_main(int argc, char** original_argv) {
         else if (a == "--log-requests") log_requests = true;
         else if (a == "--suffix-draft") suffix_k = parse_int(a, next_val(a, i));
         else if (a == "--dspark") { dspark_k = parse_int(a, next_val(a, i)); dspark_set = true; }
-        else if (a == "--dflash2") dflash2_dir = next_val(a, i);
+        else { goto cli_arg_group_2; }
+        continue;
+        cli_arg_group_2:
+        if (a == "--dflash2") dflash2_dir = next_val(a, i);
         else if (a == "--dflash2-lmhead") dflash2_lmhead_path = next_val(a, i);
         else if (a == "--dflash" || a == "--dflash-model") {
             want_dflash = true;
@@ -10931,7 +11057,10 @@ static int run_main(int argc, char** original_argv) {
         }
         else if (a == "--system") system_text = next_val(a, i);
         else if (a == "--bf16-hc") setenv("XE_BF16_HC", "1", 1);
-        else if (a == "--bf16-head") { setenv("XE_BF16_LMH", "1", 1); setenv("XE_BF16_HC", "1", 1); }
+        else { goto cli_arg_group_3; }
+        continue;
+        cli_arg_group_3:
+        if (a == "--bf16-head") { setenv("XE_BF16_LMH", "1", 1); setenv("XE_BF16_HC", "1", 1); }
         else if (a == "--no-bf16-hc") unsetenv("XE_BF16_HC");
         else if (a == "--bf16-lmh" || a == "--no-int8-lm-head") { setenv("XE_BF16_LMH", "1", 1); unsetenv("XE_INT8_LMH"); }
         else if (a == "--no-bf16-lmh") unsetenv("XE_BF16_LMH");
@@ -11003,7 +11132,10 @@ static int run_main(int argc, char** original_argv) {
             }
             cli_effort_medium = (k == "medium");
         }
-        else if (a == "--dump-logits") dump_logits_path = next_val(a, i);
+        else { goto cli_arg_group_4; }
+        continue;
+        cli_arg_group_4:
+        if (a == "--dump-logits") dump_logits_path = next_val(a, i);
         else if (a == "--dump-eats64") dump_eats64_path = next_val(a, i);
         else if (a == "--eval-seq-logits") {
             eval_seq_in = next_val(a, i);
@@ -11604,12 +11736,15 @@ static int run_main(int argc, char** original_argv) {
                              "(rebuild with kernels/build_all.sh or install a kernel pack that ships it)\n",
                      kernel_dir.c_str());
     }
+    const bool mg_vision_avail = muse_glimmer_type && !no_vision &&
+                                 xe2::MuseGlimmerVisionEncoder::has_vision_weights(model_dir);
     const xe2::VisionWeightResidency vision_residency_requested = xe2::resolve_vision_residency({
         vision_residency_flag, vision_residency_arg,
         vision_residency_env_or_device(!vision_residency_flag && !no_vision &&
-                                       (qwen4_moe_type || nc_vision_avail) &&
-                                       (!vision_weights_path.empty() || nc_vision_avail)),
-        no_vision, !vision_weights_path.empty() || nc_vision_avail, qwen4_moe_type || nc_vision_avail, model_type});
+                                       (qwen4_moe_type || nc_vision_avail || mg_vision_avail) &&
+                                       (!vision_weights_path.empty() || nc_vision_avail || mg_vision_avail)),
+        no_vision, !vision_weights_path.empty() || nc_vision_avail || mg_vision_avail,
+        qwen4_moe_type || nc_vision_avail || mg_vision_avail, model_type});
     xe2::Qwen4VisionConfig vision_cfg; // kept for the host-only lazy HTTP image probe below
     const bool vision_cfg_loaded = !vision_weights_path.empty();
     if (vision_cfg_loaded) xe2::vision::load_vision_config_from_dir(model_dir, vision_cfg);
@@ -11691,8 +11826,8 @@ static int run_main(int argc, char** original_argv) {
         if (!moe_cache.enabled) throw std::runtime_error("--moe-kv-lend needs --moe-cache-slots <N|auto>: it sizes the expert cache");
     }
     if (!moe_cache.hot_profile.empty()) {
-        if (!qwen4_moe_type && !dsv41_type && !nemochonk_type) {
-            throw std::runtime_error("--moe-hot-profile is Qwen4 MoE / DeepSeek-V4.1 / NemoChonk only (got model_type=" + model_type + ")");
+        if (!qwen4_moe_type && !dsv41_type && !glm5_type && !nemochonk_type) {
+            throw std::runtime_error("--moe-hot-profile is Qwen4 MoE / DeepSeek-V4.1 / GLM-5.3 / NemoChonk only (got model_type=" + model_type + ")");
         }
         if (qwen4_moe_type && !moe_cache.enabled) {
             throw std::runtime_error("--moe-hot-profile on Qwen4 MoE needs --moe-cache-slots <N|auto>");
@@ -13006,6 +13141,7 @@ static int run_main(int argc, char** original_argv) {
             hc.idle_exit_seconds = idle_exit_seconds;
             hc.version = XE_SERVE_VERSION;
             hc.drafter = nc_df ? "dflash2" : (eff_mtp_k > 0 ? "mtp" : "none");
+            hc.constrain_mistral_tools = xe2::mistral_tool_grammar_enabled();
             if (nc_vision) {
                 hc.vision = true;
                 hc.vision_vram_mib = (int)(nc_vision->device_weight_bytes() >> 20);
@@ -13037,7 +13173,7 @@ static int run_main(int argc, char** original_argv) {
                     if (req.on_start) req.on_start();
                     run_nemochonk_session(pipe, req.prompt_ids, vision, req.max_tokens, eff_mtp_k, prefill_chunk,
                                           req.stop_on_eos, eos_ids, req.sampling, "", io, turn.cache(),
-                                          req.system_prefix_tokens, nc_think_open, &turn);
+                                          req.system_prefix_tokens, nc_think_open, &turn, req.mistral_tools.get());
                     return st;
                 });
             }
@@ -13054,7 +13190,8 @@ static int run_main(int argc, char** original_argv) {
                 NcVisionRequest vision(req.prompt_ids, req.images, nc_vision.get(), nc_image_ids);
                 run_nemochonk_session(pipe, req.prompt_ids, vision, req.max_tokens, eff_mtp_k, prefill_chunk,
                                       req.stop_on_eos, eos_ids, req.sampling, "", io,
-                                      nc_pc.enabled() ? &nc_pc : nullptr, req.system_prefix_tokens, nc_think_open);
+                                      nc_pc.enabled() ? &nc_pc : nullptr, req.system_prefix_tokens, nc_think_open,
+                                      nullptr, req.mistral_tools.get());
                 return st;
             });
         }
@@ -13096,9 +13233,9 @@ static int run_main(int argc, char** original_argv) {
         int mg_vision_vram_mib = 0;
         if (no_vision) {
             std::printf("[MuseVision] Disabled (--no-vision)\n");
-        } else if (xe2::MuseGlimmerVisionEncoder::has_vision_weights(model_dir)) {
+        } else if (mg_vision_avail) {
             mg_vision = std::make_unique<xe2::MuseGlimmerVisionEncoder>(pipe.primary_runtime(), kernel_dir, model_dir,
-                                                                        vision_image_cache_bytes);
+                                                                        vision_image_cache_bytes, vision_residency_requested);
             if (mg_vision->out_hidden_size() != pipe.config().hidden_size) {
                 throw std::runtime_error("Fail-closed: Muse Glimmer vision out_hidden_size (" +
                                          std::to_string(mg_vision->out_hidden_size()) +
@@ -13107,8 +13244,8 @@ static int run_main(int argc, char** original_argv) {
             }
             const size_t vis_bytes = mg_vision->weight_vram_bytes();
             mg_vision_vram_mib = (int)std::lround((double)vis_bytes / (1024.0 * 1024.0));
-            std::printf("[MuseVision] Enabled: 50L ViT + adapter + proj (%.2f GiB VRAM, image_token_id=%d)\n",
-                        (double)vis_bytes / 1073741824.0, mg_vision->image_token_id());
+            std::printf("[MuseVision] Enabled: 50L ViT + adapter + proj (%.2f GiB VRAM, %.2f GiB host RAM, image_token_id=%d)\n",
+                        (double)vis_bytes / 1073741824.0, (double)mg_vision->weight_host_bytes() / 1073741824.0, mg_vision->image_token_id());
         } else {
             if (want_vision || !cli_image_paths.empty()) {
                 throw std::runtime_error("Fail-closed: --vision / --image requested on muse_glimmer but checkpoint has no vision weights");
@@ -13195,13 +13332,28 @@ static int run_main(int argc, char** original_argv) {
             const uint64_t mg_pc_budget = (prefix_cache_mb >= 0) ? ((uint64_t)prefix_cache_mb << 20) : (1024ULL << 20);
             MuseLineageCache mg_pc(prefix_cache_enabled, mg_pc_budget);
             hc.prefix_cache = mg_pc.enabled();
-            hc.prefix_cache_bytes = [&mg_pc] { return mg_pc.cur_bytes(); };
+            MuseParkingLot::Backend mg_be;
+            xe2::MuseGlimmerModel* mg_model = pipe.single_model(); // --pp / --tp 2 keep one conversation
+            if (mg_model && mg_pc.enabled() && mg_pc.max_bytes() > 0 && !xe2::env_flag_on("XE_MG_NO_PARKING")) {
+                mg_be.row_bytes = mg_model->global_kv_row_bytes();
+                mg_be.read_rows = [mg_model](int a, int b) { return mg_model->read_global_kv_rows(a, b); };
+                mg_be.write_rows = [mg_model](const auto& rows, int limit) { mg_model->write_global_kv_rows(rows, limit); };
+                mg_be.capture = [&pipe](int live_len) -> std::optional<std::pair<MuseSnapPtr, uint64_t>> {
+                    auto snap = std::make_shared<const xe2::MuseGlimmerPipeline::PrefixSnap>(pipe.capture_prefix_snapshot());
+                    if (snap->stages.front().cur_pos != live_len) return std::nullopt;
+                    const uint64_t b = snap->bytes();
+                    return std::pair{std::move(snap), b};
+                };
+            }
+            MuseParkingLot mg_lot(mg_be.row_bytes > 0, mg_be);
+            hc.prefix_cache_bytes = [&mg_pc, &mg_lot] { return mg_pc.cur_bytes() + mg_lot.bytes(); };
             const int mg_think_open = tok.reasoning_block(model_type).open_id;
             std::printf("[prefix-cache] %s (%s)\n",
                         mg_pc.enabled() ? "enabled" : "disabled",
                         mg_pc.enabled()
                             ? (mg_pc.max_bytes() > 0
-                                   ? ("lineage live-slot + checkpoint host budget=" + std::to_string(mg_pc.max_bytes() >> 20) + " MiB").c_str()
+                                   ? ("lineage live-slot + " + std::string(mg_lot.enabled() ? "parked conversations + " : "") +
+                                      "checkpoint host budget=" + std::to_string(mg_pc.max_bytes() >> 20) + " MiB").c_str()
                                    : "lineage live-slot only, checkpoint budget=0 MiB")
                             : "--no-prefix-cache");
             return serve_or_repl(hc, tok, [&](const GenerateRequest& req, TokenCallback cb) {
@@ -13240,7 +13392,7 @@ static int run_main(int argc, char** original_argv) {
                                          ((!has_vis || keyed) && mg_pc.enabled()) ? &mg_pc : nullptr,
                                          req.system_prefix_tokens, mg_think_open,
                                          has_vis ? &req_vctx : nullptr,
-                                         keyed ? &req_cache_key : nullptr);
+                                         keyed ? &req_cache_key : nullptr, mg_lot.enabled() ? &mg_lot : nullptr);
                 return st;
             });
         }
@@ -13689,13 +13841,12 @@ static int run_main(int argc, char** original_argv) {
         return cfg;
     };
 
-    // Only discrete Arc parts are supported: an empty arch tag means the device
-    // is either an integrated GPU or an unknown stepping, and both must not run
-    // kernels here (the fork's kernels are AOT per arch). --force-spirv is the
-    // explicit opt-in for portable testing.
+    // Supported Intel Arc parts are discrete Battlemage (bmg_g21/bmg_g31) and
+    // integrated Xe2/Xe3 (lnl_m/ptl) via portable SPIR-V JIT. --force-spirv is the
+    // explicit opt-in for other devices.
     auto check_supported_device = [&](const xe2::L0Runtime& l0) {
         if (l0.arch_tag_.empty() && !force_spirv) {
-            throw std::runtime_error("device " + std::to_string(device_idx) + " is not a supported discrete Intel Arc target (no AOT arch); integrated GPUs are refused - pick the Arc card with --device, or pass --force-spirv");
+            throw std::runtime_error("device " + std::to_string(device_idx) + " is not a supported Intel Arc target (no AOT arch or supported lnl_m/ptl iGPU); legacy integrated GPUs are refused - pick the Arc GPU with --device, or pass --force-spirv");
         }
     };
 
@@ -14487,6 +14638,9 @@ static int run_main(int argc, char** original_argv) {
 }
 
 int main(int argc, char** argv) {
+#if defined(_WIN32)
+    xe_winsock_ensure();
+#endif
     try {
         return run_main(argc, argv);
     } catch (const std::exception& e) {

@@ -768,7 +768,9 @@ static void quantize_bf16_to_int8_g32_vnni_into(const uint16_t* src, int N, int 
     }
     const int nb_tot = N >> 4;
     const int k32 = K >> 5;
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && !defined(__clang__)
+    static const bool has_avx2 = true;
+#elif defined(__x86_64__) || defined(_M_X64)
     static const bool has_avx2 = __builtin_cpu_supports("avx2");
 #else
     static const bool has_avx2 = false;
@@ -1497,7 +1499,9 @@ static inline void exl3_stream64_avx2(uint32_t* dst, const uint32_t* src) {
 #endif
 
 static inline bool exl3_nt_available() {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && !defined(__clang__)
+    return true;
+#elif defined(__x86_64__) || defined(_M_X64)
     static const bool ok = __builtin_cpu_supports("avx2");
     return ok;
 #else
@@ -1669,13 +1673,7 @@ static inline void exl3_pack_supertile_slice_fast_1t(const uint16_t* raw_u16, in
 }
 
 static inline uint64_t host_mem_total_gib() {
-    std::ifstream f("/proc/meminfo");
-    std::string k, unit;
-    uint64_t kb = 0;
-    while (f >> k >> kb >> unit) {
-        if (k == "MemTotal:") return kb >> 20;
-    }
-    return 0;
+    return xe2::mem_total_bytes() >> 30;
 }
 
 static Q4MoE load_exl3_moe_proj_tp(L0Runtime& l0, const SafetensorsStore& st, const Exl3Config& ecfg,
@@ -3671,7 +3669,8 @@ void Qwen4Engine::load_kernels(const std::string& kdir) {
     k_qkv_gate_rope_= l0_.get_kernel(mod_gdn_, "qwen3_qkv_gate_norm_rope_store_bf16");
     k_qkv_gate_rope_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8");
     k_qkv_gate_rope_i8_v2_ = l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_rope_store_i8_v2");
-    mod_vis_        = l0_.load_module(kdir, "qwen4_vision");
+    mod_vis_        = l0_.load_module(kdir, "qwen4_vision",
+                                      "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -cl-intel-256-GRF-per-thread");
     k_qkv_gate_mrope_= l0_.get_kernel(mod_vis_, "qwen4_qkv_gate_norm_mrope_store_bf16");
     k_qkv_gate_mrope_i8_= l0_.try_get_kernel(mod_q4_128_, "qwen4_qkv_gate_norm_mrope_store_i8");
     k_idx_qk_mrope_ = l0_.get_kernel(mod_vis_, "qwen4_qsa_indexer_qk_mrope_bf16");
@@ -5477,6 +5476,13 @@ void Qwen4Engine::alloc_scratch_and_kv() {
                 any_multi_part_exl3 = true;
                 break;
             }
+        }
+        // The MTP layer stays EXL3 while the dense spine may be i8_had128, so its multi-part q/k/v and
+        // gate/up projections need the same staging buffer at M > 1.
+        if (!any_multi_part_exl3 && cfg_.has_mtp) {
+            any_multi_part_exl3 =
+                (mtp_layer_.qkv_gate_proj.is_exl3 && mtp_layer_.qkv_gate_proj.exl3_parts.size() > 1) ||
+                (mtp_layer_.sh_gate_up.is_exl3 && mtp_layer_.sh_gate_up.exl3_parts.size() > 1);
         }
         exl3_a_f16_elems_ = a_f16_elems;
         exl3_sx_elems_   = sx_elems;
