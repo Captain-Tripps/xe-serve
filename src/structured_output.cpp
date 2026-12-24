@@ -5,6 +5,7 @@
 
 #include "json_mini.hpp"
 #include "live_repo_bitmask.hpp"
+#include "mistral_tool_constraint.hpp"
 #include "sampler.hpp"
 #include "tokenizer.hpp"
 
@@ -277,13 +278,14 @@ public:
 
     JsonVal schema;
     bool object_only;
+    bool tool_fields;
     int start;
     int string_body;
     int string_plain;
     std::vector<Rules> rules;
     std::vector<std::bitset<256>> terms;
 
-    JsonGrammar(JsonVal s, bool object);
+    JsonGrammar(JsonVal s, bool object, bool tool = false);
     bool documents_match(std::string_view text) const {
         if (object_only) return true;
         JsonVal value;
@@ -357,7 +359,8 @@ private:
     std::shared_ptr<const CachedMask> candidates_locked(VocabMaskCache& vc, const StructuredVocabulary& vocab, int state) const;
 };
 
-JsonGrammar::JsonGrammar(JsonVal s, bool object) : schema(std::move(s)), object_only(object) {
+JsonGrammar::JsonGrammar(JsonVal s, bool object, bool tool)
+    : schema(std::move(s)), object_only(object), tool_fields(tool) {
     // Bounded JSON whitespace (#297): allows compact JSON (""), a single inline space (" "),
     // or a newline (\n / \r\n) followed by up to 16 spaces/tabs for pretty-printed output.
     // Prevents unbounded ws* self-loops under response_format: json_schema.
@@ -464,6 +467,33 @@ int JsonGrammar::compile_type(std::string_view type, const JsonVal& spec) {
             required.insert(val.str);
             keys.try_emplace(val.str, additional);
         }
+    // Small closed tool records often start with the path, even when it sorts last.
+    // Share one tail per subset of remaining fields (at most 16). Each transition
+    // removes a field, so neither reordering nor optional fields can admit duplicates.
+    if (tool_fields && additional && additional->type == JsonVal::Bool && !additional->b &&
+        !keys.empty() && keys.size() <= 4) {
+        std::vector<int> members;
+        int needed = 0;
+        for (const auto& [key, sub] : keys) {
+            if (required.contains(key)) needed |= 1 << members.size();
+            members.push_back(node({{literal(json_escape(key)), ws_, ch(':'), ws_, compile(*sub)}}));
+        }
+        const int all = (1 << members.size()) - 1;
+        std::vector<int> tail(all + 1);
+        for (int left = 0; left <= all; ++left) {
+            Rules choices;
+            if (!(needed & left)) choices.push_back({ws_, ch('}')});
+            for (int i = 0; i < (int)members.size(); ++i) {
+                if (!(left & (1 << i))) continue;
+                Rule rule = left == all ? Rule{ws_} : Rule{ws_, ch(','), ws_};
+                rule.push_back(members[i]);
+                rule.push_back(tail[left ^ (1 << i)]);
+                choices.push_back(std::move(rule));
+            }
+            tail[left] = node(std::move(choices));
+        }
+        return node({{ch('{'), tail.back()}});
+    }
     // A stable order keeps the grammar linear in the number of schema properties.
     for (auto it = keys.rbegin(); it != keys.rend(); ++it) {
         const auto& [key, sub] = *it;
@@ -1469,7 +1499,7 @@ struct StructuredOutput::State {
 
 namespace {
 
-std::shared_ptr<const JsonGrammar> cached_schema_grammar(const JsonVal& schema) {
+std::shared_ptr<const JsonGrammar> cached_schema_grammar(const JsonVal& schema, bool tool = false) {
     static constexpr size_t kMaxCachedGrammars = 64;
     struct SchemaGrammarCache {
         std::mutex mu;
@@ -1478,7 +1508,7 @@ std::shared_ptr<const JsonGrammar> cached_schema_grammar(const JsonVal& schema) 
                            std::list<std::pair<std::string, std::shared_ptr<const JsonGrammar>>>::iterator> index;
     };
     static SchemaGrammarCache cache;
-    const std::string key = json_stringify_py(schema);
+    const std::string key = (tool ? "tool:" : "") + json_stringify_py(schema);
     {
         std::lock_guard<std::mutex> lock(cache.mu);
         if (const auto it = cache.index.find(key); it != cache.index.end()) {
@@ -1486,7 +1516,7 @@ std::shared_ptr<const JsonGrammar> cached_schema_grammar(const JsonVal& schema) 
             return it->second->second;
         }
     }
-    auto compiled = std::make_shared<const JsonGrammar>(schema, false);
+    auto compiled = std::make_shared<const JsonGrammar>(schema, false, tool);
     std::lock_guard<std::mutex> lock(cache.mu);
     if (const auto it = cache.index.find(key); it != cache.index.end()) {
         cache.lru.splice(cache.lru.begin(), cache.lru, it->second);
@@ -1522,6 +1552,136 @@ StructuredConstraintSpec parse_response_format(const JsonVal& body) {
     if (wrapper.has("strict") && wrapper.at("strict").type != JsonVal::Bool) bad_schema("strict must be boolean");
     if (!wrapper.has("schema")) bad_schema("missing schema");
     return {StructuredConstraintSpec::Mode::JsonSchema, cached_schema_grammar(wrapper.at("schema"))};
+}
+
+namespace {
+
+// Preserve the caller's additionalProperties policy, including the open default.
+void strip_tool_refinements(JsonVal& schema) {
+    if (schema.type != JsonVal::Object) return;
+    // Keep the structural grammar when the caller adds scalar refinements.
+    // The tool executor still needs to check the original schema and values.
+    for (const char* key : {"pattern", "minLength", "maxLength", "format", "minimum", "maximum",
+                            "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "minItems", "maxItems"})
+        schema.obj.erase(key);
+    for (auto& [k, child] : schema.obj) {
+        if (k == "items" || k == "additionalProperties") strip_tool_refinements(child);
+        else if (k == "properties" || k == "$defs" || k == "definitions") {
+            for (auto& field : child.obj) strip_tool_refinements(field.second);
+        } else if (k == "anyOf" || k == "oneOf") {
+            for (auto& alt : child.arr) strip_tool_refinements(alt);
+        }
+    }
+}
+
+StructuredConstraintSpec tool_argument_spec(const JsonVal& fn) {
+    if (fn.has("parameters") && fn.at("parameters").type == JsonVal::Object) {
+        auto schema = fn.at("parameters");
+        if (!schema.has("type")) {
+            schema.obj["type"].type = JsonVal::String;
+            schema.obj["type"].str = "object";
+        }
+        // A non-object root, live repository annotations, or an unsupported keyword
+        // must never turn off JSON constraints for this tool or its siblings.
+        if (schema.at("type").str == "object" && !schema.has("$ref") && !schema.has("oneOf") &&
+            !schema.has("anyOf") && !schema.has("const") && !schema.has("enum") &&
+            !schema_has_live_annotation_recursive(schema)) {
+            strip_tool_refinements(schema);
+            try {
+                return {StructuredConstraintSpec::Mode::JsonSchema, cached_schema_grammar(schema, true)};
+            } catch (const std::invalid_argument&) {
+                // Tools do not promise full JSON Schema support. Use object syntax below.
+            }
+        }
+    }
+    static const auto object = std::make_shared<const JsonGrammar>(JsonVal{}, true);
+    return {StructuredConstraintSpec::Mode::JsonObject, object};
+}
+
+} // namespace
+
+MistralToolConstraint::MistralToolConstraint(const Tokenizer& tok, std::shared_ptr<const StructuredVocabulary> vocab,
+                                             const JsonVal& chat_tools, const ChatTemplateOptions& opt)
+    : tok_(tok), vocab_(std::move(vocab)), open_id_(tok.token_to_id("[TOOL_CALLS]")), args_id_(tok.token_to_id("[ARGS]")) {
+    if (open_id_ < 0 || args_id_ < 0 || !tok.is_special_token(open_id_) || !tok.is_special_token(args_id_))
+        throw std::invalid_argument("Mistral tool grammar requires [TOOL_CALLS] and [ARGS] control tokens");
+    int forced = -1;
+    for (const auto& tool : chat_tools.arr) {
+        const auto& fn = tool.at("function");
+        const auto& name = fn.at("name").str;
+        const auto ids = tok.encode(name, false, false);
+        if (ids.empty() || tok.decode(ids, true) != name || name.find('[') != std::string::npos)
+            throw std::invalid_argument("Mistral tool name cannot be represented unambiguously");
+        int n = 0;
+        for (int id : ids) {
+            auto [it, inserted] = names_[n].next.emplace(id, (int)names_.size());
+            n = it->second;
+            if (inserted) names_.emplace_back();
+        }
+        if (names_[n].spec.grammar) throw std::invalid_argument("duplicate Mistral tool name");
+        names_[n].spec = tool_argument_spec(fn);
+        if (name == opt.tool_choice_name) forced = n;
+    }
+    if (names_[0].next.empty()) throw std::invalid_argument("Mistral tool grammar requires a tool");
+    allowed_.reserve(chat_tools.arr.size() + 1);
+    if (opt.tool_choice_mode == "required") node_ = 0;
+    if (opt.tool_choice_mode == "function") {
+        if (forced < 0) throw std::invalid_argument("unknown forced Mistral tool");
+        node_ = forced;
+        accept(args_id_);
+    }
+}
+
+void MistralToolConstraint::mask(float* logits, int size, const std::set<int>& eos) {
+    if (arguments_) return arguments_->mask(logits, size, eos);
+    if (node_ < 0) return;
+    allowed_.clear();
+    const auto allow = [&](int id) {
+        if (id >= 0 && id < size && !eos.contains(id) && std::isfinite(logits[id]))
+            allowed_.emplace_back(id, logits[id]);
+    };
+    for (const auto& edge : names_[node_].next) allow(edge.first);
+    if (names_[node_].spec.grammar) allow(args_id_);
+    if (allowed_.empty()) throw std::runtime_error("no valid Mistral tool name continuation");
+    std::fill_n(logits, size, -std::numeric_limits<float>::infinity());
+    for (const auto& [id, score] : allowed_) logits[id] = score;
+}
+
+int MistralToolConstraint::filter_candidates(float* scores, int* ids, int count, int vocab,
+                                              const std::set<int>& eos) {
+    if (!active()) return count;
+    const auto mask = arguments_ ? arguments_->prepare_gpu_bitmask(eos, -1, vocab) : GrammarGpuMaskView{};
+    int kept = 0;
+    for (int i = 0; i < count; ++i) {
+        const int id = ids[i];
+        if (id < 0 || id >= vocab || eos.contains(id) || !std::isfinite(scores[i])) continue;
+        if (!arguments_) {
+            if (!names_[node_].next.contains(id) && !(id == args_id_ && names_[node_].spec.grammar)) continue;
+        } else if (mask.kind == GrammarGpuMaskView::Kind::ForcedSingle) {
+            if (id != mask.forced_token_id) continue;
+        } else if (!mask.bitmask_words || !(mask.bitmask_words[id >> 5] & (1u << (id & 31)))) {
+            continue;
+        }
+        ids[kept] = id;
+        scores[kept++] = scores[i];
+    }
+    return kept;
+}
+
+void MistralToolConstraint::accept(int token) {
+    if (arguments_) {
+        arguments_->accept(token);
+        if (arguments_->complete()) arguments_.reset();
+    } else if (node_ < 0) {
+        if (token == open_id_) node_ = 0;
+    } else if (token == args_id_ && names_[node_].spec.grammar) {
+        arguments_ = std::make_unique<StructuredOutput>(names_[node_].spec, tok_, vocab_, false);
+        node_ = -1;
+    } else {
+        const auto it = names_[node_].next.find(token);
+        if (it == names_[node_].next.end()) throw std::runtime_error("invalid Mistral tool name continuation");
+        node_ = it->second;
+    }
 }
 
 StructuredGrammarStats grammar_cache_stats(const StructuredConstraintSpec& spec) {
