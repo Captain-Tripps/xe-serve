@@ -253,21 +253,23 @@ TARGETS = [
     # 83 = 82 (main #324) + 1 (exl3_moe_input_had128_pos_f16).
     # 84 = 83 + 1 (exl3_pair_dec_b10_ks2 single-wave qkv + z decode).
     # 86 = 84 + 2 (b8 LM-head rotation and projection with four hoisted sums).
+    # 90 = 88 + 2 (exl3_pair_dec_b10_m16 + exl3_mul1_dense_dec_sk_b10_ha).
     ("qwen4_exl3_decode128", "qwen4_exl3.cl",
      "-cl-std=CL3.0 -cl-mad-enable -DEXL3_DECODE128_ONLY",
-     86, False, (
-         "exl3_pair_", "exl3_sh_",
+     90, False, (
+         "exl3_pair_", "exl3_sh_", "exl3_silu_mul_",
          "exl3_input_had128_", "exl3_moe_input_had128_", "exl3_moe_silu_mul_had128_", "exl3_moe_weighted_reduce",
          "exl3_mul1_dense_dec_", "exl3_mul1_lmhead_dec_", "exl3_mul1_moe_dec_", "exl3_mul1_moe_pre32_f16_",
      )),
     # L2-strip dequant-once dense EXL3 prefill (kernels/exl3_dense_prefill_l2.cl): decode a 128-multiple column strip of the
     # trellis weights into an L2-resident VNNI scratch once, then run a pure XMX GEMM with a fused H128/svh/bias epilogue.
-    # 35 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
-    #    + INT8 g128 GEMM + INT8 row actq + fused SwiGLU INT8 row actq + INT8 row pure-int32 GEMM + FP16 GEMM
-    #    + INT4 g64 actq + INT4 K=64 DPAS GEMM + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM.
+    # 36 = 6 INT4 strip dequant (b4..b10) + 6 INT8 strip dequant (b4..b10) + 9 exact FP16 strip dequant (b4..b16)
+    #    + INT8 g128 GEMM + INT8 row actq + fused SwiGLU INT8 row actq + register-cached fused-layout SwiGLU INT8 row actq
+    #    + INT8 row pure-int32 GEMM + FP16 GEMM + INT4 g64 actq + INT4 K=64 DPAS GEMM
+    #    + 6 expert-slab INT8 strip dequant + grouped INT8 GEMM.
     ("exl3_dense_prefill_l2", "exl3_dense_prefill_l2.cl",
      "-cl-std=CL3.0 -cl-mad-enable -cl-intel-256-GRF-per-thread",
-     35, True, None),
+     36, True, None),
     # Mistral 5 / NemoChonk (Nano 95B-A7B & Flash 422B-A24B): Wide Residual, GDP H=3, Shortcut Latent MXFP4 MoE,
     # FP8 1x32 UE8M0 & BF16 XMX linear, DSA MQA (528B FP8 KV + BF16 MTP KV + FP8 indexer + radix top-k).
     ("nemochonk_ops", "nemochonk_ops.cl",

@@ -565,8 +565,11 @@ void test_backend_failure(int port) {
 
     check(metric(port, "xe_serve_requests_failed_total") == 5.0, "five failed requests counted");
     g_backend.fail = false;
+    const double succeeded_before = metric(port, "xe_serve_requests_succeeded_total");
     check(status_of(request(port, "/v1/completions", R"({"prompt":"a"})")) == "HTTP/1.1 200 OK", "server still serves");
     check(metric(port, "xe_serve_requests_failed_total") == 5.0, "a successful request does not count as a failure");
+    check(metric(port, "xe_serve_requests_succeeded_total") == succeeded_before + 1.0,
+          "a successful request counts in xe_serve_requests_succeeded_total");
 }
 
 // --- Anthropic cache_control breakpoints and truthful cache usage ------------------------------------------
