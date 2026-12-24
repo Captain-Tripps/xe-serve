@@ -6,6 +6,10 @@
 // keeps every row bit-identical to a step of at most four rows, the draft policy, the slot configuration gate,
 // and the KV reservation across the two ranks of --tp 2. Pure logic, no GPU; tests/test_nemochonk_slot_rows_cpu.cpp.
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +26,72 @@ namespace xe2 {
 inline constexpr int kNemoChonkRowChunk = 4;
 // Largest shared step: the forward scratch and the pinned top-K readback hold NemoChonkModel::kMaxVerify rows.
 inline constexpr int kNemoChonkSlotRowsMax = 16;
+
+// A recorded single-sequence graph captures the live GDP ring index.
+// K15 needs 17 slots. A shared graph reads its slot indices from device
+// tables instead, so it only needs a distinct mode bit.
+inline constexpr uint64_t nc_forward_replay_key(int rows, int ring, bool verify, bool sparse, bool radix,
+                                                 bool shared, uint64_t mode, uint64_t splits, uint64_t score_bucket) {
+    return (uint64_t(rows) & 31ULL)
+         | ((uint64_t(shared ? 0 : ring) & 31ULL) << 5)
+         | (uint64_t(verify) << 10)
+         | (uint64_t(sparse) << 11)
+         | (uint64_t(radix) << 12)
+         | (uint64_t(shared) << 13)
+         | ((mode & 7ULL) << 14)
+         | ((splits & 255ULL) << 17)
+         | ((score_bucket & 65535ULL) << 25);
+}
+
+// A validated topological tree is a chain iff every row is an ancestor
+// of the final row. Count the pending token in both rows and last_mask.
+inline bool nc_verify_is_chain(int rows, uint32_t last_mask) {
+    return rows >= 1 && rows <= kNemoChonkSlotRowsMax && last_mask == (1u << rows) - 1u;
+}
+
+// Includes the complete support for T=1, Min-P=.005. Like the default
+// 8-logit gather it still requires a tail check for each sampled row.
+inline constexpr float kNcTightGatherMargin = 5.5f;
+inline float nc_dflash_gather_margin(float temperature, float min_p) {
+    // Limit the fast window to requests whose cut is inside it, leaving
+    // headroom for FP32 rounding. Other requests keep the original width.
+    if (!(temperature > 0.f && std::isfinite(temperature) && min_p > 0.f && min_p <= 1.f))
+        return 8.f;
+    return -temperature * std::log(min_p) <= kNcTightGatherMargin - .1f ? kNcTightGatherMargin : 8.f;
+}
+
+// Exactly K tight matches may hide an overflow of the original gather.
+// Its uncertified top-K path samples the full distribution in token-ID
+// order. Repeat the gather in that ambiguous case to preserve seeded draws.
+template<class Gather>
+float nc_verify_gather(float margin, const int* counts, int rows, int capacity, Gather gather) {
+    gather(margin);
+    if (margin < 8.f && std::find(counts, counts + rows, capacity) != counts + rows) {
+        margin = 8.f;
+        gather(margin);
+    }
+    return margin;
+}
+
+// The existing GDP and causal-convolution kernels wrap their snapshot output
+// at five entries. For longer verify passes point them at contiguous slices
+// of the full ring, always with write_snap=1. Each slice starts from the
+// preceding slice's last state, and never overwrites the original live slot.
+inline constexpr int kNcGdpKernelSlots = 5;
+
+template<class Emit>
+inline void nc_verify_slices(int slots, int live, int rows, Emit emit) {
+    if (slots < kNcGdpKernelSlots || slots > kNemoChonkSlotRowsMax + 1 ||
+        live < 0 || live >= slots || rows < 1 || rows >= slots)
+        throw std::logic_error("NemoChonk: invalid recurrent verify range");
+    for (int first = 0; first < rows;) {
+        const int dst = live + 1 == slots ? 0 : live + 1;
+        const int n = std::min({rows - first, slots - dst, kNcGdpKernelSlots});
+        emit(first, n, live, dst);
+        first += n;
+        live = dst + n - 1;
+    }
+}
 
 struct NcRowChunk {
     int r0 = 0;
@@ -43,6 +113,71 @@ inline std::vector<NcRowChunk> nc_row_chunks(int M) {
 inline bool nc_slot_step_drafts(size_t writers) {
     return writers > 0 && 2 * writers <= (size_t)kNemoChonkRowChunk;
 }
+
+// Deciding whether to submit a proposal must be independent of the draw
+// from q. Otherwise verification against q uses the wrong proposal law.
+inline bool nc_confident_proposal(const std::vector<float>& probs, float threshold) {
+    return !probs.empty() && *std::max_element(probs.begin(), probs.end()) >= threshold;
+}
+
+// A threshold gather can return fewer than k entries. The omitted tail must
+// either miss the sampler cutoff, or rank below at least k retained entries.
+// Treat a tie conservatively, including equality at the Min-P threshold.
+template<class Row>
+inline bool nc_row_certified(const Row& row, float min_p, float temperature, int top_k = 0) {
+    if (row.count <= 0 || (size_t)row.count > sizeof(row.val) / sizeof(row.val[0])) return false;
+    if (!(min_p >= 0.0f && min_p <= 1.0f && temperature > 0.0f) ||
+        !std::isfinite(temperature) || !std::isfinite(row.tail_bound)) return false;
+    float mx = -INFINITY;
+    for (int i = 0; i < row.count; ++i) {
+        if (!std::isfinite(row.val[i])) continue;
+        mx = std::max(mx, row.val[i]);
+    }
+    if (!std::isfinite(mx)) return false;
+    const float cutoff = mx - 30.0f * temperature;
+    const float threshold = min_p > 0.0f ? std::max(cutoff, mx + temperature * std::log(min_p)) : cutoff;
+    if (row.tail_bound < threshold) return true;
+    if (top_k <= 0 || top_k > row.count) return false;
+    // Sampler::build_dist ranks FP32 weights, breaking ties by token ID.
+    // A strict logit gap can disappear after exponentiation.
+    const float inv_t = 1.0f / temperature;
+    const float tail_weight = std::exp((row.tail_bound - mx) * inv_t);
+    int above_tail = 0;
+    for (int i = 0; i < row.count; ++i) {
+        const float v = row.val[i];
+        if (!std::isfinite(v) || v <= row.tail_bound) continue;
+        if (std::exp((v - mx) * inv_t) > tail_weight && ++above_tail >= top_k) return true;
+    }
+    return false;
+}
+
+// A request owns its pending row and optional bonus row. Capture full logits
+// by global batch index while the engine is still held. The next step can
+// overwrite the device buffer before this writer gets to sample its rows.
+template<class Row>
+struct NcStepOutput {
+    std::array<Row, 2> rows;
+    std::array<std::vector<float>, 2> full;
+    float min_p = 0.0f, temperature = 1.0f;
+    int top_k = 0;
+    int shared = 0, draft_rows = 0, fallbacks = 0;
+
+    template<class Read>
+    void capture(const std::vector<Row>& batch, size_t first, int drafts, Read read) {
+        if (drafts < 0 || drafts > 1 || first >= batch.size() || batch.size() - first <= (size_t)drafts)
+            throw std::logic_error("nemochonk: invalid shared row span");
+        ++shared;
+        draft_rows += drafts;
+        for (auto& v : full) v.clear();
+        for (int i = 0; i <= drafts; ++i) {
+            rows[i] = batch[first + i];
+            if ((min_p > 0.0f || top_k > 0) && !nc_row_certified(rows[i], min_p, temperature, top_k)) {
+                read((int)first + i, full[i]);
+                ++fallbacks;
+            }
+        }
+    }
+};
 
 // Default active-writer occupancy ceiling for NemoChonkSlotPool MTP drafting (validated via live 2x B70 AB/BA).
 // At active_writers <= 2, solo (C=1) runs full Depth-K MTP and C=2 fits 1 draft/slot in one 4-row chunk;
@@ -137,10 +272,11 @@ inline std::string nc_slots_residency_error(int slots, bool exl3, bool tier_acti
 
 // Rows of one prefill forward, the same rule NemoChonkPipeline::prefill_from applies: XE_NC_PREFILL_CHUNK
 // (`env_chunk`, 0 = unset), else --prefill-chunk capped to 2048 (3-tier) or 4096, else 2048 / 4096 (TP) / 1024.
-inline int nc_prefill_step(int env_chunk, int chunk, bool is_3tier, bool tp) {
+// Resident EXL3 experts take 2048: decoding a trellis tile costs the same for 20 rows as for 128.
+inline int nc_prefill_step(int env_chunk, int chunk, bool is_3tier, bool tp, bool exl3 = false) {
     if (env_chunk > 0) return env_chunk;
     if (chunk > 0) return chunk < (is_3tier ? 2048 : 4096) ? chunk : (is_3tier ? 2048 : 4096);
-    return is_3tier ? 2048 : (tp ? 4096 : 1024);
+    return is_3tier ? 2048 : (tp ? 4096 : (exl3 ? 2048 : 1024));
 }
 
 // Wide EXL3 reuses two allocations that are otherwise idle during the expert sweep.

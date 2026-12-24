@@ -59,6 +59,8 @@ struct PagedKvStats {
     size_t total_slot_refs = 0, unique_slot_blocks = 0, shared_slot_refs_saved = 0;
     uint64_t live_vram_bytes = 0, pool_vram_bytes = 0, private_equiv_bytes = 0, bytes_saved = 0;
     uint64_t cow_detaches = 0, cow_bytes_copied = 0, zc_attach_blocks = 0, zc_attach_calls = 0, evictions = 0;
+    size_t vram_allocated_blocks = 0, host_allocated_blocks = 0;
+    uint64_t pool_host_bytes = 0, demotions_to_host = 0;
 };
 
 template <PagedKvBackend Backend>
@@ -112,7 +114,12 @@ public:
         const size_t lb = geom_.layer_block_bytes, n_lay = static_cast<size_t>(geom_.num_layers);
         for (size_t pid = 0; pid < phys_count_; ++pid) if (phys_[pid].has_mem) {
             void** ptrs = phys_ptrs_.data() + pid * n_lay;
-            for (size_t l = 0; l < n_lay; ++l) { if (ptrs[l]) backend_.free_block(ptrs[l], lb); ptrs[l] = nullptr; }
+            for (size_t l = 0; l < n_lay; ++l) {
+                if (!ptrs[l]) continue;
+                if (phys_[pid].on_host) free_host_or_dev(ptrs[l], lb);
+                else backend_.free_block(ptrs[l], lb);
+                ptrs[l] = nullptr;
+            }
             phys_[pid] = PhysBlock{};
         }
     }
@@ -131,6 +138,73 @@ public:
         return grew;
     }
 
+    bool ensure_slot_blocks_streaming(int slot_id, int needed_tokens, int resident_blocks, int pin_head_blocks = 1) {
+        check_slot(slot_id);
+        if (needed_tokens <= 0) return false;
+        const size_t need = blocks_for(needed_tokens);
+        size_t& len = slot_len_[static_cast<size_t>(slot_id)];
+        if (len >= need) return false;
+        int32_t* tbl = slot_row(slot_id);
+        const int tail_keep = std::max(1, resident_blocks - std::max(0, pin_head_blocks));
+        const int cold_end = static_cast<int>(need) - tail_keep;
+        while (len < need) {
+            const int b = static_cast<int>(len);
+            const bool want_host = (resident_blocks > 0) && (b >= pin_head_blocks) && (b < cold_end);
+            const int32_t pid = want_host ? alloc_host_phys() : alloc_phys();
+            tbl[len++] = pid;
+            add_slot_ref(pid);
+        }
+        slot_dirty_[static_cast<size_t>(slot_id)] = 1u;
+        return true;
+    }
+
+    size_t demote_cold_blocks(int slot_id, int resident_blocks, int active_end_block, int pin_head_blocks, size_t copy_bytes) {
+        check_slot(slot_id);
+        if (resident_blocks <= 0 || active_end_block < 0) return 0;
+        const size_t len = slot_len_[static_cast<size_t>(slot_id)];
+        if (len == 0) return 0;
+        const int tail_keep = std::max(1, resident_blocks - std::max(0, pin_head_blocks));
+        const int cold_end = active_end_block - tail_keep + 1;
+        if (cold_end <= pin_head_blocks) return 0;
+        int32_t* tbl = slot_row(slot_id);
+        const size_t n_lay = static_cast<size_t>(geom_.num_layers);
+        const size_t max_b = std::min(len, static_cast<size_t>(cold_end));
+        struct Pending { size_t b; int32_t old_pid; int32_t hpid; };
+        std::vector<Pending> pending;
+        try {
+            for (size_t b = static_cast<size_t>(std::max(0, pin_head_blocks)); b < max_b; ++b) {
+                const int32_t old_pid = tbl[b];
+                if (old_pid < 0 || static_cast<size_t>(old_pid) >= phys_count_) continue;
+                const auto& old_pb = phys_[static_cast<size_t>(old_pid)];
+                if (old_pb.on_host || old_pb.refcount != 1u) continue;
+                const int32_t hpid = alloc_host_phys();
+                pending.push_back({b, old_pid, hpid});
+                void* const* src = phys_ptrs_.data() + static_cast<size_t>(old_pid) * n_lay;
+                void** dst = phys_ptrs_.data() + static_cast<size_t>(hpid) * n_lay;
+                for (size_t l = 0; l < n_lay; ++l) copy_d2h(dst[l], src[l], copy_bytes);
+            }
+            if (pending.empty()) return 0;
+            backend_.sync();
+        } catch (...) {
+            bool drained = pending.empty();
+            if (!drained) {
+                try { backend_.sync(); drained = true; } catch (...) {}
+            }
+            if (drained) {
+                for (const auto& pd : pending) free_host_ids_.push_back(pd.hpid);
+            }
+            throw;
+        }
+        for (const auto& pd : pending) {
+            add_slot_ref(pd.hpid);
+            tbl[pd.b] = pd.hpid;
+            drop_slot_ref(pd.old_pid);
+            ++demotions_to_host_;
+        }
+        slot_dirty_[static_cast<size_t>(slot_id)] = 1u;
+        return pending.size();
+    }
+
     bool prepare_slot_write(int slot_id, int start_pos, int end_pos) {
         check_slot(slot_id);
         if (end_pos <= 0 || start_pos >= end_pos) return false;
@@ -145,25 +219,36 @@ public:
         try {
             for (size_t b = b0; b <= b1; ++b) {
                 const int32_t old_pid = tbl[b];
-                if (phys_[static_cast<size_t>(old_pid)].refcount <= 1u) continue;
-                const int32_t new_pid = alloc_phys();
+                const auto& old_pb = phys_[static_cast<size_t>(old_pid)];
+                if (old_pb.refcount <= 1u) continue;
+                const bool on_host = old_pb.on_host;
+                const int32_t new_pid = on_host ? alloc_host_phys() : alloc_phys();
                 attach_scratch_[b] = new_pid;
                 void* const* src = phys_ptrs_.data() + static_cast<size_t>(old_pid) * n_lay;
                 void** dst = phys_ptrs_.data() + static_cast<size_t>(new_pid) * n_lay;
-                for (size_t l = 0; l < n_lay; ++l) backend_.d2d(dst[l], src[l], lb);
-                did_copy = true;
+                if (on_host) {
+                    for (size_t l = 0; l < n_lay; ++l) std::memcpy(dst[l], src[l], lb);
+                } else {
+                    for (size_t l = 0; l < n_lay; ++l) backend_.d2d(dst[l], src[l], lb);
+                    did_copy = true;
+                }
             }
             if (did_copy) backend_.sync();
         } catch (...) {
-            bool drained = false;
-            try {
-                backend_.sync();
-                drained = true;
-            } catch (...) {
+            bool drained = !did_copy;
+            if (!drained) {
+                try {
+                    backend_.sync();
+                    drained = true;
+                } catch (...) {
+                }
             }
             if (drained) {
                 for (size_t b = b0; b <= b1; ++b) {
-                    if (attach_scratch_[b] >= 0) free_ids_.push_back(attach_scratch_[b]);
+                    const int32_t pid = attach_scratch_[b];
+                    if (pid < 0) continue;
+                    if (phys_[static_cast<size_t>(pid)].on_host) free_host_ids_.push_back(pid);
+                    else free_ids_.push_back(pid);
                 }
             }
             for (size_t b = b0; b <= b1; ++b) attach_scratch_[b] = -1;
@@ -331,17 +416,47 @@ public:
             return nullptr;
         return phys_ptrs_[static_cast<size_t>(pid) * static_cast<size_t>(geom_.num_layers) + static_cast<size_t>(l)];
     }
+    bool is_host_block(int32_t pid) const noexcept {
+        return pid >= 0 && static_cast<size_t>(pid) < phys_count_ && phys_[static_cast<size_t>(pid)].on_host;
+    }
+    size_t count_slot_host_blocks(int slot_id) const {
+        check_slot(slot_id);
+        const int32_t* tbl = slot_row(slot_id);
+        const size_t len = slot_len_[static_cast<size_t>(slot_id)];
+        size_t n = 0;
+        for (size_t b = 0; b < len; ++b) if (is_host_block(tbl[b])) ++n;
+        return n;
+    }
+    void collect_slot_layer_host_blocks(int layer_idx, int slot_id, uint64_t* out_ptrs, int stride,
+                                        std::vector<std::pair<int, const void*>>& out_host_blks) const {
+        check_slot(slot_id);
+        if (layer_idx < 0 || layer_idx >= geom_.num_layers) throw std::out_of_range("PagedKvTable: layer_idx");
+        out_host_blks.clear();
+        std::memset(out_ptrs, 0, static_cast<size_t>(std::max(0, stride)) * sizeof(uint64_t));
+        const size_t n_lay = static_cast<size_t>(geom_.num_layers);
+        const int32_t* tbl = slot_row(slot_id);
+        const int n = std::min<int>(static_cast<int>(slot_len_[static_cast<size_t>(slot_id)]), std::max(0, stride));
+        for (int b = 0; b < n; ++b) {
+            const int32_t pid = tbl[b];
+            if (pid < 0 || static_cast<size_t>(pid) >= phys_count_) continue;
+            void* p = phys_ptrs_[static_cast<size_t>(pid) * n_lay + static_cast<size_t>(layer_idx)];
+            out_ptrs[b] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+            if (phys_[static_cast<size_t>(pid)].on_host && p) out_host_blks.emplace_back(b, p);
+        }
+    }
     PagedKvStats stats() const noexcept {
         const size_t saved = total_slot_refs_ >= unique_slot_blocks_ ? (total_slot_refs_ - unique_slot_blocks_) : 0u;
+        const size_t vram_blks = total_alloc_blocks_ >= host_alloc_blocks_ ? (total_alloc_blocks_ - host_alloc_blocks_) : 0u;
         const uint64_t bb = geom_.bundle_bytes();
         return {unique_phys_blocks_, free_ids_.size(), total_alloc_blocks_, cached_count_, total_slot_refs_,
-                unique_slot_blocks_, saved, unique_phys_blocks_ * bb, total_alloc_blocks_ * bb,
+                unique_slot_blocks_, saved, unique_phys_blocks_ * bb, vram_blks * bb,
                 total_slot_refs_ * bb, saved * bb, cow_detaches_, cow_bytes_copied_,
-                zc_attach_blocks_, zc_attach_calls_, evictions_};
+                zc_attach_blocks_, zc_attach_calls_, evictions_,
+                vram_blks, host_alloc_blocks_, host_alloc_blocks_ * bb, demotions_to_host_};
     }
 
 private:
-    struct PhysBlock { uint32_t refcount = 0, slot_refs = 0; bool sealed = false, has_mem = false; };
+    struct PhysBlock { uint32_t refcount = 0, slot_refs = 0; bool sealed = false, has_mem = false, on_host = false; };
     struct Node { PagedKvKey key{}; int32_t phys_id = -1; uint32_t prev = kPagedKvNone, next = kPagedKvNone; };
 
     static size_t hash_key(const PagedKvKey& k) noexcept {
@@ -385,7 +500,53 @@ private:
     void dec_ref(int32_t pid) noexcept {
         if (pid < 0 || static_cast<size_t>(pid) >= phys_count_) return;
         auto& pb = phys_[static_cast<size_t>(pid)];
-        if (pb.refcount > 0u && --pb.refcount == 0u) { --unique_phys_blocks_; pb.sealed = false; free_ids_.push_back(pid); }
+        if (pb.refcount > 0u && --pb.refcount == 0u) {
+            --unique_phys_blocks_; pb.sealed = false;
+            if (pb.on_host) free_host_ids_.push_back(pid); else free_ids_.push_back(pid);
+        }
+    }
+    void* alloc_host_or_dev(size_t lb) {
+        if constexpr (requires { backend_.alloc_host_block(lb); }) return backend_.alloc_host_block(lb);
+        return backend_.alloc_block(lb);
+    }
+    void free_host_or_dev(void* p, size_t lb) noexcept {
+        if constexpr (requires { backend_.free_host_block(p, lb); }) backend_.free_host_block(p, lb);
+        else backend_.free_block(p, lb);
+    }
+    void copy_d2h(void* dst, const void* src, size_t n) {
+        if constexpr (requires { backend_.d2h(dst, src, n); }) backend_.d2h(dst, src, n);
+        else backend_.d2d(dst, src, n);
+    }
+    int32_t alloc_host_phys() {
+        if (!free_host_ids_.empty()) {
+            const int32_t pid = free_host_ids_.back();
+            free_host_ids_.pop_back();
+            phys_[static_cast<size_t>(pid)].sealed = false;
+            return pid;
+        }
+        const bool from_trimmed = !trimmed_ids_.empty();
+        int32_t pid = -1;
+        if (from_trimmed) { pid = trimmed_ids_.back(); trimmed_ids_.pop_back(); }
+        else if (phys_count_ < max_phys_blocks_) pid = static_cast<int32_t>(phys_count_++);
+        else throw std::runtime_error("PagedKvTable: physical block pool exhausted (host)");
+        const size_t n_lay = static_cast<size_t>(geom_.num_layers), lb = geom_.layer_block_bytes;
+        void** ptrs = phys_ptrs_.data() + static_cast<size_t>(pid) * n_lay;
+        size_t allocated = 0;
+        try {
+            for (; allocated < n_lay; ++allocated) {
+                void* p = alloc_host_or_dev(lb);
+                if (!p) throw std::runtime_error("PagedKvTable: alloc_host_block returned null");
+                ptrs[allocated] = p;
+            }
+        } catch (...) {
+            for (size_t i = 0; i < allocated; ++i) { free_host_or_dev(ptrs[i], lb); ptrs[i] = nullptr; }
+            if (from_trimmed) trimmed_ids_.push_back(pid); else --phys_count_;
+            throw;
+        }
+        phys_[static_cast<size_t>(pid)] = PhysBlock{0u, 0u, false, true, true};
+        ++total_alloc_blocks_;
+        ++host_alloc_blocks_;
+        return pid;
     }
     int32_t pop_free() noexcept {
         const int32_t pid = free_ids_.back();
@@ -417,7 +578,7 @@ private:
             if (from_trimmed) trimmed_ids_.push_back(pid); else --phys_count_;
             throw;
         }
-        phys_[static_cast<size_t>(pid)] = PhysBlock{0u, 0u, false, true};
+        phys_[static_cast<size_t>(pid)] = PhysBlock{0u, 0u, false, true, false};
         ++total_alloc_blocks_;
         return pid;
     }
@@ -465,7 +626,8 @@ private:
     uint64_t cow_detaches_ = 0, cow_bytes_copied_ = 0, zc_attach_blocks_ = 0, zc_attach_calls_ = 0, evictions_ = 0;
     std::vector<PhysBlock> phys_;
     std::vector<void*> phys_ptrs_;
-    std::vector<int32_t> free_ids_, trimmed_ids_, slots_, attach_scratch_, witness_;
+    size_t host_alloc_blocks_ = 0; uint64_t demotions_to_host_ = 0;
+    std::vector<int32_t> free_ids_, free_host_ids_, trimmed_ids_, slots_, attach_scratch_, witness_;
     std::vector<size_t> slot_len_;
     std::vector<uint8_t> slot_dirty_;
     std::vector<uint32_t> buckets_, free_entries_;

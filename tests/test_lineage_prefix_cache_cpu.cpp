@@ -47,7 +47,25 @@ int main() {
         assert(bp_off.system_pos == 0 && bp_off.pre_think_pos == 0 && !bp_off.capture_prompt_end);
     }
 
-    // 1b. Client that sends the latest reasoning once and drops it on the next call (tool loop without a trailing <think>).
+    // 1b. A short user turn after a large system block still plans the system checkpoint, so a
+    //     later session can restore it instead of re-prefilling the whole block.
+    {
+        const int kThink = 99999;
+        const auto bp_short = xe2::plan_lineage_breakpoints(seq(2060), /*matched_len=*/0,
+                                                            /*system_prefix_tokens=*/2048, kThink, true);
+        assert(bp_short.system_pos == 2048);
+        assert(bp_short.capture_prompt_end);
+
+        // One token left to evaluate: still a usable strict prefix.
+        const auto bp_one = xe2::plan_lineage_breakpoints(seq(2049), 0, 2048, kThink, true);
+        assert(bp_one.system_pos == 2048);
+
+        // No suffix: the system block is the whole prompt, so it cannot be a strict prefix checkpoint.
+        const auto bp_none = xe2::plan_lineage_breakpoints(seq(2048), 0, 2048, kThink, true);
+        assert(bp_none.system_pos == 0);
+    }
+
+    // 1c. Client that sends the latest reasoning once and drops it on the next call (tool loop without a trailing <think>).
     {
         const int kThink = 99999;
         Cache c(/*enabled=*/true, /*max_bytes=*/1024, /*max_checkpoints=*/4);

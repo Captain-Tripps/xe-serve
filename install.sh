@@ -6,10 +6,10 @@ set -euo pipefail
 # (reusing complete local kernels, building with ocloc+python3, or downloading
 # a compatible SHA-256-verified release pack), builds Release binary, and checks GPUs.
 
-# Release version and compatible prebuilt kernel pack (114 required / 126 total files across 38 required + 4 optional modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
-XE_SERVE_VERSION="v0.18.0"
-KERNEL_PACK_VERSION="v0.18.0"
-KERNELS_SHA256="a2c1b5ecb1ae257c8dbd07b041f4f09b78d61fadfcd66452a2d7922be1df0314"
+# Release version and compatible prebuilt kernel pack (114 required / 141 total files across 38 required + 9 optional modules, 0 B spill on bmg_g21 and bmg_g31 + SPIR-V).
+XE_SERVE_VERSION="v0.19.0"
+KERNEL_PACK_VERSION="v0.19.0"
+KERNELS_SHA256="b2ced98dc736582aec7a0e07528d64bea842a2da56b3eec087e724fb8ff6af39"
 PREBUILT_BUNDLE_SHA256=""
 INSTALL_BIN=0
 PREBUILT=0
@@ -67,6 +67,26 @@ has_level_zero_loader() {
   return 1
 }
 
+report_gpu_detection() {
+  local xe_bin="$1"
+  local dev_out=""
+  if ! dev_out="$("$xe_bin" --list-devices 2>/dev/null)"; then
+    echo "[Notice] GPU detection skipped (no accessible Intel GPU or libze_loader on this host)." >&2
+    return 0
+  fi
+  printf '%s\n' "$dev_out"
+  if printf '%s\n' "$dev_out" | grep -qE 'arch=(lnl_m|ptl)\b'; then
+    echo "[Info] Detected Intel Lunar Lake (lnl_m) / Panther Lake (ptl) integrated GPU (UMA)."
+    echo "       Portable SPIR-V JIT works out of the box (no discrete Battlemage card required)."
+    if printf '%s\n' "$dev_out" | grep -qE 'arch=ptl\b'; then
+      echo "       Panther Lake (ptl) automatically defaults --prefill-chunk to 8 for exact output."
+    fi
+    echo "       Optional native AOT build: KERNEL_DEVS=lnl_m,ptl bash kernels/build_all.sh (requires ocloc with lnl_m/ptl support)."
+  elif printf '%s\n' "$dev_out" | grep -qE 'arch=bmg_g(21|31)\b'; then
+    echo "[Info] Detected discrete Intel Arc Battlemage GPU (native AOT kernels ready)."
+  fi
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --install-bin) INSTALL_BIN=1; shift ;;
@@ -88,7 +108,7 @@ while [ $# -gt 0 ]; do
       PREBUILT_BIN_DIR="$2"; shift 2 ;;
     -h|--help)
       echo "Usage: ./install.sh [--install-bin] | [--update [--check] [--prebuilt] [--pre]] | [--prebuilt [--bundle <tar.gz>] [--bundle-sha256 <hex>] [--prefix <dir>] [--bin-dir <dir>]]"
-      echo "  Default: builds build/xe-serve from source, ensures Xe2 AOT + SPIR-V kernels are present, and verifies Intel GPU detection."
+      echo "  Default: builds build/xe-serve from source, ensures Xe2/Xe3 AOT + portable SPIR-V kernels are present, and verifies Intel GPU detection."
       echo "  --install-bin       Also symlink ~/.local/bin/xe-serve (so 'xe-serve' is in PATH)."
       echo "  --update            Check for the latest release and upgrade cleanly (weights stay 100% compatible)."
       echo "  --check             With --update: report available version without modifying files."
@@ -224,9 +244,7 @@ install_prebuilt() {
   echo ""
   echo "==> Verifying installed binary..."
   if "${PREBUILT_BIN_DIR}/xe-serve" --version 2>/dev/null; then
-    if ! "${PREBUILT_BIN_DIR}/xe-serve" --list-devices 2>/dev/null; then
-      echo "[Notice] GPU detection skipped (no accessible Intel GPU or libze_loader on this host)." >&2
-    fi
+    report_gpu_detection "${PREBUILT_BIN_DIR}/xe-serve"
   else
     echo "[Notice] Could not execute xe-serve --version (check that libze_loader.so is installed)." >&2
   fi
@@ -378,7 +396,7 @@ if [ -e /dev/dri/renderD128 ] && [ ! -r /dev/dri/renderD128 ]; then
   echo "          Run: sudo usermod -aG render,video $USER && newgrp render" >&2
 fi
 
-echo "==> Checking Xe2 kernel binaries (AOT bmg_g21 + bmg_g31 + portable SPIR-V)..."
+echo "==> Checking Xe2/Xe3 kernel binaries (AOT bmg_g21 + bmg_g31 + portable SPIR-V for LNL/PTL iGPUs)..."
 need_kernels=0
 if [ -n "$(missing_kernel)" ]; then
   need_kernels=1
@@ -393,7 +411,7 @@ for source in kernels/*.cl kernels/*.h; do
     required_sources+=("$source")
   fi
 done
-SRC_SHA="v0.18.0-abi1:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
+SRC_SHA="v0.19.0-abi1:$(cat "${required_sources[@]}" kernels/build_all.sh | sha256sum | awk '{print $1}')"
 if [ "$need_kernels" -eq 0 ]; then
   stamp_src="$(cat kernels/.src_sha256 2>/dev/null || true)"
   if [ "$stamp_src" != "$SRC_SHA" ]; then
@@ -477,6 +495,37 @@ else
   echo "    Found all ${KERNEL_STEM_COUNT} compiled kernel modules (bmg_g21 + bmg_g31 + SPIR-V) in kernels/."
 fi
 
+# Older verified packs may omit Pixtral. build_all.sh writes beside itself,
+# so isolate its output while keeping the normal compiler cache.
+build_optional_pixtral() (
+  cd kernels || exit 1
+  triple=(nemochonk_vision{.spv,_bmg_g21.bin,_bmg_g31.bin})
+  stage=""
+  for file in "${triple[@]}"; do
+    if [[ ! -f "$file" || ! -s "$file" || nemochonk_vision.cl -nt "$file" ]]; then
+      stage="$(mktemp -d .pixtral.XXXXXXXX)" || exit 1
+      break
+    fi
+  done
+  [[ -n "$stage" ]] || exit 0
+  trap 'rm -rf -- "$stage"' EXIT
+  cp build_all.sh nemochonk_vision.cl "$stage/" || exit 1
+  cache="${XE_KERNEL_BUILD_CACHE:-build/cache}"
+  [[ "$cache" = /* ]] || cache="$PWD/$cache"
+  XE_KERNEL_BUILD_CACHE="$cache" ONLY_STEMS=nemochonk_vision bash "$stage/build_all.sh" || exit 1
+
+  # A restricted target list can also succeed with an incomplete triple.
+  outputs=()
+  for file in "${triple[@]}"; do
+    [[ -f "$stage/$file" && -s "$stage/$file" && ! -L "$stage/$file" && ! -d "$file" ]] || exit 1
+    outputs+=("$stage/$file")
+  done
+  mv -f "${outputs[@]}" ./
+)
+if command -v ocloc >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && ! build_optional_pixtral; then
+  echo "[Notice] Optional NemoChonk vision kernel build failed." >&2
+fi
+
 echo "==> Building xe-serve (Release)..."
 if command -v ccache >/dev/null 2>&1; then
   export CCACHE_SLOPPINESS="${CCACHE_SLOPPINESS:-pch_defines,time_macros}"
@@ -502,9 +551,7 @@ cmake --build build --parallel "$(nproc)"
 echo ""
 echo "==> Verifying binary and Intel GPU detection..."
 ./build/xe-serve --version
-if ! ./build/xe-serve --list-devices; then
-  echo "[Notice] GPU detection skipped (no accessible Intel GPU on this build host)." >&2
-fi
+report_gpu_detection ./build/xe-serve
 
 if [ "$INSTALL_BIN" -eq 1 ]; then
   mkdir -p "$HOME/.local/bin"
