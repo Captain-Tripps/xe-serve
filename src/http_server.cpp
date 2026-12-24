@@ -3297,6 +3297,7 @@ int run_openai_http_server(
                     return;
                 }
                 metrics->record(gen.stats);
+                metrics->record_success();
                 prep.greq.on_start = {};
                 metric_request.reset();
                 GenerateStats& stats = gen.stats;
@@ -3531,6 +3532,7 @@ int run_openai_http_server(
                     return;
                 }
                 metrics->record(gen.stats);
+                metrics->record_success();
                 prep.greq.on_start = {};
                 metric_request.reset();
                 if (gen.client_disconnected) return;
@@ -3683,6 +3685,7 @@ int run_openai_http_server(
                     return;
                 }
                 metrics->record(gen.stats);
+                metrics->record_success();
                 prep.greq.on_start = {};
                 metric_request.reset();
                 if (gen.client_disconnected) return;
