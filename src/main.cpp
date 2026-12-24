@@ -3389,6 +3389,7 @@ public:
         xe2::Q4DFlashIngestTracker df_ingest;
         int kv_reserved = 0;
         std::shared_ptr<xe2::Q4PrefixEntry> parked_state;
+        std::chrono::steady_clock::time_point t_parked{};
 
         void record_generated_token() {
             ++completion_tokens;
@@ -5072,6 +5073,7 @@ private:
                     continue;
                 }
                 j->finish_reason = "stop";
+                queue_stats_->note_unparked();
                 j->parked_state.reset();
                 slot_live_[(size_t)j->slot_id].invalidate();
                 try {
@@ -5084,9 +5086,12 @@ private:
             if (active.empty() && uploads.empty() && !parked_.empty()) {
                 auto j = parked_.front();
                 parked_.erase(parked_.begin());
+                queue_stats_->note_unparked();
                 try {
                     restore_parked_decoder(j);
                     active.push_back(j);
+                    std::fprintf(stderr, "[KV-POOL] resumed the request on slot %d at %d tokens after %.1f s\n", j->slot_id, j->cur_pos,
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - j->t_parked).count());
                 } catch (...) {
                     j->parked_state.reset();
                     slot_live_[(size_t)j->slot_id].invalidate();
@@ -5110,8 +5115,17 @@ private:
                     throw std::runtime_error("Unified KV pool: single-slot growth exceeds usable capacity");
                 if (victim != active.size()) {
                     auto j = active[victim];
-                    if (park_decoder(j)) parked_.push_back(j);
+                    const bool parked = park_decoder(j);
                     active.erase(active.begin() + (ptrdiff_t)victim);
+                    if (parked) {
+                        // Say so: the request stops producing tokens until the others are done, and nothing else showed why.
+                        j->t_parked = std::chrono::steady_clock::now();
+                        parked_.push_back(j);
+                        queue_stats_->note_parked();
+                        std::fprintf(stderr, "[KV-POOL] parked the request on slot %d at %d tokens: the pool has no room for the "
+                                             "growth of every running request; it resumes once the other %zu running request%s done\n",
+                                     j->slot_id, j->cur_pos, active.size(), active.size() == 1 ? " is" : "s are");
+                    }
                     continue;
                 }
             }
@@ -10112,7 +10126,8 @@ static void print_usage() {
         "  --moe-kv-lend 0|1             Qwen4 MoE only, with --moe-cache-slots and --kv-unified: lend unmapped unified-KV pages to extra\n"
         "                                expert slots while contexts are short, and take them back (drain, evict, unmap) before KV needs them.\n"
         "                                A reserve of 1/16 of the pool is never lent. Extra slots go to the largest residency class. Bit-exact. Env: XE_MOE_KV_LEND.\n"
-        "  --moe-hot-profile PATH        Qwen4 MoE only, with --moe-cache-slots: persistent hot-expert ranking (XEH1, CRC32C, bound to the model\n"
+        "  --moe-hot-profile PATH        Persistent hot-expert profile for Qwen4 MoE (needs --moe-cache-slots), DeepSeek-V4.1, GLM-5.3 and\n"
+        "                                NemoChonk; any other model type is refused. Qwen4 MoE: XEH1 ranking (CRC32C, bound to the model\n"
         "                                and layer range; a mismatch fails closed). Fills VRAM slots hottest-first at start, pre-stages the next\n"
         "                                ranks into tier-2 host RAM, saves atomically on shutdown and every 300 s. Env: XE_MOE_HOT_PROFILE.\n"
         "  --ngram-table PATH            Qwen4 MoE only: host PLE N-gram table path (XE4NGR1: ngram_int8_row128.bin or ngram_lm4_row128.bin;\n"
@@ -10215,13 +10230,7 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
 
     auto make_hw = [&]() -> HardwareState {
         HardwareState hw;
-        hw.devices = detected;
-        hw.gpus = detected.empty() ? 1 : (int)detected.size();
-        if (!detected.empty()) {
-            uint64_t min_vram = detected.front().vram_bytes;
-            for (const auto& d : detected) min_vram = std::min(min_vram, d.vram_bytes);
-            hw.per_gpu_vram_gb = (double)min_vram / 1073741824.0;
-        }
+        set_detected_gpus(hw, detected);
         const HostRam ram = probe_host_ram_gb();
         hw.host_ram_gb = ram.total_gb;
         hw.host_ram_avail_gb = ram.avail_gb;
@@ -11715,8 +11724,8 @@ static int run_main(int argc, char** original_argv) {
         if (!moe_cache.enabled) throw std::runtime_error("--moe-kv-lend needs --moe-cache-slots <N|auto>: it sizes the expert cache");
     }
     if (!moe_cache.hot_profile.empty()) {
-        if (!qwen4_moe_type && !dsv41_type && !nemochonk_type) {
-            throw std::runtime_error("--moe-hot-profile is Qwen4 MoE / DeepSeek-V4.1 / NemoChonk only (got model_type=" + model_type + ")");
+        if (!qwen4_moe_type && !dsv41_type && !glm5_type && !nemochonk_type) {
+            throw std::runtime_error("--moe-hot-profile is Qwen4 MoE / DeepSeek-V4.1 / GLM-5.3 / NemoChonk only (got model_type=" + model_type + ")");
         }
         if (qwen4_moe_type && !moe_cache.enabled) {
             throw std::runtime_error("--moe-hot-profile on Qwen4 MoE needs --moe-cache-slots <N|auto>");
