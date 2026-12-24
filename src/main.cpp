@@ -12261,11 +12261,19 @@ static int run_main(int argc, char** original_argv) {
         std::printf("[tokenizer] Loaded %zu tokens in %.1f ms\n", tok.vocab_size(), tms);
         if (tok.is_o11y_flash_template()) {
             std::printf("[tokenizer] O11y-1 Flash chat template (SHA-256 %.12s...)\n", Tokenizer::kO11yFlashChatTemplateSha256);
+        } else if (tok.is_qwen38_flash_template()) {
+            std::printf("[tokenizer] Qwen3.8-Flash-Next chat template (SHA-256 %.12s...)\n",
+                        Tokenizer::kQwen38FlashNextChatTemplateSha256);
         } else if (!tok.o11y_template_unknown_sha256().empty()) {
             std::fprintf(stderr,
                          "[tokenizer] Warning: chat template looks like O11y-1 Flash but its SHA-256 %s is not the "
                          "supported revision; chat requests for qwen3_5 models will be refused\n",
                          tok.o11y_template_unknown_sha256().c_str());
+        } else if (!tok.qwen38_template_unknown_sha256().empty()) {
+            std::fprintf(stderr,
+                         "[tokenizer] Warning: chat template looks like Qwen3.8-Flash-Next but its SHA-256 %s is not the "
+                         "supported revision; chat requests for qwen4_exp models will be refused\n",
+                         tok.qwen38_template_unknown_sha256().c_str());
         }
     }
 
