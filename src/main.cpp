@@ -10230,13 +10230,7 @@ static int run_launcher_subcommand(int argc, char** original_argv) {
 
     auto make_hw = [&]() -> HardwareState {
         HardwareState hw;
-        hw.devices = detected;
-        hw.gpus = detected.empty() ? 1 : (int)detected.size();
-        if (!detected.empty()) {
-            uint64_t min_vram = detected.front().vram_bytes;
-            for (const auto& d : detected) min_vram = std::min(min_vram, d.vram_bytes);
-            hw.per_gpu_vram_gb = (double)min_vram / 1073741824.0;
-        }
+        set_detected_gpus(hw, detected);
         const HostRam ram = probe_host_ram_gb();
         hw.host_ram_gb = ram.total_gb;
         hw.host_ram_avail_gb = ram.avail_gb;
