@@ -345,6 +345,7 @@ SUITES = [
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
+    py("test_http_probe_lane"),  # builds tests/http_mock_server.cpp itself
     py("test_secret_argv_mask"),  # compiles a driver that proves --api-key/--hf-token are masked in /proc cmdline
     py("test_moe_hot_profile_startup"),  # family check of --moe-hot-profile on the real binary; skips without build/xe-serve
     py("test_xe_census"),
