@@ -467,6 +467,7 @@ struct MuseGlimmerVisionEncoder::Impl {
     ze_module_handle_t mod256 = nullptr;
     ze_module_handle_t mod128 = nullptr;
     ze_kernel_handle_t k_bf16_gemm_xmx = nullptr;
+    ze_kernel_handle_t k_bf16_gemm_wide = nullptr; // same bytes, faster from ~100 rows; null on older kernel packs
     ze_kernel_handle_t k_vis_dequant_q4 = nullptr;
     ze_kernel_handle_t k_vis_dequant_i8 = nullptr;
     ze_kernel_handle_t k_vis_add_pos_emb = nullptr;
@@ -475,6 +476,7 @@ struct MuseGlimmerVisionEncoder::Impl {
     ze_kernel_handle_t k_vis_gather_rows = nullptr;
     ze_kernel_handle_t k_vis_rope_2d = nullptr;
     ze_kernel_handle_t k_vis_attn = nullptr;
+    ze_kernel_handle_t k_vis_attn_xmx = nullptr; // null on older kernel packs, or with XE_MUSE_VIS_XMX_ATTN=0
     ze_kernel_handle_t k_vis_pixel_shuffle = nullptr;
 
     // Weights
@@ -689,6 +691,15 @@ struct MuseGlimmerVisionEncoder::Impl {
         return lin;
     }
 
+    // C[M, N] = A[M, K] @ B[N, K]^T
+    void launch_gemm(void* a, void* b, void* c, int M, int K, int N) {
+        if (k_bf16_gemm_wide && M >= 128 && K % 32 == 0 && N % 32 == 0) {
+            rt->launch(k_bf16_gemm_wide, ceil_div_u32(N, 128), ceil_div_u32(M, 256), 1, 512, 1, 1, a, b, c, M, K, N);
+        } else {
+            rt->launch(k_bf16_gemm_xmx, ceil_div_u32(N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1, a, b, c, M, K, N);
+        }
+    }
+
     // Returns the BF16 [N, K] weight in VRAM: dequantizes or copies it into `tmp` unless it already lives there.
     // The command list is in order, so a later stage into the same `tmp` waits for the GEMM that reads this one.
     void* stage_weight(const VisLinear& lin, void* tmp) {
@@ -719,8 +730,7 @@ struct MuseGlimmerVisionEncoder::Impl {
     // When act_mode == 2, residual `res_io` is updated in-place: res_io = res_io + bf16(gemm_out + bias).
     void run_staged(const VisLinear& lin, void* w_bf16, void* d_in, void* d_gemm_out, int M,
                     void* d_res_io, int act_mode) {
-        rt->launch(k_bf16_gemm_xmx, ceil_div_u32(lin.N, 64), ceil_div_u32(M, 32), 1, 64, 1, 1,
-                   d_in, w_bf16, d_gemm_out, M, lin.K, lin.N);
+        launch_gemm(d_in, w_bf16, d_gemm_out, M, lin.K, lin.N);
 
         const int has_bias = (lin.bias_dev != nullptr) ? 1 : 0;
         if (has_bias || act_mode != 0) {
@@ -737,6 +747,7 @@ struct MuseGlimmerVisionEncoder::Impl {
         mod128 = rt->load_module(kernel_dir, "muse_glimmer_ops_decode128", "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -DMG_DECODE128_ONLY");
 
         k_bf16_gemm_xmx     = rt->get_kernel(mod256, "mg_bf16_gemm_xmx_bf16");
+        k_bf16_gemm_wide    = rt->try_get_kernel(mod256, "mg_bf16_gemm_xmx_wide_bf16");
         k_vis_dequant_q4    = rt->get_kernel(mod128, "mg_vis_dequant_q4_g32_bf16");
         k_vis_dequant_i8    = rt->get_kernel(mod128, "mg_vis_dequant_i8_g32_bf16");
         k_vis_add_pos_emb   = rt->get_kernel(mod128, "mg_vis_add_pos_emb_bf16");
@@ -745,6 +756,10 @@ struct MuseGlimmerVisionEncoder::Impl {
         k_vis_gather_rows   = rt->get_kernel(mod128, "mg_vis_gather_rows_bf16");
         k_vis_rope_2d       = rt->get_kernel(mod128, "mg_vis_rope_2d_bf16");
         k_vis_attn          = rt->get_kernel(mod128, "mg_vis_attn_bf16");
+        const char* xa = std::getenv("XE_MUSE_VIS_XMX_ATTN");
+        if (!(xa && xa[0] == '0' && xa[1] == 0) && cfg.head_dim == 96) {
+            k_vis_attn_xmx = rt->try_get_kernel(mod256, "mg_vis_attn_xmx_d96_bf16");
+        }
         k_vis_pixel_shuffle = rt->get_kernel(mod128, "mg_vis_pixel_shuffle_bf16");
     }
 
@@ -799,8 +814,7 @@ struct MuseGlimmerVisionEncoder::Impl {
         upload_vec_synced(*rt, d_sin.ptr, sin_tbl);
 
         // 1. Patch embedding + bilinear pos embedding + ln_pre + window gather
-        rt->launch(k_bf16_gemm_xmx, ceil_div_u32(D, 64), ceil_div_u32(N_p, 32), 1, 64, 1, 1,
-                   d_q.ptr, w_patch_emb, d_x.ptr, N_p, pad_k, D);
+        launch_gemm(d_q.ptr, w_patch_emb, d_x.ptr, N_p, pad_k, D);
         rt->launch(k_vis_add_pos_emb, ceil_div_u32(D, 128), static_cast<uint32_t>(N_p), 1, 128, 1, 1,
                    d_x.ptr, w_pos_table, d_idx4.ptr, d_w4.ptr, N_p, D);
         rt->launch(k_vis_norm, static_cast<uint32_t>(N_p), 1, 1, 256, 1, 1,
@@ -829,7 +843,8 @@ struct MuseGlimmerVisionEncoder::Impl {
 
             void* cu_ptr = is_full ? d_cu_full.ptr : d_cu_win.ptr;
             const int n_segs = is_full ? 1 : n_win_segs;
-            rt->launch(k_vis_attn, ceil_div_u32(N_p, 8), static_cast<uint32_t>(H), 1, 128, 1, 1,
+            rt->launch(k_vis_attn_xmx ? k_vis_attn_xmx : k_vis_attn, ceil_div_u32(N_p, k_vis_attn_xmx ? 128 : 8),
+                       static_cast<uint32_t>(H), 1, 128, 1, 1,
                        d_q.ptr, d_k.ptr, d_v.ptr, cu_ptr, d_h.ptr, n_segs, N_p, H, hd, attn_scale);
 
             run_linear(L.proj, d_h.ptr, d_v.ptr, N_p, d_x.ptr, 2);
