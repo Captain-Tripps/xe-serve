@@ -3389,6 +3389,7 @@ public:
         xe2::Q4DFlashIngestTracker df_ingest;
         int kv_reserved = 0;
         std::shared_ptr<xe2::Q4PrefixEntry> parked_state;
+        std::chrono::steady_clock::time_point t_parked{};
 
         void record_generated_token() {
             ++completion_tokens;
@@ -5072,6 +5073,7 @@ private:
                     continue;
                 }
                 j->finish_reason = "stop";
+                queue_stats_->note_unparked();
                 j->parked_state.reset();
                 slot_live_[(size_t)j->slot_id].invalidate();
                 try {
@@ -5084,9 +5086,12 @@ private:
             if (active.empty() && uploads.empty() && !parked_.empty()) {
                 auto j = parked_.front();
                 parked_.erase(parked_.begin());
+                queue_stats_->note_unparked();
                 try {
                     restore_parked_decoder(j);
                     active.push_back(j);
+                    std::fprintf(stderr, "[KV-POOL] resumed the request on slot %d at %d tokens after %.1f s\n", j->slot_id, j->cur_pos,
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - j->t_parked).count());
                 } catch (...) {
                     j->parked_state.reset();
                     slot_live_[(size_t)j->slot_id].invalidate();
@@ -5110,8 +5115,17 @@ private:
                     throw std::runtime_error("Unified KV pool: single-slot growth exceeds usable capacity");
                 if (victim != active.size()) {
                     auto j = active[victim];
-                    if (park_decoder(j)) parked_.push_back(j);
+                    const bool parked = park_decoder(j);
                     active.erase(active.begin() + (ptrdiff_t)victim);
+                    if (parked) {
+                        // Say so: the request stops producing tokens until the others are done, and nothing else showed why.
+                        j->t_parked = std::chrono::steady_clock::now();
+                        parked_.push_back(j);
+                        queue_stats_->note_parked();
+                        std::fprintf(stderr, "[KV-POOL] parked the request on slot %d at %d tokens: the pool has no room for the "
+                                             "growth of every running request; it resumes once the other %zu running request%s done\n",
+                                     j->slot_id, j->cur_pos, active.size(), active.size() == 1 ? " is" : "s are");
+                    }
                     continue;
                 }
             }
