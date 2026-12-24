@@ -1071,6 +1071,10 @@ struct MuseGlimmerModel::Impl {
     ze_kernel_handle_t k_gqa_splitkv_xmx = nullptr; // XMX split-KV verify attention (BF16 KV, M <= 16); null on older packs
     bool use_xmx_verify_attn = false;
     ze_kernel_handle_t k_gqa_prefill_q4_xmx = nullptr;
+    ze_kernel_handle_t k_gqa_prefill_q4_xmx_r16 = nullptr; // 16 query rows per work-group; null on older packs
+    ze_kernel_handle_t k_gqa_splitkv_q4_xmx = nullptr;     // XMX split-KV verify attention (Q4 KV, M <= 8); null on older packs
+    ze_kernel_handle_t k_gqa_splitkv_q4_xmx_r16 = nullptr; // same rows, 9 <= M <= 16
+    bool use_xmx_verify_attn_q4 = false;
 
     // Shared EXL3 (mul1) modules & runtime (loaded lazily when cfg.quant_format == EXL3_MUL1)
     bool exl3_ready = false;
@@ -1280,6 +1284,11 @@ struct MuseGlimmerModel::Impl {
         { const char* e = std::getenv("XE_MG_XMX_DRAFT_ATTN"); use_xmx_draft_attn = k_df_bidir_attn_xmx && !(e && e[0] == '0' && e[1] == 0); }
         { const char* e = std::getenv("XE_MG_XMX_VERIFY_ATTN"); use_xmx_verify_attn = k_gqa_splitkv_xmx && !(e && e[0] == '0' && e[1] == 0); }
         k_gqa_prefill_q4_xmx        = rt->get_kernel(mod256, "mg_gqa_prefill_q4_xmx_d128");
+        k_gqa_prefill_q4_xmx_r16    = rt->try_get_kernel(mod256, "mg_gqa_prefill_q4_xmx_r16_d128");
+        k_gqa_splitkv_q4_xmx        = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_d128");
+        k_gqa_splitkv_q4_xmx_r16    = rt->try_get_kernel(mod256, "mg_gqa_splitkv_q4_xmx_r16_d128");
+        { const char* e = std::getenv("XE_MG_XMX_VERIFY_ATTN");
+          use_xmx_verify_attn_q4 = k_gqa_splitkv_q4_xmx && k_gqa_splitkv_q4_xmx_r16 && !(e && e[0] == '0' && e[1] == 0); }
 
         // Query SKU Xe-core count and L2 cache size for SKU-safe L2-strip sizing (B50..B70).
         ze_device_properties_t props{};
@@ -2749,7 +2758,16 @@ struct MuseGlimmerModel::Impl {
                 }
 
                 if (lw.kv_q4) {
-                    if (M == 1) {
+                    if (M <= kMaxVerify && use_xmx_verify_attn_q4) {
+                        // Both work-group shapes give the same bytes per row, so M=1 matches any verify batch.
+                        const bool r16 = M > 8;
+                        rt->launch(r16 ? k_gqa_splitkv_q4_xmx_r16 : k_gqa_splitkv_q4_xmx, ceil_div_u32(M, r16 ? 16 : 8),
+                                   (uint32_t)hkv_local, (uint32_t)n_splits, r16 ? 512u : 256u, 1, 1,
+                                   d_q, kc, ks, ko, vc, vs, vo,
+                                   d_skv_m, d_skv_l, d_skv_o, M, hq_local, hkv_local, sp_pos, attn_scale, n_splits);
+                        rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
+                                   d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
+                    } else if (M == 1) {
                         rt->launch(k_gqa_splitkv_s1_q4, (uint32_t)hkv_local, (uint32_t)n_splits, 1u, 256, 1, 1,
                                    d_q, kc, ks, ko, vc, vs, vo,
                                    d_skv_m, d_skv_l, d_skv_o, 1, hq_local, hkv_local, sp_pos, attn_scale, n_splits);
@@ -2762,7 +2780,9 @@ struct MuseGlimmerModel::Impl {
                         rt->launch(k_gqa_splitkv_s2, (uint32_t)hq_local, (uint32_t)M, 1, 16, 1, 1,
                                    d_skv_m, d_skv_l, d_skv_o, d_attn_o, M, hq_local, n_splits);
                     } else {
-                        rt->launch(k_gqa_prefill_q4_xmx, ceil_div_u32(M, 8), (uint32_t)hkv_local, 1, 256, 1, 1,
+                        const bool r16 = k_gqa_prefill_q4_xmx_r16 != nullptr;
+                        rt->launch(r16 ? k_gqa_prefill_q4_xmx_r16 : k_gqa_prefill_q4_xmx, ceil_div_u32(M, r16 ? 16 : 8),
+                                   (uint32_t)hkv_local, 1, r16 ? 512u : 256u, 1, 1,
                                    d_q, kc, ks, ko, vc, vs, vo, d_attn_o,
                                    M, hq_local, hkv_local, sp_pos, attn_scale);
                     }
