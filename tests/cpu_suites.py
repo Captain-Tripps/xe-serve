@@ -241,7 +241,7 @@ SUITES = [
     cpp("test_moe_route_order_cpu"),
     cpp("test_moe_route_dump_cpu"),
     cpp("test_cli_validation_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
-    cpp("test_http_frame_sse_cpu", flags=GC + PTHREAD),
+    cpp("test_http_frame_sse_cpu", srcs=HTTP_SRC, flags=GC + PTHREAD),
     cpp("test_ngram_header_bounds_cpu"),
     cpp("test_safetensors_header_cpu", srcs=["src/safetensors.cpp"], flags=CPU_ONLY),
     cpp("test_vision_config_cpu", srcs=VIS + TOK + ["src/safetensors.cpp", "src/l0_runtime.cpp"], flags=GC + PTHREAD),
@@ -346,7 +346,9 @@ SUITES = [
     # Python, standard library only.
     py("test_qwen4_flops_bytes"),  # skills/ FLOPs and weight-bytes calculator
     py("test_http_auth"),  # builds tests/http_mock_server.cpp itself; startup checks skip without build/xe-serve
+    py("test_http_probe_lane"),  # builds tests/http_mock_server.cpp itself
     py("test_secret_argv_mask"),  # compiles a driver that proves --api-key/--hf-token are masked in /proc cmdline
+    py("test_moe_hot_profile_startup"),  # family check of --moe-hot-profile on the real binary; skips without build/xe-serve
     py("test_xe_census"),
     py("test_xe_exl3_allocate"),
     py("test_xe_moe_profile_xeh1"),
